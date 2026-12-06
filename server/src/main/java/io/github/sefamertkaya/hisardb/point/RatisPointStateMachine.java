@@ -208,6 +208,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
     public synchronized CompletableFuture<Message> applyTransaction(TransactionContext transaction) {
         try {
             var entry = transaction.getLogEntry();
+            if (installing && transaction.getServerRole() == org.apache.ratis.proto.RaftProtos.RaftPeerRole.LEADER) {
+                // A skipped apply would give a waiting client a made-up result.
+                return CompletableFuture.failedFuture(fence("A leader cannot apply while an install is pending", null));
+            }
             if (coveredByInstall(entry.getIndex())) {
                 // The base being installed already holds this entry. No client waits on a follower's apply.
                 return CompletableFuture.completedFuture(new LocalResult(PointResult.Ack.OK));
@@ -297,6 +301,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
         this.install = install;
     }
 
+    java.util.Optional<FollowerInstall> install() {
+        return java.util.Optional.ofNullable(install);
+    }
+
     @Override
     public CompletableFuture<TermIndex> notifyInstallSnapshotFromLeader(
             org.apache.ratis.proto.RaftProtos.RoleInfoProto role, TermIndex firstTermIndexInLog) {
@@ -325,6 +333,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
      */
     synchronized void beginInstall(TermIndex offered) throws IOException {
         ensureActive();
+        var base = published;
+        if (base != null && offered.getIndex() <= base.getIndex()) {
+            throw new IOException("The offered position " + offered + " is not ahead of the published base "
+                    + base.getTermIndex());
+        }
+        // Ratis refuses appends while it waits for the answer and the fetch enforces the leader's need, so an offer
+        // ahead of the log end is implied today. This is the local guard that an answer never moves the log back.
         if (offered.getIndex() <= getLastAppliedTermIndex().getIndex()) {
             throw new IOException("The offered position " + offered + " is not ahead of the applied prefix "
                     + getLastAppliedTermIndex());
@@ -335,15 +350,32 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
-     * While an install is pending, an entry at or below the offered position needs no apply: the base covers it and the
-     * reload resets the applied position. Anything beyond it is unexpected and fences the node.
+     * Answers a notification whose need this follower's own published base already covers. Nothing is fetched or
+     * published: the node fences and Ratis reloads it from that base, replaying the retained log after it.
+     */
+    synchronized void adoptPublished(TermIndex base) throws IOException {
+        ensureActive();
+        var current = published;
+        if (current == null || !current.getTermIndex().equals(base)) {
+            throw new IOException("The base " + base + " is not the one this follower reports");
+        }
+        installTarget = base;
+        skippedDuringInstall = false;
+        installing = true;
+        pendingInstall = base;
+    }
+
+    /**
+     * While an install is pending, an entry at or below the offered position needs no apply: the base covers it. Once
+     * the answer is given, no entry needs one: the reload resets the applied position to the base and Ratis replays
+     * the log after it. An entry beyond the offer before the answer is unexpected and fences the node.
      */
     private boolean coveredByInstall(long index) {
         if (!installing) {
             return false;
         }
         var target = installTarget;
-        if (failure == null && target != null && index <= target.getIndex()) {
+        if (failure == null && target != null && (index <= target.getIndex() || pendingInstall != null)) {
             skippedDuringInstall = true;
             return true;
         }
@@ -365,6 +397,15 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
         installTarget = null;
         installing = false;
+    }
+
+    /** The division's current Raft term, which Ratis persists before it acts on a leader's notification. */
+    long currentTerm() throws IOException {
+        try {
+            return getServer().getNow(null).getDivision(getGroupId()).getInfo().getCurrentTerm();
+        } catch (NullPointerException | IOException missing) {
+            throw new IOException("The Raft division is not available", missing);
+        }
     }
 
     synchronized boolean isFenced() {
@@ -424,6 +465,12 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
         RocksPointStore replacement = null;
         try {
+            try {
+                attempt.at(FollowerInstall.Step.RELOADING);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted before the reload", interrupted);
+            }
             replacement = attempt.reopen(base);
             synchronized (this) {
                 if (failure != null) {

@@ -1,9 +1,11 @@
 package io.github.sefamertkaya.hisardb.point;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+import static java.nio.file.StandardOpenOption.READ;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -54,6 +56,27 @@ final class RatisLogRecovery {
     static long verify(Path raft, RaftGroup group, com.google.protobuf.ByteString incarnation,
             SizeInBytes maxEntrySize, List<PointRecoveryWitness.Position> witnesses,
             PointRecoveryWitness.Position base) throws IOException {
+        return verify(raft, group, incarnation, maxEntrySize, witnesses, base, null).replayThroughIndex();
+    }
+
+    /**
+     * What a restart accepted. {@code replayThroughIndex} is the serving fence. {@code coveredSegments} are retained
+     * segments that lie wholly below an installed base beyond the log, highest first; empty otherwise.
+     */
+    record Accepted(long replayThroughIndex, List<Path> coveredSegments) {
+        Accepted {
+            coveredSegments = List.copyOf(coveredSegments);
+        }
+    }
+
+    /**
+     * Like the variant above. A non-null {@code installed} is the position of an {@link InstallRecord}: a base at
+     * exactly that position may lie beyond the end of the retained log, because a follower install published it
+     * before Ratis moved the log. Any other base beyond the retained log is refused.
+     */
+    static Accepted verify(Path raft, RaftGroup group, com.google.protobuf.ByteString incarnation,
+            SizeInBytes maxEntrySize, List<PointRecoveryWitness.Position> witnesses,
+            PointRecoveryWitness.Position base, PointRecoveryWitness.Position installed) throws IOException {
         requireDirectory(raft);
         Path groupDir = raft.resolve(group.getGroupId().getUuid().toString());
         requireDirectory(groupDir);
@@ -137,15 +160,29 @@ final class RatisLogRecovery {
         } catch (RuntimeException failure) {
             throw new IOException("Invalid retained Raft segment", failure);
         }
+        // A published base beyond the last retained entry: an install published it and the process stopped before
+        // Ratis moved the log, or after Ratis purged the log but before new entries arrived. The base holds a
+        // committed prefix, so every retained entry is below it: committed ones are in the base, the others are
+        // uncommitted and may conflict with it, even with a newer term, and are discarded as Raft discards a log
+        // that does not match an installed snapshot. The entry at the base cannot be compared, so its term is only
+        // bounded by the persisted Raft term: the install refuses an offer whose term is above the local term.
+        long lastRetained = prefix.nextIndex - 1;
+        boolean baseAhead = base != null && lastRetained < base.index() && base.equals(installed);
+        if (baseAhead && base.term() > hardTerm) {
+            throw new IOException("The published base term is above the persisted Raft term");
+        }
         if (!prefix.matchedConfiguration) {
             // A purged configuration entry is acceptable only when the base already covers it. The persisted
             // configuration file was checked against the fixed voters above.
-            if (firstStart == 0 || base == null || configuration.getIndex() >= firstStart
-                    || configuration.getIndex() > base.index()) {
+            boolean covered = base != null && configuration.getIndex() <= base.index()
+                    && (baseAhead || (firstStart > 0 && configuration.getIndex() < firstStart));
+            if (!covered) {
                 throw new IOException("Persisted Raft configuration is missing from the contiguous retained log");
             }
         }
-        if (firstStart > 0) {
+        if (baseAhead) {
+            pendingWitnesses.keySet().removeIf(index -> index <= base.index());
+        } else if (firstStart > 0) {
             // Positions below the retained log are covered by the base, never by the log.
             final long retainedFrom = firstStart;
             pendingWitnesses.keySet().removeIf(index -> index < retainedFrom && index <= base.index());
@@ -155,7 +192,32 @@ final class RatisLogRecovery {
         }
         // This is a serving fence. Only RaftLogBase.open and live Raft consensus
         // establish the commit index from which the fresh store can apply entries.
-        return Math.max(lastWitnessIndex, Math.max(prefix.metadataCommitIndex, configuration.getIndex()));
+        long fence = Math.max(lastWitnessIndex, Math.max(prefix.metadataCommitIndex, configuration.getIndex()));
+        var covered = new ArrayList<Path>();
+        if (baseAhead) {
+            for (var segment : segments.reversed()) {
+                covered.add(segment.path().getPath());
+            }
+        }
+        return new Accepted(fence, covered);
+    }
+
+    /**
+     * Removes the segments that an installed base beyond the retained log covers. Ratis 3.2.1 purges only closed
+     * segments when it opens a log that ends below the snapshot, so an open segment below the base would stay and the
+     * entry after the base could not be appended to it: the follower would never catch up. Every removed entry is
+     * below the published base, which verify accepted and restart restored, so this is the purge Ratis applies after
+     * a completed install. Removal runs from the highest segment down and syncs the directory after each one, so a
+     * stop or host crash in between leaves a shorter contiguous prefix below the base, which a later restart accepts
+     * and removes again.
+     */
+    static void retire(Accepted accepted) throws IOException {
+        for (Path segment : accepted.coveredSegments()) {
+            Files.delete(segment);
+            try (var channel = FileChannel.open(segment.getParent(), READ)) {
+                channel.force(true);
+            }
+        }
     }
 
     static boolean matchesFixedVoters(RaftConfigurationProto configuration, Set<RaftPeerProto> voters) {

@@ -138,6 +138,14 @@ final class RatisPointNode implements AutoCloseable {
                 StartupOption.RECOVER, properties -> {}, cut -> {});
     }
 
+    /** Like {@link #recover(Path, RaftPeerId, RaftGroup, ByteString)} with test hooks and Ratis tuning. */
+    static RatisPointNode recover(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            RocksPointStore.BeforeWrite beforeWrite, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage,
+            Consumer<RaftProperties> tuning) throws IOException {
+        return launch(directory, localId, group, incarnation, index -> {}, beforeWrite, allowPeerMessage,
+                StartupOption.RECOVER, tuning, cut -> {});
+    }
+
     private static RatisPointNode launch(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, StartupOption option,
@@ -171,6 +179,7 @@ final class RatisPointNode implements AutoCloseable {
             Path log = directory.resolve("raft");
             Path checkpointRoot = directory.resolve("checkpoints");
             long replayThroughIndex = -1;
+            RatisLogRecovery.Accepted accepted = null;
             Optional<CheckpointPublisher.Published> base = Optional.empty();
             if (recovering) {
                 removeStaleRestores(directory);
@@ -183,8 +192,12 @@ final class RatisPointNode implements AutoCloseable {
                 var witnesses = new ArrayList<>(PointRecoveryWitness.load(directory, incarnation));
                 // The base is a durably applied position too: the retained log must hold it with the same term.
                 base.ifPresent(b -> witnesses.add(new PointRecoveryWitness.Position(b.term(), b.index())));
-                replayThroughIndex = RatisLogRecovery.verify(log, group, incarnation, LOG_BATCH_BYTES, witnesses,
-                        base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())).orElse(null));
+                // A follower install records its base before publishing it, which is the only way a base may lie beyond
+                // the retained log (M1-02e6a).
+                accepted = RatisLogRecovery.verify(log, group, incarnation, LOG_BATCH_BYTES, witnesses,
+                        base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())).orElse(null),
+                        InstallRecord.read(directory).orElse(null));
+                replayThroughIndex = accepted.replayThroughIndex();
             } else {
                 Files.createDirectory(log);
                 publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation, publisherHook);
@@ -202,6 +215,10 @@ final class RatisPointNode implements AutoCloseable {
             }
             // Superseded images go only now, after the base has been verified against the log and used.
             publisher.pruneSuperseded();
+            if (accepted != null) {
+                // Only after the installed base is restored: the log below it is then redundant.
+                RatisLogRecovery.retire(accepted);
+            }
             checkpoints = LocalCheckpoints.over(publisher, store, group, incarnation);
             TermIndex restoredBase = base.map(b -> TermIndex.valueOf(b.term(), b.index())).orElse(null);
             var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
@@ -264,6 +281,11 @@ final class RatisPointNode implements AutoCloseable {
     /** Test hook: observe the chunks that the transfer service sends. Needs the transfer switch. */
     void onTransferChunk(CheckpointTransferService.Hook hook) {
         transferService.onChunk(hook);
+    }
+
+    /** Test hook: runs at the steps of a follower install. Needs the follower install switch. */
+    void onInstallStep(FollowerInstall.Hook hook) {
+        stateMachine.install().orElseThrow().onStep(hook);
     }
 
     /** Test hook: observe the follower installation callbacks. */

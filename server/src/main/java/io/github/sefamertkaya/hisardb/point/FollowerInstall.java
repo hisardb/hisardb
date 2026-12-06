@@ -47,6 +47,29 @@ final class FollowerInstall implements AutoCloseable {
         }
     }
 
+    /** Test seam: the steps of an install at which a test may stop the node. */
+    enum Step {
+        /** The base is published and the Ratis answer is not yet given. */
+        PUBLISHED,
+        /** Ratis has consumed the answer and the updater is about to reopen the store. */
+        RELOADING
+    }
+
+    @FunctionalInterface
+    interface Hook {
+        void at(Step step) throws IOException, InterruptedException;
+    }
+
+    private volatile Hook hook = step -> {};
+
+    void onStep(Hook hook) {
+        this.hook = hook;
+    }
+
+    void at(Step step) throws IOException, InterruptedException {
+        hook.at(step);
+    }
+
     private static final class Attempt {
         final CompletableFuture<TermIndex> future = new CompletableFuture<>();
     }
@@ -90,15 +113,12 @@ final class FollowerInstall implements AutoCloseable {
         if (closed) {
             return new CompletableFuture<>();
         }
-        if (current != null) {
-            if (!current.future.isDone()) {
-                needIndex = Math.max(needIndex, need);
-                return current.future;
-            }
-            // A finished attempt answers a repeated notification truthfully: that base is now this follower's own.
-            if (!current.future.isCompletedExceptionally() && current.future.join().getIndex() >= need) {
-                return current.future;
-            }
+        // Ratis pauses and reloads for every completed answer, so an old answer is never handed out again. A
+        // notification after a finished attempt starts a new one, which answers from the published base if that
+        // already covers the need.
+        if (current != null && !current.future.isDone()) {
+            needIndex = Math.max(needIndex, need);
+            return current.future;
         }
         needIndex = need;
         var attempt = current = new Attempt();
@@ -142,9 +162,15 @@ final class FollowerInstall implements AutoCloseable {
     /** One try: fetch, verify, fence, publish. Returns the position that is now this follower's published base. */
     private TermIndex once() throws IOException, InterruptedException {
         long need = needIndex;
-        // A follower that has already caught up by itself needs no image. Do not fetch one just to refuse it.
-        if (machine.appliedTermIndex().getIndex() >= need) {
-            throw new IOException("The follower reached the offered prefix without an install");
+        var own = publisher.current();
+        if (own.isPresent() && own.get().index() >= need) {
+            // This follower's published base already covers what the leader no longer has. After a restart Ratis
+            // answers such a notification itself from the reported snapshot, so this path is defensive. Answer with
+            // the base: Ratis reloads from it and replays the log.
+            var base = TermIndex.valueOf(own.get().term(), own.get().index());
+            InstallRecord.write(voterRoot, base.getTerm(), base.getIndex());
+            machine.adoptPublished(base);
+            return base;
         }
         var peer = leader == null ? null : group.getPeer(RaftPeerId.valueOf(leader));
         if (peer == null || localId.equals(peer.getId())) {
@@ -155,10 +181,25 @@ final class FollowerInstall implements AutoCloseable {
                 LocalCheckpoints.MAX_BYTES, fetchDeadline);
         var offered = TermIndex.valueOf(staged.manifest().term(), staged.manifest().index());
         try {
+            // Restart accepts a base beyond the log only up to the persisted Raft term. Ratis persisted the notifying
+            // leader's term, but the peer serves its current base, which may carry a later term: retry until this
+            // follower has seen that term.
+            long term = machine.currentTerm();
+            if (offered.getTerm() > term) {
+                throw new IOException("The offered base term " + offered.getTerm() + " is above the local term " + term);
+            }
             machine.beginInstall(offered);
         } catch (IOException | RuntimeException refused) {
             CheckpointStage.deleteTree(staged.directory());
             throw refused;
+        }
+        try {
+            // Restart may then accept this base even if it lies beyond the retained log.
+            InstallRecord.write(voterRoot, offered.getTerm(), offered.getIndex());
+        } catch (IOException | RuntimeException failure) {
+            CheckpointStage.deleteTree(staged.directory());
+            machine.abortInstall();
+            throw failure;
         }
         CheckpointPublisher.Published published;
         try {
@@ -195,6 +236,7 @@ final class FollowerInstall implements AutoCloseable {
             throw new Fatal("The published base " + base + " differs from the offer " + offered, null);
         }
         machine.adopted(base);
+        hook.at(Step.PUBLISHED);
         return base;
     }
 

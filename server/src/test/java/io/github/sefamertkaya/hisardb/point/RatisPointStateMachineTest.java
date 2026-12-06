@@ -243,11 +243,19 @@ final class RatisPointStateMachineTest {
             machine.notifyTermIndexUpdated(1, 0);
             var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
             machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            assertEquals(1, machine.takeSnapshot());
+            // An offer that is not ahead of the published base is refused and changes nothing.
+            assertThrows(IOException.class,
+                    () -> machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 1)));
+            machine.ensureReady();
+            var put = PointCommandCodec.encode(new PointCommand.Put(ByteString.copyFromUtf8("k"),
+                    ByteString.copyFromUtf8("v"), INCARNATION, mutationId(100, 1), 100));
+            machine.applyTransaction(transaction(machine, 1, 2, put)).join();
             machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 10));
             assertTrue(machine.takeSnapshot() < 0, "Ratis is told that nothing was snapshotted");
-            assertTrue(checkpoints.current().isEmpty(), "and nothing was published");
+            assertEquals(1, checkpoints.current().orElseThrow().index(), "and nothing was published");
             machine.abortInstall();
-            assertEquals(1, machine.takeSnapshot(), "after the abort snapshots work again");
+            assertEquals(2, machine.takeSnapshot(), "after the abort snapshots work again");
         }
     }
 
