@@ -257,7 +257,7 @@ M1-02d3b4b adds no production code. It runs the checkpoint and purge cases of th
 - **Fences** (`PointRestoreFenceIT`): a restart with another incarnation fails at the voter genesis. A checkpoint root from another cluster, and a base of an older incarnation on the same group and voter set, fail with "different group, incarnation or voter configuration" before any generation is built, and a restart with the right incarnation still restores the base. With the manifest identity comparison disabled, the two checkpoint tests failed through the state marker's incarnation check, so two layers reject a foreign base.
 - **Follower flush** (`PointFollowerFlushIT`): the state of a voter cannot pass its own flushed log. Ratis 3.2.1 `RaftLogBase.updateCommitIndex` caps the commit index at `getFlushIndex()`, and a follower whose flush was held stayed at flush, commit and apply index 12 while the other two voters committed 52. A voter therefore cannot publish a base beyond its own log.
 
-On December 6, 2026, `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 67 server unit and 35 integration tests. The Linux CI run is recorded below once it finishes.
+On December 6, 2026, `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 67 server unit and 35 integration tests. The same tests passed on Linux x86-64 in [CI run 47687122696](https://github.com/sefamertkaya/hisardb/actions/runs/47687122696) for commit cdb5ee4. Linux exercised process kills only; power loss is untested there as well.
 
 Deliberate breakages: running the publication in a background thread while `takeSnapshot` returns at once made all six cut tests fail on the purge assertion, and disabling the manifest identity comparison made two fence tests fail.
 
