@@ -25,3 +25,14 @@ Setup: `PointInstallNotificationIT` runs three voters with 16 KB segments and pu
 Limits: one run per scenario, a single leader term change possible in the first scenario (the leader id differs between runs), no installation was performed, and the hook answers with a position that no stored checkpoint backs.
 
 On December 6, 2026, `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 72 server unit and 41 integration tests. The same tests passed on Linux x86-64 in [CI run 47701181601](https://github.com/sefamertkaya/hisardb/actions/runs/47701181601) for commit c28393a.
+
+## Answer to the open question (M1-02e5, December 7, 2026)
+
+What drives `reinitialize` after a completed answer. Ratis 3.2.1 bytecode and one live observation agree:
+
+1. Completing the notification future only stores the answered position (`SnapshotInstallationHandler`, `installedSnapshotTermIndex`). The next InstallSnapshot notification request from the leader finds it, calls `pause()` on the gRPC thread and `ServerState.reloadStateMachine`, which sets the updater to RELOAD and wakes it.
+2. The updater thread then calls `reload()`, which asserts that `StateMachine.getLifeCycleState()` is `PAUSED` and only then calls `reinitialize()`, reads `getLatestSnapshot()` and resets its snapshot and applied indexes to it.
+3. `BaseStateMachine.pause()` and `reinitialize()` do nothing and nothing in the server drives the state machine's own `LifeCycle`, so the assertion fails for a state machine that leaves it alone. The updater catches the `Throwable` and closes the server. That explains why the M1-02e3 run never saw `reinitialize`. The same observer, with `initialize` starting the lifecycle and `pause` moving it through PAUSING to PAUSED, saw `reinitialize` on the `StateMachineUpdater` thread one millisecond after `pause` on the gRPC thread.
+
+Unverified: the server closing after the failed assertion was derived from the bytecode, not observed. The mutation that removes the PAUSED transition left the follower at applied index 12 for 90 seconds in `PointFollowerInstallIT`, which is consistent with it.
+

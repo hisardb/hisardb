@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
 import java.io.IOException;
@@ -187,6 +188,66 @@ final class RatisPointStateMachineTest {
         try (var machine = createMachine()) {
             assertEquals(-1, machine.takeSnapshot());
             assertNull(machine.getLatestSnapshot());
+        }
+    }
+
+    @Test
+    void anInstallWindowSkipsWhatTheOfferedBaseCoversAndLiftsOnAbortWhenNothingWasSkipped() throws IOException {
+        try (var machine = createMachine()) {
+            machine.notifyTermIndexUpdated(1, 0);
+            var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            assertEquals(1, machine.getLastAppliedTermIndex().getIndex());
+
+            // An offer that is not ahead of the applied prefix is refused and changes nothing.
+            assertThrows(IOException.class, () -> machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 1)));
+            machine.ensureReady();
+
+            machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 10));
+            assertThrows(RatisPointNode.UnavailableException.class, machine::ensureReady);
+            machine.abortInstall();
+            machine.ensureReady();
+
+            // Entries the base covers are skipped, not applied, and do not fence the node.
+            machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 10));
+            machine.notifyTermIndexUpdated(1, 2);
+            var skipped = machine.applyTransaction(transaction(machine, 1, 3, bootstrap)).join();
+            assertEquals(PointResult.Ack.OK, assertInstanceOf(RatisPointStateMachine.LocalResult.class, skipped).result());
+            assertEquals(1, machine.getLastAppliedTermIndex().getIndex(), "the store was not advanced");
+            // The install cannot be abandoned any more: the store lacks those entries.
+            machine.abortInstall();
+            assertThrows(IOException.class, machine::ensureReady);
+            assertTrue(machine.isFenced(), "the skipped entries fence the node for good");
+        }
+    }
+
+    @Test
+    void anEntryBeyondTheOfferedBaseDuringAnInstallFencesTheNodeForGood() throws IOException {
+        try (var machine = createMachine()) {
+            machine.notifyTermIndexUpdated(1, 0);
+            machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 10));
+            machine.notifyTermIndexUpdated(1, 11);
+            machine.abortInstall();
+            // Lifting the flag does not lift the fence, and the latched failure names the cause.
+            var failure = assertThrows(IOException.class, machine::checkActive);
+            assertEquals("An entry beyond the offered base arrived during an install", failure.getMessage());
+            assertTrue(machine.isFenced());
+        }
+    }
+
+    @Test
+    void noLocalSnapshotIsTakenWhileAnInstallIsPending() throws IOException {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION);
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            machine.notifyTermIndexUpdated(1, 0);
+            var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 10));
+            assertTrue(machine.takeSnapshot() < 0, "Ratis is told that nothing was snapshotted");
+            assertTrue(checkpoints.current().isEmpty(), "and nothing was published");
+            machine.abortInstall();
+            assertEquals(1, machine.takeSnapshot(), "after the abort snapshots work again");
         }
     }
 

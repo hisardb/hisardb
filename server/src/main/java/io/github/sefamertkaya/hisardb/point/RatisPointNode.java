@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -207,6 +208,10 @@ final class RatisPointNode implements AutoCloseable {
                     checkpoints, restoredBase);
             var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, false);
+            if (followerInstall) {
+                machine.useInstall(new FollowerInstall(machine, publisher, group, incarnation, localId, directory,
+                        beforeWrite, Duration.ofSeconds(60)));
+            }
             if (raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, false)) {
                 transfer = new CheckpointTransferService(publisher, LocalCheckpoints.identity(group, incarnation),
                         group.getPeers().stream().map(peer -> peer.getId().toString())
@@ -264,6 +269,16 @@ final class RatisPointNode implements AutoCloseable {
     /** Test hook: observe the follower installation callbacks. */
     void observeInstall(RatisPointStateMachine.InstallObserver observer) {
         stateMachine.observeInstall(observer);
+    }
+
+    /** The newest base this process published or restored, including one installed from the leader. */
+    Optional<TermIndex> publishedBase() {
+        return stateMachine.publishedBase();
+    }
+
+    /** What the last failed step of a follower install attempt was, if installation is enabled and one failed. */
+    Optional<Throwable> installFailure() {
+        return stateMachine.installFailure();
     }
 
     /** The base the point store was restored from at start, if restart used one. */

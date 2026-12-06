@@ -1,0 +1,221 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import io.github.sefamertkaya.hisardb.point.CheckpointManifest.Identity;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.apache.ratis.proto.RaftProtos.RoleInfoProto;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.protocol.TermIndex;
+
+/**
+ * The install attempt of a lagging follower (ADR 0003). Ratis notifies the follower that the leader purged a prefix it
+ * needs. One attempt fetches the leader's published base, adopts it and only then answers Ratis, so the answer, which
+ * moves the follower's log, is never ahead of a durable base. A failing fetch retries inside the attempt: a failed
+ * answer would be retried by Ratis about 400 times per second, so the future of an attempt never fails.
+ */
+final class FollowerInstall implements AutoCloseable {
+    private static final long MAX_BACKOFF_MILLIS = 2_000;
+    private static final String GENERATION_PREFIX = "points-replay-";
+    private static final String RESTORE_PREFIX = "restore-";
+
+    private final RatisPointStateMachine machine;
+    private final CheckpointPublisher publisher;
+    private final Identity identity;
+    private final RaftGroup group;
+    private final RaftPeerId localId;
+    private final Path voterRoot;
+    private final RocksPointStore.BeforeWrite beforeWrite;
+    private final Duration fetchDeadline;
+    private final ExecutorService executor;
+    private Attempt current;
+    private volatile String leader;
+    private volatile long needIndex;
+    private volatile Throwable lastFailure;
+    private volatile boolean closed;
+
+    /** An outcome after which retrying would be wrong: the node is fenced and only a restart recovers it. */
+    private static final class Fatal extends IOException {
+        Fatal(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    private static final class Attempt {
+        final CompletableFuture<TermIndex> future = new CompletableFuture<>();
+    }
+
+    FollowerInstall(RatisPointStateMachine machine, CheckpointPublisher publisher, RaftGroup group,
+            com.google.protobuf.ByteString incarnation, RaftPeerId localId, Path voterRoot,
+            RocksPointStore.BeforeWrite beforeWrite, Duration fetchDeadline) {
+        this.machine = machine;
+        this.publisher = publisher;
+        this.group = group;
+        this.identity = LocalCheckpoints.identity(group, incarnation);
+        this.localId = localId;
+        this.voterRoot = voterRoot;
+        this.beforeWrite = beforeWrite;
+        this.fetchDeadline = fetchDeadline;
+        this.executor = Executors.newSingleThreadExecutor(task -> {
+            var thread = new Thread(task, "point-install-" + localId);
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    /** What the last failed step of an attempt was, for diagnosis. Null until one failed. */
+    Throwable lastFailure() {
+        return lastFailure;
+    }
+
+    void recordFailure(Throwable failure) {
+        lastFailure = failure;
+    }
+
+    /**
+     * Ratis calls this on a gRPC thread, and again after each failed answer. The returned future completes only with
+     * a base that is published. A notification that arrives while an attempt runs attaches to it.
+     */
+    synchronized CompletableFuture<TermIndex> notified(RoleInfoProto role, TermIndex first) {
+        if (role.hasFollowerInfo()) {
+            leader = role.getFollowerInfo().getLeaderInfo().getId().getId().toStringUtf8();
+        }
+        long need = first.getIndex() - 1;
+        if (closed) {
+            return new CompletableFuture<>();
+        }
+        if (current != null) {
+            if (!current.future.isDone()) {
+                needIndex = Math.max(needIndex, need);
+                return current.future;
+            }
+            // A finished attempt answers a repeated notification truthfully: that base is now this follower's own.
+            if (!current.future.isCompletedExceptionally() && current.future.join().getIndex() >= need) {
+                return current.future;
+            }
+        }
+        needIndex = need;
+        var attempt = current = new Attempt();
+        try {
+            executor.execute(() -> run(attempt));
+        } catch (java.util.concurrent.RejectedExecutionException closing) {
+            // close() won the race. The division is going away, so the answer never comes.
+        }
+        return attempt.future;
+    }
+
+    private void run(Attempt attempt) {
+        long backoff = 100;
+        while (!closed && !machine.isFenced() && !attempt.future.isDone()) {
+            try {
+                attempt.future.complete(once());
+                return;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (Fatal fatal) {
+                lastFailure = fatal;
+                return;
+            } catch (Error error) {
+                lastFailure = error;
+                machine.failStop("The install attempt hit an unrecoverable error", error);
+                throw error;
+            } catch (IOException | RuntimeException failure) {
+                lastFailure = failure;
+                try {
+                    TimeUnit.MILLISECONDS.sleep(backoff);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                backoff = Math.min(MAX_BACKOFF_MILLIS, backoff * 2);
+            }
+        }
+    }
+
+    /** One try: fetch, verify, fence, publish. Returns the position that is now this follower's published base. */
+    private TermIndex once() throws IOException, InterruptedException {
+        long need = needIndex;
+        // A follower that has already caught up by itself needs no image. Do not fetch one just to refuse it.
+        if (machine.appliedTermIndex().getIndex() >= need) {
+            throw new IOException("The follower reached the offered prefix without an install");
+        }
+        var peer = leader == null ? null : group.getPeer(RaftPeerId.valueOf(leader));
+        if (peer == null || localId.equals(peer.getId())) {
+            throw new IOException("The notifying leader is not a peer of the group");
+        }
+        Path stage = publisher.stagingDirectory().resolve("install-" + UUID.randomUUID());
+        var staged = CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage,
+                LocalCheckpoints.MAX_BYTES, fetchDeadline);
+        var offered = TermIndex.valueOf(staged.manifest().term(), staged.manifest().index());
+        try {
+            machine.beginInstall(offered);
+        } catch (IOException | RuntimeException refused) {
+            CheckpointStage.deleteTree(staged.directory());
+            throw refused;
+        }
+        CheckpointPublisher.Published published;
+        try {
+            var ticket = publisher.begin();
+            published = publisher.publish(ticket, staged.directory());
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                CheckpointStage.deleteTree(staged.directory());
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            // A rejection before the pointer switch changes nothing. Any other failure may have switched it: if the
+            // pointer now names the offer or the publisher fenced itself, the durable base is ahead of this store.
+            boolean unchanged = failure instanceof CheckpointPublisher.PublicationRejectedException;
+            if (!unchanged) {
+                try {
+                    unchanged = publisher.current().map(b -> b.index() < offered.getIndex()).orElse(true)
+                            && !(failure instanceof Error);
+                } catch (IOException fenced) {
+                    failure.addSuppressed(fenced);
+                    unchanged = false;
+                }
+            }
+            if (unchanged) {
+                machine.abortInstall();
+                throw failure;
+            }
+            machine.failStop("The publication of the installed base is uncertain", failure);
+            throw new Fatal("The publication of the installed base is uncertain", failure);
+        }
+        var base = TermIndex.valueOf(published.term(), published.index());
+        if (!base.equals(offered)) {
+            machine.failStop("The published base differs from the verified offer", null);
+            throw new Fatal("The published base " + base + " differs from the offer " + offered, null);
+        }
+        machine.adopted(base);
+        return base;
+    }
+
+    /**
+     * Builds the new store generation from the published base. It is called on the updater thread by the state machine
+     * and must see exactly the position that the attempt answered.
+     */
+    RocksPointStore reopen(TermIndex expected) throws IOException {
+        var current = publisher.current().orElseThrow(() -> new IOException("No published base to reopen from"));
+        if (current.term() != expected.getTerm() || current.index() != expected.getIndex()) {
+            throw new IOException("The published base " + current.term() + ":" + current.index()
+                    + " is not the installed position " + expected);
+        }
+        return CheckpointRestore.restore(publisher, voterRoot.resolve(GENERATION_PREFIX + UUID.randomUUID()),
+                voterRoot.resolve(RESTORE_PREFIX + UUID.randomUUID()), identity, LocalCheckpoints.MAX_BYTES,
+                beforeWrite);
+    }
+
+    @Override
+    public void close() {
+        closed = true;
+        executor.shutdownNow();
+    }
+}

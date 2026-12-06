@@ -55,8 +55,8 @@ The profile sets `installSnapshotEnabled` to false, which the Ratis 3.2.1 trace 
 
 | ID | Piece |
 | --- | --- |
-| M1-02e3 | Done. Observed the notification live and the hosting feasibility. Open for M1-02e5: what drives `reinitialize` after a completed answer. |
-| M1-02e4 | The transfer service and client: protocol messages, pinned stream, staged receive and verification. No Ratis integration. |
-| M1-02e5 | The install attempt in the state machine and the reload from the published base, happy path with a lagging follower catching up after a purge. |
+| M1-02e3 | Done. Observed the notification live and the hosting feasibility. |
+| M1-02e4 | Done. The transfer service and client: protocol messages, pinned stream, staged receive and verification. No Ratis integration. |
+| M1-02e5 | Done. The install attempt in the state machine and the reload from the published base, happy path with a lagging follower catching up after a purge. `reinitialize` is driven by the updater once the state machine lifecycle is PAUSED ([note](../research/2026-12-06-follower-install-notification.md#answer-to-the-open-question-m1-02e5-december-7-2026)). Implementation deviations: fail stop is a fenced node and a closed division, not a process exit, until the availability question is decided; after the reload the node serves once its applied position reaches the installed base, and reads keep their per-operation consensus fence; the old generation stays on disk. |
 | M1-02e6 | The install fault matrix: corrupt or wrong-identity images, stale offers, leader and term changes, kills at every cut with the child-process harness. |
 | M1-02e7 | The production purge profile with install, a bounded log under a down follower, and the document updates that close M1-02e. |

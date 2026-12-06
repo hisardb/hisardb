@@ -24,15 +24,21 @@ import org.apache.ratis.statemachine.impl.BaseStateMachine;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 
 final class RatisPointStateMachine extends BaseStateMachine {
-    private final RocksPointStore store;
+    private volatile RocksPointStore store;
     private final Set<RaftPeerProto> voters;
     private final com.google.protobuf.ByteString incarnation;
     private final LongConsumer beforeLogFlush;
-    private final long replayThroughIndex;
+    private volatile long replayThroughIndex;
     private final LocalCheckpoints checkpoints;
     private final TermIndex restoredBase;
     private volatile SnapshotInfo published;
     private volatile InstallObserver installObserver;
+    private volatile FollowerInstall install;
+    /** True from adoption until the reload has finished: nothing may apply, checkpoint or serve in between. */
+    private volatile boolean installing;
+    private volatile TermIndex pendingInstall;
+    private volatile TermIndex installTarget;
+    private boolean skippedDuringInstall;
     private IOException failure;
     private boolean bootstrapped;
     private boolean closing;
@@ -76,6 +82,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     @Override
     public void initialize(RaftServer server, RaftGroupId groupId, RaftStorage raftStorage) throws IOException {
         super.initialize(server, groupId, raftStorage);
+        // Ratis asserts that the machine is PAUSED before it calls reinitialize, and nothing else drives this state.
+        getLifeCycle().startAndTransition(() -> {});
         if (restoredBase != null) {
             // Ratis does not seed this from the snapshot, and it replays from the snapshot index plus one.
             setLastAppliedTermIndex(restoredBase);
@@ -101,7 +109,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
      */
     @Override
     public long takeSnapshot() throws IOException {
-        if (checkpoints == null) {
+        if (checkpoints == null || installing) {
             return super.takeSnapshot();
         }
         checkActive();
@@ -175,6 +183,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     private void ensureActive() throws IOException {
+        if (installing) {
+            throw new RatisPointNode.UnavailableException("A checkpoint is being installed");
+        }
         if (closing) {
             throw new RatisPointNode.UnavailableException("The point node is closing");
         }
@@ -196,8 +207,12 @@ final class RatisPointStateMachine extends BaseStateMachine {
     @Override
     public synchronized CompletableFuture<Message> applyTransaction(TransactionContext transaction) {
         try {
-            ensureActive();
             var entry = transaction.getLogEntry();
+            if (coveredByInstall(entry.getIndex())) {
+                // The base being installed already holds this entry. No client waits on a follower's apply.
+                return CompletableFuture.completedFuture(new LocalResult(PointResult.Ack.OK));
+            }
+            ensureActive();
             PointCommand command = decodeCommand(entry);
             PointResult result = store.apply(entry.getTerm(), entry.getIndex(), command);
             updateLastAppliedTermIndex(entry.getTerm(), entry.getIndex());
@@ -229,6 +244,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
     @Override
     public synchronized void notifyTermIndexUpdated(long term, long index) {
         try {
+            if (coveredByInstall(index)) {
+                return;
+            }
             ensureActive();
             store.advance(term, index);
             updateLastAppliedTermIndex(term, index);
@@ -274,12 +292,94 @@ final class RatisPointStateMachine extends BaseStateMachine {
         this.installObserver = observer;
     }
 
+    /** Routes the follower installation to the attempt of {@link FollowerInstall}. Without one the node installs nothing. */
+    void useInstall(FollowerInstall install) {
+        this.install = install;
+    }
+
     @Override
     public CompletableFuture<TermIndex> notifyInstallSnapshotFromLeader(
             org.apache.ratis.proto.RaftProtos.RoleInfoProto role, TermIndex firstTermIndexInLog) {
         var observer = installObserver;
-        return observer == null ? super.notifyInstallSnapshotFromLeader(role, firstTermIndexInLog)
-                : observer.notified(role, firstTermIndexInLog);
+        if (observer != null) {
+            return observer.notified(role, firstTermIndexInLog);
+        }
+        var attempt = install;
+        return attempt == null ? super.notifyInstallSnapshotFromLeader(role, firstTermIndexInLog)
+                : attempt.notified(role, firstTermIndexInLog);
+    }
+
+    java.util.Optional<Throwable> installFailure() {
+        var attempt = install;
+        return attempt == null ? java.util.Optional.empty() : java.util.Optional.ofNullable(attempt.lastFailure());
+    }
+
+    /** The applied position, which only moves forward until an install replaces the store. */
+    TermIndex appliedTermIndex() {
+        return getLastAppliedTermIndex();
+    }
+
+    /**
+     * Fences serving and the apply sequence for an adoption of {@code offered}. Holding the monitor means no apply is
+     * running, and later ones fail. Rejects an offer that is not ahead of the applied prefix, so nothing rolls back.
+     */
+    synchronized void beginInstall(TermIndex offered) throws IOException {
+        ensureActive();
+        if (offered.getIndex() <= getLastAppliedTermIndex().getIndex()) {
+            throw new IOException("The offered position " + offered + " is not ahead of the applied prefix "
+                    + getLastAppliedTermIndex());
+        }
+        installTarget = offered;
+        skippedDuringInstall = false;
+        installing = true;
+    }
+
+    /**
+     * While an install is pending, an entry at or below the offered position needs no apply: the base covers it and the
+     * reload resets the applied position. Anything beyond it is unexpected and fences the node.
+     */
+    private boolean coveredByInstall(long index) {
+        if (!installing) {
+            return false;
+        }
+        var target = installTarget;
+        if (failure == null && target != null && index <= target.getIndex()) {
+            skippedDuringInstall = true;
+            return true;
+        }
+        fence("An entry beyond the offered base arrived during an install", null);
+        return false;
+    }
+
+    /**
+     * Ends an adoption that never published, so the node serves again. If an apply was skipped for it, the store is
+     * missing that entry and the node stays fenced.
+     */
+    synchronized void abortInstall() {
+        if (pendingInstall != null) {
+            return;
+        }
+        if (skippedDuringInstall) {
+            fence("Entries were skipped for an install that did not complete", null);
+            return;
+        }
+        installTarget = null;
+        installing = false;
+    }
+
+    synchronized boolean isFenced() {
+        return failure != null;
+    }
+
+    /** The base is published. From here the node either reloads from it or stays fenced. */
+    synchronized void adopted(TermIndex base) {
+        pendingInstall = base;
+    }
+
+    /** Fences the node for good: an install failed after its base was published. */
+    synchronized void failStop(String reason, Throwable cause) {
+        fence(reason, cause);
+        installing = true;
     }
 
     @Override
@@ -288,20 +388,85 @@ final class RatisPointStateMachine extends BaseStateMachine {
         if (observer != null) {
             observer.paused();
         }
+        if (pendingInstall != null && observer == null) {
+            // Ratis may call this again for the same answer. Pausing is idempotent.
+            if (getLifeCycleState() == org.apache.ratis.util.LifeCycle.State.RUNNING) {
+                getLifeCycle().transition(org.apache.ratis.util.LifeCycle.State.PAUSING);
+                getLifeCycle().transition(org.apache.ratis.util.LifeCycle.State.PAUSED);
+            }
+            return;
+        }
         fence("Unexpected snapshot installation in the retained-log profile", null);
     }
 
+    /**
+     * Runs on the Ratis updater thread. Builds a new store generation from exactly the base that was published, outside
+     * the monitor because that can take long, and swaps it in under the monitor. Every step that can fail comes before
+     * the swap, so a failure leaves the old store to be closed by {@link #close()} and the node fenced.
+     */
     @Override
-    public synchronized void reinitialize() throws IOException {
-        var observer = installObserver;
-        if (observer != null) {
-            observer.reinitialized();
+    public void reinitialize() throws IOException {
+        TermIndex base;
+        FollowerInstall attempt;
+        synchronized (this) {
+            var observer = installObserver;
+            if (observer != null) {
+                observer.reinitialized();
+            }
+            base = pendingInstall;
+            attempt = install;
+            if (base == null || attempt == null || observer != null) {
+                throw fence("Snapshot installation is disabled in the retained-log profile", null);
+            }
+            if (failure != null) {
+                throw failure;
+            }
         }
-        throw fence("Snapshot installation is disabled in the retained-log profile", null);
+        RocksPointStore replacement = null;
+        try {
+            replacement = attempt.reopen(base);
+            synchronized (this) {
+                if (failure != null) {
+                    throw failure;
+                }
+                checkpoints.useStore(replacement);
+                setLastAppliedTermIndex(base);
+                getLifeCycle().startAndTransition(() -> {});
+                var old = store;
+                store = replacement;
+                bootstrapped = replacement.isBootstrapped();
+                replayThroughIndex = Math.max(replayThroughIndex, base.getIndex());
+                published = new PublishedSnapshot(base);
+                pendingInstall = null;
+                installTarget = null;
+                installing = false;
+                try {
+                    old.close();
+                } catch (RuntimeException closeFailure) {
+                    // The replacement is already serving. The old generation is only evidence on disk.
+                    attempt.recordFailure(closeFailure);
+                }
+            }
+        } catch (IOException | RuntimeException | Error failure) {
+            if (replacement != null) {
+                try {
+                    replacement.close();
+                } catch (RuntimeException closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
+            synchronized (this) {
+                throw fence("Reopening from the installed base failed", failure);
+            }
+        }
     }
 
     synchronized void beginClose() {
         closing = true;
+        var attempt = install;
+        if (attempt != null) {
+            attempt.close();
+        }
     }
 
     @Override

@@ -21,7 +21,7 @@ final class LocalCheckpoints implements AutoCloseable {
     /** Logical size limit of one checkpoint. */
     static final long MAX_BYTES = 8L << 30;
 
-    private final RocksPointStore store;
+    private volatile RocksPointStore store;
     private final CheckpointPublisher publisher;
     private final Identity identity;
     private final AtomicLong sequence = new AtomicLong();
@@ -118,6 +118,12 @@ final class LocalCheckpoints implements AutoCloseable {
             }
             throw failure;
         }
+    }
+
+    /** Points later checkpoints at the store generation that replaced the old one after a follower install. */
+    void useStore(RocksPointStore replacement) throws IOException {
+        replacement.bindCheckpointIdentity(identity);
+        this.store = replacement;
     }
 
     java.util.Optional<CheckpointPublisher.Published> current() throws IOException {
