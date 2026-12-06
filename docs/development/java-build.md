@@ -11,7 +11,7 @@ Run `mvn clean verify` at the repository root with JDK 25 and Maven 3.9 or later
 | Protobuf Maven Plugin and OS Maven Plugin | 0.6.1 and 1.7.1 | Integrate code generation and select native code generators automatically. |
 | JUnit Jupiter | 6.0.3 | Exercise the generated bindings. |
 
-The gRPC generator omits the legacy `javax.annotation.Generated` annotation so the module needs no annotation API dependency. These versions establish a working code-generation and Java compile combination on the verified platform. The [reference design](../architecture/m1-design-gate.md) calls for Apache Ratis 3.2.1 and RocksDB JNI 9.10.0 as the initial integration specimens. Their runtime dependencies belong in the implementation module when it is added.
+The gRPC generator omits the legacy `javax.annotation.Generated` annotation so the module needs no annotation API dependency. These versions establish a working code-generation and Java compile combination on the verified platform. The [server reference profile](../features/point-reference.md) uses Apache Ratis 3.2.1 and RocksDB JNI 9.10.0.
 
 ## M1-01a verification
 
@@ -34,4 +34,4 @@ The tests check the binary representations below, byte preservation through gRPC
 
 The existing [JNI checkpoint probe](../../scripts/research/RocksDbCheckpointProbe.java) passed on macOS ARM64 with Java 25.0.2 and the unclassified RocksDB JNI 9.10.0 JAR. Its SHA-256 matched the M0 evidence (`d68a10df820c811020ca27a332718e823cf577086f2eda9512b5f8e77bd17525`). It reopened the live store with the newer value and the checkpoint with the earlier value. The [run command and platform notes](../research/2026-12-06-ratis-recovery-jni.md#java-25-and-rocksdb-jni) use the same JAR coordinate.
 
-The tests exercise generated code without running an RPC server. Linux code generation and JNI, request limits, typed errors, committed application and cluster recovery require later verification.
+The wire tests exercise generated code without running an RPC server. The [point integration test](../features/point-reference.md#verification) exercises RPC requests and committed application on three local voters. Linux code generation, Linux JNI and cluster recovery require later verification.

@@ -8,7 +8,7 @@
 - architecture/: current architecture and boundaries.
 - specifications/: precise behavioral contracts and invariants.
 - research/: dated evidence and alternatives; distinguish facts from inference.
-- features/: implemented behavior, usage and limitations.
+- [Point RPC reference profile](features/point-reference.md): implemented behavior, verification and limits.
 - benchmarks/: reproducible methodology, environment and measured results.
 - [Java build and point bindings](development/java-build.md): build commands, dependency versions, and wire and JNI evidence.
 

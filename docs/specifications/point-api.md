@@ -1,6 +1,6 @@
 # Point operations and mutation retries
 
-The [Protobuf schema](../../protocol/src/main/proto/hisardb/v1/point.proto) and [generated binding tests](../development/java-build.md) establish the v1 message shapes and binary presence rules. Execution and retry semantics below are proposed pending runtime verification. [ADR 0002](../adr/0002-ordered-keyspace-and-replication.md) and the [Ratis read and write trace](../research/2026-12-06-ratis-read-write.md) explain the consensus paths.
+The [Protobuf schema](../../protocol/src/main/proto/hisardb/v1/point.proto) and [generated binding tests](../development/java-build.md) establish the v1 message shapes and binary presence rules. The [point reference profile](../features/point-reference.md) records the execution and retry behavior exercised on a local fixed group. Cluster fault, recovery and SDK behavior require further verification. [ADR 0002](../adr/0002-ordered-keyspace-and-replication.md) and the [Ratis read and write trace](../research/2026-12-06-ratis-read-write.md) explain the consensus paths.
 
 ## Binary API
 

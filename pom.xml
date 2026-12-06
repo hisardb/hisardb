@@ -11,6 +11,7 @@
 
     <modules>
         <module>protocol</module>
+        <module>server</module>
     </modules>
 
     <properties>
@@ -19,6 +20,8 @@
         <protobuf.version>4.36.2</protobuf.version>
         <grpc.version>1.86.0</grpc.version>
         <junit.version>6.0.3</junit.version>
+        <ratis.version>3.2.1</ratis.version>
+        <rocksdb.version>9.10.0</rocksdb.version>
     </properties>
 
     <build>

@@ -1,0 +1,266 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import org.rocksdb.ColumnFamilyDescriptor;
+import org.rocksdb.ColumnFamilyHandle;
+import org.rocksdb.ColumnFamilyOptions;
+import org.rocksdb.DBOptions;
+import org.rocksdb.RocksDB;
+import org.rocksdb.RocksDBException;
+import org.rocksdb.WriteBatch;
+import org.rocksdb.WriteOptions;
+
+/**
+ * Owns one live RocksDB generation. Only the ordered Raft application path may advance it.
+ */
+final class RocksPointStore implements AutoCloseable {
+    private static final int FORMAT_VERSION = 1;
+    private static final int ID_BYTES = PointCommand.IDENTITY_BYTES;
+    private static final int FINGERPRINT_BYTES = 32;
+    private static final int MAX_OUTCOMES = 65_536;
+    private static final int MAX_PRUNED_PER_ATTEMPT = 256;
+    private static final long RETENTION_MILLIS = 60_000;
+    private static final long FUTURE_TOLERANCE_MILLIS = 5_000;
+    private static final long UNINITIALIZED_WATERMARK = -1;
+    private static final byte[] EMPTY = new byte[0];
+    private static final byte[] STATE_KEY = "point-state".getBytes(StandardCharsets.US_ASCII);
+
+    private final ByteString incarnation;
+    private final int outcomeBudget;
+    private final RocksDB db;
+    private final List<ColumnFamilyHandle> families;
+    private final ColumnFamilyHandle metadata;
+    private final ColumnFamilyHandle values;
+    private final ColumnFamilyHandle outcomes;
+    private final ColumnFamilyHandle expiry;
+    private final WriteOptions writes;
+    private State state = new State(-1, -1, UNINITIALIZED_WATERMARK, 0);
+    private IOException failure;
+    private boolean closed;
+
+    private record State(long term, long index, long watermark, int outcomeCount) {}
+
+    private record Applied(PointResult result, long watermark, int outcomeCount) {}
+
+    private RocksPointStore(ByteString incarnation, int outcomeBudget, RocksDB db,
+            List<ColumnFamilyHandle> families) {
+        this.incarnation = incarnation;
+        this.outcomeBudget = outcomeBudget;
+        this.db = db;
+        this.families = List.copyOf(families);
+        metadata = families.get(0);
+        values = families.get(1);
+        outcomes = families.get(2);
+        expiry = families.get(3);
+        writes = new WriteOptions().setSync(true).setDisableWAL(false);
+    }
+
+    /** Creates a new, exclusively owned directory for a verified fresh genesis. */
+    static RocksPointStore create(Path directory, ByteString incarnation) throws IOException {
+        return create(directory, incarnation, MAX_OUTCOMES);
+    }
+
+    static RocksPointStore create(Path directory, ByteString incarnation, int outcomeBudget) throws IOException {
+        if (incarnation == null || incarnation.size() != ID_BYTES
+                || outcomeBudget < 1 || outcomeBudget > MAX_OUTCOMES) {
+            throw new IllegalArgumentException("Invalid point store genesis configuration");
+        }
+        Files.createDirectory(directory);
+        RocksDB.loadLibrary();
+        var handles = new ArrayList<ColumnFamilyHandle>();
+        RocksDB opened = null;
+        try (var options = new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true);
+                var familyOptions = new ColumnFamilyOptions()) {
+            var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
+                    new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), familyOptions),
+                    new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),
+                    new ColumnFamilyDescriptor("expiry".getBytes(StandardCharsets.US_ASCII), familyOptions));
+            opened = RocksDB.open(options, directory.toString(), descriptors, handles);
+            return new RocksPointStore(incarnation, outcomeBudget, opened, handles);
+        } catch (RocksDBException | RuntimeException e) {
+            handles.forEach(ColumnFamilyHandle::close);
+            if (opened != null) {
+                opened.close();
+            }
+            throw new IOException("Could not create point store", e);
+        }
+    }
+
+    synchronized PointResult apply(long term, long index, PointCommand command) throws IOException {
+        ensureNext(term, index);
+        try (var batch = new WriteBatch()) {
+            var application = switch (command) {
+                case PointCommand.Bootstrap bootstrap -> bootstrap(bootstrap);
+                case PointCommand.Get get -> {
+                    requireBootstrap();
+                    byte[] value = db.get(values, get.key().toByteArray());
+                    PointResult result = value == null
+                            ? PointResult.Missing.KEY
+                            : new PointResult.Found(ByteString.copyFrom(value));
+                    yield new Applied(result, state.watermark(), state.outcomeCount());
+                }
+                case PointCommand.Mutation mutation -> applyMutation(batch, mutation);
+            };
+            persist(batch, new State(term, index, application.watermark(), application.outcomeCount()));
+            return application.result();
+        } catch (RocksDBException | IOException | RuntimeException e) {
+            throw fence("Point application failed at index " + index, e);
+        }
+    }
+
+    /** Records a committed Raft configuration or metadata entry. */
+    synchronized void advance(long term, long index) throws IOException {
+        ensureNext(term, index);
+        try (var batch = new WriteBatch()) {
+            persist(batch, new State(term, index, state.watermark(), state.outcomeCount()));
+        } catch (RocksDBException | RuntimeException e) {
+            throw fence("Point progress failed at index " + index, e);
+        }
+    }
+
+    synchronized void ensureHealthy() throws IOException {
+        if (closed) {
+            throw new IOException("Point store is closed");
+        }
+        if (failure != null) {
+            throw new IOException("Point store is fenced", failure);
+        }
+    }
+
+    private void ensureNext(long term, long index) throws IOException {
+        ensureHealthy();
+        if (index < 0 || index != state.index() + 1 || term < 0 || term < state.term()) {
+            throw fence("Noncontiguous point application at term " + term + ", index " + index, null);
+        }
+    }
+
+    private IOException fence(String message, Exception cause) {
+        failure = new IOException(message, cause);
+        return failure;
+    }
+
+    private Applied bootstrap(PointCommand.Bootstrap bootstrap) throws IOException {
+        if (!incarnation.equals(bootstrap.incarnation())) {
+            throw new IOException("Committed bootstrap has a different cluster incarnation");
+        }
+        long watermark = state.watermark() == UNINITIALIZED_WATERMARK
+                ? bootstrap.sampleMillis()
+                : state.watermark();
+        return new Applied(PointResult.Ack.OK, watermark, state.outcomeCount());
+    }
+
+    private void requireBootstrap() throws IOException {
+        if (state.watermark() == UNINITIALIZED_WATERMARK) {
+            throw new IOException("Point application requires a committed bootstrap");
+        }
+    }
+
+    private Applied applyMutation(WriteBatch batch, PointCommand.Mutation mutation)
+            throws RocksDBException, IOException {
+        requireBootstrap();
+        if (!incarnation.equals(mutation.incarnation())) {
+            return new Applied(PointResult.Rejected.MUTATION_INCARNATION_MISMATCH,
+                    state.watermark(), state.outcomeCount());
+        }
+        long watermark = Math.max(state.watermark(), mutation.sampleMillis());
+        int outcomeCount = pruneExpired(batch, watermark);
+        long expiration = mutation.timestampMillis() + RETENTION_MILLIS;
+        if (expiration <= watermark) {
+            return new Applied(PointResult.Rejected.MUTATION_EXPIRED, watermark, outcomeCount);
+        }
+        if (mutation.timestampMillis() > watermark + FUTURE_TOLERANCE_MILLIS) {
+            return new Applied(PointResult.Rejected.MUTATION_TIMESTAMP_AHEAD, watermark, outcomeCount);
+        }
+
+        // The incarnation is fixed for this store. The final 16 bytes unambiguously delimit the ID.
+        byte[] identity = mutation.key().concat(mutation.mutationId()).toByteArray();
+        byte[] retained = db.get(outcomes, identity);
+        if (retained != null) {
+            validateFingerprint(retained);
+            PointResult result = Arrays.equals(retained, mutation.fingerprint().toByteArray())
+                    ? PointResult.Ack.OK
+                    : PointResult.Rejected.MUTATION_ID_CONFLICT;
+            return new Applied(result, watermark, outcomeCount);
+        }
+        if (outcomeCount == outcomeBudget) {
+            return new Applied(PointResult.Rejected.RETRY_CAPACITY_EXHAUSTED, watermark, outcomeCount);
+        }
+
+        byte[] key = mutation.key().toByteArray();
+        switch (mutation) {
+            case PointCommand.Put put -> batch.put(values, key, put.value().toByteArray());
+            case PointCommand.Delete ignored -> batch.delete(values, key);
+        }
+        batch.put(outcomes, identity, mutation.fingerprint().toByteArray());
+        byte[] expiryKey = ByteBuffer.allocate(Long.BYTES + identity.length)
+                .putLong(expiration).put(identity).array();
+        batch.put(expiry, expiryKey, EMPTY);
+        return new Applied(PointResult.Ack.OK, watermark, outcomeCount + 1);
+    }
+
+    private int pruneExpired(WriteBatch batch, long watermark) throws RocksDBException, IOException {
+        int remaining = state.outcomeCount();
+        // RocksDB's default unsigned byte ordering gives (expiry, identity) order for these keys.
+        try (var iterator = db.newIterator(expiry)) {
+            iterator.seekToFirst();
+            for (int pruned = 0; pruned < MAX_PRUNED_PER_ATTEMPT && iterator.isValid(); pruned++) {
+                byte[] entry = iterator.key();
+                if (entry.length <= Long.BYTES + ID_BYTES
+                        || entry.length > Long.BYTES + ID_BYTES + PointCommand.MAX_KEY_BYTES) {
+                    throw new IOException("Malformed point expiry entry");
+                }
+                var encoded = ByteBuffer.wrap(entry);
+                long expiration = encoded.getLong();
+                long timestamp = encoded.getLong(entry.length - ID_BYTES) >>> 16;
+                if (expiration != timestamp + RETENTION_MILLIS || remaining == 0) {
+                    throw new IOException("Inconsistent point expiry entry");
+                }
+                if (expiration > watermark) {
+                    break;
+                }
+                byte[] identity = Arrays.copyOfRange(entry, Long.BYTES, entry.length);
+                validateFingerprint(db.get(outcomes, identity));
+                batch.delete(outcomes, identity);
+                batch.delete(expiry, entry);
+                remaining--;
+                iterator.next();
+            }
+            iterator.status();
+        }
+        return remaining;
+    }
+
+    private static void validateFingerprint(byte[] fingerprint) throws IOException {
+        if (fingerprint == null || fingerprint.length != FINGERPRINT_BYTES) {
+            throw new IOException("Invalid point outcome fingerprint");
+        }
+    }
+
+    private void persist(WriteBatch batch, State next) throws RocksDBException {
+        byte[] encoded = ByteBuffer.allocate(2 * Integer.BYTES + 3 * Long.BYTES + ID_BYTES)
+                .putInt(FORMAT_VERSION).put(incarnation.toByteArray())
+                .putLong(next.term()).putLong(next.index()).putLong(next.watermark())
+                .putInt(next.outcomeCount()).array();
+        batch.put(metadata, STATE_KEY, encoded);
+        db.write(writes, batch);
+        state = next;
+    }
+
+    @Override
+    public synchronized void close() {
+        if (!closed) {
+            closed = true;
+            writes.close();
+            families.forEach(ColumnFamilyHandle::close);
+            db.close();
+        }
+    }
+}
