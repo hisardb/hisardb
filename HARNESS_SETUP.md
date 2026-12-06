@@ -2,7 +2,7 @@
 
 Copy this directory's contents (including hidden directories) into a clean HisarDB repository. Start a new Codex session at repository root. The project uses AGENTS.md and .agents/skills; no mandatory runtime override or fixed custom agent roster is imposed. Use built-in subagents if available, with focused briefs from AGENTS.md. The three-concurrent-agent guideline is a policy, not an enforced configuration. Check your installed Codex version and permissions before adding runtime config.
 
-For Claude Code, CLAUDE.md imports the shared instructions. If skills are not discovered natively, run `python3 scripts/sync-claude-skills.py` from any location; it copies shared skills without deleting unrelated files. Re-run after changes. No Claude-specific agents or runtime settings are required initially. Verify discovery with your installed client.
+For Claude Code, CLAUDE.md imports the shared instructions and `.claude/skills` is a symlink to `.agents/skills`, so both tools read one skill source; keep the symlink intact when copying the harness. `.claude/settings.json` carries the shared permission rules and disables auto memory; personal overrides belong in the ignored `.claude/settings.local.json`. No Claude-specific agents are required. Verify discovery with your installed client.
 
 Suggested first prompt (Turkish):
 
