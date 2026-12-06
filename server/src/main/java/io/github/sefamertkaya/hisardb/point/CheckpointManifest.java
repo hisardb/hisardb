@@ -20,6 +20,8 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
     static final String BYTEWISE_COMPARATOR = "bytewise-unsigned";
     static final int MAX_FILES = 4_096;
     static final int DIGEST_BYTES = 32;
+    /** Upper bound on the summed file lengths of any manifest, so reservations cannot overflow. */
+    static final long MAX_TOTAL_BYTES = 1L << 40;
 
     private static final int MAGIC = 0x48534350;
     private static final int VERSION = 1;
@@ -51,10 +53,19 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
 
     CheckpointManifest {
         if (identity == null || comparator == null || files == null || term < 0 || index < 0
-                || files.isEmpty() || files.size() > MAX_FILES) {
+                || stateFormat < 0 || commandVersion < 0
+                || files.isEmpty() || files.size() > MAX_FILES
+                || comparator.length() > MAX_COMPARATOR_BYTES || !comparator.chars().allMatch(c -> c > 0x20 && c < 0x7f)) {
             throw new IllegalArgumentException("Invalid checkpoint manifest");
         }
         files = List.copyOf(files);
+        long total = 0;
+        for (FileEntry file : files) {
+            if (file.length() > MAX_TOTAL_BYTES - total) {
+                throw new IllegalArgumentException("Checkpoint exceeds the maximum total size");
+            }
+            total += file.length();
+        }
         for (int i = 1; i < files.size(); i++) {
             // Strictly ascending names give one canonical encoding and rule out duplicates.
             if (files.get(i - 1).name().compareTo(files.get(i).name()) >= 0) {
@@ -66,6 +77,10 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
     static CheckpointManifest current(Identity identity, long term, long index, List<FileEntry> files) {
         return new CheckpointManifest(identity, RocksPointStore.FORMAT_VERSION, PointCommandCodec.VERSION,
                 BYTEWISE_COMPARATOR, term, index, files);
+    }
+
+    long totalBytes() {
+        return files.stream().mapToLong(FileEntry::length).sum();
     }
 
     byte[] encode() {

@@ -36,6 +36,7 @@ final class RocksPointStore implements AutoCloseable {
     private static final byte[] STATE_KEY = "point-state".getBytes(StandardCharsets.US_ASCII);
     private static final BeforeWrite NO_GATE = (term, index, command) -> {};
 
+    private final Path directory;
     private final ByteString incarnation;
     private final int outcomeBudget;
     private final RocksDB db;
@@ -59,8 +60,9 @@ final class RocksPointStore implements AutoCloseable {
         void beforeWrite(long term, long index, PointCommand command) throws IOException;
     }
 
-    private RocksPointStore(ByteString incarnation, int outcomeBudget, RocksDB db,
+    private RocksPointStore(Path directory, ByteString incarnation, int outcomeBudget, RocksDB db,
             List<ColumnFamilyHandle> families, BeforeWrite beforeWrite) {
+        this.directory = directory;
         this.incarnation = incarnation;
         this.outcomeBudget = outcomeBudget;
         this.db = db;
@@ -104,7 +106,7 @@ final class RocksPointStore implements AutoCloseable {
                     new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),
                     new ColumnFamilyDescriptor("expiry".getBytes(StandardCharsets.US_ASCII), familyOptions));
             opened = RocksDB.open(options, directory.toString(), descriptors, handles);
-            return new RocksPointStore(incarnation, outcomeBudget, opened, handles, beforeWrite);
+            return new RocksPointStore(directory, incarnation, outcomeBudget, opened, handles, beforeWrite);
         } catch (RocksDBException | RuntimeException e) {
             handles.forEach(ColumnFamilyHandle::close);
             if (opened != null) {
@@ -144,13 +146,19 @@ final class RocksPointStore implements AutoCloseable {
      * application while the checkpoint is created, so its embedded marker equals the returned position. A failed attempt
      * leaves the live store unchanged and serving.
      */
-    synchronized PointRecoveryWitness.Position checkpointTo(Path directory) throws IOException {
+    synchronized PointRecoveryWitness.Position checkpointTo(Path checkpointDirectory) throws IOException {
         ensureHealthy();
         if (state.index() < 0) {
             throw new IOException("No applied prefix is available to checkpoint");
         }
+        // RocksDB hard-links immutable files only within one filesystem. Otherwise it copies the whole database while
+        // the monitor blocks ordered application, and the caller's size limit could apply only after that copy.
+        Path target = checkpointDirectory.toAbsolutePath().getParent();
+        if (target == null || !Files.getFileStore(directory).equals(Files.getFileStore(target))) {
+            throw new IOException("A checkpoint must be staged on the live store's filesystem");
+        }
         try (var checkpoint = Checkpoint.create(db)) {
-            checkpoint.createCheckpoint(directory.toString());
+            checkpoint.createCheckpoint(checkpointDirectory.toString());
         } catch (RocksDBException | RuntimeException e) {
             throw new IOException("Could not create a point checkpoint", e);
         }

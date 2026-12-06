@@ -24,7 +24,6 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 /**
  * Builds and validates an unpublished checkpoint stage. A stage is a directory holding the RocksDB checkpoint and a
@@ -79,7 +78,7 @@ final class CheckpointStage {
             }
             force(stage);
             force(stagingRoot);
-            Staged verified = verify(stage, identity);
+            Staged verified = verify(stage, identity, maxBytes);
             if (!verified.manifest().equals(manifest)) {
                 throw new IOException("Staged checkpoint differs from the captured manifest");
             }
@@ -96,9 +95,11 @@ final class CheckpointStage {
 
     /**
      * Validates a stage against the identity this node expects. It checks the manifest digest, formats, inventory and
-     * every file hash before opening the checkpoint, then requires the embedded marker to equal the manifest position.
+     * every file hash before opening the checkpoint, then requires the embedded marker to equal the manifest position
+     * and re-hashes the files to show that opening them changed nothing. The manifest's total size and the hashed bytes
+     * are bounded by {@code maxBytes}. The result describes the stage only at the time of verification.
      */
-    static Staged verify(Path stage, Identity expected) throws IOException {
+    static Staged verify(Path stage, Identity expected, long maxBytes) throws IOException {
         requireDirectory(stage);
         Set<String> entries = names(stage);
         if (!entries.equals(Set.of(DATA, MANIFEST))) {
@@ -118,9 +119,12 @@ final class CheckpointStage {
                 || !CheckpointManifest.BYTEWISE_COMPARATOR.equals(manifest.comparator())) {
             throw new IOException("Unsupported checkpoint state format, command version or comparator");
         }
+        if (manifest.totalBytes() > maxBytes) {
+            throw new IOException("Checkpoint manifest exceeds the size limit");
+        }
         Path data = stage.resolve(DATA);
         requireDirectory(data);
-        List<FileEntry> actual = inventory(data, Long.MAX_VALUE);
+        List<FileEntry> actual = inventory(data, maxBytes);
         if (!actual.equals(manifest.files())) {
             throw new IOException("Checkpoint files differ from the manifest inventory");
         }
@@ -128,7 +132,7 @@ final class CheckpointStage {
         if (position.term() != manifest.term() || position.index() != manifest.index()) {
             throw new IOException("Manifest position disagrees with the embedded point-state marker");
         }
-        if (!inventoryShape(data).equals(shape(manifest.files()))) {
+        if (!inventory(data, maxBytes).equals(manifest.files())) {
             throw new IOException("Opening the checkpoint changed its files");
         }
         return new Staged(stage, manifest);
@@ -178,19 +182,6 @@ final class CheckpointStage {
             throw new IOException("Checkpoint contains no files");
         }
         return files;
-    }
-
-    private static Set<String> inventoryShape(Path data) throws IOException {
-        var shape = new java.util.TreeSet<String>();
-        for (String name : names(data)) {
-            shape.add(name + ":" + Files.size(data.resolve(name)));
-        }
-        return shape;
-    }
-
-    private static Set<String> shape(List<FileEntry> files) {
-        return files.stream().map(file -> file.name() + ":" + file.length())
-                .collect(Collectors.toCollection(java.util.TreeSet::new));
     }
 
     private static Set<String> names(Path directory) throws IOException {

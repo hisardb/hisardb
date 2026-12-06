@@ -170,7 +170,8 @@ final class PointRecoveryWitness {
         return value.getBytes(StandardCharsets.US_ASCII);
     }
 
-    // The JNI read-only open otherwise creates or rotates RocksDB's diagnostic LOG.
+    // Defensive: keeps native diagnostics out of the directory. A reviewer could not reproduce LOG creation by a
+    // read-only open on RocksDB 9.10.0 on macOS, so this is not known to be required.
     private static final class SilentLogger extends Logger {
         SilentLogger() {
             super(InfoLogLevel.ERROR_LEVEL);
