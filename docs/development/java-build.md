@@ -1,0 +1,37 @@
+# Java build and point bindings
+
+Run `mvn clean verify` at the repository root with JDK 25 and Maven 3.9 or later. Maven generates the Java messages and gRPC stubs from [point.proto](../../protocol/src/main/proto/hisardb/v1/point.proto) and packages them in `protocol/target/hisardb-protocol-0.1.0-SNAPSHOT.jar`. The protocol module is independent of the server, consensus and storage. Build-time executables are selected for the build host. The official gRPC Java compiler executable for Linux uses glibc. [gRPC Java build guidance](https://github.com/grpc/grpc-java/tree/v1.86.0#generated-code)
+
+## Initial build versions
+
+| Component | Version | Use |
+| --- | --- | --- |
+| Protobuf | 4.36.2 | Match the Java runtime to `protoc`. |
+| gRPC Java | 1.86.0 | Match the Java stub and marshaller libraries to `protoc-gen-grpc-java`. |
+| Protobuf Maven Plugin and OS Maven Plugin | 0.6.1 and 1.7.1 | Integrate code generation and select native code generators automatically. |
+| JUnit Jupiter | 6.0.3 | Exercise the generated bindings. |
+
+The gRPC generator omits the legacy `javax.annotation.Generated` annotation so the module needs no annotation API dependency. These versions establish a working code-generation and Java compile combination on the verified platform. The [reference design](../architecture/m1-design-gate.md) calls for Apache Ratis 3.2.1 and RocksDB JNI 9.10.0 as the initial integration specimens. Their runtime dependencies belong in the implementation module when it is added.
+
+## M1-01a verification
+
+On December 6, 2026, Maven 3.9.12 and Java 25.0.2 on macOS ARM64 generated and compiled all bindings. A clean build with strict repository checksum checking and an empty local dependency cache passed all six [wire tests](../../protocol/src/test/java/io/github/sefamertkaya/hisardb/v1/PointWireTest.java).
+
+```sh
+m1_maven_repo=$(mktemp -d)
+mvn -B -ntp -C "-Dmaven.repo.local=$m1_maven_repo" clean verify
+```
+
+The tests check the binary representations below, byte preservation through gRPC marshallers, handling of an unrecognized Get result field, and the three unary method descriptors in `hisardb.v1.PointService`. The Put vectors show field presence with mutation identity omitted. Apply the full [point contract](../specifications/point-api.md) when implementing request validation.
+
+| Message | Serialized hex | Decoded observation |
+| --- | --- | --- |
+| PutRequest with key `00ff` | `0a0200ff` | `hasValue()` is false. |
+| PutRequest with key `00ff` and empty value | `0a0200ff1200` | `hasValue()` is true. |
+| GetResponse with empty value | `0a00` | `VALUE` carries zero bytes. |
+| GetResponse with missing marker | `1200` | `MISSING` identifies an absent key. |
+| Default GetResponse | Zero bytes | `RESULT_NOT_SET` requires a client protocol error. |
+
+The existing [JNI checkpoint probe](../../scripts/research/RocksDbCheckpointProbe.java) passed on macOS ARM64 with Java 25.0.2 and the unclassified RocksDB JNI 9.10.0 JAR. Its SHA-256 matched the M0 evidence (`d68a10df820c811020ca27a332718e823cf577086f2eda9512b5f8e77bd17525`). It reopened the live store with the newer value and the checkpoint with the earlier value. The [run command and platform notes](../research/2026-12-06-ratis-recovery-jni.md#java-25-and-rocksdb-jni) use the same JAR coordinate.
+
+The tests exercise generated code without running an RPC server. Linux code generation and JNI, request limits, typed errors, committed application and cluster recovery require later verification.

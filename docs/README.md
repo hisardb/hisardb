@@ -10,6 +10,6 @@
 - research/: dated evidence and alternatives; distinguish facts from inference.
 - features/: implemented behavior, usage and limitations.
 - benchmarks/: reproducible methodology, environment and measured results.
-- development/: technical debt and operational engineering notes.
+- [Java build and point bindings](development/java-build.md): build commands, dependency versions, and wire and JNI evidence.
 
 Create documents as needed; do not preload every file. A proposal is not an implementation. Keep historical materials outside authoritative context or label them explicitly. Resolve conflicts against verified source/tests and accepted decisions; surface mismatches.

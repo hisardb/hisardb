@@ -1,10 +1,10 @@
 # Point operations and mutation retries
 
-**Status** Proposed for M1 design review. This document describes intended behavior. [ADR 0002](../adr/0002-ordered-keyspace-and-replication.md) and the [Ratis read and write trace](../research/2026-12-06-ratis-read-write.md) explain the consensus paths.
+The [Protobuf schema](../../protocol/src/main/proto/hisardb/v1/point.proto) and [generated binding tests](../development/java-build.md) establish the v1 message shapes and binary presence rules. Execution and retry semantics below are proposed pending runtime verification. [ADR 0002](../adr/0002-ordered-keyspace-and-replication.md) and the [Ratis read and write trace](../research/2026-12-06-ratis-read-write.md) explain the consensus paths.
 
 ## Binary API
 
-Use unary gRPC operations with Protobuf messages. The field names below describe the contract. Assign field numbers and generate clients during M1.
+The `hisardb.v1.PointService` schema defines three unary gRPC operations. The schema assigns the field numbers and generates Java messages and stubs at build time.
 
 | RPC | Request fields | Successful response | When the operation takes effect |
 | --- | --- | --- | --- |

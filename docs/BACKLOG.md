@@ -2,7 +2,7 @@
 
 Task IDs are stable. The first column identifies the milestone. **Done** requires the evidence in the final column. **Ready** means prerequisites are met. **Active** means work is underway. **Waiting** means the named prerequisites are open. Update this file when a task changes, link evidence when closing it, and update [CURRENT_STATE.md](CURRENT_STATE.md) when the resumption point changes.
 
-**Next task: M1-01a.** Bootstrap the Java 25/Maven build and define the point RPC schema. Exercise generated bindings and the JNI probe on the available development platform.
+**Next task: M1-01b.** Implement the committed point path using the v1 wire schema and a separate versioned command envelope.
 
 | ID | Work | Depends on | Status | Acceptance / evidence |
 | --- | --- | --- | --- | --- |
@@ -18,8 +18,8 @@ Task IDs are stable. The first column identifies the milestone. **Done** require
 | M0-06 | Detail routing and snapshot acquisition protocols | M0-02, M0-03 | Done | [Proposed routing and scan contract](specifications/routing-and-scans.md) defines manifest fencing, pagination and failure behavior, compares acquisition protocols and defines the M2 workload experiment. |
 | M0-07 | Review contracts and pass the M1 design gate | M0-04, M0-05, M0-06 | Done | [Reviewed design gate](architecture/m1-design-gate.md) maps invariants to failure checks, records resolved findings and specifies M1 and M2 exposure gates. |
 | M1-01 | Build single-group command path and wire contract (parent) | M1-01a, M1-01b | Waiting | Link the verified build, wire examples and committed point path evidence after both child tasks close. |
-| M1-01a | Bootstrap Java 25 Maven build and point RPC schema | M0-07 | Ready | Java 25 Maven build generates and compiles point bindings. Exercise empty-value presence and missing Get in generated messages. Record dependency versions and available JNI probe evidence. |
-| M1-01b | Implement committed point operations | M1-01a | Waiting | Implement ordered Ratis apply and atomic RocksDB state, fresh Get markers, deterministic retry checks and typed errors. Verify the point RPC round trip and fingerprint vector. Distributed fault verification stays in M1-02. |
+| M1-01a | Bootstrap Java 25 Maven build and point RPC schema | M0-07 | Done | [Build and JNI evidence](development/java-build.md) records the clean Java 25 build and six passing binding tests for exact binary payloads, omitted and present-empty Put values, and missing, empty and unset Get results. The RocksDB JNI 9.10.0 checkpoint probe passed on macOS ARM64. |
+| M1-01b | Implement committed point operations | M1-01a | Ready | Implement ordered Ratis apply and atomic RocksDB state, fresh Get markers, deterministic retry checks and typed errors. Verify the point RPC round trip and fingerprint vector. Distributed fault verification stays in M1-02. |
 | M1-02 | Prove point semantics and durable recovery | M1-01, M0-05 | Waiting | Run three nodes. Check point histories under leader isolation, lag, lost replies, duplicate IDs and quorum loss. Run the [crash matrix](specifications/durable-recovery.md#crash-matrix-for-m1), including callback publication and term changes during a forced follower install. Verify logical contents, durable markers and dedup state after replay. |
 | M1-03 | Verify one-group scans and publish usage | M1-02, M0-06 | Waiting | Property-check ordering and bounds. Retry pages amid concurrent mutations, expire handles and restart the serving node. Check resource release, document verified operations and SDK examples. |
 | M2-01 | Implement selected placement and routing | M1-03, M0-06 | Waiting | Record placement decision. Run at least two independently replicated groups. Reject gaps, overlaps and stale owners. A bad route cannot commit the mutation on the wrong group. Test unaffected-group point traffic during a peer-group outage. |

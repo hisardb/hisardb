@@ -1,6 +1,6 @@
 # Current state
 
-**December 6, 2026 · M0 research and architecture planning.** The repository contains a planning harness. M0 planning is complete. No database implementation, dependency lock, public API schema, passing cluster tests or measured cluster performance is established.
+**December 6, 2026 · M1 build and wire contract.** M0 planning and M1-01a are complete. The Java 25 Maven build generates v1 point messages and unary gRPC stubs. The serving path and cluster verification are pending.
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -14,10 +14,12 @@
 
 **M0-06 complete.** The [routing and scan draft](specifications/routing-and-scans.md) defines fixed ownership validation, bounded pinned views and a fresh quorum check for continuations in the reference profile. It proposes double collect for the first M2 experiment. Cross-group exposure depends on safety and workload results.
 
-**M0-07 complete.** The [M1 design gate](architecture/m1-design-gate.md) records the disposition of the recovery, retry and scan review and maps each invariant to runtime checks. M1 may start. Follower installation, scan exposure and production claims require runtime evidence.
+**M0-07 complete.** The [M1 design gate](architecture/m1-design-gate.md) records the disposition of the recovery, retry and scan review and maps each invariant to runtime checks. Follower installation, scan exposure and production claims require runtime evidence.
 
-**Resume at M1-01a** in the [backlog](BACKLOG.md). Bootstrap Maven on Java 25, define the point Protobuf messages, and verify generated bindings for present empty values and missing results. Record the chosen dependency versions and the available JNI checks. M1-01b then implements the committed point path.
+**M1-01a complete.** The [build evidence](development/java-build.md) records dependency pins, a clean build and six passing tests for the [v1 point schema](../protocol/src/main/proto/hisardb/v1/point.proto). The RocksDB JNI 9.10.0 checkpoint probe passed on macOS ARM64. Linux checks remain pending.
 
-**Open decisions.** Placement, cursor lifetime, retry parameters, version pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
+**Resume at M1-01b** in the [backlog](BACKLOG.md). Define the separate versioned command envelope for Put, Delete and the Get marker against the [point contract](specifications/point-api.md). Use a single Ratis group and atomic RocksDB apply to verify the point RPC round trip and fingerprint vector. Distributed fault checks remain in M1-02.
+
+**Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
 **Workflow availability.** All six project skills are available in `.agents/skills/`. For a fresh checkout, follow [harness setup](../HARNESS_SETUP.md) including hidden directories.

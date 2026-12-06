@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package hisardb.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "PointProto";
+option java_package = "io.github.sefamertkaya.hisardb.v1";
+
+// Point operations over a binary keyspace.
+service PointService {
+  rpc Put(PutRequest) returns (PutResponse);
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+}
+
+message PutRequest {
+  bytes key = 1;
+  // The caller must set value. A present zero-length value is valid.
+  optional bytes value = 2;
+  // The cluster's 16-byte incarnation.
+  bytes cluster_incarnation = 3;
+  // A 16-byte UUIDv7 in network byte order, reused for retries.
+  bytes mutation_id = 4;
+}
+
+message PutResponse {}
+
+message GetRequest {
+  bytes key = 1;
+}
+
+message GetResponse {
+  message Missing {}
+
+  // A successful reply sets one arm. An unset result is a protocol error.
+  oneof result {
+    bytes value = 1;
+    Missing missing = 2;
+  }
+}
+
+message DeleteRequest {
+  bytes key = 1;
+  // The cluster's 16-byte incarnation.
+  bytes cluster_incarnation = 3;
+  // A 16-byte UUIDv7 in network byte order, reused for retries.
+  bytes mutation_id = 4;
+}
+
+// Acknowledges deletion, including when the key was already absent.
+message DeleteResponse {}
