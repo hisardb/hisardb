@@ -1,6 +1,6 @@
 # Current state
 
-**December 6, 2026 · M1 checkpoint publication.** The Java 25 reference profile serves point RPCs in a fixed group, rebuilds a voter from its retained log after process termination and can stage and locally publish a verified checkpoint. Restart from a base, follower snapshot installation and deployment verification are pending.
+**December 6, 2026 · M1 checkpoint publication.** The Java 25 reference profile serves point RPCs in a fixed group, rebuilds a voter from its retained log after process termination and can stage, locally publish and restore a verified checkpoint outside the node. Restart from a base in the node, follower snapshot installation and deployment verification are pending.
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -32,7 +32,9 @@
 
 **M1-02d2a complete.** A [GitHub Actions workflow](development/java-build.md#continuous-integration) runs `mvn -B -ntp clean verify` on Linux x86-64 for every push and pull request. Its successful runs show that the point, checkpoint staging and checkpoint publication tests pass on Linux. CI is advisory and supplements local verification. Power loss, other architectures and Kubernetes remain unverified.
 
-**Resume at M1-02d3** in the [backlog](BACKLOG.md). Rebuild a fresh RocksDB generation from the published checkpoint plus the committed suffix, never opening the image in place. Treat a missing pointer with existing images as a fenced state, and verify values, positions, watermark and retry outcomes against the reference log with and without a prefix purge. Follower installation remains in M1-02e.
+**M1-02d3a complete.** The [restore evidence](features/point-reference.md#checkpoint-restore) covers a fresh writable generation built from the verified published base by linking or copying the tables and copying everything else. Position, incarnation and retry occupancy are validated, and the restored store plus the committed suffix equals a store that applied the whole history. Nothing in the node uses it yet.
+
+**Resume at M1-02d3b** in the [backlog](BACKLOG.md). First research how Ratis 3.2.1 triggers `takeSnapshot` and purges, and record a decision if needed. Then publish a local checkpoint from the node, select the base at restart, replay only the committed suffix and keep a purge behind durable publication. Build the generation under a temporary name or clean partial ones, and cover real process termination, a missing suffix, unreferenced images and the fresh-incarnation restore fence. Follower installation remains in M1-02e.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

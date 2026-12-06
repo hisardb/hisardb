@@ -152,3 +152,31 @@ Limits of this evidence:
 mvn -pl server -am -Dtest=CheckpointPublisherTest -Dsurefire.failIfNoSpecifiedTests=false test
 ```
 
+
+## Checkpoint restore
+
+M1-02d3a adds `CheckpointRestore`, which builds a fresh writable point-store generation from the published base. It is internal and not yet connected to the node, and nothing purges the Raft log on its strength.
+
+`CheckpointRestore.restore` pins the published image, verifies it again with `CheckpointStage.verify` (publication proves the image only at the moment it was published) and passes its term and index to `RocksPointStore.restore`. That method requires the target directory not to exist, then builds the generation without opening the image in place. `.sst` files are hard-linked, with a copy when linking fails (any `IOException` or unsupported operation from the link, including a permission refusal, silently selects the copy). Every other file is copied, because RocksDB rewrites MANIFEST, CURRENT and the log on a writable open. It forces each file, the generation directory and its parent before opening RocksDB with `createIfMissing=false`, paranoid checks and absolute-consistency WAL recovery, as in the recovery witness. It then validates the persisted state before the store accepts any entry:
+
+- the point-state format, the incarnation, a positive term, and a watermark and counter within their bounds;
+- a term and index equal to the manifest position;
+- an occupancy counter equal to the number of stored retry outcomes and of expiry entries.
+
+Any failure closes the native handles and removes the generation, and an existing target is never touched. The restored store expects the committed entry at `index + 1`. A gap fences it like any other store.
+
+The tests (`CheckpointRestoreTest`) cover:
+
+- Replay equivalence. A restored base at index 30 plus the committed suffix to index 60 yields the same result for each entry as a store that applied the whole history. After closing both, every column family has identical contents, including retained retry fingerprints. The history has overwrites, deletes, reads, metadata-only entries, retries of retained and expired mutations, a term change and a clock that moves past the retention window.
+- Table files of the generation share an inode with the image. After open, the suffix writes, a flush and a full compaction of every family (which unlinks the obsolete linked tables), the image has identical file hashes, sizes and modification times and still verifies. A later publication prunes it once the restore pin is gone.
+- With an injected linker that always fails, every table is copied (own inode) and the replayed state still equals the reference.
+- Rejection, with the generation removed, of a wrong term, index or incarnation, and of an occupancy counter that is too high, too low or disagrees with only one of the outcome and expiry families. A state marker that is absent or a source directory that does not exist also fails.
+- A non-contiguous suffix fences the restored store. An existing target keeps its content. No published base, a different voter digest, and a flipped bit inside a table file all refuse to restore.
+
+```sh
+mvn -pl server -am -Dtest=CheckpointRestoreTest -Dsurefire.failIfNoSpecifiedTests=false test
+```
+
+On December 6, 2026, `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol and 60 server unit tests, six of them in `CheckpointRestoreTest`, and nine integration tests. One independent read-only review found no violation of the stated invariants. Its findings on test strength, the unexercised link fallback, the order of library loading and directory creation, cleanup exception safety and WAL recovery settings are fixed. Three deliberate breakages each made a test fail: dropping the position check, the occupancy check, and the verification of the base before the copy.
+
+Limits of this evidence: The occupancy check compares counts only and does not map each expiry entry to an outcome, because the manifest hash already covers the files. The generation is built under its final name, so a crash during the copy leaves a partial directory that recovery would reject rather than ignore. M1-02d3b must build in a temporary name and rename, or clean such leftovers explicitly. No disk space is reserved before the copy. Power-loss durability and Linux behavior of the link, copy and sync calls are not tested beyond the CI run. No test observes native handle leaks.

@@ -92,11 +92,18 @@ final class CheckpointPublisher implements AutoCloseable {
 
     /** Keeps one image in place, for example while it is transferred. */
     final class Pin implements AutoCloseable {
+        private final Published published;
         private final String image;
         private boolean released;
 
-        private Pin(String image) {
-            this.image = image;
+        private Pin(Published published) {
+            this.published = published;
+            this.image = published.imageName();
+        }
+
+        /** The published base this pin keeps in place. */
+        Published published() {
+            return published;
         }
 
         @Override
@@ -222,7 +229,7 @@ final class CheckpointPublisher implements AutoCloseable {
             throw new IOException("No published checkpoint to pin");
         }
         pins.merge(current.imageName(), 1, Integer::sum);
-        return new Pin(current.imageName());
+        return new Pin(current);
     }
 
     /**

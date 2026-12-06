@@ -6,6 +6,8 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -17,6 +19,7 @@ import org.rocksdb.ColumnFamilyOptions;
 import org.rocksdb.DBOptions;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
+import org.rocksdb.WALRecoveryMode;
 import org.rocksdb.WriteBatch;
 import org.rocksdb.WriteOptions;
 
@@ -113,6 +116,169 @@ final class RocksPointStore implements AutoCloseable {
                 opened.close();
             }
             throw new IOException("Could not create point store", e);
+        }
+    }
+
+    /**
+     * Builds a fresh writable generation in {@code directory} from the files of a verified checkpoint and opens it. The
+     * checkpoint is never opened in place. Immutable SST files are hard-linked when the filesystem allows it and copied
+     * otherwise. Every other file is copied, because RocksDB rewrites them on open. The persisted state must carry the
+     * expected position and incarnation and an occupancy counter that matches the stored retry outcomes. On any failure
+     * the partial generation is removed. The caller applies the committed suffix from {@code expectedIndex + 1}.
+     */
+    static RocksPointStore restore(Path directory, Path checkpointData, ByteString incarnation, long expectedTerm,
+            long expectedIndex, BeforeWrite beforeWrite) throws IOException {
+        return restore(directory, checkpointData, incarnation, expectedTerm, expectedIndex, beforeWrite,
+                Files::createLink);
+    }
+
+    /** Creates a hard link for a table file. A failure makes the restore copy that file instead. */
+    @FunctionalInterface
+    interface FileLinker {
+        void link(Path link, Path existing) throws IOException;
+    }
+
+    static RocksPointStore restore(Path directory, Path checkpointData, ByteString incarnation, long expectedTerm,
+            long expectedIndex, BeforeWrite beforeWrite, FileLinker linker) throws IOException {
+        Objects.requireNonNull(beforeWrite, "beforeWrite");
+        Objects.requireNonNull(linker, "linker");
+        if (incarnation == null || incarnation.size() != ID_BYTES || expectedTerm < 0 || expectedIndex < 0) {
+            throw new IllegalArgumentException("Invalid point store restore configuration");
+        }
+        RocksDB.loadLibrary();
+        Files.createDirectory(directory);
+        var handles = new ArrayList<ColumnFamilyHandle>();
+        RocksDB opened = null;
+        try {
+            materialize(checkpointData, directory, linker);
+            try (var options = new DBOptions().setCreateIfMissing(false).setCreateMissingColumnFamilies(false)
+                    .setParanoidChecks(true).setWalRecoveryMode(WALRecoveryMode.AbsoluteConsistency);
+                    var familyOptions = new ColumnFamilyOptions()) {
+                var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
+                        new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), familyOptions),
+                        new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),
+                        new ColumnFamilyDescriptor("expiry".getBytes(StandardCharsets.US_ASCII), familyOptions));
+                opened = RocksDB.open(options, directory.toString(), descriptors, handles);
+            }
+            State restored = readState(opened, handles.get(0), incarnation);
+            if (restored.term() != expectedTerm || restored.index() != expectedIndex) {
+                throw new IOException("The restored state is at term " + restored.term() + ", index "
+                        + restored.index() + " instead of the checkpoint position");
+            }
+            requireOccupancy(opened, handles, restored);
+            var store = new RocksPointStore(directory, incarnation, MAX_OUTCOMES, opened, handles, beforeWrite);
+            store.state = restored;
+            return store;
+        } catch (RocksDBException failure) {
+            abandonRestore(handles, opened, directory, failure);
+            throw new IOException("Could not restore the point store", failure);
+        } catch (IOException | RuntimeException | Error failure) {
+            abandonRestore(handles, opened, directory, failure);
+            throw failure;
+        }
+    }
+
+    private static void abandonRestore(List<ColumnFamilyHandle> handles, RocksDB opened, Path directory,
+            Throwable failure) {
+        for (ColumnFamilyHandle handle : handles) {
+            try {
+                handle.close();
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+        }
+        if (opened != null) {
+            try {
+                opened.close();
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+        }
+        try {
+            CheckpointStage.deleteTree(directory);
+        } catch (IOException | RuntimeException | Error cleanup) {
+            failure.addSuppressed(cleanup);
+        }
+    }
+
+    private static void materialize(Path source, Path target, FileLinker linker) throws IOException {
+        if (!Files.isDirectory(source, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("The checkpoint data directory is missing");
+        }
+        var copied = new ArrayList<Path>();
+        try (var entries = Files.newDirectoryStream(source)) {
+            for (Path file : entries) {
+                if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Unexpected entry in the checkpoint: " + file.getFileName());
+                }
+                Path destination = target.resolve(file.getFileName().toString());
+                if (file.getFileName().toString().endsWith(".sst")) {
+                    try {
+                        linker.link(destination, file);
+                    } catch (IOException | UnsupportedOperationException linkFailure) {
+                        Files.copy(file, destination);
+                    }
+                } else {
+                    Files.copy(file, destination);
+                }
+                copied.add(destination);
+            }
+        }
+        for (Path file : copied) {
+            force(file);
+        }
+        force(target);
+        force(target.getParent());
+    }
+
+    private static void force(Path path) throws IOException {
+        try (var channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            channel.force(true);
+        }
+    }
+
+    private static State readState(RocksDB db, ColumnFamilyHandle metadataFamily, ByteString incarnation)
+            throws RocksDBException, IOException {
+        byte[] marker = db.get(metadataFamily, STATE_KEY);
+        if (marker == null || marker.length != 2 * Integer.BYTES + 3 * Long.BYTES + ID_BYTES) {
+            throw new IOException("The checkpoint has no valid point-state marker");
+        }
+        ByteBuffer in = ByteBuffer.wrap(marker);
+        if (in.getInt() != FORMAT_VERSION) {
+            throw new IOException("Unsupported point-state format");
+        }
+        byte[] stored = new byte[ID_BYTES];
+        in.get(stored);
+        if (!incarnation.equals(ByteString.copyFrom(stored))) {
+            throw new IOException("The checkpoint belongs to a different incarnation");
+        }
+        long term = in.getLong();
+        long index = in.getLong();
+        long watermark = in.getLong();
+        int count = in.getInt();
+        if (term <= 0 || index < 0 || watermark < UNINITIALIZED_WATERMARK
+                || watermark > PointCommand.MAX_TIMESTAMP_MILLIS || count < 0 || count > MAX_OUTCOMES
+                || (watermark == UNINITIALIZED_WATERMARK && count != 0)) {
+            throw new IOException("Invalid fields in the point-state marker");
+        }
+        return new State(term, index, watermark, count);
+    }
+
+    private static void requireOccupancy(RocksDB db, List<ColumnFamilyHandle> families, State restored)
+            throws RocksDBException, IOException {
+        for (ColumnFamilyHandle family : List.of(families.get(2), families.get(3))) {
+            int entries = 0;
+            try (var iterator = db.newIterator(family)) {
+                for (iterator.seekToFirst(); iterator.isValid(); iterator.next()) {
+                    if (++entries > MAX_OUTCOMES) {
+                        break;
+                    }
+                }
+                iterator.status();
+            }
+            if (entries != restored.outcomeCount()) {
+                throw new IOException("The retry occupancy counter disagrees with the stored outcomes");
+            }
         }
     }
 

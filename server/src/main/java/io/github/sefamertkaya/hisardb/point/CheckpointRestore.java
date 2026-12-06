@@ -1,0 +1,28 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import io.github.sefamertkaya.hisardb.point.CheckpointManifest.Identity;
+import java.io.IOException;
+import java.nio.file.Path;
+
+/**
+ * Builds a writable point-store generation from the published checkpoint. The base stays pinned and is verified again
+ * before any file is read, because publication proves the image only at the moment it was published.
+ */
+final class CheckpointRestore {
+    private CheckpointRestore() {}
+
+    /**
+     * Restores a fresh generation into {@code generation}, which must not exist. The returned store sits at the
+     * checkpoint position and expects the committed entry at the next index. A voter with no published base cannot use
+     * this path.
+     */
+    static RocksPointStore restore(CheckpointPublisher publisher, Path generation, Identity identity, long maxBytes,
+            RocksPointStore.BeforeWrite beforeWrite) throws IOException {
+        try (var pin = publisher.pin()) {
+            CheckpointPublisher.Published base = pin.published();
+            CheckpointStage.verify(base.directory(), identity, maxBytes);
+            return RocksPointStore.restore(generation, base.data(), identity.incarnation(), base.term(), base.index(),
+                    beforeWrite);
+        }
+    }
+}
