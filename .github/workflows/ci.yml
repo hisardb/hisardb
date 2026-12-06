@@ -12,9 +12,11 @@ on:
 permissions:
   contents: read
 
+# A newer push cancels the older run of the same branch or pull request. Each commit on main has its own group,
+# because GitHub would otherwise drop a queued run and leave a commit without a result.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.sha) || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
@@ -49,9 +51,10 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-reports
+          name: test-reports-${{ github.run_attempt }}
           path: |
             **/target/surefire-reports/
             **/target/failsafe-reports/
+            **/hs_err_pid*.log
           if-no-files-found: warn
           retention-days: 14
