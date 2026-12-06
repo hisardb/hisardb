@@ -204,15 +204,18 @@ final class RatisPointNode implements AutoCloseable {
             TermIndex restoredBase = base.map(b -> TermIndex.valueOf(b.term(), b.index())).orElse(null);
             var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
                     checkpoints, restoredBase);
+            var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
+            boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, false);
             var parameters = new Parameters();
             GrpcConfigKeys.Server.setServicesCustomizer(parameters,
-                    (builder, services) -> builder.intercept(new PeerProtocolOnly(localId, allowPeerMessage)));
+                    (builder, services) -> builder.intercept(
+                            new PeerProtocolOnly(localId, allowPeerMessage, followerInstall)));
             started = RaftServer.newBuilder()
                     .setServerId(localId)
                     .setGroup(group)
                     .setStateMachineRegistry(id -> group.getGroupId().equals(id) ? machine : null)
                     .setOption(option)
-                    .setProperties(properties(log, loopbackPort(group.getPeer(localId)), tuning))
+                    .setProperties(raftProperties)
                     .setParameters(parameters)
                     .build();
             started.start();
@@ -238,6 +241,11 @@ final class RatisPointNode implements AutoCloseable {
                 CheckpointStage.deleteTree(stale);
             }
         }
+    }
+
+    /** Test hook: observe the follower installation callbacks. */
+    void observeInstall(RatisPointStateMachine.InstallObserver observer) {
+        stateMachine.observeInstall(observer);
     }
 
     /** The base the point store was restored from at start, if restart used one. */
@@ -361,6 +369,12 @@ final class RatisPointNode implements AutoCloseable {
         }
     }
 
+    /**
+     * Internal switch, read from the Ratis properties that a test tuning sets. It lets the leader's installation
+     * notification reach the follower. Off in every profile until M1-02e5 implements the install.
+     */
+    static final String FOLLOWER_INSTALL_KEY = "hisardb.point.follower.install";
+
     private static RaftProperties properties(Path log, int port, Consumer<RaftProperties> tuning) {
         var properties = new RaftProperties();
         RaftConfigKeys.Rpc.setType(properties, SupportedRpcType.GRPC);
@@ -429,15 +443,25 @@ final class RatisPointNode implements AutoCloseable {
         private final RaftPeerId localId;
         private final BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage;
 
-        private PeerProtocolOnly(RaftPeerId localId, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) {
+        private final Set<String> methods;
+
+        private PeerProtocolOnly(RaftPeerId localId, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage,
+                boolean followerInstall) {
             this.localId = localId;
             this.allowPeerMessage = allowPeerMessage;
+            if (followerInstall) {
+                var all = new java.util.HashSet<>(METHODS);
+                all.add(RaftServerProtocolServiceGrpc.getInstallSnapshotMethod().getFullMethodName());
+                this.methods = Set.copyOf(all);
+            } else {
+                this.methods = METHODS;
+            }
         }
 
         @Override
         public <Req, Resp> ServerCall.Listener<Req> interceptCall(ServerCall<Req, Resp> call,
                 Metadata headers, ServerCallHandler<Req, Resp> next) {
-            if (!METHODS.contains(call.getMethodDescriptor().getFullMethodName())) {
+            if (!methods.contains(call.getMethodDescriptor().getFullMethodName())) {
                 call.close(Status.UNIMPLEMENTED.withDescription("Only voting and log replication are enabled"),
                         new Metadata());
                 return new ServerCall.Listener<>() {};
@@ -480,6 +504,8 @@ final class RatisPointNode implements AutoCloseable {
                 case RequestVoteRequestProto vote -> vote.getServerRequest();
                 case StartLeaderElectionRequestProto election -> election.getServerRequest();
                 case AppendEntriesRequestProto append -> append.getServerRequest();
+                case org.apache.ratis.proto.RaftProtos.InstallSnapshotRequestProto install ->
+                        install.getServerRequest();
                 case null, default -> null;
             };
         }

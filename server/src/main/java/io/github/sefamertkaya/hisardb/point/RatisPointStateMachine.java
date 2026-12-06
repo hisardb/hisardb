@@ -32,6 +32,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private final LocalCheckpoints checkpoints;
     private final TermIndex restoredBase;
     private volatile SnapshotInfo published;
+    private volatile InstallObserver installObserver;
     private IOException failure;
     private boolean bootstrapped;
     private boolean closing;
@@ -256,13 +257,46 @@ final class RatisPointStateMachine extends BaseStateMachine {
         return query(message);
     }
 
+    /**
+     * Lets a test see the follower installation callbacks that Ratis makes. The node does not install a snapshot,
+     * so the observer decides what the notification answers and the node still fences on pause and reinitialize.
+     */
+    interface InstallObserver {
+        CompletableFuture<TermIndex> notified(org.apache.ratis.proto.RaftProtos.RoleInfoProto role,
+                TermIndex firstTermIndexInLog);
+
+        default void paused() {}
+
+        default void reinitialized() {}
+    }
+
+    void observeInstall(InstallObserver observer) {
+        this.installObserver = observer;
+    }
+
+    @Override
+    public CompletableFuture<TermIndex> notifyInstallSnapshotFromLeader(
+            org.apache.ratis.proto.RaftProtos.RoleInfoProto role, TermIndex firstTermIndexInLog) {
+        var observer = installObserver;
+        return observer == null ? super.notifyInstallSnapshotFromLeader(role, firstTermIndexInLog)
+                : observer.notified(role, firstTermIndexInLog);
+    }
+
     @Override
     public synchronized void pause() {
+        var observer = installObserver;
+        if (observer != null) {
+            observer.paused();
+        }
         fence("Unexpected snapshot installation in the retained-log profile", null);
     }
 
     @Override
     public synchronized void reinitialize() throws IOException {
+        var observer = installObserver;
+        if (observer != null) {
+            observer.reinitialized();
+        }
         throw fence("Snapshot installation is disabled in the retained-log profile", null);
     }
 
