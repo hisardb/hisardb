@@ -38,7 +38,7 @@ jobs:
       - name: Record the toolchain
         run: |
           uname -srm
-          ldd --version | head -n 1
+          getconf GNU_LIBC_VERSION
           java -version
           mvn -v
 

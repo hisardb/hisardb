@@ -34,4 +34,13 @@ The tests check the binary representations below, byte preservation through gRPC
 
 The existing [JNI checkpoint probe](../../scripts/research/RocksDbCheckpointProbe.java) passed on macOS ARM64 with Java 25.0.2 and the unclassified RocksDB JNI 9.10.0 JAR. Its SHA-256 matched the M0 evidence (`d68a10df820c811020ca27a332718e823cf577086f2eda9512b5f8e77bd17525`). It reopened the live store with the newer value and the checkpoint with the earlier value. The [run command and platform notes](../research/2026-12-06-ratis-recovery-jni.md#java-25-and-rocksdb-jni) use the same JAR coordinate.
 
-The wire tests exercise generated code without running an RPC server. The [point integration test](../features/point-reference.md#verification) exercises RPC requests and committed application on three local voters. Linux code generation, Linux JNI and cluster recovery require later verification.
+The wire tests exercise generated code without running an RPC server. The [point integration test](../features/point-reference.md#verification) exercises RPC requests and committed application on three local voters. Linux build behavior is recorded under [continuous integration](#continuous-integration).
+
+## Continuous integration
+
+The [CI workflow](../../.github/workflows/ci.yml) runs `mvn -B -ntp clean verify` on a GitHub-hosted `ubuntu-24.04` x86-64 runner with Temurin JDK 25 for every push to any branch and for every pull request. It has read-only repository permissions, pins each third-party action to a full commit SHA, restores the Maven repository through `setup-java`, and uploads the surefire and failsafe reports as the `test-reports` artifact for 14 days. A newer push cancels the older run of the same branch, except on `main`. It supplements local verification and does not replace it. Inspect a run with `gh run list --branch <branch>` and `gh run view <id> --log`.
+
+On December 6, 2026, [run 47671233749](https://github.com/sefamertkaya/hisardb/actions/runs/47671233749) for commit `8771276` succeeded in two minutes. The log shows Linux 7.0.0-azure on x86_64 with glibc 2.39, Temurin 25.0.5+2 and the three modules passing: six protocol tests, 54 server unit tests and nine integration tests, with no failures or skips. That commit adds only the workflow and a backlog row to the code that passed locally at `0f525ae`, so the run covers the point store, the Ratis reference profile, checkpoint staging and checkpoint publication. The first run saved a 140 MB Maven cache and uploaded 25 report files.
+
+What this does not show: aarch64 Linux, other filesystems or distributions, power-loss durability, Kubernetes or OpenShift behavior, or any long failure-injection, stress or benchmark behavior. Those suites should get separate workflows with their own triggers when they exist. The repository allows any action and does not require SHA pinning at the settings level, so the pinning rests on this workflow file.
+
