@@ -68,6 +68,20 @@ final class PointRecoveryWitness {
         return List.copyOf(positions);
     }
 
+    /** Reads the single durable position of a checkpoint directory without modifying its files. */
+    static Position readCheckpointPosition(Path checkpoint, ByteString incarnation) throws IOException {
+        if (incarnation == null || incarnation.size() != PointCommand.IDENTITY_BYTES) {
+            throw new IllegalArgumentException("A 16-byte incarnation is required");
+        }
+        RocksDB.loadLibrary();
+        var positions = new ArrayList<Position>();
+        readGeneration(checkpoint, incarnation, false, positions);
+        if (positions.size() != 1) {
+            throw new IOException("A checkpoint requires exactly one point-state marker");
+        }
+        return positions.getFirst();
+    }
+
     private static void readGeneration(Path directory, ByteString incarnation, boolean replay,
             List<Position> positions) throws IOException {
         if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) {

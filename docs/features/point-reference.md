@@ -81,3 +81,19 @@ The single-voter case also serves a committed read after rebuilding from its own
 ```sh
 mvn '-Dit.test=PointRestartIT' verify
 ```
+
+## Checkpoint staging
+
+M1-02d1 adds an internal, unpublished checkpoint stage. `RocksPointStore.checkpointTo` holds the store monitor, so ordered application cannot advance while RocksDB creates a checkpoint. The returned term/index equals the checkpoint's embedded marker. A closed or fenced store, or one with no applied entry, refuses the request. A failed attempt does not fence a healthy store.
+
+`CheckpointStage` then works on the immutable image. It hashes each file with SHA-256, syncs each file, the checkpoint directory, the stage directory and the staging root, and writes the `manifest` file last. A stage is a directory with exactly `checkpoint/` and `manifest`. The manifest records the group ID, incarnation, a 32-byte fixed-voter digest, the point-state format, command version, comparator name, term, index and the sorted file inventory with lengths and digests. A final SHA-256 over the manifest detects truncation and edits. Verification checks the digest, identity, formats, exact inventory and every hash before opening the checkpoint read-only. It then requires the embedded marker to equal the manifest position and the files to be unchanged by the open.
+
+The stage is not a recovery base. Nothing publishes it, advertises it, or lets Ratis purge against it. Publication and guarded replacement belong to M1-02d2, and restart from a base belongs to M1-02d3.
+
+On December 6, 2026, `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol and 29 server unit tests, eight of them new in `CheckpointStageTest`, and nine integration tests. The new tests verify that a stage taken at index 2 excludes a later write and still holds the value and retry fingerprint while the live store advances. They reject corrupt, truncated, extra, missing, linked and nested files; a damaged, truncated, trailing-byte or absent manifest; a stray top-level entry; a wrong group, incarnation or voter digest; unsupported formats or comparator; and a validly digested manifest whose position disagrees with the embedded marker. They also check that stages over the size limit, existing names and fenced or closed stores leave no partial stage and do not disturb the live store.
+
+```sh
+mvn -pl server -am -Dtest=CheckpointStageTest -Dsurefire.failIfNoSpecifiedTests=false test
+```
+
+Limits of this evidence: RocksDB hard-links immutable SST files into the stage when the filesystem allows it, so the stage shares those inodes with the live store. The tests never edit a linked SST. `FileChannel.force` is the only sync primitive used, and it has not been shown to reach stable media on macOS (it may not issue a full flush). Storage I/O failure injection, Linux and process-termination cut points for staging are not covered. A checkpoint needs a Raft term above zero to pass the witness check. A genesis checkpoint with no applied entry is refused. The voter digest is supplied by the caller and is not yet derived from the Ratis configuration.

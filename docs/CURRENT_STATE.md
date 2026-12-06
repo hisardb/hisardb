@@ -1,6 +1,6 @@
 # Current state
 
-**December 6, 2026 · M1 retained-log restart.** The Java 25 reference profile serves point RPCs in a fixed group and rebuilds a voter from its retained log after process termination. Checkpoint publication, follower snapshot installation and deployment verification are pending.
+**December 6, 2026 · M1 checkpoint staging.** The Java 25 reference profile serves point RPCs in a fixed group, rebuilds a voter from its retained log after process termination and can stage a verified local checkpoint. Checkpoint publication, restart from a base, follower snapshot installation and deployment verification are pending.
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -26,7 +26,9 @@
 
 **M1-02c complete.** The [restart evidence](features/point-reference.md#restart-from-the-retained-log) covers persisted voter identity, missing or truncated Raft history, and three forced process interruptions. The restarted voter rebuilds data and retry state into a fresh RocksDB generation. It validates prior durable positions without using older generations for service.
 
-**Resume at M1-02d** in the [backlog](BACKLOG.md). Define the immutable checkpoint manifest and stage a RocksDB checkpoint from a quiesced applied prefix. Verify the embedded position and sync the staged files and directories before adding guarded pointer publication. Then exercise local publication, restart and purge in the [crash matrix](specifications/durable-recovery.md#crash-matrix-for-m1). Snapshot installation and callback/reload ordering remain in M1-02e.
+**M1-02d1 complete.** The [staging evidence](features/point-reference.md#checkpoint-staging) covers a quiesced checkpoint with a canonical SHA-256 manifest, synced files and directories, and rejection of damaged, mismatched or incomplete stages. The stage is not yet published or used as a recovery base.
+
+**Resume at M1-02d2** in the [backlog](BACKLOG.md). Add guarded pointer publication for a verified stage: atomic replacement with a parent-directory sync, an exclusive owner, and a recheck of generation, position and term immediately before the switch. Cover a delayed lower publisher and a crash between stage sync and replacement. Restart from the published base and purge ordering remain in M1-02d3, and follower installation in M1-02e.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import org.rocksdb.Checkpoint;
 import org.rocksdb.ColumnFamilyDescriptor;
 import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.ColumnFamilyOptions;
@@ -23,7 +24,7 @@ import org.rocksdb.WriteOptions;
  * Owns one live RocksDB generation. Only the ordered Raft application path may advance it.
  */
 final class RocksPointStore implements AutoCloseable {
-    private static final int FORMAT_VERSION = 1;
+    static final int FORMAT_VERSION = 1;
     private static final int ID_BYTES = PointCommand.IDENTITY_BYTES;
     private static final int FINGERPRINT_BYTES = 32;
     private static final int MAX_OUTCOMES = 65_536;
@@ -136,6 +137,24 @@ final class RocksPointStore implements AutoCloseable {
         } catch (RocksDBException | IOException | RuntimeException e) {
             throw fence("Point application failed at index " + index, e);
         }
+    }
+
+    /**
+     * Creates an immutable RocksDB checkpoint of the contiguous applied prefix. The store monitor excludes ordered
+     * application while the checkpoint is created, so its embedded marker equals the returned position. A failed attempt
+     * leaves the live store unchanged and serving.
+     */
+    synchronized PointRecoveryWitness.Position checkpointTo(Path directory) throws IOException {
+        ensureHealthy();
+        if (state.index() < 0) {
+            throw new IOException("No applied prefix is available to checkpoint");
+        }
+        try (var checkpoint = Checkpoint.create(db)) {
+            checkpoint.createCheckpoint(directory.toString());
+        } catch (RocksDBException | RuntimeException e) {
+            throw new IOException("Could not create a point checkpoint", e);
+        }
+        return new PointRecoveryWitness.Position(state.term(), state.index());
     }
 
     /** Records a committed Raft configuration or metadata entry. */

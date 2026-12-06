@@ -18,7 +18,7 @@ import java.util.Objects;
  */
 final class PointCommandCodec {
     private static final int MAGIC = 0x48534442;
-    private static final int VERSION = 1;
+    static final int VERSION = 1;
     private static final int BOOTSTRAP = 0;
     private static final int GET = 1;
     private static final int PUT = 2;
