@@ -342,6 +342,6 @@ M1-02e6a covers a follower that stops after it published an installed base and b
 
 Review. An independent read-only review found no blocker. It led to dropping a rule that refused retained entries with a newer term than the base (a follower can hold such uncommitted entries, and the rule would have kept a valid voter from starting), to the term check before the record is written, to a directory sync after each deleted segment, and to restoring the refusal of an offer at or below the applied prefix.
 
-On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 96 server unit and 50 integration tests.
+On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 96 server unit and 50 integration tests. The same tests passed on Linux x86-64 in [CI run 47718232010](https://github.com/sefamertkaya/hisardb/actions/runs/47718232010) for commit ebe553c.
 
 Limits. The stop is an in-process close: page cache loss and real process kills are M1-02e6b. Ratis's own purge after a completed install does not sync the directory, so a host crash could bring back a segment below the base next to newer ones and the voter would refuse to start on the gap; that is M1-02e6b too. The record is never deleted. While the published base still equals it, a voter that lost its whole log would start from the base instead of refusing, which weakens media-loss detection until the next base replaces it. Only one follower, macOS ARM64 and loopback were used.
