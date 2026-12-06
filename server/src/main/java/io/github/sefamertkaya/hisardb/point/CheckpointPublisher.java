@@ -174,6 +174,16 @@ final class CheckpointPublisher implements AutoCloseable {
      * A damaged pointer or image is an error. Recovery never silently falls back to an older checkpoint.
      */
     static CheckpointPublisher open(Path root, Identity identity, long maxBytes, Hook hook) throws IOException {
+        return open(root, identity, maxBytes, hook, true);
+    }
+
+    /**
+     * Like {@link #open(Path, Identity, long, Hook)}. With {@code pruneOnOpen} false, superseded images stay until the
+     * caller has used the base and calls {@link #pruneSuperseded()}. A restart needs that order, because it may reject
+     * the published base after opening, and must not have removed a newer image first.
+     */
+    static CheckpointPublisher open(Path root, Identity identity, long maxBytes, Hook hook, boolean pruneOnOpen)
+            throws IOException {
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(hook, "hook");
         if (maxBytes < 1) {
@@ -183,7 +193,7 @@ final class CheckpointPublisher implements AutoCloseable {
         CheckpointPublisher owner = acquire(absolute, identity, maxBytes, hook);
         try {
             owner.requireOwnedDirectories();
-            owner.recover();
+            owner.recover(pruneOnOpen);
             return owner;
         } catch (IOException | RuntimeException | Error failure) {
             owner.release(failure);
@@ -337,7 +347,7 @@ final class CheckpointPublisher implements AutoCloseable {
         }
     }
 
-    private void recover() throws IOException {
+    private void recover(boolean pruneOnOpen) throws IOException {
         CheckpointStage.deleteTree(root.resolve(POINTER_TMP));
         // Anything under staging was never published, including a RocksDB checkpoint.tmp left by a crash.
         try (var entries = Files.newDirectoryStream(staging)) {
@@ -365,11 +375,13 @@ final class CheckpointPublisher implements AutoCloseable {
             throw new IOException("The published pointer does not match its checkpoint image");
         }
         current = new Published(record.term(), record.index(), record.imageName(), image, manifest);
-        pruneSuperseded();
+        if (pruneOnOpen) {
+            pruneSuperseded();
+        }
     }
 
     /** Deletes images no pointer needs. A failure leaves them for a later attempt and never fails publication. */
-    private void pruneSuperseded() {
+    synchronized void pruneSuperseded() {
         if (current == null) {
             return;
         }

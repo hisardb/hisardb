@@ -125,6 +125,29 @@ class CheckpointPublisherTest {
     }
 
     @Test
+    void openCanKeepSupersededImagesUntilTheCallerPrunes() throws Exception {
+        var chain = new Chain("live", 1).through(4);
+        Path root = temp.resolve("root");
+        CheckpointPublisher.Published first;
+        CheckpointPublisher.Published second;
+        try (var publisher = CheckpointPublisher.create(root, IDENTITY, LIMIT)) {
+            first = publisher.publish(publisher.begin(), chain.stage(publisher, "s4"));
+            var pin = publisher.pin();
+            chain.through(9);
+            second = publisher.publish(publisher.begin(), chain.stage(publisher, "s9"));
+            // The pin is dropped with the owner, as it is in a crash, leaving both images on disk.
+            assertEquals(2, publisher.imageNames().size(), "the pin keeps the superseded image until the owner ends");
+        }
+        try (var reopened = CheckpointPublisher.open(root, IDENTITY, LIMIT, cut -> {}, false)) {
+            assertEquals(second.index(), reopened.current().orElseThrow().index());
+            assertEquals(2, reopened.imageNames().size(), "opening without pruning keeps the superseded image");
+            reopened.pruneSuperseded();
+            assertEquals(List.of(second.imageName()), reopened.imageNames());
+        }
+        assertEquals(4, first.index());
+    }
+
+    @Test
     void aDelayedLowerPublisherCannotReplaceAHigherBase() throws Exception {
         var chain = new Chain("live", 1).through(4);
         Path root = temp.resolve("root");

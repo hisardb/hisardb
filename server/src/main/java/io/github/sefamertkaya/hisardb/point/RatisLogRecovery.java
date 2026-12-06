@@ -41,6 +41,19 @@ final class RatisLogRecovery {
 
     static long verify(Path raft, RaftGroup group, com.google.protobuf.ByteString incarnation,
             SizeInBytes maxEntrySize, List<PointRecoveryWitness.Position> witnesses) throws IOException {
+        return verify(raft, group, incarnation, maxEntrySize, witnesses, null);
+    }
+
+    /**
+     * Checks the retained log before Ratis can change it. Without a {@code base} the log must be complete from the
+     * first entry. With a published base, a purge may have removed a prefix: the retained segments must then start at
+     * or before the entry after the base, and a purged configuration entry or witness is accepted only when the base
+     * covers it. The entry at the base itself can no longer be compared when it was purged. Only the monotonic term
+     * ordering of the entries that follow it is checked then.
+     */
+    static long verify(Path raft, RaftGroup group, com.google.protobuf.ByteString incarnation,
+            SizeInBytes maxEntrySize, List<PointRecoveryWitness.Position> witnesses,
+            PointRecoveryWitness.Position base) throws IOException {
         requireDirectory(raft);
         Path groupDir = raft.resolve(group.getGroupId().getUuid().toString());
         requireDirectory(groupDir);
@@ -83,6 +96,7 @@ final class RatisLogRecovery {
             lastWitnessIndex = Math.max(lastWitnessIndex, witness.index());
         }
         var prefix = new Prefix(hardTerm, configuration, voters, incarnation, pendingWitnesses);
+        long firstStart = 0;
         var segments = new ArrayList<Segment>();
         try (var entries = Files.newDirectoryStream(current)) {
             for (Path file : entries) {
@@ -105,6 +119,16 @@ final class RatisLogRecovery {
                 }
             }
             segments.sort(Comparator.comparingLong(Segment::start));
+            if (!segments.isEmpty() && segments.getFirst().start() != 0) {
+                firstStart = segments.getFirst().start();
+                if (base == null) {
+                    throw new IOException("The retained Raft log starts after the first entry and no base covers it");
+                }
+                if (firstStart > base.index() + 1) {
+                    throw new IOException("The retained Raft log leaves a gap after the published base");
+                }
+                prefix.startAt(firstStart, firstStart == base.index() + 1 ? base.term() : 0);
+            }
             for (var segment : segments) {
                 prefix.scan(segment, maxEntrySize);
             }
@@ -114,7 +138,17 @@ final class RatisLogRecovery {
             throw new IOException("Invalid retained Raft segment", failure);
         }
         if (!prefix.matchedConfiguration) {
-            throw new IOException("Persisted Raft configuration is missing from the contiguous retained log");
+            // A purged configuration entry is acceptable only when the base already covers it. The persisted
+            // configuration file was checked against the fixed voters above.
+            if (firstStart == 0 || base == null || configuration.getIndex() >= firstStart
+                    || configuration.getIndex() > base.index()) {
+                throw new IOException("Persisted Raft configuration is missing from the contiguous retained log");
+            }
+        }
+        if (firstStart > 0) {
+            // Positions below the retained log are covered by the base, never by the log.
+            final long retainedFrom = firstStart;
+            pendingWitnesses.keySet().removeIf(index -> index < retainedFrom && index <= base.index());
         }
         if (!pendingWitnesses.isEmpty()) {
             throw new IOException("Retained Raft log is missing a durably applied point position");
@@ -198,6 +232,11 @@ final class RatisLogRecovery {
             this.voters = voters;
             this.incarnation = incarnation;
             this.pendingWitnesses = pendingWitnesses;
+        }
+
+        private void startAt(long index, long term) {
+            this.nextIndex = index;
+            this.lastTerm = term;
         }
 
         private void scan(Segment segment, SizeInBytes maxEntrySize) throws IOException {

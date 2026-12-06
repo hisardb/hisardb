@@ -111,8 +111,17 @@ final class RatisPointNode implements AutoCloseable {
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning)
             throws IOException {
+        return start(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage, tuning,
+                cut -> {});
+    }
+
+    /** {@code publisherHook} observes the checkpoint publication cut points. Tests use it to inject failures. */
+    static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning,
+            CheckpointPublisher.Hook publisherHook) throws IOException {
         return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
-                StartupOption.FORMAT, tuning);
+                StartupOption.FORMAT, tuning, publisherHook);
     }
 
     static RatisPointNode recover(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation)
@@ -125,13 +134,13 @@ final class RatisPointNode implements AutoCloseable {
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) throws IOException {
         return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
-                StartupOption.RECOVER, properties -> {});
+                StartupOption.RECOVER, properties -> {}, cut -> {});
     }
 
     private static RatisPointNode launch(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, StartupOption option,
-            Consumer<RaftProperties> tuning) throws IOException {
+            Consumer<RaftProperties> tuning, CheckpointPublisher.Hook publisherHook) throws IOException {
         Objects.requireNonNull(directory, "directory");
         Objects.requireNonNull(tuning, "tuning");
         Objects.requireNonNull(localId, "localId");
@@ -163,7 +172,7 @@ final class RatisPointNode implements AutoCloseable {
             Optional<CheckpointPublisher.Published> base = Optional.empty();
             if (recovering) {
                 removeStaleRestores(directory);
-                publisher = LocalCheckpoints.openPublisher(checkpointRoot, group, incarnation);
+                publisher = LocalCheckpoints.openPublisher(checkpointRoot, group, incarnation, publisherHook);
                 base = publisher.current();
                 // Without a pointer the images may belong to a lost base. The specification allows an empty base
                 // only when the full history from genesis can be replayed, and verify below demands exactly that:
@@ -172,10 +181,11 @@ final class RatisPointNode implements AutoCloseable {
                 var witnesses = new ArrayList<>(PointRecoveryWitness.load(directory, incarnation));
                 // The base is a durably applied position too: the retained log must hold it with the same term.
                 base.ifPresent(b -> witnesses.add(new PointRecoveryWitness.Position(b.term(), b.index())));
-                replayThroughIndex = RatisLogRecovery.verify(log, group, incarnation, LOG_BATCH_BYTES, witnesses);
+                replayThroughIndex = RatisLogRecovery.verify(log, group, incarnation, LOG_BATCH_BYTES, witnesses,
+                        base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())).orElse(null));
             } else {
                 Files.createDirectory(log);
-                publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation);
+                publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation, publisherHook);
             }
             Path generation = directory.resolve(recovering ? "points-replay-" + UUID.randomUUID() : "points");
             if (base.isPresent()) {
@@ -188,6 +198,8 @@ final class RatisPointNode implements AutoCloseable {
             } else {
                 store = RocksPointStore.create(generation, incarnation, beforeWrite);
             }
+            // Superseded images go only now, after the base has been verified against the log and used.
+            publisher.pruneSuperseded();
             checkpoints = LocalCheckpoints.over(publisher, store, group, incarnation);
             TermIndex restoredBase = base.map(b -> TermIndex.valueOf(b.term(), b.index())).orElse(null);
             var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
@@ -365,8 +377,8 @@ final class RatisPointNode implements AutoCloseable {
         RaftServerConfigKeys.Log.setWriteBufferSize(properties, LOG_WRITE_BUFFER_BYTES);
         RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, LOG_BATCH_BYTES);
         RaftServerConfigKeys.Log.Appender.setInstallSnapshotEnabled(properties, false);
-        // A published base must never let Ratis trim the log before restart can use it. No purge until M1-02d3b4.
-        RaftServerConfigKeys.Log.setPurgeGap(properties, Integer.MAX_VALUE);
+        // Ratis purges only up to an index that takeSnapshot returned, which happens after durable publication.
+        // Its default gap, the commit indexes of known peers and the whole-segment granularity bound the purge.
         RaftServerConfigKeys.Snapshot.setAutoTriggerEnabled(properties, false);
         RaftServerConfigKeys.Snapshot.setTriggerWhenStopEnabled(properties, false);
         RaftServerConfigKeys.Snapshot.setTriggerWhenRemoveEnabled(properties, false);

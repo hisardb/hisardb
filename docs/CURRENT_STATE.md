@@ -40,7 +40,9 @@
 
 **M1-02d3b3 complete.** The [restart evidence](features/point-reference.md#restart-from-the-published-base) covers a recovering voter that restores a generation from its verified base under a staging name, treats the base as a witness in the retained log, starts Ratis after the base and rebuilds state equal to a replay from the first entry. The log is still retained in full.
 
-**Resume at M1-02d3b4** in the [backlog](BACKLOG.md). Enable the purge ordering from the [research note](research/2026-12-06-ratis-snapshot-purge.md), let log verification accept a log that starts after a base while rejecting a missing base, and run restarts with a purged prefix and real process termination around publication and purge. Cover the follower-flush question, storage failure and the fresh-incarnation restore fence. A lagging follower that needs a purged prefix stays with M1-02e.
+**M1-02d3b4a complete.** The [purge evidence](features/point-reference.md#restart-after-a-purge) covers three voters whose log prefix Ratis purged after a published base, restarting from their bases with a purge-aware log check. A purged log without a base and a gap after the base are rejected before any generation is built, and a failed or uncertain publication purges nothing. The tests purge with an aggressive setting. The Ratis defaults and lagging followers are untested.
+
+**Resume at M1-02d3b4b** in the [backlog](BACKLOG.md). Run the crash matrix with real process termination at the publication cut points and around the purge, the incarnation-mismatch and fresh-incarnation restore fence cases, storage failure where it can be injected and the follower-flush question. Follower installation, the production purge profile and a lagging follower stay with M1-02e.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

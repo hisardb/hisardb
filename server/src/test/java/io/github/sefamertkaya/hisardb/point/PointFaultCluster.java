@@ -65,6 +65,12 @@ final class PointFaultCluster implements AutoCloseable {
     static PointFaultCluster start(Path directory, List<RocksPointStore.BeforeWrite> beforeWrites,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning)
             throws IOException {
+        return start(directory, beforeWrites, allowPeerMessage, tuning, cut -> {});
+    }
+
+    static PointFaultCluster start(Path directory, List<RocksPointStore.BeforeWrite> beforeWrites,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning,
+            CheckpointPublisher.Hook publisherHook) throws IOException {
         if (beforeWrites.size() != VOTERS) {
             throw new IllegalArgumentException("Provide one write hook per voter");
         }
@@ -76,7 +82,7 @@ final class PointFaultCluster implements AutoCloseable {
             for (int slot = 0; slot < VOTERS; slot++) {
                 var peer = peers.get(slot);
                 nodes.add(RatisPointNode.start(directory.resolve(peer.getId().toString()), peer.getId(), group,
-                        incarnation, index -> {}, beforeWrites.get(slot), allowPeerMessage, tuning));
+                        incarnation, index -> {}, beforeWrites.get(slot), allowPeerMessage, tuning, publisherHook));
             }
             return new PointFaultCluster(directory, incarnation, peers, nodes, group);
         } catch (IOException | RuntimeException | Error failure) {
