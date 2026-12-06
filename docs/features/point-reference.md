@@ -327,3 +327,5 @@ Limits. Faults are open and belong to M1-02e6, and these block enabling the swit
 - A corrupt or wrong-identity image is covered only by the transfer client of M1-02e4. Stale or equal-index offers with another term, leader or term changes between publication and reload and a leader that dies mid-transfer are untested.
 - After `reinitialize` the node serves once its applied position reaches the base, not once it has replayed up to the Ratis commit position as ADR 0003 step 5 words it. Reads still need per-operation consensus, as for any recovering voter.
 - The old generation is never deleted, so each install adds a generation and pins the table files it shares with the image. Only one follower, one run on macOS ARM64 and loopback were used. The fail-stop is a fenced node and a closed division, not a process exit.
+
+On December 7, 2026 `mvn clean verify` passed on Java 25 and macOS ARM64 with six protocol, 93 server unit and 47 integration tests. The same tests passed on Linux x86-64 in [CI run 47710605477](https://github.com/sefamertkaya/hisardb/actions/runs/47710605477) for commit d2c0447.
