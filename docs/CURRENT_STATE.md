@@ -20,7 +20,9 @@
 
 **M1-01b complete.** The [reference point profile](features/point-reference.md) uses committed markers for Get and synchronous atomic RocksDB application for point commands. The tests cover version fencing, retry conflicts, byte limits and orderly voter loss on macOS ARM64. The profile initializes new groups only.
 
-**Resume at M1-02** in the [backlog](BACKLOG.md). Add controllable follower log flush and leader apply barriers to the three-voter harness. Verify that Put cannot acknowledge before quorum persistence or before durable local apply, then work through the [crash matrix](specifications/durable-recovery.md#crash-matrix-for-m1). Restart identity and the snapshot callback/reload ordering remain unverified.
+**M1-02a complete.** The [acknowledgement test](features/point-reference.md#acknowledgement-boundaries) held follower log flush and leader RocksDB application independently in the three-voter harness. Put remained pending at both gates, and the value, marker and retry fingerprint were present after orderly shutdown.
+
+**Resume at M1-02b** in the [backlog](BACKLOG.md). Inject a failure at the leader's synchronous batch boundary while a fresh Get is queued. Verify the failed position is never passed and the old leader cannot return a successful Get. Then verify lost-reply deduplication after leader change. M1-02c can proceed independently with verified genesis restart and the [crash matrix](specifications/durable-recovery.md#crash-matrix-for-m1). Restart identity and snapshot callback/reload ordering remain unverified.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

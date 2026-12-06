@@ -7,10 +7,12 @@ import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongConsumer;
 import org.apache.ratis.RaftConfigKeys;
 import org.apache.ratis.conf.Parameters;
 import org.apache.ratis.conf.RaftProperties;
@@ -74,10 +76,18 @@ final class RatisPointNode implements AutoCloseable {
 
     static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation)
             throws IOException {
+        return start(directory, localId, group, incarnation, index -> {}, (term, index, command) -> {});
+    }
+
+    static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite)
+            throws IOException {
         Objects.requireNonNull(directory, "directory");
         Objects.requireNonNull(localId, "localId");
         Objects.requireNonNull(group, "group");
         Objects.requireNonNull(incarnation, "incarnation");
+        Objects.requireNonNull(beforeLogFlush, "beforeLogFlush");
+        Objects.requireNonNull(beforeWrite, "beforeWrite");
         if (incarnation.size() != PointCommand.IDENTITY_BYTES || group.getPeer(localId) == null) {
             throw new IllegalArgumentException("A 16-byte incarnation and a local voter in the group are required");
         }
@@ -89,8 +99,9 @@ final class RatisPointNode implements AutoCloseable {
         }
         Files.createDirectory(directory);
         Path log = Files.createDirectory(directory.resolve("raft"));
-        var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("points"), incarnation),
-                group, incarnation);
+        var machine = new RatisPointStateMachine(
+                RocksPointStore.create(directory.resolve("points"), incarnation, beforeWrite),
+                group, incarnation, beforeLogFlush);
         RaftServer started = null;
         try {
             var parameters = new Parameters();
@@ -116,6 +127,23 @@ final class RatisPointNode implements AutoCloseable {
 
     ByteString incarnation() {
         return incarnation;
+    }
+
+    record LogProgress(long flushed, long committed, long applied) {}
+
+    /** Samples the three indexes independently without waiting for point application. */
+    LogProgress logProgress() throws IOException {
+        var log = server.getDivision(groupId).getRaftLog();
+        return new LogProgress(log.getFlushIndex(), log.getLastCommittedIndex(),
+                stateMachine.getLastAppliedTermIndex().getIndex());
+    }
+
+    Optional<PointCommand> commandAt(long index) throws IOException {
+        var entry = server.getDivision(groupId).getRaftLog().get(index);
+        if (entry != null && entry.hasStateMachineLogEntry()) {
+            return Optional.of(RatisPointStateMachine.decodeCommand(entry));
+        }
+        return Optional.empty();
     }
 
     /** Serialize the point RPC response with changes to the serving fence. */

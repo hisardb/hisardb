@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import org.rocksdb.ColumnFamilyDescriptor;
 import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.ColumnFamilyOptions;
@@ -32,6 +33,7 @@ final class RocksPointStore implements AutoCloseable {
     private static final long UNINITIALIZED_WATERMARK = -1;
     private static final byte[] EMPTY = new byte[0];
     private static final byte[] STATE_KEY = "point-state".getBytes(StandardCharsets.US_ASCII);
+    private static final BeforeWrite NO_GATE = (term, index, command) -> {};
 
     private final ByteString incarnation;
     private final int outcomeBudget;
@@ -42,6 +44,7 @@ final class RocksPointStore implements AutoCloseable {
     private final ColumnFamilyHandle outcomes;
     private final ColumnFamilyHandle expiry;
     private final WriteOptions writes;
+    private final BeforeWrite beforeWrite;
     private State state = new State(-1, -1, UNINITIALIZED_WATERMARK, 0);
     private IOException failure;
     private boolean closed;
@@ -50,12 +53,18 @@ final class RocksPointStore implements AutoCloseable {
 
     private record Applied(PointResult result, long watermark, int outcomeCount) {}
 
+    @FunctionalInterface
+    interface BeforeWrite {
+        void beforeWrite(long term, long index, PointCommand command) throws IOException;
+    }
+
     private RocksPointStore(ByteString incarnation, int outcomeBudget, RocksDB db,
-            List<ColumnFamilyHandle> families) {
+            List<ColumnFamilyHandle> families, BeforeWrite beforeWrite) {
         this.incarnation = incarnation;
         this.outcomeBudget = outcomeBudget;
         this.db = db;
         this.families = List.copyOf(families);
+        this.beforeWrite = beforeWrite;
         metadata = families.get(0);
         values = families.get(1);
         outcomes = families.get(2);
@@ -69,6 +78,16 @@ final class RocksPointStore implements AutoCloseable {
     }
 
     static RocksPointStore create(Path directory, ByteString incarnation, int outcomeBudget) throws IOException {
+        return create(directory, incarnation, outcomeBudget, NO_GATE);
+    }
+
+    static RocksPointStore create(Path directory, ByteString incarnation, BeforeWrite beforeWrite) throws IOException {
+        return create(directory, incarnation, MAX_OUTCOMES, beforeWrite);
+    }
+
+    private static RocksPointStore create(Path directory, ByteString incarnation, int outcomeBudget,
+            BeforeWrite beforeWrite) throws IOException {
+        Objects.requireNonNull(beforeWrite, "beforeWrite");
         if (incarnation == null || incarnation.size() != ID_BYTES
                 || outcomeBudget < 1 || outcomeBudget > MAX_OUTCOMES) {
             throw new IllegalArgumentException("Invalid point store genesis configuration");
@@ -84,7 +103,7 @@ final class RocksPointStore implements AutoCloseable {
                     new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),
                     new ColumnFamilyDescriptor("expiry".getBytes(StandardCharsets.US_ASCII), familyOptions));
             opened = RocksDB.open(options, directory.toString(), descriptors, handles);
-            return new RocksPointStore(incarnation, outcomeBudget, opened, handles);
+            return new RocksPointStore(incarnation, outcomeBudget, opened, handles, beforeWrite);
         } catch (RocksDBException | RuntimeException e) {
             handles.forEach(ColumnFamilyHandle::close);
             if (opened != null) {
@@ -109,7 +128,10 @@ final class RocksPointStore implements AutoCloseable {
                 }
                 case PointCommand.Mutation mutation -> applyMutation(batch, mutation);
             };
-            persist(batch, new State(term, index, application.watermark(), application.outcomeCount()));
+            var next = new State(term, index, application.watermark(), application.outcomeCount());
+            stageProgress(batch, next);
+            beforeWrite.beforeWrite(term, index, command);
+            persist(batch, next);
             return application.result();
         } catch (RocksDBException | IOException | RuntimeException e) {
             throw fence("Point application failed at index " + index, e);
@@ -120,7 +142,9 @@ final class RocksPointStore implements AutoCloseable {
     synchronized void advance(long term, long index) throws IOException {
         ensureNext(term, index);
         try (var batch = new WriteBatch()) {
-            persist(batch, new State(term, index, state.watermark(), state.outcomeCount()));
+            var next = new State(term, index, state.watermark(), state.outcomeCount());
+            stageProgress(batch, next);
+            persist(batch, next);
         } catch (RocksDBException | RuntimeException e) {
             throw fence("Point progress failed at index " + index, e);
         }
@@ -244,12 +268,15 @@ final class RocksPointStore implements AutoCloseable {
         }
     }
 
-    private void persist(WriteBatch batch, State next) throws RocksDBException {
+    private void stageProgress(WriteBatch batch, State next) throws RocksDBException {
         byte[] encoded = ByteBuffer.allocate(2 * Integer.BYTES + 3 * Long.BYTES + ID_BYTES)
                 .putInt(FORMAT_VERSION).put(incarnation.toByteArray())
                 .putLong(next.term()).putLong(next.index()).putLong(next.watermark())
                 .putInt(next.outcomeCount()).array();
         batch.put(metadata, STATE_KEY, encoded);
+    }
+
+    private void persist(WriteBatch batch, State next) throws RocksDBException {
         db.write(writes, batch);
         state = next;
     }

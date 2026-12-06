@@ -21,6 +21,22 @@ The RocksDB `values` column family uses raw keys and values and the default unsi
 
 Run `mvn clean verify` on JDK 25. The reactor runs the wire, command, RocksDB and Ratis adapter tests, then a [loopback integration test](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/PointRpcIT.java) through real gRPC and three Ratis voters. The protocol-only build is `mvn -pl protocol clean verify`.
 
-On December 6, 2026, the clean reactor build passed 18 unit tests and one integration test on Java 25.0.2 and macOS ARM64. The unit tests cover the published fingerprint vector, command version rejection, contiguous application, persistent marker inspection after orderly close, retry capacity and bounded pruning. The integration test checks omitted values, exact and oversized payloads, empty and missing results, conflicting concurrent retries, and consensus behavior with one and then two closed voters. It also verifies that the peer transport rejects an admin request.
+The M1-01b clean reactor build passed 18 unit tests and one integration test on Java 25.0.2 and macOS ARM64. The unit tests cover the published fingerprint vector, command version rejection, contiguous application, persistent marker inspection after orderly close, retry capacity and bounded pruning. The integration test checks omitted values, exact and oversized payloads, empty and missing results, conflicting concurrent retries, and consensus behavior with one and then two closed voters. It also verifies that the peer transport rejects an admin request.
 
 The reference runtime rejects an existing directory and disables snapshots and membership changes. Only the fresh-group harness may initialize a voter. Recovery must establish the identity and completeness of the committed prefix before serving an existing voter. Leader isolation, storage fault injection, restart and snapshot installation remain M1-02 work. Linux and Kubernetes/OpenShift runtime validation remain pending. The integration test runs all three voters in one JVM and verifies behavior on orderly peer shutdown.
+
+## Acknowledgement boundaries
+
+On December 6, 2026, the M1-02a clean reactor build passed 18 unit tests and two integration tests on Java 25.0.2 and macOS ARM64. The acknowledgement test bootstrapped a fresh three-voter group, stopped one follower and verified that the remaining majority could serve Get. It then followed one Put, identified by its full persisted command and log index, across two controlled pauses.
+
+| Held operation | Verified observation |
+| --- | --- |
+| Remaining follower log flush | The leader had flushed its own log entry. The follower's flush index and the leader's committed and applied indexes stayed below the Put index. The leader's apply gate had not been entered, and the gRPC client was still waiting. |
+| Leader's synchronous RocksDB batch | The follower had flushed the entry and the leader had committed it. The batch and its marker were staged, the applied index stayed below the Put index, and the gRPC client was still waiting. |
+| Both operations released | Put acknowledged and a fresh Get returned the written bytes. After orderly shutdown a read-only RocksDB inspection found the same value and mutation fingerprint, with a durable marker covering the Put. |
+
+The follower gate blocks in Ratis 3.2.1's inline `DataApi.flush` callback before the synchronous log output flush. The leader gate blocks immediately before the WAL-enabled synchronous RocksDB write. The test observes the gRPC reply and the relevant indexes. Process-kill, restart and storage fault results remain pending. [Ratis log worker](https://raw.githubusercontent.com/apache/ratis/ratis-3.2.1/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java)
+
+```sh
+mvn '-Dit.test=PointRpcIT#putWaitsForFollowerFlushAndLeaderBatchSync' verify
+```

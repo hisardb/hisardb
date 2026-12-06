@@ -6,6 +6,8 @@ import static io.github.sefamertkaya.hisardb.point.PointResult.Rejected.MUTATION
 import static io.github.sefamertkaya.hisardb.point.PointResult.Rejected.MUTATION_INCARNATION_MISMATCH;
 import static io.github.sefamertkaya.hisardb.point.PointResult.Rejected.MUTATION_TIMESTAMP_AHEAD;
 import static io.github.sefamertkaya.hisardb.point.PointResult.Rejected.RETRY_CAPACITY_EXHAUSTED;
+import static io.github.sefamertkaya.hisardb.point.PointStoreInspection.readMarker;
+import static io.github.sefamertkaya.hisardb.point.PointStoreInspection.readStore;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -17,19 +19,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.HexFormat;
-import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.rocksdb.ColumnFamilyDescriptor;
-import org.rocksdb.ColumnFamilyHandle;
-import org.rocksdb.ColumnFamilyOptions;
-import org.rocksdb.DBOptions;
-import org.rocksdb.RocksDB;
 
 class RocksPointStoreTest {
     private static final ByteString INCARNATION = hex("ff009b6fa72149c3a2057812b978887a");
@@ -118,7 +112,7 @@ class RocksPointStoreTest {
         }
 
         readStore(path, (db, families) -> {
-            var marker = ByteBuffer.wrap(db.get(families.get(0), ascii("point-state")));
+            var marker = readMarker(db, families.get(0));
             assertEquals(1, marker.getInt());
             byte[] incarnation = new byte[16];
             marker.get(incarnation);
@@ -163,7 +157,7 @@ class RocksPointStoreTest {
             assertThrows(IOException.class, store::ensureHealthy);
         }
         readStore(path, (db, families) -> {
-            var marker = ByteBuffer.wrap(db.get(families.get(0), ascii("point-state")));
+            var marker = readMarker(db, families.get(0));
             assertEquals(0, marker.getLong(Integer.BYTES + 16 + Long.BYTES));
             assertNull(db.get(families.get(1), KEY.toByteArray()));
         });
@@ -199,31 +193,5 @@ class RocksPointStoreTest {
 
     private static ByteString hex(String encoded) {
         return ByteString.copyFrom(HexFormat.of().parseHex(encoded));
-    }
-
-    private static byte[] ascii(String value) {
-        return value.getBytes(StandardCharsets.US_ASCII);
-    }
-
-    @FunctionalInterface
-    private interface StoreCheck {
-        void verify(RocksDB db, List<ColumnFamilyHandle> handles) throws Exception;
-    }
-
-    private static void readStore(Path path, StoreCheck check) throws Exception {
-        var handles = new ArrayList<ColumnFamilyHandle>();
-        try (var options = new DBOptions(); var familyOptions = new ColumnFamilyOptions()) {
-            var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
-                    new ColumnFamilyDescriptor(ascii("values"), familyOptions),
-                    new ColumnFamilyDescriptor(ascii("outcomes"), familyOptions),
-                    new ColumnFamilyDescriptor(ascii("expiry"), familyOptions));
-            try (var db = RocksDB.openReadOnly(options, path.toString(), descriptors, handles)) {
-                try {
-                    check.verify(db, handles);
-                } finally {
-                    handles.forEach(ColumnFamilyHandle::close);
-                }
-            }
-        }
     }
 }

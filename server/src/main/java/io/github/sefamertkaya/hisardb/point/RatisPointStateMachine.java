@@ -3,6 +3,7 @@ package io.github.sefamertkaya.hisardb.point;
 import java.io.IOException;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.proto.RaftProtos.RaftConfigurationProto;
@@ -19,15 +20,29 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private final RocksPointStore store;
     private final Set<RaftPeerProto> voters;
     private final com.google.protobuf.ByteString incarnation;
+    private final LongConsumer beforeLogFlush;
     private IOException failure;
     private boolean bootstrapped;
     private boolean closing;
     private boolean closed;
 
     RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation) {
+        this(store, group, incarnation, index -> {});
+    }
+
+    RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation,
+            LongConsumer beforeLogFlush) {
         this.store = store;
         this.incarnation = incarnation;
+        this.beforeLogFlush = beforeLogFlush;
         this.voters = group.getPeers().stream().map(RaftPeer::getRaftPeerProto).collect(Collectors.toUnmodifiableSet());
+    }
+
+    @Override
+    public CompletableFuture<Void> flush(long index) {
+        // Ratis 3.2.1 invokes DataApi.flush on the log worker before flushing its output stream.
+        beforeLogFlush.accept(index);
+        return super.flush(index);
     }
 
     synchronized void ensureReady() throws IOException {
@@ -77,12 +92,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         try {
             ensureActive();
             var entry = transaction.getLogEntry();
-            ByteString bytes = entry.getStateMachineLogEntry().getLogData();
-            if (bytes.size() > PointCommand.MAX_MESSAGE_BYTES) {
-                throw new IOException("Persisted point command exceeds its size limit");
-            }
-            PointCommand command = PointCommandCodec.decode(com.google.protobuf.ByteString.copyFrom(
-                    bytes.asReadOnlyByteBuffer()));
+            PointCommand command = decodeCommand(entry);
             PointResult result = store.apply(entry.getTerm(), entry.getIndex(), command);
             updateLastAppliedTermIndex(entry.getTerm(), entry.getIndex());
             if (command instanceof PointCommand.Bootstrap && result == PointResult.Ack.OK) {
@@ -92,6 +102,14 @@ final class RatisPointStateMachine extends BaseStateMachine {
         } catch (IOException | RuntimeException e) {
             return CompletableFuture.failedFuture(fence("Committed point application failed", e));
         }
+    }
+
+    static PointCommand decodeCommand(LogEntryProto entry) throws IOException {
+        ByteString bytes = entry.getStateMachineLogEntry().getLogData();
+        if (bytes.size() > PointCommand.MAX_MESSAGE_BYTES) {
+            throw new IOException("Persisted point command exceeds its size limit");
+        }
+        return PointCommandCodec.decode(com.google.protobuf.ByteString.copyFrom(bytes.asReadOnlyByteBuffer()));
     }
 
     @Override
