@@ -164,6 +164,7 @@ final class RatisPointNode implements AutoCloseable {
         RaftServer started = null;
         RocksPointStore store = null;
         CheckpointPublisher publisher = null;
+        CheckpointTransferService transfer = null;
         LocalCheckpoints checkpoints = null;
         try {
             Path log = directory.resolve("raft");
@@ -206,10 +207,18 @@ final class RatisPointNode implements AutoCloseable {
                     checkpoints, restoredBase);
             var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, false);
+            if (raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, false)) {
+                transfer = new CheckpointTransferService(publisher, LocalCheckpoints.identity(group, incarnation),
+                        group.getPeers().stream().map(peer -> peer.getId().toString())
+                                .collect(java.util.stream.Collectors.toSet()), (file, offset) -> {});
+            }
+            var transferService = transfer;
             var parameters = new Parameters();
-            GrpcConfigKeys.Server.setServicesCustomizer(parameters,
-                    (builder, services) -> builder.intercept(
-                            new PeerProtocolOnly(localId, allowPeerMessage, followerInstall)));
+            GrpcConfigKeys.Server.setServicesCustomizer(parameters, (builder, services) -> {
+                var guarded = builder.intercept(
+                        new PeerProtocolOnly(localId, allowPeerMessage, followerInstall, transferService != null));
+                return transferService == null ? guarded : guarded.addService(transferService.definition());
+            });
             started = RaftServer.newBuilder()
                     .setServerId(localId)
                     .setGroup(group)
@@ -220,7 +229,9 @@ final class RatisPointNode implements AutoCloseable {
                     .build();
             started.start();
             started.getDivision(group.getGroupId());
-            return new RatisPointNode(started, group.getGroupId(), incarnation, machine, owner);
+            var node = new RatisPointNode(started, group.getGroupId(), incarnation, machine, owner);
+            node.transferService = transfer;
+            return node;
         } catch (IOException | RuntimeException | Error failure) {
             closeAfterFailure(started, failure);
             closeAfterFailure(checkpoints, failure);
@@ -241,6 +252,13 @@ final class RatisPointNode implements AutoCloseable {
                 CheckpointStage.deleteTree(stale);
             }
         }
+    }
+
+    private CheckpointTransferService transferService;
+
+    /** Test hook: observe the chunks that the transfer service sends. Needs the transfer switch. */
+    void onTransferChunk(CheckpointTransferService.Hook hook) {
+        transferService.onChunk(hook);
     }
 
     /** Test hook: observe the follower installation callbacks. */
@@ -373,6 +391,9 @@ final class RatisPointNode implements AutoCloseable {
      * Internal switch, read from the Ratis properties that a test tuning sets. It lets the leader's installation
      * notification reach the follower. Off in every profile until M1-02e5 implements the install.
      */
+    /** Internal switch that serves the published checkpoint to peers (ADR 0003). Off in every profile for now. */
+    static final String CHECKPOINT_TRANSFER_KEY = "hisardb.point.checkpoint.transfer";
+
     static final String FOLLOWER_INSTALL_KEY = "hisardb.point.follower.install";
 
     private static RaftProperties properties(Path log, int port, Consumer<RaftProperties> tuning) {
@@ -446,16 +467,17 @@ final class RatisPointNode implements AutoCloseable {
         private final Set<String> methods;
 
         private PeerProtocolOnly(RaftPeerId localId, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage,
-                boolean followerInstall) {
+                boolean followerInstall, boolean checkpointTransfer) {
             this.localId = localId;
             this.allowPeerMessage = allowPeerMessage;
+            var all = new java.util.HashSet<>(METHODS);
             if (followerInstall) {
-                var all = new java.util.HashSet<>(METHODS);
                 all.add(RaftServerProtocolServiceGrpc.getInstallSnapshotMethod().getFullMethodName());
-                this.methods = Set.copyOf(all);
-            } else {
-                this.methods = METHODS;
             }
+            if (checkpointTransfer) {
+                all.add(CheckpointTransferService.FETCH);
+            }
+            this.methods = Set.copyOf(all);
         }
 
         @Override
@@ -474,10 +496,10 @@ final class RatisPointNode implements AutoCloseable {
                     if (rejected) {
                         return;
                     }
-                    var request = requestHeader(message);
-                    if (request == null || request.getRequestorId().isEmpty()) {
+                    String sender = senderOf(message);
+                    if (sender.isEmpty()) {
                         reject(Status.INVALID_ARGUMENT.withDescription("Missing Raft sender"));
-                    } else if (!allowPeerMessage.test(RaftPeerId.valueOf(request.getRequestorId()), localId)) {
+                    } else if (!allowPeerMessage.test(RaftPeerId.valueOf(sender), localId)) {
                         reject(Status.UNAVAILABLE.withDescription("Raft peer path is unavailable"));
                     } else {
                         super.onMessage(message);
@@ -496,6 +518,18 @@ final class RatisPointNode implements AutoCloseable {
                     call.close(status, new Metadata());
                 }
             };
+        }
+
+        private static String senderOf(Object message) {
+            if (message instanceof byte[] raw) {
+                try {
+                    return io.github.sefamertkaya.hisardb.v1.CheckpointFetchRequest.parseFrom(raw).getRequesterId();
+                } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                    return "";
+                }
+            }
+            var request = requestHeader(message);
+            return request == null ? "" : request.getRequestorId().toStringUtf8();
         }
 
         private static RaftRpcRequestProto requestHeader(Object message) {

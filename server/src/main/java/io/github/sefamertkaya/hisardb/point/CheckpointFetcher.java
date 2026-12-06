@@ -1,0 +1,207 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import com.google.protobuf.ByteString;
+import io.github.sefamertkaya.hisardb.point.CheckpointManifest.Identity;
+import io.github.sefamertkaya.hisardb.v1.CheckpointFetchRequest;
+import io.github.sefamertkaya.hisardb.v1.CheckpointFetchResponse;
+import io.grpc.CallOptions;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.MethodDescriptor;
+import io.grpc.StatusRuntimeException;
+import io.grpc.stub.ClientCalls;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
+import java.util.Iterator;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Receives a peer's published checkpoint into a new stage directory and verifies it (ADR 0003). Nothing becomes
+ * visible to the rest of the node: the stage is deleted on any failure, and a returned stage has passed
+ * {@link CheckpointStage#verify}.
+ */
+final class CheckpointFetcher {
+    private static final long SPACE_MARGIN = 64L << 20;
+
+    private CheckpointFetcher() {}
+
+    /** An open response stream and the channel behind it. Closing it cancels the call. */
+    static final class Stream implements AutoCloseable {
+        private final io.grpc.ManagedChannel channel;
+        final Iterator<CheckpointFetchResponse> responses;
+
+        private Stream(io.grpc.ManagedChannel channel, Iterator<CheckpointFetchResponse> responses) {
+            this.channel = channel;
+            this.responses = responses;
+        }
+
+        @Override
+        public void close() {
+            channel.shutdownNow();
+        }
+    }
+
+    /** Opens the stream of {@code target}, the host:port of a peer endpoint. A refusal surfaces on first use. */
+    static Stream open(String target, Identity identity, String requesterId, long minimumIndex, Duration deadline) {
+        var marshaller = new MethodDescriptor.Marshaller<byte[]>() {
+            @Override
+            public InputStream stream(byte[] value) {
+                return new ByteArrayInputStream(value);
+            }
+
+            @Override
+            public byte[] parse(InputStream stream) {
+                try {
+                    return stream.readAllBytes();
+                } catch (IOException failure) {
+                    throw new IllegalStateException(failure);
+                }
+            }
+        };
+        var method = MethodDescriptor.<byte[], byte[]>newBuilder().setType(MethodDescriptor.MethodType.SERVER_STREAMING)
+                .setFullMethodName(CheckpointTransferService.FETCH).setRequestMarshaller(marshaller)
+                .setResponseMarshaller(marshaller).build();
+        var request = CheckpointFetchRequest.newBuilder().setGroupId(identity.groupId())
+                .setIncarnation(identity.incarnation()).setVoterDigest(identity.voterDigest())
+                .setRequesterId(requesterId).setMinimumIndex(minimumIndex).build();
+        var channel = ManagedChannelBuilder.forTarget(target).usePlaintext().build();
+        Iterator<byte[]> raw = ClientCalls.blockingServerStreamingCall(channel, method,
+                CallOptions.DEFAULT.withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS),
+                request.toByteArray());
+        return new Stream(channel, new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return raw.hasNext();
+            }
+
+            @Override
+            public CheckpointFetchResponse next() {
+                try {
+                    return CheckpointFetchResponse.parseFrom(raw.next());
+                } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                    throw new IllegalStateException("Malformed checkpoint message", malformed);
+                }
+            }
+        });
+    }
+
+    /** Fetches from {@code target} into {@code stage}, which must not exist. */
+    static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
+            Path stage, long maxBytes, Duration deadline) throws IOException {
+        try (Stream stream = open(target, identity, requesterId, minimumIndex, deadline)) {
+            return receive(stream.responses, identity, minimumIndex, stage, maxBytes);
+        } catch (StatusRuntimeException failed) {
+            CheckpointStage.deleteTree(stage);
+            throw new IOException("The peer refused or interrupted the checkpoint transfer: " + failed.getStatus(),
+                    failed);
+        }
+    }
+
+    /** The receive state machine, apart from the transport so that tests can feed it any stream. */
+    static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
+            long minimumIndex, Path stage, long maxBytes) throws IOException {
+        Files.createDirectory(stage);
+        try {
+            CheckpointManifest manifest = receiveHeader(stream, identity, minimumIndex, stage, maxBytes);
+            Path data = Files.createDirectory(stage.resolve(CheckpointStage.DATA));
+            for (var file : manifest.files()) {
+                receiveFile(stream, file, data.resolve(file.name()));
+            }
+            if (!stream.hasNext() || !stream.next().hasFooter()) {
+                throw new IOException("The checkpoint stream ended without its footer or sent extra data");
+            }
+            if (stream.hasNext()) {
+                throw new IOException("The checkpoint stream continued after its footer");
+            }
+            CheckpointStage.syncImage(stage);
+            return CheckpointStage.verify(stage, identity, maxBytes);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                CheckpointStage.deleteTree(stage);
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
+
+    private static CheckpointManifest receiveHeader(Iterator<CheckpointFetchResponse> stream, Identity identity,
+            long minimumIndex, Path stage, long maxBytes) throws IOException {
+        if (!stream.hasNext()) {
+            throw new IOException("The checkpoint stream is empty");
+        }
+        var first = stream.next();
+        if (!first.hasHeader()) {
+            throw new IOException("The checkpoint stream does not start with a header");
+        }
+        var header = first.getHeader();
+        CheckpointManifest manifest = CheckpointManifest.decode(header.getManifest().toByteArray());
+        if (manifest.isLegacy() || !manifest.identity().equals(identity)) {
+            throw new IOException("The offered checkpoint belongs to another group, incarnation or voter set");
+        }
+        if (manifest.term() != header.getTerm() || manifest.index() != header.getIndex()) {
+            throw new IOException("The header position disagrees with the manifest");
+        }
+        if (manifest.index() < minimumIndex) {
+            throw new IOException("The offered checkpoint is older than requested");
+        }
+        if (manifest.totalBytes() > maxBytes) {
+            throw new IOException("The offered checkpoint exceeds the size limit");
+        }
+        Path parent = stage.toAbsolutePath().getParent();
+        if (Files.getFileStore(parent).getUsableSpace() < manifest.totalBytes() + SPACE_MARGIN) {
+            throw new IOException("Not enough free space for the offered checkpoint");
+        }
+        Files.write(stage.resolve(CheckpointStage.MANIFEST), header.getManifest().toByteArray());
+        return manifest;
+    }
+
+    private static void receiveFile(Iterator<CheckpointFetchResponse> stream, CheckpointManifest.FileEntry file,
+            Path target) throws IOException {
+        MessageDigest digest = sha256();
+        long written = 0;
+        try (FileChannel channel = FileChannel.open(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            while (written < file.length()) {
+                if (!stream.hasNext()) {
+                    throw new IOException("The checkpoint stream ended inside " + file.name());
+                }
+                var part = stream.next();
+                if (!part.hasChunk()) {
+                    throw new IOException("Expected a chunk of " + file.name());
+                }
+                var chunk = part.getChunk();
+                ByteString data = chunk.getData();
+                if (!chunk.getName().equals(file.name()) || chunk.getOffset() != written || data.isEmpty()
+                        || data.size() > file.length() - written) {
+                    throw new IOException("Out of order, empty or oversized chunk for " + file.name());
+                }
+                digest.update(data.asReadOnlyByteBuffer());
+                ByteBuffer buffer = data.asReadOnlyByteBuffer();
+                while (buffer.hasRemaining()) {
+                    channel.write(buffer);
+                }
+                written += data.size();
+            }
+            channel.force(true);
+        }
+        if (!MessageDigest.isEqual(digest.digest(), file.sha256().toByteArray())) {
+            throw new IOException("Digest mismatch in " + file.name());
+        }
+    }
+
+    private static MessageDigest sha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+}

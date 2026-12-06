@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package hisardb.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "CheckpointTransferProto";
+option java_package = "io.github.sefamertkaya.hisardb.v1";
+
+// Internal peer protocol: a follower fetches the leader's published checkpoint (ADR 0003).
+// It is framed by hand on the Ratis peer endpoint as the server-streaming method
+// hisardb.v1.CheckpointTransfer/Fetch, because Ratis shades its gRPC. It is not a client API.
+
+message CheckpointFetchRequest {
+  // The group and incarnation the follower belongs to, and the digest of its fixed voter set.
+  bytes group_id = 1;
+  bytes incarnation = 2;
+  bytes voter_digest = 3;
+  // The peer id of the requesting voter. Not authenticated yet.
+  string requester_id = 4;
+  // The lowest checkpoint index that is useful to the follower.
+  int64 minimum_index = 5;
+}
+
+message CheckpointFetchResponse {
+  oneof part {
+    CheckpointHeader header = 1;
+    CheckpointFileChunk chunk = 2;
+    CheckpointFooter footer = 3;
+  }
+}
+
+// The first message: the position and the encoded manifest, which carries its own digest and the file inventory.
+message CheckpointHeader {
+  int64 term = 1;
+  int64 index = 2;
+  bytes manifest = 3;
+}
+
+// Files follow in manifest order, each in consecutive chunks from offset zero.
+message CheckpointFileChunk {
+  string name = 1;
+  int64 offset = 2;
+  bytes data = 3;
+}
+
+// The last message. A stream without it is incomplete.
+message CheckpointFooter {}
