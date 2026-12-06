@@ -30,6 +30,8 @@
 
 **M1-02d2 complete.** The [publication evidence](features/point-reference.md#checkpoint-publication) covers an exclusive checkpoint owner that re-verifies a stage, publishes it through a digest-bound pointer with a directory sync, rejects stale or retired publishers and fences on an uncertain switch. Cut points are in-process snapshots. Nothing in the node uses the published base yet.
 
+**M1-02d2a complete.** A [GitHub Actions workflow](development/java-build.md#continuous-integration) runs `mvn -B -ntp clean verify` on Linux x86-64 for every push and pull request. Its successful runs show that the point, checkpoint staging and checkpoint publication tests pass on Linux. CI is advisory and supplements local verification. Power loss, other architectures and Kubernetes remain unverified.
+
 **Resume at M1-02d3** in the [backlog](BACKLOG.md). Rebuild a fresh RocksDB generation from the published checkpoint plus the committed suffix, never opening the image in place. Treat a missing pointer with existing images as a fenced state, and verify values, positions, watermark and retry outcomes against the reference log with and without a prefix purge. Follower installation remains in M1-02e.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
