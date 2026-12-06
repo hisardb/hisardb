@@ -21,20 +21,22 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private final Set<RaftPeerProto> voters;
     private final com.google.protobuf.ByteString incarnation;
     private final LongConsumer beforeLogFlush;
+    private final long replayThroughIndex;
     private IOException failure;
     private boolean bootstrapped;
     private boolean closing;
     private boolean closed;
 
     RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation) {
-        this(store, group, incarnation, index -> {});
+        this(store, group, incarnation, index -> {}, -1);
     }
 
     RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation,
-            LongConsumer beforeLogFlush) {
+            LongConsumer beforeLogFlush, long replayThroughIndex) {
         this.store = store;
         this.incarnation = incarnation;
         this.beforeLogFlush = beforeLogFlush;
+        this.replayThroughIndex = replayThroughIndex;
         this.voters = group.getPeers().stream().map(RaftPeer::getRaftPeerProto).collect(Collectors.toUnmodifiableSet());
     }
 
@@ -50,6 +52,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
         if (!bootstrapped) {
             throw new RatisPointNode.UnavailableException("The committed point bootstrap has not been applied");
         }
+        if (getLastAppliedTermIndex().getIndex() < replayThroughIndex) {
+            throw new RatisPointNode.UnavailableException("The retained committed prefix is still replaying");
+        }
     }
 
     synchronized void replyWhileReady(Runnable reply) throws IOException {
@@ -59,7 +64,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     synchronized void checkAdmission(PointCommand command) throws IOException {
         if (command instanceof PointCommand.Bootstrap bootstrap) {
-            ensureActive();
+            if (replayThroughIndex >= 0) {
+                ensureReady();
+            } else {
+                ensureActive();
+            }
             if (!incarnation.equals(bootstrap.incarnation())) {
                 throw new IllegalArgumentException("Bootstrap incarnation must match the local group");
             }
@@ -114,10 +123,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     @Override
     public synchronized void notifyConfigurationChanged(long term, long index, RaftConfigurationProto configuration) {
-        if (configuration.getPeersCount() != voters.size()
-                || !configuration.getPeersList().containsAll(voters)
-                || configuration.getOldPeersCount() != 0 || configuration.getListenersCount() != 0
-                || configuration.getOldListenersCount() != 0) {
+        if (!RatisLogRecovery.matchesFixedVoters(configuration, voters)) {
             fence("Committed configuration does not match the fixed voter group", null);
         }
         // Ratis 3.2.1 calls notifyTermIndexUpdated for the same configuration entry.
@@ -156,12 +162,12 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     @Override
     public synchronized void pause() {
-        fence("Unexpected snapshot installation in the genesis profile", null);
+        fence("Unexpected snapshot installation in the retained-log profile", null);
     }
 
     @Override
     public synchronized void reinitialize() throws IOException {
-        throw fence("Snapshot installation is disabled in the genesis profile", null);
+        throw fence("Snapshot installation is disabled in the retained-log profile", null);
     }
 
     synchronized void beginClose() {

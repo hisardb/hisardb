@@ -1,0 +1,419 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import com.google.protobuf.ByteString;
+import io.github.sefamertkaya.hisardb.v1.PointServiceGrpc;
+import io.github.sefamertkaya.hisardb.v1.PutRequest;
+import io.grpc.ForwardingServerCall.SimpleForwardingServerCall;
+import io.grpc.ForwardingServerCallListener.SimpleForwardingServerCallListener;
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.Metadata;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.ratis.proto.RaftProtos.RaftGroupProto;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftPeer;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.util.ProtoUtils;
+
+/** Runs one real voter in an independently killable JVM for process crash tests. */
+final class PointVoterProcess implements AutoCloseable {
+    enum Cut { NONE, BEFORE_COMMIT, BEFORE_BATCH, BEFORE_REPLY }
+
+    record Progress(long flushed, long committed, long applied, boolean leader) {}
+
+    // The before-commit log-worker hook has an index but no term.
+    record CutPoint(long term, long index, long flushed, long committed, long applied) {}
+
+    private static final HexFormat HEX = HexFormat.of();
+    private static final Duration CONTROL_TIMEOUT = Duration.ofSeconds(20);
+    private static final Duration CHILD_WATCHDOG = Duration.ofMinutes(3);
+
+    private final Path control;
+    private final Path console;
+    private final Process process;
+    private ManagedChannel channel;
+
+    private PointVoterProcess(Path control, Path console, Process process) {
+        this.control = control;
+        this.console = console;
+        this.process = process;
+    }
+
+    static PointVoterProcess start(Path voterDirectory, Path controlDirectory, RaftPeerId id,
+            RaftGroup group, ByteString incarnation, boolean recover, Cut cut, ByteString key) throws IOException {
+        if (recover && cut != Cut.NONE) {
+            throw new IllegalArgumentException("A replay process does not inject a cut");
+        }
+        if (cut != Cut.NONE && key.isEmpty()) {
+            throw new IllegalArgumentException("A crash cut requires a target key");
+        }
+        Path control = Files.createDirectory(controlDirectory.toAbsolutePath());
+        Path console = control.resolve("console.log");
+        Path java = Path.of(System.getProperty("java.home"), "bin", "java");
+        String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        String groupProto = Base64.getEncoder().encodeToString(ProtoUtils.toRaftGroupProtoBuilder(group)
+                .build().toByteArray());
+        var process = new ProcessBuilder(List.of(java.toString(), "--enable-native-access=ALL-UNNAMED",
+                "-cp", classpath, Child.class.getName(), voterDirectory.toAbsolutePath().toString(),
+                control.toString(), HEX.formatHex(id.toByteString().toByteArray()), groupProto,
+                HEX.formatHex(incarnation.toByteArray()), Boolean.toString(recover), cut.name(),
+                HEX.formatHex(key.toByteArray())))
+                .redirectErrorStream(true)
+                .redirectOutput(console.toFile())
+                .start();
+        return new PointVoterProcess(control, console, process);
+    }
+
+    void awaitReady() throws IOException, InterruptedException {
+        int port = Integer.parseInt(awaitFile("ready"));
+        if (channel == null) {
+            channel = ManagedChannelBuilder.forAddress(InetAddress.getLoopbackAddress().getHostAddress(), port)
+                    .disableRetry().usePlaintext().build();
+        }
+    }
+
+    PointServiceGrpc.PointServiceBlockingStub stub() {
+        ensureChannel();
+        return PointServiceGrpc.newBlockingStub(channel);
+    }
+
+    PointServiceGrpc.PointServiceFutureStub futureStub() {
+        ensureChannel();
+        return PointServiceGrpc.newFutureStub(channel);
+    }
+
+    CutPoint awaitCut() throws IOException, InterruptedException {
+        String[] values = awaitFile("cut").split(" ");
+        return new CutPoint(Long.parseLong(values[0]), Long.parseLong(values[1]), Long.parseLong(values[2]),
+                Long.parseLong(values[3]), Long.parseLong(values[4]));
+    }
+
+    Progress progress() throws IOException {
+        return parseProgress(Files.readString(control.resolve("progress")));
+    }
+
+    Progress sampleProgress() throws IOException, InterruptedException {
+        Files.deleteIfExists(control.resolve("sampled-progress"));
+        Files.createFile(control.resolve("sample-progress"));
+        return parseProgress(awaitFile("sampled-progress"));
+    }
+
+    private static Progress parseProgress(String encoded) {
+        String[] values = encoded.split(" ");
+        return new Progress(Long.parseLong(values[0]), Long.parseLong(values[1]), Long.parseLong(values[2]),
+                Boolean.parseBoolean(values[3]));
+    }
+
+    void requestBootstrap() throws IOException {
+        Files.writeString(control.resolve("bootstrap-requested"), "");
+    }
+
+    void armCut() throws IOException {
+        Files.writeString(control.resolve("armed"), "");
+    }
+
+    void isolateInbound() throws IOException {
+        Files.writeString(control.resolve("isolate"), "");
+    }
+
+    void blockSender(RaftPeerId sender) throws IOException {
+        Files.writeString(control.resolve(senderFile(sender)), "");
+    }
+
+    void healInbound() throws IOException {
+        Files.deleteIfExists(control.resolve("isolate"));
+        try (var entries = Files.newDirectoryStream(control, "block-*")) {
+            for (Path entry : entries) {
+                Files.deleteIfExists(entry);
+            }
+        }
+    }
+
+    void kill() throws IOException, InterruptedException {
+        process.destroyForcibly();
+        awaitExit("forced kill");
+    }
+
+    void stopGracefully() throws IOException, InterruptedException {
+        Files.writeString(control.resolve("stop"), "");
+        awaitExit("orderly stop");
+        if (process.exitValue() != 0) {
+            throw new IOException("Child voter shutdown failed with status " + process.exitValue()
+                    + ". Console: " + console);
+        }
+    }
+
+    private void awaitExit(String reason) throws IOException, InterruptedException {
+        if (!process.waitFor(CONTROL_TIMEOUT.toNanos(), TimeUnit.NANOSECONDS)) {
+            throw new IOException("Child voter did not exit after " + reason + ". Console: " + console);
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        process.destroyForcibly();
+        if (channel != null) {
+            channel.shutdownNow();
+        }
+        try {
+            awaitExit("forced kill");
+            if (channel != null && !channel.awaitTermination(5, TimeUnit.SECONDS)) {
+                throw new IOException("Child voter's gRPC channel did not shut down");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while cleaning up the child voter. Console: " + console, interrupted);
+        }
+    }
+
+    private void ensureChannel() {
+        if (channel == null) {
+            throw new IllegalStateException("Wait for the child voter before creating a stub");
+        }
+    }
+
+    private String awaitFile(String name) throws IOException, InterruptedException {
+        Path signal = control.resolve(name);
+        long deadline = System.nanoTime() + CONTROL_TIMEOUT.toNanos();
+        while (System.nanoTime() < deadline) {
+            if (Files.exists(signal)) {
+                return Files.readString(signal);
+            }
+            if (!process.isAlive()) {
+                throw new IOException("Child voter exited with status " + process.exitValue()
+                        + " before publishing " + name + ". Console: " + console);
+            }
+            TimeUnit.MILLISECONDS.sleep(10);
+        }
+        throw new IOException("Child voter did not publish " + name + ". Console: " + console);
+    }
+
+    private static String senderFile(RaftPeerId id) {
+        return "block-" + HEX.formatHex(id.toByteString().toByteArray());
+    }
+
+    private static void publish(Path control, String name, String value) throws IOException {
+        Path staged = control.resolve(name + ".tmp");
+        Files.writeString(staged, value);
+        Files.move(staged, control.resolve(name), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    /** Entry point launched by the test runner. */
+    public static final class Child {
+        private Child() {}
+
+        public static void main(String[] args) throws Exception {
+            Path directory = Path.of(args[0]);
+            Path control = Path.of(args[1]);
+            var id = RaftPeerId.valueOf(org.apache.ratis.thirdparty.com.google.protobuf.ByteString.copyFrom(
+                    HEX.parseHex(args[2])));
+            var group = readGroup(args[3]);
+            var incarnation = ByteString.copyFrom(HEX.parseHex(args[4]));
+            boolean recover = Boolean.parseBoolean(args[5]);
+            var cut = Cut.valueOf(args[6]);
+            var gate = new Gate(cut, ByteString.copyFrom(HEX.parseHex(args[7])), control.resolve("armed"));
+            try (var node = recover ? RatisPointNode.recover(directory, id, group, incarnation)
+                    : RatisPointNode.start(directory, id, group, incarnation, gate::beforeLogFlush,
+                            gate::beforeWrite, (sender, receiver) -> !Files.exists(control.resolve("isolate"))
+                                    && !Files.exists(control.resolve(senderFile(sender))))) {
+                gate.node = node;
+                var server = PointRpcService.startLoopback(node, PointFaultCluster.CLOCK, gate);
+                try {
+                    var previous = reportProgress(node, control, null);
+                    publish(control, "ready", Integer.toString(server.getPort()));
+                    report(node, control, incarnation, gate, recover, previous);
+                } finally {
+                    gate.released.countDown();
+                    server.shutdownNow();
+                    server.awaitTermination(5, TimeUnit.SECONDS);
+                }
+            }
+        }
+
+        private static RaftGroup readGroup(String encoded) throws IOException {
+            var proto = RaftGroupProto.parseFrom(Base64.getDecoder().decode(encoded));
+            var peers = proto.getPeersList().stream().map(peer -> RaftPeer.newBuilder(ProtoUtils.toRaftPeer(peer))
+                    .setAdminAddress(optionalAddress(peer.getAdminAddress()))
+                    .setClientAddress(optionalAddress(peer.getClientAddress()))
+                    .setDataStreamAddress(optionalAddress(peer.getDataStreamAddress()))
+                    .build()).toList();
+            return RaftGroup.valueOf(ProtoUtils.toRaftGroupId(proto.getGroupId()), peers);
+        }
+
+        private static String optionalAddress(String address) {
+            // RaftPeer uses null for an unset endpoint. The corresponding proto fields default to empty.
+            return address.isEmpty() ? null : address;
+        }
+
+        private static Progress reportProgress(RatisPointNode node, Path control, Progress previous)
+                throws IOException {
+            var log = node.logProgress();
+            var update = new Progress(log.flushed(), log.committed(), log.applied(), node.isLeader());
+            if (previous == null || !update.equals(previous)) {
+                publish(control, "progress", encodeProgress(update));
+            }
+            return update;
+        }
+
+        private static String encodeProgress(Progress progress) {
+            return "%d %d %d %s".formatted(progress.flushed(), progress.committed(),
+                    progress.applied(), progress.leader());
+        }
+
+        private static void report(RatisPointNode node, Path control, ByteString incarnation, Gate gate,
+                boolean recover, Progress previous) throws Exception {
+            boolean bootstrapped = recover;
+            boolean cutReported = false;
+            CompletableFuture<PointResult> bootstrap = null;
+            long deadline = System.nanoTime() + CHILD_WATCHDOG.toNanos();
+            while (System.nanoTime() < deadline) {
+                if (Files.exists(control.resolve("stop"))) {
+                    return;
+                }
+                boolean sampling = Files.deleteIfExists(control.resolve("sample-progress"));
+                previous = reportProgress(node, control, previous);
+                if (sampling) {
+                    publish(control, "sampled-progress", encodeProgress(previous));
+                }
+                if (!bootstrapped && previous.leader() && Files.exists(control.resolve("bootstrap-requested"))
+                        && (bootstrap == null || bootstrap.isDone())) {
+                    if (bootstrap != null && !bootstrap.isCompletedExceptionally()
+                            && bootstrap.join() == PointResult.Ack.OK) {
+                        bootstrapped = true;
+                    } else {
+                        bootstrap = node.submit(new PointCommand.Bootstrap(incarnation, PointFaultCluster.NOW));
+                    }
+                }
+                Position reached = gate.reached.get();
+                if (!cutReported && reached != null && gate.canReport(reached, previous)) {
+                    publish(control, "cut", "%d %d %d %d %d".formatted(reached.term(), reached.index(),
+                            previous.flushed(), previous.committed(), previous.applied()));
+                    cutReported = true;
+                }
+                TimeUnit.MILLISECONDS.sleep(20);
+            }
+            throw new IOException("Child voter reached its watchdog timeout");
+        }
+    }
+
+    private record Position(long term, long index) {}
+
+    private static final class Gate implements ServerInterceptor {
+        private final Cut cut;
+        private final ByteString key;
+        private final Path armed;
+        private final AtomicReference<Position> reached = new AtomicReference<>();
+        private final CountDownLatch released = new CountDownLatch(1);
+        private volatile RatisPointNode node;
+        private volatile Position replyPosition;
+
+        private Gate(Cut cut, ByteString key, Path armed) {
+            this.cut = cut;
+            this.key = key;
+            this.armed = armed;
+        }
+
+        void beforeLogFlush(long index) {
+            var current = node;
+            if (cut != Cut.BEFORE_COMMIT || current == null || reached.get() != null || !Files.exists(armed)) {
+                return;
+            }
+            try {
+                if (current.commandAt(index).filter(this::matches).isPresent()) {
+                    reached.compareAndSet(null, new Position(-1, index));
+                }
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Could not identify the target log entry", failure);
+            }
+        }
+
+        void beforeWrite(long term, long index, PointCommand command) throws IOException {
+            if ((cut != Cut.BEFORE_BATCH && cut != Cut.BEFORE_REPLY)
+                    || !matches(command) || !Files.exists(armed)) {
+                return;
+            }
+            var position = new Position(term, index);
+            if (cut == Cut.BEFORE_BATCH && reached.compareAndSet(null, position)) {
+                hold();
+            } else if (cut == Cut.BEFORE_REPLY) {
+                replyPosition = position;
+            }
+        }
+
+        private boolean matches(PointCommand command) {
+            return command instanceof PointCommand.Put put && key.equals(put.key());
+        }
+
+        boolean canReport(Position position, Progress progress) {
+            long index = position.index();
+            return switch (cut) {
+                case NONE -> false;
+                case BEFORE_COMMIT -> progress.flushed() >= index && progress.committed() < index
+                        && progress.applied() < index;
+                case BEFORE_BATCH -> progress.committed() >= index && progress.applied() < index;
+                case BEFORE_REPLY -> progress.applied() >= index;
+            };
+        }
+
+        private void hold() throws IOException {
+            try {
+                if (!released.await(CHILD_WATCHDOG.toNanos(), TimeUnit.NANOSECONDS)) {
+                    throw new IOException("Crash cut watchdog expired");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Crash cut was interrupted", interrupted);
+            }
+        }
+
+        @Override
+        public <Req, Resp> ServerCall.Listener<Req> interceptCall(ServerCall<Req, Resp> call,
+                Metadata headers, ServerCallHandler<Req, Resp> next) {
+            if (cut != Cut.BEFORE_REPLY
+                    || !PointServiceGrpc.getPutMethod().getFullMethodName()
+                            .equals(call.getMethodDescriptor().getFullMethodName())) {
+                return next.startCall(call, headers);
+            }
+            var intercepted = new SimpleForwardingServerCall<Req, Resp>(call) {
+                volatile boolean selected;
+
+                @Override
+                public void sendMessage(Resp message) {
+                    var position = replyPosition;
+                    if (selected && position != null && reached.compareAndSet(null, position)) {
+                        try {
+                            hold();
+                        } catch (IOException failure) {
+                            throw new UncheckedIOException("Could not hold the target acknowledgement", failure);
+                        }
+                    }
+                    super.sendMessage(message);
+                }
+            };
+            return new SimpleForwardingServerCallListener<Req>(next.startCall(intercepted, headers)) {
+                @Override
+                public void onMessage(Req request) {
+                    intercepted.selected = request instanceof PutRequest put && key.equals(put.getKey())
+                            && Files.exists(armed);
+                    super.onMessage(request);
+                }
+            };
+        }
+    }
+}

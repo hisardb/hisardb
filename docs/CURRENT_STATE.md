@@ -1,6 +1,6 @@
 # Current state
 
-**December 6, 2026 · M1 committed point path.** M0 planning and M1-01 are complete. The Java 25 build generates v1 bindings and tests a fixed three-voter reference group over loopback. Recovery, snapshot installation and deployment verification are pending.
+**December 6, 2026 · M1 retained-log restart.** The Java 25 reference profile serves point RPCs in a fixed group and rebuilds a voter from its retained log after process termination. Checkpoint publication, follower snapshot installation and deployment verification are pending.
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -18,13 +18,15 @@
 
 **M1-01a complete.** The [build evidence](development/java-build.md) records dependency pins, a clean build and six passing tests for the [v1 point schema](../protocol/src/main/proto/hisardb/v1/point.proto). The RocksDB JNI 9.10.0 checkpoint probe passed on macOS ARM64. Linux checks remain pending.
 
-**M1-01b complete.** The [reference point profile](features/point-reference.md) uses committed markers for Get and synchronous atomic RocksDB application for point commands. The tests cover version fencing, retry conflicts, byte limits and orderly voter loss on macOS ARM64. The profile initializes new groups only.
+**M1-01b complete.** The [reference point profile](features/point-reference.md) uses committed markers for Get and synchronous atomic RocksDB application for point commands. The tests cover version fencing, retry conflicts, byte limits and orderly voter loss on macOS ARM64.
 
 **M1-02a complete.** The [acknowledgement test](features/point-reference.md#acknowledgement-boundaries) held follower log flush and leader RocksDB application independently in the three-voter harness. Put remained pending at both gates, and the value, marker and retry fingerprint were present after orderly shutdown.
 
 **M1-02b complete.** The [three-voter histories](features/point-reference.md#leadership-and-apply-failures) cover failed and lagging application, live-leader isolation, a dropped acknowledgement, election, retained retry and expiry decisions, and a bounded single-key linearizability check.
 
-**Resume at M1-02c** in the [backlog](BACKLOG.md). Define and exercise persistent genesis identity for the group, incarnation and voter alongside Ratis hard-state validation before permitting an existing voter to reopen. Rebuild a new RocksDB generation from the retained committed log and run the pre-commit and batch/reply interruption cases from the [crash matrix](specifications/durable-recovery.md#crash-matrix-for-m1). Restart and snapshot callback/reload ordering remain unverified.
+**M1-02c complete.** The [restart evidence](features/point-reference.md#restart-from-the-retained-log) covers persisted voter identity, missing or truncated Raft history, and three forced process interruptions. The restarted voter rebuilds data and retry state into a fresh RocksDB generation. It validates prior durable positions without using older generations for service.
+
+**Resume at M1-02d** in the [backlog](BACKLOG.md). Define the immutable checkpoint manifest and stage a RocksDB checkpoint from a quiesced applied prefix. Verify the embedded position and sync the staged files and directories before adding guarded pointer publication. Then exercise local publication, restart and purge in the [crash matrix](specifications/durable-recovery.md#crash-matrix-for-m1). Snapshot installation and callback/reload ordering remain in M1-02e.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
@@ -55,7 +56,7 @@ import org.apache.ratis.util.SizeInBytes;
 
 /**
  * Fixed-group reference node for a trusted local test environment.
- * The genesis-only profile requires a new directory and exposes no restart API.
+ * Recovery replays a retained log from genesis into a new point store.
  */
 final class RatisPointNode implements AutoCloseable {
     private static final String LOOPBACK = "127.0.0.1";
@@ -70,14 +71,16 @@ final class RatisPointNode implements AutoCloseable {
     private final ByteString incarnation;
     private final ClientId clientId = ClientId.randomId();
     private final RatisPointStateMachine stateMachine;
+    private final VoterGenesis voterOwner;
     private boolean closed;
 
     private RatisPointNode(RaftServer server, RaftGroupId groupId, ByteString incarnation,
-            RatisPointStateMachine stateMachine) {
+            RatisPointStateMachine stateMachine, VoterGenesis voterOwner) {
         this.server = server;
         this.groupId = groupId;
         this.incarnation = incarnation;
         this.stateMachine = stateMachine;
+        this.voterOwner = voterOwner;
     }
 
     static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation)
@@ -93,7 +96,27 @@ final class RatisPointNode implements AutoCloseable {
 
     static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
-            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage)
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) throws IOException {
+        return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
+                StartupOption.FORMAT);
+    }
+
+    static RatisPointNode recover(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation)
+            throws IOException {
+        return recover(directory, localId, group, incarnation, index -> {}, (term, index, command) -> {},
+                (sender, receiver) -> true);
+    }
+
+    static RatisPointNode recover(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) throws IOException {
+        return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
+                StartupOption.RECOVER);
+    }
+
+    private static RatisPointNode launch(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, StartupOption option)
             throws IOException {
         Objects.requireNonNull(directory, "directory");
         Objects.requireNonNull(localId, "localId");
@@ -111,13 +134,23 @@ final class RatisPointNode implements AutoCloseable {
                 throw new IllegalArgumentException("Every voter must have a distinct local peer port");
             }
         }
-        Files.createDirectory(directory);
-        Path log = Files.createDirectory(directory.resolve("raft"));
-        var machine = new RatisPointStateMachine(
-                RocksPointStore.create(directory.resolve("points"), incarnation, beforeWrite),
-                group, incarnation, beforeLogFlush);
+        boolean recovering = option == StartupOption.RECOVER;
+        VoterGenesis owner = recovering ? VoterGenesis.open(directory, localId, group, incarnation)
+                : VoterGenesis.create(directory, localId, group, incarnation);
         RaftServer started = null;
+        RocksPointStore store = null;
         try {
+            Path log = directory.resolve("raft");
+            long replayThroughIndex = -1;
+            if (recovering) {
+                var witnesses = PointRecoveryWitness.load(directory, incarnation);
+                replayThroughIndex = RatisLogRecovery.verify(log, group, incarnation, LOG_BATCH_BYTES, witnesses);
+            } else {
+                Files.createDirectory(log);
+            }
+            String pointGeneration = recovering ? "points-replay-" + UUID.randomUUID() : "points";
+            store = RocksPointStore.create(directory.resolve(pointGeneration), incarnation, beforeWrite);
+            var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex);
             var parameters = new Parameters();
             GrpcConfigKeys.Server.setServicesCustomizer(parameters,
                     (builder, services) -> builder.intercept(new PeerProtocolOnly(localId, allowPeerMessage)));
@@ -125,16 +158,20 @@ final class RatisPointNode implements AutoCloseable {
                     .setServerId(localId)
                     .setGroup(group)
                     .setStateMachineRegistry(id -> group.getGroupId().equals(id) ? machine : null)
-                    .setOption(StartupOption.FORMAT)
+                    .setOption(option)
                     .setProperties(properties(log, loopbackPort(group.getPeer(localId))))
                     .setParameters(parameters)
                     .build();
             started.start();
             started.getDivision(group.getGroupId());
-            return new RatisPointNode(started, group.getGroupId(), incarnation, machine);
+            return new RatisPointNode(started, group.getGroupId(), incarnation, machine, owner);
         } catch (IOException | RuntimeException | Error failure) {
             closeAfterFailure(started, failure);
-            closeAfterFailure(machine, failure);
+            closeAfterFailure(store, failure);
+            closeAfterFailure(owner, failure);
+            if (recovering && failure instanceof CompletionException) {
+                throw new IOException("Ratis could not recover the retained voter log", failure);
+            }
             throw failure;
         }
     }
@@ -225,8 +262,8 @@ final class RatisPointNode implements AutoCloseable {
         }
         closed = true;
         stateMachine.beginClose();
-        try (stateMachine; server) {
-            // Close Ratis and drain its callbacks before releasing the RocksDB store.
+        try (voterOwner; stateMachine; server) {
+            // Drain Ratis callbacks and close the point store before releasing directory ownership.
         }
     }
 

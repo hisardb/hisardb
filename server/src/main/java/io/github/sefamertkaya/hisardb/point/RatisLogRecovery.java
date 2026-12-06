@@ -1,0 +1,281 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import org.apache.ratis.proto.RaftProtos.LogEntryProto;
+import org.apache.ratis.proto.RaftProtos.RaftConfigurationProto;
+import org.apache.ratis.proto.RaftProtos.RaftPeerProto;
+import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto.Type;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftPeer;
+import org.apache.ratis.server.RaftServerConfigKeys.Log.CorruptionPolicy;
+import org.apache.ratis.server.raftlog.segmented.LogSegment;
+import org.apache.ratis.server.raftlog.segmented.LogSegmentPath;
+import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLogFormat;
+import org.apache.ratis.server.storage.RaftStorageDirectory;
+import org.apache.ratis.thirdparty.com.google.protobuf.CodedOutputStream;
+import org.apache.ratis.util.SizeInBytes;
+
+/** Checks the pinned Ratis 3.2.1 no-snapshot layout before RECOVER can change it. */
+final class RatisLogRecovery {
+    private static final Pattern SEGMENT = Pattern.compile("log_(?:inprogress_(\\d+)|(\\d+)-(\\d+))");
+    private static final Set<String> GROUP_FILES = Set.of(RaftStorageDirectory.CURRENT_DIR_NAME,
+            RaftStorageDirectory.STATE_MACHINE_DIR_NAME, RaftStorageDirectory.TMP_DIR_NAME, "in_use.lock");
+    private static final long MAX_CONFIGURATION_BYTES = 1_048_576;
+    private static final long MAX_METADATA_BYTES = 65_536;
+
+    private RatisLogRecovery() {}
+
+    static long verify(Path raft, RaftGroup group, com.google.protobuf.ByteString incarnation,
+            SizeInBytes maxEntrySize, List<PointRecoveryWitness.Position> witnesses) throws IOException {
+        requireDirectory(raft);
+        Path groupDir = raft.resolve(group.getGroupId().getUuid().toString());
+        requireDirectory(groupDir);
+        try (var entries = Files.list(raft)) {
+            if (entries.anyMatch(path -> !path.equals(groupDir))) {
+                throw new IOException("Raft storage contains an unexpected group directory");
+            }
+        }
+        try (var entries = Files.list(groupDir)) {
+            if (entries.anyMatch(path -> !GROUP_FILES.contains(path.getFileName().toString()))) {
+                throw new IOException("Unexpected file in the Raft group directory");
+            }
+        }
+        requireNoSnapshot(groupDir, RaftStorageDirectory.STATE_MACHINE_DIR_NAME);
+        requireNoSnapshot(groupDir, RaftStorageDirectory.TMP_DIR_NAME);
+        Path raftLock = groupDir.resolve("in_use.lock");
+        if (!Files.notExists(raftLock, NOFOLLOW_LINKS) && !Files.isRegularFile(raftLock, NOFOLLOW_LINKS)) {
+            throw new IOException("Invalid Raft storage lock file");
+        }
+
+        Path current = groupDir.resolve(RaftStorageDirectory.CURRENT_DIR_NAME);
+        requireDirectory(current);
+        long hardTerm = readHardTerm(current.resolve("raft-meta"), group);
+        Path configurationFile = current.resolve("raft-meta.conf");
+        requireBoundedFile(configurationFile, MAX_CONFIGURATION_BYTES);
+        LogEntryProto configuration = LogEntryProto.parseFrom(Files.readAllBytes(configurationFile));
+        Set<RaftPeerProto> voters = group.getPeers().stream().map(RaftPeer::getRaftPeerProto)
+                .collect(Collectors.toUnmodifiableSet());
+        if (!configuration.hasConfigurationEntry() || !matchesFixedVoters(configuration.getConfigurationEntry(), voters)) {
+            throw new IOException("Persisted Raft configuration differs from the fixed voter group");
+        }
+
+        var pendingWitnesses = new HashMap<Long, Long>();
+        long lastWitnessIndex = -1;
+        for (var witness : witnesses) {
+            Long previous = pendingWitnesses.putIfAbsent(witness.index(), witness.term());
+            if (witness.index() < 0 || witness.term() <= 0 || (previous != null && previous != witness.term())) {
+                throw new IOException("Point recovery witnesses contradict one another");
+            }
+            lastWitnessIndex = Math.max(lastWitnessIndex, witness.index());
+        }
+        var prefix = new Prefix(hardTerm, configuration, voters, incarnation, pendingWitnesses);
+        var segments = new ArrayList<Segment>();
+        try (var entries = Files.newDirectoryStream(current)) {
+            for (Path file : entries) {
+                String name = file.getFileName().toString();
+                if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) {
+                    throw new IOException("Invalid file in Raft log directory: " + name);
+                }
+                var matcher = SEGMENT.matcher(name);
+                if (matcher.matches()) {
+                    if (Files.size(file) < SegmentedRaftLogFormat.getHeaderLength()) {
+                        throw new IOException("Missing segment header: " + name);
+                    }
+                    boolean open = matcher.group(1) != null;
+                    long start = Long.parseLong(matcher.group(open ? 1 : 2));
+                    long end = open ? -1 : Long.parseLong(matcher.group(3));
+                    segments.add(new Segment(LogSegmentPath.matchLogSegment(file), start, end, open));
+                } else if (!name.equals("raft-meta") && !name.equals("raft-meta.conf")
+                        && !name.equals("raft-meta.tmp") && !name.equals("raft-meta.conf.tmp")) {
+                    throw new IOException("Unexpected file in Raft log directory: " + name);
+                }
+            }
+            segments.sort(Comparator.comparingLong(Segment::start));
+            for (var segment : segments) {
+                prefix.scan(segment, maxEntrySize);
+            }
+        } catch (UncheckedIOException failure) {
+            throw failure.getCause();
+        } catch (RuntimeException failure) {
+            throw new IOException("Invalid retained Raft segment", failure);
+        }
+        if (!prefix.matchedConfiguration) {
+            throw new IOException("Persisted Raft configuration is missing from the contiguous retained log");
+        }
+        if (!pendingWitnesses.isEmpty()) {
+            throw new IOException("Retained Raft log is missing a durably applied point position");
+        }
+        // This is a serving fence. Only RaftLogBase.open and live Raft consensus
+        // establish the commit index from which the fresh store can apply entries.
+        return Math.max(lastWitnessIndex, Math.max(prefix.metadataCommitIndex, configuration.getIndex()));
+    }
+
+    static boolean matchesFixedVoters(RaftConfigurationProto configuration, Set<RaftPeerProto> voters) {
+        return configuration.getPeersCount() == voters.size()
+                && configuration.getPeersList().containsAll(voters)
+                && configuration.getOldPeersCount() == 0
+                && configuration.getListenersCount() == 0
+                && configuration.getOldListenersCount() == 0;
+    }
+
+    private static long readHardTerm(Path metadata, RaftGroup group) throws IOException {
+        requireBoundedFile(metadata, MAX_METADATA_BYTES);
+        var state = new Properties();
+        try (var reader = Files.newBufferedReader(metadata)) {
+            state.load(reader);
+            if (!state.stringPropertyNames().equals(Set.of("term", "votedFor"))) {
+                throw new IOException("Invalid persisted Raft term and vote fields");
+            }
+            long term = Long.parseLong(state.getProperty("term"));
+            String vote = state.getProperty("votedFor");
+            if (term <= 0 || (!vote.isEmpty() && group.getPeers().stream()
+                    .noneMatch(peer -> peer.getId().toString().equals(vote)))) {
+                throw new IOException("Persisted Raft term or vote contradicts the voter group");
+            }
+            return term;
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("Malformed Raft hard-state metadata", failure);
+        }
+    }
+
+    private static void requireBoundedFile(Path path, long maxBytes) throws IOException {
+        if (!Files.isRegularFile(path, NOFOLLOW_LINKS) || Files.size(path) == 0 || Files.size(path) > maxBytes) {
+            throw new IOException("Missing or invalid Raft metadata file: " + path.getFileName());
+        }
+    }
+
+    private static void requireDirectory(Path path) throws IOException {
+        if (!Files.isDirectory(path, NOFOLLOW_LINKS)) {
+            throw new IOException("Missing or invalid Raft directory: " + path.getFileName());
+        }
+    }
+
+    private static void requireNoSnapshot(Path groupDir, String name) throws IOException {
+        Path path = groupDir.resolve(name);
+        if (!Files.notExists(path, NOFOLLOW_LINKS)) {
+            requireDirectory(path);
+            try (var contents = Files.newDirectoryStream(path)) {
+                if (contents.iterator().hasNext()) {
+                    throw new IOException("Snapshot or staging data is present in Raft directory " + name);
+                }
+            }
+        }
+    }
+
+    private record Segment(LogSegmentPath path, long start, long end, boolean open) {}
+
+    private static final class Prefix {
+        private final long hardTerm;
+        private final LogEntryProto configurationFile;
+        private final Set<RaftPeerProto> voters;
+        private final com.google.protobuf.ByteString incarnation;
+        private final Map<Long, Long> pendingWitnesses;
+        private long nextIndex;
+        private long lastTerm;
+        private long metadataCommitIndex = -1;
+        private long encodedBytes;
+        private boolean matchedConfiguration;
+        private boolean sawOpenSegment;
+
+        private Prefix(long hardTerm, LogEntryProto configurationFile, Set<RaftPeerProto> voters,
+                com.google.protobuf.ByteString incarnation, Map<Long, Long> pendingWitnesses) {
+            this.hardTerm = hardTerm;
+            this.configurationFile = configurationFile;
+            this.voters = voters;
+            this.incarnation = incarnation;
+            this.pendingWitnesses = pendingWitnesses;
+        }
+
+        private void scan(Segment segment, SizeInBytes maxEntrySize) throws IOException {
+            if (sawOpenSegment || segment.start() != nextIndex) {
+                throw new IOException("Retained Raft segments contain a gap, overlap or repeated open segment");
+            }
+            sawOpenSegment = segment.open();
+            encodedBytes = SegmentedRaftLogFormat.getHeaderLength();
+            Path file = segment.path().getPath();
+            LogSegment.readSegmentFile(file.toFile(), segment.path().getStartEnd(), maxEntrySize,
+                    CorruptionPolicy.EXCEPTION, null, this::accept);
+            if (segment.open()) {
+                verifyOpenPadding(file);
+            } else if (nextIndex - 1 != segment.end() || Files.size(file) != encodedBytes) {
+                throw new IOException("Closed Raft segment does not match its declared range or length");
+            }
+        }
+
+        private void accept(LogEntryProto entry) {
+            try {
+                if (entry.getIndex() != nextIndex || entry.getTerm() <= 0 || entry.getTerm() < lastTerm
+                        || entry.getTerm() > hardTerm || (nextIndex == 0 && !entry.hasConfigurationEntry())) {
+                    throw new IOException("Invalid Raft prefix at index " + nextIndex);
+                }
+                Long witnessedTerm = pendingWitnesses.remove(nextIndex);
+                if (witnessedTerm != null && witnessedTerm != entry.getTerm()) {
+                    throw new IOException("Retained Raft term disagrees with durably applied point position " + nextIndex);
+                }
+                switch (entry.getLogEntryBodyCase()) {
+                    case CONFIGURATIONENTRY -> {
+                        if (!matchesFixedVoters(entry.getConfigurationEntry(), voters)) {
+                            throw new IOException("Retained Raft entry has a different voter configuration");
+                        }
+                        if (entry.getIndex() == configurationFile.getIndex()) {
+                            matchedConfiguration = entry.equals(configurationFile);
+                        }
+                    }
+                    case METADATAENTRY -> {
+                        long commit = entry.getMetadataEntry().getCommitIndex();
+                        if (commit < 0 || commit >= nextIndex || commit < metadataCommitIndex) {
+                            throw new IOException("Retained Raft commit metadata contradicts the log");
+                        }
+                        metadataCommitIndex = commit;
+                    }
+                    case STATEMACHINELOGENTRY -> {
+                        if (entry.getStateMachineLogEntry().getType() != Type.WRITE) {
+                            throw new IOException("Unsupported Raft application entry type");
+                        }
+                        if (RatisPointStateMachine.decodeCommand(entry) instanceof PointCommand.Bootstrap bootstrap
+                                && !incarnation.equals(bootstrap.incarnation())) {
+                            throw new IOException("Retained bootstrap has a different cluster incarnation");
+                        }
+                    }
+                    default -> throw new IOException("Unrecognized retained Raft entry");
+                }
+                int payload = entry.getSerializedSize();
+                encodedBytes += (long) payload + CodedOutputStream.computeUInt32SizeNoTag(payload) + Integer.BYTES;
+                nextIndex = Math.incrementExact(nextIndex);
+                lastTerm = entry.getTerm();
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        }
+
+        private void verifyOpenPadding(Path path) throws IOException {
+            // Ratis treats EOF in a partial last record as the end of the open segment.
+            // Permit its preallocated zero padding, and reject an ambiguous torn record.
+            try (var input = Files.newInputStream(path)) {
+                input.skipNBytes(encodedBytes);
+                byte[] buffer = new byte[8192];
+                for (int read; (read = input.read(buffer)) != -1; ) {
+                    for (int i = 0; i < read; i++) {
+                        if (!SegmentedRaftLogFormat.isTerminator(buffer[i])) {
+                            throw new IOException("Unexpected bytes after the complete open Raft entries");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # Point RPC reference profile
 
-The M1 reference profile runs one fixed Ratis group with loopback-only RPCs and a fresh directory for each voter. It accepts binary Put, Get and Delete through the [v1 schema](../../protocol/src/main/proto/hisardb/v1/point.proto). The integration harness provisions a new group ID and incarnation and submits the incarnation and initial admission clock as a committed bootstrap. Every point operation, including Get, then submits its own Ratis write request to the local node. A missing key returns the missing arm. An empty stored value returns the value arm with zero bytes.
+The M1 reference profile runs one fixed Ratis group with loopback-only RPCs and a dedicated directory for each voter. It accepts binary Put, Get and Delete through the [v1 schema](../../protocol/src/main/proto/hisardb/v1/point.proto). The integration harness provisions a new group ID and incarnation and submits the incarnation and initial admission clock as a committed bootstrap. Every point operation, including Get, then submits its own Ratis write request to the local node. A missing key returns the missing arm. An empty stored value returns the value arm with zero bytes.
 
 The server uses Apache Ratis 3.2.1 with its default metrics provider, RocksDB JNI 9.10.0, and the gRPC Java 1.86.0 shaded Netty transport. The Ratis log uses synchronous segmented storage. Storage writes the value effect, retry state and term/index together in a WAL-enabled synchronous RocksDB batch. Get captures the value during ordered application before syncing its marker. The point service rejects invalid fields before submission and caps the inbound message at 2 MiB. Application rejections expose the [specified status and reason](../specifications/point-api.md#deadlines-results-and-sdk-retries) through the gRPC status code and the ASCII `hisardb-reason` trailer. A deadline can expire after submission while the command is still eligible to commit.
 
@@ -23,7 +23,7 @@ Run `mvn clean verify` on JDK 25. The reactor runs the wire, command, RocksDB an
 
 The M1-01b clean reactor build passed 18 unit tests and one integration test on Java 25.0.2 and macOS ARM64. The unit tests cover the published fingerprint vector, command version rejection, contiguous application, persistent marker inspection after orderly close, retry capacity and bounded pruning. The integration test checks omitted values, exact and oversized payloads, empty and missing results, conflicting concurrent retries, and consensus behavior with one and then two closed voters. It also verifies that the peer transport rejects an admin request.
 
-The reference runtime rejects an existing directory and disables snapshots and membership changes. Only the fresh-group harness may initialize a voter. Recovery must establish the identity and completeness of the committed prefix before serving an existing voter. Leader isolation, storage fault injection, restart and snapshot installation remain M1-02 work. Linux and Kubernetes/OpenShift runtime validation remain pending. The integration test runs all three voters in one JVM and verifies behavior on orderly peer shutdown.
+Fresh genesis requires a new directory. An existing voter opens through the [retained-log recovery path](#restart-from-the-retained-log). Snapshot creation, snapshot installation, and membership changes are disabled. Linux and Kubernetes/OpenShift runtime validation remain pending. The initial integration test runs all three voters in one JVM and exercises orderly peer shutdown.
 
 ## Acknowledgement boundaries
 
@@ -35,7 +35,7 @@ On December 6, 2026, the M1-02a clean reactor build passed 18 unit tests and two
 | Leader's synchronous RocksDB batch | The follower had flushed the entry and the leader had committed it. The batch and its marker were staged, the applied index stayed below the Put index, and the gRPC client was still waiting. |
 | Both operations released | Put acknowledged and a fresh Get returned the written bytes. After orderly shutdown a read-only RocksDB inspection found the same value and mutation fingerprint, with a durable marker covering the Put. |
 
-The follower gate blocks in Ratis 3.2.1's inline `DataApi.flush` callback before the synchronous log output flush. The leader gate blocks immediately before the WAL-enabled synchronous RocksDB write. The test observes the gRPC reply and the relevant indexes. Process-kill, restart and storage fault results remain pending. [Ratis log worker](https://raw.githubusercontent.com/apache/ratis/ratis-3.2.1/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java)
+The follower gate blocks in Ratis 3.2.1's inline `DataApi.flush` callback before the synchronous log output flush. The leader gate blocks immediately before the WAL-enabled synchronous RocksDB write. The test observes the gRPC reply and the relevant indexes. [Ratis log worker](https://raw.githubusercontent.com/apache/ratis/ratis-3.2.1/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java)
 
 ```sh
 mvn '-Dit.test=PointRpcIT#putWaitsForFollowerFlushAndLeaderBatchSync' verify
@@ -58,4 +58,26 @@ One recorded run, in invocation order, returned missing Get (0–6), missing Get
 
 ```sh
 mvn '-Dit.test=PointApplyFailureIT,PointLeadershipIT' verify
+```
+
+## Restart from the retained log
+
+The reference voter durably records its group, incarnation, local voter and exact fixed peer configuration in `voter-genesis`. An exclusive lock covers validation, Ratis startup, replay and shutdown. The manifest requires the configured identity to match. Voter directories from before the manifest was introduced require an independently validated migration. This profile provides no migration command.
+
+Recovery preflights the existing Ratis 3.2.1 term, vote, configuration and contiguous segmented log from index zero before invoking Ratis recovery. Old RocksDB generations are inspected read-only for their last durable term/index. Each witnessed position must exist at the same term in the retained log. This rejects a suffix loss even at a valid record boundary when it contradicts the prior applied position. Evidence of missing metadata, gaps, corruption or a nonzero torn tail fences startup. An empty Raft directory is rejected before Ratis can initialize it. [Ratis storage recovery](https://raw.githubusercontent.com/apache/ratis/ratis-3.2.1/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java)
+
+Ratis establishes commitment and supplies the ordered replay into a new `points-replay-*` RocksDB generation. The prior generation provides a position check only. The node waits for the existing committed bootstrap and the validated startup prefix before accepting point operations, and each Get still requires a new committed marker. If initial formation was interrupted before any bootstrap committed, this recovery path keeps the group fenced. The reference profile retains old generations and needs space for another full replay. Coordinated storage loss or rollback of the log and its witnesses, snapshot recovery, and device-level durability remain outside the verified profile.
+
+The [process termination test](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/PointRestartIT.java) runs three voters in separate JVMs. It forces the original leader process down at each boundary below, elects another leader, and checks the newly built RocksDB generation after the original voter rejoins.
+
+| Process cut | Recorded target index | Recorded flush / commit / apply indexes | Verified result |
+| --- | --- | --- | --- |
+| Local log entry flushed, without quorum commitment | 9 | 9 / 8 / 8 | The surviving majority and the replayed store had no value or retry outcome for the uncommitted Put. A previously acknowledged value survived. |
+| Committed Put held before the synchronous RocksDB batch | 9 | 10 / 10 / 8 | The new leader read the committed value. After an overwrite, retrying the original request acknowledged without replacing the later value. The restarted voter rebuilt the value, watermark, applied marker and retry fingerprints. |
+| Synchronous batch applied, successful reply held | 9 | 10 / 10 / 9 | Both the new leader and the restarted voter preserved the committed result and retry behavior. The original caller received no successful response. |
+
+The single-voter case also serves a committed read after rebuilding from its own retained log. It rejects missing hard state, a missing log and a truncated suffix without reformatting the voter. Validation ran on macOS ARM64 with Java 25.0.2.
+
+```sh
+mvn '-Dit.test=PointRestartIT' verify
 ```
