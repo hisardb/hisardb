@@ -237,7 +237,7 @@ M1-02d3b4a lets Ratis purge the log prefix that a published base covers, and let
 
 The recovery open of the checkpoint root no longer deletes superseded images. A restart prunes them only after it has verified the base against the log and used it, so a rejected start cannot remove a newer image (`CheckpointPublisherTest`). Deliberate breakages each made a test fail: accepting a purged log without a base, dropping the gap rule (the test hung, because Ratis does not detect the gap, so the test now bounds the attempt) and reporting a snapshot after a failed publication.
 
-On December 6, 2026, `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 67 server unit and 22 integration tests. One independent read-only review found no path by which a purge precedes durable publication or `verify` accepts a log that cannot resume from the base. Its findings are fixed or recorded here.
+On December 6, 2026, `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 67 server unit and 22 integration tests. The same tests passed on Linux x86-64 in [CI run 47682859796](https://github.com/sefamertkaya/hisardb/actions/runs/47682859796) for commit 0847a08. One independent read-only review found no path by which a purge precedes durable publication or `verify` accepts a log that cannot resume from the base. Its findings are fixed or recorded here.
 
 Limits of this evidence:
 
