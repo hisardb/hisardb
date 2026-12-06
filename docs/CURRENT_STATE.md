@@ -1,6 +1,6 @@
 # Current state
 
-**December 6, 2026 · M1 checkpoint publication.** The Java 25 reference profile serves point RPCs in a fixed group, rebuilds a voter from its retained log after process termination and can stage, locally publish and restore a verified checkpoint outside the node. Restart from a base in the node, follower snapshot installation and deployment verification are pending.
+**December 6, 2026 · M1 checkpoint publication.** The Java 25 reference profile serves point RPCs in a fixed group, rebuilds a voter from its retained log after process termination and can stage, publish and restore a verified checkpoint, and each voter publishes one through the Ratis snapshot path without using it at restart. Restart from a base, follower snapshot installation and deployment verification are pending.
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -34,7 +34,11 @@
 
 **M1-02d3a complete.** The [restore evidence](features/point-reference.md#checkpoint-restore) covers a fresh writable generation built from the verified published base by linking or copying the tables and copying everything else. Position, incarnation and retry occupancy are validated, and the restored store plus the committed suffix equals a store that applied the whole history. Nothing in the node uses it yet.
 
-**Resume at M1-02d3b** in the [backlog](BACKLOG.md). First research how Ratis 3.2.1 triggers `takeSnapshot` and purges, and record a decision if needed. Then publish a local checkpoint from the node, select the base at restart, replay only the committed suffix and keep a purge behind durable publication. Build the generation under a temporary name or clean partial ones, and cover real process termination, a missing suffix, unreferenced images and the fresh-incarnation restore fence. Follower installation remains in M1-02e.
+**M1-02d3b1 complete.** The [Ratis snapshot and purge note](research/2026-12-06-ratis-snapshot-purge.md) records how a snapshot is triggered, what Ratis does with the returned index, when it purges and how it replays from the latest snapshot at start. It is based on source reading and two bytecode checks, and nothing ran live.
+
+**M1-02d3b2 complete.** The [node checkpoint evidence](features/point-reference.md#local-checkpoints-in-the-node) covers a voter that publishes a checkpoint of its applied prefix through the Ratis snapshot path while the whole log stays retained. Restart still replays from the first entry and reports no earlier base.
+
+**Resume at M1-02d3b3** in the [backlog](BACKLOG.md). Select the published base at restart, restore a generation with `CheckpointRestore` under a temporary name, seed the state machine's last applied position from the base and verify before Ratis starts that the retained log holds a contiguous committed run from the entry after the base, because Ratis does not detect a gap. Compare the result with a genesis replay of the same log. Purge and process-termination cut points follow in M1-02d3b4, and follower installation remains in M1-02e.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

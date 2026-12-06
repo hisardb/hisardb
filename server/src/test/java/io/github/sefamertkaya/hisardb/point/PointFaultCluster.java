@@ -30,6 +30,8 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
+import java.util.function.Consumer;
+import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftPeer;
@@ -44,9 +46,11 @@ final class PointFaultCluster implements AutoCloseable {
     private final ByteString incarnation;
     private final List<RaftPeer> peers;
     private final List<RatisPointNode> nodes;
+    private final RaftGroup group;
 
     private PointFaultCluster(Path directory, ByteString incarnation, List<RaftPeer> peers,
-            List<RatisPointNode> nodes) {
+            List<RatisPointNode> nodes, RaftGroup group) {
+        this.group = group;
         this.directory = directory;
         this.incarnation = incarnation;
         this.peers = List.copyOf(peers);
@@ -55,6 +59,12 @@ final class PointFaultCluster implements AutoCloseable {
 
     static PointFaultCluster start(Path directory, List<RocksPointStore.BeforeWrite> beforeWrites,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) throws IOException {
+        return start(directory, beforeWrites, allowPeerMessage, properties -> {});
+    }
+
+    static PointFaultCluster start(Path directory, List<RocksPointStore.BeforeWrite> beforeWrites,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning)
+            throws IOException {
         if (beforeWrites.size() != VOTERS) {
             throw new IllegalArgumentException("Provide one write hook per voter");
         }
@@ -66,9 +76,9 @@ final class PointFaultCluster implements AutoCloseable {
             for (int slot = 0; slot < VOTERS; slot++) {
                 var peer = peers.get(slot);
                 nodes.add(RatisPointNode.start(directory.resolve(peer.getId().toString()), peer.getId(), group,
-                        incarnation, index -> {}, beforeWrites.get(slot), allowPeerMessage));
+                        incarnation, index -> {}, beforeWrites.get(slot), allowPeerMessage, tuning));
             }
-            return new PointFaultCluster(directory, incarnation, peers, nodes);
+            return new PointFaultCluster(directory, incarnation, peers, nodes, group);
         } catch (IOException | RuntimeException | Error failure) {
             try {
                 closeNodes(nodes);
@@ -89,6 +99,14 @@ final class PointFaultCluster implements AutoCloseable {
 
     RaftPeerId peerId(int slot) {
         return peers.get(slot).getId();
+    }
+
+    RaftGroup group() {
+        return group;
+    }
+
+    Path voterRoot(int slot) {
+        return directory.resolve(peerId(slot).toString());
     }
 
     Path storePath(int slot) {

@@ -2,6 +2,7 @@ package io.github.sefamertkaya.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.protobuf.ByteString;
@@ -66,6 +67,107 @@ final class RatisPointStateMachineTest {
             var failure = assertThrows(IOException.class, machine::ensureReady);
             assertEquals("Committed configuration does not match the fixed voter group", failure.getMessage());
         }
+    }
+
+    @Test
+    void takeSnapshotPublishesTheAppliedPrefixAndNothingAfterAFailure() throws IOException {
+        var checkpointRoot = directory.resolve("checkpoints");
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var checkpoints = LocalCheckpoints.create(checkpointRoot, store, GROUP, INCARNATION);
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            assertNull(machine.getLatestSnapshot(), "no snapshot before one is published");
+            assertThrows(IOException.class, machine::takeSnapshot, "nothing is applied yet");
+            assertNull(machine.getLatestSnapshot());
+            machine.notifyConfigurationChanged(1, 0, RaftConfigurationProto.newBuilder()
+                    .addPeers(VOTER.getRaftPeerProto()).build());
+            machine.notifyTermIndexUpdated(1, 0);
+            var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            var put = PointCommandCodec.encode(new PointCommand.Put(ByteString.copyFromUtf8("k"),
+                    ByteString.copyFromUtf8("v"), INCARNATION, mutationId(100, 1), 100));
+            machine.applyTransaction(transaction(machine, 1, 2, put)).join();
+
+            assertEquals(2, machine.takeSnapshot());
+            assertEquals(1, machine.getLatestSnapshot().getTerm());
+            assertEquals(2, machine.getLatestSnapshot().getIndex());
+            assertEquals(java.util.List.of(), machine.getLatestSnapshot().getFiles());
+            Path image;
+            try (var images = java.nio.file.Files.list(checkpointRoot.resolve(CheckpointPublisher.IMAGES))) {
+                image = images.findFirst().orElseThrow();
+            }
+            var staged = CheckpointStage.verify(image, LocalCheckpoints.identity(GROUP, INCARNATION),
+                    LocalCheckpoints.MAX_BYTES);
+            assertEquals(2, staged.manifest().index());
+            assertEquals(2, machine.takeSnapshot(), "a repeat at the same position publishes the same base");
+
+            byte[] unsupported = PointCommandCodec.encode(new PointCommand.Get(ByteString.copyFromUtf8("k")))
+                    .toByteArray();
+            unsupported[4] = 2;
+            var failed = transaction(machine, 1, 3, ByteString.copyFrom(unsupported));
+            assertThrows(CompletionException.class, () -> machine.applyTransaction(failed).join());
+            assertThrows(IOException.class, machine::takeSnapshot, "a fenced machine publishes nothing");
+            assertEquals(2, machine.getLatestSnapshot().getIndex(), "no base covers the failed entry");
+            assertEquals(2, checkpoints.current().orElseThrow().index());
+        }
+    }
+
+    @Test
+    void anUncertainPublicationReportsNothingAndStopsFurtherSnapshots() throws IOException {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION, cut -> {
+            if (cut == CheckpointPublisher.Cut.POINTER_SWITCHED) {
+                throw new IOException("Injected failure after the pointer switch");
+            }
+        });
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            machine.notifyTermIndexUpdated(1, 0);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            assertThrows(IOException.class, machine::takeSnapshot);
+            assertNull(machine.getLatestSnapshot(), "an uncertain publication is not reported to Ratis");
+            assertThrows(IOException.class, machine::takeSnapshot, "the fenced publisher refuses another attempt");
+            assertNull(machine.getLatestSnapshot());
+            try (var staging = java.nio.file.Files.list(directory.resolve("checkpoints")
+                    .resolve(CheckpointPublisher.STAGING))) {
+                assertEquals(0, staging.count(), "no stage is left behind");
+            }
+        }
+    }
+
+    @Test
+    void aRejectedPublicationRemovesItsStageAndLeavesTheOwnerUsable() throws IOException {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var first = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION, cut -> {
+            if (cut == CheckpointPublisher.Cut.MANIFEST_CHECKED && first.getAndSet(false)) {
+                throw new IOException("Injected rejection before the stage moved");
+            }
+        });
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            machine.notifyTermIndexUpdated(1, 0);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            assertThrows(IOException.class, machine::takeSnapshot);
+            assertNull(machine.getLatestSnapshot());
+            try (var staging = java.nio.file.Files.list(directory.resolve("checkpoints")
+                    .resolve(CheckpointPublisher.STAGING))) {
+                assertEquals(0, staging.count(), "the rejected stage is removed at once");
+            }
+            assertEquals(1, machine.takeSnapshot(), "a failure before the switch does not fence the owner");
+        }
+    }
+
+    @Test
+    void aMachineWithoutCheckpointsReportsNoSnapshot() throws IOException {
+        try (var machine = createMachine()) {
+            assertEquals(-1, machine.takeSnapshot());
+            assertNull(machine.getLatestSnapshot());
+        }
+    }
+
+    private static ByteString mutationId(long timestamp, int sequence) {
+        return ByteString.copyFrom(java.nio.ByteBuffer.allocate(16).putLong(timestamp << 16 | 0x7000L)
+                .putLong(Long.MIN_VALUE | sequence).array());
     }
 
     private RatisPointStateMachine createMachine() throws IOException {

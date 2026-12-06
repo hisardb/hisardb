@@ -14,6 +14,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiPredicate;
+import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import org.apache.ratis.RaftConfigKeys;
 import org.apache.ratis.conf.Parameters;
@@ -33,6 +34,7 @@ import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.protocol.SnapshotManagementRequest;
 import org.apache.ratis.protocol.exceptions.AlreadyClosedException;
 import org.apache.ratis.protocol.exceptions.LeaderNotReadyException;
 import org.apache.ratis.protocol.exceptions.LeaderSteppingDownException;
@@ -45,6 +47,7 @@ import org.apache.ratis.rpc.CallId;
 import org.apache.ratis.rpc.SupportedRpcType;
 import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.server.storage.RaftStorage.StartupOption;
 import org.apache.ratis.thirdparty.io.grpc.ForwardingServerCallListener.SimpleForwardingServerCallListener;
 import org.apache.ratis.thirdparty.io.grpc.Metadata;
@@ -97,8 +100,17 @@ final class RatisPointNode implements AutoCloseable {
     static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) throws IOException {
+        return start(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
+                properties -> {});
+    }
+
+    /** {@code tuning} adjusts the Ratis properties last. Tests use it to shrink log segments. */
+    static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning)
+            throws IOException {
         return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
-                StartupOption.FORMAT);
+                StartupOption.FORMAT, tuning);
     }
 
     static RatisPointNode recover(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation)
@@ -111,14 +123,15 @@ final class RatisPointNode implements AutoCloseable {
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) throws IOException {
         return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
-                StartupOption.RECOVER);
+                StartupOption.RECOVER, properties -> {});
     }
 
     private static RatisPointNode launch(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
-            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, StartupOption option)
-            throws IOException {
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, StartupOption option,
+            Consumer<RaftProperties> tuning) throws IOException {
         Objects.requireNonNull(directory, "directory");
+        Objects.requireNonNull(tuning, "tuning");
         Objects.requireNonNull(localId, "localId");
         Objects.requireNonNull(group, "group");
         Objects.requireNonNull(incarnation, "incarnation");
@@ -139,6 +152,7 @@ final class RatisPointNode implements AutoCloseable {
                 : VoterGenesis.create(directory, localId, group, incarnation);
         RaftServer started = null;
         RocksPointStore store = null;
+        LocalCheckpoints checkpoints = null;
         try {
             Path log = directory.resolve("raft");
             long replayThroughIndex = -1;
@@ -150,7 +164,11 @@ final class RatisPointNode implements AutoCloseable {
             }
             String pointGeneration = recovering ? "points-replay-" + UUID.randomUUID() : "points";
             store = RocksPointStore.create(directory.resolve(pointGeneration), incarnation, beforeWrite);
-            var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex);
+            Path checkpointRoot = directory.resolve("checkpoints");
+            checkpoints = recovering ? LocalCheckpoints.open(checkpointRoot, store, group, incarnation)
+                    : LocalCheckpoints.create(checkpointRoot, store, group, incarnation);
+            var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
+                    checkpoints);
             var parameters = new Parameters();
             GrpcConfigKeys.Server.setServicesCustomizer(parameters,
                     (builder, services) -> builder.intercept(new PeerProtocolOnly(localId, allowPeerMessage)));
@@ -159,7 +177,7 @@ final class RatisPointNode implements AutoCloseable {
                     .setGroup(group)
                     .setStateMachineRegistry(id -> group.getGroupId().equals(id) ? machine : null)
                     .setOption(option)
-                    .setProperties(properties(log, loopbackPort(group.getPeer(localId))))
+                    .setProperties(properties(log, loopbackPort(group.getPeer(localId)), tuning))
                     .setParameters(parameters)
                     .build();
             started.start();
@@ -167,6 +185,7 @@ final class RatisPointNode implements AutoCloseable {
             return new RatisPointNode(started, group.getGroupId(), incarnation, machine, owner);
         } catch (IOException | RuntimeException | Error failure) {
             closeAfterFailure(started, failure);
+            closeAfterFailure(checkpoints, failure);
             closeAfterFailure(store, failure);
             closeAfterFailure(owner, failure);
             if (recovering && failure instanceof CompletionException) {
@@ -191,6 +210,31 @@ final class RatisPointNode implements AutoCloseable {
         var log = server.getDivision(groupId).getRaftLog();
         return new LogProgress(log.getFlushIndex(), log.getLastCommittedIndex(),
                 stateMachine.getLastAppliedTermIndex().getIndex());
+    }
+
+    /**
+     * Asks Ratis to take a snapshot of the applied prefix and returns the base this process has published. Ratis
+     * replies with success before it validates the result, and also when the gap since the last snapshot is zero, so
+     * the reply is no proof of publication. A fenced or closed state machine fails the call. Callers compare the
+     * returned position with what they need.
+     */
+    Optional<TermIndex> takeCheckpoint(long timeoutSeconds) throws IOException {
+        var request = SnapshotManagementRequest.newCreate(clientId, server.getId(), groupId, CallId.getAndIncrement(),
+                TimeUnit.SECONDS.toMillis(timeoutSeconds), 1);
+        try {
+            var reply = server.snapshotManagementAsync(request).get(timeoutSeconds, TimeUnit.SECONDS);
+            if (!reply.isSuccess()) {
+                throw new IOException("Ratis refused the snapshot request", reply.getException());
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while taking a snapshot", e);
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+            throw new IOException("The snapshot request did not complete", e);
+        }
+        // Ratis also replies with success when it found nothing to snapshot, which includes a fenced state machine.
+        stateMachine.checkActive();
+        return stateMachine.publishedBase();
     }
 
     Optional<PointCommand> commandAt(long index) throws IOException {
@@ -267,7 +311,7 @@ final class RatisPointNode implements AutoCloseable {
         }
     }
 
-    private static RaftProperties properties(Path log, int port) {
+    private static RaftProperties properties(Path log, int port, Consumer<RaftProperties> tuning) {
         var properties = new RaftProperties();
         RaftConfigKeys.Rpc.setType(properties, SupportedRpcType.GRPC);
         GrpcConfigKeys.Server.setHost(properties, LOOPBACK);
@@ -283,9 +327,12 @@ final class RatisPointNode implements AutoCloseable {
         RaftServerConfigKeys.Log.setWriteBufferSize(properties, LOG_WRITE_BUFFER_BYTES);
         RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, LOG_BATCH_BYTES);
         RaftServerConfigKeys.Log.Appender.setInstallSnapshotEnabled(properties, false);
+        // A published base must never let Ratis trim the log before restart can use it. No purge until M1-02d3b4.
+        RaftServerConfigKeys.Log.setPurgeGap(properties, Integer.MAX_VALUE);
         RaftServerConfigKeys.Snapshot.setAutoTriggerEnabled(properties, false);
         RaftServerConfigKeys.Snapshot.setTriggerWhenStopEnabled(properties, false);
         RaftServerConfigKeys.Snapshot.setTriggerWhenRemoveEnabled(properties, false);
+        tuning.accept(properties);
         return properties;
     }
 

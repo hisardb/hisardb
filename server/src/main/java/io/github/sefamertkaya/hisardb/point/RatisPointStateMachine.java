@@ -1,6 +1,7 @@
 package io.github.sefamertkaya.hisardb.point;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.LongConsumer;
@@ -12,6 +13,9 @@ import org.apache.ratis.protocol.Message;
 import org.apache.ratis.protocol.RaftClientRequest;
 import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftPeer;
+import org.apache.ratis.server.protocol.TermIndex;
+import org.apache.ratis.server.storage.FileInfo;
+import org.apache.ratis.statemachine.SnapshotInfo;
 import org.apache.ratis.statemachine.TransactionContext;
 import org.apache.ratis.statemachine.impl.BaseStateMachine;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
@@ -22,6 +26,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private final com.google.protobuf.ByteString incarnation;
     private final LongConsumer beforeLogFlush;
     private final long replayThroughIndex;
+    private final LocalCheckpoints checkpoints;
+    private volatile SnapshotInfo published;
     private IOException failure;
     private boolean bootstrapped;
     private boolean closing;
@@ -33,6 +39,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation,
             LongConsumer beforeLogFlush, long replayThroughIndex) {
+        this(store, group, incarnation, beforeLogFlush, replayThroughIndex, null);
+    }
+
+    /** A null {@code checkpoints} disables snapshots: Ratis then sees no snapshot and never purges. */
+    RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation,
+            LongConsumer beforeLogFlush, long replayThroughIndex, LocalCheckpoints checkpoints) {
+        this.checkpoints = checkpoints;
         this.store = store;
         this.incarnation = incarnation;
         this.beforeLogFlush = beforeLogFlush;
@@ -45,6 +58,56 @@ final class RatisPointStateMachine extends BaseStateMachine {
         // Ratis 3.2.1 invokes DataApi.flush on the log worker before flushing its output stream.
         beforeLogFlush.accept(index);
         return super.flush(index);
+    }
+
+    /**
+     * Runs on the Ratis updater thread after every dispatched apply has finished and before the next one starts, so
+     * the store holds a contiguous applied prefix. A positive result means that the checkpoint of exactly that prefix
+     * is durably published. Any failure throws, and Ratis then records no snapshot and purges nothing.
+     */
+    @Override
+    public long takeSnapshot() throws IOException {
+        if (checkpoints == null) {
+            return super.takeSnapshot();
+        }
+        checkActive();
+        var base = checkpoints.checkpoint();
+        checkActive();
+        published = new PublishedSnapshot(TermIndex.valueOf(base.term(), base.index()));
+        return base.index();
+    }
+
+    /**
+     * Reports only a base that this process published. Restart still replays the retained log from genesis, so a
+     * base from an earlier process must not make Ratis skip entries.
+     */
+    @Override
+    public SnapshotInfo getLatestSnapshot() {
+        return published;
+    }
+
+    /** Fails when the machine is closing or fenced. Safe to call from any thread. */
+    synchronized void checkActive() throws IOException {
+        ensureActive();
+    }
+
+    /** The newest base this process published, if any. */
+    java.util.Optional<TermIndex> publishedBase() {
+        var snapshot = published;
+        return snapshot == null ? java.util.Optional.empty() : java.util.Optional.of(snapshot.getTermIndex());
+    }
+
+    private record PublishedSnapshot(TermIndex termIndex) implements SnapshotInfo {
+        @Override
+        public TermIndex getTermIndex() {
+            return termIndex;
+        }
+
+        @Override
+        public List<FileInfo> getFiles() {
+            // The leader-to-follower file transfer is disabled, so Ratis never reads the file list.
+            return List.of();
+        }
     }
 
     synchronized void ensureReady() throws IOException {
@@ -179,7 +242,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
         beginClose();
         if (!closed) {
             closed = true;
-            store.close();
+            try {
+                store.close();
+            } finally {
+                if (checkpoints != null) {
+                    checkpoints.close();
+                }
+            }
         }
     }
 
