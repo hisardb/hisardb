@@ -32,11 +32,12 @@ class PointFollowerFlushIT {
         var release = new CountDownLatch(1);
         var entered = new java.util.concurrent.atomic.AtomicBoolean();
         var messagesAfterGate = new AtomicLong();
-        int gated = 2;
+        var gated = new java.util.concurrent.atomic.AtomicInteger(-1);
         var flushes = new java.util.ArrayList<LongConsumer>();
         for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
-            flushes.add(slot != gated ? index -> {} : index -> {
-                if (index >= gateFrom.get()) {
+            int voter = slot;
+            flushes.add(index -> {
+                if (voter == gated.get() && index >= gateFrom.get()) {
                     entered.set(true);
                     try {
                         release.await(60, TimeUnit.SECONDS);
@@ -48,13 +49,15 @@ class PointFollowerFlushIT {
         }
         var hooks = List.<RocksPointStore.BeforeWrite>of((t, i, c) -> {}, (t, i, c) -> {}, (t, i, c) -> {});
         try (var cluster = PointFaultCluster.start(directory, hooks, flushes, (sender, receiver) -> {
-            if (receiver.equals(org.apache.ratis.protocol.RaftPeerId.valueOf("point-" + gated)) && gateFrom.get() != Long.MAX_VALUE) {
+            if (gateFrom.get() != Long.MAX_VALUE
+                    && receiver.equals(org.apache.ratis.protocol.RaftPeerId.valueOf("point-" + gated.get()))) {
                 messagesAfterGate.incrementAndGet();
             }
             return true;
         }, p -> {}, cut -> {})) {
-            int leader = cluster.awaitLeaderExcluding(gated);
-            var follower = cluster.nodes().get(gated);
+            int leader = cluster.awaitLeader();
+            gated.set((leader + 1) % PointFaultCluster.VOTERS);
+            var follower = cluster.nodes().get(gated.get());
             long leaderCommitted;
             try {
                 try (var rpc = cluster.rpc(leader)) {

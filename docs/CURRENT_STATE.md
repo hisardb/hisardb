@@ -46,6 +46,8 @@
 
 **M1-02d3c complete.** [Checkpoint format compatibility](features/point-reference.md#checkpoint-format-compatibility) records the v2 embedded binding, the verified local v1 restore path, rejection of an image the pinned RocksDB cannot open and the downgrade limit. M1-02d3 and M1-02d are complete.
 
+**M1-02d3c Linux verification.** The first [Linux run](https://github.com/sefamertkaya/hisardb/actions/runs/47689875249) failed in `PointFollowerFlushIT` before the flush gate: the test excluded a voter that could still win the election. The follow-up selects a follower after identifying the elected leader. Check the CI run for the follow-up commit before starting M1-02e.
+
 **Resume at M1-02e** in the [backlog](BACKLOG.md). Design the application-managed follower install attempt around the already traced Ratis notification and reload callbacks. Bind the attempt to the current division, leader and term, and require durable publication and verified suffix coverage before returning the position that permits purge. Follower-install faults, the production purge profile with lagging followers, and power-loss behavior remain unverified.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
