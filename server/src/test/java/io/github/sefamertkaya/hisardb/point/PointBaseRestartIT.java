@@ -211,6 +211,7 @@ class PointBaseRestartIT {
             throws Exception {
         try (var forged = RocksPointStore.create(directory.resolve("forged"), incarnation);
                 var publisher = LocalCheckpoints.openPublisher(checkpointRoot, group, incarnation)) {
+            forged.bindCheckpointIdentity(LocalCheckpoints.identity(group, incarnation));
             for (long i = 0; i <= index; i++) {
                 forged.advance(7, i);
             }

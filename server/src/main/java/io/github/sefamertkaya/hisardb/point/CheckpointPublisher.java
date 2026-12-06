@@ -106,6 +106,20 @@ final class CheckpointPublisher implements AutoCloseable {
             return published;
         }
 
+        Published verify(Identity expected, long limit) throws IOException {
+            synchronized (CheckpointPublisher.this) {
+                ensureUsable();
+                if (released) {
+                    throw new IOException("Checkpoint pin is closed");
+                }
+                if (!identity.equals(expected)) {
+                    throw new IOException("Checkpoint belongs to a different group, incarnation or voter configuration");
+                }
+                verifyPublished(published, Math.min(limit, maxBytes));
+                return published;
+            }
+        }
+
         @Override
         public void close() {
             synchronized (CheckpointPublisher.this) {
@@ -123,6 +137,7 @@ final class CheckpointPublisher implements AutoCloseable {
     private final Path staging;
     private final Path images;
     private final Identity identity;
+    private final Identity legacyIdentity;
     private final long maxBytes;
     private final Hook hook;
     private final Object fileIdentity;
@@ -134,12 +149,13 @@ final class CheckpointPublisher implements AutoCloseable {
     private IOException failure;
     private boolean closed;
 
-    private CheckpointPublisher(Path root, Identity identity, long maxBytes, Hook hook, Object fileIdentity,
-            FileChannel lockChannel, FileLock lock) {
+    private CheckpointPublisher(Path root, Identity identity, Identity legacyIdentity, long maxBytes, Hook hook,
+            Object fileIdentity, FileChannel lockChannel, FileLock lock) {
         this.root = root;
         this.staging = root.resolve(STAGING);
         this.images = root.resolve(IMAGES);
         this.identity = identity;
+        this.legacyIdentity = legacyIdentity;
         this.maxBytes = maxBytes;
         this.hook = hook;
         this.fileIdentity = fileIdentity;
@@ -184,13 +200,23 @@ final class CheckpointPublisher implements AutoCloseable {
      */
     static CheckpointPublisher open(Path root, Identity identity, long maxBytes, Hook hook, boolean pruneOnOpen)
             throws IOException {
+        return open(root, identity, null, maxBytes, hook, pruneOnOpen);
+    }
+
+    /** Supplies the legacy identity only for validating a base already named by this root's pointer. */
+    static CheckpointPublisher open(Path root, Identity identity, Identity legacyIdentity, long maxBytes, Hook hook,
+            boolean pruneOnOpen) throws IOException {
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(hook, "hook");
+        if (legacyIdentity != null && (!legacyIdentity.groupId().equals(identity.groupId())
+                || !legacyIdentity.incarnation().equals(identity.incarnation()))) {
+            throw new IllegalArgumentException("Legacy checkpoint identity must name the same group and incarnation");
+        }
         if (maxBytes < 1) {
             throw new IllegalArgumentException("Invalid size limit");
         }
         Path absolute = root.toAbsolutePath();
-        CheckpointPublisher owner = acquire(absolute, identity, maxBytes, hook);
+        CheckpointPublisher owner = acquire(absolute, identity, legacyIdentity, maxBytes, hook);
         try {
             owner.requireOwnedDirectories();
             owner.recover(pruneOnOpen);
@@ -275,7 +301,7 @@ final class CheckpointPublisher implements AutoCloseable {
                         + " is below the published term " + current.term() + " at a higher index");
             }
             if (manifest.index() == current.index()) {
-                CheckpointStage.verify(current.directory(), identity, maxBytes);
+                verifyPublished(current, maxBytes);
                 CheckpointStage.deleteTree(realStage);
                 return current;
             }
@@ -368,7 +394,7 @@ final class CheckpointPublisher implements AutoCloseable {
         if (!Files.isDirectory(image, NOFOLLOW_LINKS)) {
             throw new IOException("The published pointer names a missing checkpoint image");
         }
-        var verified = CheckpointStage.verify(image, identity, maxBytes);
+        var verified = CheckpointStage.verifyPublished(image, identity, legacyIdentity, maxBytes);
         CheckpointManifest manifest = verified.manifest();
         if (manifest.term() != record.term() || manifest.index() != record.index()
                 || !MessageDigest.isEqual(manifestDigest(image), record.manifestDigest())) {
@@ -377,6 +403,13 @@ final class CheckpointPublisher implements AutoCloseable {
         current = new Published(record.term(), record.index(), record.imageName(), image, manifest);
         if (pruneOnOpen) {
             pruneSuperseded();
+        }
+    }
+
+    private void verifyPublished(Published published, long limit) throws IOException {
+        var verified = CheckpointStage.verifyPublished(published.directory(), identity, legacyIdentity, limit);
+        if (!published.manifest().equals(verified.manifest())) {
+            throw new IOException("The pinned checkpoint manifest changed after publication");
         }
     }
 
@@ -491,8 +524,8 @@ final class CheckpointPublisher implements AutoCloseable {
         }
     }
 
-    private static CheckpointPublisher acquire(Path root, Identity identity, long maxBytes, Hook hook)
-            throws IOException {
+    private static CheckpointPublisher acquire(Path root, Identity identity, Identity legacyIdentity, long maxBytes,
+            Hook hook) throws IOException {
         if (!Files.readAttributes(root, BasicFileAttributes.class, NOFOLLOW_LINKS).isDirectory()) {
             throw new IOException("The checkpoint root must be an existing directory");
         }
@@ -521,7 +554,7 @@ final class CheckpointPublisher implements AutoCloseable {
                 exclusive.release();
                 throw new IOException("The publisher lock file was replaced while it was being locked");
             }
-            return new CheckpointPublisher(root, identity, maxBytes, hook, key, channel, exclusive);
+            return new CheckpointPublisher(root, identity, legacyIdentity, maxBytes, hook, key, channel, exclusive);
         } catch (IOException | RuntimeException | Error failure) {
             if (channel != null) {
                 try {

@@ -271,3 +271,8 @@ Limits of this evidence:
 - Real storage-full and I/O errors were not injected. A publication failure injected through the publisher hook is covered by `PointPurgeRestartIT`.
 - The production purge profile, a lagging follower and the term seed of a purged base entry remain with M1-02e and the follow-ups listed in M1-02d3b4a.
 
+## Checkpoint format compatibility
+
+Manifest v2 and the embedded checkpoint binding agree on the Raft group, incarnation, full voter configuration digest and genesis configuration index. Verification checks the image with the running RocksDB and rejects a native open failure even if every file hash and the manifest digest agree. A previously published v1 image can still restore through its verified local pointer. Its restored generation writes the binding with the next committed apply. Older binaries cannot reopen a published v2 base. [Compatibility decision](../specifications/durable-recovery.md#checkpoint-identity-and-engine-compatibility)
+
+The regression tests re-seal the manifest for images belonging to another group or voter set at the same incarnation and position, reject a different configuration index, and reject an image with a native engine open error after recomputing its inventory. A genuine unbound v1 fixture is rejected as an ordinary stage, restored through its local pointer, and followed by a v2 publication. Cross-version RocksDB interoperability and exhaustive validation of lazily decoded blocks remain outside these tests.

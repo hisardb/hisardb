@@ -102,11 +102,17 @@ class CheckpointRestoreTest {
         return store.apply(entry.term(), entry.index(), entry.command());
     }
 
+    private RocksPointStore boundStore(String name) throws IOException {
+        var store = track(RocksPointStore.create(temp.resolve(name), INCARNATION));
+        store.bindCheckpointIdentity(IDENTITY);
+        return store;
+    }
+
     @Test
     void aRestoredGenerationPlusTheSuffixEqualsAStoreThatAppliedTheWholeHistory() throws Exception {
         var script = history();
-        var reference = track(RocksPointStore.create(temp.resolve("reference"), INCARNATION));
-        var live = track(RocksPointStore.create(temp.resolve("live"), INCARNATION));
+        var reference = boundStore("reference");
+        var live = boundStore("live");
         var publisher = track(CheckpointPublisher.create(temp.resolve("root"), IDENTITY, LIMIT));
         var referenceResults = new ArrayList<PointResult>();
         for (Entry entry : script) {
@@ -146,7 +152,7 @@ class CheckpointRestoreTest {
     @Test
     void restoringAndWritingNeverChangesThePublishedImage() throws Exception {
         var script = history();
-        var live = track(RocksPointStore.create(temp.resolve("live"), INCARNATION));
+        var live = boundStore("live");
         var publisher = track(CheckpointPublisher.create(temp.resolve("root"), IDENTITY, LIMIT));
         for (Entry entry : script) {
             if (entry.index() <= BASE) {
@@ -192,7 +198,7 @@ class CheckpointRestoreTest {
 
     @Test
     void restoreRejectsAWrongPositionIncarnationOrOccupancyAndRemovesTheGeneration() throws Exception {
-        var live = track(RocksPointStore.create(temp.resolve("live"), INCARNATION));
+        var live = boundStore("live");
         for (Entry entry : history()) {
             if (entry.index() <= BASE) {
                 applyTo(live, entry);
@@ -253,7 +259,7 @@ class CheckpointRestoreTest {
     @Test
     void aFailedLinkFallsBackToACopyWithTheSameState() throws Exception {
         var script = history();
-        var live = track(RocksPointStore.create(temp.resolve("live"), INCARNATION));
+        var live = boundStore("live");
         for (Entry entry : script) {
             if (entry.index() <= BASE) {
                 applyTo(live, entry);
@@ -280,7 +286,7 @@ class CheckpointRestoreTest {
                 applyTo(restored, entry);
             }
         }
-        var reference = track(RocksPointStore.create(temp.resolve("reference"), INCARNATION));
+        var reference = boundStore("reference");
         for (Entry entry : script) {
             applyTo(reference, entry);
         }
@@ -291,7 +297,7 @@ class CheckpointRestoreTest {
 
     @Test
     void aStagedRestoreAppearsUnderItsFinalNameOnlyWhenComplete() throws Exception {
-        var live = track(RocksPointStore.create(temp.resolve("live"), INCARNATION));
+        var live = boundStore("live");
         for (Entry entry : history()) {
             if (entry.index() <= BASE) {
                 applyTo(live, entry);
@@ -328,7 +334,7 @@ class CheckpointRestoreTest {
 
     @Test
     void anExistingTargetIsNeverTouchedAndTheSuffixMustBeContiguous() throws Exception {
-        var live = track(RocksPointStore.create(temp.resolve("live"), INCARNATION));
+        var live = boundStore("live");
         var publisher = track(CheckpointPublisher.create(temp.resolve("root"), IDENTITY, LIMIT));
         var script = history();
         for (Entry entry : script) {
@@ -354,7 +360,7 @@ class CheckpointRestoreTest {
 
     @Test
     void restoreNeedsAPublishedHealthyBase() throws Exception {
-        var live = track(RocksPointStore.create(temp.resolve("live"), INCARNATION));
+        var live = boundStore("live");
         for (Entry entry : history()) {
             if (entry.index() <= BASE) {
                 applyTo(live, entry);

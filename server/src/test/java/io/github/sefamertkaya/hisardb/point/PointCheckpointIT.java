@@ -21,6 +21,7 @@ import java.util.function.Consumer;
 import java.util.stream.Stream;
 import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.util.SizeInBytes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -44,11 +45,14 @@ class PointCheckpointIT {
         };
         try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, eager)) {
             long applied = writeAndAwait(cluster);
+            var snapshots = new ArrayList<TermIndex>();
             for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
                 var node = cluster.nodes().get(slot);
                 var base = node.takeCheckpoint(30).orElseThrow();
-                assertEquals(applied, base.getIndex(), "the base covers exactly the applied prefix on slot " + slot);
-                assertEquals(applied, node.logProgress().applied());
+                // Ratis can apply a commit-metadata entry after the last client operation has acknowledged.
+                assertTrue(base.getIndex() >= applied, "the base covers the written prefix on slot " + slot);
+                assertTrue(node.logProgress().applied() >= base.getIndex(), "the base cannot lead durable apply");
+                snapshots.add(base);
             }
             assertTrue(closedSegments(cluster.voterRoot(0)) >= 2, "the small segment size must roll the log");
             // Ratis replies before it purges and deletes files asynchronously, so give a purge time to show.
@@ -66,7 +70,8 @@ class PointCheckpointIT {
                 assertTrue(firstSegmentRetained(cluster.voterRoot(slot)), "still retained after shutdown, slot " + slot);
                 Path image = soleImage(restoredStates.get(slot));
                 var manifest = CheckpointManifest.decode(Files.readAllBytes(image.resolve(CheckpointStage.MANIFEST)));
-                assertEquals(applied, manifest.index());
+                assertEquals(snapshots.get(slot).getIndex(), manifest.index());
+                assertEquals(snapshots.get(slot).getTerm(), manifest.term());
                 var restored = RocksPointStore.restore(directory.resolve("restored-" + slot),
                         image.resolve(CheckpointStage.DATA), cluster.incarnation(), manifest.term(), manifest.index(),
                         (term, index, command) -> {});

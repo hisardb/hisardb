@@ -100,12 +100,17 @@ final class CheckpointStage {
      * are bounded by {@code maxBytes}. The result describes the stage only at the time of verification.
      */
     static Staged verify(Path stage, Identity expected, long maxBytes) throws IOException {
+        return verifyPublished(stage, expected, null, maxBytes);
+    }
+
+    /** A pointer-owning caller may supply the exact legacy identity for an already published image. */
+    static Staged verifyPublished(Path stage, Identity expected, Identity legacy, long maxBytes) throws IOException {
         requireDirectory(stage);
         Set<String> entries = names(stage);
         if (!entries.equals(Set.of(DATA, MANIFEST))) {
             throw new IOException("A checkpoint stage requires exactly a data directory and a manifest");
         }
-        CheckpointManifest manifest = readManifest(stage, expected);
+        CheckpointManifest manifest = readManifest(stage, expected, legacy);
         if (manifest.totalBytes() > maxBytes) {
             throw new IOException("Checkpoint manifest exceeds the size limit");
         }
@@ -115,7 +120,8 @@ final class CheckpointStage {
         if (!actual.equals(manifest.files())) {
             throw new IOException("Checkpoint files differ from the manifest inventory");
         }
-        var position = PointRecoveryWitness.readCheckpointPosition(data, expected.incarnation());
+        var position = PointRecoveryWitness.readCheckpointPosition(data, expected.incarnation(),
+                manifest.isLegacy() ? null : expected);
         if (position.term() != manifest.term() || position.index() != manifest.index()) {
             throw new IOException("Manifest position disagrees with the embedded point-state marker");
         }
@@ -130,19 +136,30 @@ final class CheckpointStage {
      * pre-check before any file is hashed. It proves nothing about the files.
      */
     static CheckpointManifest readManifest(Path stage, Identity expected) throws IOException {
+        return readManifest(stage, expected, null);
+    }
+
+    private static CheckpointManifest readManifest(Path stage, Identity expected, Identity legacy) throws IOException {
         Path manifestPath = stage.resolve(MANIFEST);
         requireRegular(manifestPath);
         if (Files.size(manifestPath) > MAX_MANIFEST_BYTES) {
             throw new IOException("Checkpoint manifest is too large");
         }
         CheckpointManifest manifest = CheckpointManifest.decode(Files.readAllBytes(manifestPath));
-        if (!manifest.identity().equals(expected)) {
+        if (manifest.isLegacy() && legacy == null) {
+            throw new IOException("Legacy checkpoint manifests require an existing published pointer");
+        }
+        if (!manifest.identity().equals(manifest.isLegacy() ? legacy : expected)) {
             throw new IOException("Checkpoint belongs to a different group, incarnation or voter configuration");
         }
         if (manifest.stateFormat() != RocksPointStore.FORMAT_VERSION
                 || manifest.commandVersion() != PointCommandCodec.VERSION
                 || !CheckpointManifest.BYTEWISE_COMPARATOR.equals(manifest.comparator())) {
             throw new IOException("Unsupported checkpoint state format, command version or comparator");
+        }
+        if (!manifest.isLegacy()
+                && manifest.configurationIndex() != CheckpointManifest.FIXED_CONFIGURATION_INDEX) {
+            throw new IOException("Unsupported checkpoint configuration index");
         }
         return manifest;
     }

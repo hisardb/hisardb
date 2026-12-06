@@ -51,6 +51,8 @@ final class RocksPointStore implements AutoCloseable {
     private final WriteOptions writes;
     private final BeforeWrite beforeWrite;
     private State state = new State(-1, -1, UNINITIALIZED_WATERMARK, 0);
+    private CheckpointManifest.Identity checkpointIdentity;
+    private byte[] pendingCheckpointBinding;
     private IOException failure;
     private boolean closed;
 
@@ -150,9 +152,17 @@ final class RocksPointStore implements AutoCloseable {
      */
     static RocksPointStore restore(Path directory, Path checkpointData, ByteString incarnation, long expectedTerm,
             long expectedIndex, BeforeWrite beforeWrite, FileLinker linker, Path staging) throws IOException {
+        return restore(directory, checkpointData, incarnation, expectedTerm, expectedIndex, beforeWrite, linker,
+                staging, null, false);
+    }
+
+    static RocksPointStore restore(Path directory, Path checkpointData, ByteString incarnation, long expectedTerm,
+            long expectedIndex, BeforeWrite beforeWrite, FileLinker linker, Path staging,
+            CheckpointManifest.Identity expectedIdentity, boolean legacy) throws IOException {
         Objects.requireNonNull(beforeWrite, "beforeWrite");
         Objects.requireNonNull(linker, "linker");
-        if (incarnation == null || incarnation.size() != ID_BYTES || expectedTerm < 0 || expectedIndex < 0) {
+        if (incarnation == null || incarnation.size() != ID_BYTES || expectedTerm < 0 || expectedIndex < 0
+                || (expectedIdentity != null && !incarnation.equals(expectedIdentity.incarnation()))) {
             throw new IllegalArgumentException("Invalid point store restore configuration");
         }
         RocksDB.loadLibrary();
@@ -185,8 +195,15 @@ final class RocksPointStore implements AutoCloseable {
                         + restored.index() + " instead of the checkpoint position");
             }
             requireOccupancy(opened, handles, restored);
+            byte[] pending = expectedIdentity == null ? null
+                    : prepareCheckpointBinding(opened, handles.getFirst(), expectedIdentity, restored.index());
+            if (expectedIdentity != null && (pending != null) != legacy) {
+                throw new IOException("The restored checkpoint binding does not match the manifest version");
+            }
             var store = new RocksPointStore(directory, incarnation, MAX_OUTCOMES, opened, handles, beforeWrite);
             store.state = restored;
+            store.checkpointIdentity = expectedIdentity;
+            store.pendingCheckpointBinding = pending;
             return store;
         } catch (RocksDBException failure) {
             abandonRestore(handles, opened, failure, directory, staging);
@@ -309,6 +326,38 @@ final class RocksPointStore implements AutoCloseable {
     /** True once the committed bootstrap is part of the applied state, as in a store restored from a later base. */
     synchronized boolean isBootstrapped() {
         return state.watermark() != UNINITIALIZED_WATERMARK;
+    }
+
+    /**
+     * Sets the verified fixed group for this generation. A new binding is persisted when the next committed entry
+     * advances the applied state. Checkpoint capture never writes identity into an image.
+     */
+    synchronized void bindCheckpointIdentity(CheckpointManifest.Identity identity) throws IOException {
+        ensureHealthy();
+        if (!incarnation.equals(identity.incarnation()) || (checkpointIdentity != null
+                && !checkpointIdentity.equals(identity))) {
+            throw new IOException("Cannot change the point store's checkpoint identity");
+        }
+        if (checkpointIdentity != null) {
+            return;
+        }
+        try {
+            pendingCheckpointBinding = prepareCheckpointBinding(db, metadata, identity, state.index());
+        } catch (RocksDBException e) {
+            throw new IOException("Could not read the point store's checkpoint binding", e);
+        }
+        checkpointIdentity = identity;
+    }
+
+    private static byte[] prepareCheckpointBinding(RocksDB db, ColumnFamilyHandle metadata,
+            CheckpointManifest.Identity identity, long appliedIndex) throws RocksDBException, IOException {
+        byte[] value = new byte[CheckpointBinding.ENCODED_BYTES];
+        int length = db.get(metadata, CheckpointBinding.KEY, value);
+        if (length == RocksDB.NOT_FOUND) {
+            return CheckpointBinding.encode(identity);
+        }
+        CheckpointBinding.requireMatches(value, length, identity, appliedIndex);
+        return null;
     }
 
     synchronized PointResult apply(long term, long index, PointCommand command) throws IOException {
@@ -496,11 +545,15 @@ final class RocksPointStore implements AutoCloseable {
                 .putLong(next.term()).putLong(next.index()).putLong(next.watermark())
                 .putInt(next.outcomeCount()).array();
         batch.put(metadata, STATE_KEY, encoded);
+        if (pendingCheckpointBinding != null) {
+            batch.put(metadata, CheckpointBinding.KEY, pendingCheckpointBinding);
+        }
     }
 
     private void persist(WriteBatch batch, State next) throws RocksDBException {
         db.write(writes, batch);
         state = next;
+        pendingCheckpointBinding = null;
     }
 
     @Override

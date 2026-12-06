@@ -1,6 +1,6 @@
 # Current state
 
-**December 6, 2026 · M1 checkpoint publication.** The Java 25 reference profile serves point RPCs in a fixed group, rebuilds a voter from its retained log after process termination and can stage, publish and restore a verified checkpoint, and each voter publishes one through the Ratis snapshot path without using it at restart. Restart from a base, follower snapshot installation and deployment verification are pending.
+**December 6, 2026 · M1 local checkpoint recovery.** The Java 25 reference profile serves point RPCs in a fixed group and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and deployment verification are pending.
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -44,7 +44,9 @@
 
 **M1-02d3b4b complete.** The [crash evidence](features/point-reference.md#crash-tests-around-publication-and-purge) covers a voter killed with SIGKILL at each publication cut point and inside a purge, restarting from the base its pointer names, the incarnation and foreign-checkpoint fences, and a follower that cannot commit or apply beyond its own flush. Power loss, file-sync ordering and real storage errors are unverified, because SIGKILL keeps the page cache. M1-02d3b and its children are done. The same tests passed in Linux CI run 47687122696 (commit cdb5ee4). Nothing is left open for M1-02d3b4b except the unverified items named above.
 
-**Resume at M1-02d3c** in the [backlog](BACKLOG.md). Decide whether a checkpoint records the RocksDB version and format or fails closed on an image it cannot open, and what the manifest binds to the embedded state. That closes M1-02d3 and M1-02d. Follower installation, the production purge profile and a lagging follower stay with M1-02e.
+**M1-02d3c complete.** [Checkpoint format compatibility](features/point-reference.md#checkpoint-format-compatibility) records the v2 embedded binding, the verified local v1 restore path, rejection of an image the pinned RocksDB cannot open and the downgrade limit. M1-02d3 and M1-02d are complete.
+
+**Resume at M1-02e** in the [backlog](BACKLOG.md). Design the application-managed follower install attempt around the already traced Ratis notification and reload callbacks. Bind the attempt to the current division, leader and term, and require durable publication and verified suffix coverage before returning the position that permits purge. Follower-install faults, the production purge profile with lagging followers, and power-loss behavior remain unverified.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

@@ -56,8 +56,13 @@ class CheckpointPublisherTest {
         long next;
 
         Chain(String name, long term) throws Exception {
+            this(name, term, IDENTITY);
+        }
+
+        Chain(String name, long term, Identity identity) throws Exception {
             this.store = RocksPointStore.create(temp.resolve(name), INCARNATION);
             open.add(store);
+            this.store.bindCheckpointIdentity(identity);
             this.term = term;
             store.advance(term, 0);
             assertEquals(OK, store.apply(term, 1, new PointCommand.Bootstrap(INCARNATION, TIME)));
@@ -76,6 +81,53 @@ class CheckpointPublisherTest {
 
         Path stage(CheckpointPublisher publisher, String name) throws IOException {
             return CheckpointStage.stage(store, publisher.stagingDirectory(), name, IDENTITY, LIMIT).directory();
+        }
+    }
+
+    @Test
+    void reopensARealUnboundV1BaseOnlyThroughItsLocalPublishedPointer() throws Exception {
+        var legacyIdentity = new Identity(GROUP, INCARNATION,
+                ByteString.copyFrom(CheckpointManifest.sha256(new byte[]{9})));
+        Path root = temp.resolve("legacy");
+        try (var publisher = CheckpointPublisher.create(root, IDENTITY, LIMIT)) {
+            assertTrue(publisher.current().isEmpty());
+        }
+        Path image = Files.createDirectory(root.resolve(CheckpointPublisher.IMAGES).resolve("s-legacy"));
+        Path data = image.resolve(CheckpointStage.DATA);
+        try (var old = RocksPointStore.create(temp.resolve("old-unbound"), INCARNATION)) {
+            old.advance(1, 0);
+            assertEquals(OK, old.apply(1, 1, new PointCommand.Bootstrap(INCARNATION, TIME)));
+            old.checkpointTo(data);
+        }
+        var inventory = new ArrayList<CheckpointManifest.FileEntry>();
+        try (var files = Files.list(data)) {
+            for (Path file : files.sorted().toList()) {
+                byte[] bytes = Files.readAllBytes(file);
+                inventory.add(new CheckpointManifest.FileEntry(file.getFileName().toString(), bytes.length,
+                        ByteString.copyFrom(CheckpointManifest.sha256(bytes))));
+            }
+        }
+        var legacy = new CheckpointManifest(legacyIdentity, RocksPointStore.FORMAT_VERSION, PointCommandCodec.VERSION,
+                CheckpointManifest.BYTEWISE_COMPARATOR, 1, 1, inventory, -1);
+        byte[] bytes = legacy.encode();
+        Files.write(image.resolve(CheckpointStage.MANIFEST), bytes);
+        var published = new CheckpointPublisher.Published(1, 1, "s-legacy", image, legacy);
+        Files.write(root.resolve(CheckpointPublisher.POINTER),
+                CheckpointPublisher.encodePointer(published, CheckpointManifest.sha256(bytes)));
+
+        assertThrows(IOException.class, () -> CheckpointStage.verify(image, legacyIdentity, LIMIT));
+        assertThrows(IOException.class, () -> CheckpointPublisher.open(root, IDENTITY, LIMIT));
+        Path missingBinding = temp.resolve("missing-v2-binding");
+        assertThrows(IOException.class, () -> RocksPointStore.restore(missingBinding, data, INCARNATION, 1, 1,
+                (term, index, command) -> {}, Files::createLink, null, IDENTITY, false));
+        assertFalse(Files.exists(missingBinding));
+        try (var publisher = CheckpointPublisher.open(root, IDENTITY, legacyIdentity, LIMIT, cut -> {}, false);
+                var restored = CheckpointRestore.restore(publisher, temp.resolve("from-v1"), IDENTITY, LIMIT,
+                        (term, index, command) -> {})) {
+            assertEquals(legacy, publisher.current().orElseThrow().manifest());
+            restored.advance(1, 2);
+            var next = CheckpointStage.stage(restored, publisher.stagingDirectory(), "bound", IDENTITY, LIMIT);
+            assertEquals(0, publisher.publish(publisher.begin(), next.directory()).manifest().configurationIndex());
         }
     }
 
@@ -248,7 +300,8 @@ class CheckpointPublisherTest {
 
             var wrongIdentity = new Identity(GROUP, INCARNATION,
                     ByteString.copyFrom(CheckpointManifest.sha256(new byte[] {9})));
-            Path foreign = CheckpointStage.stage(chain.store, publisher.stagingDirectory(), "foreign", wrongIdentity,
+            var other = new Chain("foreign-live", 1, wrongIdentity).through(5);
+            Path foreign = CheckpointStage.stage(other.store, publisher.stagingDirectory(), "foreign", wrongIdentity,
                     LIMIT).directory();
             assertThrows(IOException.class, () -> publisher.publish(publisher.begin(), foreign));
         }

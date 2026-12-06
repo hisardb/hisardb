@@ -3,8 +3,10 @@ package io.github.sefamertkaya.hisardb.point;
 import com.google.protobuf.ByteString;
 import io.github.sefamertkaya.hisardb.point.CheckpointManifest.Identity;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
@@ -39,13 +41,16 @@ final class LocalCheckpoints implements AutoCloseable {
     static LocalCheckpoints create(Path root, RocksPointStore store, RaftGroup group, ByteString incarnation,
             CheckpointPublisher.Hook hook) throws IOException {
         Identity identity = identity(group, incarnation);
+        store.bindCheckpointIdentity(identity);
         return new LocalCheckpoints(store, CheckpointPublisher.create(root, identity, MAX_BYTES, hook), identity);
     }
 
     /** Binds an already opened publisher to the store that restart built from its base. */
     static LocalCheckpoints over(CheckpointPublisher publisher, RocksPointStore store, RaftGroup group,
-            ByteString incarnation) {
-        return new LocalCheckpoints(store, publisher, identity(group, incarnation));
+            ByteString incarnation) throws IOException {
+        Identity identity = identity(group, incarnation);
+        store.bindCheckpointIdentity(identity);
+        return new LocalCheckpoints(store, publisher, identity);
     }
 
     static CheckpointPublisher createPublisher(Path root, RaftGroup group, ByteString incarnation,
@@ -59,19 +64,39 @@ final class LocalCheckpoints implements AutoCloseable {
 
     static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation,
             CheckpointPublisher.Hook hook) throws IOException {
-        return CheckpointPublisher.open(root, identity(group, incarnation), MAX_BYTES, hook, false);
+        return CheckpointPublisher.open(root, identity(group, incarnation), legacyIdentity(group, incarnation),
+                MAX_BYTES, hook, false);
     }
 
     /** The identity a checkpoint must carry: the Raft group, the incarnation and the fixed voter set. */
     static Identity identity(RaftGroup group, ByteString incarnation) {
+        var peers = group.getPeers().stream().map(peer -> peer.getRaftPeerProto().toByteArray())
+                .sorted(Arrays::compareUnsigned).toList();
+        int size = Integer.BYTES;
+        for (byte[] peer : peers) {
+            size = Math.addExact(size, Integer.BYTES + peer.length);
+        }
+        var canonical = ByteBuffer.allocate(size).putInt(peers.size());
+        for (byte[] peer : peers) {
+            canonical.putInt(peer.length).put(peer);
+        }
+        return identityWithDigest(group, incarnation, canonical.array());
+    }
+
+    /** Manifest v1 used only the peer IDs and addresses. Match it only through the old local pointer. */
+    private static Identity legacyIdentity(RaftGroup group, ByteString incarnation) {
         var digest = new StringBuilder();
         group.getPeers().stream().sorted(Comparator.comparing(peer -> peer.getId().toString())).forEach(peer ->
                 digest.append(peer.getId()).append('@').append(peer.getAddress()).append(';'));
+        return identityWithDigest(group, incarnation, digest.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static Identity identityWithDigest(RaftGroup group, ByteString incarnation, byte[] bytes) {
         long high = group.getGroupId().getUuid().getMostSignificantBits();
         long low = group.getGroupId().getUuid().getLeastSignificantBits();
-        byte[] groupId = java.nio.ByteBuffer.allocate(16).putLong(high).putLong(low).array();
+        byte[] groupId = ByteBuffer.allocate(16).putLong(high).putLong(low).array();
         return new Identity(ByteString.copyFrom(groupId), incarnation,
-                ByteString.copyFrom(CheckpointManifest.sha256(digest.toString().getBytes(StandardCharsets.UTF_8))));
+                ByteString.copyFrom(CheckpointManifest.sha256(bytes)));
     }
 
     /**

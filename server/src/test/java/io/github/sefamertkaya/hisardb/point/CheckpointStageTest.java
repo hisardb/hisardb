@@ -26,6 +26,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.List;
 import java.util.stream.Stream;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -227,6 +230,7 @@ class CheckpointStageTest {
                 throw new IOException("injected storage failure");
             }
         })) {
+            store.bindCheckpointIdentity(IDENTITY);
             store.advance(1, 0);
             assertEquals(OK, store.apply(1, 1, new PointCommand.Bootstrap(INCARNATION, TIME)));
             assertEquals(OK, store.apply(1, 2, first));
@@ -282,6 +286,7 @@ class CheckpointStageTest {
                 }
             }
         })) {
+            store.bindCheckpointIdentity(IDENTITY);
             store.advance(1, 0);
             assertEquals(OK, store.apply(1, 1, new PointCommand.Bootstrap(INCARNATION, TIME)));
             assertEquals(OK, store.apply(1, 2, put(KEY, VALUE, 1)));
@@ -377,7 +382,7 @@ class CheckpointStageTest {
         assertDoesNotThrow(() -> CheckpointManifest.decode(sealed(body)));
 
         assertParseFailure(mutated(body, 0, (byte) 0x49), "bad magic");
-        assertParseFailure(mutated(body, 7, (byte) 2), "unsupported version");
+        assertParseFailure(mutated(body, 7, (byte) 3), "unsupported version");
         // The comparator length is a two-byte field at offset 16.
         assertParseFailure(mutated(body, 17, (byte) 65), "comparator longer than its limit");
         assertParseFailure(java.util.Arrays.copyOf(body, body.length - 1), "body one byte short");
@@ -403,6 +408,62 @@ class CheckpointStageTest {
         return new FileEntry("CURRENT", 16, ByteString.copyFrom(CheckpointManifest.sha256(new byte[0])));
     }
 
+    @Test
+    void checksEmbeddedGroupAndVotersEvenWithACompleteValidInventory() throws Exception {
+        var wrongGroup = new Identity(hex("0102030405060708090a0b0c0d0e0f11"), INCARNATION, VOTERS);
+        var wrongVoters = new Identity(GROUP, INCARNATION, ByteString.copyFrom(CheckpointManifest.sha256(new byte[]{2})));
+        for (Identity foreign : List.of(wrongGroup, wrongVoters)) {
+            String name = foreign == wrongGroup ? "foreign-group" : "foreign-voters";
+            try (var store = populated(put(KEY, VALUE, 1), name, foreign)) {
+                var stage = CheckpointStage.stage(store, staging, name, foreign, LIMIT);
+                var actual = stage.manifest();
+                rewrite(stage.directory(), CheckpointManifest.current(IDENTITY, actual.term(), actual.index(),
+                        actual.files()));
+                assertRejected(stage.directory(), "binding");
+            }
+        }
+    }
+
+    @Test
+    void rejectsADifferentApplicableConfigurationIndexEvenWithMatchingFiles() throws Exception {
+        try (var store = populated(put(KEY, VALUE, 1))) {
+            var stage = CheckpointStage.stage(store, staging, "wrong-anchor", IDENTITY, LIMIT);
+            var good = stage.manifest();
+            rewrite(stage.directory(), new CheckpointManifest(good.identity(), good.stateFormat(),
+                    good.commandVersion(), good.comparator(), good.term(), good.index(), good.files(), 1));
+            assertRejected(stage.directory(), "configuration index");
+        }
+    }
+
+    @Test
+    void voterDigestIsOrderIndependentAndIncludesPeerOptions() {
+        var group = RaftGroupId.randomId();
+        var first = RaftPeer.newBuilder().setId("a").setAddress("127.0.0.1:1").build();
+        var second = RaftPeer.newBuilder().setId("b").setAddress("127.0.0.1:2").build();
+        var expected = LocalCheckpoints.identity(RaftGroup.valueOf(group, first, second), INCARNATION);
+        assertEquals(expected, LocalCheckpoints.identity(RaftGroup.valueOf(group, second, first), INCARNATION));
+        var different = RaftPeer.newBuilder(second).setPriority(1).build();
+        assertFalse(expected.equals(LocalCheckpoints.identity(RaftGroup.valueOf(group, first, different),
+                INCARNATION)));
+    }
+
+    @Test
+    void rejectsAnImageTheNativeEngineCannotOpenEvenWhenItsInventoryMatches() throws Exception {
+        try (var store = populated(put(KEY, VALUE, 1))) {
+            var stage = CheckpointStage.stage(store, staging, "unreadable", IDENTITY, LIMIT);
+            Path broken = copiedFile(stage.directory());
+            byte[] garbage = {1, 2, 3};
+            Files.write(broken, garbage);
+            var actual = stage.manifest();
+            var inventory = actual.files().stream().map(file -> file.name().equals(broken.getFileName().toString())
+                    ? new FileEntry(file.name(), garbage.length, ByteString.copyFrom(CheckpointManifest.sha256(garbage)))
+                    : file).toList();
+            rewrite(stage.directory(), CheckpointManifest.current(IDENTITY, actual.term(), actual.index(), inventory));
+            var rejected = assertThrows(IOException.class, () -> verifyAs(stage.directory(), IDENTITY));
+            assertTrue(rejected.getCause() instanceof org.rocksdb.RocksDBException, rejected::toString);
+        }
+    }
+
     private static byte[] mutated(byte[] body, int offset, byte value) {
         byte[] copy = body.clone();
         copy[offset] = value;
@@ -423,8 +484,13 @@ class CheckpointStageTest {
     }
 
     private RocksPointStore populated(PointCommand.Put first, String name) throws Exception {
+        return populated(first, name, IDENTITY);
+    }
+
+    private RocksPointStore populated(PointCommand.Put first, String name, Identity identity) throws Exception {
         var store = RocksPointStore.create(temp.resolve(name), INCARNATION);
         try {
+            store.bindCheckpointIdentity(identity);
             store.advance(1, 0);
             assertEquals(OK, store.apply(1, 1, new PointCommand.Bootstrap(INCARNATION, TIME)));
             assertEquals(OK, store.apply(1, 2, first));

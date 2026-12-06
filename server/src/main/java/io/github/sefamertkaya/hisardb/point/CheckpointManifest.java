@@ -16,15 +16,18 @@ import java.util.regex.Pattern;
  * SHA-256 digest of every preceding byte, so a truncated or edited manifest is rejected before use.
  */
 record CheckpointManifest(Identity identity, int stateFormat, int commandVersion, String comparator,
-        long term, long index, List<FileEntry> files) {
+        long term, long index, List<FileEntry> files, long configurationIndex) {
     static final String BYTEWISE_COMPARATOR = "bytewise-unsigned";
     static final int MAX_FILES = 4_096;
     static final int DIGEST_BYTES = 32;
+    static final long FIXED_CONFIGURATION_INDEX = 0;
     /** Upper bound on the summed file lengths of any manifest, so reservations cannot overflow. */
     static final long MAX_TOTAL_BYTES = 1L << 40;
 
     private static final int MAGIC = 0x48534350;
-    private static final int VERSION = 1;
+    private static final int LEGACY_VERSION = 1;
+    private static final int VERSION = 2;
+    private static final long NO_CONFIGURATION_INDEX = -1;
     private static final int GROUP_BYTES = 16;
     private static final int MAX_NAME_BYTES = 128;
     private static final int MAX_COMPARATOR_BYTES = 64;
@@ -54,6 +57,7 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
     CheckpointManifest {
         if (identity == null || comparator == null || files == null || term < 0 || index < 0
                 || stateFormat < 0 || commandVersion < 0
+                || configurationIndex < NO_CONFIGURATION_INDEX || configurationIndex > index
                 || files.isEmpty() || files.size() > MAX_FILES
                 || comparator.length() > MAX_COMPARATOR_BYTES || !comparator.chars().allMatch(c -> c > 0x20 && c < 0x7f)) {
             throw new IllegalArgumentException("Invalid checkpoint manifest");
@@ -74,6 +78,11 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
         }
     }
 
+    CheckpointManifest(Identity identity, int stateFormat, int commandVersion, String comparator,
+            long term, long index, List<FileEntry> files) {
+        this(identity, stateFormat, commandVersion, comparator, term, index, files, FIXED_CONFIGURATION_INDEX);
+    }
+
     static CheckpointManifest current(Identity identity, long term, long index, List<FileEntry> files) {
         return new CheckpointManifest(identity, RocksPointStore.FORMAT_VERSION, PointCommandCodec.VERSION,
                 BYTEWISE_COMPARATOR, term, index, files);
@@ -83,6 +92,10 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
         return files.stream().mapToLong(FileEntry::length).sum();
     }
 
+    boolean isLegacy() {
+        return configurationIndex == NO_CONFIGURATION_INDEX;
+    }
+
     byte[] encode() {
         byte[] comparatorBytes = comparator.getBytes(StandardCharsets.US_ASCII);
         long size = 4L + 4 + 3 * 4 + 2 + comparatorBytes.length + GROUP_BYTES + PointCommand.IDENTITY_BYTES
@@ -90,8 +103,11 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
         for (FileEntry file : files) {
             size += 2 + file.name().length() + 8 + DIGEST_BYTES;
         }
+        if (!isLegacy()) {
+            size += Long.BYTES;
+        }
         ByteBuffer out = ByteBuffer.allocate(Math.toIntExact(size));
-        out.putInt(MAGIC).putInt(VERSION).putInt(stateFormat).putInt(commandVersion);
+        out.putInt(MAGIC).putInt(isLegacy() ? LEGACY_VERSION : VERSION).putInt(stateFormat).putInt(commandVersion);
         out.putShort((short) comparatorBytes.length).put(comparatorBytes);
         out.put(identity.groupId().toByteArray()).put(identity.incarnation().toByteArray())
                 .put(identity.voterDigest().toByteArray());
@@ -99,6 +115,9 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
         for (FileEntry file : files) {
             byte[] name = file.name().getBytes(StandardCharsets.US_ASCII);
             out.putShort((short) name.length).put(name).putLong(file.length()).put(file.sha256().toByteArray());
+        }
+        if (!isLegacy()) {
+            out.putLong(configurationIndex);
         }
         byte[] body = new byte[out.position()];
         out.flip().get(body);
@@ -116,7 +135,11 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
         }
         try {
             ByteBuffer in = ByteBuffer.wrap(body);
-            if (in.getInt() != MAGIC || in.getInt() != VERSION) {
+            if (in.getInt() != MAGIC) {
+                throw new IOException("Unsupported checkpoint manifest");
+            }
+            int version = in.getInt();
+            if (version != LEGACY_VERSION && version != VERSION) {
                 throw new IOException("Unsupported checkpoint manifest");
             }
             int stateFormat = in.getInt();
@@ -145,10 +168,18 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
                 long length = in.getLong();
                 files.add(new FileEntry(name, length, ByteString.copyFrom(take(in, DIGEST_BYTES))));
             }
+            long configurationIndex = NO_CONFIGURATION_INDEX;
+            if (version == VERSION) {
+                configurationIndex = in.getLong();
+                if (configurationIndex < 0) {
+                    throw new IOException("Invalid checkpoint configuration index");
+                }
+            }
             if (in.hasRemaining()) {
                 throw new IOException("Trailing bytes in checkpoint manifest");
             }
-            return new CheckpointManifest(identity, stateFormat, commandVersion, comparator, term, index, files);
+            return new CheckpointManifest(identity, stateFormat, commandVersion, comparator, term, index, files,
+                    configurationIndex);
         } catch (BufferUnderflowException | IllegalArgumentException e) {
             throw new IOException("Malformed checkpoint manifest", e);
         }

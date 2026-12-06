@@ -26,10 +26,9 @@ final class CheckpointRestore {
     static RocksPointStore restore(CheckpointPublisher publisher, Path generation, Path staging, Identity identity,
             long maxBytes, RocksPointStore.BeforeWrite beforeWrite) throws IOException {
         try (var pin = publisher.pin()) {
-            CheckpointPublisher.Published base = pin.published();
-            CheckpointStage.verify(base.directory(), identity, maxBytes);
+            CheckpointPublisher.Published base = pin.verify(identity, maxBytes);
             return RocksPointStore.restore(generation, base.data(), identity.incarnation(), base.term(), base.index(),
-                    beforeWrite, Files::createLink, staging);
+                    beforeWrite, Files::createLink, staging, identity, base.manifest().isLegacy());
         }
     }
 }

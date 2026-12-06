@@ -50,10 +50,10 @@ final class PointRecoveryWitness {
         }
         RocksDB.loadLibrary();
         var positions = new ArrayList<Position>();
-        readGeneration(voterRoot.resolve(GENESIS), incarnation, false, positions);
+        readGeneration(voterRoot.resolve(GENESIS), incarnation, false, positions, false, null);
         try (var candidates = Files.newDirectoryStream(voterRoot, REPLAY_PREFIX + "*")) {
             for (Path generation : candidates) {
-                readGeneration(generation, incarnation, true, positions);
+                readGeneration(generation, incarnation, true, positions, false, null);
             }
         }
         positions.sort(Comparator.comparingLong(Position::index));
@@ -68,14 +68,15 @@ final class PointRecoveryWitness {
         return List.copyOf(positions);
     }
 
-    /** Reads the single durable position of a checkpoint directory without modifying its files. */
-    static Position readCheckpointPosition(Path checkpoint, ByteString incarnation) throws IOException {
+    /** Reads the durable position and validates the binding without modifying the image. Legacy images lack a binding. */
+    static Position readCheckpointPosition(Path checkpoint, ByteString incarnation,
+            CheckpointManifest.Identity expectedBinding) throws IOException {
         if (incarnation == null || incarnation.size() != PointCommand.IDENTITY_BYTES) {
             throw new IllegalArgumentException("A 16-byte incarnation is required");
         }
         RocksDB.loadLibrary();
         var positions = new ArrayList<Position>();
-        readGeneration(checkpoint, incarnation, false, positions);
+        readGeneration(checkpoint, incarnation, false, positions, true, expectedBinding);
         if (positions.size() != 1) {
             throw new IOException("A checkpoint requires exactly one point-state marker");
         }
@@ -83,7 +84,8 @@ final class PointRecoveryWitness {
     }
 
     private static void readGeneration(Path directory, ByteString incarnation, boolean replay,
-            List<Position> positions) throws IOException {
+            List<Position> positions, boolean checkBinding, CheckpointManifest.Identity expectedBinding)
+            throws IOException {
         if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) {
             throw new IOException("Missing or invalid prior point generation: " + directory.getFileName());
         }
@@ -118,7 +120,18 @@ final class PointRecoveryWitness {
                             throw new IOException("A previously written point generation has no state marker");
                         }
                     } else {
-                        positions.add(decode(marker, length, incarnation));
+                        Position position = decode(marker, length, incarnation);
+                        if (checkBinding) {
+                            byte[] binding = new byte[CheckpointBinding.ENCODED_BYTES];
+                            int bindingLength = db.get(handles.getFirst(), reads, CheckpointBinding.KEY, binding);
+                            if (expectedBinding != null) {
+                                CheckpointBinding.requireMatches(binding, bindingLength, expectedBinding,
+                                        position.index());
+                            } else if (bindingLength != RocksDB.NOT_FOUND) {
+                                throw new IOException("A legacy checkpoint cannot contain an embedded binding");
+                            }
+                        }
+                        positions.add(position);
                     }
                 } finally {
                     handles.forEach(ColumnFamilyHandle::close);
