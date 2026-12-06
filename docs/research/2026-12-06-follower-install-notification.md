@@ -24,4 +24,4 @@ Setup: `PointInstallNotificationIT` runs three voters with 16 KB segments and pu
 
 Limits: one run per scenario, a single leader term change possible in the first scenario (the leader id differs between runs), no installation was performed, and the hook answers with a position that no stored checkpoint backs.
 
-On December 6, 2026, `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 72 server unit and 41 integration tests.
+On December 6, 2026, `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 72 server unit and 41 integration tests. The same tests passed on Linux x86-64 in [CI run 47701181601](https://github.com/sefamertkaya/hisardb/actions/runs/47701181601) for commit c28393a.
