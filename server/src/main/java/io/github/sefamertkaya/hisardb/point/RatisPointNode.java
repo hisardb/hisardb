@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -68,6 +69,7 @@ final class RatisPointNode implements AutoCloseable {
     private static final SizeInBytes LOG_WRITE_BUFFER_BYTES = SizeInBytes.valueOf("8MB");
     private static final SizeInBytes LOG_QUEUE_BYTES = SizeInBytes.valueOf("32MB");
     private static final long SUBMISSION_TIMEOUT_SECONDS = 5;
+    private static final String RESTORE_PREFIX = "restore-";
 
     private final RaftServer server;
     private final RaftGroupId groupId;
@@ -152,23 +154,44 @@ final class RatisPointNode implements AutoCloseable {
                 : VoterGenesis.create(directory, localId, group, incarnation);
         RaftServer started = null;
         RocksPointStore store = null;
+        CheckpointPublisher publisher = null;
         LocalCheckpoints checkpoints = null;
         try {
             Path log = directory.resolve("raft");
+            Path checkpointRoot = directory.resolve("checkpoints");
             long replayThroughIndex = -1;
+            Optional<CheckpointPublisher.Published> base = Optional.empty();
             if (recovering) {
-                var witnesses = PointRecoveryWitness.load(directory, incarnation);
+                removeStaleRestores(directory);
+                publisher = LocalCheckpoints.openPublisher(checkpointRoot, group, incarnation);
+                base = publisher.current();
+                // Without a pointer the images may belong to a lost base. The specification allows an empty base
+                // only when the full history from genesis can be replayed, and verify below demands exactly that:
+                // a contiguous retained log from the first entry. A purged log must therefore never be accepted
+                // here (M1-02d3b4 keeps that requirement when verify learns to start after a base).
+                var witnesses = new ArrayList<>(PointRecoveryWitness.load(directory, incarnation));
+                // The base is a durably applied position too: the retained log must hold it with the same term.
+                base.ifPresent(b -> witnesses.add(new PointRecoveryWitness.Position(b.term(), b.index())));
                 replayThroughIndex = RatisLogRecovery.verify(log, group, incarnation, LOG_BATCH_BYTES, witnesses);
             } else {
                 Files.createDirectory(log);
+                publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation);
             }
-            String pointGeneration = recovering ? "points-replay-" + UUID.randomUUID() : "points";
-            store = RocksPointStore.create(directory.resolve(pointGeneration), incarnation, beforeWrite);
-            Path checkpointRoot = directory.resolve("checkpoints");
-            checkpoints = recovering ? LocalCheckpoints.open(checkpointRoot, store, group, incarnation)
-                    : LocalCheckpoints.create(checkpointRoot, store, group, incarnation);
+            Path generation = directory.resolve(recovering ? "points-replay-" + UUID.randomUUID() : "points");
+            if (base.isPresent()) {
+                store = CheckpointRestore.restore(publisher, generation,
+                        directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), LocalCheckpoints.identity(group, incarnation),
+                        LocalCheckpoints.MAX_BYTES, beforeWrite);
+                if (!publisher.current().equals(base)) {
+                    throw new IOException("The published base changed during restart");
+                }
+            } else {
+                store = RocksPointStore.create(generation, incarnation, beforeWrite);
+            }
+            checkpoints = LocalCheckpoints.over(publisher, store, group, incarnation);
+            TermIndex restoredBase = base.map(b -> TermIndex.valueOf(b.term(), b.index())).orElse(null);
             var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
-                    checkpoints);
+                    checkpoints, restoredBase);
             var parameters = new Parameters();
             GrpcConfigKeys.Server.setServicesCustomizer(parameters,
                     (builder, services) -> builder.intercept(new PeerProtocolOnly(localId, allowPeerMessage)));
@@ -186,6 +209,7 @@ final class RatisPointNode implements AutoCloseable {
         } catch (IOException | RuntimeException | Error failure) {
             closeAfterFailure(started, failure);
             closeAfterFailure(checkpoints, failure);
+            closeAfterFailure(checkpoints == null ? publisher : null, failure);
             closeAfterFailure(store, failure);
             closeAfterFailure(owner, failure);
             if (recovering && failure instanceof CompletionException) {
@@ -193,6 +217,20 @@ final class RatisPointNode implements AutoCloseable {
             }
             throw failure;
         }
+    }
+
+    /** Removes generations that an interrupted restart built under a staging name. They are never authoritative. */
+    private static void removeStaleRestores(Path voterRoot) throws IOException {
+        try (var candidates = Files.newDirectoryStream(voterRoot, RESTORE_PREFIX + "*")) {
+            for (Path stale : candidates) {
+                CheckpointStage.deleteTree(stale);
+            }
+        }
+    }
+
+    /** The base the point store was restored from at start, if restart used one. */
+    Optional<TermIndex> restoredFrom() {
+        return stateMachine.restoredFrom();
     }
 
     ByteString incarnation() {

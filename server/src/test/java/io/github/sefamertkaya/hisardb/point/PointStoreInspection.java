@@ -72,6 +72,10 @@ final class PointStoreInspection {
         }
     }
 
+    static String hex(String ascii) {
+        return java.util.HexFormat.of().formatHex(ascii(ascii));
+    }
+
     private static byte[] ascii(String value) {
         return value.getBytes(StandardCharsets.US_ASCII);
     }

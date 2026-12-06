@@ -140,17 +140,36 @@ final class RocksPointStore implements AutoCloseable {
 
     static RocksPointStore restore(Path directory, Path checkpointData, ByteString incarnation, long expectedTerm,
             long expectedIndex, BeforeWrite beforeWrite, FileLinker linker) throws IOException {
+        return restore(directory, checkpointData, incarnation, expectedTerm, expectedIndex, beforeWrite, linker, null);
+    }
+
+    /**
+     * Like the other overloads, but with a non-null {@code staging} the generation is built there and renamed to
+     * {@code directory} only when it is complete and durable. A crash then leaves either no generation under its final
+     * name or a complete one, and a leftover staging directory is never read as a generation.
+     */
+    static RocksPointStore restore(Path directory, Path checkpointData, ByteString incarnation, long expectedTerm,
+            long expectedIndex, BeforeWrite beforeWrite, FileLinker linker, Path staging) throws IOException {
         Objects.requireNonNull(beforeWrite, "beforeWrite");
         Objects.requireNonNull(linker, "linker");
         if (incarnation == null || incarnation.size() != ID_BYTES || expectedTerm < 0 || expectedIndex < 0) {
             throw new IllegalArgumentException("Invalid point store restore configuration");
         }
         RocksDB.loadLibrary();
-        Files.createDirectory(directory);
+        Path build = staging == null ? directory : staging;
+        if (staging != null && Files.exists(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new java.nio.file.FileAlreadyExistsException(directory.toString());
+        }
+        Files.createDirectory(build);
         var handles = new ArrayList<ColumnFamilyHandle>();
         RocksDB opened = null;
         try {
-            materialize(checkpointData, directory, linker);
+            materialize(checkpointData, build, linker);
+            if (staging != null) {
+                Files.move(staging, directory, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                force(directory.getParent());
+                force(staging.getParent());
+            }
             try (var options = new DBOptions().setCreateIfMissing(false).setCreateMissingColumnFamilies(false)
                     .setParanoidChecks(true).setWalRecoveryMode(WALRecoveryMode.AbsoluteConsistency);
                     var familyOptions = new ColumnFamilyOptions()) {
@@ -170,16 +189,16 @@ final class RocksPointStore implements AutoCloseable {
             store.state = restored;
             return store;
         } catch (RocksDBException failure) {
-            abandonRestore(handles, opened, directory, failure);
+            abandonRestore(handles, opened, failure, directory, staging);
             throw new IOException("Could not restore the point store", failure);
         } catch (IOException | RuntimeException | Error failure) {
-            abandonRestore(handles, opened, directory, failure);
+            abandonRestore(handles, opened, failure, directory, staging);
             throw failure;
         }
     }
 
-    private static void abandonRestore(List<ColumnFamilyHandle> handles, RocksDB opened, Path directory,
-            Throwable failure) {
+    private static void abandonRestore(List<ColumnFamilyHandle> handles, RocksDB opened, Throwable failure,
+            Path... directories) {
         for (ColumnFamilyHandle handle : handles) {
             try {
                 handle.close();
@@ -194,10 +213,15 @@ final class RocksPointStore implements AutoCloseable {
                 failure.addSuppressed(cleanup);
             }
         }
-        try {
-            CheckpointStage.deleteTree(directory);
-        } catch (IOException | RuntimeException | Error cleanup) {
-            failure.addSuppressed(cleanup);
+        for (Path directory : directories) {
+            if (directory == null) {
+                continue;
+            }
+            try {
+                CheckpointStage.deleteTree(directory);
+            } catch (IOException | RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
         }
     }
 
@@ -280,6 +304,11 @@ final class RocksPointStore implements AutoCloseable {
                 throw new IOException("The retry occupancy counter disagrees with the stored outcomes");
             }
         }
+    }
+
+    /** True once the committed bootstrap is part of the applied state, as in a store restored from a later base. */
+    synchronized boolean isBootstrapped() {
+        return state.watermark() != UNINITIALIZED_WATERMARK;
     }
 
     synchronized PointResult apply(long term, long index, PointCommand command) throws IOException {

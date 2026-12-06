@@ -290,6 +290,43 @@ class CheckpointRestoreTest {
     }
 
     @Test
+    void aStagedRestoreAppearsUnderItsFinalNameOnlyWhenComplete() throws Exception {
+        var live = track(RocksPointStore.create(temp.resolve("live"), INCARNATION));
+        for (Entry entry : history()) {
+            if (entry.index() <= BASE) {
+                applyTo(live, entry);
+            }
+        }
+        Path data = CheckpointStage.stage(live, Files.createDirectory(temp.resolve("staging")), "s", IDENTITY, LIMIT)
+                .data();
+        Path staging = temp.resolve("restore-staging");
+        Path target = temp.resolve("generation");
+        try (var store = RocksPointStore.restore(target, data, INCARNATION, 2, BASE, (term, index, command) -> {},
+                Files::createLink, staging)) {
+            assertDoesNotThrow(store::ensureHealthy);
+            assertTrue(store.isBootstrapped());
+        }
+        assertTrue(Files.isDirectory(target));
+        assertFalse(Files.exists(staging), "the staging name is gone after the rename");
+
+        // An existing final directory is never replaced, even when it is empty, and nothing is left behind.
+        Path occupied = Files.createDirectory(temp.resolve("occupied"));
+        Path secondStaging = temp.resolve("restore-second");
+        assertThrows(FileAlreadyExistsException.class, () -> RocksPointStore.restore(occupied, data, INCARNATION,
+                2, BASE, (term, index, command) -> {}, Files::createLink, secondStaging));
+        assertTrue(Files.isDirectory(occupied));
+        assertFalse(Files.exists(secondStaging));
+
+        // A validation failure removes both names.
+        Path failed = temp.resolve("failed");
+        Path failedStaging = temp.resolve("restore-failed");
+        assertThrows(IOException.class, () -> RocksPointStore.restore(failed, data, INCARNATION, 2, BASE + 1,
+                (term, index, command) -> {}, Files::createLink, failedStaging));
+        assertFalse(Files.exists(failed));
+        assertFalse(Files.exists(failedStaging));
+    }
+
+    @Test
     void anExistingTargetIsNeverTouchedAndTheSuffixMustBeContiguous() throws Exception {
         var live = track(RocksPointStore.create(temp.resolve("live"), INCARNATION));
         var publisher = track(CheckpointPublisher.create(temp.resolve("root"), IDENTITY, LIMIT));

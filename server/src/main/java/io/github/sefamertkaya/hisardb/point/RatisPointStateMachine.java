@@ -12,6 +12,9 @@ import org.apache.ratis.proto.RaftProtos.RaftPeerProto;
 import org.apache.ratis.protocol.Message;
 import org.apache.ratis.protocol.RaftClientRequest;
 import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.server.RaftServer;
+import org.apache.ratis.server.storage.RaftStorage;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.server.storage.FileInfo;
@@ -27,6 +30,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private final LongConsumer beforeLogFlush;
     private final long replayThroughIndex;
     private final LocalCheckpoints checkpoints;
+    private final TermIndex restoredBase;
     private volatile SnapshotInfo published;
     private IOException failure;
     private boolean bootstrapped;
@@ -45,12 +49,41 @@ final class RatisPointStateMachine extends BaseStateMachine {
     /** A null {@code checkpoints} disables snapshots: Ratis then sees no snapshot and never purges. */
     RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation,
             LongConsumer beforeLogFlush, long replayThroughIndex, LocalCheckpoints checkpoints) {
+        this(store, group, incarnation, beforeLogFlush, replayThroughIndex, checkpoints, null);
+    }
+
+    /**
+     * A non-null {@code restoredBase} says the store was restored from that published base. Ratis then replays only
+     * the entries after it, so the machine reports it as the latest snapshot and as its applied position.
+     */
+    RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation,
+            LongConsumer beforeLogFlush, long replayThroughIndex, LocalCheckpoints checkpoints,
+            TermIndex restoredBase) {
+        this.restoredBase = restoredBase;
+        if (restoredBase != null) {
+            this.published = new PublishedSnapshot(restoredBase);
+            this.bootstrapped = store.isBootstrapped();
+        }
         this.checkpoints = checkpoints;
         this.store = store;
         this.incarnation = incarnation;
         this.beforeLogFlush = beforeLogFlush;
         this.replayThroughIndex = replayThroughIndex;
         this.voters = group.getPeers().stream().map(RaftPeer::getRaftPeerProto).collect(Collectors.toUnmodifiableSet());
+    }
+
+    @Override
+    public void initialize(RaftServer server, RaftGroupId groupId, RaftStorage raftStorage) throws IOException {
+        super.initialize(server, groupId, raftStorage);
+        if (restoredBase != null) {
+            // Ratis does not seed this from the snapshot, and it replays from the snapshot index plus one.
+            setLastAppliedTermIndex(restoredBase);
+        }
+    }
+
+    /** The base the store was restored from, if restart used one. */
+    java.util.Optional<TermIndex> restoredFrom() {
+        return java.util.Optional.ofNullable(restoredBase);
     }
 
     @Override
@@ -78,8 +111,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
-     * Reports only a base that this process published. Restart still replays the retained log from genesis, so a
-     * base from an earlier process must not make Ratis skip entries.
+     * Reports the base this store was restored from at start and any base published since. Ratis replays from the
+     * entry after the reported index, so a base is reported only together with a store that already holds it.
      */
     @Override
     public SnapshotInfo getLatestSnapshot() {
@@ -91,7 +124,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         ensureActive();
     }
 
-    /** The newest base this process published, if any. */
+    /** The newest base: the one restart restored from or this process published, if any. */
     java.util.Optional<TermIndex> publishedBase() {
         var snapshot = published;
         return snapshot == null ? java.util.Optional.empty() : java.util.Optional.of(snapshot.getTermIndex());

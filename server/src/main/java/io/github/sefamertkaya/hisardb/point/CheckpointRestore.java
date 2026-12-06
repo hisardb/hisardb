@@ -2,6 +2,7 @@ package io.github.sefamertkaya.hisardb.point;
 
 import io.github.sefamertkaya.hisardb.point.CheckpointManifest.Identity;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 
 /**
@@ -18,11 +19,17 @@ final class CheckpointRestore {
      */
     static RocksPointStore restore(CheckpointPublisher publisher, Path generation, Identity identity, long maxBytes,
             RocksPointStore.BeforeWrite beforeWrite) throws IOException {
+        return restore(publisher, generation, null, identity, maxBytes, beforeWrite);
+    }
+
+    /** With a non-null {@code staging}, builds there and renames to {@code generation} when complete. */
+    static RocksPointStore restore(CheckpointPublisher publisher, Path generation, Path staging, Identity identity,
+            long maxBytes, RocksPointStore.BeforeWrite beforeWrite) throws IOException {
         try (var pin = publisher.pin()) {
             CheckpointPublisher.Published base = pin.published();
             CheckpointStage.verify(base.directory(), identity, maxBytes);
             return RocksPointStore.restore(generation, base.data(), identity.incarnation(), base.term(), base.index(),
-                    beforeWrite);
+                    beforeWrite, Files::createLink, staging);
         }
     }
 }

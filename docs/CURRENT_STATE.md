@@ -36,9 +36,11 @@
 
 **M1-02d3b1 complete.** The [Ratis snapshot and purge note](research/2026-12-06-ratis-snapshot-purge.md) records how a snapshot is triggered, what Ratis does with the returned index, when it purges and how it replays from the latest snapshot at start. It is based on source reading and two bytecode checks, and nothing ran live.
 
-**M1-02d3b2 complete.** The [node checkpoint evidence](features/point-reference.md#local-checkpoints-in-the-node) covers a voter that publishes a checkpoint of its applied prefix through the Ratis snapshot path while the whole log stays retained. Restart still replays from the first entry and reports no earlier base.
+**M1-02d3b2 complete.** The [node checkpoint evidence](features/point-reference.md#local-checkpoints-in-the-node) covers a voter that publishes a checkpoint of its applied prefix through the Ratis snapshot path while the whole log stays retained.
 
-**Resume at M1-02d3b3** in the [backlog](BACKLOG.md). Select the published base at restart, restore a generation with `CheckpointRestore` under a temporary name, seed the state machine's last applied position from the base and verify before Ratis starts that the retained log holds a contiguous committed run from the entry after the base, because Ratis does not detect a gap. Compare the result with a genesis replay of the same log. Purge and process-termination cut points follow in M1-02d3b4, and follower installation remains in M1-02e.
+**M1-02d3b3 complete.** The [restart evidence](features/point-reference.md#restart-from-the-published-base) covers a recovering voter that restores a generation from its verified base under a staging name, treats the base as a witness in the retained log, starts Ratis after the base and rebuilds state equal to a replay from the first entry. The log is still retained in full.
+
+**Resume at M1-02d3b4** in the [backlog](BACKLOG.md). Enable the purge ordering from the [research note](research/2026-12-06-ratis-snapshot-purge.md), let log verification accept a log that starts after a base while rejecting a missing base, and run restarts with a purged prefix and real process termination around publication and purge. Cover the follower-flush question, storage failure and the fresh-incarnation restore fence. A lagging follower that needs a purged prefix stays with M1-02e.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

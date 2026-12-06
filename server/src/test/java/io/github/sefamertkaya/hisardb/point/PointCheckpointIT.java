@@ -202,9 +202,10 @@ class PointCheckpointIT {
             }, "the victim fences on the injected failure");
             assertThrows(IOException.class, () -> fenced.takeCheckpoint(3), "a fenced voter reports no new base");
             Path image = soleImage(cluster.voterRoot(fencedSlot));
-            assertEquals(base, CheckpointManifest.decode(Files.readAllBytes(
-                    image.resolve(CheckpointStage.MANIFEST))).index(), "the base is the one taken before the failure");
-            assertTrue(base < failedIndex, "no base covers the failed entry");
+            // The polling above can publish a later base before the failure, for example after a metadata entry.
+            long published = CheckpointManifest.decode(Files.readAllBytes(
+                    image.resolve(CheckpointStage.MANIFEST))).index();
+            assertTrue(published >= base && published < failedIndex, "the base ends before the failed entry");
         }
     }
 

@@ -158,6 +158,31 @@ final class RatisPointStateMachineTest {
     }
 
     @Test
+    void aMachineOverARestoredBaseIsReadyAndReportsThatBase() throws IOException {
+        Path checkpointRoot = directory.resolve("checkpoints");
+        var live = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var checkpoints = LocalCheckpoints.create(checkpointRoot, live, GROUP, INCARNATION);
+        try (var machine = new RatisPointStateMachine(live, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            machine.notifyTermIndexUpdated(1, 0);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            assertEquals(1, machine.takeSnapshot());
+        }
+        Path image;
+        try (var images = java.nio.file.Files.list(checkpointRoot.resolve(CheckpointPublisher.IMAGES))) {
+            image = images.findFirst().orElseThrow();
+        }
+        var restored = RocksPointStore.restore(directory.resolve("restored"), image.resolve(CheckpointStage.DATA),
+                INCARNATION, 1, 1, (term, index, command) -> {});
+        var base = org.apache.ratis.server.protocol.TermIndex.valueOf(1, 1);
+        try (var machine = new RatisPointStateMachine(restored, GROUP, INCARNATION, index -> {}, -1, null, base)) {
+            machine.ensureReady();
+            assertEquals(1, machine.getLatestSnapshot().getIndex());
+            assertEquals(base, machine.restoredFrom().orElseThrow());
+        }
+    }
+
+    @Test
     void aMachineWithoutCheckpointsReportsNoSnapshot() throws IOException {
         try (var machine = createMachine()) {
             assertEquals(-1, machine.takeSnapshot());

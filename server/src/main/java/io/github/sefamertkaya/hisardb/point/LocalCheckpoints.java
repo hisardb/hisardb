@@ -42,10 +42,18 @@ final class LocalCheckpoints implements AutoCloseable {
         return new LocalCheckpoints(store, CheckpointPublisher.create(root, identity, MAX_BYTES, hook), identity);
     }
 
-    static LocalCheckpoints open(Path root, RocksPointStore store, RaftGroup group, ByteString incarnation)
-            throws IOException {
-        Identity identity = identity(group, incarnation);
-        return new LocalCheckpoints(store, CheckpointPublisher.open(root, identity, MAX_BYTES), identity);
+    /** Binds an already opened publisher to the store that restart built from its base. */
+    static LocalCheckpoints over(CheckpointPublisher publisher, RocksPointStore store, RaftGroup group,
+            ByteString incarnation) {
+        return new LocalCheckpoints(store, publisher, identity(group, incarnation));
+    }
+
+    static CheckpointPublisher createPublisher(Path root, RaftGroup group, ByteString incarnation) throws IOException {
+        return CheckpointPublisher.create(root, identity(group, incarnation), MAX_BYTES);
+    }
+
+    static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation) throws IOException {
+        return CheckpointPublisher.open(root, identity(group, incarnation), MAX_BYTES);
     }
 
     /** The identity a checkpoint must carry: the Raft group, the incarnation and the fixed voter set. */
