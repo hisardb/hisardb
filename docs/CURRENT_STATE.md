@@ -22,7 +22,9 @@
 
 **M1-02a complete.** The [acknowledgement test](features/point-reference.md#acknowledgement-boundaries) held follower log flush and leader RocksDB application independently in the three-voter harness. Put remained pending at both gates, and the value, marker and retry fingerprint were present after orderly shutdown.
 
-**Resume at M1-02b** in the [backlog](BACKLOG.md). Inject a failure at the leader's synchronous batch boundary while a fresh Get is queued. Verify the failed position is never passed and the old leader cannot return a successful Get. Then verify lost-reply deduplication after leader change. M1-02c can proceed independently with verified genesis restart and the [crash matrix](specifications/durable-recovery.md#crash-matrix-for-m1). Restart identity and snapshot callback/reload ordering remain unverified.
+**M1-02b complete.** The [three-voter histories](features/point-reference.md#leadership-and-apply-failures) cover failed and lagging application, live-leader isolation, a dropped acknowledgement, election, retained retry and expiry decisions, and a bounded single-key linearizability check.
+
+**Resume at M1-02c** in the [backlog](BACKLOG.md). Define and exercise persistent genesis identity for the group, incarnation and voter alongside Ratis hard-state validation before permitting an existing voter to reopen. Rebuild a new RocksDB generation from the retained committed log and run the pre-commit and batch/reply interruption cases from the [crash matrix](specifications/durable-recovery.md#crash-matrix-for-m1). Restart and snapshot callback/reload ordering remain unverified.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

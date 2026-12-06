@@ -2,7 +2,7 @@
 
 Task IDs are stable. The first column identifies the milestone. **Done** requires the evidence in the final column. **Ready** means prerequisites are met. **Active** means work is underway. **Waiting** means the named prerequisites are open. Update this file when a task changes, link evidence when closing it, and update [CURRENT_STATE.md](CURRENT_STATE.md) when the resumption point changes.
 
-**Next task: M1-02b.** Verify strong point histories under leadership and apply failures.
+**Next task: M1-02c.** Verify restart from an identified genesis and a retained committed log.
 
 | ID | Work | Depends on | Status | Acceptance / evidence |
 | --- | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ Task IDs are stable. The first column identifies the milestone. **Done** require
 | M1-01b | Implement committed point operations | M1-01a | Done | [Reference profile evidence](features/point-reference.md#verification) records the binary Put/Get/Delete round trip, input boundaries, typed retries, fingerprint, version fencing, bounded cleanup and voter-loss tests. Restart and snapshot serving remain disabled. |
 | M1-02 | Prove point semantics and durable recovery | M1-02a, M1-02b, M1-02c, M1-02d, M1-02e | Active | Run three nodes. Check point histories under leader isolation, lag, lost replies, duplicate IDs and quorum loss. Run the [crash matrix](specifications/durable-recovery.md#crash-matrix-for-m1), including callback publication and term changes during a forced follower install. Verify logical contents, durable markers and dedup state after replay. |
 | M1-02a | Verify quorum flush and durable apply acknowledgement | M1-01, M0-05 | Done | [Acknowledgement evidence](features/point-reference.md#acknowledgement-boundaries) records the held follower flush and leader batch on three configured voters, the pending Put at both gates, and the acknowledged value, marker and fingerprint after release. |
-| M1-02b | Verify strong point histories under leadership and apply failures | M1-02a | Ready | Exercise isolated leadership, lagging and failed apply, quorum loss, concurrent retries, lost replies and failover. Check successful point histories and preserve retry outcomes after a leader change. |
+| M1-02b | Verify strong point histories under leadership and apply failures | M1-02a | Done | [Three-voter histories](features/point-reference.md#leadership-and-apply-failures) cover fenced apply, lag, live-leader isolation, lost acknowledgement, election, duplicate and conflicting retries, expiration on a slower clock, and a bounded single-key linearizability check. [Voter-loss regression](features/point-reference.md#verification) covers loss of quorum. |
 | M1-02c | Verify restart from a retained committed log | M1-02a | Ready | Bind restart to verified genesis identity and Ratis hard state. Crash before commitment and around RocksDB batch sync and reply. Replay into a fresh writable generation and compare the marker, data and dedup state. |
 | M1-02d | Verify durable checkpoint publication and restart | M1-02c | Waiting | Run the local checkpoint and purge cases in the crash matrix. Recover from a verified checkpoint plus committed suffix, including storage failures and the fresh-incarnation restore fence. |
 | M1-02e | Verify follower snapshot adoption and purge | M1-02b, M1-02d | Waiting | Run the follower install cases in the crash matrix. Exercise interrupted and invalid transfer, stale publishers, term and division changes, and crashes around callback completion, reload and purge. |

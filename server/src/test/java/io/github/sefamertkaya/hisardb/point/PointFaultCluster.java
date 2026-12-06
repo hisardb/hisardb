@@ -1,0 +1,267 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+import com.google.protobuf.ByteString;
+import io.github.sefamertkaya.hisardb.v1.GetRequest;
+import io.github.sefamertkaya.hisardb.v1.PointServiceGrpc;
+import io.github.sefamertkaya.hisardb.v1.PutRequest;
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.Server;
+import io.grpc.ServerInterceptor;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.ByteBuffer;
+import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiPredicate;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeer;
+import org.apache.ratis.protocol.RaftPeerId;
+
+final class PointFaultCluster implements AutoCloseable {
+    static final int VOTERS = 3;
+    static final long NOW = 1_800_000_000_000L;
+    static final Clock CLOCK = clockAt(NOW);
+
+    private final Path directory;
+    private final ByteString incarnation;
+    private final List<RaftPeer> peers;
+    private final List<RatisPointNode> nodes;
+
+    private PointFaultCluster(Path directory, ByteString incarnation, List<RaftPeer> peers,
+            List<RatisPointNode> nodes) {
+        this.directory = directory;
+        this.incarnation = incarnation;
+        this.peers = List.copyOf(peers);
+        this.nodes = List.copyOf(nodes);
+    }
+
+    static PointFaultCluster start(Path directory, List<RocksPointStore.BeforeWrite> beforeWrites,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) throws IOException {
+        if (beforeWrites.size() != VOTERS) {
+            throw new IllegalArgumentException("Provide one write hook per voter");
+        }
+        var incarnation = newIncarnation();
+        var peers = newPeers();
+        var group = RaftGroup.valueOf(RaftGroupId.randomId(), peers);
+        var nodes = new ArrayList<RatisPointNode>();
+        try {
+            for (int slot = 0; slot < VOTERS; slot++) {
+                var peer = peers.get(slot);
+                nodes.add(RatisPointNode.start(directory.resolve(peer.getId().toString()), peer.getId(), group,
+                        incarnation, index -> {}, beforeWrites.get(slot), allowPeerMessage));
+            }
+            return new PointFaultCluster(directory, incarnation, peers, nodes);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                closeNodes(nodes);
+            } catch (IOException closeFailed) {
+                failure.addSuppressed(closeFailed);
+            }
+            throw failure;
+        }
+    }
+
+    ByteString incarnation() {
+        return incarnation;
+    }
+
+    List<RatisPointNode> nodes() {
+        return nodes;
+    }
+
+    RaftPeerId peerId(int slot) {
+        return peers.get(slot).getId();
+    }
+
+    Path storePath(int slot) {
+        return directory.resolve(peerId(slot).toString()).resolve("points");
+    }
+
+    int awaitLeader() throws Exception {
+        return awaitLeaderExcluding(-1);
+    }
+
+    int awaitLeaderExcluding(int excluded) throws Exception {
+        return awaitBootstrap(nodes, incarnation, excluded);
+    }
+
+    static int awaitBootstrap(List<RatisPointNode> nodes, ByteString incarnation, int excluded) throws Exception {
+        long until = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+        var bootstrap = new PointCommand.Bootstrap(incarnation, NOW);
+        while (System.nanoTime() < until) {
+            for (int slot = 0; slot < nodes.size(); slot++) {
+                if (slot == excluded) {
+                    continue;
+                }
+                try {
+                    assertEquals(PointResult.Ack.OK, nodes.get(slot).submit(bootstrap).get(1, TimeUnit.SECONDS));
+                    return slot;
+                } catch (ExecutionException failed) {
+                    if (!(failed.getCause() instanceof RatisPointNode.UnavailableException
+                            || failed.getCause() instanceof TimeoutException)) {
+                        throw failed;
+                    }
+                } catch (TimeoutException pending) {
+                    // An earlier matching bootstrap can still commit.
+                }
+            }
+            Thread.sleep(20);
+        }
+        return fail("No eligible voter acknowledged the bootstrap command");
+    }
+
+    Rpc rpc(int slot, ServerInterceptor... interceptors) throws IOException {
+        return rpc(slot, CLOCK, interceptors);
+    }
+
+    Rpc rpc(int slot, Clock clock, ServerInterceptor... interceptors) throws IOException {
+        return new Rpc(nodes.get(slot), clock, interceptors);
+    }
+
+    PutRequest put(ByteString key, ByteString value, int suffix) {
+        return PutRequest.newBuilder().setKey(key).setValue(value).setClusterIncarnation(incarnation)
+                .setMutationId(uuidV7(NOW, suffix)).build();
+    }
+
+    static GetRequest get(ByteString key) {
+        return GetRequest.newBuilder().setKey(key).build();
+    }
+
+    static ByteString uuidV7(long timestamp, int suffix) {
+        return ByteString.copyFrom(ByteBuffer.allocate(16).putLong((timestamp << 16) | 0x7000)
+                .putLong(Long.MIN_VALUE | suffix).array());
+    }
+
+    static Clock clockAt(long millis) {
+        return Clock.fixed(Instant.ofEpochMilli(millis), ZoneOffset.UTC);
+    }
+
+    static ByteString newIncarnation() {
+        var bytes = new byte[PointCommand.IDENTITY_BYTES];
+        new SecureRandom().nextBytes(bytes);
+        return ByteString.copyFrom(bytes);
+    }
+
+    static List<RaftPeer> newPeers() throws IOException {
+        var sockets = new ArrayList<ServerSocket>();
+        try {
+            var peers = new ArrayList<RaftPeer>();
+            for (int slot = 0; slot < VOTERS; slot++) {
+                var socket = new ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"));
+                sockets.add(socket);
+                peers.add(RaftPeer.newBuilder().setId("point-" + slot)
+                        .setAddress("127.0.0.1:" + socket.getLocalPort()).build());
+            }
+            return peers;
+        } finally {
+            for (ServerSocket socket : sockets) {
+                socket.close();
+            }
+        }
+    }
+
+    static void closeNodes(List<RatisPointNode> nodes) throws IOException {
+        IOException closeFailure = null;
+        for (RatisPointNode node : nodes.reversed()) {
+            try {
+                node.close();
+            } catch (IOException failure) {
+                if (closeFailure == null) {
+                    closeFailure = failure;
+                } else {
+                    closeFailure.addSuppressed(failure);
+                }
+            }
+        }
+        if (closeFailure != null) {
+            throw closeFailure;
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        closeNodes(nodes);
+    }
+
+    static final class Partition implements BiPredicate<RaftPeerId, RaftPeerId> {
+        private final AtomicReference<RaftPeerId> isolated = new AtomicReference<>();
+        private final AtomicBoolean blockedInbound = new AtomicBoolean();
+        private final AtomicBoolean blockedOutbound = new AtomicBoolean();
+
+        void isolate(RaftPeerId peer) {
+            isolated.set(peer);
+        }
+
+        void heal() {
+            isolated.set(null);
+        }
+
+        @Override
+        public boolean test(RaftPeerId sender, RaftPeerId receiver) {
+            RaftPeerId peer = isolated.get();
+            if (sender.equals(peer)) {
+                blockedOutbound.set(true);
+                return false;
+            }
+            if (receiver.equals(peer)) {
+                blockedInbound.set(true);
+                return false;
+            }
+            return true;
+        }
+
+        boolean blockedBothDirections() {
+            return blockedInbound.get() && blockedOutbound.get();
+        }
+    }
+
+    static final class Rpc implements AutoCloseable {
+        private final Server server;
+        private final ManagedChannel channel;
+
+        Rpc(RatisPointNode node, Clock clock, ServerInterceptor... interceptors) throws IOException {
+            server = PointRpcService.startLoopback(node, clock, interceptors);
+            try {
+                channel = ManagedChannelBuilder.forAddress(InetAddress.getLoopbackAddress().getHostAddress(),
+                        server.getPort()).disableRetry().usePlaintext().build();
+            } catch (RuntimeException | Error failure) {
+                server.shutdownNow();
+                throw failure;
+            }
+        }
+
+        PointServiceGrpc.PointServiceBlockingStub stub() {
+            return PointServiceGrpc.newBlockingStub(channel);
+        }
+
+        PointServiceGrpc.PointServiceFutureStub futureStub() {
+            return PointServiceGrpc.newFutureStub(channel);
+        }
+
+        @Override
+        public void close() throws InterruptedException {
+            channel.shutdownNow();
+            server.shutdownNow();
+            assertTrue(channel.awaitTermination(5, TimeUnit.SECONDS), "gRPC client did not stop");
+            assertTrue(server.awaitTermination(5, TimeUnit.SECONDS), "gRPC server did not stop");
+        }
+    }
+}

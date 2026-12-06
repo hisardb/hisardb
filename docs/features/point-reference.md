@@ -40,3 +40,22 @@ The follower gate blocks in Ratis 3.2.1's inline `DataApi.flush` callback before
 ```sh
 mvn '-Dit.test=PointRpcIT#putWaitsForFollowerFlushAndLeaderBatchSync' verify
 ```
+
+## Leadership and apply failures
+
+M1-02b exercised the following histories on three local voters on macOS ARM64 with Java 25.0.2.
+
+| History | Verified observation |
+| --- | --- |
+| Pause a committed Put before the leader's synchronous RocksDB write, then inject an I/O exception with a Get waiting at the same endpoint | Both calls remained pending during the pause and returned `INTERNAL` after the failure. A replacement leader could read the committed value. After reconnecting, the failed voter observed later committed entries. Its read-only store inspection still showed the exact preceding application index and no value or retry fingerprint for the failed batch. |
+| Hold application of an overwrite at a follower while the other voters continue | The majority returned the new bytes. A direct Get on the lagging follower produced no successful reply. After release, the follower advanced its applied index. |
+| Suppress a successful Put acknowledgement at the gRPC server, then isolate the original leader in both Raft message directions | The original point endpoint remained live but produced no successful direct Get after isolation or after the replacement acknowledged an overwrite. The new leader read the first value before overwriting it. Two retry calls with the exact first request acknowledged without undoing the overwrite. A changed payload under the same mutation ID returned a conflict. A previously retired ID remained expired on the replacement with a lower clock sample. |
+| Issue concurrent successful Put, Get, and Delete calls on a fresh key after election, then read again | The checker found a sequential ordering consistent with all invocation and response boundaries and observed values. It distinguishes a missing key from a present zero-byte value. Negative checker tests reject a stale read after a completed write and the wrong presence result. |
+
+The partition rejects Raft messages per receiver, including messages on an already open replication stream. The lost-reply fault is injected at the gRPC response boundary after application produces its success. The single-key history is bounded and the run emits its invocation and response sequence numbers. Restart, snapshot installation, and process or device loss remain outside these histories. [gRPC fault injection and interceptors](https://grpc.io/docs/guides/interceptors/)
+
+One recorded run, in invocation order, returned missing Get (0–6), missing Get (1–5), Put of empty bytes (2–7), Delete (3–9), Put of hex `0180` (4–8), and missing Get (10–11). One valid sequential order by invocation number is 1, 0, 2, 4, 3, 10.
+
+```sh
+mvn '-Dit.test=PointApplyFailureIT,PointLeadershipIT' verify
+```

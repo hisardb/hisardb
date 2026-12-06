@@ -12,13 +12,18 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiPredicate;
 import java.util.function.LongConsumer;
 import org.apache.ratis.RaftConfigKeys;
 import org.apache.ratis.conf.Parameters;
 import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.grpc.GrpcConfigKeys;
+import org.apache.ratis.proto.RaftProtos.AppendEntriesRequestProto;
 import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
+import org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto;
 import org.apache.ratis.proto.RaftProtos.ReplicationLevel;
+import org.apache.ratis.proto.RaftProtos.RequestVoteRequestProto;
+import org.apache.ratis.proto.RaftProtos.StartLeaderElectionRequestProto;
 import org.apache.ratis.proto.grpc.RaftServerProtocolServiceGrpc;
 import org.apache.ratis.protocol.ClientId;
 import org.apache.ratis.protocol.RaftClientReply;
@@ -40,6 +45,7 @@ import org.apache.ratis.rpc.SupportedRpcType;
 import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.storage.RaftStorage.StartupOption;
+import org.apache.ratis.thirdparty.io.grpc.ForwardingServerCallListener.SimpleForwardingServerCallListener;
 import org.apache.ratis.thirdparty.io.grpc.Metadata;
 import org.apache.ratis.thirdparty.io.grpc.ServerCall;
 import org.apache.ratis.thirdparty.io.grpc.ServerCallHandler;
@@ -82,12 +88,20 @@ final class RatisPointNode implements AutoCloseable {
     static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite)
             throws IOException {
+        return start(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, (sender, receiver) -> true);
+    }
+
+    static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage)
+            throws IOException {
         Objects.requireNonNull(directory, "directory");
         Objects.requireNonNull(localId, "localId");
         Objects.requireNonNull(group, "group");
         Objects.requireNonNull(incarnation, "incarnation");
         Objects.requireNonNull(beforeLogFlush, "beforeLogFlush");
         Objects.requireNonNull(beforeWrite, "beforeWrite");
+        Objects.requireNonNull(allowPeerMessage, "allowPeerMessage");
         if (incarnation.size() != PointCommand.IDENTITY_BYTES || group.getPeer(localId) == null) {
             throw new IllegalArgumentException("A 16-byte incarnation and a local voter in the group are required");
         }
@@ -106,7 +120,7 @@ final class RatisPointNode implements AutoCloseable {
         try {
             var parameters = new Parameters();
             GrpcConfigKeys.Server.setServicesCustomizer(parameters,
-                    (builder, services) -> builder.intercept(new PeerProtocolOnly()));
+                    (builder, services) -> builder.intercept(new PeerProtocolOnly(localId, allowPeerMessage)));
             started = RaftServer.newBuilder()
                     .setServerId(localId)
                     .setGroup(group)
@@ -127,6 +141,10 @@ final class RatisPointNode implements AutoCloseable {
 
     ByteString incarnation() {
         return incarnation;
+    }
+
+    boolean isLeader() throws IOException {
+        return server.getDivision(groupId).getInfo().isLeader();
     }
 
     record LogProgress(long flushed, long committed, long applied) {}
@@ -274,15 +292,62 @@ final class RatisPointNode implements AutoCloseable {
                 RaftServerProtocolServiceGrpc.getStartLeaderElectionMethod().getFullMethodName(),
                 RaftServerProtocolServiceGrpc.getAppendEntriesMethod().getFullMethodName());
 
+        private final RaftPeerId localId;
+        private final BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage;
+
+        private PeerProtocolOnly(RaftPeerId localId, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) {
+            this.localId = localId;
+            this.allowPeerMessage = allowPeerMessage;
+        }
+
         @Override
         public <Req, Resp> ServerCall.Listener<Req> interceptCall(ServerCall<Req, Resp> call,
                 Metadata headers, ServerCallHandler<Req, Resp> next) {
-            if (METHODS.contains(call.getMethodDescriptor().getFullMethodName())) {
-                return next.startCall(call, headers);
+            if (!METHODS.contains(call.getMethodDescriptor().getFullMethodName())) {
+                call.close(Status.UNIMPLEMENTED.withDescription("Only voting and log replication are enabled"),
+                        new Metadata());
+                return new ServerCall.Listener<>() {};
             }
-            call.close(Status.UNIMPLEMENTED.withDescription("Only voting and log replication are enabled"),
-                    new Metadata());
-            return new ServerCall.Listener<>() {};
+            return new SimpleForwardingServerCallListener<Req>(next.startCall(call, headers)) {
+                private boolean rejected;
+
+                @Override
+                public void onMessage(Req message) {
+                    if (rejected) {
+                        return;
+                    }
+                    var request = requestHeader(message);
+                    if (request == null || request.getRequestorId().isEmpty()) {
+                        reject(Status.INVALID_ARGUMENT.withDescription("Missing Raft sender"));
+                    } else if (!allowPeerMessage.test(RaftPeerId.valueOf(request.getRequestorId()), localId)) {
+                        reject(Status.UNAVAILABLE.withDescription("Raft peer path is unavailable"));
+                    } else {
+                        super.onMessage(message);
+                    }
+                }
+
+                @Override
+                public void onHalfClose() {
+                    if (!rejected) {
+                        super.onHalfClose();
+                    }
+                }
+
+                private void reject(Status status) {
+                    rejected = true;
+                    call.close(status, new Metadata());
+                }
+            };
+        }
+
+        private static RaftRpcRequestProto requestHeader(Object message) {
+            // The listener sees each message, including appends on a previously opened stream.
+            return switch (message) {
+                case RequestVoteRequestProto vote -> vote.getServerRequest();
+                case StartLeaderElectionRequestProto election -> election.getServerRequest();
+                case AppendEntriesRequestProto append -> append.getServerRequest();
+                case null, default -> null;
+            };
         }
     }
 }

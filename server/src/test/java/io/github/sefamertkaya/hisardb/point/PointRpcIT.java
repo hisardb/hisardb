@@ -1,11 +1,17 @@
 package io.github.sefamertkaya.hisardb.point;
 
+import static io.github.sefamertkaya.hisardb.point.PointFaultCluster.CLOCK;
+import static io.github.sefamertkaya.hisardb.point.PointFaultCluster.NOW;
+import static io.github.sefamertkaya.hisardb.point.PointFaultCluster.VOTERS;
+import static io.github.sefamertkaya.hisardb.point.PointFaultCluster.closeNodes;
+import static io.github.sefamertkaya.hisardb.point.PointFaultCluster.newIncarnation;
+import static io.github.sefamertkaya.hisardb.point.PointFaultCluster.newPeers;
+import static io.github.sefamertkaya.hisardb.point.PointFaultCluster.uuidV7;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
 
 import com.google.protobuf.ByteString;
 import io.github.sefamertkaya.hisardb.v1.DeleteRequest;
@@ -14,21 +20,11 @@ import io.github.sefamertkaya.hisardb.v1.GetResponse;
 import io.github.sefamertkaya.hisardb.v1.PointServiceGrpc;
 import io.github.sefamertkaya.hisardb.v1.PutRequest;
 import io.github.sefamertkaya.hisardb.v1.PutResponse;
-import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
-import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.io.IOException;
-import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.nio.ByteBuffer;
 import java.nio.file.Path;
-import java.security.SecureRandom;
-import java.time.Clock;
 import java.time.Duration;
-import java.time.Instant;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
@@ -52,18 +48,15 @@ import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 
 class PointRpcIT {
-    private static final long NOW = 1_800_000_000_000L;
-    private static final Clock CLOCK = Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC);
     private static final ByteString INCARNATION = newIncarnation();
     private static final ByteString KEY = bytes("00ff");
     private static final ByteString VALUE = bytes("00ff80");
-    private static final int VOTERS = 3;
     private static final Duration GATE_TIMEOUT = Duration.ofSeconds(3);
 
     @Test
     @Timeout(60)
     void pointOperationsRequireCommittedEntriesFromAVoterMajority(@TempDir Path directory) throws Exception {
-        List<RaftPeer> peers = peers();
+        List<RaftPeer> peers = newPeers();
         RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), peers);
         var nodes = new ArrayList<RatisPointNode>();
         try {
@@ -73,7 +66,7 @@ class PointRpcIT {
             }
             assertPeerTransportDisablesAdminRpc(peers.getFirst());
             assertUnavailableBeforeBootstrap(nodes.getFirst());
-            RatisPointNode leader = bootstrap(nodes, INCARNATION);
+            RatisPointNode leader = nodes.get(PointFaultCluster.awaitBootstrap(nodes, INCARNATION, -1));
             withStub(leader, stub -> {
                 verifyPointHistory(stub);
                 verifyValidationAndLimits(stub);
@@ -103,7 +96,7 @@ class PointRpcIT {
     @Test
     @Timeout(60)
     void putWaitsForFollowerFlushAndLeaderBatchSync(@TempDir Path directory) throws Exception {
-        List<RaftPeer> peers = peers();
+        List<RaftPeer> peers = newPeers();
         RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), peers);
         var nodes = new ArrayList<RatisPointNode>();
         ByteString incarnation = newIncarnation();
@@ -123,7 +116,7 @@ class PointRpcIT {
                             }
                         }));
             }
-            RatisPointNode leader = bootstrap(nodes, incarnation);
+            RatisPointNode leader = nodes.get(PointFaultCluster.awaitBootstrap(nodes, incarnation, -1));
             int leaderIndex = nodes.indexOf(leader);
             leaderSlot.set(leaderIndex);
             int followerIndex = (leaderIndex + 1) % VOTERS;
@@ -193,24 +186,6 @@ class PointRpcIT {
     private static void assertPending(Future<PutResponse> pending) {
         assertThrows(TimeoutException.class, () -> pending.get(100, TimeUnit.MILLISECONDS),
                 "Put completed while the durability barrier was closed");
-    }
-
-    private static void closeNodes(List<RatisPointNode> nodes) throws IOException {
-        IOException closeFailure = null;
-        for (RatisPointNode node : nodes.reversed()) {
-            try {
-                node.close();
-            } catch (IOException failure) {
-                if (closeFailure == null) {
-                    closeFailure = failure;
-                } else {
-                    closeFailure.addSuppressed(failure);
-                }
-            }
-        }
-        if (closeFailure != null) {
-            throw closeFailure;
-        }
     }
 
     private static void verifyPointHistory(PointServiceGrpc.PointServiceBlockingStub stub) {
@@ -315,57 +290,9 @@ class PointRpcIT {
         }
     }
 
-    private static RatisPointNode bootstrap(List<RatisPointNode> nodes, ByteString incarnation) throws Exception {
-        long until = System.nanoTime() + Duration.ofSeconds(15).toNanos();
-        var bootstrap = new PointCommand.Bootstrap(incarnation, NOW);
-        while (System.nanoTime() < until) {
-            for (RatisPointNode node : nodes) {
-                try {
-                    assertEquals(PointResult.Ack.OK, node.submit(bootstrap).get(1, TimeUnit.SECONDS));
-                    return node;
-                } catch (ExecutionException failed) {
-                    if (!(failed.getCause() instanceof RatisPointNode.UnavailableException)) {
-                        throw failed;
-                    }
-                } catch (TimeoutException pending) {
-                    // An earlier bootstrap may still commit. A matching repeat is idempotent.
-                }
-            }
-            Thread.sleep(20);
-        }
-        return fail("No voter acknowledged the bootstrap command");
-    }
-
-    private static List<RaftPeer> peers() throws IOException {
-        var sockets = new ArrayList<ServerSocket>();
-        try {
-            var peers = new ArrayList<RaftPeer>();
-            for (int i = 0; i < VOTERS; i++) {
-                var socket = new ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"));
-                sockets.add(socket);
-                peers.add(RaftPeer.newBuilder().setId("point-" + i)
-                        .setAddress("127.0.0.1:" + socket.getLocalPort()).build());
-            }
-            return peers;
-        } finally {
-            for (ServerSocket socket : sockets) {
-                socket.close();
-            }
-        }
-    }
-
     private static void withStub(RatisPointNode node, StubAction action) throws Exception {
-        Server server = PointRpcService.startLoopback(node, CLOCK);
-        ManagedChannel channel = ManagedChannelBuilder
-                .forAddress(InetAddress.getLoopbackAddress().getHostAddress(), server.getPort())
-                .usePlaintext().build();
-        try {
-            action.run(PointServiceGrpc.newBlockingStub(channel));
-        } finally {
-            channel.shutdownNow();
-            server.shutdownNow();
-            assertTrue(channel.awaitTermination(5, TimeUnit.SECONDS), "gRPC client did not stop");
-            assertTrue(server.awaitTermination(5, TimeUnit.SECONDS), "gRPC server did not stop");
+        try (var rpc = new PointFaultCluster.Rpc(node, CLOCK)) {
+            action.run(rpc.stub());
         }
     }
 
@@ -392,19 +319,8 @@ class PointRpcIT {
                 .setMutationId(uuidV7(timestamp, suffix)).build();
     }
 
-    private static ByteString uuidV7(long timestamp, int suffix) {
-        return ByteString.copyFrom(ByteBuffer.allocate(16).putLong((timestamp << 16) | 0x7000)
-                .putLong(Long.MIN_VALUE | suffix).array());
-    }
-
     private static ByteString bytes(String hex) {
         return ByteString.copyFrom(HexFormat.of().parseHex(hex));
-    }
-
-    private static ByteString newIncarnation() {
-        var bytes = new byte[PointCommand.IDENTITY_BYTES];
-        new SecureRandom().nextBytes(bytes);
-        return ByteString.copyFrom(bytes);
     }
 
     @FunctionalInterface

@@ -11,6 +11,7 @@ import io.github.sefamertkaya.hisardb.v1.PutResponse;
 import io.grpc.Context;
 import io.grpc.Metadata;
 import io.grpc.Server;
+import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.StreamObserver;
@@ -37,12 +38,15 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     }
 
     // The reference profile is restricted to a local integration test endpoint.
-    static Server startLoopback(RatisPointNode node, Clock clock) throws IOException {
-        return NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+    static Server startLoopback(RatisPointNode node, Clock clock, ServerInterceptor... interceptors)
+            throws IOException {
+        var builder = NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
                 .maxInboundMessageSize(PointCommand.MAX_MESSAGE_BYTES)
-                .addService(new PointRpcService(node, clock))
-                .build()
-                .start();
+                .addService(new PointRpcService(node, clock));
+        for (ServerInterceptor interceptor : interceptors) {
+            builder.intercept(interceptor);
+        }
+        return builder.build().start();
     }
 
     @Override
