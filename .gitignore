@@ -1,0 +1,20 @@
+# macOS and IDE metadata
+.DS_Store
+.idea/
+*.iml
+.vscode/
+
+# Maven build output from any module
+target/
+dependency-reduced-pom.xml
+
+# Local Python research runs
+__pycache__/
+*.pyc
+.venv/
+
+# Local JVM diagnostics and logs
+hs_err_pid*.log
+replay_pid*.log
+*.hprof
+*.log
