@@ -71,8 +71,16 @@ final class PointFaultCluster implements AutoCloseable {
     static PointFaultCluster start(Path directory, List<RocksPointStore.BeforeWrite> beforeWrites,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning,
             CheckpointPublisher.Hook publisherHook) throws IOException {
-        if (beforeWrites.size() != VOTERS) {
-            throw new IllegalArgumentException("Provide one write hook per voter");
+        return start(directory, beforeWrites, List.of(index -> {}, index -> {}, index -> {}), allowPeerMessage, tuning,
+                publisherHook);
+    }
+
+    /** {@code beforeLogFlushes} runs on each voter's log worker thread before it flushes an entry. */
+    static PointFaultCluster start(Path directory, List<RocksPointStore.BeforeWrite> beforeWrites,
+            List<java.util.function.LongConsumer> beforeLogFlushes, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage,
+            Consumer<RaftProperties> tuning, CheckpointPublisher.Hook publisherHook) throws IOException {
+        if (beforeWrites.size() != VOTERS || beforeLogFlushes.size() != VOTERS) {
+            throw new IllegalArgumentException("Provide one write hook and one flush hook per voter");
         }
         var incarnation = newIncarnation();
         var peers = newPeers();
@@ -82,7 +90,8 @@ final class PointFaultCluster implements AutoCloseable {
             for (int slot = 0; slot < VOTERS; slot++) {
                 var peer = peers.get(slot);
                 nodes.add(RatisPointNode.start(directory.resolve(peer.getId().toString()), peer.getId(), group,
-                        incarnation, index -> {}, beforeWrites.get(slot), allowPeerMessage, tuning, publisherHook));
+                        incarnation, beforeLogFlushes.get(slot), beforeWrites.get(slot), allowPeerMessage, tuning,
+                        publisherHook));
             }
             return new PointFaultCluster(directory, incarnation, peers, nodes, group);
         } catch (IOException | RuntimeException | Error failure) {

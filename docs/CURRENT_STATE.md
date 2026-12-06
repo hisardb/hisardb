@@ -42,7 +42,9 @@
 
 **M1-02d3b4a complete.** The [purge evidence](features/point-reference.md#restart-after-a-purge) covers three voters whose log prefix Ratis purged after a published base, restarting from their bases with a purge-aware log check. A purged log without a base and a gap after the base are rejected before any generation is built, and a failed or uncertain publication purges nothing. The tests purge with an aggressive setting. The Ratis defaults and lagging followers are untested.
 
-**Resume at M1-02d3b4b** in the [backlog](BACKLOG.md). Run the crash matrix with real process termination at the publication cut points and around the purge, the incarnation-mismatch and fresh-incarnation restore fence cases, storage failure where it can be injected and the follower-flush question. Follower installation, the production purge profile and a lagging follower stay with M1-02e.
+**M1-02d3b4b complete.** The [crash evidence](features/point-reference.md#crash-tests-around-publication-and-purge) covers a voter killed with SIGKILL at each publication cut point and inside a purge, restarting from the base its pointer names, the incarnation and foreign-checkpoint fences, and a follower that cannot commit or apply beyond its own flush. Power loss, file-sync ordering and real storage errors are unverified, because SIGKILL keeps the page cache. M1-02d3b and its children are done.
+
+**Resume at M1-02d3c** in the [backlog](BACKLOG.md). Decide whether a checkpoint records the RocksDB version and format or fails closed on an image it cannot open, and what the manifest binds to the embedded state. That closes M1-02d3 and M1-02d. Follower installation, the production purge profile and a lagging follower stay with M1-02e.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

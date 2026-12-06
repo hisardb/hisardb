@@ -25,15 +25,26 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.proto.RaftProtos.RaftGroupProto;
 import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.util.SizeInBytes;
 import org.apache.ratis.util.ProtoUtils;
 
 /** Runs one real voter in an independently killable JVM for process crash tests. */
 final class PointVoterProcess implements AutoCloseable {
     enum Cut { NONE, BEFORE_COMMIT, BEFORE_BATCH, BEFORE_REPLY }
+
+    /**
+     * Extra behavior of a child voter. {@code publisherCut} holds the checkpoint publication at that cut point once
+     * the parent arms it. {@code purging} shrinks log segments and purges as soon as a base is published.
+     */
+    record Options(CheckpointPublisher.Cut publisherCut, boolean purging) {
+        static final Options NONE = new Options(null, false);
+    }
 
     record Progress(long flushed, long committed, long applied, boolean leader) {}
 
@@ -57,6 +68,15 @@ final class PointVoterProcess implements AutoCloseable {
 
     static PointVoterProcess start(Path voterDirectory, Path controlDirectory, RaftPeerId id,
             RaftGroup group, ByteString incarnation, boolean recover, Cut cut, ByteString key) throws IOException {
+        return start(voterDirectory, controlDirectory, id, group, incarnation, recover, cut, key, Options.NONE);
+    }
+
+    static PointVoterProcess start(Path voterDirectory, Path controlDirectory, RaftPeerId id,
+            RaftGroup group, ByteString incarnation, boolean recover, Cut cut, ByteString key, Options options)
+            throws IOException {
+        if (recover && options.publisherCut() != null) {
+            throw new IllegalArgumentException("A replay process does not inject a publication cut");
+        }
         if (recover && cut != Cut.NONE) {
             throw new IllegalArgumentException("A replay process does not inject a cut");
         }
@@ -73,7 +93,9 @@ final class PointVoterProcess implements AutoCloseable {
                 "-cp", classpath, Child.class.getName(), voterDirectory.toAbsolutePath().toString(),
                 control.toString(), HEX.formatHex(id.toByteString().toByteArray()), groupProto,
                 HEX.formatHex(incarnation.toByteArray()), Boolean.toString(recover), cut.name(),
-                HEX.formatHex(key.toByteArray())))
+                HEX.formatHex(key.toByteArray()),
+                options.publisherCut() == null ? "NONE" : options.publisherCut().name(),
+                Boolean.toString(options.purging())))
                 .redirectErrorStream(true)
                 .redirectOutput(console.toFile())
                 .start();
@@ -122,6 +144,32 @@ final class PointVoterProcess implements AutoCloseable {
 
     void requestBootstrap() throws IOException {
         Files.writeString(control.resolve("bootstrap-requested"), "");
+    }
+
+    /** The index of the base this process restored its store from at start, or empty when it replayed from genesis. */
+    java.util.OptionalLong restoredFrom() throws IOException, InterruptedException {
+        String value = awaitFile("restored");
+        return value.equals("NONE") ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(Long.parseLong(value));
+    }
+
+    /** Asks the child to take a local checkpoint on its own thread. */
+    void requestCheckpoint() throws IOException {
+        Files.deleteIfExists(control.resolve("checkpoint-result"));
+        Files.writeString(control.resolve("checkpoint-requested"), "");
+    }
+
+    /** The outcome of the requested checkpoint: {@code OK <index>}, {@code EMPTY} or {@code FAILED <message>}. */
+    String awaitCheckpointResult() throws IOException, InterruptedException {
+        return awaitFile("checkpoint-result");
+    }
+
+    void armPublisherCut() throws IOException {
+        Files.writeString(control.resolve("publisher-armed"), "");
+    }
+
+    /** Waits until the child holds a checkpoint publication at its cut point. */
+    CheckpointPublisher.Cut awaitPublisherCut() throws IOException, InterruptedException {
+        return CheckpointPublisher.Cut.valueOf(awaitFile("publisher-cut"));
     }
 
     void armCut() throws IOException {
@@ -228,18 +276,25 @@ final class PointVoterProcess implements AutoCloseable {
             boolean recover = Boolean.parseBoolean(args[5]);
             var cut = Cut.valueOf(args[6]);
             var gate = new Gate(cut, ByteString.copyFrom(HEX.parseHex(args[7])), control.resolve("armed"));
+            var publisherCut = args[8].equals("NONE") ? null : CheckpointPublisher.Cut.valueOf(args[8]);
+            boolean purging = Boolean.parseBoolean(args[9]);
+            var publication = new PublicationGate(publisherCut, control);
             try (var node = recover ? RatisPointNode.recover(directory, id, group, incarnation)
                     : RatisPointNode.start(directory, id, group, incarnation, gate::beforeLogFlush,
                             gate::beforeWrite, (sender, receiver) -> !Files.exists(control.resolve("isolate"))
-                                    && !Files.exists(control.resolve(senderFile(sender))))) {
+                                    && !Files.exists(control.resolve(senderFile(sender))),
+                            purging ? PointVoterProcess::purgingTuning : properties -> {}, publication::at)) {
                 gate.node = node;
                 var server = PointRpcService.startLoopback(node, PointFaultCluster.CLOCK, gate);
                 try {
                     var previous = reportProgress(node, control, null);
+                    publish(control, "restored", node.restoredFrom().map(base -> Long.toString(base.getIndex()))
+                            .orElse("NONE"));
                     publish(control, "ready", Integer.toString(server.getPort()));
                     report(node, control, incarnation, gate, recover, previous);
                 } finally {
                     gate.released.countDown();
+                    publication.released.countDown();
                     server.shutdownNow();
                     server.awaitTermination(5, TimeUnit.SECONDS);
                 }
@@ -259,6 +314,20 @@ final class PointVoterProcess implements AutoCloseable {
         private static String optionalAddress(String address) {
             // RaftPeer uses null for an unset endpoint. The corresponding proto fields default to empty.
             return address.isEmpty() ? null : address;
+        }
+
+        private static void checkpoint(RatisPointNode node, Path control) {
+            String result;
+            try {
+                result = node.takeCheckpoint(60).map(base -> "OK " + base.getIndex()).orElse("EMPTY");
+            } catch (IOException | RuntimeException failure) {
+                result = "FAILED " + failure.getMessage();
+            }
+            try {
+                publish(control, "checkpoint-result", result);
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
         }
 
         private static Progress reportProgress(RatisPointNode node, Path control, Progress previous)
@@ -281,10 +350,16 @@ final class PointVoterProcess implements AutoCloseable {
             boolean bootstrapped = recover;
             boolean cutReported = false;
             CompletableFuture<PointResult> bootstrap = null;
+            CompletableFuture<Void> checkpoint = null;
             long deadline = System.nanoTime() + CHILD_WATCHDOG.toNanos();
             while (System.nanoTime() < deadline) {
                 if (Files.exists(control.resolve("stop"))) {
                     return;
+                }
+                if (checkpoint == null && Files.deleteIfExists(control.resolve("checkpoint-requested"))) {
+                    checkpoint = CompletableFuture.runAsync(() -> checkpoint(node, control));
+                } else if (checkpoint != null && checkpoint.isDone()) {
+                    checkpoint = null;
                 }
                 boolean sampling = Files.deleteIfExists(control.resolve("sample-progress"));
                 previous = reportProgress(node, control, previous);
@@ -313,6 +388,43 @@ final class PointVoterProcess implements AutoCloseable {
     }
 
     private record Position(long term, long index) {}
+
+    /** Shrinks log segments so that a few dozen writes span many, and purges as soon as a base is published. */
+    static void purgingTuning(RaftProperties properties) {
+        RaftServerConfigKeys.Log.setSegmentSizeMax(properties, SizeInBytes.valueOf("16KB"));
+        RaftServerConfigKeys.Log.setWriteBufferSize(properties, SizeInBytes.valueOf("8KB"));
+        RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, SizeInBytes.valueOf("4KB"));
+        RaftServerConfigKeys.Log.setPreallocatedSize(properties, SizeInBytes.valueOf("4KB"));
+        RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
+        RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, true);
+    }
+
+    /** Holds the checkpoint publication at one cut point, once armed, until the parent kills the process. */
+    private static final class PublicationGate {
+        private final CheckpointPublisher.Cut cut;
+        private final Path control;
+        private final CountDownLatch released = new CountDownLatch(1);
+
+        private PublicationGate(CheckpointPublisher.Cut cut, Path control) {
+            this.cut = cut;
+            this.control = control;
+        }
+
+        void at(CheckpointPublisher.Cut reached) throws IOException {
+            if (cut != reached || !Files.exists(control.resolve("publisher-armed"))) {
+                return;
+            }
+            publish(control, "publisher-cut", reached.name());
+            try {
+                if (!released.await(CHILD_WATCHDOG.toNanos(), TimeUnit.NANOSECONDS)) {
+                    throw new IOException("Publication cut watchdog expired");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Publication cut was interrupted", interrupted);
+            }
+        }
+    }
 
     private static final class Gate implements ServerInterceptor {
         private final Cut cut;
