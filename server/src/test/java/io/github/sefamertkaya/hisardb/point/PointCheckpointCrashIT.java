@@ -269,7 +269,7 @@ class PointCheckpointCrashIT {
             }
             TimeUnit.MILLISECONDS.sleep(25);
         } while (System.nanoTime() < deadline);
-        fail("A voter applied " + applied + " and never reached " + index);
+        fail("A voter applied " + applied + " and never reached " + index + "\n" + voter.describe());
     }
 
     /** The base a dead voter's pointer names, read from a copy so that the inspection leaves the original alone. */

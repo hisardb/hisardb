@@ -193,6 +193,19 @@ final class PointVoterProcess implements AutoCloseable {
         }
     }
 
+    /** What a failing test needs to tell a crashed child from a slow one. */
+    String describe() {
+        String tail;
+        try (var lines = Files.lines(console)) {
+            var all = lines.toList();
+            tail = String.join("\n", all.subList(Math.max(0, all.size() - 40), all.size()));
+        } catch (IOException | RuntimeException unreadable) {
+            tail = "(console unreadable: " + unreadable + ")";
+        }
+        return "alive=" + process.isAlive() + (process.isAlive() ? "" : " exit=" + process.exitValue())
+                + " console=" + console + "\n" + tail;
+    }
+
     void kill() throws IOException, InterruptedException {
         process.destroyForcibly();
         awaitExit("forced kill");
