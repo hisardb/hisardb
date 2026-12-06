@@ -1,0 +1,62 @@
+# ADR 0003 | Follower catch-up through an application-managed checkpoint install
+
+**Status** Proposed. It adds an internal peer protocol and an install state machine, but weakens no documented guarantee. The open decisions below need the maintainer before the transfer service accepts requests outside tests. [ADR 0001](0001-baseline.md) remains the accepted baseline. The [follower installation contract](../specifications/durable-recovery.md#follower-installation) is the specification this ADR realizes, and the [lagging follower evidence](../features/point-reference.md#lagging-follower-and-the-purge-bound) is its motivation.
+
+## Context
+
+A voter publishes local checkpoints and Ratis purges the log prefix that a published base covers. A follower that misses more entries than the leader retains cannot catch up through log replication. With the node's current state machine it stalls at its last applied index, safely but permanently ([M1-02e1](../features/point-reference.md#lagging-follower-and-the-purge-bound)). The Ratis default purge bound avoids that while every follower is reachable, and pins the leader's log while one is not.
+
+The profile sets `installSnapshotEnabled` to false, which the Ratis 3.2.1 trace reads as notification mode: the leader sends the follower a notification that names its first retained entry instead of file chunks. The default state machine ignores it. This is read from the sources and bytecode and not yet observed live, which M1-02e3 does. The Ratis 3.2.1 trace ([recovery research](../research/2026-12-06-ratis-recovery-jni.md)) records that file-chunk installation can purge the log before `reinitialize` finishes, which is why the contract prefers the notification path.
+
+## Decision
+
+1. **Stay in notification mode.** The state machine implements `notifyInstallSnapshotFromLeader`. Ratis moves no files. The follower fetches the image itself, so every durability and verification step is the application's.
+2. **A peer checkpoint transfer service on the Ratis peer endpoint.** The leader streams its currently published base to a follower: a manifest first, then the files named by it in chunks. The service is added through the Ratis gRPC services customizer, so it shares the Raft peer port and the same trust boundary as Raft traffic. If the customizer cannot host it, the fallback is a second internal port with the same rules, decided in M1-02e3. The leader pins the image for the duration of the stream with the existing publisher pin, so a newer publication cannot delete it.
+3. **One install attempt per group, bound to its context.** An attempt records the division instance, the leader and term from the notification, the offered position S and a monotonic attempt number. Every step re-checks that the attempt is still current. A notification during an attempt that has not published attaches to it. A notification after publication returns the published S again, which is truthful because S is then this follower's own base.
+4. **Receive, verify, adopt, publish, then answer Ratis.**
+   1. Receive into a staging directory that is neither the live store nor the published root. Verify the manifest (identity, voter configuration, embedded state binding, format), every file digest, and the offer: `S.index >= F.index - 1` for the first retained entry F, `S` not below this follower's published base or applied prefix, and an equal term when the index is equal. Reject on any conflict.
+   2. Fence serving, drain the apply sequence on the updater thread's terms (never wait on the updater from the updater), and repeat the position checks.
+   3. Publish the verified stage through the existing `CheckpointPublisher`, so the image reaches the pointer by the same ordered, fenced and recoverable steps as a local checkpoint.
+   4. Only then complete the notification future with S. The follower's own log may be purged right after Ratis consumes it, and the base already guards restart.
+5. **Reopen from exactly that base.** `reinitialize` builds a new store generation from the published base through the restart path (`CheckpointRestore`), sets the applied position to S and replays the committed suffix. The old generation stays until the new one is verified. The node stays fenced from adoption until the new generation has reached the Ratis commit position and checked its position against Ratis.
+6. **Fail stop on ambiguity.** If an attempt is uncertain after publication (a term or division change, a failed reload, an unexpected position), the node stays fenced and the process exits. Restart recovers from the published base and the retained log by the verified restart path. A timer never reopens the old instance. This trades availability of that follower for a single recovery path.
+7. **Purge profile.** While a follower can stall, the node keeps the Ratis default bound. After the install path is verified, the profile may move the bound to the snapshot index, because a follower that needs the purged prefix then installs instead of stalling. That change is the last step (M1-02e7) and is gated on the crash matrix.
+
+## Alternatives considered
+
+| Alternative | Why not |
+| --- | --- |
+| Ratis file-chunk installation | The final chunk can trigger a purge before `reinitialize` finishes, so publication cannot be ordered ahead of it, and the files land in Ratis's snapshot directory instead of our publisher root. |
+| Never purge below the slowest peer | Already the default bound. A follower that stays down pins the leader's log without limit. |
+| Replay the missing prefix from another source | No other source holds a purged prefix. The checkpoint is the only compact form. |
+| Reuse a live store that is ahead of the checkpoint | Needs a validated skipped prefix and reconciliation after an uncertain batch. The restart design rebuilds from the immutable base to keep one recovery path. |
+| Add the transfer to the client `PointService` | Mixes the client trust boundary with peer traffic. |
+
+## Failure histories that decide acceptance
+
+| History | Required observation |
+| --- | --- |
+| Leader serves a base, then publishes and purges further during the stream | The stream finishes the pinned image, or fails and restarts the attempt. The follower never mixes files of two images. |
+| A chunk, a file or the manifest is corrupted or truncated, or names another group, incarnation or voter set | The attempt fails before adoption. Nothing is published, the live store is untouched. |
+| Offer below the follower's published base, or equal index with another term | Rejected. The follower is not rolled back. |
+| Kill at each publisher cut during adoption, before and after the callback, during reload and during the purge it allows | Restart recovers from the newest verified base and the retained log, or stays fenced. Data, outcomes, watermark and retry counter equal a healthy voter once caught up. |
+| Term or leader change between publication and reload | A stale attempt cannot move the division backward. The node fences and restarts. |
+| Two notifications, or a notification during a local checkpoint | One attempt and one publisher owner at a time. Local publication and install publication never interleave. |
+| Leader dies mid-transfer | The attempt ends. A later notification starts a new one. |
+| Image larger than the configured limit or the free space | Rejected before it is written. |
+
+## Open decisions for the maintainer
+
+- **Peer authentication.** The Raft peer port has no transport authentication in the current profile. A peer that can reach it could request a checkpoint (read of all data) or serve a forged one. The follower verifies identity, digests and position, which stops a mismatched image but not an authentic old one that passes the position check. Deployment (M3) is the place for mutual TLS. Until then the service is enabled only in tests and on trusted networks. Decide whether M1 may ship it enabled by default.
+- **Bandwidth and space limits.** Whether a transfer is rate-limited, how much free space an attempt reserves, and the maximum image size (the publisher limit today is 8 GiB).
+- **Availability trade of fail stop.** Whether a follower that hits an ambiguous install may exit the process, or should keep serving no reads while it retries.
+
+## Planned pieces
+
+| ID | Piece |
+| --- | --- |
+| M1-02e3 | Observe the notification and reload callbacks live with a recording state machine: arguments, cadence, one in flight, what `reinitialize` sees, and whether the customizer can host a service. |
+| M1-02e4 | The transfer service and client: protocol messages, pinned stream, staged receive and verification. No Ratis integration. |
+| M1-02e5 | The install attempt in the state machine and the reload from the published base, happy path with a lagging follower catching up after a purge. |
+| M1-02e6 | The install fault matrix: corrupt or wrong-identity images, stale offers, leader and term changes, kills at every cut with the child-process harness. |
+| M1-02e7 | The production purge profile with install, a bounded log under a down follower, and the document updates that close M1-02e. |
