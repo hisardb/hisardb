@@ -100,7 +100,7 @@ class CheckpointStageTest {
     @Test
     void rejectsCorruptTruncatedExtraMissingAndLinkedFiles() throws Exception {
         try (var store = populated(put(KEY, VALUE, 1))) {
-            // OPTIONS and MANIFEST files are copied by RocksDB. Linked SST files are never edited because they are
+            // MANIFEST files are copied by RocksDB. Hard-linked SST and OPTIONS files are never edited because they are
             // shared with the live store.
             Path corrupt = stage(store, "corrupt");
             flipByte(copiedFile(corrupt));
@@ -452,8 +452,8 @@ class CheckpointStageTest {
 
     private static Path copiedFile(Path stage) throws IOException {
         try (Stream<Path> files = Files.list(stage.resolve(CheckpointStage.DATA))) {
-            return files.filter(path -> path.getFileName().toString().startsWith("OPTIONS-")).findFirst()
-                    .orElseThrow(() -> new AssertionError("RocksDB did not write an OPTIONS file"));
+            return files.filter(path -> path.getFileName().toString().startsWith("MANIFEST-")).findFirst()
+                    .orElseThrow(() -> new AssertionError("RocksDB did not write a MANIFEST file"));
         }
     }
 

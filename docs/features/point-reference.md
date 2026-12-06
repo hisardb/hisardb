@@ -104,3 +104,51 @@ Observations from the independent review, run on RocksDB JNI 9.10.0, Java 25.0.2
 - JDK 25.0.2 on macOS maps `FileChannel.force` to `F_FULLFSYNC` according to the reviewer's disassembly of its native library. Sync on directories succeeded on APFS.
 
 Limits of this evidence: Power-loss durability of file and directory entries is not tested. Linux behavior of the read-only open, directory sync and hard links is unverified, as is cross-filesystem copying. Storage I/O failure injection, cleanup failure and process-termination cut points for staging are not covered. A mid-checkpoint RocksDB failure was not injected, so re-enabling of file deletion after one is assumed. A checkpoint needs a Raft term above zero to pass the witness check, and a genesis checkpoint with no applied entry is refused. The group ID and voter digest are caller assertions. The embedded marker carries only the incarnation, and no applicable configuration index is recorded. The size limit counts logical bytes and is checked after the checkpoint exists, so the disk budget and deadline from the recovery specification remain open. The flush runs inside the store monitor and stalls application, which has not been measured.
+
+## Checkpoint publication
+
+M1-02d2 adds `CheckpointPublisher`, the exclusive owner of one local checkpoint root. It is internal, not yet connected to the node, and nothing purges the Raft log on its strength.
+
+A root holds `publisher.lock`, `staging/` for unpublished stages, `images/` for published and superseded images, and a `pointer` file. The owner takes an in-process claim and an operating-system file lock. `open` requires real staging and image directories on the root's filesystem, removes `pointer.tmp` and every stage left in `staging/` (including a crash-left `checkpoint.tmp`), and validates the surviving pointer. The pointer is a small canonical record with its own SHA-256. It names one image and binds the image's term, index and the digest of its manifest file. Opening fails closed on a damaged pointer, a missing image, a position or manifest mismatch, a different identity or an image that no longer verifies. It never falls back to an older image.
+
+`publish` takes a ticket from `begin`. Under the owner's monitor it:
+
+1. rejects a retired or foreign ticket;
+2. reads only the stage's manifest and rejects a position below the published one, a different term at the same index, and a lower term at a higher index;
+3. discards a stage at the published position after re-verifying the published image;
+4. moves the stage into the private `images/` directory, re-verifies it there, requires the same manifest and syncs every file and directory;
+5. writes and syncs `pointer.tmp` and rechecks the ticket;
+6. replaces `pointer` atomically and syncs the root directory.
+
+It returns only after the last sync. A failure before the replacement removes what the attempt created and leaves the owner usable. A failure at or after the replacement fences the owner, because the switch may or may not be durable. A restart then validates whichever pointer survived. Superseded images are removed after a durable switch unless pinned. `retire` does not wait for a publication in flight, so the recheck before the switch is effective. A retirement that arrives after the switch cannot undo it.
+
+With no pointer there is no base, but existing images are kept. A lost pointer cannot be told from a crash before the first switch. `hasUnreferencedImages` exposes this, and M1-02d3 must not read an empty base as an authorized genesis in that case.
+
+On December 6, 2026, `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol and 54 server unit tests, 20 of them in `CheckpointPublisherTest`, and nine integration tests. Two independent read-only reviews found no blocker. The tests cover:
+
+- Reopening to the same base, pinning and pruning.
+- The delayed lower publisher against a higher base, before and after reopening.
+- Identical, conflicting and lower-term positions.
+- Retired, foreign and null tickets, and a retirement during publication from another thread.
+- A stage altered after its manifest check.
+- A restart from a snapshot of the root taken at each of six cut points of a second publication, and at a first publication that never switched.
+- Uncertain switch outcomes at the replacement and after the directory sync.
+- Forged pointers with a valid digest, an image that is valid but not the one named, oversized and symlinked pointers.
+- Stale `pointer.tmp`, linked staging directories, an oversized stage, a second owner in the same process and in a child process, and a high-first publication race forced by a gate.
+
+Four deliberate breakages of the implementation each made at least one test fail: dropping the stale-position check, the recheck before the switch, the fence on an uncertain switch and the staging cleanup. Four more did the same for the post-move verification, the lower-term check, the directory validation and the pointer-to-manifest binding.
+
+Limits of this evidence:
+
+- Cut points are snapshots of the root while the process is alive. They model process termination with an intact page cache. They cannot model power loss, torn or reordered directory entries, or a rename that is durable without its directory entry.
+- Sync order is visible in the code only, and the failed directory sync is injected by a hook after the operation. `Files.move` and `force` failures themselves are not injected.
+- Reviewers observed on macOS that `Files.move(ATOMIC_MOVE)` maps to `rename(2)`, that replacing a file is atomic, that a non-empty target directory fails, and that `FileChannel.force` on a directory takes the `F_FULLFSYNC` path. Linux and network volumes are unverified, and so are fcntl locks on them.
+- A Finder-written `.DS_Store` inside an image makes verification fail closed. A crash inside `create` leaves a root that neither `create` nor `open` accepts.
+- A published image hard-links SSTs of the live store, so it pins obsolete SSTs for as long as it is the base. The size limit counts logical bytes and no disk budget or deadline exists.
+- Opening an image in place changes it. M1-02d3 must copy or link the files into a fresh directory, and callers must treat `Published` paths as read-only.
+- The voter digest and group ID are caller assertions.
+
+```sh
+mvn -pl server -am -Dtest=CheckpointPublisherTest -Dsurefire.failIfNoSpecifiedTests=false test
+```
+

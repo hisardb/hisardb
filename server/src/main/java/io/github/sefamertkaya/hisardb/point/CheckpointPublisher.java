@@ -1,0 +1,565 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
+import static java.nio.file.StandardOpenOption.CREATE_NEW;
+import static java.nio.file.StandardOpenOption.READ;
+import static java.nio.file.StandardOpenOption.WRITE;
+
+import io.github.sefamertkaya.hisardb.point.CheckpointManifest.Identity;
+import java.io.IOException;
+import java.nio.BufferUnderflowException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
+
+/**
+ * Exclusive owner of one group's published local checkpoint. A published checkpoint is an immutable image directory
+ * named by a digest-bound pointer file. Publication is the atomic replacement of that pointer followed by a sync of the
+ * directory that holds it. Until that sync returns, nothing may purge log entries on the strength of the new image.
+ *
+ * <p>Pins do not outlive their owner: closing the owner releases the root, and a successor may prune a pinned
+ * image. Layout: {@code publisher.lock}, {@code staging/} for unpublished stages, {@code images/} for published and
+ * superseded images, {@code pointer} and a transient {@code pointer.tmp}. All callers go through one monitor. Every
+ * publication re-verifies its stage under that monitor and rechecks its ticket and the published position
+ * immediately before the switch. If the switch may have happened but cannot be confirmed durable, the owner fences
+ * itself and a restart decides from the surviving pointer.
+ */
+final class CheckpointPublisher implements AutoCloseable {
+    static final String STAGING = "staging";
+    static final String IMAGES = "images";
+    static final String POINTER = "pointer";
+    static final String POINTER_TMP = "pointer.tmp";
+    static final String LOCK_FILE = "publisher.lock";
+
+    private static final int POINTER_MAGIC = 0x48534355; // HSCU
+    private static final int POINTER_VERSION = 1;
+    private static final int MAX_POINTER_BYTES = 4 * 1024;
+    private static final int MAX_NAME_BYTES = 128;
+    private static final Pattern IMAGE_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
+    private static final Set<Object> LOCKS_IN_THIS_PROCESS = ConcurrentHashMap.newKeySet();
+
+    /** Steps at which a test may abandon a publication to model process termination. */
+    enum Cut {
+        MANIFEST_CHECKED, IMAGE_MOVED, IMAGE_SYNCED, POINTER_STAGED, POINTER_SWITCHED, DIRECTORY_SYNCED
+    }
+
+    @FunctionalInterface
+    interface Hook {
+        void at(Cut cut) throws IOException;
+    }
+
+    /** A durable base. Its position is the checkpoint's own, never a later one. */
+    record Published(long term, long index, String imageName, Path directory, CheckpointManifest manifest) {
+        Path data() {
+            return directory.resolve(CheckpointStage.DATA);
+        }
+    }
+
+    /** Binds a publisher's right to publish to one owner generation. Only {@link #begin()} creates one. */
+    static final class Ticket {
+        private final CheckpointPublisher owner;
+        private final long generation;
+
+        private Ticket(CheckpointPublisher owner, long generation) {
+            this.owner = owner;
+            this.generation = generation;
+        }
+    }
+
+    /** The caller's stage is older than, or conflicts with, the published checkpoint, or its ticket is retired. */
+    static final class PublicationRejectedException extends IOException {
+        PublicationRejectedException(String message) {
+            super(message);
+        }
+    }
+
+    /** Keeps one image in place, for example while it is transferred. */
+    final class Pin implements AutoCloseable {
+        private final String image;
+        private boolean released;
+
+        private Pin(String image) {
+            this.image = image;
+        }
+
+        @Override
+        public void close() {
+            synchronized (CheckpointPublisher.this) {
+                if (!released) {
+                    released = true;
+                    pins.merge(image, -1, Integer::sum);
+                    pins.remove(image, 0);
+                    pruneSuperseded();
+                }
+            }
+        }
+    }
+
+    private final Path root;
+    private final Path staging;
+    private final Path images;
+    private final Identity identity;
+    private final long maxBytes;
+    private final Hook hook;
+    private final Object fileIdentity;
+    private final FileChannel lockChannel;
+    private final FileLock lock;
+    private final Map<String, Integer> pins = new HashMap<>();
+    private Published current;
+    private final AtomicLong generation = new AtomicLong();
+    private IOException failure;
+    private boolean closed;
+
+    private CheckpointPublisher(Path root, Identity identity, long maxBytes, Hook hook, Object fileIdentity,
+            FileChannel lockChannel, FileLock lock) {
+        this.root = root;
+        this.staging = root.resolve(STAGING);
+        this.images = root.resolve(IMAGES);
+        this.identity = identity;
+        this.maxBytes = maxBytes;
+        this.hook = hook;
+        this.fileIdentity = fileIdentity;
+        this.lockChannel = lockChannel;
+        this.lock = lock;
+    }
+
+    /** Creates a new checkpoint root for a fresh voter. The directory must not exist. */
+    static CheckpointPublisher create(Path root, Identity identity, long maxBytes) throws IOException {
+        return create(root, identity, maxBytes, cut -> {});
+    }
+
+    static CheckpointPublisher create(Path root, Identity identity, long maxBytes, Hook hook) throws IOException {
+        Path absolute = root.toAbsolutePath();
+        Files.createDirectory(absolute);
+        Files.createFile(absolute.resolve(LOCK_FILE));
+        Files.createDirectory(absolute.resolve(STAGING));
+        Files.createDirectory(absolute.resolve(IMAGES));
+        force(absolute.resolve(STAGING));
+        force(absolute.resolve(IMAGES));
+        force(absolute);
+        force(absolute.getParent());
+        return open(absolute, identity, maxBytes, hook);
+    }
+
+    static CheckpointPublisher open(Path root, Identity identity, long maxBytes) throws IOException {
+        return open(root, identity, maxBytes, cut -> {});
+    }
+
+    /**
+     * Takes exclusive ownership, validates the surviving pointer and its image, and removes only unpublished leftovers.
+     * A damaged pointer or image is an error. Recovery never silently falls back to an older checkpoint.
+     */
+    static CheckpointPublisher open(Path root, Identity identity, long maxBytes, Hook hook) throws IOException {
+        Objects.requireNonNull(identity, "identity");
+        Objects.requireNonNull(hook, "hook");
+        if (maxBytes < 1) {
+            throw new IllegalArgumentException("Invalid size limit");
+        }
+        Path absolute = root.toAbsolutePath();
+        CheckpointPublisher owner = acquire(absolute, identity, maxBytes, hook);
+        try {
+            owner.requireOwnedDirectories();
+            owner.recover();
+            return owner;
+        } catch (IOException | RuntimeException | Error failure) {
+            owner.release(failure);
+            throw failure;
+        }
+    }
+
+    /** The directory in which callers create stages for this owner. */
+    Path stagingDirectory() {
+        return staging;
+    }
+
+    synchronized Ticket begin() throws IOException {
+        ensureUsable();
+        return new Ticket(this, generation.get());
+    }
+
+    /**
+     * Invalidates every outstanding ticket, for example when its division or install attempt is retired. It does not
+     * wait for a publication in flight. That publication fails at its recheck right before the pointer switch. A
+     * retirement that arrives after the switch cannot undo it, so callers that must exclude a publisher wait for or
+     * fence it first. Retiring a closed or fenced owner is allowed.
+     */
+    void retire() {
+        generation.incrementAndGet();
+    }
+
+    /** True when no pointer decides but image directories exist, which a lost pointer and a first-publish crash share. */
+    synchronized boolean hasUnreferencedImages() throws IOException {
+        ensureUsable();
+        return current == null && !imageNames().isEmpty();
+    }
+
+    /** The published base, if any. Fails while the owner is fenced by an uncertain publication. */
+    synchronized java.util.Optional<Published> current() throws IOException {
+        ensureUsable();
+        return java.util.Optional.ofNullable(current);
+    }
+
+    synchronized Pin pin() throws IOException {
+        ensureUsable();
+        if (current == null) {
+            throw new IOException("No published checkpoint to pin");
+        }
+        pins.merge(current.imageName(), 1, Integer::sum);
+        return new Pin(current.imageName());
+    }
+
+    /**
+     * Publishes {@code stage}, a direct child of the staging directory. Returns only after the image is verified and
+     * synced under this owner and the pointer replacement and its directory sync have succeeded. A stage at the
+     * published position with the same term is discarded. This relies on the equal (term, index) naming the same
+     * committed prefix, and the published image is re-verified before it is returned. A stage that fails after it was
+     * moved into the owner's private image directory is discarded.
+     */
+    synchronized Published publish(Ticket ticket, Path stage) throws IOException {
+        ensureUsable();
+        requireCurrent(ticket);
+        Path realStage = stage.toAbsolutePath();
+        if (!staging.equals(realStage.getParent()) || !Files.isDirectory(realStage, NOFOLLOW_LINKS)) {
+            throw new IOException("A stage must be a directory directly inside the staging directory");
+        }
+        // Cheap checks first. Nothing is hashed until the stage sits in the owner's private directory.
+        CheckpointManifest manifest = CheckpointStage.readManifest(realStage, identity);
+        if (manifest.totalBytes() > maxBytes) {
+            throw new IOException("Checkpoint manifest exceeds the size limit");
+        }
+        if (current != null) {
+            if (manifest.index() < current.index()) {
+                throw new PublicationRejectedException("Stage position " + manifest.index()
+                        + " is below the published position " + current.index());
+            }
+            if (manifest.index() == current.index() && manifest.term() != current.term()) {
+                throw new PublicationRejectedException("Stage and published checkpoint disagree on the term at index "
+                        + manifest.index());
+            }
+            if (manifest.index() > current.index() && manifest.term() < current.term()) {
+                throw new PublicationRejectedException("Stage term " + manifest.term()
+                        + " is below the published term " + current.term() + " at a higher index");
+            }
+            if (manifest.index() == current.index()) {
+                CheckpointStage.verify(current.directory(), identity, maxBytes);
+                CheckpointStage.deleteTree(realStage);
+                return current;
+            }
+        }
+        hook.at(Cut.MANIFEST_CHECKED);
+
+        String name = "image-" + String.format("%020d", manifest.index()) + "-" + UUID.randomUUID();
+        Path image = images.resolve(name);
+        Path pointerTmp = root.resolve(POINTER_TMP);
+        try {
+            CheckpointStage.deleteTree(pointerTmp);
+            Files.move(realStage, image, ATOMIC_MOVE);
+            hook.at(Cut.IMAGE_MOVED);
+            // Only this owner can reach the image now, so what is verified is what the pointer will name.
+            var verified = CheckpointStage.verify(image, identity, maxBytes);
+            if (!verified.manifest().equals(manifest)) {
+                throw new IOException("The staged image changed after its manifest was checked");
+            }
+            CheckpointStage.syncImage(image);
+            force(images);
+            force(staging);
+            hook.at(Cut.IMAGE_SYNCED);
+            writePointer(pointerTmp, encodePointer(
+                    new Published(manifest.term(), manifest.index(), name, image, manifest), manifestDigest(image)));
+            hook.at(Cut.POINTER_STAGED);
+            // Immediately before the switch: a retirement since the ticket was issued ends this publication.
+            requireCurrent(ticket);
+        } catch (IOException | RuntimeException | Error beforeSwitch) {
+            // The old pointer is still the only durable decision. Remove what this attempt created.
+            cleanAfterFailure(pointerTmp, image, beforeSwitch);
+            throw beforeSwitch;
+        }
+
+        try {
+            Files.move(pointerTmp, root.resolve(POINTER), ATOMIC_MOVE);
+            hook.at(Cut.POINTER_SWITCHED);
+            force(root);
+            hook.at(Cut.DIRECTORY_SYNCED);
+        } catch (IOException | RuntimeException | Error uncertain) {
+            // The switch may or may not be durable. A restart validates whichever pointer survived.
+            failure = new IOException("Checkpoint publication outcome is uncertain", uncertain);
+            throw failure;
+        }
+        current = new Published(manifest.term(), manifest.index(), name, image, manifest);
+        pruneSuperseded();
+        return current;
+    }
+
+    @Override
+    public synchronized void close() {
+        if (!closed) {
+            closed = true;
+            release(null);
+        }
+    }
+
+    private void ensureUsable() throws IOException {
+        if (closed) {
+            throw new IOException("Checkpoint publisher is closed");
+        }
+        if (failure != null) {
+            throw new IOException("Checkpoint publisher is fenced", failure);
+        }
+    }
+
+    private void requireCurrent(Ticket ticket) throws IOException {
+        if (ticket == null || ticket.owner != this || ticket.generation != generation.get()) {
+            throw new PublicationRejectedException("The publisher's ticket was retired or belongs to another owner");
+        }
+    }
+
+    private void recover() throws IOException {
+        CheckpointStage.deleteTree(root.resolve(POINTER_TMP));
+        // Anything under staging was never published, including a RocksDB checkpoint.tmp left by a crash.
+        try (var entries = Files.newDirectoryStream(staging)) {
+            for (Path entry : entries) {
+                CheckpointStage.deleteTree(entry);
+            }
+        }
+        Path pointer = root.resolve(POINTER);
+        if (!Files.exists(pointer, NOFOLLOW_LINKS)) {
+            // With no pointer there is no base. Images are kept until a valid pointer exists, because a lost pointer
+            // cannot be told apart from a crash before the first switch. Callers see them through
+            // hasUnreferencedImages() and must not read the empty base as an authorized genesis.
+            current = null;
+            return;
+        }
+        PointerRecord record = decodePointer(readPointer(pointer));
+        Path image = images.resolve(record.imageName());
+        if (!Files.isDirectory(image, NOFOLLOW_LINKS)) {
+            throw new IOException("The published pointer names a missing checkpoint image");
+        }
+        var verified = CheckpointStage.verify(image, identity, maxBytes);
+        CheckpointManifest manifest = verified.manifest();
+        if (manifest.term() != record.term() || manifest.index() != record.index()
+                || !MessageDigest.isEqual(manifestDigest(image), record.manifestDigest())) {
+            throw new IOException("The published pointer does not match its checkpoint image");
+        }
+        current = new Published(record.term(), record.index(), record.imageName(), image, manifest);
+        pruneSuperseded();
+    }
+
+    /** Deletes images no pointer needs. A failure leaves them for a later attempt and never fails publication. */
+    private void pruneSuperseded() {
+        if (current == null) {
+            return;
+        }
+        try (var entries = Files.newDirectoryStream(images)) {
+            for (Path entry : entries) {
+                String name = entry.getFileName().toString();
+                if (!name.equals(current.imageName()) && !pins.containsKey(name)) {
+                    try {
+                        CheckpointStage.deleteTree(entry);
+                    } catch (IOException ignored) {
+                        // Retried by the next prune or open.
+                    }
+                }
+            }
+            force(images);
+        } catch (IOException | RuntimeException ignored) {
+            // A later prune removes what remains. Leftover images are never selected without a pointer.
+        }
+    }
+
+    private void cleanAfterFailure(Path pointerTmp, Path image, Throwable failure) {
+        try {
+            CheckpointStage.deleteTree(pointerTmp);
+            if (Files.exists(image, NOFOLLOW_LINKS)) {
+                CheckpointStage.deleteTree(image);
+            }
+        } catch (IOException | RuntimeException cleanup) {
+            failure.addSuppressed(cleanup);
+        }
+    }
+
+    private static byte[] manifestDigest(Path image) throws IOException {
+        return CheckpointManifest.sha256(Files.readAllBytes(image.resolve(CheckpointStage.MANIFEST)));
+    }
+
+    private record PointerRecord(long term, long index, String imageName, byte[] manifestDigest) {}
+
+    static byte[] encodePointer(Published published, byte[] manifestDigest) {
+        byte[] name = published.imageName().getBytes(StandardCharsets.US_ASCII);
+        ByteBuffer body = ByteBuffer.allocate(4 + 4 + 2 * 8 + 2 + name.length + CheckpointManifest.DIGEST_BYTES);
+        body.putInt(POINTER_MAGIC).putInt(POINTER_VERSION).putLong(published.term()).putLong(published.index())
+                .putShort((short) name.length).put(name).put(manifestDigest);
+        byte[] bytes = body.array();
+        return ByteBuffer.allocate(bytes.length + CheckpointManifest.DIGEST_BYTES).put(bytes)
+                .put(CheckpointManifest.sha256(bytes)).array();
+    }
+
+    private static PointerRecord decodePointer(byte[] encoded) throws IOException {
+        if (encoded.length <= CheckpointManifest.DIGEST_BYTES) {
+            throw new IOException("Truncated checkpoint pointer");
+        }
+        int bodyLength = encoded.length - CheckpointManifest.DIGEST_BYTES;
+        byte[] body = java.util.Arrays.copyOf(encoded, bodyLength);
+        if (!MessageDigest.isEqual(CheckpointManifest.sha256(body),
+                java.util.Arrays.copyOfRange(encoded, bodyLength, encoded.length))) {
+            throw new IOException("Checkpoint pointer digest mismatch");
+        }
+        try {
+            ByteBuffer in = ByteBuffer.wrap(body);
+            if (in.getInt() != POINTER_MAGIC || in.getInt() != POINTER_VERSION) {
+                throw new IOException("Unsupported checkpoint pointer");
+            }
+            long term = in.getLong();
+            long index = in.getLong();
+            int length = Short.toUnsignedInt(in.getShort());
+            if (term < 0 || index < 0 || length == 0 || length > MAX_NAME_BYTES || length > in.remaining()) {
+                throw new IOException("Invalid checkpoint pointer fields");
+            }
+            byte[] name = new byte[length];
+            in.get(name);
+            byte[] digest = new byte[CheckpointManifest.DIGEST_BYTES];
+            if (in.remaining() != digest.length) {
+                throw new IOException("Invalid checkpoint pointer length");
+            }
+            in.get(digest);
+            String imageName = new String(name, StandardCharsets.US_ASCII);
+            if (!IMAGE_NAME.matcher(imageName).matches()) {
+                throw new IOException("Invalid checkpoint image name");
+            }
+            return new PointerRecord(term, index, imageName, digest);
+        } catch (BufferUnderflowException e) {
+            throw new IOException("Malformed checkpoint pointer", e);
+        }
+    }
+
+    private static byte[] readPointer(Path pointer) throws IOException {
+        var attributes = Files.readAttributes(pointer, BasicFileAttributes.class, NOFOLLOW_LINKS);
+        if (!attributes.isRegularFile() || attributes.size() > MAX_POINTER_BYTES) {
+            throw new IOException("The checkpoint pointer must be a small regular file");
+        }
+        try (var in = Files.newInputStream(pointer, READ, NOFOLLOW_LINKS)) {
+            byte[] bytes = in.readNBytes(MAX_POINTER_BYTES + 1);
+            if (bytes.length > MAX_POINTER_BYTES) {
+                throw new IOException("The checkpoint pointer must be a small regular file");
+            }
+            return bytes;
+        }
+    }
+
+    private static void writePointer(Path target, byte[] bytes) throws IOException {
+        try (var out = FileChannel.open(target, CREATE_NEW, WRITE)) {
+            ByteBuffer buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) {
+                out.write(buffer);
+            }
+            out.force(true);
+        }
+    }
+
+    private static CheckpointPublisher acquire(Path root, Identity identity, long maxBytes, Hook hook)
+            throws IOException {
+        if (!Files.readAttributes(root, BasicFileAttributes.class, NOFOLLOW_LINKS).isDirectory()) {
+            throw new IOException("The checkpoint root must be an existing directory");
+        }
+        Path lockPath = root.resolve(LOCK_FILE);
+        var attributes = Files.readAttributes(lockPath, BasicFileAttributes.class, NOFOLLOW_LINKS);
+        Object key = attributes.fileKey();
+        if (!attributes.isRegularFile() || attributes.size() != 0 || key == null) {
+            throw new IOException("The publisher lock must be an existing empty regular file with a stable identity");
+        }
+        if (!LOCKS_IN_THIS_PROCESS.add(key)) {
+            throw new IOException("The checkpoint root is already owned by this process");
+        }
+        FileChannel channel = null;
+        try {
+            channel = FileChannel.open(lockPath, WRITE, NOFOLLOW_LINKS);
+            final FileLock exclusive;
+            try {
+                exclusive = channel.tryLock();
+            } catch (OverlappingFileLockException e) {
+                throw new IOException("The checkpoint root lock overlaps a lock in this process", e);
+            }
+            if (exclusive == null) {
+                throw new IOException("The checkpoint root is already owned by another process");
+            }
+            if (!key.equals(Files.readAttributes(lockPath, BasicFileAttributes.class, NOFOLLOW_LINKS).fileKey())) {
+                exclusive.release();
+                throw new IOException("The publisher lock file was replaced while it was being locked");
+            }
+            return new CheckpointPublisher(root, identity, maxBytes, hook, key, channel, exclusive);
+        } catch (IOException | RuntimeException | Error failure) {
+            if (channel != null) {
+                try {
+                    channel.close();
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            LOCKS_IN_THIS_PROCESS.remove(key);
+            throw failure;
+        }
+    }
+
+    private void release(Throwable failure) {
+        try {
+            lock.release();
+        } catch (IOException cleanup) {
+            if (failure != null) {
+                failure.addSuppressed(cleanup);
+            }
+        } finally {
+            try {
+                lockChannel.close();
+            } catch (IOException cleanup) {
+                if (failure != null) {
+                    failure.addSuppressed(cleanup);
+                }
+            } finally {
+                LOCKS_IN_THIS_PROCESS.remove(fileIdentity);
+            }
+        }
+    }
+
+    private static void force(Path directory) throws IOException {
+        try (var channel = FileChannel.open(directory, READ)) {
+            channel.force(true);
+        }
+    }
+
+    private void requireOwnedDirectories() throws IOException {
+        for (Path directory : List.of(staging, images)) {
+            if (!Files.isDirectory(directory, NOFOLLOW_LINKS)
+                    || !Files.getFileStore(directory).equals(Files.getFileStore(root))) {
+                throw new IOException("The checkpoint root needs real staging and image directories on its filesystem");
+            }
+        }
+    }
+
+    /** Names of the image directories currently present, for tests and diagnostics. */
+    synchronized List<String> imageNames() throws IOException {
+        var names = new ArrayList<String>();
+        try (var entries = Files.newDirectoryStream(images)) {
+            for (Path entry : entries) {
+                names.add(entry.getFileName().toString());
+            }
+        }
+        names.sort(null);
+        return names;
+    }
+}

@@ -1,6 +1,6 @@
 # Current state
 
-**December 6, 2026 · M1 checkpoint staging.** The Java 25 reference profile serves point RPCs in a fixed group, rebuilds a voter from its retained log after process termination and can stage a verified local checkpoint. Checkpoint publication, restart from a base, follower snapshot installation and deployment verification are pending.
+**December 6, 2026 · M1 checkpoint publication.** The Java 25 reference profile serves point RPCs in a fixed group, rebuilds a voter from its retained log after process termination and can stage and locally publish a verified checkpoint. Restart from a base, follower snapshot installation and deployment verification are pending.
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -28,7 +28,9 @@
 
 **M1-02d1 complete.** The [staging evidence](features/point-reference.md#checkpoint-staging) covers a quiesced checkpoint with a canonical SHA-256 manifest, synced files and directories, and rejection of damaged, mismatched or incomplete stages. The stage is not yet published or used as a recovery base.
 
-**Resume at M1-02d2** in the [backlog](BACKLOG.md). Add guarded pointer publication for a verified stage: atomic replacement with a parent-directory sync, an exclusive owner, and a recheck of generation, position and term immediately before the switch. Cover a delayed lower publisher and a crash between stage sync and replacement. Restart from the published base and purge ordering remain in M1-02d3, and follower installation in M1-02e.
+**M1-02d2 complete.** The [publication evidence](features/point-reference.md#checkpoint-publication) covers an exclusive checkpoint owner that re-verifies a stage, publishes it through a digest-bound pointer with a directory sync, rejects stale or retired publishers and fences on an uncertain switch. Cut points are in-process snapshots. Nothing in the node uses the published base yet.
+
+**Resume at M1-02d3** in the [backlog](BACKLOG.md). Rebuild a fresh RocksDB generation from the published checkpoint plus the committed suffix, never opening the image in place. Treat a missing pointer with existing images as a fenced state, and verify values, positions, watermark and retry outcomes against the reference log with and without a prefix purge. Follower installation remains in M1-02e.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

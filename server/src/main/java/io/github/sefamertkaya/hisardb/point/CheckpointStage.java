@@ -105,20 +105,7 @@ final class CheckpointStage {
         if (!entries.equals(Set.of(DATA, MANIFEST))) {
             throw new IOException("A checkpoint stage requires exactly a data directory and a manifest");
         }
-        Path manifestPath = stage.resolve(MANIFEST);
-        requireRegular(manifestPath);
-        if (Files.size(manifestPath) > MAX_MANIFEST_BYTES) {
-            throw new IOException("Checkpoint manifest is too large");
-        }
-        CheckpointManifest manifest = CheckpointManifest.decode(Files.readAllBytes(manifestPath));
-        if (!manifest.identity().equals(expected)) {
-            throw new IOException("Checkpoint belongs to a different group, incarnation or voter configuration");
-        }
-        if (manifest.stateFormat() != RocksPointStore.FORMAT_VERSION
-                || manifest.commandVersion() != PointCommandCodec.VERSION
-                || !CheckpointManifest.BYTEWISE_COMPARATOR.equals(manifest.comparator())) {
-            throw new IOException("Unsupported checkpoint state format, command version or comparator");
-        }
+        CheckpointManifest manifest = readManifest(stage, expected);
         if (manifest.totalBytes() > maxBytes) {
             throw new IOException("Checkpoint manifest exceeds the size limit");
         }
@@ -136,6 +123,39 @@ final class CheckpointStage {
             throw new IOException("Opening the checkpoint changed its files");
         }
         return new Staged(stage, manifest);
+    }
+
+    /**
+     * Reads and checks only the manifest of a stage: its digest, identity and supported formats. This is the cheap
+     * pre-check before any file is hashed. It proves nothing about the files.
+     */
+    static CheckpointManifest readManifest(Path stage, Identity expected) throws IOException {
+        Path manifestPath = stage.resolve(MANIFEST);
+        requireRegular(manifestPath);
+        if (Files.size(manifestPath) > MAX_MANIFEST_BYTES) {
+            throw new IOException("Checkpoint manifest is too large");
+        }
+        CheckpointManifest manifest = CheckpointManifest.decode(Files.readAllBytes(manifestPath));
+        if (!manifest.identity().equals(expected)) {
+            throw new IOException("Checkpoint belongs to a different group, incarnation or voter configuration");
+        }
+        if (manifest.stateFormat() != RocksPointStore.FORMAT_VERSION
+                || manifest.commandVersion() != PointCommandCodec.VERSION
+                || !CheckpointManifest.BYTEWISE_COMPARATOR.equals(manifest.comparator())) {
+            throw new IOException("Unsupported checkpoint state format, command version or comparator");
+        }
+        return manifest;
+    }
+
+    /** Forces every file of a checkpoint image, its data directory and the image directory itself. */
+    static void syncImage(Path image) throws IOException {
+        Path data = image.resolve(DATA);
+        for (String name : names(data)) {
+            force(data.resolve(name));
+        }
+        force(data);
+        force(image.resolve(MANIFEST));
+        force(image);
     }
 
     /** Removes a stage without following links. Callers use it only for unpublished stages. */
