@@ -57,4 +57,4 @@ Inventory: the comparison script checks class, method and parameterized invocati
 python3 scripts/research/compare_test_reports.py "$baseline" "$candidate"
 ```
 
-Linux: PENDING.
+Linux: [run 47898768692](https://github.com/sefamertkaya/hisardb/actions/runs/47898768692) for commit 4afaac0 passed in 19:50 on Ubuntu 24.04 x86-64, against 18:50 and 21:43 for the baselines. The install-restart class took 17.8 s instead of 146.9 s; the crash classes took 499.6 s and 207.8 s, within the runner's variation. Its reports matched the baseline's 76 integration, 133 server unit and 9 protocol cases with the script above. Whether a documentation-only push starts no run is checked by the commit that records this result.
