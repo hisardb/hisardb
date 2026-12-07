@@ -392,6 +392,6 @@ Review. An independent review of the first version found the answer hazard above
 
 The first full build with the second-install case failed it once: the follower caught up with its base unchanged at 612, so no second install had happened, while the case passed alone. Catching up without an install needs a voter that still held the entries, and the test had waited only for the original leader's purge, so a leader change to the other voter before its own purge explains it; the run left no evidence of the leader change. The lag helper now waits until both other voters have purged past the follower, which every case in the file uses.
 
-On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 99 server unit and 63 integration tests.
+On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 99 server unit and 63 integration tests. The same tests passed on Linux x86-64 in [CI run 47784528377](https://github.com/sefamertkaya/hisardb/actions/runs/47784528377) for commit 024ff25.
 
 Limits. The damaged image was damaged in its copied options files only; table files are shared with the leader's live store and were not touched. The stale leader view was not produced in a cluster, so the own-prefix answer and the raised need have unit tests only, and the kill matrix of M1-02e6b does not include the own-prefix steps. If the leader's base stays below the follower's log end, the attempt waits for a later leader base. Only one follower and loopback on macOS ARM64 were used.
