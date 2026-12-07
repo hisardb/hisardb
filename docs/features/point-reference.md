@@ -451,4 +451,4 @@ Limits:
 - The deadline is not tuned against real reload start times. A stop caused by a deadline that is too short only costs a restart.
 - One follower and loopback on macOS ARM64 were used.
 
-On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 106 server unit and 66 integration tests.
+On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 106 server unit and 66 integration tests. The same tests passed on Linux x86-64 in [CI run 47799011047](https://github.com/sefamertkaya/hisardb/actions/runs/47799011047) for commit 818b9ea.
