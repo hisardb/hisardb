@@ -44,6 +44,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private boolean closing;
     private boolean closed;
 
+    private volatile long recordBase = -1;
+    private java.nio.file.Path recordRoot;
+
     RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation) {
         this(store, group, incarnation, index -> {}, -1);
     }
@@ -220,6 +223,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             PointCommand command = decodeCommand(entry);
             PointResult result = store.apply(entry.getTerm(), entry.getIndex(), command);
             updateLastAppliedTermIndex(entry.getTerm(), entry.getIndex());
+            retireInstallRecord(entry.getIndex());
             if (command instanceof PointCommand.Bootstrap && result == PointResult.Ack.OK) {
                 bootstrapped = true;
             }
@@ -254,6 +258,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             ensureActive();
             store.advance(term, index);
             updateLastAppliedTermIndex(term, index);
+            retireInstallRecord(index);
         } catch (IOException | RuntimeException e) {
             fence("Committed point metadata application failed", e);
         }
@@ -487,6 +492,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 pendingInstall = null;
                 installTarget = null;
                 installing = false;
+                keepInstallRecordUntilBeyond(base.getIndex(), attempt.voterRoot());
                 try {
                     old.close();
                 } catch (RuntimeException closeFailure) {
@@ -504,6 +510,43 @@ final class RatisPointStateMachine extends BaseStateMachine {
             }
             synchronized (this) {
                 throw fence("Reopening from the installed base failed", failure);
+            }
+        }
+        try {
+            attempt.at(FollowerInstall.Step.REOPENED);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * While the log does not yet hold an entry after an installed base, restart needs the {@code install-base} record
+     * to accept that base. Once an entry after it is applied and flushed, the record is deleted, so that a voter that
+     * later loses its whole log refuses to start instead of starting from the base.
+     */
+    synchronized void keepInstallRecordUntilBeyond(long base, java.nio.file.Path voterRoot) {
+        recordRoot = voterRoot;
+        recordBase = recordBase < 0 ? base : Math.min(recordBase, base);
+    }
+
+    private void retireInstallRecord(long index) {
+        long base = recordBase;
+        if (base < 0 || index <= base || installing) {
+            return;
+        }
+        try {
+            var server = getServer().getNow(null);
+            long flushed = server == null ? -1 : server.getDivision(getGroupId()).getRaftLog().getFlushIndex();
+            if (flushed <= base) {
+                return;
+            }
+            // Positions below both the applied entry and the flush index are passed by the log for good.
+            recordBase = InstallRecord.retireBelow(recordRoot, Math.min(index, flushed));
+        } catch (IOException | RuntimeException failure) {
+            // Tried again with the next entry. Only the detection of a lost log waits for it.
+            var attempt = install;
+            if (attempt != null) {
+                attempt.recordFailure(failure);
             }
         }
     }

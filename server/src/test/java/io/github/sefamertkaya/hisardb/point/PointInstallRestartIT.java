@@ -80,7 +80,7 @@ class PointInstallRestartIT {
      */
     private static void checkVerificationRules(PointFaultCluster cluster, Stopped stopped) throws Exception {
         Path raft = stopped.root().resolve("raft");
-        var base = InstallRecord.read(stopped.root()).orElseThrow();
+        var base = InstallRecord.read(stopped.root()).getFirst();
         var state = new java.util.Properties();
         try (var reader = Files.newBufferedReader(logDirectory(stopped.root()).resolve("raft-meta"))) {
             state.load(reader);
@@ -90,21 +90,25 @@ class PointInstallRestartIT {
         var size = SizeInBytes.valueOf("4MB");
 
         var accepted = RatisLogRecovery.verify(raft, cluster.group(), cluster.incarnation(), size,
-                with(witnesses, base), base, base);
+                with(witnesses, base), base, List.of(base));
         assertTrue(!accepted.coveredSegments().isEmpty(), "the retained segments below the base are covered");
+        var earlier = new PointRecoveryWitness.Position(base.term(), base.index() - 50);
+        RatisLogRecovery.verify(raft, cluster.group(), cluster.incarnation(), size, with(witnesses, base), base,
+                List.of(earlier, base));
 
         var differentRecord = new PointRecoveryWitness.Position(base.term(), base.index() - 1);
         assertThrows(IOException.class, () -> RatisLogRecovery.verify(raft, cluster.group(), cluster.incarnation(),
-                size, with(witnesses, base), base, differentRecord), "a record for another position explains nothing");
+                size, with(witnesses, base), base, List.of(differentRecord)),
+                "a record for another position explains nothing");
 
         var aboveHardTerm = new PointRecoveryWitness.Position(hardTerm + 1, base.index());
         var termFailure = assertThrows(IOException.class, () -> RatisLogRecovery.verify(raft, cluster.group(),
-                cluster.incarnation(), size, with(witnesses, aboveHardTerm), aboveHardTerm, aboveHardTerm));
+                cluster.incarnation(), size, with(witnesses, aboveHardTerm), aboveHardTerm, List.of(aboveHardTerm)));
         assertTrue(termFailure.getMessage().contains("above the persisted Raft term"), termFailure.getMessage());
 
         var beyond = new PointRecoveryWitness.Position(base.term(), base.index() + 1);
         var witnessFailure = assertThrows(IOException.class, () -> RatisLogRecovery.verify(raft, cluster.group(),
-                cluster.incarnation(), size, with(with(witnesses, base), beyond), base, base));
+                cluster.incarnation(), size, with(with(witnesses, base), beyond), base, List.of(base)));
         assertTrue(witnessFailure.getMessage().contains("missing a durably applied point position"),
                 witnessFailure.getMessage());
     }
@@ -181,7 +185,7 @@ class PointInstallRestartIT {
         isolated.set(-1);
         assertTrue(reached.await(90, TimeUnit.SECONDS), "the install reached " + step);
         var root = cluster.voterRoot(lagging);
-        long base = InstallRecord.read(root).orElseThrow().index();
+        long base = InstallRecord.read(root).getFirst().index();
         follower.close();
         release.countDown();
         return new Stopped(leader, lagging, other, root, cluster.peerId(lagging), base, lastRetainedIndex(root));

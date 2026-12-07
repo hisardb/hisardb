@@ -52,7 +52,12 @@ final class FollowerInstall implements AutoCloseable {
         /** The base is published and the Ratis answer is not yet given. */
         PUBLISHED,
         /** Ratis has consumed the answer and the updater is about to reopen the store. */
-        RELOADING
+        RELOADING,
+        /**
+         * The store is reopened from the base. Ratis purges the log below the base on another thread at the same
+         * time, so the purge may or may not have finished.
+         */
+        REOPENED
     }
 
     @FunctionalInterface
@@ -90,6 +95,10 @@ final class FollowerInstall implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         });
+    }
+
+    Path voterRoot() {
+        return voterRoot;
     }
 
     /** What the last failed step of an attempt was, for diagnosis. Null until one failed. */
@@ -199,6 +208,8 @@ final class FollowerInstall implements AutoCloseable {
         } catch (IOException | RuntimeException failure) {
             CheckpointStage.deleteTree(staged.directory());
             machine.abortInstall();
+            // The write may have reached the disk: retire the position once the log passes it.
+            machine.keepInstallRecordUntilBeyond(offered.getIndex(), voterRoot);
             throw failure;
         }
         CheckpointPublisher.Published published;
@@ -225,6 +236,7 @@ final class FollowerInstall implements AutoCloseable {
             }
             if (unchanged) {
                 machine.abortInstall();
+                machine.keepInstallRecordUntilBeyond(offered.getIndex(), voterRoot);
                 throw failure;
             }
             machine.failStop("The publication of the installed base is uncertain", failure);

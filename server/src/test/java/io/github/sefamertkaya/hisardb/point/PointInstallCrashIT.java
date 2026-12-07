@@ -1,0 +1,484 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import static io.github.sefamertkaya.hisardb.point.PointFaultCluster.NOW;
+import static io.github.sefamertkaya.hisardb.point.PointFaultCluster.get;
+import static io.github.sefamertkaya.hisardb.point.PointFaultCluster.uuidV7;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+import com.google.protobuf.ByteString;
+import io.github.sefamertkaya.hisardb.v1.PutRequest;
+import io.github.sefamertkaya.hisardb.v1.PutResponse;
+import io.grpc.StatusRuntimeException;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeer;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+
+/**
+ * Kills a follower's JVM at each point of an install (M1-02e6b), restarts it and compares it with the voters that
+ * kept running. Every voter runs with both install switches and the purging profile.
+ *
+ * <p>A SIGKILL ends the process but not the operating system, so the page cache survives. These tests do not show
+ * what a power loss at the same point would leave on disk.
+ */
+class PointInstallCrashIT {
+    private static final ByteString PROBE_KEY = ByteString.copyFromUtf8("probe");
+    private static final Pattern SEGMENT = Pattern.compile("log_(?:inprogress_(\\d+)|(\\d+)-\\d+)");
+    private static final HexFormat HEX = HexFormat.of();
+
+    @TempDir
+    Path directory;
+
+    private final Map<Integer, Integer> lastValue = new TreeMap<>();
+    private int next = 1;
+    private int inspections;
+
+    /** Where the follower is killed: at a publisher cut of the install's publication, or at an install step. */
+    record KillPoint(CheckpointPublisher.Cut cut, FollowerInstall.Step step) {
+        boolean pointerSwitched() {
+            return cut == null || cut.ordinal() >= CheckpointPublisher.Cut.POINTER_SWITCHED.ordinal();
+        }
+
+        @Override
+        public String toString() {
+            return cut != null ? "cut " + cut : "step " + step;
+        }
+    }
+
+    static Stream<KillPoint> killPoints() {
+        if (System.getProperty("killPoint") != null) {
+            return killPointsAll().filter(p -> p.toString().equals(System.getProperty("killPoint")));
+        }
+        return killPointsAll();
+    }
+
+    static Stream<KillPoint> killPointsAll() {
+        return Stream.concat(Stream.of(CheckpointPublisher.Cut.values()).map(cut -> new KillPoint(cut, null)),
+                Stream.of(FollowerInstall.Step.values()).map(step -> new KillPoint(null, step)));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("killPoints")
+    @Timeout(400)
+    void aFollowerKilledDuringAnInstallRecoversAndEqualsAHealthyVoter(KillPoint point) throws Exception {
+        killAndRecover(point, false);
+    }
+
+    static Stream<KillPoint> afterALeaderChange() {
+        return Stream.of(new KillPoint(CheckpointPublisher.Cut.POINTER_STAGED, null),
+                new KillPoint(null, FollowerInstall.Step.PUBLISHED));
+    }
+
+    /**
+     * After a leader change the notification carries the new leader's configuration entry, whose index lies beyond
+     * the follower's log, and Ratis persists it before the install publishes anything.
+     */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("afterALeaderChange")
+    @Timeout(400)
+    void aFollowerKilledDuringAnInstallAfterALeaderChangeRecovers(KillPoint point) throws Exception {
+        killAndRecover(point, true);
+    }
+
+    private void killAndRecover(KillPoint point, boolean leaderChange) throws Exception {
+        try (var cluster = new Processes(directory)) {
+            cluster.startVoters();
+            int leader = awaitLeader(cluster, -1);
+            write(cluster, leader, 20);
+            awaitCaughtUp(cluster, -1);
+            int victim = (leader + 1) % cluster.size();
+            int other = (leader + 2) % cluster.size();
+            Path victimRoot = cluster.voterPath(victim);
+            long victimFlushed = cluster.voter(victim).sampleProgress().flushed();
+
+            // Cut the victim off in both directions, let the others checkpoint and purge past it.
+            cluster.voter(victim).isolateInbound();
+            cluster.voter(leader).blockSender(cluster.id(victim));
+            cluster.voter(other).blockSender(cluster.id(victim));
+            write(cluster, leader, 150);
+            awaitApplied(cluster.voter(other), cluster.voter(leader).sampleProgress().committed());
+            cluster.voter(leader).requestCheckpoint();
+            checkpointIndex(cluster.voter(leader).awaitCheckpointResult());
+            cluster.voter(other).requestCheckpoint();
+            checkpointIndex(cluster.voter(other).awaitCheckpointResult());
+            Path leaderRoot = cluster.voterPath(leader);
+            await(() -> lowestSegmentStart(leaderRoot) > victimFlushed + 1,
+                    "the leader purges past the isolated follower");
+            if (leaderChange) {
+                // The old leader's process ends, so the next leader starts a new term with a configuration entry.
+                cluster.voter(leader).kill();
+                cluster.recover(leader).blockSender(cluster.id(victim));
+                leader = awaitLeader(cluster, victim);
+                write(cluster, leader, 5);
+                other = 3 - victim - leader;
+            }
+            var offered = pointerOf(cluster, leader).orElseThrow();
+            long base = offered.index();
+
+            if (point.cut() != null) {
+                cluster.voter(victim).armPublisherCut(point.cut());
+            } else {
+                cluster.voter(victim).armInstallStep(point.step());
+            }
+            for (int slot = 0; slot < cluster.size(); slot++) {
+                cluster.voter(slot).healInbound();
+            }
+            if (point.cut() != null) {
+                assertEquals(point.cut(), cluster.voter(victim).awaitPublisherCut());
+            } else {
+                assertEquals(point.step(), cluster.voter(victim).awaitInstallStep());
+            }
+            cluster.voter(victim).kill();
+
+            var configuration = org.apache.ratis.proto.RaftProtos.LogEntryProto.parseFrom(
+                    Files.readAllBytes(logDirectory(victimRoot).resolve("raft-meta.conf")));
+            System.out.printf("Killed at %s: configuration file index %d term %d, segments %s%n", point,
+                    configuration.getIndex(), configuration.getTerm(), segmentNames(victimRoot));
+            if (leaderChange) {
+                assertEquals(0, configuration.getTerm(), "Ratis persisted the notification's configuration");
+                assertTrue(configuration.getIndex() > base, "and its index lies beyond the base");
+            }
+            assertEquals(List.of(new PointRecoveryWitness.Position(offered.term(), base)),
+                    InstallRecord.read(victimRoot), "the record names the offer before anything is published");
+            var pointer = pointerOf(cluster, victim);
+            if (point.pointerSwitched()) {
+                assertEquals(base, pointer.orElseThrow().index(), "the switched pointer names the installed base");
+            } else {
+                assertTrue(pointer.isEmpty(), "an unswitched pointer still names nothing: " + pointer);
+            }
+
+            write(cluster, leader, 10);
+            long barrier = cluster.voter(leader).sampleProgress().committed();
+            var restarted = cluster.recover(victim);
+            var restored = restarted.restoredFrom();
+            if (point.pointerSwitched()) {
+                assertEquals(base, restored.orElseThrow(), "the restart uses the installed base");
+            } else {
+                assertTrue(restored.isEmpty(), "the restart replays its own log and installs again");
+            }
+            awaitApplied(restarted, barrier);
+            write(cluster, awaitLeader(cluster, -1), 5);
+            awaitCaughtUp(cluster, -1);
+            assertEquals(List.of(), InstallRecord.read(victimRoot),
+                    "the record is gone once the log holds an entry after the base");
+            for (int slot = 0; slot < cluster.size(); slot++) {
+                cluster.voter(slot).stopGracefully();
+            }
+
+            assertEquals(base, pointerOf(cluster, victim).orElseThrow().index(), "the installed base stays published");
+            assertRootHoldsOnly(cluster, victim);
+            var restartedState = dump(newestGeneration(victimRoot));
+            for (int slot : List.of(leader, other)) {
+                assertEquals(dump(newestGeneration(cluster.voterPath(slot))), restartedState,
+                        "voter " + slot + " and the restarted voter hold the same state");
+            }
+            var expected = new TreeMap<String, String>();
+            lastValue.forEach((key, value) -> expected.put(HEX.formatHex(("key-" + key).getBytes()),
+                    HEX.formatHex(valueBytes(value).toByteArray())));
+            assertEquals(expected, restartedState.get("values"), "the restarted voter holds the acknowledged values");
+            assertFalse(restartedState.get("outcomes").isEmpty(), "the comparison includes retry state");
+            System.out.printf("Verified kill at %s%s: base %d, restored from %s%n", point,
+                    leaderChange ? " after a leader change" : "", base,
+                    restored.isPresent() ? restored.getAsLong() : "its own log");
+        }
+    }
+
+    private static List<String> segmentNames(Path voterRoot) throws IOException {
+        try (Stream<Path> files = Files.list(logDirectory(voterRoot))) {
+            return files.map(path -> path.getFileName().toString())
+                    .filter(name -> SEGMENT.matcher(name).matches()).sorted().toList();
+        }
+    }
+
+    private void assertRootHoldsOnly(Processes cluster, int slot) throws IOException {
+        Path root = cluster.voterPath(slot).resolve("checkpoints");
+        var published = pointerOf(cluster, slot).orElseThrow();
+        try (Stream<Path> images = Files.list(root.resolve(CheckpointPublisher.IMAGES))) {
+            assertEquals(Set.of(published.imageName()),
+                    new TreeSet<>(images.map(path -> path.getFileName().toString()).toList()),
+                    "only the published image remains");
+        }
+        assertFalse(Files.exists(root.resolve(CheckpointPublisher.POINTER_TMP)), "no staged pointer is left");
+        try (Stream<Path> staged = Files.list(root.resolve(CheckpointPublisher.STAGING))) {
+            assertEquals(List.of(), staged.toList(), "no stage is left");
+        }
+        try (Stream<Path> entries = Files.list(cluster.voterPath(slot))) {
+            assertFalse(entries.anyMatch(path -> path.getFileName().toString().startsWith("restore-")),
+                    "no staged restore is left");
+        }
+    }
+
+    private void write(Processes cluster, int leader, int count) {
+        var stub = cluster.voter(leader).stub();
+        for (int i = 0; i < count; i++) {
+            int value = next++;
+            int key = value % 6;
+            var request = PutRequest.newBuilder().setKey(ByteString.copyFromUtf8("key-" + key))
+                    .setValue(valueBytes(value)).setClusterIncarnation(cluster.incarnation)
+                    .setMutationId(uuidV7(NOW, value)).build();
+            assertEquals(PutResponse.getDefaultInstance(), stub.withDeadlineAfter(20, TimeUnit.SECONDS).put(request));
+            lastValue.put(key, value);
+        }
+    }
+
+    private static ByteString valueBytes(int value) {
+        byte[] bytes = new byte[512];
+        java.util.Arrays.fill(bytes, (byte) value);
+        return ByteString.copyFrom(bytes);
+    }
+
+    private static long checkpointIndex(String result) {
+        assertTrue(result.startsWith("OK "), "the checkpoint was published: " + result);
+        return Long.parseLong(result.substring(3));
+    }
+
+    private static int awaitLeader(Processes cluster, int excluded) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        while (System.nanoTime() < deadline) {
+            for (int slot = 0; slot < cluster.size(); slot++) {
+                if (slot == excluded) {
+                    continue;
+                }
+                try {
+                    cluster.voter(slot).stub().withDeadlineAfter(500, TimeUnit.MILLISECONDS).get(get(PROBE_KEY));
+                    return slot;
+                } catch (StatusRuntimeException unavailable) {
+                    switch (unavailable.getStatus().getCode()) {
+                        case UNAVAILABLE, DEADLINE_EXCEEDED -> { }
+                        default -> throw unavailable;
+                    }
+                }
+            }
+            TimeUnit.MILLISECONDS.sleep(25);
+        }
+        return fail("No eligible voter answered a committed read");
+    }
+
+    private static void awaitCaughtUp(Processes cluster, int excluded) throws Exception {
+        long committed = cluster.voter(awaitLeader(cluster, excluded)).sampleProgress().committed();
+        for (int slot = 0; slot < cluster.size(); slot++) {
+            if (slot != excluded) {
+                awaitApplied(cluster.voter(slot), committed);
+            }
+        }
+    }
+
+    private static void awaitApplied(PointVoterProcess voter, long index) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(90).toNanos();
+        long applied;
+        do {
+            applied = voter.progress().applied();
+            if (applied >= index) {
+                return;
+            }
+            TimeUnit.MILLISECONDS.sleep(25);
+        } while (System.nanoTime() < deadline);
+        fail("A voter applied " + applied + " and never reached " + index + "\n" + voter.describe());
+    }
+
+    /** The base a voter's pointer names, read from a copy so that the inspection leaves the original alone. */
+    private Optional<CheckpointPublisher.Published> pointerOf(Processes cluster, int slot) throws IOException {
+        Path copy = directory.resolve("inspection-" + inspections++);
+        copyTree(cluster.voterPath(slot).resolve("checkpoints"), copy);
+        try (var publisher = LocalCheckpoints.openPublisher(copy, cluster.group, cluster.incarnation)) {
+            return publisher.current();
+        }
+    }
+
+    private static void copyTree(Path source, Path target) throws IOException {
+        try (Stream<Path> paths = Files.walk(source)) {
+            for (Path path : (Iterable<Path>) paths::iterator) {
+                Path destination = target.resolve(source.relativize(path).toString());
+                if (Files.isDirectory(path)) {
+                    Files.createDirectories(destination);
+                } else {
+                    Files.copy(path, destination);
+                }
+            }
+        }
+    }
+
+    private static Path logDirectory(Path voterRoot) throws IOException {
+        try (Stream<Path> groups = Files.list(voterRoot.resolve("raft"))) {
+            return groups.filter(Files::isDirectory).findFirst().orElseThrow().resolve("current");
+        }
+    }
+
+    private static long lowestSegmentStart(Path voterRoot) throws IOException {
+        try (Stream<Path> files = Files.list(logDirectory(voterRoot))) {
+            return files.map(path -> SEGMENT.matcher(path.getFileName().toString())).filter(Matcher::matches)
+                    .mapToLong(m -> Long.parseLong(m.group(1) != null ? m.group(1) : m.group(2))).min().orElseThrow();
+        }
+    }
+
+    /** The generation the voter used last: RocksDB keeps writing into its directory until the orderly stop. */
+    private static Path newestGeneration(Path voterRoot) throws IOException {
+        try (Stream<Path> entries = Files.list(voterRoot)) {
+            var all = entries.filter(path -> path.getFileName().toString().equals("points")
+                    || path.getFileName().toString().startsWith("points-replay-")).toList();
+            Path newest = all.getFirst();
+            for (Path candidate : all) {
+                if (Files.getLastModifiedTime(candidate).compareTo(Files.getLastModifiedTime(newest)) > 0) {
+                    newest = candidate;
+                }
+            }
+            return newest;
+        }
+    }
+
+    private static Map<String, Map<String, String>> dump(Path store) throws Exception {
+        var result = new TreeMap<String, Map<String, String>>();
+        PointStoreInspection.readStore(store, (db, families) -> {
+            String[] names = {"default", "values", "outcomes", "expiry"};
+            for (int i = 0; i < names.length; i++) {
+                var entries = new TreeMap<String, String>();
+                try (var iterator = db.newIterator(families.get(i))) {
+                    for (iterator.seekToFirst(); iterator.isValid(); iterator.next()) {
+                        entries.put(HEX.formatHex(iterator.key()), HEX.formatHex(iterator.value()));
+                    }
+                    iterator.status();
+                }
+                if (names[i].equals("default")) {
+                    // Term and index differ by voter, because each applied its own metadata entries. The admission
+                    // watermark and the retry counter are functions of the applied mutations alone.
+                    var marker = marker(entries.get(PointStoreInspection.hex("point-state")));
+                    result.put("marker", new TreeMap<>(Map.of("watermark", Long.toString(marker[3]),
+                            "retries", Long.toString(marker[4]))));
+                } else {
+                    result.put(names[i], entries);
+                }
+            }
+        });
+        return result;
+    }
+
+    /** Decodes {format, term, index, watermark, count} from a hex-encoded point-state marker. */
+    private static long[] marker(String hex) {
+        var in = java.nio.ByteBuffer.wrap(HEX.parseHex(hex));
+        int format = in.getInt();
+        in.position(in.position() + PointCommand.IDENTITY_BYTES);
+        return new long[] {format, in.getLong(), in.getLong(), in.getLong(), in.getInt()};
+    }
+
+    @FunctionalInterface
+    private interface Condition {
+        boolean test() throws Exception;
+    }
+
+    private static void await(Condition condition, String description) throws Exception {
+        long until = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (System.nanoTime() < until) {
+            if (condition.test()) {
+                return;
+            }
+            Thread.sleep(10);
+        }
+        fail("Timed out waiting: " + description);
+    }
+
+    private static final class Processes implements AutoCloseable {
+        private final Path directory;
+        private final ByteString incarnation = PointFaultCluster.newIncarnation();
+        private final List<RaftPeer> peers;
+        private final RaftGroup group;
+        private final List<PointVoterProcess> voters = new ArrayList<>();
+        private final List<PointVoterProcess> everStarted = new ArrayList<>();
+        private int recoveries;
+
+        Processes(Path directory) throws IOException {
+            this.directory = directory;
+            this.peers = PointFaultCluster.newPeers();
+            this.group = RaftGroup.valueOf(RaftGroupId.randomId(), peers);
+        }
+
+        int size() {
+            return peers.size();
+        }
+
+        org.apache.ratis.protocol.RaftPeerId id(int slot) {
+            return peers.get(slot).getId();
+        }
+
+        void startVoters() throws Exception {
+            for (int slot = 0; slot < peers.size(); slot++) {
+                var voter = PointVoterProcess.start(voterPath(slot), directory.resolve("control-" + slot),
+                        id(slot), group, incarnation, false, PointVoterProcess.Cut.NONE, ByteString.EMPTY,
+                        PointVoterProcess.Options.INSTALLING);
+                voters.add(voter);
+                everStarted.add(voter);
+            }
+            for (var voter : voters) {
+                voter.awaitReady();
+                voter.requestBootstrap();
+            }
+        }
+
+        PointVoterProcess voter(int slot) {
+            return voters.get(slot);
+        }
+
+        private PointVoterProcess launchRecovery(int slot) throws IOException {
+            var restarted = PointVoterProcess.start(voterPath(slot), directory.resolve("recovery-" + recoveries++),
+                    id(slot), group, incarnation, true, PointVoterProcess.Cut.NONE, ByteString.EMPTY,
+                    PointVoterProcess.Options.INSTALLING);
+            everStarted.add(restarted);
+            return restarted;
+        }
+
+        PointVoterProcess recover(int slot) throws Exception {
+            var restarted = launchRecovery(slot);
+            voters.set(slot, restarted);
+            try {
+                restarted.awaitReady();
+            } catch (IOException failed) {
+                throw new IOException("The restarted voter did not start: " + restarted.describe(), failed);
+            }
+            return restarted;
+        }
+
+        Path voterPath(int slot) {
+            return directory.resolve(peers.get(slot).getId().toString());
+        }
+
+        @Override
+        public void close() throws IOException {
+            IOException failure = null;
+            for (var voter : everStarted.reversed()) {
+                try {
+                    voter.close();
+                } catch (IOException closeFailed) {
+                    if (failure == null) {
+                        failure = closeFailed;
+                    } else {
+                        failure.addSuppressed(closeFailed);
+                    }
+                }
+            }
+            if (failure != null) {
+                throw failure;
+            }
+        }
+    }
+}

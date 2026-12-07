@@ -196,7 +196,7 @@ final class RatisPointNode implements AutoCloseable {
                 // the retained log (M1-02e6a).
                 accepted = RatisLogRecovery.verify(log, group, incarnation, LOG_BATCH_BYTES, witnesses,
                         base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())).orElse(null),
-                        InstallRecord.read(directory).orElse(null));
+                        InstallRecord.read(directory));
                 replayThroughIndex = accepted.replayThroughIndex();
             } else {
                 Files.createDirectory(log);
@@ -225,6 +225,10 @@ final class RatisPointNode implements AutoCloseable {
                     checkpoints, restoredBase);
             var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, false);
+            var record = recovering ? InstallRecord.read(directory) : List.<PointRecoveryWitness.Position>of();
+            for (var position : record) {
+                machine.keepInstallRecordUntilBeyond(position.index(), directory);
+            }
             if (followerInstall) {
                 machine.useInstall(new FollowerInstall(machine, publisher, group, incarnation, localId, directory,
                         beforeWrite, Duration.ofSeconds(60)));

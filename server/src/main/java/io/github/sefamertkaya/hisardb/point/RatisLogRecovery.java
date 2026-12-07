@@ -56,7 +56,7 @@ final class RatisLogRecovery {
     static long verify(Path raft, RaftGroup group, com.google.protobuf.ByteString incarnation,
             SizeInBytes maxEntrySize, List<PointRecoveryWitness.Position> witnesses,
             PointRecoveryWitness.Position base) throws IOException {
-        return verify(raft, group, incarnation, maxEntrySize, witnesses, base, null).replayThroughIndex();
+        return verify(raft, group, incarnation, maxEntrySize, witnesses, base, List.of()).replayThroughIndex();
     }
 
     /**
@@ -70,13 +70,13 @@ final class RatisLogRecovery {
     }
 
     /**
-     * Like the variant above. A non-null {@code installed} is the position of an {@link InstallRecord}: a base at
-     * exactly that position may lie beyond the end of the retained log, because a follower install published it
-     * before Ratis moved the log. Any other base beyond the retained log is refused.
+     * Like the variant above. {@code installed} are the positions of an {@link InstallRecord}: a base at exactly one
+     * of them may lie beyond the end of the retained log, because a follower install published it before Ratis moved
+     * the log. Any other base beyond the retained log is refused.
      */
     static Accepted verify(Path raft, RaftGroup group, com.google.protobuf.ByteString incarnation,
             SizeInBytes maxEntrySize, List<PointRecoveryWitness.Position> witnesses,
-            PointRecoveryWitness.Position base, PointRecoveryWitness.Position installed) throws IOException {
+            PointRecoveryWitness.Position base, List<PointRecoveryWitness.Position> installed) throws IOException {
         requireDirectory(raft);
         Path groupDir = raft.resolve(group.getGroupId().getUuid().toString());
         requireDirectory(groupDir);
@@ -167,11 +167,16 @@ final class RatisLogRecovery {
         // that does not match an installed snapshot. The entry at the base cannot be compared, so its term is only
         // bounded by the persisted Raft term: the install refuses an offer whose term is above the local term.
         long lastRetained = prefix.nextIndex - 1;
-        boolean baseAhead = base != null && lastRetained < base.index() && base.equals(installed);
+        boolean baseAhead = base != null && lastRetained < base.index() && installed.contains(base);
         if (baseAhead && base.term() > hardTerm) {
             throw new IOException("The published base term is above the persisted Raft term");
         }
-        if (!prefix.matchedConfiguration) {
+        // Ratis 3.2.1 also persists the configuration that a leader's install notification carries, at every
+        // answered notification. The leader builds that entry from its own configuration without a term, at the
+        // index of its latest configuration entry, which after a leader change lies beyond this follower's log. Such
+        // a file says nothing about this follower's log; its voters were checked above.
+        boolean fromNotification = configuration.getTerm() == 0;
+        if (!prefix.matchedConfiguration && !fromNotification) {
             // A purged configuration entry is acceptable only when the base already covers it. The persisted
             // configuration file was checked against the fixed voters above.
             boolean covered = base != null && configuration.getIndex() <= base.index()

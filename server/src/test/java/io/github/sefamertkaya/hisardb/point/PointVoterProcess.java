@@ -41,9 +41,16 @@ final class PointVoterProcess implements AutoCloseable {
     /**
      * Extra behavior of a child voter. {@code publisherCut} holds the checkpoint publication at that cut point once
      * the parent arms it. {@code purging} shrinks log segments and purges as soon as a base is published.
+     * {@code installing} adds the follower install and checkpoint transfer switches to the purging profile, also on
+     * restart, and lets the parent hold an install at a step.
      */
-    record Options(CheckpointPublisher.Cut publisherCut, boolean purging) {
-        static final Options NONE = new Options(null, false);
+    record Options(CheckpointPublisher.Cut publisherCut, boolean purging, boolean installing) {
+        static final Options NONE = new Options(null, false, false);
+        static final Options INSTALLING = new Options(null, true, true);
+
+        Options(CheckpointPublisher.Cut publisherCut, boolean purging) {
+            this(publisherCut, purging, false);
+        }
     }
 
     record Progress(long flushed, long committed, long applied, boolean leader) {}
@@ -54,6 +61,7 @@ final class PointVoterProcess implements AutoCloseable {
     private static final HexFormat HEX = HexFormat.of();
     private static final Duration CONTROL_TIMEOUT = Duration.ofSeconds(20);
     private static final Duration CHILD_WATCHDOG = Duration.ofMinutes(3);
+    private static final Duration INSTALL_TIMEOUT = Duration.ofSeconds(90);
 
     private final Path control;
     private final Path console;
@@ -95,7 +103,7 @@ final class PointVoterProcess implements AutoCloseable {
                 HEX.formatHex(incarnation.toByteArray()), Boolean.toString(recover), cut.name(),
                 HEX.formatHex(key.toByteArray()),
                 options.publisherCut() == null ? "NONE" : options.publisherCut().name(),
-                Boolean.toString(options.purging())))
+                Boolean.toString(options.purging()), Boolean.toString(options.installing())))
                 .redirectErrorStream(true)
                 .redirectOutput(console.toFile())
                 .start();
@@ -167,9 +175,34 @@ final class PointVoterProcess implements AutoCloseable {
         Files.writeString(control.resolve("publisher-armed"), "");
     }
 
+    /** Arms a hold at {@code cut} in a child started without a fixed publisher cut. */
+    void armPublisherCut(CheckpointPublisher.Cut cut) throws IOException {
+        Files.writeString(control.resolve("publisher-armed"), cut.name());
+    }
+
+    /** Holds the child's next install at {@code step} (children started with {@code installing}). */
+    void armInstallStep(FollowerInstall.Step step) throws IOException {
+        publish(control, "install-step", step.name());
+    }
+
+    FollowerInstall.Step awaitInstallStep() throws IOException, InterruptedException {
+        return FollowerInstall.Step.valueOf(awaitFile("install-step-reached", INSTALL_TIMEOUT));
+    }
+
+    /** Whether the child exited before reaching the ready state, with its console, for a refused restart. */
+    String awaitExitBeforeReady() throws IOException, InterruptedException {
+        if (!process.waitFor(CONTROL_TIMEOUT.toNanos(), TimeUnit.NANOSECONDS)) {
+            throw new IOException("Child voter kept running. Console: " + console);
+        }
+        if (Files.exists(control.resolve("ready"))) {
+            throw new IOException("Child voter became ready before it exited. Console: " + console);
+        }
+        return Files.readString(console);
+    }
+
     /** Waits until the child holds a checkpoint publication at its cut point. */
     CheckpointPublisher.Cut awaitPublisherCut() throws IOException, InterruptedException {
-        return CheckpointPublisher.Cut.valueOf(awaitFile("publisher-cut"));
+        return CheckpointPublisher.Cut.valueOf(awaitFile("publisher-cut", INSTALL_TIMEOUT));
     }
 
     void armCut() throws IOException {
@@ -250,8 +283,12 @@ final class PointVoterProcess implements AutoCloseable {
     }
 
     private String awaitFile(String name) throws IOException, InterruptedException {
+        return awaitFile(name, CONTROL_TIMEOUT);
+    }
+
+    private String awaitFile(String name, Duration timeout) throws IOException, InterruptedException {
         Path signal = control.resolve(name);
-        long deadline = System.nanoTime() + CONTROL_TIMEOUT.toNanos();
+        long deadline = System.nanoTime() + timeout.toNanos();
         while (System.nanoTime() < deadline) {
             if (Files.exists(signal)) {
                 return Files.readString(signal);
@@ -291,13 +328,27 @@ final class PointVoterProcess implements AutoCloseable {
             var gate = new Gate(cut, ByteString.copyFrom(HEX.parseHex(args[7])), control.resolve("armed"));
             var publisherCut = args[8].equals("NONE") ? null : CheckpointPublisher.Cut.valueOf(args[8]);
             boolean purging = Boolean.parseBoolean(args[9]);
+            boolean installing = Boolean.parseBoolean(args[10]);
             var publication = new PublicationGate(publisherCut, control);
-            try (var node = recover ? RatisPointNode.recover(directory, id, group, incarnation)
+            java.util.function.BiPredicate<RaftPeerId, RaftPeerId> allowed = (sender, receiver) ->
+                    !Files.exists(control.resolve("isolate")) && !Files.exists(control.resolve(senderFile(sender)));
+            java.util.function.Consumer<RaftProperties> tuning = installing ? PointVoterProcess::installingTuning
+                    : purging ? PointVoterProcess::purgingTuning : properties -> {};
+            try (var node = recover && installing
+                    ? RatisPointNode.recover(directory, id, group, incarnation, (t, i, c) -> {}, allowed, tuning)
+                    : recover ? RatisPointNode.recover(directory, id, group, incarnation)
                     : RatisPointNode.start(directory, id, group, incarnation, gate::beforeLogFlush,
-                            gate::beforeWrite, (sender, receiver) -> !Files.exists(control.resolve("isolate"))
-                                    && !Files.exists(control.resolve(senderFile(sender))),
-                            purging ? PointVoterProcess::purgingTuning : properties -> {}, publication::at)) {
+                            gate::beforeWrite, allowed, tuning, publication::at)) {
                 gate.node = node;
+                if (installing) {
+                    node.onInstallStep(step -> {
+                        Path armed = control.resolve("install-step");
+                        if (Files.exists(armed) && Files.readString(armed).equals(step.name())) {
+                            publish(control, "install-step-reached", step.name());
+                            publication.released.await(CHILD_WATCHDOG.toNanos(), TimeUnit.NANOSECONDS);
+                        }
+                    });
+                }
                 var server = PointRpcService.startLoopback(node, PointFaultCluster.CLOCK, gate);
                 try {
                     var previous = reportProgress(node, control, null);
@@ -412,6 +463,13 @@ final class PointVoterProcess implements AutoCloseable {
         RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, true);
     }
 
+    /** The purging profile with both follower install switches on. */
+    static void installingTuning(RaftProperties properties) {
+        purgingTuning(properties);
+        properties.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, true);
+        properties.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true);
+    }
+
     /** Holds the checkpoint publication at one cut point, once armed, until the parent kills the process. */
     private static final class PublicationGate {
         private final CheckpointPublisher.Cut cut;
@@ -424,7 +482,13 @@ final class PointVoterProcess implements AutoCloseable {
         }
 
         void at(CheckpointPublisher.Cut reached) throws IOException {
-            if (cut != reached || !Files.exists(control.resolve("publisher-armed"))) {
+            Path armed = control.resolve("publisher-armed");
+            if (!Files.exists(armed)) {
+                return;
+            }
+            String named = Files.readString(armed);
+            var wanted = cut != null ? cut : named.isEmpty() ? null : CheckpointPublisher.Cut.valueOf(named);
+            if (wanted != reached) {
                 return;
             }
             publish(control, "publisher-cut", reached.name());
