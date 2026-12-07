@@ -225,13 +225,19 @@ final class RatisPointNode implements AutoCloseable {
                     checkpoints, restoredBase);
             var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, false);
+            machine.useFailStop(failStop(raftProperties));
             var record = recovering ? InstallRecord.read(directory) : List.<PointRecoveryWitness.Position>of();
             for (var position : record) {
                 machine.keepInstallRecordUntilBeyond(position.index(), directory);
             }
             if (followerInstall) {
+                long reloadDeadline = raftProperties.getLong(INSTALL_RELOAD_DEADLINE_KEY,
+                        DEFAULT_INSTALL_RELOAD_DEADLINE_MILLIS);
+                if (reloadDeadline <= 0 || reloadDeadline > Duration.ofDays(1).toMillis()) {
+                    throw new IllegalArgumentException("The install reload deadline must be between 1 ms and one day");
+                }
                 machine.useInstall(new FollowerInstall(machine, publisher, group, incarnation, localId, directory,
-                        beforeWrite, Duration.ofSeconds(60)));
+                        beforeWrite, Duration.ofSeconds(60), Duration.ofMillis(reloadDeadline)));
             }
             if (raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, false)) {
                 transfer = new CheckpointTransferService(publisher, LocalCheckpoints.identity(group, incarnation),
@@ -422,20 +428,40 @@ final class RatisPointNode implements AutoCloseable {
             return;
         }
         closed = true;
-        stateMachine.beginClose();
+        stateMachine.beginOrderlyClose();
         try (voterOwner; stateMachine; server) {
             // Drain Ratis callbacks and close the point store before releasing directory ownership.
         }
     }
 
-    /**
-     * Internal switch, read from the Ratis properties that a test tuning sets. It lets the leader's installation
-     * notification reach the follower. Off in every profile until M1-02e5 implements the install.
-     */
     /** Internal switch that serves the published checkpoint to peers (ADR 0003). Off in every profile for now. */
     static final String CHECKPOINT_TRANSFER_KEY = "hisardb.point.checkpoint.transfer";
 
+    /**
+     * Internal switch, read from the Ratis properties that a test tuning sets. It lets the leader's installation
+     * notification reach the follower and runs the install attempt. Off in every profile for now.
+     */
     static final String FOLLOWER_INSTALL_KEY = "hisardb.point.follower.install";
+
+    /**
+     * What a fail stop does: {@code exit} (the default) ends the process with {@link FailStop#EXIT_STATUS};
+     * {@code fence} leaves the node fenced, for tests that run several voters in one JVM.
+     */
+    static final String FAIL_STOP_KEY = "hisardb.point.install.fail-stop";
+
+    /** How long an answered install may wait for Ratis to consume it before the node fails stop, in milliseconds. */
+    static final String INSTALL_RELOAD_DEADLINE_KEY = "hisardb.point.install.reload-deadline-ms";
+
+    static final long DEFAULT_INSTALL_RELOAD_DEADLINE_MILLIS = 30_000;
+
+    private static FailStop failStop(RaftProperties properties) {
+        String value = properties.get(FAIL_STOP_KEY, "exit");
+        return switch (value) {
+            case "exit" -> FailStop.EXIT;
+            case "fence" -> FailStop.FENCE;
+            default -> throw new IllegalArgumentException("Unknown fail-stop action " + value);
+        };
+    }
 
     private static RaftProperties properties(Path log, int port, Consumer<RaftProperties> tuning) {
         var properties = new RaftProperties();

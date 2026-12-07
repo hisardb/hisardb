@@ -145,6 +145,8 @@ class PointInstallNotificationIT {
 
     private static void purgingUpToTheSnapshot(RaftProperties properties) {
         properties.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, true);
+        // Several voters share this JVM: a fail stop fences instead of ending the test run.
+        properties.set(RatisPointNode.FAIL_STOP_KEY, "fence");
         RaftServerConfigKeys.Log.setSegmentSizeMax(properties, SizeInBytes.valueOf("16KB"));
         RaftServerConfigKeys.Log.setWriteBufferSize(properties, SizeInBytes.valueOf("8KB"));
         RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, SizeInBytes.valueOf("4KB"));

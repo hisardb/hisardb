@@ -183,26 +183,205 @@ class PointInstallCrashIT {
             awaitCaughtUp(cluster, -1);
             assertEquals(List.of(), InstallRecord.read(victimRoot),
                     "the record is gone once the log holds an entry after the base");
-            for (int slot = 0; slot < cluster.size(); slot++) {
-                cluster.voter(slot).stopGracefully();
-            }
-
-            assertEquals(base, pointerOf(cluster, victim).orElseThrow().index(), "the installed base stays published");
-            assertRootHoldsOnly(cluster, victim);
-            var restartedState = dump(newestGeneration(victimRoot));
-            for (int slot : List.of(leader, other)) {
-                assertEquals(dump(newestGeneration(cluster.voterPath(slot))), restartedState,
-                        "voter " + slot + " and the restarted voter hold the same state");
-            }
-            var expected = new TreeMap<String, String>();
-            lastValue.forEach((key, value) -> expected.put(HEX.formatHex(("key-" + key).getBytes()),
-                    HEX.formatHex(valueBytes(value).toByteArray())));
-            assertEquals(expected, restartedState.get("values"), "the restarted voter holds the acknowledged values");
-            assertFalse(restartedState.get("outcomes").isEmpty(), "the comparison includes retry state");
+            stopAndCompare(cluster, victim, base);
             System.out.printf("Verified kill at %s%s: base %d, restored from %s%n", point,
                     leaderChange ? " after a leader change" : "", base,
                     restored.isPresent() ? restored.getAsLong() : "its own log");
         }
+    }
+
+    /**
+     * The leader dies while it streams its base (M1-02e6d). Ratis hands the follower no further notification while
+     * its attempt runs, so the attempt must end on the term change for the new leader to be heard. The new leader holds
+     * a later base than the dead one, which tells the two sources apart.
+     */
+    @org.junit.jupiter.api.Test
+    @Timeout(400)
+    void aLeaderThatDiesDuringTheTransferEndsTheAttemptAndTheNextLeaderInstalls() throws Exception {
+        try (var cluster = new Processes(directory)) {
+            cluster.startVoters();
+            int leader = awaitLeader(cluster, -1);
+            write(cluster, leader, 20);
+            awaitCaughtUp(cluster, -1);
+            int victim = (leader + 1) % cluster.size();
+            int other = (leader + 2) % cluster.size();
+            isolateAndPurgePast(cluster, leader, victim, other, true);
+            write(cluster, leader, 60);
+            awaitApplied(cluster.voter(other), cluster.voter(leader).sampleProgress().committed());
+            cluster.voter(other).requestCheckpoint();
+            long nextBase = checkpointIndex(cluster.voter(other).awaitCheckpointResult());
+            long deadBase = pointerOf(cluster, leader).orElseThrow().index();
+            assertTrue(nextBase > deadBase, "the next leader's base " + nextBase + " is later than " + deadBase);
+
+            cluster.voter(leader).holdNextTransferChunk();
+            healAll(cluster);
+            System.out.println("Leader holds the transfer at " + cluster.voter(leader).awaitTransferHeld());
+            cluster.voter(leader).kill();
+            assertEquals(other, awaitLeader(cluster, victim), "the voter with the full log leads");
+            write(cluster, other, 5);
+            long barrier = cluster.voter(other).sampleProgress().committed();
+            awaitApplied(cluster.voter(victim), barrier);
+            assertTrue(cluster.voter(victim).isAlive(), "no fail stop: nothing was published before the term change");
+            assertEquals(nextBase, pointerOf(cluster, victim).orElseThrow().index(),
+                    "the follower installed the next leader's base");
+
+            cluster.recover(leader);
+            write(cluster, awaitLeader(cluster, -1), 5);
+            awaitCaughtUp(cluster, -1);
+            stopAndCompare(cluster, victim, nextBase);
+        }
+    }
+
+    /**
+     * The follower publishes the old leader's base, the leader dies before the answer, and the next leader still holds
+     * the follower's next entry. Ratis 3.2.1 then refuses its appends until a notification consumes the answer, and
+     * the next leader never sends one. The follower fails stop and the restart recovers it from the published base.
+     */
+    @org.junit.jupiter.api.Test
+    @Timeout(400)
+    void anAnswerThatTheNextLeaderNeverConsumesFailsStopAndTheRestartRecovers() throws Exception {
+        try (var cluster = new Processes(directory)) {
+            cluster.startVoters();
+            int leader = awaitLeader(cluster, -1);
+            write(cluster, leader, 20);
+            awaitCaughtUp(cluster, -1);
+            int victim = (leader + 1) % cluster.size();
+            int other = (leader + 2) % cluster.size();
+            // Only the leader checkpoints, so the next leader keeps its whole log.
+            isolateAndPurgePast(cluster, leader, victim, other, false);
+            long base = pointerOf(cluster, leader).orElseThrow().index();
+
+            cluster.voter(victim).armInstallStep(FollowerInstall.Step.PUBLISHED);
+            healAll(cluster);
+            assertEquals(FollowerInstall.Step.PUBLISHED, cluster.voter(victim).awaitInstallStep());
+            cluster.voter(leader).kill();
+            // The follower refuses appends until its answer is consumed, so the next leader cannot commit yet.
+            awaitLeadership(cluster.voter(other));
+            cluster.voter(victim).releaseInstallStep();
+
+            var exit = cluster.voter(victim).awaitExit(Duration.ofSeconds(90));
+            assertEquals(FailStop.EXIT_STATUS, exit.status(), exit.console());
+            assertTrue(exit.console().contains("did not consume the install answer"), exit.console());
+            assertEquals(base, pointerOf(cluster, victim).orElseThrow().index(), "the answered base is published");
+
+            cluster.recover(leader);
+            assertEquals(other, awaitLeader(cluster, victim), "the voter with the full log still leads");
+            write(cluster, other, 10);
+            long barrier = cluster.voter(other).sampleProgress().committed();
+            var restarted = cluster.recover(victim);
+            assertEquals(base, restarted.restoredFrom().orElseThrow(), "the restart uses the installed base");
+            awaitApplied(restarted, barrier);
+            write(cluster, awaitLeader(cluster, -1), 5);
+            awaitCaughtUp(cluster, -1);
+            stopAndCompare(cluster, victim, base);
+        }
+    }
+
+    /**
+     * The follower publishes the old leader's base, the leader dies before the answer, and the next leader has purged at
+     * least as far. Its notification consumes the answer: the follower reloads the base without a fail stop and catches
+     * up, by log or by another install.
+     */
+    @org.junit.jupiter.api.Test
+    @Timeout(400)
+    void anAnswerConsumedByTheNextLeaderReloadsWithoutAFailStop() throws Exception {
+        try (var cluster = new Processes(directory)) {
+            cluster.startVoters();
+            int leader = awaitLeader(cluster, -1);
+            write(cluster, leader, 20);
+            awaitCaughtUp(cluster, -1);
+            int victim = (leader + 1) % cluster.size();
+            int other = (leader + 2) % cluster.size();
+            isolateAndPurgePast(cluster, leader, victim, other, true);
+            long base = pointerOf(cluster, leader).orElseThrow().index();
+
+            cluster.voter(victim).armInstallStep(FollowerInstall.Step.PUBLISHED);
+            healAll(cluster);
+            assertEquals(FollowerInstall.Step.PUBLISHED, cluster.voter(victim).awaitInstallStep());
+            cluster.voter(leader).kill();
+            awaitLeadership(cluster.voter(other));
+            // The follower refuses appends until its answer is consumed: the old leader's return restores a quorum.
+            cluster.recover(leader);
+            assertEquals(other, awaitLeader(cluster, victim), "the next leader keeps leading");
+            // Ratis 3.2.1 accepts a notification during an install only if its first entry is not below the one of
+            // the notification that started the install. The old leader purged up to its base, so its first entry
+            // was at most base + 1. A first segment on disk at or beyond that bounds the next leader's first entry,
+            // which Ratis advances before it deletes the files.
+            Path otherRoot = cluster.voterPath(other);
+            for (int round = 0; lowestSegmentStart(otherRoot) <= base; round++) {
+                assertTrue(round < 6, "the next leader purged past " + base);
+                write(cluster, other, 40);
+                cluster.voter(other).requestCheckpoint();
+                checkpointIndex(cluster.voter(other).awaitCheckpointResult());
+                Thread.sleep(500);
+            }
+            cluster.voter(victim).releaseInstallStep();
+
+            write(cluster, other, 5);
+            long barrier = cluster.voter(other).sampleProgress().committed();
+            awaitApplied(cluster.voter(victim), barrier);
+            assertTrue(cluster.voter(victim).isAlive(), "the answer was consumed, so there was no fail stop");
+            long installed = pointerOf(cluster, victim).orElseThrow().index();
+            assertTrue(installed >= base, "the follower's base " + installed + " is not below the answer " + base);
+
+            write(cluster, awaitLeader(cluster, -1), 5);
+            awaitCaughtUp(cluster, -1);
+            stopAndCompare(cluster, victim, installed);
+            System.out.printf("Answer %d consumed by the next leader; the follower ends at base %d%n", base, installed);
+        }
+    }
+
+    /** Cuts the victim off in both directions and lets the leader, and the other voter if asked, purge past it. */
+    private void isolateAndPurgePast(Processes cluster, int leader, int victim, int other, boolean otherPurges)
+            throws Exception {
+        long victimFlushed = cluster.voter(victim).sampleProgress().flushed();
+        cluster.voter(victim).isolateInbound();
+        cluster.voter(leader).blockSender(cluster.id(victim));
+        cluster.voter(other).blockSender(cluster.id(victim));
+        write(cluster, leader, 150);
+        awaitApplied(cluster.voter(other), cluster.voter(leader).sampleProgress().committed());
+        cluster.voter(leader).requestCheckpoint();
+        checkpointIndex(cluster.voter(leader).awaitCheckpointResult());
+        await(() -> lowestSegmentStart(cluster.voterPath(leader)) > victimFlushed + 1,
+                "the leader purges past the isolated follower");
+        if (otherPurges) {
+            cluster.voter(other).requestCheckpoint();
+            checkpointIndex(cluster.voter(other).awaitCheckpointResult());
+            await(() -> lowestSegmentStart(cluster.voterPath(other)) > victimFlushed + 1,
+                    "the other voter purges past the isolated follower");
+        }
+    }
+
+    /** Waits until a voter reports that it leads, without needing a quorum to commit anything. */
+    private static void awaitLeadership(PointVoterProcess voter) throws Exception {
+        await(() -> voter.progress().leader(), "the voter leads");
+    }
+
+    private static void healAll(Processes cluster) throws IOException {
+        for (int slot = 0; slot < cluster.size(); slot++) {
+            cluster.voter(slot).healInbound();
+        }
+    }
+
+    /** Stops every voter and compares the victim's state, base and acknowledged values with the others. */
+    private void stopAndCompare(Processes cluster, int victim, long base) throws Exception {
+        for (int slot = 0; slot < cluster.size(); slot++) {
+            cluster.voter(slot).stopGracefully();
+        }
+        assertEquals(base, pointerOf(cluster, victim).orElseThrow().index(), "the installed base stays published");
+        assertRootHoldsOnly(cluster, victim);
+        var victimState = dump(newestGeneration(cluster.voterPath(victim)));
+        for (int slot = 0; slot < cluster.size(); slot++) {
+            if (slot != victim) {
+                assertEquals(dump(newestGeneration(cluster.voterPath(slot))), victimState,
+                        "voter " + slot + " and the installed voter hold the same state");
+            }
+        }
+        var expected = new TreeMap<String, String>();
+        lastValue.forEach((key, value) -> expected.put(HEX.formatHex(("key-" + key).getBytes()),
+                HEX.formatHex(valueBytes(value).toByteArray())));
+        assertEquals(expected, victimState.get("values"), "the installed voter holds the acknowledged values");
+        assertFalse(victimState.get("outcomes").isEmpty(), "the comparison includes retry state");
     }
 
     private static List<String> segmentNames(Path voterRoot) throws IOException {

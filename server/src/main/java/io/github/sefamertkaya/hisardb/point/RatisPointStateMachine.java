@@ -42,11 +42,16 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private IOException failure;
     private boolean bootstrapped;
     private boolean closing;
+    /** Set when the node closes itself, as opposed to Ratis closing a failed division. */
+    private boolean orderlyClose;
     private boolean closed;
 
     private final Object snapshotLock = new Object();
     private volatile long recordBase = -1;
     private java.nio.file.Path recordRoot;
+    private volatile FailStop failStopAction = FailStop.FENCE;
+    /** How many times Ratis has started a reload, which is when it consumed an install answer. */
+    private long reloadsStarted;
 
     RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation) {
         this(store, group, incarnation, index -> {}, -1);
@@ -418,7 +423,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
             return;
         }
         if (skippedDuringInstall) {
-            fence("Entries were skipped for an install that did not complete", null);
+            // The store misses entries that only the restart path replays from the retained log.
+            failStop("Entries were skipped for an install that did not complete", null);
             return;
         }
         installTarget = null;
@@ -452,15 +458,62 @@ final class RatisPointStateMachine extends BaseStateMachine {
         return failure != null;
     }
 
+    /** Whether an adoption is under way: begun or answered and not yet reloaded or aborted. */
+    synchronized boolean isInstalling() {
+        return installing;
+    }
+
     /** The base is published. From here the node either reloads from it or stays fenced. */
     synchronized void adopted(TermIndex base) {
         pendingInstall = base;
     }
 
-    /** Fences the node for good: an install failed after its base was published. */
+    /** Sets what a fail stop does after fencing. The node launch sets it; the default only fences. */
+    void useFailStop(FailStop action) {
+        this.failStopAction = java.util.Objects.requireNonNull(action, "action");
+    }
+
+    /**
+     * Fences the node for good and hands it to the fail-stop action: an install became ambiguous after its base was
+     * published, or left the store missing entries. Only a fresh instance recovers it (ADR 0003).
+     */
     synchronized void failStop(String reason, Throwable cause) {
-        fence(reason, cause);
+        var fenced = fence(reason, cause);
         installing = true;
+        failStopAction.stop(reason, fenced);
+    }
+
+    synchronized long reloadsStarted() {
+        return reloadsStarted;
+    }
+
+    /**
+     * Waits until Ratis consumes an answered install, which it shows by starting a reload. Ratis 3.2.1 consumes an
+     * answer only on the next notification from a leader and refuses appends until then. After a leader change, a new
+     * leader that still holds the follower's next entry sends appends instead, so the answer can stay unconsumed for
+     * good, and so can a leader whose first entry is below the one that started the install (Ratis then fails a
+     * precondition on its notification). Then, and if the node was fenced or Ratis closed the division while it waited,
+     * the install is ambiguous after publication: fail stop. Returns early only when the node itself closes.
+     */
+    synchronized void awaitReload(long startedBefore, TermIndex answered, java.time.Duration deadline)
+            throws InterruptedException {
+        long until = System.nanoTime() + deadline.toNanos();
+        try {
+            while (reloadsStarted <= startedBefore && !closing && failure == null) {
+                long left = until - System.nanoTime();
+                if (left <= 0) {
+                    failStop("Ratis did not consume the install answer " + answered + " within " + deadline, null);
+                    return;
+                }
+                java.util.concurrent.TimeUnit.NANOSECONDS.timedWait(this, left);
+            }
+        } finally {
+            // Also when the wait is interrupted: a close by Ratis interrupts the install thread.
+            if (reloadsStarted <= startedBefore && (closing || failure != null) && !orderlyClose) {
+                failStop("The node was fenced or closed before Ratis consumed the install answer " + answered,
+                        failure);
+            }
+        }
     }
 
     @Override
@@ -490,6 +543,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
         TermIndex base;
         FollowerInstall attempt;
         synchronized (this) {
+            reloadsStarted++;
+            notifyAll();
             var observer = installObserver;
             if (observer != null) {
                 observer.reinitialized();
@@ -497,9 +552,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
             base = pendingInstall;
             attempt = install;
             if (base == null || attempt == null || observer != null) {
-                throw fence("Snapshot installation is disabled in the retained-log profile", null);
+                // Ratis has already moved its log to a snapshot that this node did not install.
+                failStop("Snapshot installation is disabled in the retained-log profile", null);
+                throw failure;
             }
             if (failure != null) {
+                // Fenced after the base was published and the answer consumed: the reload cannot be trusted.
+                failStop("A reload started on a fenced node", failure);
                 throw failure;
             }
         }
@@ -544,7 +603,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 }
             }
             synchronized (this) {
-                throw fence("Reopening from the installed base failed", failure);
+                // Ratis has moved its log to the base, so the old instance cannot continue.
+                failStop("Reopening from the installed base failed", failure);
+                throw this.failure;
             }
         }
         try {
@@ -586,8 +647,15 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
+    /** The node closes itself: an install that waits for its reload ends without a fail stop. */
+    synchronized void beginOrderlyClose() {
+        orderlyClose = true;
+        beginClose();
+    }
+
     synchronized void beginClose() {
         closing = true;
+        notifyAll();
         var attempt = install;
         if (attempt != null) {
             attempt.close();
@@ -609,9 +677,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
+    /** Callers hold the monitor. */
     private IOException fence(String reason, Throwable cause) {
         if (failure == null) {
             failure = new IOException(reason, cause);
+            notifyAll();
         }
         return failure;
     }

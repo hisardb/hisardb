@@ -130,6 +130,149 @@ class FollowerInstallTest {
         }
     }
 
+    @Test
+    void aTermChangeEndsAnAttemptThatPublishedNothing() throws Exception {
+        var term = new java.util.concurrent.atomic.AtomicLong(2);
+        install.useTerm(term::get);
+        var first = install.notified(role("point-0"), TermIndex.valueOf(2, 100));
+        long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (install.lastFailure() == null && System.nanoTime() < until) {
+            Thread.sleep(20);
+        }
+        assertNotNull(install.lastFailure(), "the fetch from the unreachable leader failed");
+        assertFalse(first.isDone(), "without a term change the attempt keeps trying");
+        term.set(3);
+        var ended = assertThrows(java.util.concurrent.ExecutionException.class,
+                () -> first.get(10, java.util.concurrent.TimeUnit.SECONDS));
+        assertTrue(ended.getCause().getMessage().contains("term moved from 2 to 3"), ended.getCause().getMessage());
+        var next = install.notified(role("point-2"), TermIndex.valueOf(3, 100));
+        assertFalse(next == first, "the next notification starts a new attempt");
+        assertFalse(machine.isFenced(), "nothing was published, so the node is not fenced");
+    }
+
+    @Test
+    void anAnswerThatRatisNeverConsumesFailsStop() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofMillis(500), (reason, cause) -> stops.add(reason))) {
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            String reason = stops.poll(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertNotNull(reason, "the node failed stop");
+            assertTrue(reason.contains("did not consume the install answer"), reason);
+            assertTrue(own.machine.isFenced());
+        }
+    }
+
+    @Test
+    void anAnswerThatRatisConsumesDoesNotFailStop() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofMillis(500), (reason, cause) -> stops.add(reason))) {
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            // What the updater does once a later notification consumed the answer.
+            own.machine.reinitialize();
+            assertEquals(null, stops.poll(1500, java.util.concurrent.TimeUnit.MILLISECONDS),
+                    "a consumed answer does not stop the node");
+            assertFalse(own.machine.isFenced());
+            own.machine.ensureReady();
+        }
+    }
+
+    @Test
+    void aReloadThatFailsAfterTheAnswerFailsStop() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason))) {
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            // The base disappears between the answer and the reload.
+            own.publisher.close();
+            assertThrows(java.io.IOException.class, own.machine::reinitialize);
+            String reason = stops.poll(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals("Reopening from the installed base failed", reason);
+        }
+    }
+
+    @Test
+    void aFenceWhileTheAnswerWaitsFailsStop() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason))) {
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            own.machine.notifyLogFailed(new java.io.IOException("disk"), null);
+            String reason = stops.poll(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertNotNull(reason);
+            assertTrue(reason.contains("fenced or closed before Ratis consumed"), reason);
+            // A reload that Ratis starts anyway on the fenced node stops it too.
+            assertThrows(java.io.IOException.class, own.machine::reinitialize);
+            assertEquals("A reload started on a fenced node", stops.poll(10, java.util.concurrent.TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void aCloseByRatisWhileTheAnswerWaitsFailsStopButAnOrderlyCloseDoesNot() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason))) {
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            own.machine.beginOrderlyClose();
+            assertEquals(null, stops.poll(1500, java.util.concurrent.TimeUnit.MILLISECONDS),
+                    "the node closing itself is not a fail stop");
+        }
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason))) {
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            // What Ratis does when it closes a failed division: it closes the state machine.
+            own.machine.close();
+            String reason = stops.poll(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertNotNull(reason, "a division closed under a pending answer fails stop");
+            assertTrue(reason.contains("fenced or closed before Ratis consumed"), reason);
+        }
+    }
+
+    @Test
+    void anAbortedAdoptionThatSkippedEntriesFailsStop() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason))) {
+            own.machine.beginInstall(TermIndex.valueOf(1, 5));
+            // The offered base covers this entry, so the store skips it.
+            own.machine.notifyTermIndexUpdated(1, 3);
+            own.machine.abortInstall();
+            assertEquals("Entries were skipped for an install that did not complete",
+                    stops.poll(10, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(own.machine.isFenced());
+        }
+    }
+
+    /** A follower that applied its whole log and answers a notification from a checkpoint of its own prefix. */
+    private final class OwnPrefix implements AutoCloseable {
+        final RatisPointStateMachine machine;
+        final CheckpointPublisher publisher;
+        final FollowerInstall attempt;
+
+        OwnPrefix(Duration reloadDeadline, FailStop failStop) throws Exception {
+            Path root = temp.resolve("own-" + java.util.UUID.randomUUID());
+            java.nio.file.Files.createDirectories(root);
+            var store = RocksPointStore.create(root.resolve("points"), INCARNATION);
+            publisher = LocalCheckpoints.createPublisher(root.resolve("checkpoints"), group, INCARNATION, cut -> {});
+            var checkpoints = LocalCheckpoints.over(publisher, store, group, INCARNATION);
+            machine = new RatisPointStateMachine(store, group, INCARNATION, index -> {}, -1, checkpoints);
+            machine.useFailStop(failStop);
+            attempt = new FollowerInstall(machine, publisher, group, INCARNATION, RaftPeerId.valueOf("point-1"), root,
+                    (term, index, command) -> {}, Duration.ofSeconds(2), reloadDeadline);
+            machine.useInstall(attempt);
+            attempt.useLogEnd(() -> 2);
+            machine.notifyTermIndexUpdated(1, 0);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            machine.notifyTermIndexUpdated(1, 2);
+        }
+
+        TermIndex answer() throws Exception {
+            return attempt.notified(role("point-9"), TermIndex.valueOf(1, 3)).get(10, java.util.concurrent.TimeUnit.SECONDS);
+        }
+
+        @Override
+        public void close() throws Exception {
+            try (machine) {
+                publisher.close();
+            }
+        }
+    }
+
     private static org.apache.ratis.statemachine.TransactionContext transaction(RatisPointStateMachine machine,
             long term, long index, ByteString command) {
         var data = org.apache.ratis.thirdparty.com.google.protobuf.ByteString.copyFrom(command.asReadOnlyByteBuffer());

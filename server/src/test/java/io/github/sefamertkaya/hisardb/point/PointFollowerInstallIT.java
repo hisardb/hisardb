@@ -277,6 +277,8 @@ class PointFollowerInstallIT {
 
     private static void installing(RaftProperties properties) {
         properties.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, true);
+        // Several voters share this JVM: a fail stop fences instead of ending the test run.
+        properties.set(RatisPointNode.FAIL_STOP_KEY, "fence");
         properties.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true);
         RaftServerConfigKeys.Log.setSegmentSizeMax(properties, SizeInBytes.valueOf("16KB"));
         RaftServerConfigKeys.Log.setWriteBufferSize(properties, SizeInBytes.valueOf("8KB"));

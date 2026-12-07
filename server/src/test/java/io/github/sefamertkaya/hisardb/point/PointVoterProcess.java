@@ -189,6 +189,35 @@ final class PointVoterProcess implements AutoCloseable {
         return FollowerInstall.Step.valueOf(awaitFile("install-step-reached", INSTALL_TIMEOUT));
     }
 
+    /** Lets an install held at its armed step continue. */
+    void releaseInstallStep() throws IOException {
+        Files.writeString(control.resolve("install-release"), "");
+    }
+
+    /** Holds the next chunk that this child serves as a checkpoint transfer source. */
+    void holdNextTransferChunk() throws IOException {
+        Files.writeString(control.resolve("transfer-hold"), "");
+    }
+
+    /** Waits until this child holds a transfer chunk and returns {@code <file> <offset>}. */
+    String awaitTransferHeld() throws IOException, InterruptedException {
+        return awaitFile("transfer-held", INSTALL_TIMEOUT);
+    }
+
+    /** Waits for the child to end on its own and returns its status and console. */
+    record Exit(int status, String console) {}
+
+    Exit awaitExit(Duration timeout) throws IOException, InterruptedException {
+        if (!process.waitFor(timeout.toNanos(), TimeUnit.NANOSECONDS)) {
+            throw new IOException("Child voter kept running. " + describe());
+        }
+        return new Exit(process.exitValue(), Files.readString(console));
+    }
+
+    boolean isAlive() {
+        return process.isAlive();
+    }
+
     /** Whether the child exited before reaching the ready state, with its console, for a refused restart. */
     String awaitExitBeforeReady() throws IOException, InterruptedException {
         if (!process.waitFor(CONTROL_TIMEOUT.toNanos(), TimeUnit.NANOSECONDS)) {
@@ -345,7 +374,18 @@ final class PointVoterProcess implements AutoCloseable {
                         Path armed = control.resolve("install-step");
                         if (Files.exists(armed) && Files.readString(armed).equals(step.name())) {
                             publish(control, "install-step-reached", step.name());
-                            publication.released.await(CHILD_WATCHDOG.toNanos(), TimeUnit.NANOSECONDS);
+                            holdUntil(control.resolve("install-release"), publication.released);
+                        }
+                    });
+                    node.onTransferChunk((file, offset) -> {
+                        if (Files.deleteIfExists(control.resolve("transfer-hold"))) {
+                            publish(control, "transfer-held", file + " " + offset);
+                            try {
+                                holdUntil(control.resolve("transfer-release"), publication.released);
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException("Interrupted during a held transfer", interrupted);
+                            }
                         }
                     });
                 }
@@ -361,6 +401,16 @@ final class PointVoterProcess implements AutoCloseable {
                     publication.released.countDown();
                     server.shutdownNow();
                     server.awaitTermination(5, TimeUnit.SECONDS);
+                }
+            }
+        }
+
+        /** Holds until the parent writes {@code release}, the process ends or the watchdog expires. */
+        private static void holdUntil(Path release, CountDownLatch ended) throws InterruptedException {
+            long deadline = System.nanoTime() + CHILD_WATCHDOG.toNanos();
+            while (!Files.exists(release) && System.nanoTime() < deadline) {
+                if (ended.await(10, TimeUnit.MILLISECONDS)) {
+                    return;
                 }
             }
         }
@@ -463,11 +513,16 @@ final class PointVoterProcess implements AutoCloseable {
         RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, true);
     }
 
-    /** The purging profile with both follower install switches on. */
+    /**
+     * The purging profile with both follower install switches on. A fail stop ends the child process, as in
+     * production; an answer has ten seconds to be consumed.
+     */
     static void installingTuning(RaftProperties properties) {
         purgingTuning(properties);
         properties.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, true);
         properties.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true);
+        properties.set(RatisPointNode.FAIL_STOP_KEY, "exit");
+        properties.setLong(RatisPointNode.INSTALL_RELOAD_DEADLINE_KEY, 10_000);
     }
 
     /** Holds the checkpoint publication at one cut point, once armed, until the parent kills the process. */

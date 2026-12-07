@@ -18,7 +18,8 @@ import org.apache.ratis.server.protocol.TermIndex;
  * The install attempt of a lagging follower (ADR 0003). Ratis notifies the follower that the leader purged a prefix it
  * needs. One attempt fetches the leader's published base, adopts it and only then answers Ratis, so the answer, which
  * moves the follower's log, is never ahead of a durable base. A failing fetch retries inside the attempt: a failed
- * answer would be retried by Ratis about 400 times per second, so the future of an attempt never fails.
+ * answer would be retried by Ratis about 400 times per second. The future fails only when the term moves before
+ * anything is published, so that the next leader can be heard (M1-02e6d).
  */
 final class FollowerInstall implements AutoCloseable {
     private static final long MAX_BACKOFF_MILLIS = 2_000;
@@ -33,6 +34,7 @@ final class FollowerInstall implements AutoCloseable {
     private final Path voterRoot;
     private final RocksPointStore.BeforeWrite beforeWrite;
     private final Duration fetchDeadline;
+    private final Duration reloadDeadline;
     private final ExecutorService executor;
     private Attempt current;
     private volatile String leader;
@@ -79,6 +81,22 @@ final class FollowerInstall implements AutoCloseable {
         this.logEnd = logEnd;
     }
 
+    /** The division's current term. A seam like {@link LogEnd}. */
+    private volatile LogEnd term;
+
+    void useTerm(LogEnd term) {
+        this.term = term;
+    }
+
+    /** The current term, or {@link Long#MAX_VALUE} when no division can tell it, so that no change is seen. */
+    private long termOrUnknown() {
+        try {
+            return term.get();
+        } catch (IOException | RuntimeException unknown) {
+            return Long.MAX_VALUE;
+        }
+    }
+
     void onStep(Hook hook) {
         this.hook = hook;
     }
@@ -89,11 +107,30 @@ final class FollowerInstall implements AutoCloseable {
 
     private static final class Attempt {
         final CompletableFuture<TermIndex> future = new CompletableFuture<>();
+        /** The term when Ratis handed over the notification, which it persists before the call. */
+        final long term;
+
+        Attempt(long term) {
+            this.term = term;
+        }
     }
 
     FollowerInstall(RatisPointStateMachine machine, CheckpointPublisher publisher, RaftGroup group,
             com.google.protobuf.ByteString incarnation, RaftPeerId localId, Path voterRoot,
             RocksPointStore.BeforeWrite beforeWrite, Duration fetchDeadline) {
+        this(machine, publisher, group, incarnation, localId, voterRoot, beforeWrite, fetchDeadline,
+                Duration.ofMillis(RatisPointNode.DEFAULT_INSTALL_RELOAD_DEADLINE_MILLIS));
+    }
+
+    /**
+     * {@code reloadDeadline} bounds the wait for Ratis to consume an answer: after it the node fails stop, because
+     * Ratis refuses appends until it consumes the answer and may never do so after a leader change.
+     */
+    FollowerInstall(RatisPointStateMachine machine, CheckpointPublisher publisher, RaftGroup group,
+            com.google.protobuf.ByteString incarnation, RaftPeerId localId, Path voterRoot,
+            RocksPointStore.BeforeWrite beforeWrite, Duration fetchDeadline, Duration reloadDeadline) {
+        this.reloadDeadline = reloadDeadline;
+        this.term = machine::currentTerm;
         this.machine = machine;
         this.publisher = publisher;
         this.group = group;
@@ -124,8 +161,9 @@ final class FollowerInstall implements AutoCloseable {
     }
 
     /**
-     * Ratis calls this on a gRPC thread, and again after each failed answer. The returned future completes only with
-     * a base that is published. A notification that arrives while an attempt runs attaches to it.
+     * Ratis calls this on a gRPC thread, and again after each failed answer. The returned future completes with a
+     * base that is published, or fails when the term moves before anything is published. A notification that arrives
+     * while an attempt runs attaches to it.
      */
     synchronized CompletableFuture<TermIndex> notified(RoleInfoProto role, TermIndex first) {
         if (role.hasFollowerInfo()) {
@@ -143,7 +181,7 @@ final class FollowerInstall implements AutoCloseable {
             return current.future;
         }
         needIndex = need;
-        var attempt = current = new Attempt();
+        var attempt = current = new Attempt(termOrUnknown());
         try {
             executor.execute(() -> run(attempt));
         } catch (java.util.concurrent.RejectedExecutionException closing) {
@@ -154,9 +192,14 @@ final class FollowerInstall implements AutoCloseable {
 
     private void run(Attempt attempt) {
         long backoff = 100;
+        long startTerm = attempt.term;
         while (!closed && !machine.isFenced() && !attempt.future.isDone()) {
             try {
-                attempt.future.complete(once());
+                var base = once();
+                long reloads = machine.reloadsStarted();
+                attempt.future.complete(base);
+                // The answer is the point of no return. Ratis consumes it on a later notification, or never.
+                machine.awaitReload(reloads, base, reloadDeadline);
                 return;
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -170,6 +213,22 @@ final class FollowerInstall implements AutoCloseable {
                 throw error;
             } catch (IOException | RuntimeException failure) {
                 lastFailure = failure;
+                if (machine.isInstalling()) {
+                    // The adoption was neither published and answered nor aborted, for instance because the cleanup
+                    // of a failed record write failed too. Neither retrying nor a failed answer is safe from here.
+                    machine.failStop("An install attempt failed with an unfinished adoption", failure);
+                    return;
+                }
+                // Nothing is published. While the attempt runs, Ratis 3.2.1 hands no notification to the state
+                // machine, so a new leader could never redirect it, and a dead leader would hold it for good. After a
+                // term change, end it: Ratis then accepts appends from the new leader or notifies again, which
+                // starts a new attempt. A failed answer is retried at once only by a leader that still needs it.
+                long now = termOrUnknown();
+                if (now != Long.MAX_VALUE && now > startTerm) {
+                    attempt.future.completeExceptionally(new IOException("The term moved from " + startTerm + " to "
+                            + now + " before the install published anything", failure));
+                    return;
+                }
                 try {
                     TimeUnit.MILLISECONDS.sleep(backoff);
                 } catch (InterruptedException interrupted) {
@@ -228,7 +287,11 @@ final class FollowerInstall implements AutoCloseable {
             // Restart may then accept this base even if it lies beyond the retained log.
             InstallRecord.write(voterRoot, offered.getTerm(), offered.getIndex());
         } catch (IOException | RuntimeException failure) {
-            CheckpointStage.deleteTree(staged.directory());
+            try {
+                CheckpointStage.deleteTree(staged.directory());
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
             machine.abortInstall();
             // The write may have reached the disk: retire the position once the log passes it.
             machine.keepInstallRecordUntilBeyond(offered.getIndex(), voterRoot);
