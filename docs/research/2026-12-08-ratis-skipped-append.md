@@ -52,10 +52,10 @@ The probe forces the overlap with a held flush. In the cluster, overlaps follow 
 
 * One follower, driven directly; no leader, no gRPC transport, and no HisarDB state machine.
 * macOS ARM64 only. The mechanism is platform independent, but no Linux run is recorded.
-* Versions other than 3.2.1 were not run. Earlier source reading found the same deduplication and `matchIndex` in 3.2.2 and on master, where master uses this path only when `appendEntriesComposeEnabled` is set ([analysis](2026-12-07-integration-execution.md#a-follower-that-acknowledges-an-entry-it-never-wrote)).
+* Versions other than 3.2.1 were not run. Earlier source reading found the same deduplication and `matchIndex` in 3.2.2 ([analysis](2026-12-07-integration-execution.md#a-follower-that-acknowledges-an-entry-it-never-wrote)). The newest releases, 3.3.0 and 3.3.1, keep the same rule in `NavigableIndices.alreadyExists` and the same `matchIndex`, behind `raft.server.log.append-entries.compose.enabled`, which defaults to true; with it false, each request goes directly to `RaftLog.append` ([3.3.1 source](https://github.com/apache/ratis/blob/ratis-3.3.1/ratis-server/src/main/java/org/apache/ratis/server/impl/ServerImplUtils.java)). Upgrading alone therefore does not remove the defect.
 
 ## Next steps
 
 * Reproduce the loss of a committed entry through the HisarDB node, or show that the reference profile cannot reach it.
 * Report the defect upstream with this probe. Posting to the Apache issue tracker is a public action and waits for the maintainer.
-* Choose a mitigation. Changing Ratis, its version or replication settings needs maintainer approval. Candidates to evaluate: a newer release that disables the deduplication; a patched build; a leader setting that keeps one append in flight per follower, at a throughput cost and without proof that it removes every overlap.
+* Choose a mitigation. Changing Ratis, its version or replication settings needs maintainer approval. Candidates to evaluate: 3.3.1 with `append-entries.compose.enabled` set to false, after checking that `RaftLog.append` handles overlapping requests correctly without it; a patched 3.2.1 whose reply reports only appended entries; a leader setting that keeps one append in flight per follower, at a throughput cost and without proof that it removes every overlap.
