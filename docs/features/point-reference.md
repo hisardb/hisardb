@@ -481,4 +481,4 @@ Limits:
 - The retry in `takeCheckpoint` for a request answered by a skipped attempt is derived from the Ratis bytecode and not driven by a test.
 - The bounded-log case ran on one machine with in-process voters and loopback.
 
-On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 114 server unit and 67 integration tests.
+On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 114 server unit and 67 integration tests. The same tests passed on Linux x86-64 in [CI run 47811672814](https://github.com/sefamertkaya/hisardb/actions/runs/47811672814) for commit aa545a8.
