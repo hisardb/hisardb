@@ -1,6 +1,7 @@
 package io.github.sefamertkaya.hisardb.point;
 
 import com.google.protobuf.ByteString;
+import io.github.sefamertkaya.hisardb.v1.GetRequest;
 import io.github.sefamertkaya.hisardb.v1.PointServiceGrpc;
 import io.github.sefamertkaya.hisardb.v1.PutRequest;
 import io.grpc.ForwardingServerCall.SimpleForwardingServerCall;
@@ -11,6 +12,7 @@ import io.grpc.Metadata;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
+import io.grpc.StatusRuntimeException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
@@ -121,6 +123,32 @@ final class PointVoterProcess implements AutoCloseable {
     PointServiceGrpc.PointServiceBlockingStub stub() {
         ensureChannel();
         return PointServiceGrpc.newBlockingStub(channel);
+    }
+
+    /**
+     * Whether this voter answers a committed read within 500 ms, the probe that finds a serving leader. A voter that is
+     * not serving answers UNAVAILABLE or times out. A voter that is not running answers nothing: the test may have
+     * killed it, and a call on its still-open channel can fail with UNKNOWN ("channel closed") before the channel sees
+     * the connection close. Any other failure of a running voter is thrown.
+     */
+    boolean answersCommittedRead(GetRequest probe) throws InterruptedException {
+        if (!process.isAlive()) {
+            return false;
+        }
+        try {
+            stub().withDeadlineAfter(500, TimeUnit.MILLISECONDS).get(probe);
+            return true;
+        } catch (StatusRuntimeException failed) {
+            return switch (failed.getStatus().getCode()) {
+                case UNAVAILABLE, DEADLINE_EXCEEDED -> false;
+                default -> {
+                    if (process.waitFor(200, TimeUnit.MILLISECONDS)) {
+                        yield false;
+                    }
+                    throw failed;
+                }
+            };
+        }
     }
 
     PointServiceGrpc.PointServiceFutureStub futureStub() {

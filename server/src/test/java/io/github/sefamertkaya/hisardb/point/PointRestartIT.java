@@ -17,7 +17,6 @@ import io.github.sefamertkaya.hisardb.v1.PointServiceGrpc;
 import io.github.sefamertkaya.hisardb.v1.PutRequest;
 import io.github.sefamertkaya.hisardb.v1.PutResponse;
 import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -237,14 +236,8 @@ class PointRestartIT {
                 if (slot == excluded) {
                     continue;
                 }
-                try {
-                    cluster.voters.get(slot).stub().withDeadlineAfter(500, TimeUnit.MILLISECONDS).get(get(SEED_KEY));
+                if (cluster.voters.get(slot).answersCommittedRead(get(SEED_KEY))) {
                     return slot;
-                } catch (StatusRuntimeException unavailable) {
-                    switch (unavailable.getStatus().getCode()) {
-                        case UNAVAILABLE, DEADLINE_EXCEEDED -> { }
-                        default -> throw unavailable;
-                    }
                 }
             }
             TimeUnit.MILLISECONDS.sleep(25);

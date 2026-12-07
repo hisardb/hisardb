@@ -11,7 +11,6 @@ import static org.junit.jupiter.api.Assertions.fail;
 import com.google.protobuf.ByteString;
 import io.github.sefamertkaya.hisardb.v1.PutRequest;
 import io.github.sefamertkaya.hisardb.v1.PutResponse;
-import io.grpc.StatusRuntimeException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -235,14 +234,8 @@ class PointCheckpointCrashIT {
                 if (slot == excluded) {
                     continue;
                 }
-                try {
-                    cluster.voter(slot).stub().withDeadlineAfter(500, TimeUnit.MILLISECONDS).get(get(PROBE_KEY));
+                if (cluster.voter(slot).answersCommittedRead(get(PROBE_KEY))) {
                     return slot;
-                } catch (StatusRuntimeException unavailable) {
-                    switch (unavailable.getStatus().getCode()) {
-                        case UNAVAILABLE, DEADLINE_EXCEEDED -> { }
-                        default -> throw unavailable;
-                    }
                 }
             }
             TimeUnit.MILLISECONDS.sleep(25);
