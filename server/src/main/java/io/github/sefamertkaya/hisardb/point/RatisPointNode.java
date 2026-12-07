@@ -306,6 +306,11 @@ final class RatisPointNode implements AutoCloseable {
         stateMachine.install().orElseThrow().onStep(hook);
     }
 
+    /** Test hook for holding a reload until the state machine enters orderly shutdown. */
+    boolean orderlyCloseStarted() {
+        return stateMachine.orderlyCloseStarted();
+    }
+
     /** Test hook: observe the follower installation callbacks. */
     void observeInstall(RatisPointStateMachine.InstallObserver observer) {
         stateMachine.observeInstall(observer);

@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
@@ -164,14 +165,6 @@ class PointInstallRestartIT {
         int lagging = (leader + 1) % PointFaultCluster.VOTERS;
         int other = (leader + 2) % PointFaultCluster.VOTERS;
         var follower = cluster.nodes().get(lagging);
-        var reached = new CountDownLatch(1);
-        var release = new CountDownLatch(1);
-        follower.onInstallStep(at -> {
-            if (at == step) {
-                reached.countDown();
-                release.await(120, TimeUnit.SECONDS);
-            }
-        });
         write(cluster, leader, 1, 5);
         awaitApplied(follower, cluster.nodes().get(leader).logProgress().committed());
         isolated.set(lagging);
@@ -182,13 +175,35 @@ class PointInstallRestartIT {
         cluster.nodes().get(other).takeCheckpoint(30).orElseThrow();
         await(() -> lowestSegmentStart(cluster.voterRoot(leader)) > followerFlushed + 1,
                 "the leader purges past the isolated follower");
-        isolated.set(-1);
-        assertTrue(reached.await(90, TimeUnit.SECONDS), "the install reached " + step);
-        var root = cluster.voterRoot(lagging);
-        long base = InstallRecord.read(root).getFirst().index();
-        follower.close();
-        release.countDown();
-        return new Stopped(leader, lagging, other, root, cluster.peerId(lagging), base, lastRetainedIndex(root));
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        follower.onInstallStep(at -> {
+            if (at == step) {
+                reached.countDown();
+                release.await();
+            }
+        });
+        try {
+            isolated.set(-1);
+            assertTrue(reached.await(90, TimeUnit.SECONDS), "the install reached " + step);
+            var root = cluster.voterRoot(lagging);
+            long base = InstallRecord.read(root).getFirst().index();
+            var close = new FutureTask<Void>(() -> {
+                follower.close();
+                return null;
+            });
+            Thread.startVirtualThread(close);
+            if (step == FollowerInstall.Step.RELOADING) {
+                // Ratis joins its updater without interrupting it. Hold it at the cut until the node starts closing.
+                await(follower::orderlyCloseStarted, "the follower starts orderly close");
+                release.countDown();
+            }
+            // At PUBLISHED, orderly close interrupts the install worker before it can answer Ratis.
+            close.get(90, TimeUnit.SECONDS);
+            return new Stopped(leader, lagging, other, root, cluster.peerId(lagging), base, lastRetainedIndex(root));
+        } finally {
+            release.countDown();
+        }
     }
 
     private boolean allowed(RaftPeerId sender, RaftPeerId receiver) {

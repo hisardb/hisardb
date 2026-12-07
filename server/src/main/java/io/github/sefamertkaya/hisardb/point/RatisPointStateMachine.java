@@ -760,6 +760,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
         beginClose();
     }
 
+    synchronized boolean orderlyCloseStarted() {
+        return orderlyClose;
+    }
+
     synchronized void beginClose() {
         closing = true;
         notifyAll();
