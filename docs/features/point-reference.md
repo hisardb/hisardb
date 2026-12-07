@@ -523,3 +523,58 @@ M1-03a adds the wire contract of the single-group scan ([ADR 0004](../adr/0004-s
 Deliberate breakages each failed a test: comparing bounds as signed bytes, rejecting equal bounds, and leaving the store generation out of the MAC. The constant-time comparison of the MAC is not tested.
 
 On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with nine protocol, 124 server unit and 71 integration tests. The same tests passed on Linux x86-64 in [CI run 47844214833](https://github.com/sefamertkaya/hisardb/actions/runs/47844214833) for commit b8a1c59.
+
+## Scan views
+
+M1-03b adds the views that a scan reads, without serving them: the scan RPC still answers `UNIMPLEMENTED`, and pages and tokens come with M1-03c ([ADR 0004](../adr/0004-single-group-scan.md) decisions 2, 3 and 8).
+
+- **Acquisition.** `RatisPointNode.openScan` runs only on a ready leader. It reserves a pin in the process's `ScanRegistry` with a random 16-byte scan ID, the current term and the current store generation, then submits a `ScanMarker`. A full budget (64 pins per process) refuses the scan before anything is submitted. The view is returned only after a successful Ratis reply, and only if the marker's apply captured it, the node still leads, and the term and store generation are still the ones it was reserved for; otherwise the scan must restart. Any other outcome, including a timeout and a cancelled future, releases the reservation.
+- **Capture.** `RocksPointStore.apply` runs the capture after the marker's progress is persisted, under the store monitor. It pins a RocksDB snapshot only for a live reservation of this process whose term equals the marker entry's term and whose generation is the applying store's, and only when Ratis applies the entry as leader. Otherwise the reservation is released. A failed or null snapshot fails only the scan; it never reaches the error path that fences the store. Each opened store instance has a random generation ID, so a reservation from before a restart or an install reopen never captures on the new instance.
+- **Lifetime.** Every view has a 30-second lease from its reservation. Access does not renew it, and a sweeper thread ends expired views every second, so a view lives at most about 31 seconds. A view also ends when it is released, when its generation closes, when the registry closes with the node, and on every change of leadership: Ratis 3.2.1 reports a change of known leader through `notifyLeaderChanged` and every end of this node's leadership through `notifyNotLeader`.
+- **Native lifetime.** `PinnedSnapshots` owns every snapshot of a generation and every iterator over one. A released view whose snapshot is still borrowed is released when the borrower returns it. Closing a generation refuses new pins and borrows, waits for open iterators and releases every snapshot, and `RocksPointStore.close` does it before it closes the database. The state machine ends the views of a generation outside its monitor before it closes the store or swaps in a reopened one after an install; a store that never served (after a failed start or restore) has none. A reload that swaps in a store after a close has finished closes that replacement too. A close repeats the view release until the store it released is the current one. A replacement has never applied an entry, so it has no view, and closing it never waits for a borrower under the monitor.
+- **Lock order.** State-machine monitor, store monitor, registry monitor, pin monitor. A borrower reads without a lock.
+
+Evidence:
+
+- `ScanRegistryTest` (9 tests, with a controlled clock):
+  - A view holds exactly the state through its marker, while later writes stay invisible.
+  - Each refused capture pins nothing and returns its reservation at once: on a follower, for a marker of another term, on another generation, after a cancellation, in a replay by a new process and after the lease.
+  - A null or throwing snapshot source and a throwing capture fail only the scan. A failed persist fences the store and pins nothing.
+  - The budget refuses the next reservation, and every release returns budget and snapshot (RocksDB's `rocksdb.num-snapshots` back to 0).
+  - The lease is not renewed by access.
+  - A release while borrowed waits for the borrower.
+  - Closing a store waits for an open iterator, which still reads the pinned data, and releases every snapshot first.
+  - The state machine captures only as leader, ends every view on `notifyLeaderChanged` and `notifyNotLeader`, and closes outside its monitor: another caller got through while the close waited for an iterator.
+- `PointScanViewIT` (five tests, three voters):
+  - Only the leader pins: one snapshot on the leader, none and no reservation on the followers, and a follower's `openScan` fails as unavailable.
+  - 64 views fill the budget; the 65th is refused without a new committed entry.
+  - A cancelled acquisition released its reservation within 5 seconds, well inside the lease.
+  - An acquisition whose marker took 7 seconds to apply timed out after 5 and released its reservation at once; the marker then applied and pinned nothing.
+  - A cancellation after the capture and before delivery released the view within 5 seconds. A leader isolated after the capture and before delivery stepped down, released the view, and the acquisition failed as restart-required.
+  - Closing the leader with an open iterator waited for it outside the state-machine monitor, and the iterator still read the data.
+  - An isolated leader ended its view 0.4 seconds after the scan opened, through `notifyNotLeader`, while its iterator stayed borrowed. After the other voters purged past it and the partition healed, its install swap waited for that iterator in `RatisPointStateMachine.reinitialize` while the monitor stayed free. Then it released the old generation, installed and caught up on a new generation with no snapshots. With a failure injected before the reopen, the reload failed stop (fenced in this test), and the node close then waited for the borrowed iterator outside the monitor; the iterator still read the old generation.
+
+Deliberate breakages each failed a test:
+
+- Waiting for iterators under the state-machine monitor in `close`. With the failed reload this deadlocked: the run never finished and was stopped after 900 seconds; the JUnit timeout could not end it.
+- Dropping the release before the install swap.
+- Not releasing on `notifyNotLeader`, which left the isolated leader's view to the 30-second lease.
+- Not releasing on `notifyLeaderChanged`.
+- Not releasing a cancelled acquisition, both before and after the capture.
+- Capturing on a follower.
+- Capturing before the persist.
+- Ignoring the term or the generation in capture.
+
+The first version of the test let ignoring the term or the generation pass, because a later lease advance released the wrongly captured view; the test now checks each case at once. Closing the database without first releasing the snapshots was not run, because the expected failure is a native crash.
+
+An independent read-only review found no blocker. It asked for the timeout, cancel-after-capture, leadership-loss and failed-reload tests above, and found that a close overlapping a reload could swap in a store after the close had ended the old one's views. Ratis normally prevents that overlap, because it joins the updater before the node closes the state machine again. The close now repeats the view release until the store it ended is the current one, and a reload that swaps after a finished close closes its replacement; no test forces that overlap. A first fix made the reload throw instead of swapping once the node was closing. That deadlocked the existing `PointInstallRestartIT` case that closes a follower held before its reload, three runs out of three. The Ratis 3.2.1 updater answers an exception from `reinitialize` by closing the server itself (`StateMachineUpdater.run`), while the node's own close was waiting for that thread. The hold in that test also ran its full 120 seconds, so the close does not interrupt the updater; this is inferred from the test, not read from Ratis. The review also led to a release that throws now returning the budget and counting the failure instead of skipping the remaining views or stopping the sweeper, and to a capture that fails with a linkage error failing only its scan.
+
+Limits:
+
+- The release after a terminal initial page belongs to the page reader of M1-03c.
+- A timeout after the capture was not produced; it takes the same release path as the timeout and cancellation tested above.
+- RocksDB's snapshot count cannot be read after a database closes. On the close and install paths the evidence is the generation's own count of held snapshots (0) and an iterator that still read correctly while the close waited.
+- A replay after a real restart was modeled in the unit test by a new registry; no test restarts a node with a live view.
+- The wait for borrowers is not interruptible and has no deadline. It relies on borrowers copying at most one page.
+
+On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with nine protocol, 133 server unit and 76 integration tests.

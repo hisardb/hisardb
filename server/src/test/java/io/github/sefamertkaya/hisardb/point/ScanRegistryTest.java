@@ -1,0 +1,415 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import org.apache.ratis.proto.RaftProtos.LogEntryProto;
+import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
+import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeer;
+import org.apache.ratis.statemachine.TransactionContext;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.rocksdb.Snapshot;
+
+/** Reservations, capture and release of scan views on one store (ADR 0004 decisions 2, 3 and 8, M1-03b). */
+@Timeout(60)
+class ScanRegistryTest {
+    private static final ByteString INCARNATION = ByteString.copyFrom(new byte[16]);
+    private static final ScanQuery ALL = new ScanQuery(null, null, 10);
+    private static final long TERM = 3;
+    private static final RaftPeer VOTER = RaftPeer.newBuilder().setId("voter").setAddress("127.0.0.1:12345").build();
+    private static final RaftGroup GROUP = RaftGroup.valueOf(RaftGroupId.randomId(), VOTER);
+
+    @TempDir
+    Path directory;
+
+    private final AtomicLong now = new AtomicLong();
+
+    @Test
+    void aCaptureOnTheLeaderPinsExactlyTheStateThroughItsMarker() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var registry = registry(4);
+            put(store, 2, "a", "1");
+            var scanId = registry.reserve(ALL, TERM, store.generation());
+            assertEquals(1, registry.size(), "the reservation charges the budget before anything is submitted");
+            assertEquals(0, store.liveSnapshots(), "a reservation pins nothing");
+
+            store.apply(TERM, 3, new PointCommand.ScanMarker(scanId), capture(registry, store, true));
+            put(store, 4, "a", "2");
+            put(store, 5, "b", "1");
+
+            var view = registry.captured(scanId).orElseThrow();
+            assertEquals(TERM, view.term());
+            assertEquals(store.generation(), view.generation());
+            assertEquals(1, store.liveSnapshots());
+            assertEquals(List.of("a=1"), rows(registry, scanId), "later writes are invisible to the view");
+            assertEquals(List.of("a=1"), rows(registry, scanId), "a second page reads the same view");
+
+            registry.release(scanId);
+            registry.release(scanId);
+            assertEquals(0, store.liveSnapshots());
+            assertEquals(0, registry.size(), "the release returns the budget");
+            assertTrue(registry.captured(scanId).isEmpty());
+            assertThrows(IOException.class, () -> registry.borrow(scanId));
+        }
+    }
+
+    @Test
+    void aMarkerAppliedWhereNoLiveMatchingReservationExistsPinsNothingAndKeepsTheStoreHealthy() throws Exception {
+        try (var store = bootstrapped("points"); var other = bootstrapped("other")) {
+            var registry = registry(8);
+            long index = 2;
+            // A follower applies the marker of another process: no reservation here.
+            store.apply(TERM, index++, new PointCommand.ScanMarker(id(1)), capture(registry, store, true));
+
+            var follower = registry.reserve(ALL, TERM, store.generation());
+            store.apply(TERM, index++, new PointCommand.ScanMarker(follower), capture(registry, store, false));
+            assertNothingPinned(store, registry, follower, "on a follower");
+
+            var otherTerm = registry.reserve(ALL, TERM - 1, store.generation());
+            store.apply(TERM, index++, new PointCommand.ScanMarker(otherTerm), capture(registry, store, true));
+            assertNothingPinned(store, registry, otherTerm, "for a marker entry of another term");
+
+            // A replay on a new generation after an install: the reservation names the old one.
+            var otherGeneration = registry.reserve(ALL, TERM, other.generation());
+            store.apply(TERM, index++, new PointCommand.ScanMarker(otherGeneration), capture(registry, store, true));
+            assertNothingPinned(store, registry, otherGeneration, "on another generation");
+
+            var cancelled = registry.reserve(ALL, TERM, store.generation());
+            registry.release(cancelled);
+            store.apply(TERM, index++, new PointCommand.ScanMarker(cancelled), capture(registry, store, true));
+            assertNothingPinned(store, registry, cancelled, "after a cancellation");
+
+            // A restart: a new process has a new, empty registry.
+            var restarted = registry(8);
+            var replayed = registry.reserve(ALL, TERM, store.generation());
+            store.apply(TERM, index++, new PointCommand.ScanMarker(replayed), capture(restarted, store, true));
+            assertNothingPinned(store, registry, replayed, "in a replay by a restarted process");
+            assertEquals(0, restarted.size());
+            registry.release(replayed);
+
+            var expired = registry.reserve(ALL, TERM, store.generation());
+            now.addAndGet(ScanRegistry.LEASE.toNanos());
+            store.apply(TERM, index++, new PointCommand.ScanMarker(expired), capture(registry, store, true));
+            assertNothingPinned(store, registry, expired, "after the lease ran out");
+
+            assertEquals(0, registry.size(), "every refused capture returned its reservation");
+            store.ensureHealthy();
+            put(store, index, "a", "1");
+        }
+    }
+
+    @Test
+    void aFailedOrNullSnapshotFailsOnlyTheScan() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var registry = registry(4);
+            var nulls = new PinnedSnapshots(null, null, source(() -> null));
+            var scanId = registry.reserve(ALL, TERM, store.generation());
+            assertFalse(registry.capture(scanId, TERM, true, store.generation(), nulls));
+            assertEquals(0, registry.size(), "a null snapshot releases the reservation");
+            assertEquals(0, nulls.pinned());
+
+            var throwing = new PinnedSnapshots(null, null, source(() -> {
+                throw new IllegalStateException("Injected snapshot failure");
+            }));
+            var second = registry.reserve(ALL, TERM, store.generation());
+            assertFalse(registry.capture(second, TERM, true, store.generation(), throwing));
+            assertEquals(0, registry.size());
+
+            var third = registry.reserve(ALL, TERM, store.generation());
+            store.apply(TERM, 2, new PointCommand.ScanMarker(third), (term, marker) -> {
+                throw new IllegalStateException("Injected capture failure");
+            });
+            store.ensureHealthy();
+            put(store, 3, "a", "1");
+            assertEquals(0, store.liveSnapshots());
+        }
+    }
+
+    @Test
+    void aMarkerWhoseProgressIsNotDurableCapturesNothing() throws Exception {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION, (term, index, command) -> {
+            if (command instanceof PointCommand.ScanMarker) {
+                throw new IOException("Injected sync failure");
+            }
+        });
+        try (store) {
+            store.advance(1, 0);
+            store.apply(1, 1, new PointCommand.Bootstrap(INCARNATION, 100));
+            var registry = registry(4);
+            var scanId = registry.reserve(ALL, TERM, store.generation());
+            assertThrows(IOException.class,
+                    () -> store.apply(TERM, 2, new PointCommand.ScanMarker(scanId), capture(registry, store, true)));
+            assertThrows(IOException.class, store::ensureHealthy, "a failed persist fences the store");
+            assertEquals(0, store.liveSnapshots(), "and leaves no pin");
+            assertTrue(registry.captured(scanId).isEmpty());
+        }
+    }
+
+    @Test
+    void theBudgetRefusesBeforeSubmissionAndEveryReleaseReturnsIt() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var registry = registry(3);
+            var ids = new ArrayList<ByteString>();
+            for (int i = 0; i < 3; i++) {
+                ids.add(registry.reserve(ALL, TERM, store.generation()));
+            }
+            assertEquals(3, ids.stream().distinct().count(), "random scan IDs");
+            assertThrows(ScanRegistry.CapacityExhausted.class, () -> registry.reserve(ALL, TERM, store.generation()));
+            registry.release(ids.get(0));
+            ids.set(0, registry.reserve(ALL, TERM, store.generation()));
+            for (int i = 0; i < 3; i++) {
+                store.apply(TERM, 2 + i, new PointCommand.ScanMarker(ids.get(i)), capture(registry, store, true));
+            }
+            assertEquals(3, store.liveSnapshots());
+            assertEquals(3, registry.releaseGeneration(store.generation()));
+            assertEquals(0, store.liveSnapshots());
+            assertEquals(0, registry.size());
+        }
+    }
+
+    @Test
+    void aLeaseRunsFromTheReservationIsNotRenewedByAccessAndTheSweepEndsIt() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var registry = registry(4);
+            var scanId = registry.reserve(ALL, TERM, store.generation());
+            store.apply(TERM, 2, new PointCommand.ScanMarker(scanId), capture(registry, store, true));
+            now.addAndGet(ScanRegistry.LEASE.toNanos() - 1);
+            assertEquals(List.of(), rows(registry, scanId));
+            assertEquals(0, registry.expire());
+            assertEquals(1, store.liveSnapshots());
+            now.addAndGet(1);
+            assertEquals(1, registry.expire(), "the access before did not renew the lease");
+            assertEquals(0, store.liveSnapshots());
+            assertThrows(IOException.class, () -> registry.borrow(scanId));
+
+            var second = registry.reserve(ALL, TERM, store.generation());
+            store.apply(TERM, 3, new PointCommand.ScanMarker(second), capture(registry, store, true));
+            now.addAndGet(ScanRegistry.LEASE.toNanos());
+            assertThrows(IOException.class, () -> registry.borrow(second), "an access past the lease also ends it");
+            assertEquals(0, store.liveSnapshots());
+            assertEquals(0, registry.size());
+        }
+    }
+
+    @Test
+    void aReleaseWhileBorrowedWaitsForTheBorrowerAndAClosedRegistryRefusesScans() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var registry = registry(4);
+            put(store, 2, "a", "1");
+            var scanId = registry.reserve(ALL, TERM, store.generation());
+            store.apply(TERM, 3, new PointCommand.ScanMarker(scanId), capture(registry, store, true));
+            try (var borrow = registry.borrow(scanId)) {
+                var iterator = borrow.values();
+                registry.close();
+                assertEquals(0, registry.size(), "close releases every view");
+                assertEquals(1, store.liveSnapshots(), "the borrowed snapshot stays until it is returned");
+                iterator.seekToFirst();
+                assertEquals("a", new String(iterator.key()));
+            }
+            assertEquals(0, store.liveSnapshots());
+            assertInstanceOf(RatisPointNode.UnavailableException.class,
+                    assertThrows(IOException.class, () -> registry.reserve(ALL, TERM, store.generation())));
+        }
+    }
+
+    @Test
+    void closingAStoreWaitsForAnOpenIteratorAndReleasesEverySnapshotFirst() throws Exception {
+        var store = bootstrapped("points");
+        var registry = registry(4);
+        put(store, 2, "a", "1");
+        var kept = registry.reserve(ALL, TERM, store.generation());
+        store.apply(TERM, 3, new PointCommand.ScanMarker(kept), capture(registry, store, true));
+        var borrowed = registry.reserve(ALL, TERM, store.generation());
+        store.apply(TERM, 4, new PointCommand.ScanMarker(borrowed), capture(registry, store, true));
+        put(store, 5, "a", "2");
+        assertEquals(2, store.liveSnapshots());
+
+        var borrow = registry.borrow(borrowed);
+        var iterator = borrow.values();
+        var closing = CompletableFuture.runAsync(store::close);
+        await(() -> store.pins().isClosed(), "the close refuses new pins");
+        Thread.sleep(200);
+        assertFalse(closing.isDone(), "the close waits for the open iterator");
+        assertThrows(IOException.class, () -> registry.borrow(kept), "and lends nothing more");
+        // The database is still open: the iterator reads the pinned state.
+        iterator.seekToFirst();
+        assertEquals("1", new String(iterator.value()));
+        borrow.close();
+        closing.get(10, TimeUnit.SECONDS);
+        assertEquals(0, store.pins().pinned(), "every snapshot was released before the database closed");
+
+        var late = registry.reserve(ALL, TERM, store.generation());
+        assertFalse(registry.capture(late, TERM, true, store.generation(), store.pins()),
+                "a late marker cannot pin a closed generation");
+        registry.release(kept);
+        registry.release(borrowed);
+        assertEquals(0, registry.size());
+    }
+
+    @Test
+    void aMachineClosesItsViewsOutsideItsMonitorAndCapturesOnlyAsLeader() throws Exception {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var registry = registry(4);
+        var machine = new RatisPointStateMachine(store, GROUP, INCARNATION);
+        machine.useScans(registry);
+        machine.notifyTermIndexUpdated(1, 0);
+        machine.applyTransaction(transaction(machine, 1, 1, new PointCommand.Bootstrap(INCARNATION, 100),
+                RaftPeerRole.FOLLOWER)).join();
+
+        var asFollower = registry.reserve(ALL, TERM, machine.storeGeneration());
+        machine.applyTransaction(transaction(machine, TERM, 2, new PointCommand.ScanMarker(asFollower),
+                RaftPeerRole.FOLLOWER)).join();
+        assertTrue(registry.captured(asFollower).isEmpty(), "a follower's apply captures nothing");
+        var asLeader = registry.reserve(ALL, TERM, machine.storeGeneration());
+        machine.applyTransaction(transaction(machine, TERM, 3, new PointCommand.ScanMarker(asLeader),
+                RaftPeerRole.LEADER)).join();
+        assertTrue(registry.captured(asLeader).isPresent());
+        assertEquals(1, machine.liveSnapshots());
+
+        machine.notifyLeaderChanged(null, null);
+        assertEquals(0, registry.size(), "a leadership change ends every view");
+        assertEquals(0, machine.liveSnapshots());
+
+        var steppedDown = registry.reserve(ALL, TERM, machine.storeGeneration());
+        machine.applyTransaction(transaction(machine, TERM, 4, new PointCommand.ScanMarker(steppedDown),
+                RaftPeerRole.LEADER)).join();
+        assertEquals(1, machine.liveSnapshots());
+        machine.notifyNotLeader(List.of());
+        assertEquals(0, registry.size(), "stepping down within the term ends every view");
+        assertEquals(0, machine.liveSnapshots());
+
+        var borrowedId = registry.reserve(ALL, TERM, machine.storeGeneration());
+        machine.applyTransaction(transaction(machine, TERM, 5, new PointCommand.ScanMarker(borrowedId),
+                RaftPeerRole.LEADER)).join();
+        var borrow = registry.borrow(borrowedId);
+        borrow.values().seekToFirst();
+        var closing = CompletableFuture.runAsync(() -> {
+            try {
+                machine.close();
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        });
+        await(() -> store.pins().isClosed(), "the machine's close reaches the views");
+        Thread.sleep(200);
+        assertFalse(closing.isDone(), "the close waits for the open iterator");
+        // The monitor is free while the close waits: another caller is answered at once.
+        var probe = CompletableFuture.supplyAsync(() -> {
+            try {
+                machine.checkActive();
+                return "active";
+            } catch (IOException e) {
+                return e.getMessage();
+            }
+        });
+        assertEquals("The point node is closing", probe.get(5, TimeUnit.SECONDS));
+        assertEquals(0, registry.size(), "the views of the closing generation are released");
+        borrow.close();
+        closing.get(10, TimeUnit.SECONDS);
+        assertEquals(0, store.pins().pinned());
+    }
+
+    private static void assertNothingPinned(RocksPointStore store, ScanRegistry registry, ByteString scanId,
+            String path) throws IOException {
+        assertEquals(0, store.liveSnapshots(), "no snapshot " + path);
+        assertTrue(registry.captured(scanId).isEmpty(), "no view " + path);
+    }
+
+    private RocksPointStore bootstrapped(String name) throws IOException {
+        var store = RocksPointStore.create(directory.resolve(name), INCARNATION);
+        store.advance(1, 0);
+        store.apply(1, 1, new PointCommand.Bootstrap(INCARNATION, 100));
+        return store;
+    }
+
+    private ScanRegistry registry(int pins) {
+        return new ScanRegistry(now::get, pins, ScanRegistry.LEASE);
+    }
+
+    private static RocksPointStore.AfterMarker capture(ScanRegistry registry, RocksPointStore store, boolean leader) {
+        return (term, marker) -> registry.capture(marker.scanId(), term, leader, store.generation(), store.pins());
+    }
+
+    private static void put(RocksPointStore store, long index, String key, String value) throws IOException {
+        var mutationId = ByteString.copyFrom(java.nio.ByteBuffer.allocate(16).putLong(100L << 16 | 0x7000L)
+                .putLong(Long.MIN_VALUE | index).array());
+        assertEquals(PointResult.Ack.OK, store.apply(TERM, index, new PointCommand.Put(ByteString.copyFromUtf8(key),
+                ByteString.copyFromUtf8(value), INCARNATION, mutationId, 100)));
+    }
+
+    private static List<String> rows(ScanRegistry registry, ByteString scanId) throws IOException {
+        var rows = new ArrayList<String>();
+        try (var borrow = registry.borrow(scanId)) {
+            var iterator = borrow.values();
+            for (iterator.seekToFirst(); iterator.isValid(); iterator.next()) {
+                rows.add(new String(iterator.key()) + "=" + new String(iterator.value()));
+            }
+            try {
+                iterator.status();
+            } catch (org.rocksdb.RocksDBException e) {
+                throw new IOException(e);
+            }
+        }
+        return rows;
+    }
+
+    private static ByteString id(int value) {
+        return ByteString.copyFrom(java.nio.ByteBuffer.allocate(16).putInt(12, value).array());
+    }
+
+    private static PinnedSnapshots.Source source(java.util.function.Supplier<Snapshot> take) {
+        return new PinnedSnapshots.Source() {
+            @Override
+            public Snapshot take() {
+                return take.get();
+            }
+
+            @Override
+            public void release(Snapshot snapshot) {
+                throw new AssertionError("nothing was taken");
+            }
+        };
+    }
+
+    private static TransactionContext transaction(RatisPointStateMachine machine, long term, long index,
+            PointCommand command, RaftPeerRole role) {
+        var data = org.apache.ratis.thirdparty.com.google.protobuf.ByteString.copyFrom(
+                PointCommandCodec.encode(command).asReadOnlyByteBuffer());
+        var entry = LogEntryProto.newBuilder().setTerm(term).setIndex(index)
+                .setStateMachineLogEntry(StateMachineLogEntryProto.newBuilder().setLogData(data)).build();
+        return TransactionContext.newBuilder().setStateMachine(machine).setServerRole(role).setLogEntry(entry).build();
+    }
+
+    @FunctionalInterface
+    private interface Condition {
+        boolean test() throws Exception;
+    }
+
+    private static void await(Condition condition, String description) throws Exception {
+        long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (System.nanoTime() < until) {
+            if (condition.test()) {
+                return;
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("Timed out waiting: " + description);
+    }
+}

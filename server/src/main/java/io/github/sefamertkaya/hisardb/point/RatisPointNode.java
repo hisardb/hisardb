@@ -78,15 +78,17 @@ final class RatisPointNode implements AutoCloseable {
     private final ClientId clientId = ClientId.randomId();
     private final RatisPointStateMachine stateMachine;
     private final VoterGenesis voterOwner;
+    private final ScanRegistry scans;
     private boolean closed;
 
     private RatisPointNode(RaftServer server, RaftGroupId groupId, ByteString incarnation,
-            RatisPointStateMachine stateMachine, VoterGenesis voterOwner) {
+            RatisPointStateMachine stateMachine, VoterGenesis voterOwner, ScanRegistry scans) {
         this.server = server;
         this.groupId = groupId;
         this.incarnation = incarnation;
         this.stateMachine = stateMachine;
         this.voterOwner = voterOwner;
+        this.scans = scans;
     }
 
     static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation)
@@ -175,6 +177,7 @@ final class RatisPointNode implements AutoCloseable {
         CheckpointPublisher publisher = null;
         CheckpointTransferService transfer = null;
         LocalCheckpoints checkpoints = null;
+        ScanRegistry scans = null;
         try {
             Path log = directory.resolve("raft");
             Path checkpointRoot = directory.resolve("checkpoints");
@@ -227,6 +230,8 @@ final class RatisPointNode implements AutoCloseable {
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, false);
             machine.useFailStop(failStop(raftProperties));
             machine.useCheckpointBackoff(checkpointBackoff(raftProperties));
+            scans = new ScanRegistry();
+            machine.useScans(scans);
             var record = recovering ? InstallRecord.read(directory) : List.<PointRecoveryWitness.Position>of();
             for (var position : record) {
                 machine.keepInstallRecordUntilBeyond(position.index(), directory);
@@ -262,10 +267,12 @@ final class RatisPointNode implements AutoCloseable {
                     .build();
             started.start();
             started.getDivision(group.getGroupId());
-            var node = new RatisPointNode(started, group.getGroupId(), incarnation, machine, owner);
+            scans.startSweeper();
+            var node = new RatisPointNode(started, group.getGroupId(), incarnation, machine, owner, scans);
             node.transferService = transfer;
             return node;
         } catch (IOException | RuntimeException | Error failure) {
+            closeAfterFailure(scans, failure);
             closeAfterFailure(started, failure);
             closeAfterFailure(checkpoints, failure);
             closeAfterFailure(checkpoints == null ? publisher : null, failure);
@@ -397,6 +404,82 @@ final class RatisPointNode implements AutoCloseable {
         stateMachine.replyWhileReady(reply);
     }
 
+    /**
+     * Acquires a scan view (ADR 0004 decisions 2 to 5): reserves a pin, submits a fresh marker and returns the view
+     * only after a successful Ratis reply, if the marker's apply captured it in the term and on the store generation
+     * that are still current. Every other outcome, including cancelling the returned future, releases the
+     * reservation. A full budget fails with {@link ScanRegistry.CapacityExhausted} before anything is submitted. No
+     * view is lost or kept without an owner: the caller must release one it no longer needs, and its lease ends it
+     * anyway.
+     */
+    CompletableFuture<ScanRegistry.Captured> openScan(ScanQuery query) {
+        ByteString scanId;
+        long term;
+        try {
+            stateMachine.ensureReady();
+            var info = server.getDivision(groupId).getInfo();
+            term = info.getCurrentTerm();
+            if (!info.isLeader() || info.getCurrentTerm() != term) {
+                throw new UnavailableException("The local node is not the leader");
+            }
+            scanId = scans.reserve(query, term, stateMachine.storeGeneration());
+        } catch (IOException | RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+        var result = new CompletableFuture<ScanRegistry.Captured>();
+        // A cancelled or failed acquisition gives the reservation back, whatever state the marker reached.
+        result.whenComplete((view, failure) -> {
+            if (failure != null) {
+                scans.release(scanId);
+            }
+        });
+        submit(new PointCommand.ScanMarker(scanId)).whenComplete((applied, failure) -> {
+            if (failure != null) {
+                result.completeExceptionally(failure instanceof CompletionException c && c.getCause() != null
+                        ? c.getCause() : failure);
+                return;
+            }
+            try {
+                beforeScanDelivery.run();
+                var view = scans.captured(scanId).orElseThrow(() -> new ScanRestartRequired(
+                        "The scan marker applied without capturing a view on this leader"));
+                var info = server.getDivision(groupId).getInfo();
+                if (!view.generation().equals(stateMachine.storeGeneration()) || !info.isLeader()
+                        || info.getCurrentTerm() != view.term()) {
+                    throw new ScanRestartRequired("The term or store generation changed during the scan acquisition");
+                }
+                if (!result.complete(view)) {
+                    scans.release(scanId);
+                }
+            } catch (IOException | RuntimeException rejected) {
+                result.completeExceptionally(rejected);
+            }
+        });
+        return result;
+    }
+
+    private volatile Runnable beforeScanDelivery = () -> {};
+
+    /** Test seam: runs after a scan marker's successful reply, before the view is checked and delivered. */
+    void beforeScanDelivery(Runnable hook) {
+        this.beforeScanDelivery = Objects.requireNonNull(hook, "hook");
+    }
+
+    /** The scan views of this process. Package-private for the page reader and tests. */
+    ScanRegistry scans() {
+        return scans;
+    }
+
+    /** The generation of the store that applies now. */
+    ByteString storeGeneration() {
+        return stateMachine.storeGeneration();
+    }
+
+    /** RocksDB's count of the snapshots the current store generation holds. */
+    long liveSnapshots() throws IOException {
+        return stateMachine.liveSnapshots();
+    }
+
     CompletableFuture<PointResult> submit(PointCommand command) {
         try {
             stateMachine.checkAdmission(command);
@@ -453,6 +536,8 @@ final class RatisPointNode implements AutoCloseable {
         }
         closed = true;
         stateMachine.beginOrderlyClose();
+        // Views end before Ratis closes the state machine, which then waits for any open iterator outside its monitor.
+        scans.close();
         try (voterOwner; stateMachine; server) {
             // Drain Ratis callbacks and close the point store before releasing directory ownership.
         }
@@ -564,6 +649,13 @@ final class RatisPointNode implements AutoCloseable {
             } catch (Exception cleanupFailure) {
                 failure.addSuppressed(cleanupFailure);
             }
+        }
+    }
+
+    /** The scan must start again: its view is gone or was never captured (reason SCAN_RESTART_REQUIRED). */
+    static final class ScanRestartRequired extends IOException {
+        ScanRestartRequired(String message) {
+            super(message);
         }
     }
 

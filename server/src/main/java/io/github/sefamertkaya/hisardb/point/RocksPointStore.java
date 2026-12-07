@@ -50,6 +50,8 @@ final class RocksPointStore implements AutoCloseable {
     private final ColumnFamilyHandle expiry;
     private final WriteOptions writes;
     private final BeforeWrite beforeWrite;
+    private final ByteString generation;
+    private final PinnedSnapshots pins;
     private State state = new State(-1, -1, UNINITIALIZED_WATERMARK, 0);
     private CheckpointManifest.Identity checkpointIdentity;
     private byte[] pendingCheckpointBinding;
@@ -65,6 +67,15 @@ final class RocksPointStore implements AutoCloseable {
         void beforeWrite(long term, long index, PointCommand command) throws IOException;
     }
 
+    /**
+     * Runs after a scan marker's progress is persisted, still under the store monitor, so a snapshot taken here holds
+     * exactly the committed state through the marker. It must not throw: a failed capture fails only its scan.
+     */
+    @FunctionalInterface
+    interface AfterMarker {
+        void applied(long term, PointCommand.ScanMarker marker);
+    }
+
     private RocksPointStore(Path directory, ByteString incarnation, int outcomeBudget, RocksDB db,
             List<ColumnFamilyHandle> families, BeforeWrite beforeWrite) {
         this.directory = directory;
@@ -78,6 +89,41 @@ final class RocksPointStore implements AutoCloseable {
         outcomes = families.get(2);
         expiry = families.get(3);
         writes = new WriteOptions().setSync(true).setDisableWAL(false);
+        byte[] id = new byte[ID_BYTES];
+        new java.security.SecureRandom().nextBytes(id);
+        generation = ByteString.copyFrom(id);
+        pins = new PinnedSnapshots(db, values);
+    }
+
+    /** A random identifier of this opened instance: new after every restart and every install reopen. */
+    ByteString generation() {
+        return generation;
+    }
+
+    /** The snapshots that scan views pin on this generation. */
+    PinnedSnapshots pins() {
+        return pins;
+    }
+
+    /**
+     * Ends every scan view of this generation: refuses new pins, waits for open iterators and releases every
+     * snapshot. Callers run it before they take the state-machine monitor to close or replace the store; {@link #close()}
+     * runs it again as a backstop.
+     */
+    void closeViews() {
+        pins.close();
+    }
+
+    /** RocksDB's own count of the snapshots it holds for this generation. */
+    synchronized long liveSnapshots() throws IOException {
+        if (closed) {
+            throw new IOException("Point store is closed");
+        }
+        try {
+            return db.getLongProperty("rocksdb.num-snapshots");
+        } catch (RocksDBException e) {
+            throw new IOException("Could not read the snapshot count", e);
+        }
     }
 
     /** Creates a new, exclusively owned directory for a verified fresh genesis. */
@@ -361,6 +407,24 @@ final class RocksPointStore implements AutoCloseable {
     }
 
     synchronized PointResult apply(long term, long index, PointCommand command) throws IOException {
+        return apply(term, index, command, null);
+    }
+
+    /** Applies a committed command. For a scan marker, {@code afterMarker} runs once the progress is durable. */
+    synchronized PointResult apply(long term, long index, PointCommand command, AfterMarker afterMarker)
+            throws IOException {
+        PointResult result = applyDurably(term, index, command);
+        if (afterMarker != null && command instanceof PointCommand.ScanMarker marker) {
+            try {
+                afterMarker.applied(term, marker);
+            } catch (RuntimeException | LinkageError captureFailure) {
+                // Only the scan fails. The marker is applied and durable, so the store stays healthy.
+            }
+        }
+        return result;
+    }
+
+    private PointResult applyDurably(long term, long index, PointCommand command) throws IOException {
         ensureNext(term, index);
         try (var batch = new WriteBatch()) {
             var application = switch (command) {
@@ -374,7 +438,7 @@ final class RocksPointStore implements AutoCloseable {
                     yield new Applied(result, state.watermark(), state.outcomeCount());
                 }
                 case PointCommand.ScanMarker ignored -> {
-                    // Advances the applied position only. The reserving process captures its view in M1-03b.
+                    // Advances the applied position only. The reserving process captures its view afterwards.
                     requireBootstrap();
                     yield new Applied(PointResult.Ack.OK, state.watermark(), state.outcomeCount());
                 }
@@ -564,6 +628,10 @@ final class RocksPointStore implements AutoCloseable {
     @Override
     public synchronized void close() {
         if (!closed) {
+            // Before the database: RocksDB.close frees it even under open snapshots and iterators. The state machine
+            // has already ended this generation's views outside its monitor (closeViews), so this backstop finds no
+            // borrower to wait for on those paths.
+            pins.close();
             closed = true;
             writes.close();
             families.forEach(ColumnFamilyHandle::close);

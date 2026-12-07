@@ -55,6 +55,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile FailStop failStopAction = FailStop.FENCE;
     /** How many times Ratis has started a reload, which is when it consumed an install answer. */
     private long reloadsStarted;
+    private volatile ScanRegistry scans;
 
     RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation) {
         this(store, group, incarnation, index -> {}, -1);
@@ -278,7 +279,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
             }
             ensureActive();
             PointCommand command = decodeCommand(entry);
-            PointResult result = store.apply(entry.getTerm(), entry.getIndex(), command);
+            var applying = store;
+            var registry = scans;
+            boolean leader = transaction.getServerRole() == org.apache.ratis.proto.RaftProtos.RaftPeerRole.LEADER;
+            // Capture runs inside the store's apply, after the marker's progress is durable (ADR 0004 decision 3).
+            PointResult result = applying.apply(entry.getTerm(), entry.getIndex(), command, registry == null ? null
+                    : (term, marker) -> registry.capture(marker.scanId(), term, leader, applying.generation(),
+                            applying.pins()));
             updateLastAppliedTermIndex(entry.getTerm(), entry.getIndex());
             retireInstallRecord(entry.getIndex());
             if (command instanceof PointCommand.Bootstrap && result == PointResult.Ack.OK) {
@@ -324,6 +331,49 @@ final class RatisPointStateMachine extends BaseStateMachine {
     @Override
     public synchronized void notifyLogFailed(Throwable cause, LogEntryProto entry) {
         fence("Persistent Raft log failed", cause);
+    }
+
+    /**
+     * Ratis 3.2.1 calls this whenever the leader it knows changes, including to none when an election starts. A view
+     * is bound to the term of its marker, so every view of this process ends.
+     */
+    @Override
+    public void notifyLeaderChanged(org.apache.ratis.protocol.RaftGroupMemberId member,
+            org.apache.ratis.protocol.RaftPeerId newLeader) {
+        endAllViews();
+    }
+
+    /**
+     * Ratis 3.2.1 calls this from {@code LeaderStateImpl.stop} whenever this node stops leading. That includes a leader
+     * that loses its majority and steps down within its term, which does not change the leader it knows and so does
+     * not call {@link #notifyLeaderChanged}.
+     */
+    @Override
+    public void notifyNotLeader(java.util.Collection<TransactionContext> pending) throws IOException {
+        endAllViews();
+        super.notifyNotLeader(pending);
+    }
+
+    private void endAllViews() {
+        var registry = scans;
+        if (registry != null) {
+            registry.releaseAll();
+        }
+    }
+
+    /** Lets this process capture scan views when it applies its own markers as leader. */
+    void useScans(ScanRegistry registry) {
+        this.scans = java.util.Objects.requireNonNull(registry, "registry");
+    }
+
+    /** The generation of the store that applies now. */
+    com.google.protobuf.ByteString storeGeneration() {
+        return store.generation();
+    }
+
+    /** RocksDB's count of the snapshots the current store holds. */
+    long liveSnapshots() throws IOException {
+        return store.liveSnapshots();
     }
 
     @Override
@@ -618,6 +668,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 throw new IOException("Interrupted before the reload", interrupted);
             }
             replacement = attempt.reopen(base);
+            // End the old generation's views outside the monitor: the wait for open iterators must not block under
+            // it. No marker applies to the old store any more while the install is pending.
+            endViews(store);
             synchronized (this) {
                 if (failure != null) {
                     throw failure;
@@ -639,6 +692,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 } catch (RuntimeException closeFailure) {
                     // The replacement is already serving. The old generation is only evidence on disk.
                     attempt.recordFailure(closeFailure);
+                }
+                if (closed) {
+                    // A close finished while this reload ran: it closed the store it saw, so close the replacement
+                    // too. Ratis 3.2.1 waits for this thread without interrupting it, and an exception here would
+                    // make the updater close the server again from inside that wait. The replacement has never
+                    // applied an entry, so it has no view and the close does not wait for a borrower.
+                    replacement.close();
                 }
             }
         } catch (IOException | RuntimeException | Error failure) {
@@ -709,9 +769,33 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
+    /**
+     * Closes the store. Its views end first, outside the monitor, so that waiting for open iterators never blocks
+     * under it (ADR 0004 decision 8). A store swapped in meanwhile still ends its views inside its own close.
+     */
     @Override
-    public synchronized void close() throws IOException {
+    public void close() throws IOException {
         beginClose();
+        RocksPointStore ended;
+        do {
+            ended = store;
+            endViews(ended);
+            // A reload that swapped in a new store before it saw the close: end that one's views too.
+        } while (ended != store);
+        closeLocked();
+    }
+
+
+
+    private void endViews(RocksPointStore generation) {
+        var registry = scans;
+        if (registry != null) {
+            registry.releaseGeneration(generation.generation());
+        }
+        generation.closeViews();
+    }
+
+    private synchronized void closeLocked() throws IOException {
         if (!closed) {
             closed = true;
             try {
