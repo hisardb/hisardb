@@ -199,9 +199,21 @@ final class CheckpointStage {
     }
 
     private static List<FileEntry> inventory(Path data, long maxBytes) throws IOException {
-        var files = new ArrayList<FileEntry>();
+        List<String> sorted = names(data).stream().sorted(Comparator.naturalOrder()).toList();
+        // Check the limits from the sizes alone first, so an oversized checkpoint fails before any file is hashed.
         long total = 0;
-        for (String name : names(data).stream().sorted(Comparator.naturalOrder()).toList()) {
+        int count = 0;
+        for (String name : sorted) {
+            Path file = data.resolve(name);
+            requireRegular(file);
+            total += Files.size(file);
+            if (total > maxBytes || count++ == CheckpointManifest.MAX_FILES) {
+                throw new IOException("Checkpoint exceeds its file or size limit");
+            }
+        }
+        var files = new ArrayList<FileEntry>();
+        total = 0;
+        for (String name : sorted) {
             Path file = data.resolve(name);
             requireRegular(file);
             long length = Files.size(file);

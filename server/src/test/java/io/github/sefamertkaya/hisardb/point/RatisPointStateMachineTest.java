@@ -159,6 +159,119 @@ final class RatisPointStateMachineTest {
     }
 
     @Test
+    void failedAutomaticCheckpointsAreSpacedOutAndASuccessResetsTheSpacing() throws IOException {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var failures = new java.util.concurrent.atomic.AtomicInteger(2);
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION, cut -> {
+            if (cut == CheckpointPublisher.Cut.MANIFEST_CHECKED) {
+                attempts.incrementAndGet();
+                if (failures.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                    throw new IOException("Injected checkpoint failure");
+                }
+            }
+        });
+        var now = new java.util.concurrent.atomic.AtomicLong();
+        var backoff = new CheckpointBackoff(java.time.Duration.ofSeconds(1), java.time.Duration.ofSeconds(3), now::get);
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            machine.useCheckpointBackoff(backoff);
+            machine.notifyTermIndexUpdated(1, 0);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+
+            assertThrows(IOException.class, machine::takeSnapshot);
+            assertEquals(1, attempts.get());
+            assertEquals(-1, machine.takeSnapshot(), "within the backoff Ratis gets no snapshot");
+            now.addAndGet(999_999_999);
+            assertEquals(-1, machine.takeSnapshot());
+            assertEquals(1, attempts.get(), "no attempt ran within the backoff");
+
+            now.addAndGet(1);
+            assertThrows(IOException.class, machine::takeSnapshot);
+            assertEquals(2, attempts.get());
+            assertEquals(java.time.Duration.ofSeconds(2), backoff.delay(), "the spacing doubles");
+            now.addAndGet(1_000_000_000);
+            assertEquals(-1, machine.takeSnapshot());
+            now.addAndGet(1_000_000_000);
+            assertEquals(1, machine.takeSnapshot());
+            assertEquals(3, attempts.get());
+            assertEquals(java.time.Duration.ZERO, backoff.delay(), "a success resets the spacing");
+            assertEquals(1, machine.getLatestSnapshot().getIndex());
+        }
+    }
+
+    @Test
+    void aRequestedCheckpointTriesWithinTheBackoff() throws IOException {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var failures = new java.util.concurrent.atomic.AtomicInteger(2);
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION, cut -> {
+            if (cut == CheckpointPublisher.Cut.MANIFEST_CHECKED) {
+                attempts.incrementAndGet();
+                if (failures.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                    throw new IOException("Injected checkpoint failure");
+                }
+            }
+        });
+        var now = new java.util.concurrent.atomic.AtomicLong();
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            machine.useCheckpointBackoff(new CheckpointBackoff(java.time.Duration.ofMinutes(1),
+                    java.time.Duration.ofMinutes(5), now::get));
+            machine.notifyTermIndexUpdated(1, 0);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            assertThrows(IOException.class, machine::takeSnapshot);
+            assertEquals(-1, machine.takeSnapshot());
+
+            assertThrows(IOException.class, machine::publishCheckpoint, "an install tries within the backoff");
+            assertEquals(2, attempts.get());
+            assertEquals(-1, machine.takeSnapshot());
+            machine.beginRequestedCheckpoint();
+            try {
+                assertEquals(1, machine.takeSnapshot(), "a requested checkpoint ignores the backoff");
+            } finally {
+                machine.endRequestedCheckpoint();
+            }
+            assertEquals(3, attempts.get());
+        }
+    }
+
+    @Test
+    void anUncheckedCheckpointFailureReachesRatisAsAnIOException() throws IOException {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION, cut -> {
+            if (cut == CheckpointPublisher.Cut.MANIFEST_CHECKED) {
+                throw new IllegalStateException("Injected unchecked failure");
+            }
+        });
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            machine.notifyTermIndexUpdated(1, 0);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            // Ratis 3.2.1 logs an IOException and retries, but stops the updater and closes the server on anything else.
+            var failure = assertThrows(IOException.class, machine::takeSnapshot);
+            assertInstanceOf(IllegalStateException.class, failure.getCause());
+        }
+    }
+
+    @Test
+    void theBackoffDoublesUpToItsCap() {
+        var now = new java.util.concurrent.atomic.AtomicLong();
+        var backoff = new CheckpointBackoff(java.time.Duration.ofSeconds(1), java.time.Duration.ofSeconds(5), now::get);
+        assertTrue(backoff.ready());
+        long[] expected = {1, 2, 4, 5, 5};
+        for (long seconds : expected) {
+            backoff.failed();
+            assertEquals(java.time.Duration.ofSeconds(seconds), backoff.delay());
+            assertTrue(!backoff.ready());
+            now.addAndGet(java.time.Duration.ofSeconds(seconds).toNanos());
+            assertTrue(backoff.ready());
+        }
+        assertThrows(IllegalArgumentException.class,
+                () -> new CheckpointBackoff(java.time.Duration.ofSeconds(2), java.time.Duration.ofSeconds(1), now::get));
+    }
+
+    @Test
     void aMachineOverARestoredBaseIsReadyAndReportsThatBase() throws IOException {
         Path checkpointRoot = directory.resolve("checkpoints");
         var live = RocksPointStore.create(directory.resolve("points"), INCARNATION);

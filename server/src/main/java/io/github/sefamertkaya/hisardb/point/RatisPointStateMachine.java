@@ -47,6 +47,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private boolean closed;
 
     private final Object snapshotLock = new Object();
+    private volatile CheckpointBackoff checkpointBackoff;
+    private final java.util.concurrent.atomic.AtomicInteger requestedCheckpoints =
+            new java.util.concurrent.atomic.AtomicInteger();
     private volatile long recordBase = -1;
     private java.nio.file.Path recordRoot;
     private volatile FailStop failStopAction = FailStop.FENCE;
@@ -114,22 +117,66 @@ final class RatisPointStateMachine extends BaseStateMachine {
     /**
      * Runs on the Ratis updater thread after every dispatched apply has finished and before the next one starts, so
      * the store holds a contiguous applied prefix. A positive result means that the checkpoint of exactly that prefix
-     * is durably published. Any failure throws, and Ratis then records no snapshot and purges nothing.
+     * is durably published. Any failure throws an {@link IOException}, and Ratis then logs it, records no snapshot,
+     * purges nothing and tries again after a later apply batch. A runtime exception would make the Ratis updater stop
+     * and close the server, so it is rethrown as an {@link IOException}.
+     *
+     * <p>With a backoff set ({@link #useCheckpointBackoff}), an automatic attempt that falls within the backoff after
+     * a failure returns -1 without checkpointing: Ratis then records nothing and asks again after a later apply batch.
+     * A requested checkpoint ({@link #beginRequestedCheckpoint}) always tries.
      */
     @Override
     public long takeSnapshot() throws IOException {
+        return takeSnapshot(true);
+    }
+
+    /** Publishes a checkpoint of the applied prefix now, outside the backoff. See {@link #takeSnapshot()}. */
+    long publishCheckpoint() throws IOException {
+        return takeSnapshot(false);
+    }
+
+    private long takeSnapshot(boolean automatic) throws IOException {
         // Ratis calls this on the updater thread and an install attempt may call it on its own. The lock keeps the
         // install check, the publication and the reported base together, and orders them against an install start.
         synchronized (snapshotLock) {
             if (checkpoints == null || installing) {
                 return super.takeSnapshot();
             }
-            checkActive();
-            var base = checkpoints.checkpoint();
-            checkActive();
-            published = new PublishedSnapshot(TermIndex.valueOf(base.term(), base.index()));
-            return base.index();
+            var backoff = checkpointBackoff;
+            // Read the request mark under the lock: an install's own checkpoint may have held it for long.
+            if (automatic && requestedCheckpoints.get() == 0 && backoff != null && !backoff.ready()) {
+                return super.takeSnapshot();
+            }
+            try {
+                checkActive();
+                var base = checkpoints.checkpoint();
+                checkActive();
+                published = new PublishedSnapshot(TermIndex.valueOf(base.term(), base.index()));
+                if (backoff != null) {
+                    backoff.succeeded();
+                }
+                return base.index();
+            } catch (IOException | RuntimeException e) {
+                if (backoff != null) {
+                    backoff.failed();
+                }
+                throw e instanceof IOException io ? io : new IOException("Taking a checkpoint failed", e);
+            }
         }
+    }
+
+    /** Spaces out automatic checkpoint attempts after failures, so a persistent failure does not repeat per batch. */
+    void useCheckpointBackoff(CheckpointBackoff backoff) {
+        this.checkpointBackoff = java.util.Objects.requireNonNull(backoff, "backoff");
+    }
+
+    /** Marks a requested checkpoint as pending, so the next Ratis attempt ignores the backoff. */
+    void beginRequestedCheckpoint() {
+        requestedCheckpoints.incrementAndGet();
+    }
+
+    void endRequestedCheckpoint() {
+        requestedCheckpoints.decrementAndGet();
     }
 
     /**

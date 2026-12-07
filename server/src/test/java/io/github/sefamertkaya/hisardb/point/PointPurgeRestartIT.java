@@ -123,7 +123,10 @@ class PointPurgeRestartIT {
                 throw new IOException("Injected publication failure");
             }
         };
-        try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, purging(), hook)) {
+        // The failure spaces out automatic attempts for an hour, so the control run below must bypass that spacing.
+        Consumer<RaftProperties> tuning = purging().andThen(p -> p.setLong(RatisPointNode.CHECKPOINT_BACKOFF_KEY,
+                java.time.Duration.ofHours(1).toMillis()));
+        try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, tuning, hook)) {
             writeAll(cluster);
             for (var node : cluster.nodes()) {
                 assertThrows(IOException.class, () -> node.takeCheckpoint(3));

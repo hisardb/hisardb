@@ -250,7 +250,7 @@ final class FollowerInstall implements AutoCloseable {
             // The follower already applied all of its log and what the leader no longer has: the leader's view of it
             // was stale. A fetched offer would be refused as not ahead of the applied prefix, so publish a checkpoint
             // of the own prefix and answer with that instead.
-            machine.takeSnapshot();
+            machine.publishCheckpoint();
             own = publisher.current();
         }
         if (own.isPresent() && own.get().index() >= need) {

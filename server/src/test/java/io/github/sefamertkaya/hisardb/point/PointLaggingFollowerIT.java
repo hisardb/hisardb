@@ -27,8 +27,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * A follower that misses entries while the other voters checkpoint and purge. Follower installation is disabled in
- * this profile, so the follower can catch up only through the leader's retained log.
+ * A follower that misses entries while the other voters checkpoint and purge. Without follower installation the
+ * follower can catch up only through the leader's retained log; with it, the purge no longer waits for the follower.
  */
 class PointLaggingFollowerIT {
     private static final Pattern SEGMENT = Pattern.compile("log_(?:inprogress_(\\d+)|(\\d+)-\\d+)");
@@ -108,6 +108,49 @@ class PointLaggingFollowerIT {
         }
     }
 
+    /**
+     * The profile that the node derives with both install switches on (M1-02e7, switches enabled in tests only):
+     * checkpoints are triggered by the number of applied entries and the purge is no longer bounded by the down
+     * follower. Over 4000 writes the leader's retained log stays within the purge gap, the trigger threshold and a
+     * segment; on its return the follower installs. Only the segment size, the trigger threshold and the in-process
+     * fail stop are tuned.
+     */
+    @Test
+    @Timeout(400)
+    void withInstallTheLeaderLogStaysBoundedUnderADownFollowerWhichInstallsOnReturn() throws Exception {
+        try (var cluster = start(PointLaggingFollowerIT::installingWithTriggeredCheckpoints)) {
+            int leader = cluster.awaitLeader();
+            int lagging = (leader + 1) % PointFaultCluster.VOTERS;
+            int next = write(cluster, leader, 1, 5);
+            awaitAllApplied(cluster, leader);
+            isolated.set(lagging);
+            var follower = cluster.nodes().get(lagging);
+            long followerFlushed = follower.logProgress().flushed();
+            var leaderNode = cluster.nodes().get(leader);
+            long bound = RaftServerConfigKeys.Log.PURGE_GAP_DEFAULT + TRIGGER_THRESHOLD + 200;
+            for (int round = 1; round <= 4; round++) {
+                next = write(cluster, leader, next, 1000);
+                await(() -> leaderNode.logProgress().flushed() - lowestSegmentStart(cluster.voterRoot(leader)) <= bound,
+                        "the leader's retained log fits the bound of " + bound + " entries");
+                long last = leaderNode.logProgress().flushed();
+                long first = lowestSegmentStart(cluster.voterRoot(leader));
+                System.out.printf("Round %d with the follower down: leader log %d..%d (%d entries), base %s%n", round,
+                        first, last, last - first + 1, leaderNode.publishedBase().orElse(null));
+            }
+            assertTrue(lowestSegmentStart(cluster.voterRoot(leader)) > followerFlushed + 1,
+                    "the leader purged past the down follower");
+
+            isolated.set(-1);
+            long committed = leaderNode.logProgress().committed();
+            awaitApplied(follower, committed);
+            assertTrue(follower.reloadsStarted() > 0, "Ratis reloaded the follower from an installed base");
+            assertTrue(follower.publishedBase().orElseThrow().getIndex() > followerFlushed,
+                    "the follower caught up through an installed base");
+            write(cluster, leader, next, 10);
+            awaitAllApplied(cluster, leader);
+        }
+    }
+
     private PointFaultCluster start(Consumer<RaftProperties> tuning) throws IOException {
         var hooks = List.<RocksPointStore.BeforeWrite>of((t, i, c) -> {}, (t, i, c) -> {}, (t, i, c) -> {});
         return PointFaultCluster.start(directory, hooks, (sender, receiver) -> {
@@ -125,6 +168,17 @@ class PointLaggingFollowerIT {
         RaftServerConfigKeys.Log.setWriteBufferSize(properties, SizeInBytes.valueOf("8KB"));
         RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, SizeInBytes.valueOf("4KB"));
         RaftServerConfigKeys.Log.setPreallocatedSize(properties, SizeInBytes.valueOf("4KB"));
+    }
+
+    private static final long TRIGGER_THRESHOLD = 300;
+
+    /** Small segments, both install switches and a low checkpoint trigger; the purge settings stay derived. */
+    private static void installingWithTriggeredCheckpoints(RaftProperties properties) {
+        smallSegments(properties);
+        properties.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, true);
+        properties.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true);
+        properties.set(RatisPointNode.FAIL_STOP_KEY, "fence");
+        RaftServerConfigKeys.Snapshot.setAutoTriggerThreshold(properties, TRIGGER_THRESHOLD);
     }
 
     private static void purgingUpToTheSnapshot(RaftProperties properties) {

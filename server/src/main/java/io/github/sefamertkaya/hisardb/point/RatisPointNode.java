@@ -226,6 +226,7 @@ final class RatisPointNode implements AutoCloseable {
             var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, false);
             machine.useFailStop(failStop(raftProperties));
+            machine.useCheckpointBackoff(checkpointBackoff(raftProperties));
             var record = recovering ? InstallRecord.read(directory) : List.<PointRecoveryWitness.Position>of();
             for (var position : record) {
                 machine.keepInstallRecordUntilBeyond(position.index(), directory);
@@ -303,6 +304,11 @@ final class RatisPointNode implements AutoCloseable {
         stateMachine.observeInstall(observer);
     }
 
+    /** How many times Ratis has reloaded this node's state machine from an installed base. */
+    long reloadsStarted() {
+        return stateMachine.reloadsStarted();
+    }
+
     /** The newest base this process published or restored, including one installed from the leader. */
     Optional<TermIndex> publishedBase() {
         return stateMachine.publishedBase();
@@ -342,6 +348,27 @@ final class RatisPointNode implements AutoCloseable {
      * returned position with what they need.
      */
     Optional<TermIndex> takeCheckpoint(long timeoutSeconds) throws IOException {
+        long applied = stateMachine.getLastAppliedTermIndex().getIndex();
+        // A requested checkpoint tries even within the backoff that spaces out automatic attempts after a failure.
+        stateMachine.beginRequestedCheckpoint();
+        try {
+            requestSnapshot(timeoutSeconds);
+            var base = stateMachine.publishedBase();
+            if (base.isEmpty() || base.get().getIndex() < applied) {
+                // Ratis completes a request with whatever attempt ends next. One that had already started as an
+                // automatic attempt may have been skipped by the backoff or may predate the request. Every attempt
+                // that starts after the first reply sees the request mark, so a second request does try.
+                requestSnapshot(timeoutSeconds);
+            }
+        } finally {
+            stateMachine.endRequestedCheckpoint();
+        }
+        // Ratis also replies with success when it found nothing to snapshot, which includes a fenced state machine.
+        stateMachine.checkActive();
+        return stateMachine.publishedBase();
+    }
+
+    private void requestSnapshot(long timeoutSeconds) throws IOException {
         var request = SnapshotManagementRequest.newCreate(clientId, server.getId(), groupId, CallId.getAndIncrement(),
                 TimeUnit.SECONDS.toMillis(timeoutSeconds), 1);
         try {
@@ -355,9 +382,6 @@ final class RatisPointNode implements AutoCloseable {
         } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
             throw new IOException("The snapshot request did not complete", e);
         }
-        // Ratis also replies with success when it found nothing to snapshot, which includes a fenced state machine.
-        stateMachine.checkActive();
-        return stateMachine.publishedBase();
     }
 
     Optional<PointCommand> commandAt(long index) throws IOException {
@@ -454,6 +478,22 @@ final class RatisPointNode implements AutoCloseable {
 
     static final long DEFAULT_INSTALL_RELOAD_DEADLINE_MILLIS = 30_000;
 
+    /**
+     * The first spacing of automatic checkpoint attempts after a failure, in milliseconds (default 1000). It doubles
+     * up to five minutes, or up to itself if that is longer. Internal, for tests.
+     */
+    static final String CHECKPOINT_BACKOFF_KEY = "hisardb.point.checkpoint.backoff-ms";
+
+    private static CheckpointBackoff checkpointBackoff(RaftProperties properties) {
+        long initial = properties.getLong(CHECKPOINT_BACKOFF_KEY, CheckpointBackoff.INITIAL.toMillis());
+        if (initial <= 0 || initial > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException("The checkpoint backoff must be between 1 ms and one day");
+        }
+        var first = Duration.ofMillis(initial);
+        return new CheckpointBackoff(first, first.compareTo(CheckpointBackoff.MAX) > 0 ? first : CheckpointBackoff.MAX,
+                System::nanoTime);
+    }
+
     private static FailStop failStop(RaftProperties properties) {
         String value = properties.get(FAIL_STOP_KEY, "exit");
         return switch (value) {
@@ -463,7 +503,7 @@ final class RatisPointNode implements AutoCloseable {
         };
     }
 
-    private static RaftProperties properties(Path log, int port, Consumer<RaftProperties> tuning) {
+    static RaftProperties properties(Path log, int port, Consumer<RaftProperties> tuning) {
         var properties = new RaftProperties();
         RaftConfigKeys.Rpc.setType(properties, SupportedRpcType.GRPC);
         GrpcConfigKeys.Server.setHost(properties, LOOPBACK);
@@ -480,12 +520,27 @@ final class RatisPointNode implements AutoCloseable {
         RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, LOG_BATCH_BYTES);
         RaftServerConfigKeys.Log.Appender.setInstallSnapshotEnabled(properties, false);
         // Ratis purges only up to an index that takeSnapshot returned, which happens after durable publication.
-        // Its default gap, the commit indexes of known peers and the whole-segment granularity bound the purge.
-        RaftServerConfigKeys.Snapshot.setAutoTriggerEnabled(properties, false);
+        // Its default gap and the whole-segment granularity bound the purge, and so do the commit indexes of known
+        // peers unless the purge may pass them (below). The updater checkpoints the applied prefix once the
+        // configured number of entries (Ratis default 400000) has been applied since the last base; without a
+        // trigger nothing would ever purge the log. A failed automatic attempt is spaced out by CheckpointBackoff.
+        RaftServerConfigKeys.Snapshot.setAutoTriggerEnabled(properties, true);
         RaftServerConfigKeys.Snapshot.setTriggerWhenStopEnabled(properties, false);
         RaftServerConfigKeys.Snapshot.setTriggerWhenRemoveEnabled(properties, false);
         tuning.accept(properties);
+        if (properties.get(RaftServerConfigKeys.Log.PURGE_UPTO_SNAPSHOT_INDEX_KEY) == null) {
+            // Purging past a follower is safe only when the follower can install a checkpoint instead (ADR 0003
+            // decision 7, M1-02e7). Without install a lagging follower would stall for good, so the purge stays
+            // bounded by the commit indexes of known peers. A tuning may still set the key, for tests only.
+            RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, purgePastFollowers(properties));
+        }
         return properties;
+    }
+
+    /** Whether this node both installs checkpoints as a follower and serves them as a leader. */
+    static boolean purgePastFollowers(RaftProperties properties) {
+        return properties.getBoolean(FOLLOWER_INSTALL_KEY, false)
+                && properties.getBoolean(CHECKPOINT_TRANSFER_KEY, false);
     }
 
     private static int loopbackPort(RaftPeer peer) {
