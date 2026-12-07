@@ -3,10 +3,19 @@ name: CI
 # Compile, unit-test and integration-test every pushed branch and every pull request on Linux x86-64.
 # This workflow supplements local verification and never replaces it. Long failure-injection, stress and
 # benchmark suites belong in separate workflows with their own triggers.
+# A push or pull request that changes only files under docs/ or Markdown files starts no run: the build reads
+# neither, so the run of the latest commit that changed anything else covers the same code. A change to any other
+# file runs everything.
 on:
   push:
     branches: ['**']
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
 
 # Least privilege for every job. A job that needs more declares it explicitly.
 permissions:
