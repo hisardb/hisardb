@@ -106,6 +106,10 @@ The loop in step 4 matches the open [RATIS-2523](https://issues.apache.org/jira/
 
 Consequence: the leader counts follower `matchIndex` values toward commit. A follower that acknowledges an entry it does not hold can complete a majority, so with the third voter down a leader could report an entry committed while only the leader holds it, and lose it if the leader then fails. That is a durability violation in the replication layer, independent of test scheduling. In this run the third voter held 496, so nothing committed was lost. The reading of steps 2 and 3 comes from the source and one logged occurrence; a deterministic reproduction against Ratis alone is still needed, and only the on-disk logs, not the acknowledgement itself, were observed.
 
+### A serial Linux failure of the same case
+
+[CI run 47926735934](https://github.com/sefamertkaya/hisardb/actions/runs/47926735934), which ran serially for the commit that added this section and changed no Java code, failed the same test case at a different step and for a different reason. Right after it kills the leader with SIGKILL, the test calls `awaitLeader(cluster, victim)` (`PointInstallCrashIT` line 220), which excludes the victim but still probes the killed leader, and the probe failed with `UNKNOWN: channel closed` (a Netty `ClosedChannelException`). `kill()` waits for the process to exit, but the test's gRPC channel to that voter is still open from earlier calls, and a call that starts before the channel sees the connection close fails with UNKNOWN rather than UNAVAILABLE. `awaitLeader` tolerates only UNAVAILABLE and DEADLINE_EXCEEDED, so it rethrew. This is a harness assumption, that a dead voter answers only UNAVAILABLE, not a product failure: the status comes from the test's own client, not from a voter. Lines 133 and 268 of the same class probe a killed voter the same way. It does not reproduce the follower acknowledgement above.
+
 ### Viability of local parallel execution
 
 Two-fork runs take about 11 minutes for the integration phase against about 20 minutes serially. They are not adopted yet:
