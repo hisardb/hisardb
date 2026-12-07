@@ -11,6 +11,10 @@ service PointService {
   rpc Put(PutRequest) returns (PutResponse);
   rpc Get(GetRequest) returns (GetResponse);
   rpc Delete(DeleteRequest) returns (DeleteResponse);
+  // Pages through one consistent view of an ordered key interval. Internal in M1 until scan budgets are set.
+  rpc Scan(ScanRequest) returns (ScanResponse);
+  // Releases the view behind a continuation token. Closing an unknown or closed view succeeds.
+  rpc CloseScan(CloseScanRequest) returns (CloseScanResponse);
 }
 
 message PutRequest {
@@ -49,3 +53,40 @@ message DeleteRequest {
 
 // Acknowledges deletion, including when the key was already absent.
 message DeleteResponse {}
+
+// Starts a scan, or continues one with the token of the previous page.
+message ScanRequest {
+  // A request sets exactly one arm. An unset position is invalid.
+  oneof position {
+    ScanStart start = 1;
+    bytes continuation = 2;
+  }
+}
+
+// The interval and page size of a new scan. Keys compare as unsigned bytes.
+message ScanStart {
+  // Inclusive lower bound. Unset means no lower bound. A set bound holds 1 to 1024 bytes.
+  optional bytes lower = 1;
+  // Exclusive upper bound. Unset means no upper bound. A set bound holds 1 to 1024 bytes.
+  optional bytes upper = 2;
+  // Rows per page, 1 to 1024. Every page of the scan uses it.
+  uint32 limit = 3;
+}
+
+message ScanRow {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+message ScanResponse {
+  // Rows in ascending unsigned byte order of their keys.
+  repeated ScanRow rows = 1;
+  // Set only when the view holds another row after this page. Its absence ends the scan.
+  optional bytes continuation = 2;
+}
+
+message CloseScanRequest {
+  bytes continuation = 1;
+}
+
+message CloseScanResponse {}

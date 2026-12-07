@@ -27,6 +27,18 @@ sealed interface PointCommand {
         }
     }
 
+    /**
+     * A committed scan admission (ADR 0004). It changes no user data. Only the process that reserved the scan ID
+     * captures a view when it applies the marker; every other replica only advances its applied position.
+     */
+    record ScanMarker(ByteString scanId) implements PointCommand {
+        public ScanMarker {
+            if (scanId == null || scanId.size() != IDENTITY_BYTES) {
+                throw new IllegalArgumentException("Scan ID must contain 16 bytes");
+            }
+        }
+    }
+
     sealed interface Mutation extends PointCommand {
         ByteString key();
 

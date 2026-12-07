@@ -85,11 +85,58 @@ class PointWireTest {
     }
 
     @Test
-    void serviceExposesThreeUnaryMethods() {
+    void serviceExposesFiveUnaryMethods() {
         var methods = PointServiceGrpc.getServiceDescriptor().getMethods();
-        assertEquals(List.of("hisardb.v1.PointService/Delete", "hisardb.v1.PointService/Get",
-                        "hisardb.v1.PointService/Put"),
+        assertEquals(List.of("hisardb.v1.PointService/CloseScan", "hisardb.v1.PointService/Delete",
+                        "hisardb.v1.PointService/Get", "hisardb.v1.PointService/Put", "hisardb.v1.PointService/Scan"),
                 methods.stream().map(method -> method.getFullMethodName()).sorted().toList());
         assertTrue(methods.stream().allMatch(method -> method.getType() == MethodType.UNARY));
+    }
+
+    @Test
+    void scanStartDistinguishesUnsetFromPresentEmptyBounds() throws Exception {
+        var unbounded = ScanStart.newBuilder().setLimit(1024).build();
+        var bounded = ScanStart.newBuilder().setLower(KEY).setUpper(ByteString.EMPTY).setLimit(1).build();
+
+        assertArrayEquals(HEX.parseHex("188008"), unbounded.toByteArray());
+        assertArrayEquals(HEX.parseHex("0a0200ff12001801"), bounded.toByteArray());
+        var decoded = ScanStart.parseFrom(unbounded.toByteArray());
+        assertFalse(decoded.hasLower());
+        assertFalse(decoded.hasUpper());
+        var present = ScanStart.parseFrom(bounded.toByteArray());
+        assertTrue(present.hasLower());
+        assertTrue(present.hasUpper());
+        assertTrue(present.getUpper().isEmpty());
+    }
+
+    @Test
+    void scanRequestSetsOnePositionAndAnUnsetPositionIsVisible() throws Exception {
+        var start = ScanRequest.newBuilder().setStart(ScanStart.newBuilder().setLimit(1)).build();
+        var continuation = ScanRequest.newBuilder().setContinuation(VALUE).build();
+
+        assertArrayEquals(HEX.parseHex("0a021801"), start.toByteArray());
+        assertArrayEquals(HEX.parseHex("120380fe00"), continuation.toByteArray());
+        assertEquals(ScanRequest.PositionCase.START, ScanRequest.parseFrom(start.toByteArray()).getPositionCase());
+        assertEquals(ScanRequest.PositionCase.CONTINUATION,
+                ScanRequest.parseFrom(continuation.toByteArray()).getPositionCase());
+        assertEquals(ScanRequest.PositionCase.POSITION_NOT_SET,
+                ScanRequest.parseFrom(new byte[0]).getPositionCase());
+    }
+
+    @Test
+    void scanResponseMarksTheLastPageByAnUnsetContinuation() throws Exception {
+        var row = ScanRow.newBuilder().setKey(KEY).setValue(ByteString.EMPTY).build();
+        var last = ScanResponse.newBuilder().addRows(row).build();
+        var more = last.toBuilder().setContinuation(VALUE).build();
+
+        assertArrayEquals(HEX.parseHex("0a040a0200ff"), last.toByteArray());
+        assertFalse(ScanResponse.parseFrom(last.toByteArray()).hasContinuation());
+        assertTrue(ScanResponse.parseFrom(more.toByteArray()).hasContinuation());
+        assertTrue(ScanResponse.parseFrom(new byte[0]).getRowsList().isEmpty());
+
+        var marshaller = PointServiceGrpc.getScanMethod().getResponseMarshaller();
+        try (var encoded = marshaller.stream(more)) {
+            assertEquals(more, marshaller.parse(new ByteArrayInputStream(encoded.readAllBytes())));
+        }
     }
 }

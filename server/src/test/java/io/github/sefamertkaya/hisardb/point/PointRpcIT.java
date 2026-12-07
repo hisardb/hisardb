@@ -228,6 +228,10 @@ class PointRpcIT {
                         .build()));
         assertStatus(Status.Code.INVALID_ARGUMENT, null, () -> deadline(stub)
                 .put(put(KEY, ByteString.copyFrom(new byte[PointCommand.MAX_VALUE_BYTES + 1]), NOW, 8)));
+        // Scans are declared but not served before M1-03d.
+        assertStatus(Status.Code.UNIMPLEMENTED, null, () -> deadline(stub).scan(io.github.sefamertkaya.hisardb.v1
+                .ScanRequest.newBuilder().setStart(io.github.sefamertkaya.hisardb.v1.ScanStart.newBuilder()
+                        .setLimit(1)).build()));
         assertStatus(Status.Code.RESOURCE_EXHAUSTED, null, () -> deadline(stub)
                 .put(put(KEY, ByteString.copyFrom(new byte[PointCommand.MAX_MESSAGE_BYTES]), NOW, 9)));
         assertEquals(VALUE, get(stub, KEY).getValue());

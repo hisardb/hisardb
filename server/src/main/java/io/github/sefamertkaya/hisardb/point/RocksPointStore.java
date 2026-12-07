@@ -373,6 +373,11 @@ final class RocksPointStore implements AutoCloseable {
                             : new PointResult.Found(ByteString.copyFrom(value));
                     yield new Applied(result, state.watermark(), state.outcomeCount());
                 }
+                case PointCommand.ScanMarker ignored -> {
+                    // Advances the applied position only. The reserving process captures its view in M1-03b.
+                    requireBootstrap();
+                    yield new Applied(PointResult.Ack.OK, state.watermark(), state.outcomeCount());
+                }
                 case PointCommand.Mutation mutation -> applyMutation(batch, mutation);
             };
             var next = new State(term, index, application.watermark(), application.outcomeCount());

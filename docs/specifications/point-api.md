@@ -4,17 +4,23 @@ The [Protobuf schema](../../protocol/src/main/proto/hisardb/v1/point.proto) and 
 
 ## Binary API
 
-The `hisardb.v1.PointService` schema defines three unary gRPC operations. The schema assigns the field numbers and generates Java messages and stubs at build time.
+The `hisardb.v1.PointService` schema defines five unary gRPC operations. Scan and CloseScan are declared for the single-group scan of [ADR 0004](../adr/0004-single-group-scan.md); until M1-03d the server answers them `UNIMPLEMENTED`, and until M1-03e they stay behind an internal switch. The schema assigns the field numbers and generates Java messages and stubs at build time.
 
 | RPC | Request fields | Successful response | When the operation takes effect |
 | --- | --- | --- | --- |
 | Put | `key`, present `value`, `cluster_incarnation`, `mutation_id` | Empty acknowledgement | At the committed command's place in the owning group's order. Reply after ordered durable application. |
 | Get | `key` | Explicit result with either a present `bytes value` or a missing marker | Observe one committed prefix during the logical read. The reference path commits a fresh marker and captures the value during ordered apply. |
 | Delete | `key`, `cluster_incarnation`, `mutation_id` | Empty acknowledgement even if the key was missing | Same ordering and acknowledgement rules as Put. |
+| Scan | `start` (optional inclusive `lower`, optional exclusive `upper`, `limit` of 1–1,024 rows) or `continuation` | Rows in ascending key order and, only when another row follows, a `continuation` token | Every page reads one view captured when the scan's committed marker applied on the serving leader. Each continuation commits a fresh marker in the same leadership term. |
+| CloseScan | `continuation` | Empty acknowledgement, also for an unknown or closed view | Releases the view at once instead of at lease expiry. |
 
 Put replaces the full value. Get of a missing key is successful with the missing arm of the response. Use a `oneof` such as `bytes value` and an empty missing message. The value arm with zero bytes is a stored value. An unset result arm is a protocol error for a client that recognizes neither arm. Use explicit presence for Put's value and reject an omitted value.
 
 Keys contain 1–1,024 bytes. Values contain 0–1,048,576 bytes. These initial v1 limits are design defaults. Check raw byte lengths before admission and cap the decoded RPC message at 2 MiB. Cover the corresponding gRPC and Raft command budgets in M1. Compare keys using unsigned lexicographic order, placing the shorter matching prefix first. The ordered vector `00 < 0000 < 00ff < 01 < 7f < 80 < ff < ff00` covers unsigned comparison and prefixes. A zero-length key is invalid. Bytes pass through without text decoding, normalization or locale rules.
+
+### Scan input rules
+
+A request sets exactly one of `start` and `continuation`. A set bound holds 1–1,024 bytes; an unset bound is unbounded, and a set empty bound is invalid. Bounds compare in the unsigned order above. Equal bounds describe an empty interval and return an empty final page without consensus. A lower bound above the upper bound is invalid. The limit is required, because an omitted `uint32` reads as zero, and must lie in 1–1,024. A token is opaque to clients. Version 1 holds the scan ID, the exclusive last key and an HMAC-SHA256 under a key of the issuing process (ADR 0004 decision 6). A token that does not parse is invalid; a token of another version, process or store generation requires a new scan.
 
 ## Mutation identity and expiry
 
@@ -57,6 +63,9 @@ The caller supplies an overall deadline. The SDK can issue serial attempts with 
 | Identity too far ahead | `FAILED_PRECONDITION` / `MUTATION_TIMESTAMP_AHEAD` | This attempt had no effect. Stop automatic retries and allow explicit retry with the same handle. |
 | Identity no longer eligible or cluster incarnation differs | `FAILED_PRECONDITION` / `MUTATION_EXPIRED` or `MUTATION_INCARNATION_MISMATCH` | Stop. This attempt had no effect. A previous outcome may remain unknown. |
 | Live outcome budget is full | `RESOURCE_EXHAUSTED` / `RETRY_CAPACITY_EXHAUSTED` | This attempt had no effect. Back off within the original budget and reuse the handle. |
+| Scan bounds, limit or token structure invalid, or a live view's token altered | `INVALID_ARGUMENT` | Correct the input. A scan has no effect on stored data. |
+| Scan view lost: unknown scan ID or token version, another generation, a newer leadership term, NotLeader on a continuation, or an expired lease | `FAILED_PRECONDITION` / `SCAN_RESTART_REQUIRED` | Start a new scan. Rows already returned stay valid for the old view. |
+| Scan pin budget of the serving process is full | `RESOURCE_EXHAUSTED` / `SCAN_CAPACITY_EXHAUSTED` | Back off and start the scan again. |
 
 Stable application reasons are machine-readable, independent of human messages. A rejection of one attempt does not erase uncertainty about an earlier attempt. Reuse one immutable SDK request across attempts. Each new application-level retry submits its own Ratis invocation, so the Ratis transport cache cannot substitute for application-level identity, expiry and payload checks. Retransmission within one Ratis invocation keeps its command and transport identity. [gRPC status codes](https://grpc.io/docs/guides/status-codes/) · [gRPC retry](https://grpc.io/docs/guides/retry/)
 

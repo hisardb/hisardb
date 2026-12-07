@@ -510,3 +510,16 @@ New cases:
 Limits. Both cases ran with loopback on macOS ARM64 and on Linux x86-64 in CI; SIGKILL keeps the page cache. The held-publication case holds one cut (`POINTER_STAGED`) and one interleaving. The open items are listed above.
 
 On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 114 server unit and 71 integration tests. The same tests passed on Linux x86-64 in [CI run 47820658462](https://github.com/sefamertkaya/hisardb/actions/runs/47820658462) for commit 7a094fe, where the three purge kills also landed inside the purge (20, 19 and 19 segments left).
+
+## Scan contract
+
+M1-03a adds the wire contract of the single-group scan ([ADR 0004](../adr/0004-single-group-scan.md)) without serving it. `PointService` declares `Scan` and `CloseScan`; the server answers `UNIMPLEMENTED` (`PointRpcIT`). The log format gains `ScanMarker` (operation 4, a 16-byte scan ID). Every replica applies it like a Get marker: it needs a bootstrap, advances the applied position and writes no user data (`RocksPointStoreTest`). A binary that predates it rejects the entry as an unknown operation and fences the group, as for any unknown persisted command.
+
+- `PointWireTest`: exact bytes of a start with unset and present empty bounds, of each request arm and of a final and a non-final page; an unset request arm is visible; the scan marshaller preserves a page.
+- `PointCommandTest`: the marker's exact encoding, a short or long scan ID, and operation 5 is unknown.
+- `ScanQueryTest`: limits 0, 1, 1024, 1025 and values above 2^31 as unsigned; set empty and oversize bounds; equal bounds are empty; reversed bounds, also where only unsigned order or a prefix decides, are invalid; containment over the keys 00, 00ff, 7f, 80, ff and ff00 follows the reference order.
+- `ScanTokenTest`: the version 1 layout; the MAC binds the process key, incarnation and store generation; every altered byte fails the MAC or the layout; another version is unknown, a broken layout malformed; the largest last key fits the limit.
+
+Deliberate breakages each failed a test: comparing bounds as signed bytes, rejecting equal bounds, and leaving the store generation out of the MAC. The constant-time comparison of the MAC is not tested.
+
+On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with nine protocol, 124 server unit and 71 integration tests.

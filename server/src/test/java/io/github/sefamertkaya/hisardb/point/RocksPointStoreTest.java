@@ -53,6 +53,30 @@ class RocksPointStoreTest {
     }
 
     @Test
+    void aScanMarkerAdvancesTheAppliedPositionAndChangesNoData() throws Exception {
+        var marker = new PointCommand.ScanMarker(hex("000102030405060708090a0b0c0d0e0f"));
+        try (var uninitialized = RocksPointStore.create(temp.resolve("uninitialized"), INCARNATION)) {
+            assertThrows(IOException.class, () -> uninitialized.apply(1, 0, marker), "a marker needs a bootstrap");
+        }
+        try (var store = RocksPointStore.create(temp.resolve("store"), INCARNATION)) {
+            store.advance(0, 0);
+            assertEquals(OK, store.apply(1, 1, new PointCommand.Bootstrap(INCARNATION, TIME)));
+            assertEquals(OK, store.apply(1, 2, put(OLD, 1)));
+            assertEquals(OK, store.apply(1, 3, marker));
+            assertEquals(OK, store.apply(2, 4, marker), "a continuation reuses the scan ID");
+            assertEquals(new PointResult.Found(OLD), store.apply(2, 5, new PointCommand.Get(KEY)));
+        }
+        readStore(temp.resolve("store"), (db, families) -> {
+            var state = readMarker(db, families.get(0));
+            state.getInt();
+            state.position(state.position() + 16);
+            assertEquals(2, state.getLong(), "term of the last applied entry");
+            assertEquals(5, state.getLong(), "index of the last applied entry");
+            assertArrayEquals(OLD.toByteArray(), db.get(families.get(1), KEY.toByteArray()));
+        });
+    }
+
+    @Test
     void matchingRetryPreservesLaterWriteAndRetiredIdCannotReenter() throws Exception {
         try (var store = RocksPointStore.create(temp.resolve("store"), INCARNATION)) {
             assertEquals(OK, store.apply(1, 0, new PointCommand.Bootstrap(INCARNATION, TIME)));

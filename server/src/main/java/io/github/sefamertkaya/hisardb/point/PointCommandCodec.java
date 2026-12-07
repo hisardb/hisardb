@@ -14,7 +14,7 @@ import java.util.Objects;
  * <p>In v1, Bootstrap (0) carries a 16-byte incarnation and an eight-byte clock sample.
  * Get (1) carries a length-prefixed key. Put (2) and Delete (3) carry a length-prefixed key,
  * 16-byte incarnation, 16-byte mutation ID, and eight-byte clock sample. Put ends with
- * a length-prefixed value. Lengths are four bytes.
+ * a length-prefixed value. ScanMarker (4) carries a 16-byte scan ID. Lengths are four bytes.
  */
 final class PointCommandCodec {
     private static final int MAGIC = 0x48534442;
@@ -23,6 +23,7 @@ final class PointCommandCodec {
     private static final int GET = 1;
     private static final int PUT = 2;
     private static final int DELETE = 3;
+    private static final int SCAN_MARKER = 4;
 
     private PointCommandCodec() {}
 
@@ -51,6 +52,10 @@ final class PointCommandCodec {
                     output.writeByte(DELETE);
                     writeMutation(output, delete);
                 }
+                case PointCommand.ScanMarker marker -> {
+                    output.writeByte(SCAN_MARKER);
+                    marker.scanId().writeTo(output);
+                }
             }
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot encode point command", failure);
@@ -76,6 +81,7 @@ final class PointCommandCodec {
                         input.readLong());
                 case GET -> new PointCommand.Get(readKey(input));
                 case PUT, DELETE -> readMutation(input, operation);
+                case SCAN_MARKER -> new PointCommand.ScanMarker(readBytes(input, PointCommand.IDENTITY_BYTES));
                 default -> throw new IllegalArgumentException("Unknown point operation " + operation);
             };
             if (input.read() != -1) {

@@ -41,6 +41,23 @@ class PointCommandTest {
     }
 
     @Test
+    void scanMarkerEntriesCarryExactlyTheirScanId() {
+        var marker = new PointCommand.ScanMarker(bytes("000102030405060708090a0b0c0d0e0f"));
+        assertEquals(bytes("4853444201" + "04" + "000102030405060708090a0b0c0d0e0f"),
+                PointCommandCodec.encode(marker));
+        assertEquals(marker, PointCommandCodec.decode(PointCommandCodec.encode(marker)));
+        assertThrows(IllegalArgumentException.class,
+                () -> PointCommandCodec.decode(bytes("4853444201" + "04" + "000102030405060708090a0b0c0d0e")));
+        assertThrows(IllegalArgumentException.class,
+                () -> PointCommandCodec.decode(bytes("4853444201" + "04" + "000102030405060708090a0b0c0d0e0f00")));
+        assertThrows(IllegalArgumentException.class,
+                () -> PointCommandCodec.decode(bytes("4853444201" + "05" + "000102030405060708090a0b0c0d0e0f")),
+                "the next operation tag is unknown");
+        assertThrows(IllegalArgumentException.class, () -> new PointCommand.ScanMarker(bytes("00")));
+        assertThrows(IllegalArgumentException.class, () -> new PointCommand.ScanMarker(null));
+    }
+
+    @Test
     void codecRejectsUnknownAndMalformedEntries() {
         assertThrows(IllegalArgumentException.class,
                 () -> PointCommandCodec.decode(bytes("4853444202010000000200ff")));
