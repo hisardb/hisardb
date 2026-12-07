@@ -395,3 +395,60 @@ The first full build with the second-install case failed it once: the follower c
 On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 99 server unit and 63 integration tests. The same tests passed on Linux x86-64 in [CI run 47784528377](https://github.com/sefamertkaya/hisardb/actions/runs/47784528377) for commit 024ff25.
 
 Limits. The damaged image was damaged in its copied options files only; table files are shared with the leader's live store and were not touched. The stale leader view was not produced in a cluster, so the own-prefix answer and the raised need have unit tests only, and the kill matrix of M1-02e6b does not include the own-prefix steps. If the leader's base stays below the follower's log end, the attempt waits for a later leader base. Only one follower and loopback on macOS ARM64 were used.
+
+## Leader changes and fail stop during a follower install
+
+M1-02e6d covers leader and term changes during an install and puts the layered fail stop of [ADR 0003](../adr/0003-follower-checkpoint-install.md) decision 6 in place for M1.
+
+How Ratis 3.2.1 behaves here (bytecode of `SnapshotInstallationHandler` and `RaftServerImpl`):
+
+- A completed answer is only stored. The next InstallSnapshot notification from a leader consumes it, pauses the state machine and starts the reload.
+- Until then the follower refuses every append (`checkInconsistentAppendEntries`).
+- While an attempt runs, a notification is answered with IN_PROGRESS and never reaches the state machine. A notification whose first available index is below the one that started the attempt fails a precondition, so such a leader cannot consume an answer either.
+- A failed answer resets the in-progress state, and the next notification calls the state machine again.
+
+Two hazards follow from this, and the change closes both:
+
+- **Before publication.** A leader that dies during the transfer, or loses its term, held the attempt for good, because no later notification could redirect it, and the follower refused the next leader's appends. An attempt that has published nothing now ends with a failed answer as soon as the division's term has moved past the one at its start. The next leader then either replicates or notifies, and that starts a new attempt.
+- **After publication.** An answer that the next leader never consumes leaves the follower refusing appends forever. That happens when the next leader still holds the follower's next entry, so it sends appends rather than a notification. After the answer, the attempt now waits for the reload to start. When the deadline passes, or the node is fenced first, the node fails stop. The deadline defaults to 30 seconds (`hisardb.point.install.reload-deadline-ms`) and ends when the reload starts, so a long reload of a large base does not trigger it.
+
+Independent review. A review of the first version found no blocker. Its findings are fixed here:
+- An attempt whose adoption was neither answered nor aborted (a failed record write whose cleanup also failed, or a failure in the step hook after publication) could have its answer failed on a term change. It now fails stop.
+- A fence or a close by Ratis while the answer waited, and the orderly close, had no tests. A close by Ratis now fails stop too, also when it interrupts the wait.
+- The start term was sampled late; it is now taken when Ratis hands over the notification.
+- The deadline is checked to lie between 1 ms and one day.
+- Two claims were corrected: about when a new leader consumes an answer, and about why a Ratis group remove can block.
+
+A fail stop now fences the node and runs the configured action. `exit`, the default, halts the JVM with status 70 without shutdown hooks, as SIGKILL does in the crash tests, and the restart recovers through the verified path. `fence` keeps the old behavior for tests that run several voters in one JVM. The cases that fail stop are:
+
+- an uncertain or mismatched install publication;
+- a failed reload;
+- a reload that starts on a fenced node;
+- an aborted attempt that skipped entries;
+- an adoption that was neither answered nor aborted;
+- a fence or a close by Ratis while the answer waits, and an unrecoverable error in the attempt;
+- an answer that Ratis does not consume within the deadline.
+
+Other fences, such as an apply or storage failure outside an install, still keep the process running fenced until a restart.
+
+| Case | Evidence |
+| --- | --- |
+| The leader dies while it streams its base | `PointInstallCrashIT`: the leader held its first chunk and was killed. The remaining voter led, and the follower, without a fail stop, installed that voter's later base (not the dead leader's), applied its committed index and, after the old leader's restart, equaled both voters |
+| The leader dies after the follower published, and the next leader kept its whole log | The follower exited with status 70 and "did not consume the install answer" after the 10-second test deadline. It restarted from the published base, caught up and equaled both voters |
+| The leader dies after the follower published, and the next leader purged at least as far | The next leader's notification consumed the answer: the follower reloaded base 346 without a fail stop, caught up (in the full build through a second install of the next leader's base 432) and equaled both voters |
+| Term change, deadline, consumed answer, failed reload, fence and close while waiting, skipped entries | `FollowerInstallTest`: an attempt ends when its term moves and the next notification starts a new one; an unconsumed answer fails stop and a consumed one does not; a reload whose base disappeared fails stop; a fence while waiting, a reload started on the fenced node and a close by Ratis fail stop, while the node's own close does not; an aborted adoption that skipped an entry fails stop |
+
+In the two published cases the next leader cannot commit anything while the follower refuses appends and the old leader is down. The tests therefore wait for its leadership flag rather than a committed read, and restart the old leader to give it a quorum.
+
+Mutation checks:
+- Without the term rule the unit case failed, and in the cluster the next leader never committed a read.
+- Without the deadline the unit case failed, and the follower kept running instead of exiting.
+- When the orderly-close exception was removed, or the close by Ratis was ignored, the close case failed.
+
+Limits:
+- A fail stop from `reinitialize` can halt the process while Ratis purges the log below the base on another thread. That is a kill inside the purge after a completed install, which M1-02e6b lists as not targeted, so this exit path is not covered by a kill test.
+- No test changes the term while the transfer is still running without a leader death. A deposed leader that still serves its base is fetched from, and its base is committed, so that offer is valid.
+- The deadline is not tuned against real reload start times. A stop caused by a deadline that is too short only costs a restart.
+- One follower and loopback on macOS ARM64 were used.
+
+On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 106 server unit and 66 integration tests.
