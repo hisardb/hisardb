@@ -578,3 +578,5 @@ Limits:
 - The wait for borrowers is not interruptible and has no deadline. It relies on borrowers copying at most one page.
 
 On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with nine protocol, 133 server unit and 76 integration tests.
+
+The first Linux run, [CI run 47877820769](https://github.com/sefamertkaya/hisardb/actions/runs/47877820769) for commit a7097c9, failed two `ScanRegistryTest` cases. The tests ran their background steps on the common fork-join pool. On that runner the pool evidently had a single thread, so a close that correctly waited for a borrower took that thread, and the check that should have run beside it, and every later background step, never started. A one-thread common pool (`JDK_JAVA_OPTIONS=-Djava.util.concurrent.ForkJoinPool.common.parallelism=1`) reproduced the same two failures on macOS. The tests now give each background step its own thread, and pass with that setting too. The server code was not changed.

@@ -40,6 +40,25 @@ class PointScanViewIT {
     @TempDir
     Path directory;
 
+    /**
+     * Each background step gets its own thread. The common pool can have a single thread on a small runner, and a
+     * close that waits for a borrower would then starve every later step.
+     */
+    private final java.util.concurrent.ExecutorService threads = java.util.concurrent.Executors.newCachedThreadPool();
+
+    @org.junit.jupiter.api.AfterEach
+    void stopThreads() {
+        threads.shutdownNow();
+    }
+
+    private CompletableFuture<Void> runAsync(Runnable task) {
+        return CompletableFuture.runAsync(task, threads);
+    }
+
+    private <T> CompletableFuture<T> supplyAsync(java.util.function.Supplier<T> task) {
+        return CompletableFuture.supplyAsync(task, threads);
+    }
+
     private final AtomicInteger isolated = new AtomicInteger(-1);
 
     @Test
@@ -110,7 +129,7 @@ class PointScanViewIT {
             var view = node.openScan(ALL).get(10, TimeUnit.SECONDS);
             var borrow = node.scans().borrow(view.scanId());
             var iterator = borrow.values();
-            var closing = CompletableFuture.runAsync(() -> {
+            var closing = runAsync(() -> {
                 try {
                     node.close();
                 } catch (IOException e) {
@@ -122,7 +141,7 @@ class PointScanViewIT {
             assertFalse(closing.isDone(), "the node close waits for the open iterator");
             assertEquals(0, node.scans().size(), "the close released the view");
             // The state-machine monitor is free meanwhile.
-            assertEquals(0, CompletableFuture.supplyAsync(node::reloadsStarted).get(5, TimeUnit.SECONDS));
+            assertEquals(0, supplyAsync(node::reloadsStarted).get(5, TimeUnit.SECONDS));
             iterator.seekToFirst();
             assertTrue(iterator.isValid(), "the database is still open under the iterator");
             assertEquals("key-1", new String(iterator.key()));
@@ -182,7 +201,7 @@ class PointScanViewIT {
                 if (failReload) {
                     // The injected failure makes the reload fail stop, which only fences here.
                     await(() -> node.reloadsStarted() == 1, "the reload starts and fails");
-                    var closing = CompletableFuture.runAsync(() -> {
+                    var closing = runAsync(() -> {
                         try {
                             node.close();
                         } catch (IOException e) {
@@ -193,7 +212,7 @@ class PointScanViewIT {
                             "the close of the old generation waits for the borrowed iterator");
                     Thread.sleep(300);
                     assertFalse(closing.isDone(), "the close waits for the open iterator");
-                    assertEquals(1, CompletableFuture.supplyAsync(node::reloadsStarted).get(5, TimeUnit.SECONDS),
+                    assertEquals(1, supplyAsync(node::reloadsStarted).get(5, TimeUnit.SECONDS),
                             "the state-machine monitor is free while the close waits");
                     iterator.seekToFirst();
                     assertTrue(iterator.isValid(), "the old generation is still open under the iterator");
@@ -205,7 +224,7 @@ class PointScanViewIT {
                 await(() -> waitingIn("RatisPointStateMachine", "reinitialize") != null,
                         "the install swap waits for the borrowed iterator");
                 Thread.sleep(300);
-                assertEquals(1, CompletableFuture.supplyAsync(node::reloadsStarted).get(5, TimeUnit.SECONDS),
+                assertEquals(1, supplyAsync(node::reloadsStarted).get(5, TimeUnit.SECONDS),
                         "the state-machine monitor is free while the swap waits");
                 assertTrue(waitingIn("RatisPointStateMachine", "reinitialize") != null, "the swap still waits");
                 iterator.seekToFirst();

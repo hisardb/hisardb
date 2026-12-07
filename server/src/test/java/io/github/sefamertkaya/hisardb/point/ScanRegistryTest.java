@@ -39,6 +39,25 @@ class ScanRegistryTest {
     @TempDir
     Path directory;
 
+    /**
+     * Each background step gets its own thread. The common pool can have a single thread on a small runner, and a
+     * close that waits for a borrower would then starve every later step.
+     */
+    private final java.util.concurrent.ExecutorService threads = java.util.concurrent.Executors.newCachedThreadPool();
+
+    @org.junit.jupiter.api.AfterEach
+    void stopThreads() {
+        threads.shutdownNow();
+    }
+
+    private CompletableFuture<Void> runAsync(Runnable task) {
+        return CompletableFuture.runAsync(task, threads);
+    }
+
+    private <T> CompletableFuture<T> supplyAsync(java.util.function.Supplier<T> task) {
+        return CompletableFuture.supplyAsync(task, threads);
+    }
+
     private final AtomicLong now = new AtomicLong();
 
     @Test
@@ -243,7 +262,7 @@ class ScanRegistryTest {
 
         var borrow = registry.borrow(borrowed);
         var iterator = borrow.values();
-        var closing = CompletableFuture.runAsync(store::close);
+        var closing = runAsync(store::close);
         await(() -> store.pins().isClosed(), "the close refuses new pins");
         Thread.sleep(200);
         assertFalse(closing.isDone(), "the close waits for the open iterator");
@@ -300,7 +319,7 @@ class ScanRegistryTest {
                 RaftPeerRole.LEADER)).join();
         var borrow = registry.borrow(borrowedId);
         borrow.values().seekToFirst();
-        var closing = CompletableFuture.runAsync(() -> {
+        var closing = runAsync(() -> {
             try {
                 machine.close();
             } catch (IOException e) {
@@ -311,7 +330,7 @@ class ScanRegistryTest {
         Thread.sleep(200);
         assertFalse(closing.isDone(), "the close waits for the open iterator");
         // The monitor is free while the close waits: another caller is answered at once.
-        var probe = CompletableFuture.supplyAsync(() -> {
+        var probe = supplyAsync(() -> {
             try {
                 machine.checkActive();
                 return "active";
