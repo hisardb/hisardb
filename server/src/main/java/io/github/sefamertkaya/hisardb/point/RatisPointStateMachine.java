@@ -44,6 +44,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private boolean closing;
     private boolean closed;
 
+    private final Object snapshotLock = new Object();
     private volatile long recordBase = -1;
     private java.nio.file.Path recordRoot;
 
@@ -112,14 +113,18 @@ final class RatisPointStateMachine extends BaseStateMachine {
      */
     @Override
     public long takeSnapshot() throws IOException {
-        if (checkpoints == null || installing) {
-            return super.takeSnapshot();
+        // Ratis calls this on the updater thread and an install attempt may call it on its own. The lock keeps the
+        // install check, the publication and the reported base together, and orders them against an install start.
+        synchronized (snapshotLock) {
+            if (checkpoints == null || installing) {
+                return super.takeSnapshot();
+            }
+            checkActive();
+            var base = checkpoints.checkpoint();
+            checkActive();
+            published = new PublishedSnapshot(TermIndex.valueOf(base.term(), base.index()));
+            return base.index();
         }
-        checkActive();
-        var base = checkpoints.checkpoint();
-        checkActive();
-        published = new PublishedSnapshot(TermIndex.valueOf(base.term(), base.index()));
-        return base.index();
     }
 
     /**
@@ -336,15 +341,23 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * Fences serving and the apply sequence for an adoption of {@code offered}. Holding the monitor means no apply is
      * running, and later ones fail. Rejects an offer that is not ahead of the applied prefix, so nothing rolls back.
      */
-    synchronized void beginInstall(TermIndex offered) throws IOException {
+    void beginInstall(TermIndex offered) throws IOException {
+        synchronized (snapshotLock) {
+            synchronized (this) {
+                beginInstallLocked(offered);
+            }
+        }
+    }
+
+    private void beginInstallLocked(TermIndex offered) throws IOException {
         ensureActive();
         var base = published;
         if (base != null && offered.getIndex() <= base.getIndex()) {
             throw new IOException("The offered position " + offered + " is not ahead of the published base "
                     + base.getTermIndex());
         }
-        // Ratis refuses appends while it waits for the answer and the fetch enforces the leader's need, so an offer
-        // ahead of the log end is implied today. This is the local guard that an answer never moves the log back.
+        // The attempt fetches only offers at or beyond the log end, which is at or beyond the applied prefix. This is
+        // the local guard that an answer never moves the store back.
         if (offered.getIndex() <= getLastAppliedTermIndex().getIndex()) {
             throw new IOException("The offered position " + offered + " is not ahead of the applied prefix "
                     + getLastAppliedTermIndex());
@@ -358,7 +371,15 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * Answers a notification whose need this follower's own published base already covers. Nothing is fetched or
      * published: the node fences and Ratis reloads it from that base, replaying the retained log after it.
      */
-    synchronized void adoptPublished(TermIndex base) throws IOException {
+    void adoptPublished(TermIndex base) throws IOException {
+        synchronized (snapshotLock) {
+            synchronized (this) {
+                adoptPublishedLocked(base);
+            }
+        }
+    }
+
+    private void adoptPublishedLocked(TermIndex base) throws IOException {
         ensureActive();
         var current = published;
         if (current == null || !current.getTermIndex().equals(base)) {
@@ -405,6 +426,20 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /** The division's current Raft term, which Ratis persists before it acts on a leader's notification. */
+    /**
+     * The index of the last entry in the division's Raft log. An install must never answer below it: Ratis 3.2.1
+     * then resets the log writer to the answered index while the entries after it stay in the log, and the next
+     * append fails the writer's index check and closes the division.
+     */
+    long lastLogIndex() throws IOException {
+        try {
+            var log = getServer().getNow(null).getDivision(getGroupId()).getRaftLog();
+            return log.getNextIndex() - 1;
+        } catch (NullPointerException | IOException missing) {
+            throw new IOException("The Raft division is not available", missing);
+        }
+    }
+
     long currentTerm() throws IOException {
         try {
             return getServer().getNow(null).getDivision(getGroupId()).getInfo().getCurrentTerm();

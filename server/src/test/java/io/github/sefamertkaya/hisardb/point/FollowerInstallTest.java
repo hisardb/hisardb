@@ -1,8 +1,10 @@
 package io.github.sefamertkaya.hisardb.point;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
@@ -43,6 +45,8 @@ class FollowerInstallTest {
         publisher = LocalCheckpoints.createPublisher(temp.resolve("checkpoints"), group, INCARNATION, cut -> {});
         install = new FollowerInstall(machine, publisher, group, INCARNATION, RaftPeerId.valueOf("point-1"), temp,
                 (term, index, command) -> {}, Duration.ofSeconds(2));
+        // No Ratis division here: the follower's log is empty.
+        install.useLogEnd(() -> -1);
     }
 
     @AfterEach
@@ -81,6 +85,59 @@ class FollowerInstallTest {
         assertTrue(install.lastFailure().getMessage().contains("not a peer of the group"),
                 install.lastFailure().getMessage());
         assertFalse(future.isDone());
+    }
+
+    @Test
+    void aFollowerThatAlreadyAppliedWhatTheLeaderNeedsAnswersWithItsOwnCheckpoint() throws Exception {
+        Path root = temp.resolve("own");
+        java.nio.file.Files.createDirectories(root);
+        var store = RocksPointStore.create(root.resolve("points"), INCARNATION);
+        var ownPublisher = LocalCheckpoints.createPublisher(root.resolve("checkpoints"), group, INCARNATION,
+                cut -> {});
+        var checkpoints = LocalCheckpoints.over(ownPublisher, store, group, INCARNATION);
+        try (var own = new RatisPointStateMachine(store, group, INCARNATION, index -> {}, -1, checkpoints);
+                var attempt = new FollowerInstall(own, ownPublisher, group, INCARNATION,
+                        RaftPeerId.valueOf("point-1"), root, (term, index, command) -> {}, Duration.ofSeconds(2))) {
+            own.notifyTermIndexUpdated(1, 0);
+            own.applyTransaction(transaction(own, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            own.notifyTermIndexUpdated(1, 2);
+            // An unapplied entry at the end of the log: the own prefix does not reach it, so no answer from it.
+            var logEnd = new java.util.concurrent.atomic.AtomicLong(3);
+            attempt.useLogEnd(logEnd::get);
+            var pending = attempt.notified(role("point-9"), TermIndex.valueOf(1, 3));
+            long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (attempt.lastFailure() == null && System.nanoTime() < until) {
+                Thread.sleep(20);
+            }
+            assertTrue(attempt.lastFailure().getMessage().contains("not a peer of the group"),
+                    "it went on to fetch, from a leader outside the group: " + attempt.lastFailure());
+            assertFalse(pending.isDone());
+            assertTrue(ownPublisher.current().isEmpty(), "and published nothing");
+
+            // Once the log ends at the applied prefix the attempt answers with a checkpoint of it. The leader is
+            // outside the group, so any fetch would fail: the answer must come from the own prefix.
+            logEnd.set(2);
+            var answer = pending
+                    .get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(TermIndex.valueOf(1, 2), answer);
+            assertEquals(2, ownPublisher.current().orElseThrow().index(), "the answer is a published base");
+            assertEquals(java.util.List.of(new PointRecoveryWitness.Position(1, 2)), InstallRecord.read(root));
+            assertThrows(RatisPointNode.UnavailableException.class, own::ensureReady,
+                    "the node waits for the reload like after any install");
+        } finally {
+            ownPublisher.close();
+        }
+    }
+
+    private static org.apache.ratis.statemachine.TransactionContext transaction(RatisPointStateMachine machine,
+            long term, long index, ByteString command) {
+        var data = org.apache.ratis.thirdparty.com.google.protobuf.ByteString.copyFrom(command.asReadOnlyByteBuffer());
+        var entry = org.apache.ratis.proto.RaftProtos.LogEntryProto.newBuilder().setTerm(term).setIndex(index)
+                .setStateMachineLogEntry(org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto.newBuilder()
+                        .setLogData(data)).build();
+        return org.apache.ratis.statemachine.TransactionContext.newBuilder().setStateMachine(machine)
+                .setServerRole(RaftPeerRole.FOLLOWER).setLogEntry(entry).build();
     }
 
     private RoleInfoProto role(String leader) {

@@ -67,6 +67,18 @@ final class FollowerInstall implements AutoCloseable {
 
     private volatile Hook hook = step -> {};
 
+    /** Where the follower's Raft log ends. A seam so that unit tests without a Ratis division can supply it. */
+    @FunctionalInterface
+    interface LogEnd {
+        long get() throws IOException;
+    }
+
+    private volatile LogEnd logEnd;
+
+    void useLogEnd(LogEnd logEnd) {
+        this.logEnd = logEnd;
+    }
+
     void onStep(Hook hook) {
         this.hook = hook;
     }
@@ -90,6 +102,7 @@ final class FollowerInstall implements AutoCloseable {
         this.voterRoot = voterRoot;
         this.beforeWrite = beforeWrite;
         this.fetchDeadline = fetchDeadline;
+        this.logEnd = machine::lastLogIndex;
         this.executor = Executors.newSingleThreadExecutor(task -> {
             var thread = new Thread(task, "point-install-" + localId);
             thread.setDaemon(true);
@@ -170,12 +183,21 @@ final class FollowerInstall implements AutoCloseable {
 
     /** One try: fetch, verify, fence, publish. Returns the position that is now this follower's published base. */
     private TermIndex once() throws IOException, InterruptedException {
-        long need = needIndex;
+        // An answer must cover what the leader no longer has and must not lie below this follower's last log entry
+        // (see RatisPointStateMachine.lastLogIndex). Ratis refuses appends until the answer, so the log end is fixed.
+        long need = Math.max(needIndex, logEnd.get());
         var own = publisher.current();
+        if ((own.isEmpty() || own.get().index() < need) && machine.getLastAppliedTermIndex().getIndex() >= need) {
+            // The follower already applied all of its log and what the leader no longer has: the leader's view of it
+            // was stale. A fetched offer would be refused as not ahead of the applied prefix, so publish a checkpoint
+            // of the own prefix and answer with that instead.
+            machine.takeSnapshot();
+            own = publisher.current();
+        }
         if (own.isPresent() && own.get().index() >= need) {
-            // This follower's published base already covers what the leader no longer has. After a restart Ratis
-            // answers such a notification itself from the reported snapshot, so this path is defensive. Answer with
-            // the base: Ratis reloads from it and replays the log.
+            // This follower's published base covers what the leader no longer has and its whole log. After a restart
+            // Ratis answers such a notification itself from the reported snapshot. Answer with the base: Ratis
+            // reloads from it.
             var base = TermIndex.valueOf(own.get().term(), own.get().index());
             InstallRecord.write(voterRoot, base.getTerm(), base.getIndex());
             machine.adoptPublished(base);

@@ -247,6 +247,12 @@ final class RatisPointStateMachineTest {
             // An offer that is not ahead of the published base is refused and changes nothing.
             assertThrows(IOException.class,
                     () -> machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 1)));
+            // So are one below it and one at its index with another term. Both are also not ahead of the applied
+            // prefix, so this does not show which of the two guards refused them.
+            assertThrows(IOException.class,
+                    () -> machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 0)));
+            assertThrows(IOException.class,
+                    () -> machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(2, 1)));
             machine.ensureReady();
             var put = PointCommandCodec.encode(new PointCommand.Put(ByteString.copyFromUtf8("k"),
                     ByteString.copyFromUtf8("v"), INCARNATION, mutationId(100, 1), 100));

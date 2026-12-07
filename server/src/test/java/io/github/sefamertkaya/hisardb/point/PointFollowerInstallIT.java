@@ -134,21 +134,133 @@ class PointFollowerInstallIT {
         }
     }
 
+    @Test
+    @Timeout(300)
+    void aCorruptOfferedImageIsRefusedUntilTheLeaderPublishesAGoodOne() throws Exception {
+        int lagging;
+        int other;
+        try (var cluster = start()) {
+            int leader = cluster.awaitLeader();
+            lagging = (leader + 1) % PointFaultCluster.VOTERS;
+            other = (leader + 2) % PointFaultCluster.VOTERS;
+            var follower = cluster.nodes().get(lagging);
+            var corrupted = new AtomicInteger();
+            lagPastAPurge(cluster, leader, lagging, other, 1,
+                    () -> corrupted.set(corruptImages(cluster.voterRoot(leader))));
+            assertTrue(corrupted.get() > 0, "the leader's image was damaged");
+            await(() -> follower.installFailure().isPresent(), "the follower tries the damaged image");
+            long before = follower.logProgress().applied();
+            Thread.sleep(3_000);
+            var failure = follower.installFailure().orElseThrow();
+            assertTrue(failure.getMessage().contains("Digest mismatch"), failure.toString());
+            assertTrue(Files.notExists(cluster.voterRoot(lagging).resolve("checkpoints")
+                    .resolve(CheckpointPublisher.POINTER)), "nothing was published from the damaged image");
+            assertTrue(follower.publishedBase().isEmpty());
+            assertEquals(before, follower.logProgress().applied(), "the follower waits without applying");
+
+            // The leader publishes a new, intact base; the waiting attempt then installs it.
+            write(cluster, leader, 306, 10);
+            long newBase = cluster.nodes().get(leader).takeCheckpoint(30).orElseThrow().getIndex();
+            long target = cluster.nodes().get(leader).logProgress().committed();
+            awaitApplied(follower, target);
+            assertTrue(follower.publishedBase().orElseThrow().getIndex() >= newBase,
+                    "the follower installed the intact base");
+            write(cluster, leader, 316, 10);
+            long committed = cluster.nodes().get(leader).logProgress().committed();
+            for (var node : cluster.nodes()) {
+                awaitApplied(node, committed);
+            }
+        }
+        var expected = dump(newestGeneration(directory.resolve("point-" + other)));
+        var actual = dump(newestGeneration(directory.resolve("point-" + lagging)));
+        for (String family : List.of("values", "outcomes", "expiry")) {
+            assertEquals(expected.get(family), actual.get(family), "column family " + family);
+        }
+        assertEquals(withoutPosition(expected.get("default").get(hex("point-state"))),
+                withoutPosition(actual.get("default").get(hex("point-state"))), "watermark and retry counter");
+    }
+
+    @Test
+    @Timeout(300)
+    void aFollowerThatLagsAgainAfterAnInstallInstallsAgain() throws Exception {
+        int lagging;
+        int other;
+        try (var cluster = start()) {
+            int leader = cluster.awaitLeader();
+            lagging = (leader + 1) % PointFaultCluster.VOTERS;
+            other = (leader + 2) % PointFaultCluster.VOTERS;
+            var follower = cluster.nodes().get(lagging);
+            lagPastAPurge(cluster, leader, lagging, other);
+            awaitApplied(follower, cluster.nodes().get(leader).logProgress().committed());
+            long first = follower.publishedBase().orElseThrow().getIndex();
+
+            lagPastAPurge(cluster, leader, lagging, other, 400, () -> {});
+            long target = cluster.nodes().get(leader).logProgress().committed();
+            awaitApplied(follower, target);
+            long second = follower.publishedBase().orElseThrow().getIndex();
+            assertTrue(second > first, "a second install moved the base from " + first + " to " + second);
+            write(cluster, leader, 800, 10);
+            long committed = cluster.nodes().get(leader).logProgress().committed();
+            for (var node : cluster.nodes()) {
+                awaitApplied(node, committed);
+            }
+            assertEquals(List.of(), InstallRecord.read(cluster.voterRoot(lagging)),
+                    "both install positions were retired");
+        }
+        var expected = dump(newestGeneration(directory.resolve("point-" + other)));
+        var actual = dump(newestGeneration(directory.resolve("point-" + lagging)));
+        for (String family : List.of("values", "outcomes", "expiry")) {
+            assertEquals(expected.get(family), actual.get(family), "column family " + family);
+        }
+        assertEquals(withoutPosition(expected.get("default").get(hex("point-state"))),
+                withoutPosition(actual.get("default").get(hex("point-state"))), "watermark and retry counter");
+    }
+
     /** Isolates a follower, lets the other two checkpoint and purge past it, and heals. Returns what it had flushed. */
     private long lagPastAPurge(PointFaultCluster cluster, int leader, int lagging, int other) throws Exception {
+        return lagPastAPurge(cluster, leader, lagging, other, 1, () -> {});
+    }
+
+    @FunctionalInterface
+    private interface Step {
+        void run() throws Exception;
+    }
+
+    private long lagPastAPurge(PointFaultCluster cluster, int leader, int lagging, int other, int first,
+            Step beforeHeal) throws Exception {
         var follower = cluster.nodes().get(lagging);
-        write(cluster, leader, 1, 5);
+        write(cluster, leader, first, 5);
         awaitApplied(follower, cluster.nodes().get(leader).logProgress().committed());
         isolated.set(lagging);
         long followerFlushed = follower.logProgress().flushed();
-        write(cluster, leader, 6, 300);
+        write(cluster, leader, first + 5, 300);
         awaitApplied(cluster.nodes().get(other), cluster.nodes().get(leader).logProgress().committed());
         cluster.nodes().get(leader).takeCheckpoint(30).orElseThrow();
         cluster.nodes().get(other).takeCheckpoint(30).orElseThrow();
-        await(() -> lowestSegmentStart(cluster.voterRoot(leader)) > followerFlushed + 1,
-                "the leader purges past the isolated follower");
+        // Both, so that whichever of them leads after the heal no longer holds what the follower needs.
+        await(() -> lowestSegmentStart(cluster.voterRoot(leader)) > followerFlushed + 1
+                && lowestSegmentStart(cluster.voterRoot(other)) > followerFlushed + 1,
+                "both other voters purge past the isolated follower");
+        beforeHeal.run();
         isolated.set(-1);
         return followerFlushed;
+    }
+
+    /**
+     * Flips a byte in every RocksDB options file of a voter's checkpoint images. Those files are copied into an
+     * image, never linked to the live store, so the voter itself keeps working.
+     */
+    private static int corruptImages(Path voterRoot) throws IOException {
+        int corrupted = 0;
+        try (Stream<Path> files = Files.walk(voterRoot.resolve("checkpoints").resolve(CheckpointPublisher.IMAGES))) {
+            for (Path file : files.filter(path -> path.getFileName().toString().startsWith("OPTIONS-")).toList()) {
+                byte[] bytes = Files.readAllBytes(file);
+                bytes[bytes.length / 2] ^= 0x20;
+                Files.write(file, bytes);
+                corrupted++;
+            }
+        }
+        return corrupted;
     }
 
     private PointFaultCluster start() throws IOException {
