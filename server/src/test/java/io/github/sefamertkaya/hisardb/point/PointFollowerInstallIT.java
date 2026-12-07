@@ -216,6 +216,124 @@ class PointFollowerInstallIT {
                 withoutPosition(actual.get("default").get(hex("point-state"))), "watermark and retry counter");
     }
 
+    /**
+     * Crash matrix row "delay final publication of local S until after follower installation at a later S and
+     * purge" (M1-02f1). The follower's own publication of its prefix is held before its pointer switch while the
+     * other voters purge past it and it is notified to install. The install waits behind the held publication, which
+     * holds the snapshot lock, so it cannot finish first. After the release the local base is published, then the
+     * install publishes the later base, and neither the live pointer nor a restart over the retained log goes back to
+     * the local base.
+     */
+    @Test
+    @Timeout(300)
+    void aLocalPublicationHeldAcrossAnInstallNeverLowersTheBase() throws Exception {
+        var holdSlot = new AtomicInteger(-1);
+        var held = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var heldOn = new java.util.concurrent.atomic.AtomicReference<String>();
+        CheckpointPublisher.Hook hook = cut -> {
+            int slot = holdSlot.get();
+            String thread = Thread.currentThread().getName();
+            if (slot >= 0 && cut == CheckpointPublisher.Cut.POINTER_STAGED && thread.startsWith("point-" + slot + "@")
+                    && heldOn.compareAndSet(null, thread)) {
+                held.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while held", e);
+                }
+            }
+        };
+        int lagging;
+        long localBase;
+        long installed;
+        org.apache.ratis.protocol.RaftGroup group;
+        ByteString incarnation;
+        var background = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (var cluster = start(hook)) {
+            group = cluster.group();
+            incarnation = cluster.incarnation();
+            int leader = cluster.awaitLeader();
+            lagging = (leader + 1) % PointFaultCluster.VOTERS;
+            int other = (leader + 2) % PointFaultCluster.VOTERS;
+            var follower = cluster.nodes().get(lagging);
+            write(cluster, leader, 1, 5);
+            awaitApplied(follower, cluster.nodes().get(leader).logProgress().committed());
+            isolated.set(lagging);
+            localBase = follower.logProgress().applied();
+            long followerFlushed = follower.logProgress().flushed();
+
+            holdSlot.set(lagging);
+            var local = background.submit(() -> follower.takeCheckpoint(120));
+            assertTrue(held.await(30, TimeUnit.SECONDS), "the follower's local publication reaches the hold");
+            System.out.printf("Held the local publication of %d on %s%n", localBase, heldOn.get());
+
+            write(cluster, leader, 6, 300);
+            awaitApplied(cluster.nodes().get(other), cluster.nodes().get(leader).logProgress().committed());
+            cluster.nodes().get(leader).takeCheckpoint(30).orElseThrow();
+            cluster.nodes().get(other).takeCheckpoint(30).orElseThrow();
+            await(() -> lowestSegmentStart(cluster.voterRoot(leader)) > followerFlushed + 1
+                    && lowestSegmentStart(cluster.voterRoot(other)) > followerFlushed + 1,
+                    "both other voters purge past the isolated follower");
+            isolated.set(-1);
+
+            String installThread = "point-install-point-" + lagging;
+            await(() -> blocked(installThread), "the install attempt waits behind the held local publication");
+            Thread.sleep(2_000);
+            System.out.println("The install attempt waits at " + waitingAt(installThread));
+            assertEquals(0, follower.reloadsStarted(), "nothing was installed while the local publication was held");
+            assertTrue(follower.publishedBase().isEmpty(), "nothing was published while the local publication was held");
+            assertTrue(blocked(installThread), "the install attempt is still waiting");
+
+            release.countDown();
+            var localResult = local.get(60, TimeUnit.SECONDS);
+            assertTrue(localResult.orElseThrow().getIndex() >= localBase, "the held local publication completed");
+
+            long target = cluster.nodes().get(leader).logProgress().committed();
+            await(() -> {
+                var failure = follower.installFailure();
+                if (failure.isPresent()) {
+                    throw new AssertionError("the install attempt failed", failure.get());
+                }
+                return follower.logProgress().applied() >= target;
+            }, "the follower installs after the release and catches up to " + target);
+            assertTrue(follower.reloadsStarted() > 0, "the follower installed");
+            installed = follower.publishedBase().orElseThrow().getIndex();
+            assertTrue(installed > localBase, "the installed base " + installed + " is above the local " + localBase);
+        } finally {
+            release.countDown();
+            background.shutdownNow();
+        }
+        try (var publisher = LocalCheckpoints.openPublisher(directory.resolve("point-" + lagging).resolve("checkpoints"),
+                group, incarnation)) {
+            long pointer = publisher.current().orElseThrow().index();
+            assertTrue(pointer >= installed, "the pointer names the installed base or a later one, not the local one: "
+                    + pointer);
+        }
+        try (var restarted = RatisPointNode.recover(directory.resolve("point-" + lagging),
+                RaftPeerId.valueOf("point-" + lagging), group, incarnation)) {
+            assertTrue(restarted.restoredFrom().orElseThrow().getIndex() >= installed,
+                    "a restart over the retained log uses the installed base or a later one, never the local one");
+        }
+    }
+
+    /** The innermost project frames of a thread, which show the monitor it waits for. */
+    private static String waitingAt(String threadName) {
+        return Thread.getAllStackTraces().entrySet().stream().filter(e -> e.getKey().getName().equals(threadName))
+                .findFirst().map(e -> java.util.Arrays.stream(e.getValue())
+                        .filter(f -> f.getClassName().startsWith("io.github.sefamertkaya")).limit(3)
+                        .map(f -> f.getClassName().substring(f.getClassName().lastIndexOf('.') + 1) + "."
+                                + f.getMethodName() + ":" + f.getLineNumber())
+                        .collect(java.util.stream.Collectors.joining(" < ")))
+                .orElse("(no such thread)");
+    }
+
+    private static boolean blocked(String threadName) {
+        return Thread.getAllStackTraces().keySet().stream()
+                .anyMatch(t -> t.getName().equals(threadName) && t.getState() == Thread.State.BLOCKED);
+    }
+
     /** Isolates a follower, lets the other two checkpoint and purge past it, and heals. Returns what it had flushed. */
     private long lagPastAPurge(PointFaultCluster cluster, int leader, int lagging, int other) throws Exception {
         return lagPastAPurge(cluster, leader, lagging, other, 1, () -> {});
@@ -264,6 +382,10 @@ class PointFollowerInstallIT {
     }
 
     private PointFaultCluster start() throws IOException {
+        return start(cut -> {});
+    }
+
+    private PointFaultCluster start(CheckpointPublisher.Hook publisherHook) throws IOException {
         var hooks = List.<RocksPointStore.BeforeWrite>of((t, i, c) -> {}, (t, i, c) -> {}, (t, i, c) -> {});
         return PointFaultCluster.start(directory, hooks, (sender, receiver) -> {
             int blocked = isolated.get();
@@ -272,7 +394,7 @@ class PointFollowerInstallIT {
             }
             var id = RaftPeerId.valueOf("point-" + blocked);
             return !sender.equals(id) && !receiver.equals(id);
-        }, PointFollowerInstallIT::installing);
+        }, PointFollowerInstallIT::installing, publisherHook);
     }
 
     private static void installing(RaftProperties properties) {

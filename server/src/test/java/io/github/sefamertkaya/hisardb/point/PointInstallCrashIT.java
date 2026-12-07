@@ -332,6 +332,91 @@ class PointInstallCrashIT {
     }
 
     /** Cuts the victim off in both directions and lets the leader, and the other voter if asked, purge past it. */
+    /**
+     * Crash matrix row "follower publishes S, then dies ... during reload/purge" (M1-02f2). After Ratis consumed the
+     * install answer it purges the follower's old log below the installed base. The follower first fills many
+     * segments, so that purge removes many files, and is killed as soon as the first one disappears. The kill lands
+     * inside the purge only sometimes; every state must restart from the installed base and converge.
+     */
+    @org.junit.jupiter.api.RepeatedTest(3)
+    @Timeout(400)
+    void aFollowerKilledWhileRatisPurgesItsOldLogAfterAnInstallRecovers() throws Exception {
+        try (var cluster = new Processes(directory)) {
+            cluster.startVoters();
+            int leader = awaitLeader(cluster, -1);
+            write(cluster, leader, 500);
+            awaitCaughtUp(cluster, -1);
+            int victim = (leader + 1) % cluster.size();
+            int other = (leader + 2) % cluster.size();
+            Path victimRoot = cluster.voterPath(victim);
+            isolateAndPurgePast(cluster, leader, victim, other, true);
+            var segmentsBefore = segmentNames(victimRoot);
+            long base = pointerOf(cluster, leader).orElseThrow().index();
+
+            healAll(cluster);
+            long deadline = System.nanoTime() + Duration.ofSeconds(120).toNanos();
+            while (segmentCountOrMax(victimRoot) >= segmentsBefore.size()) {
+                if (System.nanoTime() > deadline) {
+                    fail("The follower never purged its old log after the install");
+                }
+                Thread.sleep(0, 200_000);
+            }
+            cluster.voter(victim).kill();
+            var remaining = segmentNames(victimRoot);
+            assertContiguous(remaining);
+            assertEquals(base, pointerOf(cluster, victim).orElseThrow().index(),
+                    "the installed base is published before Ratis purges the old log");
+            System.out.printf("Killed at the post-install purge: %d segments before, %d after the kill (%s), base %d%n",
+                    segmentsBefore.size(), remaining.size(),
+                    remaining.stream().anyMatch(segmentsBefore::contains) && remaining.size() > 1
+                            ? "partial purge" : "purge complete", base);
+
+            write(cluster, leader, 10);
+            long barrier = cluster.voter(leader).sampleProgress().committed();
+            var restarted = cluster.recover(victim);
+            assertEquals(base, restarted.restoredFrom().orElseThrow(), "the restart uses the installed base");
+            awaitApplied(restarted, barrier);
+            write(cluster, awaitLeader(cluster, -1), 5);
+            awaitCaughtUp(cluster, -1);
+            assertEquals(List.of(), InstallRecord.read(victimRoot),
+                    "the record is gone once the log holds an entry after the base");
+            stopAndCompare(cluster, victim, base);
+        }
+    }
+
+    /** The number of segment files, or the largest count while the directory is changing under the listing. */
+    private static long segmentCountOrMax(Path voterRoot) {
+        try {
+            return segmentNames(voterRoot).size();
+        } catch (IOException | java.io.UncheckedIOException e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    private static final Pattern CLOSED_SEGMENT = Pattern.compile("log_(\\d+)-(\\d+)");
+    private static final Pattern OPEN_SEGMENT = Pattern.compile("log_inprogress_(\\d+)");
+
+    /** Every retained segment follows the previous one without a gap, and at most the last one is open. */
+    private static void assertContiguous(List<String> names) {
+        var ranges = new TreeMap<Long, Long>();
+        for (String name : names) {
+            var closed = CLOSED_SEGMENT.matcher(name);
+            var open = OPEN_SEGMENT.matcher(name);
+            if (closed.matches()) {
+                ranges.put(Long.parseLong(closed.group(1)), Long.parseLong(closed.group(2)));
+            } else if (open.matches()) {
+                ranges.put(Long.parseLong(open.group(1)), Long.MAX_VALUE);
+            }
+        }
+        long expected = -1;
+        for (var range : ranges.entrySet()) {
+            if (expected >= 0) {
+                assertEquals(expected, range.getKey(), "the retained segments are contiguous: " + names);
+            }
+            expected = range.getValue() == Long.MAX_VALUE ? -1 : range.getValue() + 1;
+        }
+    }
+
     private void isolateAndPurgePast(Processes cluster, int leader, int victim, int other, boolean otherPurges)
             throws Exception {
         long victimFlushed = cluster.voter(victim).sampleProgress().flushed();
