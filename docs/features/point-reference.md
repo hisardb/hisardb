@@ -522,4 +522,4 @@ M1-03a adds the wire contract of the single-group scan ([ADR 0004](../adr/0004-s
 
 Deliberate breakages each failed a test: comparing bounds as signed bytes, rejecting equal bounds, and leaving the store generation out of the MAC. The constant-time comparison of the MAC is not tested.
 
-On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with nine protocol, 124 server unit and 71 integration tests.
+On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with nine protocol, 124 server unit and 71 integration tests. The same tests passed on Linux x86-64 in [CI run 47844214833](https://github.com/sefamertkaya/hisardb/actions/runs/47844214833) for commit b8a1c59.

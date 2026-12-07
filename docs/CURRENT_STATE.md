@@ -74,7 +74,7 @@
 
 **M1-02 complete.** Maintainer decision, December 7, 2026: the restore row of the crash matrix moves to M3-02, the reported availability state to M3-01, and power loss with filesystem sync behavior becomes M1-04, an M1 exit criterion that does not block M1-03.
 
-**M1-03a complete.** The scan wire contract, the `ScanMarker` log command (operation 4), input validation and the HMAC token format exist; the server answers `Scan` with `UNIMPLEMENTED` ([Scan contract](features/point-reference.md#scan-contract)). Linux CI: LINUX_CI_PLACEHOLDER.
+**M1-03a complete.** The scan wire contract, the `ScanMarker` log command (operation 4), input validation and the HMAC token format exist; the server answers `Scan` with `UNIMPLEMENTED` ([Scan contract](features/point-reference.md#scan-contract)). The same tests passed on Linux x86-64 in [CI run 47844214833](https://github.com/sefamertkaya/hisardb/actions/runs/47844214833) for commit b8a1c59.
 
 **Resume at M1-03b** in the [backlog](BACKLOG.md): reservations, capture in apply and the view registry ([ADR 0004](adr/0004-single-group-scan.md) decisions 2, 3 and 8). First action: give `RocksPointStore` a random generation ID and a snapshot count check (`rocksdb.num-snapshots`), then design the registry's lock order against `RatisPointStateMachine` (registry before the monitor; drain outside it) and list every store close path (node close, the install swap in `reinitialize`, the close after a failed restore). M1-04 (power loss on Linux) is Ready and independent. Two ADR 0003 maintainer decisions still gate enabling the install switches outside tests: peer authentication, and bandwidth and space limits. M1-02d3d (an intermittent Linux failure) is still open. Unmeasured: the checkpoint cost on the updater thread.
 
