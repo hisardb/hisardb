@@ -23,7 +23,7 @@ Build `hisardb-ratis-server`, a reactor module that is the upstream `ratis-serve
 
 Everything else, including the deduplication, the wire protocol and the on-disk format, stays upstream behavior. The server module excludes `org.apache.ratis:ratis-server` and the enforcer bans it, so the unpatched class cannot return through `ratis-grpc` or `ratis-metrics-default`. `RatisAppendAcknowledgementTest` fails on the unpatched class and passes on the patched one.
 
-The patch is HisarDB-owned until an upstream release fixes the defect; the [draft report](../research/2026-12-08-ratis-jira-draft.md) waits for the maintainer to file it.
+The patch is HisarDB-owned until an upstream release fixes the defect; the [two draft reports](../research/2026-12-08-ratis-jira-draft.md), the skipped append and the pending truncation, wait for the maintainer to file them.
 
 ## Alternatives considered
 

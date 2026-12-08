@@ -1,8 +1,12 @@
-# Draft: Apache Ratis issue for the skipped-append acknowledgement
+# Drafts: two Apache Ratis issues from the skipped-append probe
 
-Status: draft for the maintainer to review and file. Not submitted. Before attaching the probe, remove the lines of its header comment that refer to this repository. Evidence: [research note](2026-12-08-ratis-skipped-append.md).
+Status: drafts for the maintainer to review and file. Not submitted. File issue A first, then replace the placeholder `[issue A]` in issue B with its key, and add a link back from A. Before attaching the probe, remove the lines of its header comment that refer to this repository. Evidence: [research note](2026-12-08-ratis-skipped-append.md).
+
+Both issues use the same attachment, `RatisSkippedAppendProbe.java`. It runs every case on each run and takes the Ratis version from the classpath. Issue A uses its LONGER, EQUAL, NEWER and CONTROL cases, and issue B uses its TRUNCATE case.
 
 ---
+
+## Issue A
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Critical
 
@@ -29,7 +33,7 @@ Requests with the same start index reach a follower in practice when the leader 
 
 ### Reproduction
 
-A self-contained program drives one real follower (`RaftServer` with a `BaseStateMachine` that implements `DataApi` and holds the first `flush(long)` call) and calls `appendEntriesAsync` directly, playing the leaders. It is attached as `RatisSkippedAppendProbe.java`. Results on 3.2.1 and on 3.3.1 with the default setting, identical in three runs of each:
+A self-contained program drives one real follower (`RaftServer` with a `BaseStateMachine` that implements `DataApi` and holds the first `flush(long)` call) and calls `appendEntriesAsync` directly, playing the leaders. It is attached as `RatisSkippedAppendProbe.java`; the cases below are its LONGER, EQUAL, NEWER and CONTROL lines. Results on 3.2.1 and on 3.3.1 with the default setting, identical in three runs of each:
 
 | Case | Reply to B | Follower log after the flush is released | Follower commit index | Next heartbeat |
 | --- | --- | --- | --- | --- |
@@ -40,40 +44,65 @@ A self-contained program drives one real follower (`RaftServer` with a `BaseStat
 
 With `raft.server.log.append-entries.compose.enabled=false` on 3.3.1, the first and third cases are correct (B goes through `RaftLog.append`, which skips or truncates), but the resend case replies SUCCESS before A's entries are flushed (the follower's flush index was -1 when the reply completed): `SegmentedRaftLog.appendImpl` returns no futures for entries already in the cache, so `JavaUtils.allOf` completes at once. That acknowledges entries that are not yet durable. Disabling the compose path may also bring back the concurrent appends that RATIS-2235 serialized; we have not checked that.
 
-### A related window: commit index above the durable log during a truncation
-
-This may deserve a separate issue. When a request from a newer leader conflicts with the follower's log, `SegmentedRaftLog.appendImpl` truncates the cache at once and queues a `TruncateLog` task, and the new entries follow in the cache. `TruncateLog.execute` truncates the segment files, waits for `StateMachine.DataApi.truncate`, and only then lowers the flush index (`flushIndex.setUnconditionally`); the new entries are written after that. Until then the flush index still covers the replaced range.
-
-A heartbeat does not wait for the append. In that window, a heartbeat from the new leader whose previous entry is one of the new entries passes the consistency check against the cache. The follower then sets its commit index to `effectiveCommitIndex`, capped at the stale flush index. Requests with entries are not affected, because the compose path chains each append on the previous one.
-
-Reproduced on 3.2.1 and on 3.3.1 with either compose setting, three runs each, with the state machine holding the truncate future:
-
-| Step | Follower state |
-| --- | --- |
-| Log t1/0..t1/2 flushed, commit index 0 | |
-| B from the term 2 leader: previous (1,0), entries 1..2 of term 2, truncation held | flush index 2, cache t1/0, t2/1, t2/2 |
-| Heartbeat at (2,2) with leaderCommit 2 | SUCCESS, commit index 2, state machine applied (2,2) |
-| Release the truncation | B: SUCCESS matchIndex 2 after its flush |
-
-The committed entries are the right ones, since they come from the cache and the leader reports them committed. But the follower commits and applies entries that its durable log does not hold: index 1..2 holds the truncated term 1 entries or nothing. We did not test what a crash in this window leaves after a restart.
-
-On 3.3.1 with `raft.server.log.append-entries.compose.enabled=false`, B's own reply also completed while the flush index was 0, before B's entries were flushed. We did not examine why.
-
 ### Suggested fix
 
 Make the reply and the follower's commit depend on the log rather than on the request. After the append future completes, acknowledge the highest index of the request (its previous entry, then its entries in order) that the log holds with the same term and that is durable. Update the follower's commit index no further than that index, for heartbeats too. A request whose entries were skipped then reports what the follower really holds, and the leader resends the rest.
 
-"Durable" must exclude a truncation in progress, not just compare with the flush index: an append that overlaps the log can mark its first index before it changes the cache and clear the mark when it completes. The bound is then the flush index, kept below that mark, but never below the snapshot index.
+A bound of the flush index alone is not enough while a truncation is pending; [issue B] describes that window and the extra bound it needs. We are testing both bounds together on 3.2.1, about 70 lines in `RaftServerImpl`. With them, all the cases above are correct with and without a restart from disk.
 
-We are testing this change on 3.2.1, about 70 lines in `RaftServerImpl`. With it, all the cases above, including the truncation window, are correct with and without a restart from disk.
-
-An alternative for the skipped append is to not skip a colliding request but to append it after the in-flight append completes, which `RaftLog.append` already handles for overlapping and conflicting entries. That alone would not close the truncation window.
+An alternative is to not skip a colliding request but to append it after the in-flight append completes, which `RaftLog.append` already handles for overlapping and conflicting entries.
 
 ### Related
 
+* [issue B]: the follower's commit index exceeds its durable log while a truncation is pending. Separate code path, same fix area.
 * RATIS-2523 (open): the heartbeat INCONSISTENCY loop after a follower restart. Case 1 above produces the same loop after a skipped append, without a restart.
 * RATIS-2278 (fixed in 3.2.0): a different race in `NavigableIndices.append` (an `IllegalStateException` on overlapping appends).
 * RATIS-2605 (fixed in 3.3.0): the leader advanced `matchIndex` from a heartbeat reply's `nextIndex`. Different path: here the wrong `matchIndex` comes from the follower's reply to a request with entries.
 * RATIS-2235 (fixed in 3.1.3) and RATIS-2387 (fixed in 3.2.2): serialized appends, and the switch that makes them optional.
 
-The probe program covers all the cases above; it takes the Ratis version from the classpath.
+---
+
+## Issue B
+
+**Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Major
+
+**Summary:** Follower commit index can exceed its durable log while a log truncation is pending
+
+**Affects versions (reproduced):** 3.2.1, and 3.3.1 with `raft.server.log.append-entries.compose.enabled` either true (the default) or false
+
+**Affects versions (not examined):** other versions were neither run nor inspected for this issue.
+
+**Environment of the reproduction:** Oracle Java 25.0.2 (build 25.0.2+10-LTS-69), macOS 27.2 on Apple M2 (arm64), local APFS disk, default Ratis properties except long election timeouts. The window follows from the code paths below and is not expected to depend on the platform. It was not reproduced on Linux or on another JDK.
+
+### Description
+
+When an AppendEntries request from a newer leader conflicts with a follower's log, `SegmentedRaftLog.appendImpl` truncates the log cache at once, under the log's write lock, and queues a `TruncateLog` task for the log worker; the new entries follow in the cache and their `WriteLog` tasks are queued after it. `TruncateLog.execute` truncates or deletes the segment files, waits for `StateMachine.DataApi.truncate`, and only then lowers the flush index (`flushIndex.setUnconditionally(lastWrittenIndex)`). Until then the flush index still covers the replaced range, while the cache already holds the new entries.
+
+Requests with entries do not reach this window on the compose path, because each append is chained on the previous one. A heartbeat does not wait for any append. A heartbeat from the new leader whose previous entry is one of the new entries passes the consistency check against the cache, and the follower sets its commit index to `effectiveCommitIndex`, capped at the stale flush index (`RaftLogBase.updateCommitIndex` for a follower). The state machine then applies those entries.
+
+The committed entries are the right ones, since they come from the cache and the leader reports them committed. But the follower commits and applies entries that its durable log does not hold: those indexes still hold the replaced entries on disk, or nothing. We did not test what a crash in this window leaves after a restart.
+
+By source inspection of 3.2.1 only, not run: if `DataApi.truncate` fails after the segment files were truncated, `TruncateLog.execute` throws before it lowers the flush index, the log worker fails every later task, and the flush index stays above the truncated log for the life of the log worker, so heartbeats can keep committing up to it.
+
+### Reproduction
+
+The attached program `RatisSkippedAppendProbe.java` drives one real follower (`RaftServer` with a `BaseStateMachine` that implements `DataApi`) and calls `appendEntriesAsync` directly, playing the leaders. Its TRUNCATE line is this case. The state machine holds the future of `DataApi.truncate` to keep the window open deterministically; without the hold, the window lasts as long as the file truncation and `DataApi.truncate`. Results on 3.2.1 and on 3.3.1 with either compose setting, identical in three runs of each:
+
+| Step | Follower state |
+| --- | --- |
+| Log t1/0..t1/2 flushed, commit index 0 | |
+| B from the term 2 leader: previous (1,0), entries 1..2 of term 2; the truncation is held | flush index 2, cache t1/0, t2/1, t2/2 |
+| Heartbeat at (2,2) with leaderCommit 2 | SUCCESS, commit index 2, state machine applied (2,2) |
+| Release the truncation | B: SUCCESS, matchIndex 2, after B's entries are flushed |
+
+On 3.3.1 with `raft.server.log.append-entries.compose.enabled=false`, B's own reply also completed while the flush index was 0, before B's entries were flushed. We did not examine why.
+
+### Suggested fix
+
+Bound the follower's commit index, for heartbeats too, by what is durable, and exclude a truncation in progress from it. One way, in `RaftServerImpl`: an append that overlaps the log records its first index before it changes the cache, and clears the record when it completes successfully. The bound is the flush index, kept below that recorded index, but never below the snapshot index. A record left by a failed append only lowers the bound. We are testing this on 3.2.1 together with the fix of [issue A]; the TRUNCATE case then commits nothing beyond index 0 in the window and commits 2 after the flush.
+
+Lowering the flush index eagerly in `SegmentedRaftLog.truncateImpl`, under the write lock, would also close the window, but tasks queued before the `TruncateLog` can still raise the flush index again (`updateFlushedIndexIncreasingly`), so it needs care.
+
+### Related
+
+* [issue A]: the skipped-append acknowledgement. Its suggested fix bounds the reply and commit by the flush index and needs this bound as well.

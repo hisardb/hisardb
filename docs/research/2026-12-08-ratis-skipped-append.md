@@ -120,7 +120,7 @@ Read from the Apache JIRA REST API on December 8, 2026. None reports this defect
 * [RATIS-2235](https://issues.apache.org/jira/browse/RATIS-2235): fixed in 3.1.3. Serializes follower appends ("Already running a method" errors, RATIS-2208).
 * [RATIS-2387](https://issues.apache.org/jira/browse/RATIS-2387): fixed in 3.2.2. Makes the serialized path optional after a write slowdown of up to 30% in Apache Ozone, which links an issue that turns it off by default.
 
-The [issue draft](2026-12-08-ratis-jira-draft.md) is for the maintainer to file.
+The [issue drafts](2026-12-08-ratis-jira-draft.md), one for the skipped append and one for the pending truncation, are for the maintainer to file.
 
 ## Mitigations compared
 
