@@ -1,17 +1,33 @@
 /*
- * Research probe for M1-05: does a Ratis follower acknowledge entries of an append request that it skipped?
+ * Research probe for M1-05: does a Ratis follower acknowledge entries of an append request that it did not durably
+ * write?
  *
  * One real Ratis server is a follower in a three-peer group whose other two peers do not run. The probe plays the
- * leader and calls the follower's appendEntriesAsync directly. The follower's state machine holds the first log flush,
- * so request A (entries 0..2) stays in flight while request B (entries 0..3, the same start index, one entry longer)
- * arrives. The probe then compares B's reply with the follower's log and sends the heartbeat a leader would send next.
- * A control case sends B only after A has completed.
+ * leaders and calls the follower's appendEntriesAsync directly, bypassing the gRPC transport. The follower's state
+ * machine holds the first log flush, so request A (entries 0..2 of term 1) stays in flight while request B arrives:
  *
- * Run from the repository root after `mvn -B -o -q -pl server -am install -DskipTests` (or any build that resolves
- * the server module's dependencies):
+ *   longer:  B carries entries 0..3 of term 1 (same start index, one entry more);
+ *   equal:   B carries entries 0..2 of term 1 (a resend of A);
+ *   newer:   B carries entries 0..3 of term 2 from the next leader (same start index, different entries);
+ *   control: B carries entries 0..3 of term 1 and is sent only after A has completed.
  *
- *   mvn -B -o -q -pl server dependency:build-classpath -Dmdep.outputFile=/tmp/cp.txt
- *   java -cp "$(cat /tmp/cp.txt)" scripts/research/RatisSkippedAppendProbe.java "$(mktemp -d)"
+ * For each case the probe records B's reply, the follower's flush index when that reply completed, the follower's log
+ * after the flush is released (term and content of every entry, and the same after a restart from disk), the
+ * follower's commit index (B's leader reports entries 0..last as committed), and the reply to the heartbeat B's leader
+ * sends next. A case is SAFE when every index a SUCCESS reply acknowledges is in the log with B's term and content and
+ * was flushed before the reply, every index the follower committed holds B's entry, and the next heartbeat succeeds.
+ *
+ * The system property probe.compose, when set, sets raft.server.log.append-entries.compose.enabled (Ratis 3.3.0 and
+ * later; earlier versions ignore it).
+ *
+ * Run from the repository root:
+ *
+ *   mvn -B -o -q -pl server -am test-compile dependency:build-classpath -Dmdep.outputFile=/tmp/cp.txt
+ *   java [-Dprobe.compose=false] -cp "$(cat /tmp/cp.txt)" scripts/research/RatisSkippedAppendProbe.java "$(mktemp -d)"
+ *
+ * In this checkout the classpath holds the patched RaftServerImpl of the ratis-patch module. To run upstream Ratis,
+ * put its ratis-server jar first (for 3.2.1, ~/.m2/repository/org/apache/ratis/ratis-server/3.2.1/ratis-server-3.2.1.jar),
+ * or resolve the classpath of a checkout without the module, adding -Dratis.version=3.3.1 for 3.3.1.
  *
  * Research use only; see docs/research/2026-12-08-ratis-skipped-append.md.
  */
@@ -20,20 +36,24 @@ import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.LongStream;
 import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.grpc.GrpcConfigKeys;
 import org.apache.ratis.proto.RaftProtos.AppendEntriesReplyProto;
+import org.apache.ratis.proto.RaftProtos.AppendEntriesReplyProto.AppendResult;
 import org.apache.ratis.proto.RaftProtos.AppendEntriesRequestProto;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.proto.RaftProtos.RaftGroupIdProto;
 import org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto;
 import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
 import org.apache.ratis.proto.RaftProtos.TermIndexProto;
+import org.apache.ratis.protocol.ClientId;
 import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftPeer;
@@ -48,7 +68,21 @@ import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.apache.ratis.util.TimeDuration;
 
 public final class RatisSkippedAppendProbe {
-    private static final long TERM = 1;
+    private static final ByteString CLIENT = ClientId.randomId().toByteString();
+
+    enum Case {
+        LONGER(1, 3, true), EQUAL(1, 2, true), NEWER(2, 3, true), CONTROL(1, 3, false);
+
+        final long termB;
+        final long lastB;
+        final boolean overlap;
+
+        Case(long termB, long lastB, boolean overlap) {
+            this.termB = termB;
+            this.lastB = lastB;
+            this.overlap = overlap;
+        }
+    }
 
     /** Holds the next log flush until released, so the append that reached it stays in flight. */
     static final class HeldFlushStateMachine extends BaseStateMachine implements StateMachine.DataApi {
@@ -60,7 +94,6 @@ public final class RatisSkippedAppendProbe {
         public CompletableFuture<Void> flush(long logIndex) {
             if (holdNext) {
                 holdNext = false;
-                System.out.println("  flush of index " + logIndex + " held");
                 flushHeld.countDown();
                 return release;
             }
@@ -68,39 +101,124 @@ public final class RatisSkippedAppendProbe {
         }
     }
 
-    record Outcome(AppendEntriesReplyProto replyA, AppendEntriesReplyProto replyB, long lastIndex, long flushIndex,
-            AppendEntriesReplyProto heartbeat) {
-    }
-
     public static void main(String[] args) throws Exception {
         Path root = Path.of(args[0]);
-        System.out.println("Ratis " + RaftServer.class.getPackage().getImplementationVersion()
-                + ", Java " + Runtime.version());
-        System.out.println("Overlapping case: B arrives while A is in flight");
-        Outcome overlap = run(root.resolve("overlap"), true);
-        System.out.println("Control case: B arrives after A completed");
-        Outcome control = run(root.resolve("control"), false);
-
-        boolean reproduced = overlap.replyB().getResult() == AppendEntriesReplyProto.AppendResult.SUCCESS
-                && overlap.replyB().getMatchIndex() > overlap.lastIndex();
-        boolean controlConsistent = control.replyB().getResult() == AppendEntriesReplyProto.AppendResult.SUCCESS
-                && control.replyB().getMatchIndex() == control.lastIndex();
-        System.out.println(reproduced
-                ? "RESULT: reproduced; the follower acknowledged index " + overlap.replyB().getMatchIndex()
-                        + " but its log ends at " + overlap.lastIndex()
-                : "RESULT: not reproduced; B's reply " + overlap.replyB().getResult() + " matchIndex "
-                        + overlap.replyB().getMatchIndex() + ", log ends at " + overlap.lastIndex());
-        System.out.println("CONTROL: " + (controlConsistent ? "consistent" : "inconsistent"));
-        System.exit(reproduced && controlConsistent ? 0 : 1);
+        String compose = System.getProperty("probe.compose");
+        System.out.println("Ratis " + RaftServer.class.getPackage().getImplementationVersion() + ", Java "
+                + Runtime.version() + ", append-entries.compose.enabled "
+                + (compose == null ? "default" : compose));
+        for (Case c : Case.values()) {
+            run(root.resolve(c.name().toLowerCase()), c, compose);
+        }
     }
 
-    private static Outcome run(Path directory, boolean overlap) throws Exception {
+    private static void run(Path directory, Case c, String compose) throws Exception {
         Files.createDirectories(directory);
         RaftPeer follower = peer("follower");
         RaftPeer leader = peer("leader");
-        RaftPeer third = peer("third");
-        RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), follower, leader, third);
+        RaftPeer next = peer("next");
+        RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), follower, leader, next);
+        RaftPeer leaderB = c.termB == 1 ? leader : next;
+        RaftProperties properties = properties(directory, follower, compose);
 
+        HeldFlushStateMachine stateMachine = new HeldFlushStateMachine();
+        AppendEntriesReplyProto replyB;
+        boolean doneWhileHeld = false;
+        long flushAtReplyB;
+        List<String> log = new ArrayList<>();
+        long flushIndex;
+        long committed;
+        AppendEntriesReplyProto heartbeat;
+        try (RaftServer server = start(properties, follower, group, stateMachine, RaftStorage.StartupOption.FORMAT)) {
+            RaftLog raftLog = server.getDivision(group.getGroupId()).getRaftLog();
+            stateMachine.holdNext = c.overlap;
+            CompletableFuture<AppendEntriesReplyProto> a = appendWhenReady(server,
+                    request(group, leader, follower, 1, 1, null, 0, 2, -1));
+            if (c.overlap) {
+                if (!stateMachine.flushHeld.await(20, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("A never reached a flush");
+                }
+            } else {
+                a.get(20, TimeUnit.SECONDS);
+            }
+            AtomicLong flushAtReply = new AtomicLong(Long.MIN_VALUE);
+            CompletableFuture<AppendEntriesReplyProto> b = server.appendEntriesAsync(
+                    request(group, leaderB, follower, 2, c.termB, null, 0, c.lastB, c.lastB))
+                    .thenApply(reply -> {
+                        flushAtReply.set(raftLog.getFlushIndex());
+                        return reply;
+                    });
+            if (c.overlap) {
+                TimeUnit.MILLISECONDS.sleep(300);
+                doneWhileHeld = b.isDone();
+                stateMachine.release.complete(null);
+            }
+            a.exceptionally(failure -> null).get(20, TimeUnit.SECONDS);
+            replyB = b.get(20, TimeUnit.SECONDS);
+            flushAtReplyB = flushAtReply.get();
+
+            long acknowledged = replyB.getResult() == AppendResult.SUCCESS ? replyB.getMatchIndex() : -1;
+            TermIndexProto previous = acknowledged < 0 ? null
+                    : TermIndexProto.newBuilder().setTerm(c.termB).setIndex(acknowledged).build();
+            heartbeat = server.appendEntriesAsync(request(group, leaderB, follower, 3, c.termB, previous, 0, -1, c.lastB))
+                    .get(20, TimeUnit.SECONDS);
+            awaitFlush(raftLog);
+            flushIndex = raftLog.getFlushIndex();
+            committed = raftLog.getLastCommittedIndex();
+            describeLog(raftLog, log);
+        }
+        List<String> reopened = new ArrayList<>();
+        try (RaftServer server = start(properties, follower, group, new HeldFlushStateMachine(),
+                RaftStorage.StartupOption.RECOVER)) {
+            describeLog(server.getDivision(group.getGroupId()).getRaftLog(), reopened);
+        }
+
+        String verdict = verdict(c, replyB, flushAtReplyB, reopened, committed, heartbeat);
+        System.out.println(c + ": B " + (c.overlap ? "while A is in flight" : "after A") + ", term " + c.termB
+                + ", entries 0.." + c.lastB);
+        System.out.println("  reply B: " + describe(replyB) + (c.overlap ? ", completed while A held: " + doneWhileHeld
+                : "") + ", follower flush index at reply " + flushAtReplyB);
+        System.out.println("  log after release: " + log + ", flush index " + flushIndex + ", commit index "
+                + committed);
+        System.out.println("  log after restart: " + reopened);
+        System.out.println("  next heartbeat: " + describe(heartbeat));
+        System.out.println("  VERDICT " + c + ": " + verdict);
+    }
+
+    /**
+     * SAFE when every acknowledged index is durable with B's term and content, every index the follower committed (B's
+     * leader says 0..last are committed) holds B's entry, and the next heartbeat succeeds.
+     */
+    private static String verdict(Case c, AppendEntriesReplyProto reply, long flushAtReply, List<String> reopened,
+            long committed, AppendEntriesReplyProto heartbeat) {
+        List<String> problems = new ArrayList<>();
+        for (long index = 0; index <= committed; index++) {
+            if (index >= reopened.size() || !reopened.get((int) index).equals(content(c.termB, index))) {
+                problems.add("committed index " + index + " holds "
+                        + (index < reopened.size() ? reopened.get((int) index) : "nothing"));
+            }
+        }
+        if (reply.getResult() != AppendResult.SUCCESS) {
+            return problems.isEmpty() ? "SAFE (B refused: " + reply.getResult() + ")" : "UNSAFE " + problems;
+        }
+        long acknowledged = reply.getMatchIndex();
+        if (flushAtReply < acknowledged) {
+            problems.add("acknowledged " + acknowledged + " with flush index " + flushAtReply);
+        }
+        for (long index = 0; index <= acknowledged; index++) {
+            String expected = content(c.termB, index);
+            if (index >= reopened.size() || !reopened.get((int) index).equals(expected)) {
+                problems.add("index " + index + " on disk is "
+                        + (index < reopened.size() ? reopened.get((int) index) : "missing") + ", B sent " + expected);
+            }
+        }
+        if (heartbeat.getResult() != AppendResult.SUCCESS) {
+            problems.add("next heartbeat " + heartbeat.getResult());
+        }
+        return problems.isEmpty() ? "SAFE" : "UNSAFE " + problems;
+    }
+
+    private static RaftProperties properties(Path directory, RaftPeer follower, String compose) {
         RaftProperties properties = new RaftProperties();
         RaftServerConfigKeys.setStorageDir(properties, List.of(directory.toFile()));
         // Keep the follower from starting an election while the probe drives it.
@@ -109,51 +227,37 @@ public final class RatisSkippedAppendProbe {
         RaftServerConfigKeys.Rpc.setTimeoutMin(properties, TimeDuration.valueOf(60, TimeUnit.SECONDS));
         RaftServerConfigKeys.Rpc.setTimeoutMax(properties, TimeDuration.valueOf(61, TimeUnit.SECONDS));
         GrpcConfigKeys.Server.setPort(properties, port(follower));
+        if (compose != null) {
+            properties.setBoolean("raft.server.log.append-entries.compose.enabled", Boolean.parseBoolean(compose));
+        }
+        return properties;
+    }
 
-        HeldFlushStateMachine stateMachine = new HeldFlushStateMachine();
-        try (RaftServer server = RaftServer.newBuilder()
+    private static RaftServer start(RaftProperties properties, RaftPeer follower, RaftGroup group,
+            StateMachine stateMachine, RaftStorage.StartupOption option) throws IOException {
+        RaftServer server = RaftServer.newBuilder()
                 .setServerId(follower.getId())
                 .setGroup(group)
                 .setProperties(properties)
                 .setStateMachine(stateMachine)
-                .setOption(RaftStorage.StartupOption.FORMAT)
-                .build()) {
-            server.start();
-            AppendEntriesRequestProto requestA = request(group, leader, follower, 1, null, 0, 2);
-            AppendEntriesRequestProto requestB = request(group, leader, follower, 2, null, 0, 3);
+                .setOption(option)
+                .build();
+        server.start();
+        return server;
+    }
 
-            stateMachine.holdNext = overlap;
-            CompletableFuture<AppendEntriesReplyProto> replyA = appendWhenReady(server, requestA);
-            if (overlap) {
-                if (!stateMachine.flushHeld.await(20, TimeUnit.SECONDS)) {
-                    throw new IllegalStateException("A never reached a flush");
-                }
-            } else {
-                replyA.get(20, TimeUnit.SECONDS);
-            }
-            CompletableFuture<AppendEntriesReplyProto> replyB = server.appendEntriesAsync(requestB);
-            if (overlap) {
-                TimeUnit.MILLISECONDS.sleep(200);
-                System.out.println("  B done while A is held: " + replyB.isDone());
-                stateMachine.release.complete(null);
-            }
-            AppendEntriesReplyProto a = replyA.get(20, TimeUnit.SECONDS);
-            AppendEntriesReplyProto b = replyB.get(20, TimeUnit.SECONDS);
-            RaftLog log = server.getDivision(group.getGroupId()).getRaftLog();
-            long lastIndex = log.getLastEntryTermIndex().getIndex();
-            long flushIndex = log.getFlushIndex();
+    private static void awaitFlush(RaftLog log) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (log.getFlushIndex() < log.getLastEntryTermIndex().getIndex() && System.nanoTime() < deadline) {
+            TimeUnit.MILLISECONDS.sleep(10);
+        }
+    }
 
-            // The heartbeat a leader sends after recording matchIndex 3: its previous entry is (TERM, 3).
-            long recorded = b.getMatchIndex();
-            AppendEntriesRequestProto heartbeat = request(group, leader, follower, 3,
-                    TermIndexProto.newBuilder().setTerm(TERM).setIndex(recorded).build(), recorded + 1, recorded);
-            AppendEntriesReplyProto h = server.appendEntriesAsync(heartbeat).get(20, TimeUnit.SECONDS);
-
-            System.out.println("  reply A: " + describe(a));
-            System.out.println("  reply B: " + describe(b));
-            System.out.println("  follower log: last index " + lastIndex + ", flush index " + flushIndex);
-            System.out.println("  heartbeat after " + recorded + ": " + describe(h));
-            return new Outcome(a, b, lastIndex, flushIndex, h);
+    private static void describeLog(RaftLog log, List<String> out) throws Exception {
+        var last = log.getLastEntryTermIndex();
+        for (long index = 0; last != null && index <= last.getIndex(); index++) {
+            LogEntryProto entry = log.get(index);
+            out.add(entry == null ? "null" : entry.getStateMachineLogEntry().getLogData().toStringUtf8());
         }
     }
 
@@ -172,27 +276,33 @@ public final class RatisSkippedAppendProbe {
         }
     }
 
-    /** An AppendEntries request of entries first..last in TERM, as the leader would send it. */
+    /** An AppendEntries request of entries first..last in the given term, as that term's leader would send it. */
     private static AppendEntriesRequestProto request(RaftGroup group, RaftPeer leader, RaftPeer follower, long callId,
-            TermIndexProto previous, long first, long last) {
+            long term, TermIndexProto previous, long first, long last, long leaderCommit) {
         var builder = AppendEntriesRequestProto.newBuilder()
                 .setServerRequest(RaftRpcRequestProto.newBuilder()
                         .setRequestorId(leader.getId().toByteString())
                         .setReplyId(follower.getId().toByteString())
                         .setRaftGroupId(RaftGroupIdProto.newBuilder().setId(group.getGroupId().toByteString()))
                         .setCallId(callId))
-                .setLeaderTerm(TERM)
-                .setLeaderCommit(-1)
+                .setLeaderTerm(term)
+                .setLeaderCommit(leaderCommit)
                 .setInitializing(false);
         if (previous != null) {
             builder.setPreviousLog(previous);
         }
         LongStream.rangeClosed(first, last).forEach(index -> builder.addEntries(LogEntryProto.newBuilder()
-                .setTerm(TERM)
+                .setTerm(term)
                 .setIndex(index)
                 .setStateMachineLogEntry(StateMachineLogEntryProto.newBuilder()
-                        .setLogData(ByteString.copyFromUtf8("entry " + index)))));
+                        .setClientId(CLIENT)
+                        .setCallId(term * 1000 + index)
+                        .setLogData(ByteString.copyFromUtf8(content(term, index))))));
         return builder.build();
+    }
+
+    private static String content(long term, long index) {
+        return "t" + term + "/" + index;
     }
 
     private static String describe(AppendEntriesReplyProto reply) {
