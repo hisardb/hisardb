@@ -98,6 +98,11 @@
                 <version>3.5.5</version>
                 <configuration>
                     <argLine>--enable-native-access=ALL-UNNAMED</argLine>
+                    <!-- The disk fault suites need Linux and root; .github/workflows/disk-faults.yml selects them with
+                         -Dit.test, which overrides this exclusion. -->
+                    <excludes>
+                        <exclude>**/*DiskFaultIT.java</exclude>
+                    </excludes>
                 </configuration>
                 <executions>
                     <execution>

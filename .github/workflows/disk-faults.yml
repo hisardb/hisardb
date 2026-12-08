@@ -1,0 +1,69 @@
+name: Disk faults
+
+# The Linux disk fault suites (M1-04): integration tests named *DiskFaultIT, which put voter storage on dm-flakey
+# devices over loop devices and need root. The default build excludes them, so ci.yml does not run them. This
+# workflow fails, rather than skips, when the runner lacks the device-mapper module or passwordless sudo.
+# See docs/research/2026-12-08-disk-fault-layer.md.
+on:
+  push:
+    branches: ['**']
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'scripts/research/**'
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'scripts/research/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: disk-faults-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.sha) || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  disk-faults:
+    name: Disk fault suites (Linux x86-64, JDK 25)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Third-party actions are pinned to full commit SHAs. The comment names the reviewed tag.
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 25 and the Maven dependency cache
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Record the toolchain and the fault layer
+        run: |
+          uname -srm
+          java -version
+          sudo -n modprobe dm_flakey
+          sudo -n dmsetup targets
+
+      - name: Run the disk fault suites
+        run: >-
+          mvn -B -ntp -pl server -am verify
+          -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
+          -Dit.test='*DiskFaultIT' -Dfailsafe.failIfNoSpecifiedTests=true
+
+      - name: Upload test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: disk-fault-reports-${{ github.run_attempt }}
+          path: |
+            **/target/failsafe-reports/
+            **/hs_err_pid*.log
+          if-no-files-found: warn
+          retention-days: 14
