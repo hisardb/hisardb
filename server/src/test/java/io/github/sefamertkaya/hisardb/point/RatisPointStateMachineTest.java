@@ -404,6 +404,75 @@ final class RatisPointStateMachineTest {
         }
     }
 
+    @Test
+    void aRocksDbFailureInCommittedApplicationFailsStopWithoutRetrying() throws IOException {
+        var failure = new java.util.concurrent.atomic.AtomicReference<Exception>();
+        var writes = new java.util.concurrent.atomic.AtomicInteger();
+        RocksPointStore.BeforeWrite hook = (term, index, command) -> {
+            writes.incrementAndGet();
+            var injected = failure.get();
+            if (injected instanceof org.rocksdb.RocksDBException rocks) {
+                throw rocks;
+            }
+            if (injected instanceof IOException io) {
+                throw io;
+            }
+        };
+        var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
+        try (var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("storage"),
+                INCARNATION, hook), GROUP, INCARNATION)) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            genesis(machine);
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            failure.set(new org.rocksdb.RocksDBException("simulated WAL sync failure"));
+            assertThrows(CompletionException.class,
+                    () -> machine.applyTransaction(transaction(machine, 1, 2, bootstrap)).join());
+            assertEquals(java.util.List.of("Point storage failed"), stops);
+            assertTrue(machine.isFenced());
+            int attempts = writes.get();
+            failure.set(null);
+            assertThrows(CompletionException.class,
+                    () -> machine.applyTransaction(transaction(machine, 1, 2, bootstrap)).join());
+            assertThrows(CompletionException.class,
+                    () -> machine.applyTransaction(transaction(machine, 1, 3, bootstrap)).join());
+            assertEquals(attempts, writes.get(), "no later entry reaches the store again");
+            assertEquals(java.util.List.of("Point storage failed"), stops, "one fail stop");
+        }
+        try (var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("other"),
+                INCARNATION, hook), GROUP, INCARNATION)) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            failure.set(null);
+            genesis(machine);
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            failure.set(new IOException("a failure that is not RocksDB's"));
+            assertThrows(CompletionException.class,
+                    () -> machine.applyTransaction(transaction(machine, 1, 2, bootstrap)).join());
+            assertEquals(java.util.List.of(), stops, "other application failures only fence");
+            assertTrue(machine.isFenced());
+        }
+        try (var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("closing-storage"),
+                INCARNATION, hook), GROUP, INCARNATION)) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            failure.set(null);
+            genesis(machine);
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            machine.beginOrderlyClose();
+            failure.set(new org.rocksdb.RocksDBException("simulated failure during close"));
+            assertThrows(CompletionException.class,
+                    () -> machine.applyTransaction(transaction(machine, 1, 2, bootstrap)).join());
+            assertEquals(java.util.List.of(), stops, "the node's own close does not fail stop");
+        }
+    }
+
+    private static void genesis(RatisPointStateMachine machine) {
+        machine.notifyConfigurationChanged(1, 0, RaftConfigurationProto.newBuilder()
+                .addPeers(VOTER.getRaftPeerProto()).build());
+        machine.notifyTermIndexUpdated(1, 0);
+    }
+
     private RatisPointStateMachine createMachine() throws IOException {
         return new RatisPointStateMachine(RocksPointStore.create(directory.resolve("points"), INCARNATION),
                 GROUP, INCARNATION);

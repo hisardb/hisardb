@@ -64,7 +64,19 @@ final class RocksPointStore implements AutoCloseable {
 
     @FunctionalInterface
     interface BeforeWrite {
-        void beforeWrite(long term, long index, PointCommand command) throws IOException;
+        /** A test hook may throw a {@link RocksDBException} to stand for a RocksDB failure at the write. */
+        void beforeWrite(long term, long index, PointCommand command) throws IOException, RocksDBException;
+    }
+
+    /**
+     * A RocksDB failure while committed state was applied, such as a WAL sync that failed with EIO. After a failed
+     * sync neither the files nor the page cache can be trusted, so the state machine fails stop instead of retrying
+     * (maintainer decision, December 8, 2026), and the restart rebuilds a fresh generation.
+     */
+    static final class StorageFailure extends IOException {
+        StorageFailure(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     /**
@@ -507,7 +519,8 @@ final class RocksPointStore implements AutoCloseable {
     }
 
     private IOException fence(String message, Exception cause) {
-        failure = new IOException(message, cause);
+        failure = cause instanceof RocksDBException ? new StorageFailure(message, cause)
+                : new IOException(message, cause);
         return failure;
     }
 

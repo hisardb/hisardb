@@ -293,7 +293,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             }
             return CompletableFuture.completedFuture(new LocalResult(result));
         } catch (IOException | RuntimeException e) {
-            return CompletableFuture.failedFuture(fence("Committed point application failed", e));
+            return CompletableFuture.failedFuture(applyFailed("Committed point application failed", e));
         }
     }
 
@@ -324,8 +324,20 @@ final class RatisPointStateMachine extends BaseStateMachine {
             updateLastAppliedTermIndex(term, index);
             retireInstallRecord(index);
         } catch (IOException | RuntimeException e) {
-            fence("Committed point metadata application failed", e);
+            applyFailed("Committed point metadata application failed", e);
         }
+    }
+
+    /**
+     * A RocksDB failure in committed application fails stop: after a failed sync the page cache cannot be trusted, so
+     * the node neither retries the write nor serves from that store (maintainer decision, December 8, 2026). Other
+     * application failures fence. During the node's own close it only fences. Callers hold the monitor.
+     */
+    private IOException applyFailed(String reason, Exception failure) {
+        if (failure instanceof RocksPointStore.StorageFailure && !orderlyClose) {
+            failStop("Point storage failed", failure);
+        }
+        return fence(reason, failure);
     }
 
     /**
