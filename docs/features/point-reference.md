@@ -727,7 +727,32 @@ Limits:
 
 - `error_writes` fails every write of the device. The first failure was the WAL sync of an applied entry. A failure in a flush or a compaction, which RocksDB reports as a background error at the next write, was not produced separately.
 - These paths were not tested with a real disk error: a RocksDB failure while a local checkpoint is created (retried after a backoff), and a failed scan page read (fences). The review flagged that a WAL tail torn by a failed sync could make every restart refuse to start; the failed writes here never reached the device, so this was not produced. A file-level probe showed that the strict witness read does refuse a cut-short or zeroed tail; since M1-04e a restart accepts damage confined to the tail ([Witness ledger and torn store WAL tails](#witness-ledger-and-torn-store-wal-tails)).
-- Running out of space also raises a `RocksDBException`, so it now fails stop too. A restart needs room for another full replay, so a full disk can lead to repeated restarts. Since M1-04e a restart deletes old generations. [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md) (Accepted) also adds space levels and a restart reserve, which M1-04f implements.
+- Running out of space also raises a `RocksDBException`, so it still fails stop. Since M1-04e a restart deletes old generations, and since M1-04f space levels and a restart reserve keep a full disk exceptional ([Storage space levels](#storage-space-levels)).
+
+## Storage space levels
+
+M1-04f implements decisions 4 to 8 of [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md). Each node samples the usable bytes of the filesystem that holds its voter directory, once a second, and sets its level from the sample:
+
+| Level | Usable bytes | The leader admits |
+|---|---|---|
+| Normal | at least `R + H` | every request |
+| Low | at least `R` | reads and Deletes; Puts are rejected |
+| Critical | below `R` | nothing that needs consensus; pinned scan views are released |
+
+- **Admission** reads the last sample and never touches the filesystem. Only the leader rejects, before it proposes anything, so a rejected request has no effect. Ratis entries of its own, such as the leader's first entry and configuration changes, are never rejected. The bootstrap request goes through admission like any other. The rejection is `RESOURCE_EXHAUSTED` with reason `STORAGE_SPACE_LOW` ([point API](../specifications/point-api.md)). A scan continuation after Critical released its view gets `SCAN_RESTART_REQUIRED`. When space returns, the next sample restores service without an operator.
+- **Checkpoints.** Below Normal, the node asks Ratis for a checkpoint, at most once per 30 seconds, so that a purge can free log space. A follower's level only does this: a follower cannot refuse appends.
+- **Restart preflight.** After a restart has retired the old generations and before it builds a new one, it refuses with `Storage space below the restart reserve` unless `R` bytes are usable. The witness ledger keeps the retired witnesses, so a later restart with space still checks them.
+- **Install fetch.** A follower fetches an offered checkpoint only if the usable bytes minus the image size leave at least `max(64 MiB, R)`; otherwise the fetch fails with `Not enough free space for the offered checkpoint and the storage reserve` and the attempt retries after a backoff, before it has staged anything.
+- **Configuration.** `hisardb.point.storage.reserve-bytes` (`R`) and `hisardb.point.storage.headroom-bytes` (`H`) are Ratis properties of the node. Both default to 64 MiB. These defaults are provisional: M1-03e measures the retained storage of pinned views and sets them. The sample interval, the checkpoint spacing and an admission switch have internal keys for tests.
+
+Evidence: `StorageSpaceTest` checks the level boundaries, the checkpoint spacing, the release of views at Critical, admission by command type, the preflight, and an unreadable filesystem keeping the last level. `PointStorageSpaceIT` sets each level on the leader of three in-process voters through a probe and checks the rejections, that a rejected Put proposed nothing, the released views, a follower's checkpoint at Critical, the return to service, and a refused restart that built no generation and kept the ledger. `CheckpointFetcherTest` checks that an offer which would cut into the reserve is refused before the first chunk. `PointStorageSpaceDiskFaultIT` fills a 256 MB ext4 device with a ballast file on Linux and checks the levels on the leader, a fail stop at `ENOSPC` on a follower restarted without admission, the preflight refusal on the full device, and the restart and convergence after the ballast is removed. Runs: pending.
+
+Limits:
+
+- A node samples only its own voter directory. In the disk fault test the Raft log lives on another filesystem through a bind mount, and no level covers it. A deployment gives each voter one volume (M3).
+- The leader check before admission is not atomic with the proposal: a request that reaches a node just before it becomes the leader is proposed without a level check. The window lasts from the leader check to the proposal.
+- A RocksDB WAL reserves about 1.1 times the write buffer (about 70 MiB with the defaults) with `fallocate` when it is created, and a checkpoint asked for below Normal flushes and starts a new WAL. One such reservation can move a node from Low to Critical at once. M1-03e must count it in `R` and `H`, or limit the preallocation.
+- The leader's levels protect the followers only when their volumes are the same size and their use is close; a follower that still runs out fails stop. Follower levels reported to the leader are a follow-up.
 
 ## Power-loss cuts
 
