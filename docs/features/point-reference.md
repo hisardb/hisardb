@@ -427,7 +427,8 @@ A fail stop now fences the node and runs the configured action. `exit`, the defa
 - an aborted attempt that skipped entries;
 - an adoption that was neither answered nor aborted;
 - a fence or a close by Ratis while the answer waits, and an unrecoverable error in the attempt;
-- an answer that Ratis does not consume within the deadline.
+- an answer that Ratis does not consume within the deadline;
+- a failed Raft log write, reported by `notifyLogFailed`, except during the node's own close ([ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md)). Ratis 3.2.1 keeps the division running after it, with a log that accepts no further entry. `RatisPointStateMachineTest` covers the callback; no test makes Ratis itself fail a log write.
 
 Other fences, such as an apply or storage failure outside an install, still keep the process running fenced until a restart.
 

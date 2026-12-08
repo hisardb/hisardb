@@ -194,7 +194,9 @@ class FollowerInstallTest {
         var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
         try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason))) {
             assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            // A failed Raft log fences the node and fails stop by itself (ADR 0005); the waiting answer then stops too.
             own.machine.notifyLogFailed(new java.io.IOException("disk"), null);
+            assertEquals("Persistent Raft log failed", stops.poll(10, java.util.concurrent.TimeUnit.SECONDS));
             String reason = stops.poll(10, java.util.concurrent.TimeUnit.SECONDS);
             assertNotNull(reason);
             assertTrue(reason.contains("fenced or closed before Ratis consumed"), reason);

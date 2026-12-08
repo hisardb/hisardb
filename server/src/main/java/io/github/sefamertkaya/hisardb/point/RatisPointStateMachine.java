@@ -328,9 +328,19 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
+    /**
+     * Ratis 3.2.1 keeps the division running after a log write fails: its log worker fails that task and every later
+     * one, so the log never accepts another entry, while the follower still answers heartbeats. The node therefore
+     * fails stop, as an ambiguous install does, and the restart recovers through the verified path (ADR 0005). During
+     * the node's own close it only fences.
+     */
     @Override
     public synchronized void notifyLogFailed(Throwable cause, LogEntryProto entry) {
-        fence("Persistent Raft log failed", cause);
+        if (orderlyClose) {
+            fence("Persistent Raft log failed", cause);
+        } else {
+            failStop("Persistent Raft log failed", cause);
+        }
     }
 
     /**
@@ -572,7 +582,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /**
      * Fences the node for good and hands it to the fail-stop action: an install became ambiguous after its base was
-     * published, or left the store missing entries. Only a fresh instance recovers it (ADR 0003).
+     * published or left the store missing entries (ADR 0003), or the persistent Raft log failed (ADR 0005). Only a
+     * fresh instance recovers it.
      */
     synchronized void failStop(String reason, Throwable cause) {
         var fenced = fence(reason, cause);

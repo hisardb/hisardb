@@ -383,6 +383,27 @@ final class RatisPointStateMachineTest {
                 .putLong(Long.MIN_VALUE | sequence).array());
     }
 
+    @Test
+    void aFailedRaftLogFailsStopUnlessTheNodeIsClosing() throws IOException {
+        try (var machine = createMachine()) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            machine.notifyLogFailed(new IOException("simulated log write failure"), null);
+            assertEquals(java.util.List.of("Persistent Raft log failed"), stops);
+            assertTrue(machine.isFenced());
+            assertThrows(IOException.class, machine::ensureReady);
+        }
+        try (var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("closing"), INCARNATION),
+                GROUP, INCARNATION)) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            machine.beginOrderlyClose();
+            machine.notifyLogFailed(new IOException("simulated log write failure"), null);
+            assertEquals(java.util.List.of(), stops, "the node's own close does not fail stop");
+            assertTrue(machine.isFenced());
+        }
+    }
+
     private RatisPointStateMachine createMachine() throws IOException {
         return new RatisPointStateMachine(RocksPointStore.create(directory.resolve("points"), INCARNATION),
                 GROUP, INCARNATION);
