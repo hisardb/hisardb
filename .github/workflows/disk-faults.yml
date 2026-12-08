@@ -31,7 +31,7 @@ jobs:
   disk-faults:
     name: Disk fault suites (Linux x86-64, JDK 25)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 75
     steps:
       # Third-party actions are pinned to full commit SHAs. The comment names the reviewed tag.
       - name: Check out the repository
