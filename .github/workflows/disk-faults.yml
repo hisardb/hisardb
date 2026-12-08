@@ -19,6 +19,11 @@ on:
       - '**.md'
       - 'scripts/research/**'
   workflow_dispatch:
+    inputs:
+      tests:
+        description: 'Failsafe -Dit.test selection, such as PointInstallDiskFaultIT or a Class#method pattern'
+        default: '*DiskFaultIT'
+        type: string
 
 permissions:
   contents: read
@@ -54,10 +59,13 @@ jobs:
           sudo -n dmsetup targets
 
       - name: Run the disk fault suites
+        # A manual run may select fewer suites; the input reaches the shell only through the environment.
+        env:
+          TESTS: ${{ inputs.tests || '*DiskFaultIT' }}
         run: >-
           mvn -B -ntp -pl server -am verify
           -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
-          -Dit.test='*DiskFaultIT' -Dfailsafe.failIfNoSpecifiedTests=true
+          -Dit.test="$TESTS" -Dfailsafe.failIfNoSpecifiedTests=true
 
       - name: Upload test reports
         if: ${{ !cancelled() }}
