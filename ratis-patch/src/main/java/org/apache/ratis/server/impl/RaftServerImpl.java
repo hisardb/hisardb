@@ -139,6 +139,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -267,6 +268,11 @@ class RaftServerImpl implements RaftServer.Division,
   private final ThreadGroup threadGroup;
 
   private final AtomicReference<CompletableFuture<Void>> appendLogFuture;
+  /**
+   * The first index of the log append in progress if that append overlaps the log, and so may truncate it; otherwise
+   * {@link Long#MAX_VALUE}. See {@link #durableMatchIndex}.
+   */
+  private final AtomicLong overlappingAppendStart = new AtomicLong(Long.MAX_VALUE);
   private final NavigableIndices appendLogTermIndices = new NavigableIndices();
 
   RaftServerImpl(RaftGroup group, StateMachine stateMachine, RaftServerProxy proxy, RaftStorage.StartupOption option)
@@ -1657,31 +1663,54 @@ class RaftServerImpl implements RaftServer.Division,
     });
   }
   /**
-   * The highest index of the request (its previous entry, then its entries in order) that the log holds with the same
-   * term and has flushed, or {@link RaftLog#INVALID_LOG_INDEX} when not even the previous entry qualifies.
+   * The highest index of the request (its previous entry, then its entries in order) that the log holds durably with
+   * the same term, or {@link RaftLog#INVALID_LOG_INDEX} when not even the previous entry qualifies.
+   *
+   * <p>An entry is durable when it is at or below the flush index and no append in progress may truncate it, or when it
+   * is covered by the snapshot. A truncation changes the log cache at once, but the flush index falls only when the log
+   * worker has truncated the segment file, and the replacing entries are written after that. Hence the bound of an
+   * overlapping append in progress, which is set before that append changes the cache: the terms are read first, so a
+   * term read from a range such an append changed is excluded by the bound read after it.
    */
   private long durableMatchIndex(TermIndex previous, List<LogEntryProto> entries) {
     final RaftLog log = state.getLog();
-    final long flushIndex = log.getFlushIndex();
     long matched = RaftLog.INVALID_LOG_INDEX;
     if (previous != null) {
-      if (!state.containsTermIndex(previous)
-          || (previous.getIndex() > flushIndex && previous.getIndex() > state.getSnapshotIndex())) {
+      if (!state.containsTermIndex(previous)) {
         return RaftLog.INVALID_LOG_INDEX;
       }
       matched = previous.getIndex();
     }
     for (LogEntryProto entry : entries) {
-      if (entry.getIndex() > flushIndex) {
-        break;
-      }
       final TermIndex stored = log.getTermIndex(entry.getIndex());
       if (stored == null || stored.getTerm() != entry.getTerm()) {
         break;
       }
       matched = entry.getIndex();
     }
-    return matched;
+
+    final long overlapping = overlappingAppendStart.get();
+    final long durable = Math.max(Math.min(log.getFlushIndex(), overlapping - 1), state.getSnapshotIndex());
+    if (previous != null && previous.getIndex() > durable) {
+      return RaftLog.INVALID_LOG_INDEX;
+    }
+    return Math.min(matched, durable);
+  }
+
+  /** Appends to the log; an append that overlaps the log bounds {@link #durableMatchIndex} until it completes. */
+  private CompletableFuture<Void> appendToLog(List<LogEntryProto> entries) {
+    final RaftLog log = state.getLog();
+    final long first = entries.get(0).getIndex();
+    final TermIndex last = log.getLastEntryTermIndex();
+    if (last == null || first > last.getIndex()) {
+      return JavaUtils.allOf(log.append(entries));
+    }
+    overlappingAppendStart.set(first);
+    return JavaUtils.allOf(log.append(entries)).whenComplete((v, e) -> {
+      if (e == null) {
+        overlappingAppendStart.compareAndSet(first, Long.MAX_VALUE);
+      }
+    });
   }
 
   private CompletableFuture<Void> appendLog(List<LogEntryProto> entries) {
@@ -1693,7 +1722,7 @@ class RaftServerImpl implements RaftServer.Division,
 
 
     return appendLogFuture.updateAndGet(f -> f.thenComposeAsync(
-            ignored -> JavaUtils.allOf(state.getLog().append(entries)), serverExecutor))
+            ignored -> appendToLog(entries), serverExecutor))
         .whenComplete((v, e) -> appendLogTermIndices.removeExisting(entriesTermIndices));
   }
 
