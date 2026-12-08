@@ -26,9 +26,11 @@ import java.util.stream.Stream;
 import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftPeer;
-import org.junit.jupiter.api.Test;
+import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * A real write failure of a voter's persistent Raft log (M1-04b). The voter's {@code raft} directory alone lives on a
@@ -50,9 +52,12 @@ class PointLogFailureDiskFaultIT {
     private final Map<Integer, Integer> lastValue = new TreeMap<>();
     private int next = 1;
 
-    @Test
+    enum Role { FOLLOWER, LEADER }
+
+    @ParameterizedTest
+    @EnumSource(Role.class)
     @Timeout(600)
-    void aFollowerWhoseRaftLogFailsAWriteFailsStopAndRestartsFromItsDisk() throws Exception {
+    void aVoterWhoseRaftLogFailsAWriteFailsStopAndRestartsFromItsDisk(Role role) throws Exception {
         DiskFaultDevice.requireAvailable();
         DiskFaultDevice disk = null;
         try (var cluster = new Processes(directory)) {
@@ -74,20 +79,51 @@ class PointLogFailureDiskFaultIT {
             var onDisk = cluster.recover(victim);
             write(cluster, awaitLeader(cluster, victim), 10);
             awaitCaughtUp(cluster, -1);
+            if (role == Role.LEADER) {
+                lead(cluster, victim);
+            }
+            assertEquals(role == Role.LEADER, onDisk.sampleProgress().leader(), "the victim's role");
             long appliedBeforeFault = onDisk.progress().applied();
 
             disk.failWrites();
-            // The two healthy voters keep a majority, so the writes succeed while the victim's next log write fails.
-            int writer = awaitLeader(cluster, victim);
-            write(cluster, writer, 20);
+            int unknown = 0;
+            if (role == Role.FOLLOWER) {
+                // The two healthy voters keep a majority, so the writes succeed while the victim's log write fails.
+                write(cluster, awaitLeader(cluster, victim), 20);
+            } else {
+                // The leader's own log write fails. A write is acknowledged only if the followers made it durable;
+                // the first one without an answer has an unknown outcome, settled below by a retry with its ID.
+                var stub = onDisk.stub();
+                for (int i = 0; i < 200 && unknown == 0; i++) {
+                    int value = next++;
+                    try {
+                        assertEquals(PutResponse.getDefaultInstance(),
+                                stub.withDeadlineAfter(20, TimeUnit.SECONDS).put(put(cluster, value)));
+                        acknowledged(value);
+                    } catch (StatusRuntimeException noAnswer) {
+                        System.out.println("The failing leader answered " + noAnswer.getStatus() + " after "
+                                + i + " acknowledged writes");
+                        unknown = value;
+                    }
+                }
+                assertTrue(unknown != 0, "a leader whose log fails stops answering writes");
+            }
             var exit = onDisk.awaitExit(Duration.ofSeconds(60));
-            System.out.printf("The voter with the failing log exited with status %d after applying %d%n",
+            System.out.printf("The %s with the failing log exited with status %d after applying %d%n", role,
                     exit.status(), appliedBeforeFault);
             assertEquals(FailStop.EXIT_STATUS, exit.status(), exit.console());
             assertTrue(exit.console().contains("HisarDB fail stop: Persistent Raft log failed"), exit.console());
             System.out.println(stopReport(exit.console()));
 
+            int writer = awaitLeader(cluster, victim);
+            if (unknown != 0) {
+                // A retry with the same mutation ID settles the unknown outcome without applying it twice.
+                assertEquals(PutResponse.getDefaultInstance(), cluster.voter(writer).stub()
+                        .withDeadlineAfter(20, TimeUnit.SECONDS).put(put(cluster, unknown)));
+                acknowledged(unknown);
+            }
             System.out.println("Repair after the write failure: " + disk.repair());
+            System.out.println("Raft log on the repaired device:\n" + listing(raft));
             write(cluster, writer, 5);
             awaitCaughtUp(cluster, victim);
             long barrier = cluster.voter(awaitLeader(cluster, victim)).sampleProgress().committed();
@@ -99,6 +135,8 @@ class PointLogFailureDiskFaultIT {
             for (int slot = 0; slot < cluster.size(); slot++) {
                 cluster.voter(slot).stopGracefully();
             }
+            System.out.println("Restart console of the repaired voter, warnings and errors:\n"
+                    + warnings(restarted.console()));
 
             var generations = new HashSet<>(replays(cluster.voterPath(victim)));
             generations.removeAll(generationsBefore);
@@ -121,6 +159,35 @@ class PointLogFailureDiskFaultIT {
         }
     }
 
+    /** Moves the leadership to {@code slot} by isolating whichever other voter leads until {@code slot} wins. */
+    private static void lead(Processes cluster, int slot) throws Exception {
+        for (int round = 0; round < 30; round++) {
+            int leader = awaitLeader(cluster, -1);
+            if (leader == slot) {
+                return;
+            }
+            cluster.voter(leader).isolateInbound();
+            awaitLeader(cluster, leader);
+            cluster.voter(leader).healInbound();
+        }
+        fail("Voter " + slot + " never became the leader");
+    }
+
+    private static String listing(Path raft) throws IOException {
+        try (Stream<Path> files = Files.walk(raft)) {
+            var lines = new ArrayList<String>();
+            for (Path file : (Iterable<Path>) files::iterator) {
+                lines.add(raft.relativize(file) + (Files.isRegularFile(file) ? " " + Files.size(file) : "/"));
+            }
+            return String.join("\n", lines);
+        }
+    }
+
+    private static String warnings(String console) {
+        return String.join("\n", console.lines().filter(line -> line.contains("WARN") || line.contains("ERROR")
+                || line.toLowerCase(java.util.Locale.ROOT).contains("corrupt")).limit(40).toList());
+    }
+
     /** The fail stop's reason and the first lines of its cause, from a child's console. */
     private static String stopReport(String console) {
         var lines = console.lines().toList();
@@ -136,13 +203,19 @@ class PointLogFailureDiskFaultIT {
         var stub = cluster.voter(leader).stub();
         for (int i = 0; i < count; i++) {
             int value = next++;
-            int key = value % 6;
-            var request = PutRequest.newBuilder().setKey(ByteString.copyFromUtf8("key-" + key))
-                    .setValue(valueBytes(value)).setClusterIncarnation(cluster.incarnation)
-                    .setMutationId(uuidV7(NOW, value)).build();
-            assertEquals(PutResponse.getDefaultInstance(), stub.withDeadlineAfter(20, TimeUnit.SECONDS).put(request));
-            lastValue.put(key, value);
+            assertEquals(PutResponse.getDefaultInstance(),
+                    stub.withDeadlineAfter(20, TimeUnit.SECONDS).put(put(cluster, value)));
+            acknowledged(value);
         }
+    }
+
+    private static PutRequest put(Processes cluster, int value) {
+        return PutRequest.newBuilder().setKey(ByteString.copyFromUtf8("key-" + value % 6)).setValue(valueBytes(value))
+                .setClusterIncarnation(cluster.incarnation).setMutationId(uuidV7(NOW, value)).build();
+    }
+
+    private void acknowledged(int value) {
+        lastValue.put(value % 6, value);
     }
 
     private static ByteString valueBytes(int value) {

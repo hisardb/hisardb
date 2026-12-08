@@ -242,6 +242,11 @@ final class PointVoterProcess implements AutoCloseable {
         return new Exit(process.exitValue(), Files.readString(console));
     }
 
+    /** Everything the child wrote to its console so far. */
+    String console() throws IOException {
+        return Files.readString(console);
+    }
+
     boolean isAlive() {
         return process.isAlive();
     }
