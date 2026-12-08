@@ -606,11 +606,10 @@ Deliberate breakages each failed a test: no equality skip, no lookahead, no stat
 
 An independent read-only review found no blocker. It asked for the enumerated bounds, mutations between pages, the lower-bound seek failure, the borrow closed before the fence, invariant and iterator-creation failures, concurrent continuations and the token size check above, and found that the lookahead copied a value of up to 1 MiB that it then discarded; the lookahead now reads the key only. It also noted for M1-03d that `ScanPages` checks neither the fence nor the lease after the read: the scan RPC must submit a marker before every page and check the term, generation and lease before it replies (ADR 0004 decision 5).
 
-On December 8, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with nine protocol, 153 server unit and 76 integration tests.
+On December 8, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with nine protocol, 153 server unit and 76 integration tests. The same tests passed on Linux x86-64 in [CI run 48060817712](https://github.com/sefamertkaya/hisardb/actions/runs/48060817712) for commit b4ef978.
 
 Limits:
 
 - The pages are not served yet. The per-page marker, the term check and the scan RPC are M1-03d.
 - A page that finishes after its lease ended is still returned by `ScanPages`; M1-03d must check the lease before it replies.
 - Errors other than linkage errors (for example `OutOfMemoryError`) close the borrow but skip the release and the fence.
-- Only macOS ARM64 was used locally.
