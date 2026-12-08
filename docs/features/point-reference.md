@@ -263,7 +263,7 @@ Deliberate breakages: running the publication in a background thread while `take
 
 Limits of this evidence:
 
-- SIGKILL ends the process, not the operating system, so the page cache survives. These tests do not show what a power loss at the same point leaves on disk. The cuts `POINTER_SWITCHED` and `DIRECTORY_SYNCED` leave the same files here, and file-sync and directory-sync ordering is not verified by any test. "Durable before purge" therefore means published through `publish()` and visible through the pointer, not synced to the device.
+- SIGKILL ends the process, not the operating system, so the page cache survives. These tests do not show what a power loss at the same point leaves on disk. M1-04c repeats them with a power loss ([Power-loss cuts](#power-loss-cuts)); the rest of this item describes the kill tests. The cuts `POINTER_SWITCHED` and `DIRECTORY_SYNCED` leave the same files here, and file-sync and directory-sync ordering is not verified by any test. "Durable before purge" therefore means published through `publish()` and visible through the pointer, not synced to the device.
 - The pointer read between kill and restart uses the product's own `CheckpointPublisher`, so it checks consistency, not an independent oracle.
 - A restarted voter runs with Ratis defaults (8 MB segments, purge gap 1024), not the small-segment profile of the first run.
 - The follower test covers a follower with synchronous flush, which production pins. It says nothing about the leader's own commit or fsync durability. The `entered` flag and a peer-message count show that the hold was reached and that messages kept arriving at the held follower.
@@ -502,7 +502,7 @@ M1-02f checks each row of the [M1 crash matrix](../specifications/durable-recove
 | A leader or division change between publication and consumption | [Leader changes and fail stop](#leader-changes-and-fail-stop-during-a-follower-install): the M1 layer exits and the restart recovers; retiring one division is M2-00 | Covered at the M1 layer |
 | Restore an older backup into a fresh incarnation and retry an old mutation | [Crash tests around publication and purge](#crash-tests-around-publication-and-purge) (`PointRestoreFenceIT`): a start with another incarnation and a base of an older incarnation are refused; `PointRpcIT`: a mutation with another incarnation is rejected without effect | Open: no backup or restore procedure exists |
 
-The text under the matrix asks for two more checks, and neither has evidence: I/O failures were injected through hooks, and power loss and the sync behavior of a selected filesystem were not tested (every kill test keeps the page cache); and the node reports no availability state that could be compared with its serving gate, which answers `UNAVAILABLE` while fenced.
+The text under the matrix asks for two more checks, and neither has evidence: I/O failures were injected through hooks, and power loss and the sync behavior of a selected filesystem were not tested (every kill test keeps the page cache); and the node reports no availability state that could be compared with its serving gate, which answers `UNAVAILABLE` while fenced. M1-04 later added the first: real write errors of the Raft log and of the store ([Raft log write failure](#raft-log-write-failure), [Point storage write failure](#point-storage-write-failure)) and power-loss cuts of the crash tests on ext4 ([Power-loss cuts](#power-loss-cuts)). The availability state remains with M3-01.
 
 New cases:
 
@@ -673,3 +673,58 @@ Limits:
 - Two runs on one kernel. Whether a failure in another log task (segment start, purge, truncation) also reaches `notifyLogFailed` was not tested: Ratis 3.2.1 calls it only for a failed `WriteLog` or `FinalizeLogSegment` task (ADR 0005).
 - A restart with a damaged log tail was not produced: the failed writes never reached the device, so the repaired log ended at its last durable entry, followed by preallocated space. The child voters have no SLF4J binding, so Ratis's own messages during the restart are not recorded; only its result is checked.
 
+
+## Point storage write failure
+
+M1-04c fails the writes of a voter's RocksDB store with a real kernel I/O error and checks the [storage fail stop](#leader-changes-and-fail-stop-during-a-follower-install). The store marks every `RocksDBException` from committed application as a `StorageFailure`, and the state machine then fails stop with the console reason `Point storage failed` instead of fencing and staying up. A closing node refuses entries before they reach the store, so its own close never takes this path.
+
+`PointStoreFailureDiskFaultIT` starts three child voters and stops one in an orderly way. It moves that voter's directory onto a [dm-flakey device](../research/2026-12-08-disk-fault-layer.md), keeps its `raft` directory on the normal disk with a bind mount, and restarts the voter through the verified path. It then fails the device's writes while the cluster takes writes, once with the voter as a follower and once as the leader, and checks:
+
+- The voter exits with status 70, and its console holds exactly one `HisarDB fail stop: Point storage failed` line, so the write was not retried and no second failure followed. The cause was a `RocksDBException` from the WAL sync: `While fdatasync: .../points-replay-<uuid>/000004.log: Input/output error`.
+- After the device is restored, `e2fsck -fy` repairs it (status 1, only for the removed `lost+found`). The voter then restarts through the verified path, builds a fresh generation from its retained log, and holds the same values, retry outcomes and expiry entries as the other voters.
+
+Evidence: both cases passed in [run 48110602480](https://github.com/sefamertkaya/hisardb/actions/runs/48110602480) and [run 48111460560](https://github.com/sefamertkaya/hisardb/actions/runs/48111460560), on kernel 7.0.0-1020-azure. The unit test in `RatisPointStateMachineTest` checks three cases with an injected exception:
+
+- a `RocksDBException` fails stop once, and no later entry reaches the store;
+- another `IOException` only fences;
+- a closing node refuses the entry before the store.
+
+An independent review of the change found no defect.
+
+Limits:
+
+- `error_writes` fails every write of the device. The first failure was the WAL sync of an applied entry. A failure in a flush or a compaction, which RocksDB reports as a background error at the next write, was not produced separately.
+- These paths were not tested with a real disk error: a RocksDB failure while a local checkpoint is created (retried after a backoff), and a failed scan page read (fences). A generation whose WAL tail a failed sync left torn is only read as a position witness at restart, with `WALRecoveryMode.AbsoluteConsistency`. The review flagged that such a tail could make every restart refuse to start; this was not produced, because the failed writes never reached the device.
+- Running out of space also raises a `RocksDBException`, so it now fails stop too. A restart needs room for another full replay, so a full disk can lead to repeated restarts. This is a policy question for operations (M3).
+
+## Power-loss cuts
+
+M1-04c repeats the M1 crash tests with a power loss instead of a plain kill. `VoterDisks` puts each voter's directory on a [dm-flakey device](../research/2026-12-08-disk-fault-layer.md) of its own. After the test kills a voter and its process has exited, `DiskFaultDevice.cut()` drops every write of that voter that was not synced, as a power loss of that machine would:
+
+1. Suspend the device without syncing the filesystem, and load the `drop_writes` table.
+2. Unmount; the unmount's flush is dropped.
+3. Restore the normal table and mount again.
+
+The other voters keep running. Every cut fails if a sector reaches the backing loop device between the suspend and the remount; none did. The three `*DiskFaultIT` subclasses run the same tests and assertions as their parents, with two exceptions noted below.
+
+| Suite | Cuts | What the power loss showed |
+| --- | --- | --- |
+| `PointRestartDiskFaultIT` | The old leader at `BEFORE_COMMIT`, `BEFORE_BATCH` and `BEFORE_REPLY` | As with a kill: the majority holds exactly the committed prefix, and the restarted voter builds a fresh generation from it, with the same values, retry rows and marker. |
+| `PointCheckpointDiskFaultIT` | The victim at every `CheckpointPublisher.Cut`, and inside the first purge (three repetitions) | Before `POINTER_SWITCHED` the restart used the first base, and at `DIRECTORY_SYNCED` the new one. At `POINTER_SWITCHED` the power loss undid the unsynced rename in all three runs, and the restart used the first base, where a kill always keeps the new one. In all nine purge cuts every deleted segment came back (31 or 32 of 31 or 32). The pointer survived, the retained log was contiguous and reached the base, and the restart converged. |
+| `PointInstallDiskFaultIT` | The follower at every publisher cut and install step, also after a leader change; the leader during the transfer and before the answer; the follower inside the purge after an install | Each restart used the base its surviving pointer named, or replayed its own log and installed again, and then equaled the other voters. The install record survived every cut, and after a leader change so did the configuration that Ratis persisted for the notification. In the purge after an install, the deletions came back in five of six cuts. In one cut none of the 21 old segments and no new one remained, and the restart recovered from the base alone. |
+
+The two exceptions:
+
+- **Pointer switch.** At `POINTER_SWITCHED` the pointer may name either base, because only the directory sync makes the rename durable. The checkpoint suite accepts the first base, and the install suite accepts no pointer, when the power loss undid the switch.
+- **Leader change in the install suite.** Ratis 3.2.1 does not make a purge's deletions durable before a power loss (observed, not traced in the source). After its power loss the old leader held its whole log again (first segment 0), led again and fed the isolated follower from its log, so the install the test needs never started ([run 48117604119](https://github.com/sefamertkaya/hisardb/actions/runs/48117604119)). The leader change is only the means to a new term, so the test syncs the old leader's disk before its kill and checks that the purge survived.
+
+A purge undone by a power loss did no harm here: the segments that come back hold committed entries the voter already had, and every such restart converged.
+
+Evidence: all 33 disk fault tests passed in [run 48118906001](https://github.com/sefamertkaya/hisardb/actions/runs/48118906001) for commit c18537e, on kernel 7.0.0-1020-azure. That is 3 restart cuts, 9 checkpoint cuts, 17 install cuts, and the 4 storage and log failure cases. The 31 cuts dropped 32 to 560 sectors and took 125 to 325 ms each. Earlier runs of the same suites passed too: [48111460560](https://github.com/sefamertkaya/hisardb/actions/runs/48111460560) for the restart and checkpoint cuts, and [48118523098](https://github.com/sefamertkaya/hisardb/actions/runs/48118523098) for the leader change cases after the fix. The full CI of the same commit passed in [run 48118521938](https://github.com/sefamertkaya/hisardb/actions/runs/48118521938) with 9 + 154 + 82 tests, including the parent suites with a plain kill. Locally on macOS, `PointRestartIT` and `PointCheckpointCrashIT` passed after their refactoring, before the install suite changed.
+
+Limits:
+
+- A dm-flakey cut drops what had not reached the device when the table changed. Writeback may already have written some unsynced data, so a cut shows a legal outcome of a power loss, not the worst one. Each cut follows the kill within 0.4 s, but data older than `vm.dirty_expire_centisecs` (30 s) may already have been written back, and the ext4 journal commit interval was the default. That is probably why the install suite's pointer rename survived at `POINTER_SWITCHED` while the checkpoint suite's did not; this is an inference, not traced. Enumerating every flush point would need dm-log-writes.
+- One kernel (the Azure variant) and ext4 with default mount options. The AWS kernel ran only the probe.
+- A partially durable purge was not produced: each purge cut kept either all old segments or none.
+- The power loss hits one voter at a time. A correlated loss of a majority was not tested.
