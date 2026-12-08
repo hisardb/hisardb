@@ -561,6 +561,14 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
+    /**
+     * Fences the node after a local storage or invariant failure outside apply, such as a scan page read (ADR 0004
+     * decision 7). The caller holds no borrowed iterator.
+     */
+    synchronized void fenceStorage(String reason, Throwable cause) {
+        fence(reason, cause);
+    }
+
     synchronized boolean isFenced() {
         return failure != null;
     }

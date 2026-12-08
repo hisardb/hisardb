@@ -79,6 +79,7 @@ final class RatisPointNode implements AutoCloseable {
     private final RatisPointStateMachine stateMachine;
     private final VoterGenesis voterOwner;
     private final ScanRegistry scans;
+    private final ScanPages pages;
     private boolean closed;
 
     private RatisPointNode(RaftServer server, RaftGroupId groupId, ByteString incarnation,
@@ -89,6 +90,7 @@ final class RatisPointNode implements AutoCloseable {
         this.stateMachine = stateMachine;
         this.voterOwner = voterOwner;
         this.scans = scans;
+        this.pages = new ScanPages(scans, incarnation, stateMachine::fenceStorage);
     }
 
     static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation)
@@ -473,6 +475,11 @@ final class RatisPointNode implements AutoCloseable {
     /** The scan views of this process. Package-private for the page reader and tests. */
     ScanRegistry scans() {
         return scans;
+    }
+
+    /** Pages and tokens over the scan views of this process (M1-03c). The scan RPC (M1-03d) serves them. */
+    ScanPages pages() {
+        return pages;
     }
 
     /** The generation of the store that applies now. */

@@ -581,3 +581,36 @@ Limits:
 On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with nine protocol, 133 server unit and 76 integration tests.
 
 The first Linux run, [CI run 47877820769](https://github.com/sefamertkaya/hisardb/actions/runs/47877820769) for commit a7097c9, failed two `ScanRegistryTest` cases. The tests ran their background steps on the common fork-join pool. On that runner the pool evidently had a single thread, so a close that correctly waited for a borrower took that thread, and the check that should have run beside it, and every later background step, never started. A one-thread common pool (`JDK_JAVA_OPTIONS=-Djava.util.concurrent.ForkJoinPool.common.parallelism=1`) reproduced the same two failures on macOS. The tests now give each background step its own thread, and pass with that setting too. The server code was not changed. The same tests passed on Linux x86-64 in [CI run 47883165755](https://github.com/sefamertkaya/hisardb/actions/runs/47883165755) for commit 75dd271, where the isolated leaders released their views 0.6 seconds after opening them.
+
+## Scan pages
+
+M1-03c adds the pages and tokens of a scan over a pinned view ([ADR 0004](../adr/0004-single-group-scan.md) decisions 6 and 7) in `ScanPages`, without serving them: the scan RPC still answers `UNIMPLEMENTED`, and M1-03d submits the per-page marker, checks the term and serves the pages.
+
+- **Reading.** Each page borrows the view's snapshot and opens a fresh iterator. A first page seeks to the lower bound, or to the first key. A continuation seeks to the token's exclusive last key and skips it only if the iterator lands on an equal key; it never derives a next key from bytes. The iterator status is checked after every seek and next, including the lookahead. RocksDB's default comparator orders keys as unsigned bytes, as `ScanQuery` does, and every row is checked against that order, the bounds and the key and value limits.
+- **Limits.** A page stops at the row limit, or before the next row would make the serialized `ScanResponse` exceed 2 MiB with its token. The token is reserved for every row, since the row may not be the last one, so a page can end one row early but never above the cap. A legal maximum row (1,024-byte key, 1 MiB value) always fits. One lookahead step decides whether a token follows, so a token always leads to at least one more row.
+- **Release.** A terminal first page releases its view at once. A terminal continuation keeps the view until its lease ends or it is closed, so the same token replays a lost terminal response. A replay returns the same rows and the same token bytes.
+- **Tokens.** `ScanPages` holds a random 32-byte key per process, in memory only. A malformed token, and a token whose MAC fails while its scan ID is live, are invalid arguments. A token of an unknown version, or whose scan ID is not live in this process (another process, an earlier run, a released or expired view), requires a restart of the scan.
+- **Failures.** A storage or invariant failure discards the page, closes the borrow, releases the view, then fences the node (`RatisPointStateMachine.fenceStorage`) and throws. A view that ends between the token check and the read requires a restart.
+
+Evidence, `ScanPagesTest` (13 tests, real RocksDB stores, a controlled lease clock):
+
+- A reference sorted map, in 48 seeded cases with keys drawn from the notable keys 00, 00ff, 7f, 80, ff and ff00 and from one- to three-byte keys of the bytes 00, 01, 7f, 80, fe and ff, random bounds and limits 1 to 4 or 1,024. Puts and deletes land after the pin, before the first page and between pages, and each continuation is replayed. Every key appears once, in unsigned order, with its value at the pin. Every page fits the cap, and every token leads to at least one more row.
+- Every pair of bounds from none, 00, 00ff, 7f, 80, ff and ff00, with limits 1, 2 and 1,024, over twelve keys that include each bound and its neighbors. Each scan matches the reference, and each released its view.
+- Limit 1 over the six notable keys returns them one per page in unsigned order.
+- Three maximum rows give one row per page, each under 2 MiB. Twenty 300 KiB rows stop each page where the next row and its token would exceed the cap. Two rows that fit only without a token go on two pages. The reserved token size equals the issued token's serialized field for last keys of 1, 2, 127, 128 and 1,024 bytes.
+- A terminal first page, and an empty one, release the view. A terminal continuation keeps it, and its replay after a later write returns the same page. A replayed continuation returns the same rows and token bytes. 64 concurrent continuations of one token, with writes alongside, returned the same page and left no borrower.
+- A restarted process (new registry and key) asks for a restart; a MAC from another key, an altered byte or a truncated token on a live scan is an invalid argument; version 2 asks for a restart; a view that expired, was released, or was released between the token check and the read asks for a restart.
+- An injected status failure at the first seek (to the first key or the lower bound), at a next, at the skip of a continuation and at the lookahead, with the iterator left valid or invalid, throws a storage failure with no page, closes the borrow before the fence, fences once, releases the view and leaves no snapshot. A cursor that reports a key below the lower bound, and a failure while the cursor is created, do the same.
+
+Deliberate breakages each failed a test: no equality skip, no lookahead, no status check after the lower-bound seek or after a next, an ignored lower bound, an inclusive upper bound, no token in the size, no release of a terminal first page, no fence or no release on failure, an unknown scan ID as an invalid argument, and no MAC check. Skipping the last key without the equality check cannot be told apart, because the last key is always in the snapshot.
+
+An independent read-only review found no blocker. It asked for the enumerated bounds, mutations between pages, the lower-bound seek failure, the borrow closed before the fence, invariant and iterator-creation failures, concurrent continuations and the token size check above, and found that the lookahead copied a value of up to 1 MiB that it then discarded; the lookahead now reads the key only. It also noted for M1-03d that `ScanPages` checks neither the fence nor the lease after the read: the scan RPC must submit a marker before every page and check the term, generation and lease before it replies (ADR 0004 decision 5).
+
+On December 8, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with nine protocol, 153 server unit and 76 integration tests.
+
+Limits:
+
+- The pages are not served yet. The per-page marker, the term check and the scan RPC are M1-03d.
+- A page that finishes after its lease ended is still returned by `ScanPages`; M1-03d must check the lease before it replies.
+- Errors other than linkage errors (for example `OutOfMemoryError`) close the borrow but skip the release and the fence.
+- Only macOS ARM64 was used locally.
