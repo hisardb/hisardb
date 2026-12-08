@@ -428,7 +428,7 @@ A fail stop now fences the node and runs the configured action. `exit`, the defa
 - an adoption that was neither answered nor aborted;
 - a fence or a close by Ratis while the answer waits, and an unrecoverable error in the attempt;
 - an answer that Ratis does not consume within the deadline;
-- a failed Raft log write, reported by `notifyLogFailed`, except during the node's own close ([ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md)). Ratis 3.2.1 keeps the division running after it, with a log that accepts no further entry. `RatisPointStateMachineTest` covers the callback; no test makes Ratis itself fail a log write.
+- a failed Raft log write, reported by `notifyLogFailed`, except during the node's own close ([ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md)). Ratis 3.2.1 keeps the division running after it, with a log that accepts no further entry. `RatisPointStateMachineTest` covers the callback, and a real failed write on Linux is in [Raft log write failure](#raft-log-write-failure).
 
 Other fences, such as an apply or storage failure outside an install, still keep the process running fenced until a restart.
 
@@ -651,3 +651,24 @@ Limits:
 - Concurrent page reads are not bounded: each takes a thread of a cached pool, a Raft entry and up to 2 MiB of heap, and continuations of one token can run at once (M1-03e).
 - A page is sent while the node holds the state-machine monitor that keeps fencing and the reply ordered, so a 2 MiB page delays apply while it is serialized. Not measured.
 - A client that loses a start response after the view was delivered keeps the view until its lease ends.
+
+## Raft log write failure
+
+M1-04b fails a voter's Raft log writes with a real kernel I/O error and checks the fail stop of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md). The fault layer is the one chosen in the [disk fault layer note](../research/2026-12-08-disk-fault-layer.md): `DiskFaultDevice` puts an ext4 filesystem on a dm-flakey device over a loop device of an image file, and can make every later write fail (`error_writes`) without syncing first.
+
+`PointLogFailureDiskFaultIT` starts three child voters, stops one in an orderly way, moves its `raft` directory alone onto such a device, restarts it through the verified path and lets it catch up; its RocksDB generations and checkpoints stay on the normal disk. It then fails the device's writes while the cluster takes writes, once with the voter as a follower and once as the leader, and checks:
+
+- The voter exits with status 70 and the console reason `Persistent Raft log failed`. The stack shows Ratis 3.2.1's log worker failing a `WriteLog` task and calling `notifyLogFailed`.
+- As a follower, the two healthy voters keep committing: 20 writes succeed while it fails. As the leader, its first write after the fault got no answer (`UNAVAILABLE`, the connection closed by the exit) and none was acknowledged; a retry with the same mutation ID on the new leader settled it.
+- After the device is restored, `e2fsck -fy` repairs it as an operator would and the voter restarts through the verified path on the same log. It catches up, writes go on, and its new generation holds the same values, retry outcomes and expiry entries as the other voters, including every acknowledged value.
+
+The repaired logs held a preallocated open segment of 4 MiB as the last file. `e2fsck` reported status 1 only because the test removes `lost+found` after each mount (the Raft storage directory holds nothing else); it reported no other repair.
+
+The suite needs Linux and passwordless sudo, so it runs only in the [disk fault workflow](../../.github/workflows/disk-faults.yml), which fails rather than skips without them; the default build excludes `*DiskFaultIT`, and it cannot run on the macOS reference host. Evidence: the follower case passed in [run 48098832251](https://github.com/sefamertkaya/hisardb/actions/runs/48098832251) (kernel 7.0.0-1020-azure); both cases passed in [run 48100580058](https://github.com/sefamertkaya/hisardb/actions/runs/48100580058) on the same kernel.
+
+Limits:
+
+- `error_writes` fails every write of the device, not only the log's: the log failed on its first failed write, and nothing else lived there.
+- Two runs on one kernel. Whether a failure in another log task (segment start, purge, truncation) also reaches `notifyLogFailed` was not tested: Ratis 3.2.1 calls it only for a failed `WriteLog` or `FinalizeLogSegment` task (ADR 0005).
+- A restart with a damaged log tail was not produced: the failed writes never reached the device, so the repaired log ended at its last durable entry, followed by preallocated space. The child voters have no SLF4J binding, so Ratis's own messages during the restart are not recorded; only its result is checked.
+
