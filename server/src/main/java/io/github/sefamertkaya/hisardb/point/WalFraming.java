@@ -53,15 +53,16 @@ final class WalFraming {
                 return new Verdict.Damaged("WAL " + file.getFileName() + " is not a regular file");
             }
             byte[] data = Files.readAllBytes(file);
-            int firstBad = firstNotIntact(data);
-            if (firstBad < 0) {
+            var walk = walk(data);
+            if (walk == null) {
                 continue;
             }
+            int firstBad = walk.damage();
             if (i < files.size() - 1) {
                 return new Verdict.Damaged("WAL " + file.getFileName() + " is damaged at " + firstBad
                         + " and a newer WAL file follows");
             }
-            int intact = nextBatchStart(data, firstBad + 1);
+            int intact = nextBatchStart(data, walk.stop());
             if (intact >= 0) {
                 return new Verdict.Damaged("WAL " + file.getFileName() + " is damaged at " + firstBad
                         + " before an intact record at " + intact);
@@ -72,57 +73,67 @@ final class WalFraming {
     }
 
     /**
-     * The offset of the first record that is not intact, walking from the start, or -1 if every record is. A batch
-     * split into fragments is intact only as a whole: if the file ends before its last fragment, as when a write of a
-     * large batch fails part way, or a fragment arrives out of sequence, the offset of the batch's first fragment is
-     * returned (M1-04f finding).
+     * Where the walk from the start of a WAL file stopped. {@code damage} is the first offset that is not intact: the
+     * first fragment of an unfinished batch, or else the record that is not intact. {@code stop} is where the walk
+     * ended, the end of the file for a batch it ends inside; everything before it was walked as intact records, so
+     * the search for a later batch starts there and never reads the payload of an intact fragment (M1-04f review).
      */
+    record Walk(int damage, int stop) {}
+
+    /** The offset of the first record that is not intact, or -1 if every record is (see {@link #walk}). */
     static int firstNotIntact(byte[] data) {
+        var walk = walk(data);
+        return walk == null ? -1 : walk.damage();
+    }
+
+    /**
+     * Walks the records from the start; null if every record and every batch is intact. A batch split into fragments
+     * is intact only as a whole: a file that ends before its last fragment, as when a write of a large batch fails
+     * part way (M1-04f finding), or a record out of sequence leaves it unfinished.
+     */
+    static Walk walk(byte[] data) {
         int offset = 0;
         int batch = -1; // the first fragment of an unfinished batch
         while (offset < data.length) {
             int blockEnd = blockEnd(offset, data.length);
             if (blockEnd - offset < LEGACY_HEADER) {
                 if (blockEnd == data.length && blockEnd % BLOCK_BYTES != 0) {
-                    return batch >= 0 ? batch : offset; // a header cut short at the end of the file, not a trailer
+                    // a header cut short at the end of the file, not a block trailer
+                    return new Walk(batch >= 0 ? batch : offset, offset);
                 }
                 offset = blockEnd; // the block's trailer
                 continue;
             }
             int length = intactRecord(data, offset, blockEnd);
             if (length < 0) {
-                return batch >= 0 ? batch : offset;
+                return new Walk(batch >= 0 ? batch : offset, offset);
             }
             switch (data[offset + 6] & 0xff) {
-                case 1, 5 -> { // a full record
-                    if (batch >= 0) {
-                        return batch;
-                    }
-                }
-                case 2, 6 -> { // a first fragment
-                    if (batch >= 0) {
-                        return batch;
-                    }
-                    batch = offset;
-                }
                 case 3, 7 -> { // a middle fragment
                     if (batch < 0) {
-                        return offset;
+                        return new Walk(offset, offset);
                     }
                 }
                 case 4, 8 -> { // a last fragment
                     if (batch < 0) {
-                        return offset;
+                        return new Walk(offset, offset);
                     }
                     batch = -1;
                 }
                 default -> {
-                    // metadata records stand alone
+                    // A full record, a first fragment or a metadata record starts something new, which RocksDB never
+                    // does inside a batch.
+                    if (batch >= 0) {
+                        return new Walk(batch, offset);
+                    }
+                    if ((data[offset + 6] & 0xff) == 2 || (data[offset + 6] & 0xff) == 6) {
+                        batch = offset;
+                    }
                 }
             }
             offset += length;
         }
-        return batch;
+        return batch >= 0 ? new Walk(batch, data.length) : null;
     }
 
     /**

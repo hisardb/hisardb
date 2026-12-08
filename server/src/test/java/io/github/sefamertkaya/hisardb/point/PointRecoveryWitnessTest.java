@@ -134,6 +134,38 @@ class PointRecoveryWitnessTest {
         outOfSequence.write(record(1, 100));
         Files.write(generation.resolve("000007.log"), outOfSequence.toByteArray());
         assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(generation));
+
+        // A full record or a metadata record inside the unfinished batch is damage.
+        for (int type : new int[] {1, 9}) {
+            var restarted = new java.io.ByteArrayOutputStream();
+            restarted.write(wal.toByteArray());
+            restarted.write(record(type, 100));
+            Files.write(generation.resolve("000007.log"), restarted.toByteArray());
+            assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(generation), "type " + type);
+        }
+
+        // A cut inside the middle fragment, off any block boundary, is a torn tail from the first fragment.
+        Files.write(generation.resolve("000007.log"), java.util.Arrays.copyOf(wal.toByteArray(),
+                WalFraming.BLOCK_BYTES + 5_000));
+        assertEquals(first, assertInstanceOf(WalFraming.Verdict.TailOnly.class, WalFraming.check(generation))
+                .offset());
+    }
+
+    @Test
+    void aRecordInsideTheValueOfAnUnfinishedBatchIsNotALaterBatch() throws IOException {
+        // M1-04f review: an intact fragment's payload is a client's value and may hold bytes that frame a record.
+        var wal = new java.io.ByteArrayOutputStream();
+        wal.write(record(1, 1000));
+        int first = wal.size();
+        byte[] planted = record(1, 50);
+        byte[] fragment = record(2, WalFraming.BLOCK_BYTES - first - 7);
+        System.arraycopy(planted, 0, fragment, 100, planted.length);
+        reseal(fragment, 0, fragment.length);
+        wal.write(fragment);
+        Path generation = Files.createDirectory(directory.resolve("planted"));
+        Files.write(generation.resolve("000007.log"), wal.toByteArray());
+        assertEquals(first, assertInstanceOf(WalFraming.Verdict.TailOnly.class, WalFraming.check(generation))
+                .offset());
     }
 
     @Test
