@@ -398,7 +398,9 @@ final class PointVoterProcess implements AutoCloseable {
                     : purging ? PointVoterProcess::purgingTuning : properties -> {};
             try (var node = recover && installing
                     ? RatisPointNode.recover(directory, id, group, incarnation, (t, i, c) -> {}, allowed, tuning)
-                    : recover ? RatisPointNode.recover(directory, id, group, incarnation)
+                    // A plain restart keeps the Ratis defaults but honors the parent's isolation files.
+                    : recover ? RatisPointNode.recover(directory, id, group, incarnation, (t, i, c) -> {}, allowed,
+                            properties -> {})
                     : RatisPointNode.start(directory, id, group, incarnation, gate::beforeLogFlush,
                             gate::beforeWrite, allowed, tuning, publication::at)) {
                 gate.node = node;
