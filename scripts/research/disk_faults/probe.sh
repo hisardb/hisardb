@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # M1-04a feasibility probe (research only). Runs on a Linux host with passwordless sudo, such as a GitHub-hosted
-# ubuntu-24.04 runner, through .github/workflows/disk-fault-probe.yml. It answers three questions:
+# ubuntu-24.04 runner (the workflow that ran it for M1-04a was removed after M1-04c). It answers three questions:
 #   1. Do the device-mapper targets, loop devices and ext4 work on the runner's kernel?
 #   2. Does a dm-flakey drop_writes cut lose exactly what was not synced, data and metadata?
 #   3. What does a Java FileChannel see when dm-flakey fails writes (error_writes), and what state is the

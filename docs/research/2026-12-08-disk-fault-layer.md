@@ -24,7 +24,7 @@ Sources were read on December 8, 2026. Nothing but the probe below ran.
 
 ## Probe
 
-[`scripts/research/disk_faults/probe.sh`](../../scripts/research/disk_faults/probe.sh) with [`FsProbe.java`](../../scripts/research/disk_faults/FsProbe.java), run by [`.github/workflows/disk-fault-probe.yml`](../../.github/workflows/disk-fault-probe.yml) on every change to its files (`bash scripts/research/disk_faults/probe.sh <work-directory>` on any Linux host with passwordless sudo). It works only on a 256 MiB image file attached as a loop device, with ext4 on a dm-flakey device over it.
+[`scripts/research/disk_faults/probe.sh`](../../scripts/research/disk_faults/probe.sh) with [`FsProbe.java`](../../scripts/research/disk_faults/FsProbe.java), run by `.github/workflows/disk-fault-probe.yml` on every change to its files (removed after M1-04c, when the disk fault suites covered its checks) (`bash scripts/research/disk_faults/probe.sh <work-directory>` on any Linux host with passwordless sudo). It works only on a 256 MiB image file attached as a loop device, with ext4 on a dm-flakey device over it.
 
 Result of [run 48097692905](https://github.com/sefamertkaya/hisardb/actions/runs/48097692905) (commit a3dc085, December 8, 2026):
 
