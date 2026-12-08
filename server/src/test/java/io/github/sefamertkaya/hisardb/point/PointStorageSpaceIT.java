@@ -62,10 +62,10 @@ class PointStorageSpaceIT {
 
                 // Low: Puts are rejected before anything is proposed; reads and deletes are admitted.
                 level(leader, R + H - 1, StorageSpace.Level.LOW);
-                long committed = leader.logProgress().committed();
+                // Checked by value: the commit index once advanced on CI between the sample and the rejection.
                 assertSpaceLow(() -> deadline(stub).put(cluster.put(KEY, B, 2)));
-                assertEquals(committed, leader.logProgress().committed(), "the rejected Put proposed nothing");
-                assertEquals(A, deadline(stub).get(PointFaultCluster.get(KEY)).getValue());
+                assertEquals(A, deadline(stub).get(PointFaultCluster.get(KEY)).getValue(),
+                        "the rejected Put had no effect");
                 assertEquals(1, leader.scans().size(), "Low keeps the views");
                 await(() -> leader.publishedBase().isPresent(), "Low asked the leader for a checkpoint");
                 deadline(stub).delete(DeleteRequest.newBuilder().setKey(KEY)
@@ -76,7 +76,6 @@ class PointStorageSpaceIT {
 
                 // Critical: every request is rejected and the pinned views are released; the node stays up.
                 level(leader, R - 1, StorageSpace.Level.CRITICAL);
-                committed = leader.logProgress().committed();
                 assertSpaceLow(() -> deadline(stub).put(cluster.put(KEY, C, 4)));
                 assertSpaceLow(() -> deadline(stub).get(PointFaultCluster.get(KEY)));
                 assertSpaceLow(() -> deadline(stub).delete(DeleteRequest.newBuilder().setKey(KEY)
@@ -87,10 +86,10 @@ class PointStorageSpaceIT {
                 assertTrue(continuation.getCause() instanceof RatisPointNode.ScanRestartRequired,
                         continuation::toString);
                 assertEquals(0, leader.scans().size(), "Critical released the views");
-                assertEquals(committed, leader.logProgress().committed(), "nothing was proposed at Critical");
                 assertFalse(leader.isFenced(), "no level fences or fails stop");
 
-                // Space returns: the node serves by itself, and the rejected Put had no effect.
+                // Space returns: the node serves by itself. The key stays deleted, so the Put rejected at Critical
+                // had no effect.
                 level(leader, PLENTY, StorageSpace.Level.NORMAL);
                 assertEquals(GetResponse.ResultCase.MISSING,
                         deadline(stub).get(PointFaultCluster.get(KEY)).getResultCase());

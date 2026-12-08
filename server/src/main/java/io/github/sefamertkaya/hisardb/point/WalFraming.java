@@ -19,9 +19,10 @@ import java.util.zip.CRC32C;
  * <p>The check decides only whether damage is confined to the last batch of the newest WAL file: every older file must
  * be intact, and in the newest one no intact record that starts a batch may follow the first record that is not
  * intact; only middle or last fragments of that batch may (see {@link #nextBatchStart}). A header cut short at the end
- * of the file is not intact. A record type this class does not know counts as not intact and as starting a batch, so a
- * format change fails closed. The check is tied to
- * the pinned RocksDB release; an upgrade must re-run {@code scripts/research/torn_wal/TornWalProbe.java}.
+ * of the file is not intact, and neither is a fragmented batch whose last fragment the file does not hold. A record
+ * type this class does not know counts as not intact and as starting a batch, so a format change fails closed. The
+ * check is tied to the pinned RocksDB release; an upgrade must re-run
+ * {@code scripts/research/torn_wal/TornWalProbe.java}.
  */
 final class WalFraming {
     static final int BLOCK_BYTES = 32 * 1024;
@@ -70,25 +71,58 @@ final class WalFraming {
         return new Verdict.Intact();
     }
 
-    /** The offset of the first record that is not intact, walking from the start, or -1 if every record is. */
+    /**
+     * The offset of the first record that is not intact, walking from the start, or -1 if every record is. A batch
+     * split into fragments is intact only as a whole: if the file ends before its last fragment, as when a write of a
+     * large batch fails part way, or a fragment arrives out of sequence, the offset of the batch's first fragment is
+     * returned (M1-04f finding).
+     */
     static int firstNotIntact(byte[] data) {
         int offset = 0;
+        int batch = -1; // the first fragment of an unfinished batch
         while (offset < data.length) {
             int blockEnd = blockEnd(offset, data.length);
             if (blockEnd - offset < LEGACY_HEADER) {
                 if (blockEnd == data.length && blockEnd % BLOCK_BYTES != 0) {
-                    return offset; // a header cut short at the end of the file, not a block trailer
+                    return batch >= 0 ? batch : offset; // a header cut short at the end of the file, not a trailer
                 }
                 offset = blockEnd; // the block's trailer
                 continue;
             }
             int length = intactRecord(data, offset, blockEnd);
             if (length < 0) {
-                return offset;
+                return batch >= 0 ? batch : offset;
+            }
+            switch (data[offset + 6] & 0xff) {
+                case 1, 5 -> { // a full record
+                    if (batch >= 0) {
+                        return batch;
+                    }
+                }
+                case 2, 6 -> { // a first fragment
+                    if (batch >= 0) {
+                        return batch;
+                    }
+                    batch = offset;
+                }
+                case 3, 7 -> { // a middle fragment
+                    if (batch < 0) {
+                        return offset;
+                    }
+                }
+                case 4, 8 -> { // a last fragment
+                    if (batch < 0) {
+                        return offset;
+                    }
+                    batch = -1;
+                }
+                default -> {
+                    // metadata records stand alone
+                }
             }
             offset += length;
         }
-        return -1;
+        return batch;
     }
 
     /**

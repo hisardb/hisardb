@@ -111,6 +111,53 @@ class PointRecoveryWitnessTest {
     }
 
     @Test
+    void aFragmentedBatchWithoutItsLastFragmentIsATornTail() throws IOException {
+        // M1-04f finding: a large batch whose write failed with ENOSPC kept intact first and middle fragments only.
+        var wal = new java.io.ByteArrayOutputStream();
+        wal.write(record(1, 1000));
+        int first = wal.size();
+        wal.write(record(2, WalFraming.BLOCK_BYTES - first - 7));
+        wal.write(record(3, WalFraming.BLOCK_BYTES - 7));
+        Path generation = Files.createDirectory(directory.resolve("unfinished"));
+        Files.write(generation.resolve("000007.log"), wal.toByteArray());
+        assertEquals(first, WalFraming.firstNotIntact(wal.toByteArray()));
+        var tail = assertInstanceOf(WalFraming.Verdict.TailOnly.class, WalFraming.check(generation));
+        assertEquals(first, tail.offset());
+
+        // The same batch in an older file, or a fragment out of sequence, is damage.
+        Files.write(generation.resolve("000009.log"), record(1, 100));
+        assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(generation));
+        Files.delete(generation.resolve("000009.log"));
+        var outOfSequence = new java.io.ByteArrayOutputStream();
+        outOfSequence.write(record(1, 1000));
+        outOfSequence.write(record(3, 100));
+        outOfSequence.write(record(1, 100));
+        Files.write(generation.resolve("000007.log"), outOfSequence.toByteArray());
+        assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(generation));
+    }
+
+    @Test
+    void aLargeBatchCutBeforeItsLastFragmentGivesTheLastIntactPosition() throws IOException {
+        Path live = directory.resolve("large-live");
+        Path voter = Files.createDirectory(directory.resolve("large"));
+        try (var store = RocksPointStore.create(live, INCARNATION)) {
+            store.apply(TERM, 0, new PointCommand.Bootstrap(INCARNATION, PointFaultCluster.NOW));
+            store.apply(TERM, 1, new PointCommand.Put(ByteString.copyFromUtf8("small"), ByteString.copyFromUtf8("v"),
+                    INCARNATION, PointFaultCluster.uuidV7(PointFaultCluster.NOW, 1), PointFaultCluster.NOW));
+            store.apply(TERM, 2, new PointCommand.Put(ByteString.copyFromUtf8("large"),
+                    ByteString.copyFrom(new byte[3 * WalFraming.BLOCK_BYTES]), INCARNATION,
+                    PointFaultCluster.uuidV7(PointFaultCluster.NOW, 2), PointFaultCluster.NOW));
+            copy(live, voter.resolve("points"));
+        }
+        Path wal = newestWal(voter.resolve("points"));
+        byte[] data = Files.readAllBytes(wal);
+        int last = lastRecordStart(data);
+        assertEquals(4, data[last + 6], "the large batch ends with a last fragment");
+        truncate(wal, last);
+        assertEquals(List.of(position(1)), PointRecoveryWitness.load(voter, INCARNATION));
+    }
+
+    @Test
     void aZeroedTailWithItsSizeKeptGivesTheLastIntactPosition() throws IOException {
         Path voter = voterWithGenesis();
         Path wal = newestWal(voter.resolve("points"));
