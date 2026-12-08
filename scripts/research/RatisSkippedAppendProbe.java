@@ -11,6 +11,15 @@
  *   newer:   B carries entries 0..3 of term 2 from the next leader (same start index, different entries);
  *   control: B carries entries 0..3 of term 1 and is sent only after A has completed.
  *
+ * A fifth case, truncate, starts from entries 0..2 of term 1, flushed, with 0 committed. The term 2 leader sends B
+ * (previous (1,0), entries 1..2 of term 2), which truncates the log at 1. The state machine holds the truncation
+ * (StateMachine.DataApi.truncate); the log worker waits for it after truncating the segment file and before it lowers
+ * the flush index, and it writes B's entries only afterwards. While it is held, the term 2 leader sends heartbeat H at
+ * (2,2) reporting 2 as committed, and request R with entry 3. The probe records H's reply, the follower's flush index,
+ * commit index and last applied entry in that window, whether R completed in it, and then the same checks as above.
+ * The case is SAFE when, in addition, the follower committed nothing in the window beyond its durable prefix (index 0)
+ * and acknowledged nothing it had not flushed.
+ *
  * For each case the probe records B's reply, the follower's flush index when that reply completed, the follower's log
  * after the flush is released (term and content of every entry, and the same after a restart from disk), the
  * follower's commit index (B's leader reports entries 0..last as committed), and the reply to the heartbeat B's leader
@@ -84,11 +93,24 @@ public final class RatisSkippedAppendProbe {
         }
     }
 
-    /** Holds the next log flush until released, so the append that reached it stays in flight. */
+    /** Holds the next log flush, or the next log truncation, until released. */
     static final class HeldFlushStateMachine extends BaseStateMachine implements StateMachine.DataApi {
         private final CountDownLatch flushHeld = new CountDownLatch(1);
         private final CompletableFuture<Void> release = new CompletableFuture<>();
         private volatile boolean holdNext;
+        private final CountDownLatch truncateHeld = new CountDownLatch(1);
+        private final CompletableFuture<Void> releaseTruncate = new CompletableFuture<>();
+        private volatile boolean holdTruncate;
+
+        @Override
+        public CompletableFuture<Void> truncate(long index) {
+            if (holdTruncate) {
+                holdTruncate = false;
+                truncateHeld.countDown();
+                return releaseTruncate;
+            }
+            return CompletableFuture.completedFuture(null);
+        }
 
         @Override
         public CompletableFuture<Void> flush(long logIndex) {
@@ -110,6 +132,142 @@ public final class RatisSkippedAppendProbe {
         for (Case c : Case.values()) {
             run(root.resolve(c.name().toLowerCase()), c, compose);
         }
+        runTruncate(root.resolve("truncate"), compose);
+    }
+
+    private static void runTruncate(Path directory, String compose) throws Exception {
+        Files.createDirectories(directory);
+        RaftPeer follower = peer("follower");
+        RaftPeer leader = peer("leader");
+        RaftPeer next = peer("next");
+        RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), follower, leader, next);
+        RaftProperties properties = properties(directory, follower, compose);
+
+        HeldFlushStateMachine stateMachine = new HeldFlushStateMachine();
+        long flushInWindow;
+        long commitInWindow;
+        String appliedInWindow;
+        boolean rDoneInWindow;
+        AppendEntriesReplyProto replyH;
+        AppendEntriesReplyProto replyB;
+        AppendEntriesReplyProto replyR;
+        long flushAtReplyB;
+        long flushAtReplyR;
+        AppendEntriesReplyProto heartbeat;
+        long committed;
+        List<String> log = new ArrayList<>();
+        try (RaftServer server = start(properties, follower, group, stateMachine, RaftStorage.StartupOption.FORMAT)) {
+            RaftLog raftLog = server.getDivision(group.getGroupId()).getRaftLog();
+            appendWhenReady(server, request(group, leader, follower, 1, 1, null, 0, 2, 0)).get(20, TimeUnit.SECONDS);
+            awaitFlush(raftLog);
+
+            stateMachine.holdTruncate = true;
+            AtomicLong flushB = new AtomicLong(Long.MIN_VALUE);
+            CompletableFuture<AppendEntriesReplyProto> b = server.appendEntriesAsync(
+                    request(group, next, follower, 2, 2, termIndex(1, 0), 1, 2, 0)).thenApply(reply -> {
+                        flushB.set(raftLog.getFlushIndex());
+                        return reply;
+                    });
+            if (!stateMachine.truncateHeld.await(20, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("B never truncated the log");
+            }
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!hasTerm(raftLog, 2, 2) && System.nanoTime() < deadline) {
+                TimeUnit.MILLISECONDS.sleep(10);
+            }
+            flushInWindow = raftLog.getFlushIndex();
+            replyH = server.appendEntriesAsync(request(group, next, follower, 3, 2, termIndex(2, 2), 1, 0, 2))
+                    .get(20, TimeUnit.SECONDS);
+            AtomicLong flushR = new AtomicLong(Long.MIN_VALUE);
+            CompletableFuture<AppendEntriesReplyProto> r = server.appendEntriesAsync(
+                    request(group, next, follower, 4, 2, termIndex(2, 2), 3, 3, 2)).thenApply(reply -> {
+                        flushR.set(raftLog.getFlushIndex());
+                        return reply;
+                    });
+            TimeUnit.MILLISECONDS.sleep(500);
+            commitInWindow = raftLog.getLastCommittedIndex();
+            appliedInWindow = String.valueOf(stateMachine.getLastAppliedTermIndex());
+            rDoneInWindow = r.isDone();
+            stateMachine.releaseTruncate.complete(null);
+
+            replyB = b.get(20, TimeUnit.SECONDS);
+            flushAtReplyB = flushB.get();
+            replyR = r.get(20, TimeUnit.SECONDS);
+            flushAtReplyR = flushR.get();
+            long acknowledged = replyR.getResult() == AppendResult.SUCCESS ? replyR.getMatchIndex() : -1;
+            heartbeat = server.appendEntriesAsync(request(group, next, follower, 5, 2,
+                    acknowledged < 0 ? null : termIndex(acknowledged == 0 ? 1 : 2, acknowledged), 1, 0, 3))
+                    .get(20, TimeUnit.SECONDS);
+            awaitFlush(raftLog);
+            committed = raftLog.getLastCommittedIndex();
+            describeLog(raftLog, log);
+        }
+        List<String> reopened = new ArrayList<>();
+        try (RaftServer server = start(properties, follower, group, new HeldFlushStateMachine(),
+                RaftStorage.StartupOption.RECOVER)) {
+            describeLog(server.getDivision(group.getGroupId()).getRaftLog(), reopened);
+        }
+
+        List<String> problems = new ArrayList<>();
+        if (commitInWindow > 0) {
+            problems.add("committed " + commitInWindow + " while its log held durably only index 0 of the"
+                    + " committed log (B's entries are written after the held truncation)");
+        }
+        if (rDoneInWindow && replyR.getResult() == AppendResult.SUCCESS && replyR.getMatchIndex() > 0) {
+            problems.add("R acknowledged " + replyR.getMatchIndex() + " during the held truncation");
+        }
+        checkAcknowledged("B", replyB, flushAtReplyB, reopened, problems);
+        checkAcknowledged("R", replyR, flushAtReplyR, reopened, problems);
+        for (long index = 0; index <= committed; index++) {
+            if (index >= reopened.size() || !reopened.get((int) index).equals(truncateExpected(index))) {
+                problems.add("committed index " + index + " holds "
+                        + (index < reopened.size() ? reopened.get((int) index) : "nothing"));
+            }
+        }
+        if (heartbeat.getResult() != AppendResult.SUCCESS) {
+            problems.add("next heartbeat " + heartbeat.getResult());
+        }
+        System.out.println("TRUNCATE: log t1/0..t1/2 flushed, commit 0; B (term 2, previous (1,0), entries 1..2)"
+                + " truncates at 1 and the truncation is held");
+        System.out.println("  in the window: flush index " + flushInWindow + ", H at (2,2) with leaderCommit 2: "
+                + describe(replyH) + ", commit index " + commitInWindow + ", last applied " + appliedInWindow
+                + ", R (entry 3) completed: " + rDoneInWindow);
+        System.out.println("  reply B: " + describe(replyB) + ", flush index at reply " + flushAtReplyB);
+        System.out.println("  reply R: " + describe(replyR) + ", flush index at reply " + flushAtReplyR);
+        System.out.println("  log after release: " + log + ", commit index " + committed);
+        System.out.println("  log after restart: " + reopened);
+        System.out.println("  next heartbeat: " + describe(heartbeat));
+        System.out.println("  VERDICT TRUNCATE: " + (problems.isEmpty() ? "SAFE" : "UNSAFE " + problems));
+    }
+
+    private static void checkAcknowledged(String name, AppendEntriesReplyProto reply, long flushAtReply,
+            List<String> reopened, List<String> problems) {
+        if (reply.getResult() != AppendResult.SUCCESS) {
+            return;
+        }
+        long acknowledged = reply.getMatchIndex();
+        if (flushAtReply < acknowledged) {
+            problems.add(name + " acknowledged " + acknowledged + " with flush index " + flushAtReply);
+        }
+        for (long index = 0; index <= acknowledged; index++) {
+            if (index >= reopened.size() || !reopened.get((int) index).equals(truncateExpected(index))) {
+                problems.add(name + " acknowledged index " + index + ", on disk "
+                        + (index < reopened.size() ? reopened.get((int) index) : "missing"));
+            }
+        }
+    }
+
+    private static String truncateExpected(long index) {
+        return index == 0 ? content(1, 0) : content(2, index);
+    }
+
+    private static boolean hasTerm(RaftLog log, long term, long index) {
+        var stored = log.getTermIndex(index);
+        return stored != null && stored.getTerm() == term;
+    }
+
+    private static TermIndexProto termIndex(long term, long index) {
+        return TermIndexProto.newBuilder().setTerm(term).setIndex(index).build();
     }
 
     private static void run(Path directory, Case c, String compose) throws Exception {
