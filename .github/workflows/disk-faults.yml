@@ -3,10 +3,12 @@ name: Disk faults
 # The Linux disk fault suites (M1-04): integration tests named *DiskFaultIT, which put voter storage on dm-flakey
 # devices over loop devices and need root. The default build excludes them, so ci.yml does not run them. This
 # workflow fails, rather than skips, when the runner lacks the device-mapper module or passwordless sudo.
+# It runs on pushes to main and on pull requests; on a feature branch, start it by hand when the suites matter:
+#   gh workflow run disk-faults.yml --ref <branch>
 # See docs/research/2026-12-08-disk-fault-layer.md.
 on:
   push:
-    branches: ['**']
+    branches: [main]
     paths-ignore:
       - 'docs/**'
       - '**.md'
