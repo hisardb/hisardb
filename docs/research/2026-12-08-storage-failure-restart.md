@@ -64,6 +64,15 @@ Limits of the probe:
 - One store and one WAL file, with RocksDB's default record format (no recycled WAL files). With four column families several WAL files are normal; damage at the end of an earlier WAL file was not probed, and the ADR refuses it.
 - macOS file system only. The read-only open writes nothing (`openReadOnly`), which was not separately checked on Linux.
 
+## Review of the implementation (M1-04e)
+
+The independent review of the M1-04e implementation (December 9, 2026) reproduced two states on RocksDB JNI 9.10.0 that the framing check of the first ADR wording refused, although only the unsynced last batch was damaged:
+
+- **A header cut short at the end of the file.** The file cut 3 bytes past the start of the last record: `AbsoluteConsistency` fails with `Corruption` "truncated header", `PointInTimeRecovery` returns the previous batch, and the check treated the short remainder as a block trailer and reported the WAL intact. A power loss can keep only the page before the boundary that the header crosses.
+- **A fragmented last batch persisted out of order.** A batch larger than the rest of its block is written as a first fragment and middle or last fragments at the start of the next blocks. With the first fragment zeroed and its last fragment kept, `AbsoluteConsistency` fails with "missing start of fragmented record", `PointInTimeRecovery` returns the previous batch, and the check refused because an intact record followed.
+
+The check now treats a short remainder at the end of the file as not intact, and after the damage refuses only an intact record that starts a batch (full, first, metadata or unknown type). `PointRecoveryWitnessTest` covers both shapes. The review also found that a restart without a base did not sync the voter directory after creating the new generation, which is now done, and that an install reload could retire a generation while the node closed, which it no longer does.
+
 ## A full disk today
 
 What fills a voter's filesystem:

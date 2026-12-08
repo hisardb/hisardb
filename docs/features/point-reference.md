@@ -64,9 +64,9 @@ mvn '-Dit.test=PointApplyFailureIT,PointLeadershipIT' verify
 
 The reference voter durably records its group, incarnation, local voter and exact fixed peer configuration in `voter-genesis`. An exclusive lock covers validation, Ratis startup, replay and shutdown. The manifest requires the configured identity to match. Voter directories from before the manifest was introduced require an independently validated migration. This profile provides no migration command.
 
-Recovery preflights the existing Ratis 3.2.1 term, vote, configuration and contiguous segmented log from index zero before invoking Ratis recovery. Old RocksDB generations are inspected read-only for their last durable term/index. Each witnessed position must exist at the same term in the retained log. This rejects a suffix loss even at a valid record boundary when it contradicts the prior applied position. Evidence of missing metadata, gaps, corruption or a nonzero torn tail fences startup. An empty Raft directory is rejected before Ratis can initialize it. [Ratis storage recovery](https://raw.githubusercontent.com/apache/ratis/ratis-3.2.1/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java)
+Recovery preflights the existing Ratis 3.2.1 term, vote, configuration and contiguous segmented log from index zero before invoking Ratis recovery. The [witness ledger](#witness-ledger-and-torn-store-wal-tails) and any old RocksDB generations, inspected read-only, give the last durable term/index positions. Each witnessed position must exist at the same term in the retained log. This rejects a suffix loss even at a valid record boundary when it contradicts the prior applied position. Evidence of missing metadata, gaps, corruption or a nonzero torn tail fences startup. An empty Raft directory is rejected before Ratis can initialize it. [Ratis storage recovery](https://raw.githubusercontent.com/apache/ratis/ratis-3.2.1/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java)
 
-Ratis establishes commitment and supplies the ordered replay into a new `points-replay-*` RocksDB generation. The prior generation provides a position check only. The node waits for the existing committed bootstrap and the validated startup prefix before accepting point operations, and each Get still requires a new committed marker. If initial formation was interrupted before any bootstrap committed, this recovery path keeps the group fenced. The reference profile retains old generations and needs space for another full replay. Coordinated storage loss or rollback of the log and its witnesses, snapshot recovery, and device-level durability remain outside the verified profile.
+Ratis establishes commitment and supplies the ordered replay into a new `points-replay-*` RocksDB generation. The prior generation provides a position check only. The node waits for the existing committed bootstrap and the validated startup prefix before accepting point operations, and each Get still requires a new committed marker. If initial formation was interrupted before any bootstrap committed, this recovery path keeps the group fenced. After the check a restart retires the old generations ([below](#witness-ledger-and-torn-store-wal-tails)), so it needs space for one generation, not one per restart. Coordinated storage loss or rollback of the log and its witnesses, snapshot recovery, and device-level durability remain outside the verified profile.
 
 The [process termination test](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/PointRestartIT.java) runs three voters in separate JVMs. It forces the original leader process down at each boundary below, elects another leader, and checks the newly built RocksDB generation after the original voter rejoins.
 
@@ -81,6 +81,38 @@ The single-voter case also serves a committed read after rebuilding from its own
 ```sh
 mvn '-Dit.test=PointRestartIT' verify
 ```
+
+## Witness ledger and torn store WAL tails
+
+[ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md) decisions 1 to 3 (M1-04e). The voter keeps its applied-position witnesses in `point-witnesses` in the voter directory instead of in old store generations. The file holds a magic number, format version 1, the incarnation, up to 4,096 `(term, index)` positions in index order and a SHA-256 of the rest. It is replaced as a whole through a temporary file, fsync, rename and directory fsync. A ledger that is present but damaged, of another incarnation or of an unknown format refuses the start, and so does a voter directory with neither the ledger nor its genesis generation `points`.
+
+A restart:
+
+1. removes leftover `points-retired-*` directories and a leftover `point-witnesses.tmp`;
+2. reads the ledger and every generation (`points`, `points-replay-*`);
+3. verifies the retained log against these witnesses and the published base, unchanged;
+4. syncs the checkpoint root, so that a pointer switch only the page cache held becomes durable before the ledger names its base;
+5. writes a new ledger: every position the log matched, the highest witness and the base; positions that the base covers below the retained log are left out, as verification already ignores them;
+6. retires every old generation, the genesis included: rename to `points-retired-<uuid>`, directory fsync, delete, directory fsync;
+7. restores or creates the new generation and replays, as before.
+
+A stop between steps leaves either the old state, or the new ledger with some generations still present, which the next restart reads again, or retired directories that it removes. When the ledger is full the lowest positions go: the retained log is contiguous, so holding the highest position at its term implies the entries applied before it.
+
+An install reload retires the generation it replaced once the old store closed without error. It first adds the installed base to the ledger; the replaced generation applied nothing past that base, which is durably published. A failure there is recorded and leaves the generation as a witness for the next restart.
+
+**Torn store WAL tails.** Each generation is read first with `WALRecoveryMode.AbsoluteConsistency`. If RocksDB reports a `Corruption` status, `WalFraming` reads the generation's WAL files without RocksDB (RocksDB 9.10.0 `db/log_format.h`: 32 KiB blocks, records with a masked CRC32C over type and payload). Every WAL file but the newest must be intact. In the newest, a header cut short at the end of the file is not intact, and after the first record that is not intact no intact record may start a batch: a full or first record, a metadata record or an unknown type. Middle and last fragments of the torn last batch may follow, because a batch that spans blocks can survive out of order. Only then is the generation opened with `PointInTimeRecovery`, its marker becomes the witness, and a warning names the generation, the file, the damaged range and the accepted position, for example:
+
+```text
+WARNING: Point generation points has a damaged WAL tail in 000004.log from offset 48526 of 48587 bytes; its witness is the last intact position, 3:598 (truncated record body)
+```
+
+Any other outcome refuses the start: an I/O error, damage before the tail (the message names the WAL framing verdict), a damaged MANIFEST, or a generation with writes but no marker. Why this keeps the check within the [failure model](../specifications/durable-recovery.md) is argued in the ADR: only the batch whose sync failed or was in flight can be damaged. A RocksDB upgrade must re-run the [torn WAL probe](../../scripts/research/torn_wal/TornWalProbe.java).
+
+Tests:
+
+- `PointRecoveryWitnessTest` (18 tests): each damage shape of the probe through the witness read. A cut-short last record, a header cut to 1 to 6 bytes, a zeroed tail with its size kept and a flip in the last record give the last intact position; random bytes appended keep the last position. A first fragment lost before its intact last fragment is a torn tail; a later full record then refuses. A flip in the middle, a flip in the last 32 KiB block before an intact record, a damaged earlier WAL file, a record of unknown type, a damaged MANIFEST and an unreadable WAL refuse. Ledger round trip, damage, incarnation, the 4,096 bound, retirement and leftovers.
+- `PointWitnessRestartIT` (5 tests, one voter): restarts keep one generation and the ledger; with the current generation set aside, the ledger alone still refuses a log that misses a position or holds it with another term; a torn genesis WAL tail restarts and is retired; damage before the tail refuses and changes nothing; a stop after the ledger rename or during a retirement restarts cleanly; a damaged or missing ledger refuses.
+- `PointRestartIT#aFollowerRestartsOverATornStoreWalTailButNotOverEarlierDamage` (three voters in child JVMs): a killed follower with a flip in the middle of its WAL refuses to start and changes nothing; with its last record cut short it restarts, retires the genesis and rebuilds the committed history. `PointRestartDiskFaultIT` runs it again with a power-loss cut after the kill.
 
 ## Checkpoint staging
 
@@ -694,8 +726,8 @@ An independent review of the change found no defect.
 Limits:
 
 - `error_writes` fails every write of the device. The first failure was the WAL sync of an applied entry. A failure in a flush or a compaction, which RocksDB reports as a background error at the next write, was not produced separately.
-- These paths were not tested with a real disk error: a RocksDB failure while a local checkpoint is created (retried after a backoff), and a failed scan page read (fences). A generation whose WAL tail a failed sync left torn is only read as a position witness at restart, with `WALRecoveryMode.AbsoluteConsistency`. The review flagged that such a tail could make every restart refuse to start; this was not produced, because the failed writes never reached the device. A file-level probe later showed that the strict read does refuse a cut-short or zeroed tail; [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md) (Proposed) addresses it.
-- Running out of space also raises a `RocksDBException`, so it now fails stop too. A restart needs room for another full replay, so a full disk can lead to repeated restarts. ADR 0006 (Proposed) adds space levels, a restart reserve and the deletion of old generations.
+- These paths were not tested with a real disk error: a RocksDB failure while a local checkpoint is created (retried after a backoff), and a failed scan page read (fences). The review flagged that a WAL tail torn by a failed sync could make every restart refuse to start; the failed writes here never reached the device, so this was not produced. A file-level probe showed that the strict witness read does refuse a cut-short or zeroed tail; since M1-04e a restart accepts damage confined to the tail ([Witness ledger and torn store WAL tails](#witness-ledger-and-torn-store-wal-tails)).
+- Running out of space also raises a `RocksDBException`, so it now fails stop too. A restart needs room for another full replay, so a full disk can lead to repeated restarts. Since M1-04e a restart deletes old generations. [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md) (Accepted) also adds space levels and a restart reserve, which M1-04f implements.
 
 ## Power-loss cuts
 
