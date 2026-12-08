@@ -159,16 +159,26 @@ class PointLogFailureDiskFaultIT {
         }
     }
 
-    /** Moves the leadership to {@code slot} by isolating whichever other voter leads until {@code slot} wins. */
+    /**
+     * Moves the leadership to {@code slot}: while another voter leads, the others drop its messages until they elect
+     * a new leader, until {@code slot} wins. (Isolating the leader's inbound traffic alone would not do: its
+     * heartbeats still reach the followers.)
+     */
     private static void lead(Processes cluster, int slot) throws Exception {
         for (int round = 0; round < 30; round++) {
             int leader = awaitLeader(cluster, -1);
             if (leader == slot) {
                 return;
             }
-            cluster.voter(leader).isolateInbound();
+            for (int other = 0; other < cluster.size(); other++) {
+                if (other != leader) {
+                    cluster.voter(other).blockSender(cluster.peers.get(leader).getId());
+                }
+            }
             awaitLeader(cluster, leader);
-            cluster.voter(leader).healInbound();
+            for (int other = 0; other < cluster.size(); other++) {
+                cluster.voter(other).healInbound();
+            }
         }
         fail("Voter " + slot + " never became the leader");
     }
