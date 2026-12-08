@@ -23,6 +23,7 @@ final class DiskFaultDevice implements AutoCloseable {
     private final String loop;
     private final long sectors;
     private final Path mountPoint;
+    private final List<Path[]> binds = new ArrayList<>();
     private boolean mounted;
 
     private DiskFaultDevice(String name, String loop, long sectors, Path mountPoint) {
@@ -88,6 +89,50 @@ final class DiskFaultDevice implements AutoCloseable {
         return "e2fsck status " + check.exitValue() + "\n" + report;
     }
 
+    /**
+     * Bind-mounts {@code source}, a directory outside this device, at {@code target}, a directory on it, so that a
+     * subtree of the voter stays on the normal disk. The bind is undone before every unmount and redone after every
+     * mount.
+     */
+    void bind(Path source, Path target) throws IOException, InterruptedException {
+        sudo("mount", "--bind", source.toString(), target.toString());
+        binds.add(new Path[] {source, target});
+    }
+
+    /** What a power-loss cut dropped. */
+    record Cut(long droppedSectors, long millis) {}
+
+    /**
+     * Simulates a power loss of this device after its writer was killed: suspends the device without syncing the
+     * filesystem, makes it drop every later write, unmounts (the unmount's flush is dropped), restores the normal
+     * table and mounts again. Fails if any sector reached the backing loop device between the cut and the remount,
+     * which would mean unsynced data was written after all.
+     */
+    Cut cut() throws IOException, InterruptedException {
+        long started = System.nanoTime();
+        sudo("dmsetup", "suspend", "--nolockfs", name);
+        String dm = "dm-" + sudo("dmsetup", "info", "-c", "--noheadings", "-o", "minor", name).strip();
+        String loopName = Path.of(loop).getFileName().toString();
+        long loopBefore = sectorsWritten(loopName);
+        long dmBefore = sectorsWritten(dm);
+        sudo("dmsetup", "load", name, "--table", table("1 drop_writes"));
+        sudo("dmsetup", "resume", name);
+        unmount();
+        long loopAfter = sectorsWritten(loopName);
+        long dmAfter = sectorsWritten(dm);
+        if (loopAfter != loopBefore) {
+            throw new IOException((loopAfter - loopBefore) + " sectors reached the loop device after the cut");
+        }
+        swap(table(""));
+        mount();
+        return new Cut(dmAfter - dmBefore, (System.nanoTime() - started) / 1_000_000);
+    }
+
+    private static long sectorsWritten(String device) throws IOException {
+        // Field 7 of /sys/block/<device>/stat counts the sectors written.
+        return Long.parseLong(Files.readString(Path.of("/sys/block", device, "stat")).strip().split("\\s+")[6]);
+    }
+
     /** Syncs this filesystem, so that what was written so far survives a later fault. */
     void sync() throws IOException, InterruptedException {
         run(List.of("sync", "-f", mountPoint.toString()));
@@ -105,6 +150,9 @@ final class DiskFaultDevice implements AutoCloseable {
                 try {
                     unmount();
                 } catch (IOException busy) {
+                    for (var bind : binds.reversed()) {
+                        run(List.of("sudo", "-n", "umount", "-l", bind[1].toString()), true);
+                    }
                     sudo("umount", "-l", mountPoint.toString());
                 }
             }
@@ -140,9 +188,15 @@ final class DiskFaultDevice implements AutoCloseable {
         }
         sudo("chown", run(List.of("id", "-u")).strip() + ":" + run(List.of("id", "-g")).strip(),
                 mountPoint.toString());
+        for (var bind : binds) {
+            sudo("mount", "--bind", bind[0].toString(), bind[1].toString());
+        }
     }
 
     private void unmount() throws IOException, InterruptedException {
+        for (var bind : binds.reversed()) {
+            sudo("umount", bind[1].toString());
+        }
         sudo("umount", mountPoint.toString());
         mounted = false;
     }
@@ -172,13 +226,18 @@ final class DiskFaultDevice implements AutoCloseable {
     }
 
     private static String run(List<String> command) throws IOException, InterruptedException {
+        return run(command, false);
+    }
+
+    private static String run(List<String> command, boolean tolerateFailure)
+            throws IOException, InterruptedException {
         var process = new ProcessBuilder(command).redirectErrorStream(true).start();
         String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         if (!process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
             process.destroyForcibly();
             throw new IOException("Timed out: " + command);
         }
-        if (process.exitValue() != 0) {
+        if (process.exitValue() != 0 && !tolerateFailure) {
             throw new IOException(command + " failed with status " + process.exitValue() + ": " + output.strip());
         }
         return output;
