@@ -40,7 +40,7 @@ import org.junit.jupiter.params.provider.MethodSource;
  * kept running. Every voter runs with both install switches and the purging profile.
  *
  * <p>A SIGKILL ends the process but not the operating system, so the page cache survives. These tests do not show
- * what a power loss at the same point would leave on disk.
+ * what a power loss at the same point would leave on disk; {@link PointInstallDiskFaultIT} does.
  */
 class PointInstallCrashIT {
     private static final ByteString PROBE_KEY = ByteString.copyFromUtf8("probe");
@@ -53,6 +53,11 @@ class PointInstallCrashIT {
     private final Map<Integer, Integer> lastValue = new TreeMap<>();
     private int next = 1;
     private int inspections;
+
+    /** Where the voters live. Here a kill leaves the page cache; the disk fault subclass cuts the power instead. */
+    VoterDisks disks(Path directory, int slots) throws Exception {
+        return VoterDisks.normal(directory);
+    }
 
     /** Where the follower is killed: at a publisher cut of the install's publication, or at an install step. */
     record KillPoint(CheckpointPublisher.Cut cut, FollowerInstall.Step step) {
@@ -102,7 +107,7 @@ class PointInstallCrashIT {
     }
 
     private void killAndRecover(KillPoint point, boolean leaderChange) throws Exception {
-        try (var cluster = new Processes(directory)) {
+        try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters();
             int leader = awaitLeader(cluster, -1);
             write(cluster, leader, 20);
@@ -128,6 +133,7 @@ class PointInstallCrashIT {
             if (leaderChange) {
                 // The old leader's process ends, so the next leader starts a new term with a configuration entry.
                 cluster.voter(leader).kill();
+                cluster.disks.afterKill(leader);
                 cluster.recover(leader).blockSender(cluster.id(victim));
                 leader = awaitLeader(cluster, victim);
                 write(cluster, leader, 5);
@@ -150,6 +156,7 @@ class PointInstallCrashIT {
                 assertEquals(point.step(), cluster.voter(victim).awaitInstallStep());
             }
             cluster.voter(victim).kill();
+            cluster.disks.afterKill(victim);
 
             var configuration = org.apache.ratis.proto.RaftProtos.LogEntryProto.parseFrom(
                     Files.readAllBytes(logDirectory(victimRoot).resolve("raft-meta.conf")));
@@ -162,7 +169,10 @@ class PointInstallCrashIT {
             assertEquals(List.of(new PointRecoveryWitness.Position(offered.term(), base)),
                     InstallRecord.read(victimRoot), "the record names the offer before anything is published");
             var pointer = pointerOf(cluster, victim);
-            if (point.pointerSwitched()) {
+            // The switch is a rename that only the directory sync makes durable, so a power loss may undo it.
+            boolean switched = point.pointerSwitched() && !(cluster.disks.cutsPower()
+                    && point.cut() == CheckpointPublisher.Cut.POINTER_SWITCHED && pointer.isEmpty());
+            if (switched) {
                 assertEquals(base, pointer.orElseThrow().index(), "the switched pointer names the installed base");
             } else {
                 assertTrue(pointer.isEmpty(), "an unswitched pointer still names nothing: " + pointer);
@@ -172,7 +182,7 @@ class PointInstallCrashIT {
             long barrier = cluster.voter(leader).sampleProgress().committed();
             var restarted = cluster.recover(victim);
             var restored = restarted.restoredFrom();
-            if (point.pointerSwitched()) {
+            if (switched) {
                 assertEquals(base, restored.orElseThrow(), "the restart uses the installed base");
             } else {
                 assertTrue(restored.isEmpty(), "the restart replays its own log and installs again");
@@ -183,7 +193,8 @@ class PointInstallCrashIT {
             assertEquals(List.of(), InstallRecord.read(victimRoot),
                     "the record is gone once the log holds an entry after the base");
             stopAndCompare(cluster, victim, base);
-            System.out.printf("Verified kill at %s%s: base %d, restored from %s%n", point,
+            System.out.printf("Verified %s at %s%s: base %d, restored from %s%n",
+                    cluster.disks.cutsPower() ? "power loss" : "kill", point,
                     leaderChange ? " after a leader change" : "", base,
                     restored.isPresent() ? restored.getAsLong() : "its own log");
         }
@@ -197,7 +208,7 @@ class PointInstallCrashIT {
     @org.junit.jupiter.api.Test
     @Timeout(400)
     void aLeaderThatDiesDuringTheTransferEndsTheAttemptAndTheNextLeaderInstalls() throws Exception {
-        try (var cluster = new Processes(directory)) {
+        try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters();
             int leader = awaitLeader(cluster, -1);
             write(cluster, leader, 20);
@@ -216,6 +227,7 @@ class PointInstallCrashIT {
             healAll(cluster);
             System.out.println("Leader holds the transfer at " + cluster.voter(leader).awaitTransferHeld());
             cluster.voter(leader).kill();
+            cluster.disks.afterKill(leader);
             assertEquals(other, awaitLeader(cluster, victim), "the voter with the full log leads");
             write(cluster, other, 5);
             long barrier = cluster.voter(other).sampleProgress().committed();
@@ -239,7 +251,7 @@ class PointInstallCrashIT {
     @org.junit.jupiter.api.Test
     @Timeout(400)
     void anAnswerThatTheNextLeaderNeverConsumesFailsStopAndTheRestartRecovers() throws Exception {
-        try (var cluster = new Processes(directory)) {
+        try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters();
             int leader = awaitLeader(cluster, -1);
             write(cluster, leader, 20);
@@ -254,6 +266,7 @@ class PointInstallCrashIT {
             healAll(cluster);
             assertEquals(FollowerInstall.Step.PUBLISHED, cluster.voter(victim).awaitInstallStep());
             cluster.voter(leader).kill();
+            cluster.disks.afterKill(leader);
             // The follower refuses appends until its answer is consumed, so the next leader cannot commit yet.
             awaitLeadership(cluster.voter(other));
             cluster.voter(victim).releaseInstallStep();
@@ -284,7 +297,7 @@ class PointInstallCrashIT {
     @org.junit.jupiter.api.Test
     @Timeout(400)
     void anAnswerConsumedByTheNextLeaderReloadsWithoutAFailStop() throws Exception {
-        try (var cluster = new Processes(directory)) {
+        try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters();
             int leader = awaitLeader(cluster, -1);
             write(cluster, leader, 20);
@@ -298,6 +311,7 @@ class PointInstallCrashIT {
             healAll(cluster);
             assertEquals(FollowerInstall.Step.PUBLISHED, cluster.voter(victim).awaitInstallStep());
             cluster.voter(leader).kill();
+            cluster.disks.afterKill(leader);
             awaitLeadership(cluster.voter(other));
             // The follower refuses appends until its answer is consumed: the old leader's return restores a quorum.
             cluster.recover(leader);
@@ -340,7 +354,7 @@ class PointInstallCrashIT {
     @org.junit.jupiter.api.RepeatedTest(3)
     @Timeout(400)
     void aFollowerKilledWhileRatisPurgesItsOldLogAfterAnInstallRecovers() throws Exception {
-        try (var cluster = new Processes(directory)) {
+        try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters();
             int leader = awaitLeader(cluster, -1);
             write(cluster, leader, 500);
@@ -361,6 +375,7 @@ class PointInstallCrashIT {
                 Thread.sleep(0, 200_000);
             }
             cluster.voter(victim).kill();
+            cluster.disks.afterKill(victim);
             var remaining = segmentNames(victimRoot);
             assertContiguous(remaining);
             assertEquals(base, pointerOf(cluster, victim).orElseThrow().index(),
@@ -657,6 +672,7 @@ class PointInstallCrashIT {
 
     private static final class Processes implements AutoCloseable {
         private final Path directory;
+        private final VoterDisks disks;
         private final ByteString incarnation = PointFaultCluster.newIncarnation();
         private final List<RaftPeer> peers;
         private final RaftGroup group;
@@ -664,8 +680,9 @@ class PointInstallCrashIT {
         private final List<PointVoterProcess> everStarted = new ArrayList<>();
         private int recoveries;
 
-        Processes(Path directory) throws IOException {
+        Processes(Path directory, VoterDisks disks) throws IOException {
             this.directory = directory;
+            this.disks = disks;
             this.peers = PointFaultCluster.newPeers();
             this.group = RaftGroup.valueOf(RaftGroupId.randomId(), peers);
         }
@@ -716,7 +733,7 @@ class PointInstallCrashIT {
         }
 
         Path voterPath(int slot) {
-            return directory.resolve(peers.get(slot).getId().toString());
+            return disks.parent(slot).resolve(peers.get(slot).getId().toString());
         }
 
         @Override
@@ -731,6 +748,15 @@ class PointInstallCrashIT {
                     } else {
                         failure.addSuppressed(closeFailed);
                     }
+                }
+            }
+            try {
+                disks.close();
+            } catch (IOException closeFailed) {
+                if (failure == null) {
+                    failure = closeFailed;
+                } else {
+                    failure.addSuppressed(closeFailed);
                 }
             }
             if (failure != null) {
