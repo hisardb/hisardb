@@ -331,10 +331,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
     /**
      * A RocksDB failure in committed application fails stop: after a failed sync the page cache cannot be trusted, so
      * the node neither retries the write nor serves from that store (maintainer decision, December 8, 2026). Other
-     * application failures fence. During the node's own close it only fences. Callers hold the monitor.
+     * application failures fence. A closing node refuses entries before they reach the store, so its own close never
+     * fails stop here. Callers hold the monitor.
      */
     private IOException applyFailed(String reason, Exception failure) {
-        if (failure instanceof RocksPointStore.StorageFailure && !orderlyClose) {
+        if (failure instanceof RocksPointStore.StorageFailure) {
             failStop("Point storage failed", failure);
         }
         return fence(reason, failure);

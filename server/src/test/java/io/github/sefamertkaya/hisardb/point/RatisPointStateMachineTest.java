@@ -460,10 +460,12 @@ final class RatisPointStateMachineTest {
             genesis(machine);
             machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
             machine.beginOrderlyClose();
+            int attempts = writes.get();
             failure.set(new org.rocksdb.RocksDBException("simulated failure during close"));
             assertThrows(CompletionException.class,
                     () -> machine.applyTransaction(transaction(machine, 1, 2, bootstrap)).join());
-            assertEquals(java.util.List.of(), stops, "the node's own close does not fail stop");
+            assertEquals(attempts, writes.get(), "a closing node refuses the entry before the store");
+            assertEquals(java.util.List.of(), stops, "so the node's own close never fails stop");
         }
     }
 
