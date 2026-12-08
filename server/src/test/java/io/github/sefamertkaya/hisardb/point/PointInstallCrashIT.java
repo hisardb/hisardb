@@ -132,17 +132,18 @@ class PointInstallCrashIT {
                     "the leader purges past the isolated follower");
             if (leaderChange) {
                 // The old leader's process ends, so the next leader starts a new term with a configuration entry.
-                int old = leader;
+                // Ratis does not sync the deletions of a purge, so a power loss right after it brings the purged
+                // segments back, and the old leader could then feed the victim from its log instead of an install.
+                // The purge here stands for one long past: the old leader's disk is synced before its kill.
+                cluster.disks.sync(leader);
                 cluster.voter(leader).kill();
                 cluster.disks.afterKill(leader);
-                System.out.printf("Old leader %d after its kill: first segment %d, victim flushed %d%n", old,
-                        lowestSegmentStart(cluster.voterPath(old)), victimFlushed);
+                assertTrue(lowestSegmentStart(leaderRoot) > victimFlushed + 1,
+                        "the old leader's purge survives its restart");
                 cluster.recover(leader).blockSender(cluster.id(victim));
                 leader = awaitLeader(cluster, victim);
                 write(cluster, leader, 5);
                 other = 3 - victim - leader;
-                System.out.printf("Leader %d after the change; first segments: old %d, other %d%n", leader,
-                        lowestSegmentStart(cluster.voterPath(old)), lowestSegmentStart(cluster.voterPath(3 - victim - old)));
             }
             var offered = pointerOf(cluster, leader).orElseThrow();
             long base = offered.index();

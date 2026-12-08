@@ -62,6 +62,14 @@ final class VoterDisks implements AutoCloseable {
         return devices.containsKey(slot) ? directory.resolve("disk-" + slot) : directory;
     }
 
+    /** Under power loss, syncs {@code slot}'s filesystem, so that what it holds so far survives the next cut. */
+    void sync(int slot) throws IOException, InterruptedException {
+        var device = devices.get(slot);
+        if (device != null) {
+            device.sync();
+        }
+    }
+
     /**
      * Runs after {@code slot}'s process was killed and has exited. Under power loss, drops every write of that voter
      * that was not synced and mounts its device again, so the next start sees what a power loss would leave.
