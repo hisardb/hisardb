@@ -38,6 +38,8 @@ class PointStoreFailureDiskFaultIT {
             cluster.awaitCaughtUp(-1);
             String console = cluster.failWritesAndRecover(victim, role, "Point storage failed");
             assertTrue(console.contains("org.rocksdb.RocksDBException"), "the failure came from RocksDB:\n" + console);
+            console.lines().filter(line -> line.contains("org.rocksdb.RocksDBException")).findFirst()
+                    .ifPresent(line -> System.out.println("Store failure as " + role + ": " + line.strip()));
         }
     }
 }

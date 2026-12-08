@@ -57,7 +57,7 @@ class PointRestartIT {
     @Timeout(110)
     void rebuildsFromTheCommittedPrefixAfterProcessTermination(PointVoterProcess.Cut cut, @TempDir Path directory)
             throws Exception {
-        try (var cluster = new Processes(directory)) {
+        try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters(cut);
             int oldSlot = awaitLeader(cluster, -1);
             var old = cluster.voters.get(oldSlot);
@@ -84,6 +84,7 @@ class PointRestartIT {
             assertThrows(TimeoutException.class, () -> inFlight.get(75, TimeUnit.MILLISECONDS),
                     "First Put must still have no response at the process cut");
             old.kill();
+            cluster.disks.afterKill(oldSlot);
             var interrupted = assertThrows(ExecutionException.class,
                     () -> inFlight.get(8, TimeUnit.SECONDS));
             assertEquals(Status.Code.UNAVAILABLE, Status.fromThrowable(interrupted.getCause()).getCode());
@@ -116,6 +117,14 @@ class PointRestartIT {
             assertRebuiltStore(cluster.replayDirectory(oldSlot), cluster.incarnation, barrier, seed, first, second,
                     committed);
         }
+    }
+
+    /**
+     * Where the voters live. Here a kill leaves the page cache; {@link PointRestartDiskFaultIT} cuts the power of the
+     * killed voter's disk instead.
+     */
+    VoterDisks disks(Path directory, int slots) throws Exception {
+        return VoterDisks.normal(directory);
     }
 
     private static void assertCut(PointVoterProcess.Cut cut, PointVoterProcess.CutPoint position) {
@@ -298,14 +307,16 @@ class PointRestartIT {
 
     private static final class Processes implements AutoCloseable {
         private final Path directory;
+        private final VoterDisks disks;
         private final ByteString incarnation = PointFaultCluster.newIncarnation();
         private final List<RaftPeer> peers;
         private final RaftGroup group;
         private final List<PointVoterProcess> voters = new ArrayList<>();
         private PointVoterProcess restarted;
 
-        Processes(Path directory) throws IOException {
+        Processes(Path directory, VoterDisks disks) throws IOException {
             this.directory = directory;
+            this.disks = disks;
             this.peers = PointFaultCluster.newPeers();
             this.group = RaftGroup.valueOf(RaftGroupId.randomId(), peers);
         }
@@ -332,7 +343,7 @@ class PointRestartIT {
         }
 
         private Path voterPath(int slot) {
-            return directory.resolve(peers.get(slot).getId().toString());
+            return disks.parent(slot).resolve(peers.get(slot).getId().toString());
         }
 
         Path replayDirectory(int slot) throws IOException {
@@ -366,6 +377,15 @@ class PointRestartIT {
                     } else {
                         failure.addSuppressed(closeFailed);
                     }
+                }
+            }
+            try {
+                disks.close();
+            } catch (IOException closeFailed) {
+                if (failure == null) {
+                    failure = closeFailed;
+                } else {
+                    failure.addSuppressed(closeFailed);
                 }
             }
             if (failure != null) {

@@ -42,7 +42,7 @@ import org.junit.jupiter.params.provider.EnumSource;
  * covers, then restarts it and compares it with the voters that kept running.
  *
  * <p>A SIGKILL ends the process but not the operating system, so the page cache survives. These tests therefore do
- * not show what a power loss at the same point would leave on disk.
+ * not show what a power loss at the same point would leave on disk; {@link PointCheckpointDiskFaultIT} does.
  */
 class PointCheckpointCrashIT {
     private static final int VICTIM = 0;
@@ -57,12 +57,17 @@ class PointCheckpointCrashIT {
     private int next = 1;
     private int inspections;
 
+    /** Where the voters live. Here a kill leaves the page cache; the disk fault subclass cuts the power instead. */
+    VoterDisks disks(Path directory, int slots) throws Exception {
+        return VoterDisks.normal(directory);
+    }
+
     @ParameterizedTest
     @EnumSource(CheckpointPublisher.Cut.class)
     @Timeout(300)
     void aVoterKilledAtAPublicationCutRestartsFromTheBaseThePointerNames(CheckpointPublisher.Cut cut)
             throws Exception {
-        try (var cluster = new Processes(directory)) {
+        try (var cluster = new Processes(directory, disks(directory, VICTIM + 1))) {
             cluster.startVoters(new PointVoterProcess.Options(cut, true));
             write(cluster, awaitLeader(cluster, -1), 60);
             awaitCaughtUp(cluster, -1);
@@ -85,11 +90,17 @@ class PointCheckpointCrashIT {
             assertTrue(lowestSegmentStart(cluster.voterPath(VICTIM)) <= first + 1,
                     "the purge boundary stays at the first base while the second publication is held at " + cut);
             victim.kill();
+            cluster.disks.afterKill(VICTIM);
 
             long expectedBase;
             var pointer = pointerOf(cluster, VICTIM);
             assertTrue(pointer.isPresent(), "the pointer survives a kill at " + cut);
-            if (cut.ordinal() >= CheckpointPublisher.Cut.POINTER_SWITCHED.ordinal()) {
+            boolean renameLost = cut == CheckpointPublisher.Cut.POINTER_SWITCHED && cluster.disks.cutsPower()
+                    && pointer.get().index() == first;
+            if (renameLost) {
+                // The switch is a rename that only the directory sync makes durable, so a power loss may undo it.
+                expectedBase = first;
+            } else if (cut.ordinal() >= CheckpointPublisher.Cut.POINTER_SWITCHED.ordinal()) {
                 expectedBase = pointer.get().index();
                 assertTrue(expectedBase >= appliedBefore && expectedBase <= appliedAtCut,
                         "the switched pointer names the checkpoint that was in flight: " + expectedBase);
@@ -99,15 +110,15 @@ class PointCheckpointCrashIT {
                 assertEquals(first, pointer.get().index(), "an unswitched pointer still names the first base");
             }
             recoverAndConverge(cluster, expectedBase);
-            System.out.printf("Verified kill at %s: first base %d, in-flight base %d, restarted from %d%n", cut, first,
-                    appliedAtCut, expectedBase);
+            System.out.printf("Verified %s at %s: first base %d, in-flight base %d, restarted from %d%n",
+                    cluster.disks.cutsPower() ? "power loss" : "kill", cut, first, appliedAtCut, expectedBase);
         }
     }
 
     @RepeatedTest(3)
     @Timeout(300)
     void aVoterKilledWhileTheLogPrefixIsPurgedRestartsFromItsBase() throws Exception {
-        try (var cluster = new Processes(directory)) {
+        try (var cluster = new Processes(directory, disks(directory, VICTIM + 1))) {
             cluster.startVoters(new PointVoterProcess.Options(null, true));
             write(cluster, awaitLeader(cluster, -1), 800);
             awaitCaughtUp(cluster, -1);
@@ -126,6 +137,7 @@ class PointCheckpointCrashIT {
             assertTrue(Files.exists(voterRoot.resolve("checkpoints").resolve(CheckpointPublisher.POINTER)),
                     "the pointer is durable before the first purged file disappears");
             victim.kill();
+            cluster.disks.afterKill(VICTIM);
             var remaining = segmentStarts(voterRoot);
             assertContiguous(voterRoot);
             var pointer = pointerOf(cluster, VICTIM);
@@ -406,14 +418,16 @@ class PointCheckpointCrashIT {
 
     private static final class Processes implements AutoCloseable {
         private final Path directory;
+        private final VoterDisks disks;
         private final ByteString incarnation = PointFaultCluster.newIncarnation();
         private final List<RaftPeer> peers;
         private final RaftGroup group;
         private final List<PointVoterProcess> voters = new ArrayList<>();
         private final List<PointVoterProcess> everStarted = new ArrayList<>();
 
-        Processes(Path directory) throws IOException {
+        Processes(Path directory, VoterDisks disks) throws IOException {
             this.directory = directory;
+            this.disks = disks;
             this.peers = PointFaultCluster.newPeers();
             this.group = RaftGroup.valueOf(RaftGroupId.randomId(), peers);
         }
@@ -456,7 +470,7 @@ class PointCheckpointCrashIT {
         }
 
         Path voterPath(int slot) {
-            return directory.resolve(peers.get(slot).getId().toString());
+            return disks.parent(slot).resolve(peers.get(slot).getId().toString());
         }
 
         @Override
@@ -471,6 +485,15 @@ class PointCheckpointCrashIT {
                     } else {
                         failure.addSuppressed(closeFailed);
                     }
+                }
+            }
+            try {
+                disks.close();
+            } catch (IOException closeFailed) {
+                if (failure == null) {
+                    failure = closeFailed;
+                } else {
+                    failure.addSuppressed(closeFailed);
                 }
             }
             if (failure != null) {
