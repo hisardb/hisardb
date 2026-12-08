@@ -96,8 +96,18 @@ final class CheckpointFetcher {
     /** Fetches from {@code target} into {@code stage}, which must not exist. */
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
             Path stage, long maxBytes, Duration deadline) throws IOException {
+        return fetch(target, identity, requesterId, minimumIndex, stage, maxBytes, deadline, SPACE_MARGIN);
+    }
+
+    /**
+     * Like the variant above, but the image is accepted only if at least {@code reserveBytes} stay free after it
+     * (ADR 0006 decision 8), and never less than the fixed margin.
+     */
+    static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
+            Path stage, long maxBytes, Duration deadline, long reserveBytes) throws IOException {
         try (Stream stream = open(target, identity, requesterId, minimumIndex, deadline)) {
-            return receive(stream.responses, identity, minimumIndex, stage, maxBytes);
+            return receive(stream.responses, identity, minimumIndex, stage, maxBytes, Math.max(SPACE_MARGIN,
+                    reserveBytes));
         } catch (StatusRuntimeException failed) {
             CheckpointStage.deleteTree(stage);
             throw new IOException("The peer refused or interrupted the checkpoint transfer: " + failed.getStatus(),
@@ -108,9 +118,14 @@ final class CheckpointFetcher {
     /** The receive state machine, apart from the transport so that tests can feed it any stream. */
     static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
             long minimumIndex, Path stage, long maxBytes) throws IOException {
+        return receive(stream, identity, minimumIndex, stage, maxBytes, SPACE_MARGIN);
+    }
+
+    static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
+            long minimumIndex, Path stage, long maxBytes, long freeAfter) throws IOException {
         Files.createDirectory(stage);
         try {
-            CheckpointManifest manifest = receiveHeader(stream, identity, minimumIndex, stage, maxBytes);
+            CheckpointManifest manifest = receiveHeader(stream, identity, minimumIndex, stage, maxBytes, freeAfter);
             Path data = Files.createDirectory(stage.resolve(CheckpointStage.DATA));
             for (var file : manifest.files()) {
                 receiveFile(stream, file, data.resolve(file.name()));
@@ -134,7 +149,7 @@ final class CheckpointFetcher {
     }
 
     private static CheckpointManifest receiveHeader(Iterator<CheckpointFetchResponse> stream, Identity identity,
-            long minimumIndex, Path stage, long maxBytes) throws IOException {
+            long minimumIndex, Path stage, long maxBytes, long freeAfter) throws IOException {
         if (!stream.hasNext()) {
             throw new IOException("The checkpoint stream is empty");
         }
@@ -157,8 +172,8 @@ final class CheckpointFetcher {
             throw new IOException("The offered checkpoint exceeds the size limit");
         }
         Path parent = stage.toAbsolutePath().getParent();
-        if (Files.getFileStore(parent).getUsableSpace() < manifest.totalBytes() + SPACE_MARGIN) {
-            throw new IOException("Not enough free space for the offered checkpoint");
+        if (Files.getFileStore(parent).getUsableSpace() - manifest.totalBytes() < freeAfter) {
+            throw new IOException("Not enough free space for the offered checkpoint and the storage reserve");
         }
         Files.write(stage.resolve(CheckpointStage.MANIFEST), header.getManifest().toByteArray());
         return manifest;

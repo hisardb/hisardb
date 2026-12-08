@@ -182,8 +182,12 @@ final class RatisPointNode implements AutoCloseable {
         CheckpointTransferService transfer = null;
         LocalCheckpoints checkpoints = null;
         ScanRegistry scans = null;
+        StorageSpace storage = null;
         try {
             Path log = directory.resolve("raft");
+            var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
+            storage = storageSpace(raftProperties, directory);
+            Duration sampleInterval = storageSampleInterval(raftProperties);
             Path checkpointRoot = directory.resolve("checkpoints");
             long replayThroughIndex = -1;
             RatisLogRecovery.Accepted accepted = null;
@@ -208,6 +212,8 @@ final class RatisPointNode implements AutoCloseable {
                         InstallRecord.read(directory));
                 replayThroughIndex = accepted.replayThroughIndex();
                 retireOldGenerations(directory, checkpointRoot, incarnation, loaded, witnesses, accepted, base);
+                // ADR 0006 decision 7: the new generation needs the reserve, now that the old ones are gone.
+                storage.requireRestartReserve();
             } else {
                 Files.createDirectory(log);
                 publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation, publisherHook);
@@ -237,7 +243,6 @@ final class RatisPointNode implements AutoCloseable {
             TermIndex restoredBase = base.map(b -> TermIndex.valueOf(b.term(), b.index())).orElse(null);
             var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
                     checkpoints, restoredBase);
-            var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, false);
             machine.useFailStop(failStop(raftProperties));
             machine.useCheckpointBackoff(checkpointBackoff(raftProperties));
@@ -254,8 +259,10 @@ final class RatisPointNode implements AutoCloseable {
                 if (reloadDeadline <= 0 || reloadDeadline > Duration.ofDays(1).toMillis()) {
                     throw new IllegalArgumentException("The install reload deadline must be between 1 ms and one day");
                 }
-                machine.useInstall(new FollowerInstall(machine, publisher, group, incarnation, localId, directory,
-                        beforeWrite, Duration.ofSeconds(60), Duration.ofMillis(reloadDeadline)));
+                var install = new FollowerInstall(machine, publisher, group, incarnation, localId, directory,
+                        beforeWrite, Duration.ofSeconds(60), Duration.ofMillis(reloadDeadline));
+                install.useReserve(storage.reserveBytes());
+                machine.useInstall(install);
             }
             if (raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, false)) {
                 transfer = new CheckpointTransferService(publisher, LocalCheckpoints.identity(group, incarnation),
@@ -281,11 +288,26 @@ final class RatisPointNode implements AutoCloseable {
             started.getDivision(group.getGroupId());
             scans.startSweeper();
             var node = new RatisPointNode(started, group.getGroupId(), incarnation, machine, owner, scans);
+            node.storage = storage;
+            var registry = scans;
+            storage.useActions(new StorageSpace.Actions() {
+                @Override
+                public void requestCheckpoint() {
+                    node.requestCheckpointQuietly();
+                }
+
+                @Override
+                public void releaseViews() {
+                    registry.releaseAll();
+                }
+            });
+            storage.start(sampleInterval, localId.toString());
             node.transferService = transfer;
             node.scanRpc = raftProperties.getBoolean(SCAN_RPC_KEY, false);
             node.submissionTimeoutMillis = submissionTimeout;
             return node;
         } catch (IOException | RuntimeException | Error failure) {
+            closeAfterFailure(storage, failure);
             closeAfterFailure(scans, failure);
             closeAfterFailure(started, failure);
             closeAfterFailure(checkpoints, failure);
@@ -332,6 +354,23 @@ final class RatisPointNode implements AutoCloseable {
     }
 
     private CheckpointTransferService transferService;
+    private volatile StorageSpace storage;
+
+    /** The free-space level of this voter (ADR 0006). Package-private for tests, which may replace its probe. */
+    StorageSpace storage() {
+        return storage;
+    }
+
+    /** Asks Ratis for a checkpoint without waiting, so that it can purge the log. Called when space is low. */
+    void requestCheckpointQuietly() {
+        var request = SnapshotManagementRequest.newCreate(clientId, server.getId(), groupId, CallId.getAndIncrement(),
+                TimeUnit.MINUTES.toMillis(5), 1);
+        try {
+            server.snapshotManagementAsync(request);
+        } catch (RuntimeException ignored) {
+            // Asked again at a later sample.
+        }
+    }
 
     /** Test hook: observe the chunks that the transfer service sends. Needs the transfer switch. */
     void onTransferChunk(CheckpointTransferService.Hook hook) {
@@ -610,6 +649,12 @@ final class RatisPointNode implements AutoCloseable {
 
     CompletableFuture<PointResult> submit(PointCommand command) {
         try {
+            var space = storage;
+            if (space != null && leadsQuietly()) {
+                // ADR 0006 decision 4: rejected before anything is proposed, so the attempt has no effect.
+                // Not atomic with the proposal: a node that becomes the leader in between proposes unchecked.
+                space.requireAdmits(command);
+            }
             stateMachine.checkAdmission(command);
             var request = RaftClientRequest.newBuilder()
                     .setClientId(clientId)
@@ -624,6 +669,14 @@ final class RatisPointNode implements AutoCloseable {
                     .orTimeout(submissionTimeoutMillis, TimeUnit.MILLISECONDS);
         } catch (IOException | RuntimeException failure) {
             return CompletableFuture.failedFuture(failure);
+        }
+    }
+
+    private boolean leadsQuietly() {
+        try {
+            return server.getDivision(groupId).getInfo().isLeader();
+        } catch (IOException | RuntimeException unknown) {
+            return false;
         }
     }
 
@@ -663,6 +716,11 @@ final class RatisPointNode implements AutoCloseable {
             return;
         }
         closed = true;
+        var space = storage;
+        if (space != null) {
+            // First, so that no sample asks for a checkpoint or releases views while the node closes.
+            space.close();
+        }
         stateMachine.beginOrderlyClose();
         // Views end before Ratis closes the state machine, which then waits for any open iterator outside its monitor.
         scans.close();
@@ -705,6 +763,44 @@ final class RatisPointNode implements AutoCloseable {
 
     /** The absolute lease of a scan view in milliseconds (default 30 seconds). Internal, for tests. */
     static final String SCAN_LEASE_KEY = "hisardb.point.scan.lease-ms";
+
+    /** The storage reserve R in bytes (ADR 0006 decision 4; provisional default 64 MiB until M1-03e). */
+    static final String STORAGE_RESERVE_KEY = "hisardb.point.storage.reserve-bytes";
+
+    /** The storage headroom H in bytes (ADR 0006 decision 4; provisional default 64 MiB until M1-03e). */
+    static final String STORAGE_HEADROOM_KEY = "hisardb.point.storage.headroom-bytes";
+
+    /** How often the free space is sampled, in milliseconds (default 1000). Internal, for tests. */
+    static final String STORAGE_SAMPLE_KEY = "hisardb.point.storage.sample-ms";
+
+    /** The spacing of checkpoints asked for because space is low, in milliseconds (default 30 s). Internal. */
+    static final String STORAGE_CHECKPOINT_SPACING_KEY = "hisardb.point.storage.checkpoint-spacing-ms";
+
+    /**
+     * Whether the leader rejects requests by space level (default true). Internal: tests turn it off to show that an
+     * out-of-space write still fails stop and that the restart preflight still applies.
+     */
+    static final String STORAGE_ADMISSION_KEY = "hisardb.point.storage.admission";
+
+    private static StorageSpace storageSpace(RaftProperties properties, Path directory) {
+        long reserve = properties.getLong(STORAGE_RESERVE_KEY, StorageSpace.DEFAULT_RESERVE_BYTES);
+        long headroom = properties.getLong(STORAGE_HEADROOM_KEY, StorageSpace.DEFAULT_HEADROOM_BYTES);
+        long spacing = properties.getLong(STORAGE_CHECKPOINT_SPACING_KEY,
+                StorageSpace.DEFAULT_CHECKPOINT_SPACING.toMillis());
+        if (spacing <= 0 || spacing > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException("The checkpoint spacing must be between 1 ms and one day");
+        }
+        return new StorageSpace(directory, reserve, headroom, properties.getBoolean(STORAGE_ADMISSION_KEY, true),
+                Duration.ofMillis(spacing));
+    }
+
+    private static Duration storageSampleInterval(RaftProperties properties) {
+        long millis = properties.getLong(STORAGE_SAMPLE_KEY, StorageSpace.DEFAULT_SAMPLE_INTERVAL.toMillis());
+        if (millis <= 0 || millis > Duration.ofHours(1).toMillis()) {
+            throw new IllegalArgumentException("The storage sample interval must be between 1 ms and one hour");
+        }
+        return Duration.ofMillis(millis);
+    }
 
     /** How long a local submission waits for its Ratis reply, in milliseconds (default 5 seconds). Internal, for tests. */
     static final String SUBMISSION_TIMEOUT_KEY = "hisardb.point.submission-timeout-ms";

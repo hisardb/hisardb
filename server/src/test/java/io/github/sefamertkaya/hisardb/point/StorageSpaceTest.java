@@ -1,0 +1,138 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.jupiter.api.Test;
+
+/** ADR 0006 decisions 4, 5 and 7: levels, admission, checkpoint requests, view release and the restart preflight. */
+class StorageSpaceTest {
+    private static final long R = 1_000;
+    private static final long H = 500;
+    private static final ByteString KEY = ByteString.copyFromUtf8("k");
+    private static final ByteString ID = PointFaultCluster.newIncarnation();
+    private static final ByteString MUTATION = PointFaultCluster.uuidV7(PointFaultCluster.NOW, 1);
+    private static final PointCommand PUT = new PointCommand.Put(KEY, KEY, ID, MUTATION, PointFaultCluster.NOW);
+    private static final PointCommand DELETE = new PointCommand.Delete(KEY, ID, MUTATION, PointFaultCluster.NOW);
+    private static final PointCommand GET = new PointCommand.Get(KEY);
+    private static final PointCommand MARKER = new PointCommand.ScanMarker(ID);
+
+    private final AtomicLong usable = new AtomicLong();
+    private final AtomicLong now = new AtomicLong();
+    private final AtomicInteger checkpoints = new AtomicInteger();
+    private final AtomicInteger releases = new AtomicInteger();
+
+    private StorageSpace space(boolean admission) {
+        var space = new StorageSpace(usable::get, R, H, admission, Duration.ofSeconds(30), now::get);
+        space.useActions(new StorageSpace.Actions() {
+            @Override
+            public void requestCheckpoint() {
+                checkpoints.incrementAndGet();
+            }
+
+            @Override
+            public void releaseViews() {
+                releases.incrementAndGet();
+            }
+        });
+        return space;
+    }
+
+    @Test
+    void theLevelFollowsTheReserveAndHeadroom() {
+        var space = space(true);
+        assertEquals(StorageSpace.Level.NORMAL, space.levelFor(R + H));
+        assertEquals(StorageSpace.Level.LOW, space.levelFor(R + H - 1));
+        assertEquals(StorageSpace.Level.LOW, space.levelFor(R));
+        assertEquals(StorageSpace.Level.CRITICAL, space.levelFor(R - 1));
+        assertEquals(StorageSpace.Level.CRITICAL, space.levelFor(0));
+        assertThrows(IllegalArgumentException.class, () -> new StorageSpace(usable::get, -1, 0, true,
+                Duration.ofSeconds(1), now::get));
+        assertThrows(IllegalArgumentException.class, () -> new StorageSpace(usable::get, Long.MAX_VALUE, 1, true,
+                Duration.ofSeconds(1), now::get));
+    }
+
+    @Test
+    void lowRejectsPutsOnlyAndCriticalRejectsEveryProposal() {
+        var space = space(true);
+        usable.set(R + H);
+        space.sample();
+        for (var command : List.of(PUT, DELETE, GET, MARKER)) {
+            assertDoesNotThrow(() -> space.requireAdmits(command));
+        }
+        usable.set(R);
+        assertEquals(StorageSpace.Level.LOW, space.sample());
+        assertThrows(StorageSpace.SpaceLow.class, () -> space.requireAdmits(PUT));
+        for (var command : List.of(DELETE, GET, MARKER)) {
+            assertDoesNotThrow(() -> space.requireAdmits(command));
+        }
+        usable.set(R - 1);
+        assertEquals(StorageSpace.Level.CRITICAL, space.sample());
+        for (var command : List.of(PUT, DELETE, GET, MARKER)) {
+            var rejected = assertThrows(StorageSpace.SpaceLow.class, () -> space.requireAdmits(command));
+            assertTrue(rejected.getMessage().contains("critical"), rejected::toString);
+        }
+        usable.set(R + H);
+        assertEquals(StorageSpace.Level.NORMAL, space.sample());
+        assertDoesNotThrow(() -> space.requireAdmits(PUT));
+    }
+
+    @Test
+    void withAdmissionOffNothingIsRejected() {
+        var space = space(false);
+        usable.set(0);
+        assertEquals(StorageSpace.Level.CRITICAL, space.sample());
+        for (var command : List.of(PUT, DELETE, GET, MARKER)) {
+            assertDoesNotThrow(() -> space.requireAdmits(command));
+        }
+    }
+
+    @Test
+    void lowSpaceAsksForSpacedCheckpointsAndCriticalReleasesViews() {
+        var space = space(true);
+        usable.set(R + H);
+        space.sample();
+        assertEquals(0, checkpoints.get());
+        usable.set(R);
+        space.sample();
+        space.sample();
+        assertEquals(1, checkpoints.get(), "at most one request per spacing");
+        assertEquals(0, releases.get(), "Low keeps the views");
+        now.addAndGet(Duration.ofSeconds(30).toNanos());
+        usable.set(R - 1);
+        space.sample();
+        assertEquals(2, checkpoints.get());
+        assertEquals(1, releases.get(), "Critical releases the views");
+        space.sample();
+        assertEquals(2, releases.get(), "and keeps releasing new ones");
+    }
+
+    @Test
+    void anUnreadableFilesystemKeepsTheLastLevel() {
+        var space = space(true);
+        usable.set(R - 1);
+        space.sample();
+        space.useProbe(() -> {
+            throw new java.io.UncheckedIOException(new IOException("gone"));
+        });
+        assertEquals(StorageSpace.Level.CRITICAL, space.sample());
+    }
+
+    @Test
+    void theRestartPreflightNeedsTheReserve() throws IOException {
+        var space = space(false);
+        usable.set(R - 1);
+        var refused = assertThrows(IOException.class, space::requireRestartReserve);
+        assertTrue(refused.getMessage().contains("Storage space below the restart reserve"), refused::toString);
+        usable.set(R);
+        space.requireRestartReserve();
+    }
+}

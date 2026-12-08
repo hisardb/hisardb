@@ -125,6 +125,14 @@ final class DiskFaultCluster implements AutoCloseable {
         return restarted;
     }
 
+    /** Starts a stopped voter through the verified restart path, expects it to refuse, and returns its console. */
+    String refusedRecover(int slot, PointVoterProcess.Options options) throws Exception {
+        var refused = PointVoterProcess.start(voterPath(slot), control(), peers.get(slot).getId(), group,
+                incarnation, true, PointVoterProcess.Cut.NONE, ByteString.EMPTY, options);
+        everStarted.add(refused);
+        return refused.awaitExitBeforeReady();
+    }
+
     /**
      * Moves a voter's Raft log alone onto a new faulty device: an orderly stop, a copy of its {@code raft} directory
      * onto the device mounted in its place, a sync, and a restart through the verified path.
@@ -148,12 +156,23 @@ final class DiskFaultCluster implements AutoCloseable {
      * a sync, and a restart through the verified path, which builds its new RocksDB generation on the device.
      */
     PointVoterProcess moveStoreOntoDevice(int slot) throws Exception {
+        return moveStoreOntoDevice(slot, PointVoterProcess.Options.NONE);
+    }
+
+    /** Like {@link #moveStoreOntoDevice(int)}, restarting the voter with {@code options}. */
+    PointVoterProcess moveStoreOntoDevice(int slot, PointVoterProcess.Options options) throws Exception {
+        return moveStoreOntoDevice(slot, options, 256);
+    }
+
+    /** Like {@link #moveStoreOntoDevice(int, PointVoterProcess.Options)}, on a device of {@code megabytes}. */
+    PointVoterProcess moveStoreOntoDevice(int slot, PointVoterProcess.Options options, int megabytes)
+            throws Exception {
         voter(slot).stopGracefully();
         Path root = voterPath(slot);
         Path before = root.resolveSibling(root.getFileName() + "-before-disk");
         Files.move(root, before);
         Files.createDirectory(root);
-        var device = DiskFaultDevice.create(directory.resolve("store-" + slot + ".img"), root, 256);
+        var device = DiskFaultDevice.create(directory.resolve("store-" + slot + ".img"), root, megabytes);
         devices.put(slot, device);
         try (Stream<Path> entries = Files.list(before)) {
             for (Path entry : (Iterable<Path>) entries::iterator) {
@@ -165,7 +184,7 @@ final class DiskFaultCluster implements AutoCloseable {
         Files.createDirectory(root.resolve("raft"));
         device.bind(before.resolve("raft"), root.resolve("raft"));
         device.sync();
-        return recover(slot);
+        return recover(slot, options);
     }
 
     /**

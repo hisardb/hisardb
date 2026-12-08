@@ -46,12 +46,26 @@ final class PointVoterProcess implements AutoCloseable {
      * {@code installing} adds the follower install and checkpoint transfer switches to the purging profile, also on
      * restart, and lets the parent hold an install at a step.
      */
-    record Options(CheckpointPublisher.Cut publisherCut, boolean purging, boolean installing) {
+    record Options(CheckpointPublisher.Cut publisherCut, boolean purging, boolean installing, String properties) {
         static final Options NONE = new Options(null, false, false);
         static final Options INSTALLING = new Options(null, true, true);
 
         Options(CheckpointPublisher.Cut publisherCut, boolean purging) {
             this(publisherCut, purging, false);
+        }
+
+        Options(CheckpointPublisher.Cut publisherCut, boolean purging, boolean installing) {
+            this(publisherCut, purging, installing, "");
+        }
+
+        /** These options with one more Ratis property, applied last, also on restart. */
+        Options with(String key, Object value) {
+            String entry = key + "=" + value;
+            if (entry.contains(",") || key.contains("=")) {
+                throw new IllegalArgumentException("Invalid property " + entry);
+            }
+            return new Options(publisherCut, purging, installing, properties.isEmpty() ? entry
+                    : properties + "," + entry);
         }
     }
 
@@ -105,7 +119,8 @@ final class PointVoterProcess implements AutoCloseable {
                 HEX.formatHex(incarnation.toByteArray()), Boolean.toString(recover), cut.name(),
                 HEX.formatHex(key.toByteArray()),
                 options.publisherCut() == null ? "NONE" : options.publisherCut().name(),
-                Boolean.toString(options.purging()), Boolean.toString(options.installing())))
+                Boolean.toString(options.purging()), Boolean.toString(options.installing()),
+                options.properties().isEmpty() ? "-" : options.properties()))
                 .redirectErrorStream(true)
                 .redirectOutput(console.toFile())
                 .start();
@@ -394,13 +409,22 @@ final class PointVoterProcess implements AutoCloseable {
             var publication = new PublicationGate(publisherCut, control);
             java.util.function.BiPredicate<RaftPeerId, RaftPeerId> allowed = (sender, receiver) ->
                     !Files.exists(control.resolve("isolate")) && !Files.exists(control.resolve(senderFile(sender)));
-            java.util.function.Consumer<RaftProperties> tuning = installing ? PointVoterProcess::installingTuning
+            java.util.function.Consumer<RaftProperties> extra = properties -> {
+                if (!args[11].equals("-")) {
+                    for (String entry : args[11].split(",")) {
+                        int split = entry.indexOf('=');
+                        properties.set(entry.substring(0, split), entry.substring(split + 1));
+                    }
+                }
+            };
+            java.util.function.Consumer<RaftProperties> profile = installing ? PointVoterProcess::installingTuning
                     : purging ? PointVoterProcess::purgingTuning : properties -> {};
+            java.util.function.Consumer<RaftProperties> tuning = profile.andThen(extra);
             try (var node = recover && installing
                     ? RatisPointNode.recover(directory, id, group, incarnation, (t, i, c) -> {}, allowed, tuning)
                     // A plain restart keeps the Ratis defaults but honors the parent's isolation files.
                     : recover ? RatisPointNode.recover(directory, id, group, incarnation, (t, i, c) -> {}, allowed,
-                            properties -> {})
+                            extra)
                     : RatisPointNode.start(directory, id, group, incarnation, gate::beforeLogFlush,
                             gate::beforeWrite, allowed, tuning, publication::at)) {
                 gate.node = node;

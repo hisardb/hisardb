@@ -148,6 +148,13 @@ final class FollowerInstall implements AutoCloseable {
         });
     }
 
+    private volatile long reserveBytes;
+
+    /** ADR 0006 decision 8: a fetched image must leave at least this much free. */
+    void useReserve(long reserveBytes) {
+        this.reserveBytes = reserveBytes;
+    }
+
     Path voterRoot() {
         return voterRoot;
     }
@@ -269,7 +276,7 @@ final class FollowerInstall implements AutoCloseable {
         }
         Path stage = publisher.stagingDirectory().resolve("install-" + UUID.randomUUID());
         var staged = CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage,
-                LocalCheckpoints.MAX_BYTES, fetchDeadline);
+                LocalCheckpoints.MAX_BYTES, fetchDeadline, reserveBytes);
         var offered = TermIndex.valueOf(staged.manifest().term(), staged.manifest().index());
         try {
             // Restart accepts a base beyond the log only up to the persisted Raft term. Ratis persisted the notifying

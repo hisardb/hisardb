@@ -40,6 +40,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     /** Reason trailer values of the scan RPCs (point API specification). */
     static final String SCAN_RESTART_REQUIRED = "SCAN_RESTART_REQUIRED";
     static final String SCAN_CAPACITY_EXHAUSTED = "SCAN_CAPACITY_EXHAUSTED";
+    static final String STORAGE_SPACE_LOW = "STORAGE_SPACE_LOW";
 
     private final RatisPointNode node;
     private final Clock clock;
@@ -318,6 +319,8 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
             failure = failure.getCause();
         }
         return switch (failure) {
+            case StorageSpace.SpaceLow ignored -> reason(Status.RESOURCE_EXHAUSTED
+                    .withDescription("Storage space is low on the leader; nothing was proposed"), STORAGE_SPACE_LOW);
             case RatisPointNode.UnavailableException ignored -> Status.UNAVAILABLE
                     .withDescription("Point group cannot serve this request").asRuntimeException();
             case TimeoutException ignored -> Status.DEADLINE_EXCEEDED

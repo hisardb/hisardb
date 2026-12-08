@@ -1,0 +1,212 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Objects;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+
+/**
+ * The free-space level of a voter's filesystem (ADR 0006 decisions 4 to 8). Two sizes define it: the reserve {@code R}
+ * and the headroom {@code H}. With at least {@code R + H} usable bytes the level is {@link Level#NORMAL}; with at
+ * least {@code R} it is {@link Level#LOW}; below {@code R} it is {@link Level#CRITICAL}. A sampler thread updates the
+ * level; admission reads the last sample and never blocks on the filesystem.
+ *
+ * <p>The leader rejects, before proposing anything, the commands that its level does not admit: Puts at Low, and
+ * every command at Critical, since each one proposes an entry. Followers cannot refuse appends; their level only asks
+ * for a checkpoint. No level fails stop, and the node returns to service by itself once space returns.
+ */
+final class StorageSpace implements AutoCloseable {
+    /**
+     * Provisional defaults until M1-03e measures what a restart, a checkpoint stage, segment preallocation and the
+     * skew between voters need. They suit test volumes, not production ones.
+     */
+    static final long DEFAULT_RESERVE_BYTES = 64L << 20;
+
+    static final long DEFAULT_HEADROOM_BYTES = 64L << 20;
+    static final Duration DEFAULT_SAMPLE_INTERVAL = Duration.ofSeconds(1);
+
+    /** How long the node waits between two checkpoints it asks for because space is low. */
+    static final Duration DEFAULT_CHECKPOINT_SPACING = Duration.ofSeconds(30);
+
+    enum Level { NORMAL, LOW, CRITICAL }
+
+    /** Rejected for lack of space before anything was proposed (reason {@code STORAGE_SPACE_LOW}). */
+    static final class SpaceLow extends IOException {
+        SpaceLow(String message) {
+            super(message);
+        }
+    }
+
+    /** What the node does when the level is not Normal. Runs on the sampler thread. */
+    interface Actions {
+        /** Asks for a checkpoint so that Ratis can purge the log. Must not block for long. */
+        void requestCheckpoint();
+
+        /** Releases the pinned scan views, whose snapshots hold back space. */
+        void releaseViews();
+    }
+
+    private final long reserveBytes;
+    private final long headroomBytes;
+    private final boolean admission;
+    private final LongSupplier clock;
+    private final long checkpointSpacingNanos;
+    private volatile LongSupplier usable;
+    private volatile Level level = Level.NORMAL;
+    private volatile long lastUsable = -1;
+    private volatile Actions actions = new Actions() {
+        @Override
+        public void requestCheckpoint() {}
+
+        @Override
+        public void releaseViews() {}
+    };
+    private long lastCheckpointRequest;
+    private boolean requestedBefore;
+    private ScheduledExecutorService sampler;
+    private boolean closed;
+
+    StorageSpace(Path root, long reserveBytes, long headroomBytes, boolean admission, Duration checkpointSpacing) {
+        this(() -> usableSpace(root), reserveBytes, headroomBytes, admission, checkpointSpacing, System::nanoTime);
+    }
+
+    StorageSpace(LongSupplier usable, long reserveBytes, long headroomBytes, boolean admission,
+            Duration checkpointSpacing, LongSupplier clock) {
+        if (reserveBytes < 0 || headroomBytes < 0 || reserveBytes > Long.MAX_VALUE - headroomBytes) {
+            throw new IllegalArgumentException("The storage reserve and headroom must be non-negative");
+        }
+        this.usable = Objects.requireNonNull(usable, "usable");
+        this.reserveBytes = reserveBytes;
+        this.headroomBytes = headroomBytes;
+        this.admission = admission;
+        this.checkpointSpacingNanos = checkpointSpacing.toNanos();
+        this.clock = clock;
+    }
+
+    long reserveBytes() {
+        return reserveBytes;
+    }
+
+    Level level() {
+        return level;
+    }
+
+    /** The usable bytes of the last sample, or -1 before the first one. */
+    long lastUsable() {
+        return lastUsable;
+    }
+
+    void useActions(Actions actions) {
+        this.actions = Objects.requireNonNull(actions, "actions");
+    }
+
+    /** Test seam: where the usable bytes come from. The next sample uses it. */
+    void useProbe(LongSupplier usable) {
+        this.usable = Objects.requireNonNull(usable, "usable");
+    }
+
+    Level levelFor(long usableBytes) {
+        if (usableBytes < reserveBytes) {
+            return Level.CRITICAL;
+        }
+        return usableBytes - reserveBytes < headroomBytes ? Level.LOW : Level.NORMAL;
+    }
+
+    /** Takes a sample, updates the level and runs the actions the level asks for. Returns the new level. */
+    synchronized Level sample() {
+        if (closed) {
+            // A sample already waiting for the monitor when close() ran must not act for a closing node.
+            return level;
+        }
+        long bytes;
+        try {
+            bytes = usable.getAsLong();
+        } catch (RuntimeException failure) {
+            // An unreadable filesystem keeps the last level; the next write failure, if any, fails stop.
+            return level;
+        }
+        lastUsable = bytes;
+        Level now = levelFor(bytes);
+        level = now;
+        if (now != Level.NORMAL) {
+            long time = clock.getAsLong();
+            if (!requestedBefore || time - lastCheckpointRequest >= checkpointSpacingNanos) {
+                requestedBefore = true;
+                lastCheckpointRequest = time;
+                runQuietly(() -> actions.requestCheckpoint());
+            }
+            if (now == Level.CRITICAL) {
+                runQuietly(() -> actions.releaseViews());
+            }
+        }
+        return now;
+    }
+
+    /**
+     * Rejects {@code command} if the leader's level does not admit it. Only the leader calls this: a follower's
+     * request would fail as not led anyway, and its level must not hide that.
+     */
+    void requireAdmits(PointCommand command) throws SpaceLow {
+        if (!admission) {
+            return;
+        }
+        Level now = level;
+        if (now == Level.CRITICAL || (now == Level.LOW && command instanceof PointCommand.Put)) {
+            throw new SpaceLow("Storage space is " + now.name().toLowerCase(java.util.Locale.ROOT)
+                    + " on the leader (" + lastUsable + " usable bytes, reserve " + reserveBytes + ", headroom "
+                    + headroomBytes + ")");
+        }
+    }
+
+    /** ADR 0006 decision 7: before a restart builds its generation, at least the reserve must be free. */
+    void requireRestartReserve() throws IOException {
+        long bytes = usable.getAsLong();
+        lastUsable = bytes;
+        if (bytes < reserveBytes) {
+            throw new IOException("Storage space below the restart reserve: " + bytes + " usable bytes, reserve "
+                    + reserveBytes);
+        }
+    }
+
+    /** Starts sampling every {@code interval}. */
+    synchronized void start(Duration interval, String name) {
+        if (sampler != null) {
+            throw new IllegalStateException("Already sampling");
+        }
+        sampler = Executors.newSingleThreadScheduledExecutor(task -> {
+            var thread = new Thread(task, "storage-space-" + name);
+            thread.setDaemon(true);
+            return thread;
+        });
+        sampler.scheduleWithFixedDelay(this::sample, 0, interval.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    @Override
+    public synchronized void close() {
+        closed = true;
+        if (sampler != null) {
+            sampler.shutdownNow();
+        }
+    }
+
+    static long usableSpace(Path root) {
+        try {
+            return Files.getFileStore(root).getUsableSpace();
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+    }
+
+    private static void runQuietly(Runnable action) {
+        try {
+            action.run();
+        } catch (RuntimeException ignored) {
+            // A failed request or release is retried at the next sample.
+        }
+    }
+}
