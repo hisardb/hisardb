@@ -429,8 +429,9 @@ A fail stop now fences the node and runs the configured action. `exit`, the defa
 - a fence or a close by Ratis while the answer waits, and an unrecoverable error in the attempt;
 - an answer that Ratis does not consume within the deadline;
 - a failed Raft log write, reported by `notifyLogFailed`, except during the node's own close ([ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md)). Ratis 3.2.1 keeps the division running after it, with a log that accepts no further entry. `RatisPointStateMachineTest` covers the callback, and a real failed write on Linux is in [Raft log write failure](#raft-log-write-failure).
+- a RocksDB failure while committed state is applied, such as a WAL sync that failed with EIO (console reason `Point storage failed`; maintainer decision, December 8, 2026). After a failed sync neither the files nor the page cache can be trusted, so the node neither retries the write nor serves from that store; the restart builds a fresh generation. See [Point storage write failure](#point-storage-write-failure).
 
-Other fences, such as an apply or storage failure outside an install, still keep the process running fenced until a restart.
+Other fences keep the process running fenced until a restart: an application failure that is not RocksDB's (for example a malformed stored entry) and a failed scan page read. A RocksDB failure while a local checkpoint is created neither fences nor fails stop: the checkpoint is retried after a backoff, and if RocksDB keeps the error, the next applied entry fails stop. These paths are not tested with a real disk error.
 
 | Case | Evidence |
 | --- | --- |
