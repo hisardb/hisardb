@@ -4,7 +4,7 @@ The [Protobuf schema](../../protocol/src/main/proto/hisardb/v1/point.proto) and 
 
 ## Binary API
 
-The `hisardb.v1.PointService` schema defines five unary gRPC operations. Scan and CloseScan are declared for the single-group scan of [ADR 0004](../adr/0004-single-group-scan.md); until M1-03d the server answers them `UNIMPLEMENTED`, and until M1-03e they stay behind an internal switch. The schema assigns the field numbers and generates Java messages and stubs at build time.
+The `hisardb.v1.PointService` schema defines five unary gRPC operations. Scan and CloseScan serve the single-group scan of [ADR 0004](../adr/0004-single-group-scan.md) on the leader. Until M1-03e they stay behind the internal switch `hisardb.point.scan.rpc`, which is off by default; with the switch off the server answers them `UNIMPLEMENTED`. The schema assigns the field numbers and generates Java messages and stubs at build time.
 
 | RPC | Request fields | Successful response | When the operation takes effect |
 | --- | --- | --- | --- |
@@ -66,6 +66,8 @@ The caller supplies an overall deadline. The SDK can issue serial attempts with 
 | Scan bounds, limit or token structure invalid, or a live view's token altered | `INVALID_ARGUMENT` | Correct the input. A scan has no effect on stored data. |
 | Scan view lost: unknown scan ID or token version, another generation, a newer leadership term, NotLeader on a continuation, or an expired lease | `FAILED_PRECONDITION` / `SCAN_RESTART_REQUIRED` | Start a new scan. Rows already returned stay valid for the old view. |
 | Scan pin budget of the serving process is full | `RESOURCE_EXHAUSTED` / `SCAN_CAPACITY_EXHAUSTED` | Back off and start the scan again. |
+
+A scan has no effect on stored data, so its retries need no identity. A start or continuation that fails with `UNAVAILABLE`, `DEADLINE_EXCEEDED` or `CANCELLED` may be retried with the same request: a continuation keeps its view while the serving node leads in the view's term and the lease lasts, and a start that was cancelled before its marker applied leaves no view. A storage failure answers `INTERNAL` with no rows, releases the view and fences the serving node.
 
 Stable application reasons are machine-readable, independent of human messages. A rejection of one attempt does not erase uncertainty about an earlier attempt. Reuse one immutable SDK request across attempts. Each new application-level retry submits its own Ratis invocation, so the Ratis transport cache cannot substitute for application-level identity, expiry and payload checks. Retransmission within one Ratis invocation keeps its command and transport identity. [gRPC status codes](https://grpc.io/docs/guides/status-codes/) · [gRPC retry](https://grpc.io/docs/guides/retry/)
 

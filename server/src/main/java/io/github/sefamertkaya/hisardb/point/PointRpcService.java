@@ -1,6 +1,8 @@
 package io.github.sefamertkaya.hisardb.point;
 
 import com.google.protobuf.MessageLite;
+import io.github.sefamertkaya.hisardb.v1.CloseScanRequest;
+import io.github.sefamertkaya.hisardb.v1.CloseScanResponse;
 import io.github.sefamertkaya.hisardb.v1.DeleteRequest;
 import io.github.sefamertkaya.hisardb.v1.DeleteResponse;
 import io.github.sefamertkaya.hisardb.v1.GetRequest;
@@ -8,6 +10,8 @@ import io.github.sefamertkaya.hisardb.v1.GetResponse;
 import io.github.sefamertkaya.hisardb.v1.PointServiceGrpc;
 import io.github.sefamertkaya.hisardb.v1.PutRequest;
 import io.github.sefamertkaya.hisardb.v1.PutResponse;
+import io.github.sefamertkaya.hisardb.v1.ScanRequest;
+import io.github.sefamertkaya.hisardb.v1.ScanResponse;
 import io.grpc.Context;
 import io.grpc.Metadata;
 import io.grpc.Server;
@@ -19,8 +23,12 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Clock;
+import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -29,8 +37,18 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     static final Metadata.Key<String> REJECTION_REASON =
             Metadata.Key.of("hisardb-reason", Metadata.ASCII_STRING_MARSHALLER);
 
+    /** Reason trailer values of the scan RPCs (point API specification). */
+    static final String SCAN_RESTART_REQUIRED = "SCAN_RESTART_REQUIRED";
+    static final String SCAN_CAPACITY_EXHAUSTED = "SCAN_CAPACITY_EXHAUSTED";
+
     private final RatisPointNode node;
     private final Clock clock;
+    /** Reads pages off the Ratis reply threads. A page copies at most 2 MiB. */
+    private final Executor pageReaders = Executors.newCachedThreadPool(task -> {
+        var thread = new Thread(task, "point-scan-page");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private PointRpcService(RatisPointNode node, Clock clock) {
         this.node = Objects.requireNonNull(node);
@@ -76,6 +94,162 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         execute(request, () -> new PointCommand.Delete(request.getKey(), request.getClusterIncarnation(),
                 request.getMutationId(), clock.millis()),
                 result -> acknowledge(result, DeleteResponse.getDefaultInstance()), response);
+    }
+
+    /**
+     * Serves a page of a single-group scan (ADR 0004 decisions 5 to 7, M1-03d) when the internal switch is on. A start
+     * acquires a view through a committed marker; a continuation commits a fresh marker in the view's term. Rows are
+     * read only after the successful Ratis reply, and the term, generation and lease are checked again after the
+     * read. A start whose caller is gone before the reply releases its view, since no token reached anyone.
+     */
+    @Override
+    public void scan(ScanRequest request, StreamObserver<ScanResponse> response) {
+        if (!node.scanRpcEnabled()) {
+            super.scan(request, response);
+            return;
+        }
+        Context context = Context.current();
+        if (context.isCancelled()) {
+            return;
+        }
+        if (request.getSerializedSize() > PointCommand.MAX_MESSAGE_BYTES) {
+            response.onError(Status.RESOURCE_EXHAUSTED.withDescription("Point message exceeds 2 MiB").asRuntimeException());
+            return;
+        }
+        CompletableFuture<ScanPages.Page> page;
+        boolean start;
+        var pages = node.pages();
+        try {
+            switch (request.getPositionCase()) {
+                case START -> {
+                    var query = ScanQuery.of(request.getStart());
+                    start = true;
+                    if (query.empty()) {
+                        // An empty interval needs neither consensus nor a view.
+                        page = CompletableFuture.completedFuture(new ScanPages.Page(List.of(), null));
+                    } else {
+                        var acquisition = node.openScan(query);
+                        // A caller that leaves before the view is delivered gives its reservation back.
+                        context.addListener(cancelled -> acquisition.cancel(false), Runnable::run);
+                        page = acquisition.thenApplyAsync(view -> read(() -> pages.first(view), view, true),
+                                pageReaders);
+                    }
+                }
+                case CONTINUATION -> {
+                    start = false;
+                    var continuation = pages.resolve(request.getContinuation());
+                    page = node.confirmScan(continuation.view()).thenApplyAsync(
+                            view -> read(() -> pages.next(continuation), view, false), pageReaders);
+                }
+                default -> throw new IllegalArgumentException("A scan request sets either start or continuation");
+            }
+        } catch (IllegalArgumentException invalid) {
+            response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
+            return;
+        } catch (RatisPointNode.ScanRestartRequired restart) {
+            response.onError(scanFailure(restart));
+            return;
+        }
+        page.whenComplete((result, failure) -> context.run(() -> {
+            if (failure != null) {
+                if (!context.isCancelled()) {
+                    response.onError(scanFailure(failure));
+                }
+                return;
+            }
+            boolean delivered = false;
+            try {
+                if (!context.isCancelled()) {
+                    node.replyWhileHealthy(() -> {
+                        response.onNext(result.toResponse());
+                        response.onCompleted();
+                    });
+                    delivered = true;
+                }
+            } catch (IOException | IllegalStateException failed) {
+                response.onError(requestFailure(failed));
+            } finally {
+                if (!delivered && start && result.continuation() != null) {
+                    pages.releaseFor(result.continuation());
+                }
+            }
+        }));
+    }
+
+    @FunctionalInterface
+    private interface PageRead {
+        ScanPages.Page read() throws IOException;
+    }
+
+    /**
+     * Reads a page, then requires the view's term and generation again (ADR 0004 decision 5). A terminal first page
+     * has already released its view; it was read from a view whose marker the reply confirmed in its term.
+     */
+    private ScanPages.Page read(PageRead read, ScanRegistry.Captured view, boolean first) {
+        try {
+            var page = read.read();
+            if (!(first && page.terminal())) {
+                try {
+                    node.requireScanTerm(view);
+                } catch (IOException | RuntimeException rejected) {
+                    if (first) {
+                        // No client holds the token of this first page.
+                        node.scans().release(view.scanId());
+                    }
+                    throw rejected;
+                }
+            }
+            return page;
+        } catch (IOException failure) {
+            throw new CompletionException(failure);
+        }
+    }
+
+    /**
+     * Releases the view of a token at once. Succeeds for an unknown, closed or expired view and for a token of another
+     * version, process or generation; a malformed token or an altered token of a live view is an invalid argument.
+     */
+    @Override
+    public void closeScan(CloseScanRequest request, StreamObserver<CloseScanResponse> response) {
+        if (!node.scanRpcEnabled()) {
+            super.closeScan(request, response);
+            return;
+        }
+        if (request.getSerializedSize() > PointCommand.MAX_MESSAGE_BYTES) {
+            response.onError(Status.RESOURCE_EXHAUSTED.withDescription("Point message exceeds 2 MiB").asRuntimeException());
+            return;
+        }
+        try {
+            node.pages().close(request.getContinuation());
+        } catch (IllegalArgumentException invalid) {
+            response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
+            return;
+        }
+        response.onNext(CloseScanResponse.getDefaultInstance());
+        response.onCompleted();
+    }
+
+    private static RuntimeException scanFailure(Throwable failure) {
+        while (failure instanceof CompletionException && failure.getCause() != null) {
+            failure = failure.getCause();
+        }
+        return switch (failure) {
+            case IllegalArgumentException invalid -> Status.INVALID_ARGUMENT.withDescription(invalid.getMessage())
+                    .asRuntimeException();
+            case RatisPointNode.ScanRestartRequired ignored -> reason(Status.FAILED_PRECONDITION
+                    .withDescription("The scan must start again"), SCAN_RESTART_REQUIRED);
+            case ScanRegistry.CapacityExhausted ignored -> reason(Status.RESOURCE_EXHAUSTED
+                    .withDescription("The scan pins of this process are in use"), SCAN_CAPACITY_EXHAUSTED);
+            case ScanPages.StorageFailure ignored -> Status.INTERNAL.withDescription("The scan page could not be read")
+                    .asRuntimeException();
+            default -> requestFailure(failure);
+        };
+    }
+
+    private static RuntimeException reason(Status status, String reason) {
+        var trailers = new Metadata();
+        trailers.put(REJECTION_REASON, reason);
+        return status.asRuntimeException(trailers);
     }
 
     private <T> void execute(MessageLite request, Supplier<PointCommand> buildCommand,

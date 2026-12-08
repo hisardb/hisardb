@@ -584,7 +584,7 @@ The first Linux run, [CI run 47877820769](https://github.com/sefamertkaya/hisard
 
 ## Scan pages
 
-M1-03c adds the pages and tokens of a scan over a pinned view ([ADR 0004](../adr/0004-single-group-scan.md) decisions 6 and 7) in `ScanPages`, without serving them: the scan RPC still answers `UNIMPLEMENTED`, and M1-03d submits the per-page marker, checks the term and serves the pages.
+M1-03c adds the pages and tokens of a scan over a pinned view ([ADR 0004](../adr/0004-single-group-scan.md) decisions 6 and 7) in `ScanPages`. M1-03d serves them ([Scan RPC](#scan-rpc)).
 
 - **Reading.** Each page borrows the view's snapshot and opens a fresh iterator. A first page seeks to the lower bound, or to the first key. A continuation seeks to the token's exclusive last key and skips it only if the iterator lands on an equal key; it never derives a next key from bytes. The iterator status is checked after every seek and next, including the lookahead. RocksDB's default comparator orders keys as unsigned bytes, as `ScanQuery` does, and every row is checked against that order, the bounds and the key and value limits.
 - **Limits.** A page stops at the row limit, or before the next row would make the serialized `ScanResponse` exceed 2 MiB with its token. The token is reserved for every row, since the row may not be the last one, so a page can end one row early but never above the cap. A legal maximum row (1,024-byte key, 1 MiB value) always fits. One lookahead step decides whether a token follows, so a token always leads to at least one more row.
@@ -610,6 +610,44 @@ On December 8, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 wit
 
 Limits:
 
-- The pages are not served yet. The per-page marker, the term check and the scan RPC are M1-03d.
-- A page that finishes after its lease ended is still returned by `ScanPages`; M1-03d must check the lease before it replies.
-- Errors other than linkage errors (for example `OutOfMemoryError`) close the borrow but skip the release and the fence.
+- Errors other than linkage errors (for example `OutOfMemoryError`) close the borrow but skip the release and the fence. The production JVM is to exit on `OutOfMemoryError` (M3-01).
+
+## Scan RPC
+
+M1-03d serves Scan and CloseScan on the leader ([ADR 0004](../adr/0004-single-group-scan.md) decisions 5 to 7) behind the internal switch `hisardb.point.scan.rpc`, which is off by default until M1-03e sets the retained-storage budgets. With the switch off both answer `UNIMPLEMENTED`. The status codes and reasons are in the [point API](../specifications/point-api.md#deadlines-results-and-sdk-retries).
+
+- **Start.** `ScanQuery` validates the bounds and the limit. Equal bounds answer an empty final page without consensus. Otherwise the node reserves a pin, commits a `ScanMarker` and captures the view when the marker applies on the reserving process (M1-03b). The first page is read only after the successful Ratis reply, on a separate daemon pool instead of a Ratis or gRPC thread. A caller that leaves before the reply cancels the acquisition, which gives the reservation back; a first page with a token that is not delivered releases its view, since no client holds its token.
+- **Continuation.** The token is checked first (malformed or altered on a live view: invalid argument; unknown version or scan ID: restart required). The node then checks the view's term and generation, commits a fresh marker, checks them again after the reply and once more after the read. NotLeader, another term or another generation releases the view and requires a restart. A timeout or other transient failure in the same term keeps the view, so the same token can be retried while the lease lasts.
+- **Lease.** Every lookup of a view checks its lease, and the sweeper releases expired views. A page whose lease ends while it is read requires a restart. `hisardb.point.scan.lease-ms` overrides the 30-second lease for tests.
+- **Close.** CloseScan releases the view of a token at once. It succeeds for an unknown, closed or expired view and for a token of another version or process.
+- **Failures.** A storage failure while a page is read answers `INTERNAL` with no rows, releases the view and fences the node (M1-03c). A fenced node answers later scans `INTERNAL`, as it answers point operations.
+- **Submission timeout.** A local submission, a marker included, waits five seconds for its Ratis reply and then answers `DEADLINE_EXCEEDED`. `hisardb.point.submission-timeout-ms` overrides it for tests.
+
+Evidence, `PointScanRpcIT` (six tests on three voters over gRPC, about 50 seconds):
+
+- Eight keys, among them 00, 00ff, 7f, 80, ff and ff00, read with limit 1 while each page is preceded by a put and a delete. The pages return the keys at the pin, once each and in unsigned order. Each continuation is sent twice and returns the same page; the terminal continuation is sent a third time, as after a lost terminal response, and returns it again. Each call committed one marker, and the term did not change. CloseScan releases the view and its snapshot; the closed token then requires a restart, and a second close succeeds.
+- 70 terminal initial pages, half of them empty, leave no view and no snapshot. With 64 live views a further start answers `RESOURCE_EXHAUSTED` with `SCAN_CAPACITY_EXHAUSTED`; closing them leaves no view or snapshot. Equal bounds return an empty final page without a commit. A request with no position, reversed bounds, limit 0, and an altered token in Scan and in CloseScan are invalid arguments; token version 2 requires a restart and closes nothing. A follower answers a start `UNAVAILABLE` and the leader's token with restart-required.
+- With election timeouts of 3 to 6 seconds and a 700 ms submission timeout, the leader is isolated between pages. The continuation answers `DEADLINE_EXCEEDED` from the server within two seconds while the node still leads in the same term and keeps the view; after healing, the same token returns the rows at the pin although one of them was overwritten. A longer isolation makes the leader step down: its view is released, and the same token sent to the same process requires a restart while a new leader serves a higher term.
+- With a 2-second lease the sweeper releases a view and its token requires a restart. A leader closed and recovered from its directory refuses the earlier token with restart-required and holds no view.
+- A start whose marker is held for 3 seconds in apply and whose client deadline is 1 second releases its reservation within 1.5 seconds; the marker applies later and pins nothing.
+- A first page read after its view was captured that takes 2 seconds, with a 1-second client deadline, is not delivered and releases its view at once instead of at lease expiry.
+- An injected iterator failure at the lookahead of a two-row first page answers `INTERNAL`, fences the node, releases the view and leaves no snapshot. The next scan on that node answers `INTERNAL`.
+
+Deliberate breakages each failed a test: a continuation without a marker, a transient failure that releases the view, no cancellation of a start, a CloseScan that ignores its token, an empty interval sent through consensus, an undelivered first page that keeps its view, a full pin budget reported as restart-required, and a switch that is ignored (`PointRpcIT` asserts `UNIMPLEMENTED` with the switch off).
+
+An independent read-only review found no correctness bug. It traced every exit path to one reply or a cancelled call and to the release of its reservation or view, and found the term check sound: terms only grow, so leading in the view's term before the submission and at the reply places the marker in that term. Following it, a first page whose term check fails after the read now releases its view, the submission timeout is validated before Ratis starts, and the tests above for the pin budget, a CloseScan of another version and an undelivered first page were added. It also noted that the NotLeader and after-reply term checks of a continuation are defense in depth: no test fails without them, because leadership loss already releases the views (`notifyNotLeader`) and the token then requires a restart.
+
+On December 8, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with nine protocol, 153 server unit and 82 integration tests.
+
+Covered without an RPC history:
+
+- **Install with a live view.** Only a leader holds views, and a leader does not install; it must first lose its leadership, which releases its views, as the quorum history shows. The release of live views before an install replaces the store, with a borrower active, is tested in M1-03b, and a token whose view is gone requires a restart (`ScanPagesTest`).
+- **Expiry during iteration.** `ScanPagesTest` tests a view released between the token check and the read; the RPC history tests expiry between pages.
+- **Marker sync failure after capture.** Tested in M1-03b; it leaves no pin.
+
+Limits:
+
+- The scan RPC is off by default. Retained storage under pinned views is not measured or budgeted yet (M1-03e).
+- Concurrent page reads are not bounded: each takes a thread of a cached pool, a Raft entry and up to 2 MiB of heap, and continuations of one token can run at once (M1-03e).
+- A page is sent while the node holds the state-machine monitor that keeps fencing and the reply ordered, so a 2 MiB page delays apply while it is serialized. Not measured.
+- A client that loses a start response after the view was delivered keeps the view until its lease ends.

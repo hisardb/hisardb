@@ -69,7 +69,7 @@ final class RatisPointNode implements AutoCloseable {
     private static final SizeInBytes RPC_MESSAGE_BYTES = SizeInBytes.valueOf("8MB");
     private static final SizeInBytes LOG_WRITE_BUFFER_BYTES = SizeInBytes.valueOf("8MB");
     private static final SizeInBytes LOG_QUEUE_BYTES = SizeInBytes.valueOf("32MB");
-    private static final long SUBMISSION_TIMEOUT_SECONDS = 5;
+    private static final long SUBMISSION_TIMEOUT_MILLIS = 5_000;
     private static final String RESTORE_PREFIX = "restore-";
 
     private final RaftServer server;
@@ -79,7 +79,9 @@ final class RatisPointNode implements AutoCloseable {
     private final RatisPointStateMachine stateMachine;
     private final VoterGenesis voterOwner;
     private final ScanRegistry scans;
-    private final ScanPages pages;
+    private volatile ScanPages pages;
+    private volatile boolean scanRpc;
+    private volatile long submissionTimeoutMillis = SUBMISSION_TIMEOUT_MILLIS;
     private boolean closed;
 
     private RatisPointNode(RaftServer server, RaftGroupId groupId, ByteString incarnation,
@@ -232,7 +234,8 @@ final class RatisPointNode implements AutoCloseable {
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, false);
             machine.useFailStop(failStop(raftProperties));
             machine.useCheckpointBackoff(checkpointBackoff(raftProperties));
-            scans = new ScanRegistry();
+            long submissionTimeout = submissionTimeout(raftProperties);
+            scans = new ScanRegistry(System::nanoTime, ScanRegistry.MAX_PINS, scanLease(raftProperties));
             machine.useScans(scans);
             var record = recovering ? InstallRecord.read(directory) : List.<PointRecoveryWitness.Position>of();
             for (var position : record) {
@@ -272,6 +275,8 @@ final class RatisPointNode implements AutoCloseable {
             scans.startSweeper();
             var node = new RatisPointNode(started, group.getGroupId(), incarnation, machine, owner, scans);
             node.transferService = transfer;
+            node.scanRpc = raftProperties.getBoolean(SCAN_RPC_KEY, false);
+            node.submissionTimeoutMillis = submissionTimeout;
             return node;
         } catch (IOException | RuntimeException | Error failure) {
             closeAfterFailure(scans, failure);
@@ -340,6 +345,15 @@ final class RatisPointNode implements AutoCloseable {
 
     ByteString incarnation() {
         return incarnation;
+    }
+
+    long currentTerm() throws IOException {
+        return server.getDivision(groupId).getInfo().getCurrentTerm();
+    }
+
+    /** Whether the state machine is fenced and refuses to serve until a restart. */
+    boolean isFenced() {
+        return stateMachine.isFenced();
     }
 
     boolean isLeader() throws IOException {
@@ -482,6 +496,78 @@ final class RatisPointNode implements AutoCloseable {
         return pages;
     }
 
+    /** Whether the point service serves Scan and CloseScan ({@link #SCAN_RPC_KEY}, off by default). */
+    boolean scanRpcEnabled() {
+        return scanRpc;
+    }
+
+    /**
+     * Test seam: reads the pages of later requests through {@code cursors}, to inject iterator failures or delays. The new reader has a new
+     * token key, so tokens issued before no longer verify.
+     */
+    void useScanCursors(java.util.function.Function<org.rocksdb.RocksIterator, ScanPages.Cursor> cursors) {
+        byte[] secret = new byte[ScanToken.KEY_BYTES];
+        new java.security.SecureRandom().nextBytes(secret);
+        pages = new ScanPages(scans, incarnation, stateMachine::fenceStorage, secret, cursors);
+    }
+
+    /**
+     * Admits a continuation of a live view (ADR 0004 decision 5): checks that this node still leads in the view's term
+     * on the view's store generation, submits a fresh marker and completes only after a successful Ratis reply, if the
+     * node then still leads in that term, the generation is unchanged and the view is live. Leading in the view's term
+     * at submission and at the reply means the marker entry has that term. A lost view, NotLeader, another term or
+     * generation release the view and fail with {@link ScanRestartRequired}. A marker that does not commit in time
+     * fails with the point path's {@link UnavailableException} or timeout and keeps the view for a retry in its term
+     * and lease.
+     */
+    CompletableFuture<ScanRegistry.Captured> confirmScan(ScanRegistry.Captured view) {
+        try {
+            stateMachine.ensureReady();
+            requireScanTerm(view);
+        } catch (IOException | RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+        var result = new CompletableFuture<ScanRegistry.Captured>();
+        submit(new PointCommand.ScanMarker(view.scanId())).whenComplete((applied, failure) -> {
+            try {
+                if (failure != null) {
+                    Throwable cause = failure instanceof CompletionException c && c.getCause() != null
+                            ? c.getCause() : failure;
+                    if (cause instanceof UnavailableException && cause.getCause() instanceof NotLeaderException) {
+                        scans.release(view.scanId());
+                        throw new ScanRestartRequired("The node stopped leading during the scan continuation");
+                    }
+                    // A transient failure keeps the view only while the node still leads in its term.
+                    requireScanTerm(view);
+                    result.completeExceptionally(cause);
+                    return;
+                }
+                beforeScanDelivery.run();
+                requireScanTerm(view);
+                result.complete(view);
+            } catch (IOException | RuntimeException rejected) {
+                result.completeExceptionally(rejected);
+            }
+        });
+        return result;
+    }
+
+    /**
+     * Checks that the view is live and that this node leads in the view's term on its store generation; otherwise
+     * releases the view and throws {@link ScanRestartRequired}. The scan RPC calls it again after a page is read.
+     */
+    void requireScanTerm(ScanRegistry.Captured view) throws IOException {
+        var info = server.getDivision(groupId).getInfo();
+        if (scans.captured(view.scanId()).isEmpty()) {
+            throw new ScanRestartRequired("The scan view is no longer live");
+        }
+        if (!info.isLeader() || info.getCurrentTerm() != view.term()
+                || !view.generation().equals(stateMachine.storeGeneration())) {
+            scans.release(view.scanId());
+            throw new ScanRestartRequired("The leadership term or store generation of the scan changed");
+        }
+    }
+
     /** The generation of the store that applies now. */
     ByteString storeGeneration() {
         return stateMachine.storeGeneration();
@@ -505,7 +591,7 @@ final class RatisPointNode implements AutoCloseable {
                     .build();
             return server.submitClientRequestAsync(request)
                     .handle((reply, failure) -> complete(reply, failure, command))
-                    .orTimeout(SUBMISSION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                    .orTimeout(submissionTimeoutMillis, TimeUnit.MILLISECONDS);
         } catch (IOException | RuntimeException failure) {
             return CompletableFuture.failedFuture(failure);
         }
@@ -580,6 +666,34 @@ final class RatisPointNode implements AutoCloseable {
      * up to five minutes, or up to itself if that is longer. Internal, for tests.
      */
     static final String CHECKPOINT_BACKOFF_KEY = "hisardb.point.checkpoint.backoff-ms";
+
+    /**
+     * Internal switch that serves Scan and CloseScan (M1-03d). Off by default until M1-03e measures the retained
+     * storage of pinned views and sets the budgets (ADR 0004 decision 9); the service then answers UNIMPLEMENTED.
+     */
+    static final String SCAN_RPC_KEY = "hisardb.point.scan.rpc";
+
+    /** The absolute lease of a scan view in milliseconds (default 30 seconds). Internal, for tests. */
+    static final String SCAN_LEASE_KEY = "hisardb.point.scan.lease-ms";
+
+    /** How long a local submission waits for its Ratis reply, in milliseconds (default 5 seconds). Internal, for tests. */
+    static final String SUBMISSION_TIMEOUT_KEY = "hisardb.point.submission-timeout-ms";
+
+    private static long submissionTimeout(RaftProperties properties) {
+        long millis = properties.getLong(SUBMISSION_TIMEOUT_KEY, SUBMISSION_TIMEOUT_MILLIS);
+        if (millis <= 0 || millis > Duration.ofHours(1).toMillis()) {
+            throw new IllegalArgumentException("The submission timeout must be between 1 ms and one hour");
+        }
+        return millis;
+    }
+
+    private static Duration scanLease(RaftProperties properties) {
+        long millis = properties.getLong(SCAN_LEASE_KEY, ScanRegistry.LEASE.toMillis());
+        if (millis <= 0 || millis > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException("The scan lease must be between 1 ms and one day");
+        }
+        return Duration.ofMillis(millis);
+    }
 
     private static CheckpointBackoff checkpointBackoff(RaftProperties properties) {
         long initial = properties.getLong(CHECKPOINT_BACKOFF_KEY, CheckpointBackoff.INITIAL.toMillis());

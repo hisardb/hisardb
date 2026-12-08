@@ -26,8 +26,9 @@ import org.rocksdb.RocksIterator;
  * the page, closes the borrow, releases the view and then fences the node through the failure callback; it never
  * returns rows, an empty page or a terminal page.
  *
- * <p>This class neither submits markers nor checks leadership: the scan RPC (M1-03d) does both before it asks for a
- * continuation page. It holds no lock while it reads.
+ * <p>A page is returned only if its view is still live after the read, so a lease that ends or a leadership change
+ * that releases the view during the read requires a restart. This class neither submits markers nor checks the term:
+ * {@link RatisPointNode#confirmScan} does both before a continuation page is read. It holds no lock while it reads.
  */
 final class ScanPages {
     /** The serialized size cap of one {@link ScanResponse}, token included. */
@@ -87,7 +88,7 @@ final class ScanPages {
     private final Function<RocksIterator, Cursor> cursors;
 
     ScanPages(ScanRegistry registry, ByteString incarnation, BiConsumer<String, Throwable> fence) {
-        this(registry, incarnation, fence, newSecret(), RocksCursor::new);
+        this(registry, incarnation, fence, newSecret(), ScanPages::rocksCursor);
     }
 
     /** Tests choose the key and wrap the iterator to inject failures. */
@@ -156,6 +157,40 @@ final class ScanPages {
         return new Continuation(view, decoded.lastKey());
     }
 
+    /**
+     * Releases the view of a token (CloseScan). Accepts an unknown, released or expired scan and a token of an unknown
+     * version: there is nothing to release. A malformed token, or a token whose MAC fails while its scan is live, is
+     * an invalid argument, so a forged token cannot close another caller's scan.
+     */
+    void close(ByteString token) {
+        ScanToken decoded;
+        try {
+            decoded = ScanToken.decode(token);
+        } catch (ScanToken.Invalid invalid) {
+            if (invalid.rejection() == ScanToken.Rejection.UNKNOWN_VERSION) {
+                return;
+            }
+            throw new IllegalArgumentException(invalid.getMessage());
+        }
+        var view = registry.captured(decoded.scanId());
+        if (view.isEmpty()) {
+            return;
+        }
+        if (!decoded.verify(secret, incarnation, view.get().generation())) {
+            throw new IllegalArgumentException("The scan token was not issued for this scan");
+        }
+        registry.release(decoded.scanId());
+    }
+
+    /** Releases the view of a token this process issued but could not deliver. */
+    void releaseFor(ByteString token) {
+        try {
+            registry.release(ScanToken.decode(token).scanId());
+        } catch (ScanToken.Invalid impossible) {
+            throw new IllegalStateException("An issued scan token does not decode", impossible);
+        }
+    }
+
     private Page read(ScanRegistry.Captured view, ByteString after) throws IOException {
         PinnedSnapshots.Borrow borrow;
         try {
@@ -180,6 +215,10 @@ final class ScanPages {
                 thrown.addSuppressed(fenceFailure);
             }
             throw thrown;
+        }
+        // The lease may have ended, or the view been released by a leadership change, while the page was read.
+        if (registry.captured(view.scanId()).isEmpty()) {
+            throw new RatisPointNode.ScanRestartRequired("The scan view ended while its page was read");
         }
         return page;
     }
@@ -264,6 +303,11 @@ final class ScanPages {
         int tokenBytes = 1 + PointCommand.IDENTITY_BYTES + Integer.BYTES + lastKey.size() + ScanToken.MAC_BYTES;
         return CodedOutputStream.computeTagSize(ScanResponse.CONTINUATION_FIELD_NUMBER)
                 + CodedOutputStream.computeUInt32SizeNoTag(tokenBytes) + tokenBytes;
+    }
+
+    /** The production cursor over a RocksDB iterator. Tests wrap it to inject failures. */
+    static Cursor rocksCursor(RocksIterator iterator) {
+        return new RocksCursor(iterator);
     }
 
     /** The production cursor: a RocksDB iterator over a pinned snapshot. */
