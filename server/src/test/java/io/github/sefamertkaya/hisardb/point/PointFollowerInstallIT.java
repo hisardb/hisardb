@@ -2,6 +2,7 @@ package io.github.sefamertkaya.hisardb.point;
 
 import static io.github.sefamertkaya.hisardb.point.PointStoreInspection.readStore;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -99,8 +100,11 @@ class PointFollowerInstallIT {
         assertEquals(withoutPosition(expected.get("default").get(hex("point-state"))),
                 withoutPosition(actual.get("default").get(hex("point-state"))), "watermark and retry counter");
         assertTrue(!expected.get("outcomes").isEmpty(), "the comparison includes retry state");
-        assertTrue(generations(directory.resolve("point-" + lagging)).size() >= 2,
-                "the follower kept its old generation and opened a new one");
+        // ADR 0006: the reload retired the generation it replaced and recorded the installed base in the ledger.
+        assertEquals(1, generations(directory.resolve("point-" + lagging)).size(),
+                "the follower retired its old generation");
+        assertFalse(WitnessLedger.read(directory.resolve("point-" + lagging), incarnation).orElseThrow()
+                .isEmpty(), "the ledger holds the installed base");
 
         // Last, because a restart adds a generation. The follower restarts from its own later base over the log Ratis kept.
         try (var restarted = RatisPointNode.recover(directory.resolve("point-" + lagging),

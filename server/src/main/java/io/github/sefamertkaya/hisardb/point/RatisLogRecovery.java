@@ -61,11 +61,14 @@ final class RatisLogRecovery {
 
     /**
      * What a restart accepted. {@code replayThroughIndex} is the serving fence. {@code coveredSegments} are retained
-     * segments that lie wholly below an installed base beyond the log, highest first; empty otherwise.
+     * segments that lie wholly below an installed base beyond the log, highest first; empty otherwise. {@code matched}
+     * are the distinct witnesses that the retained log holds at their terms, by index: every witness except those the
+     * base covers below the retained log, or up to the base when the base lies beyond it.
      */
-    record Accepted(long replayThroughIndex, List<Path> coveredSegments) {
+    record Accepted(long replayThroughIndex, List<Path> coveredSegments, List<PointRecoveryWitness.Position> matched) {
         Accepted {
             coveredSegments = List.copyOf(coveredSegments);
+            matched = List.copyOf(matched);
         }
     }
 
@@ -185,26 +188,26 @@ final class RatisLogRecovery {
                 throw new IOException("Persisted Raft configuration is missing from the contiguous retained log");
             }
         }
-        if (baseAhead) {
-            pendingWitnesses.keySet().removeIf(index -> index <= base.index());
-        } else if (firstStart > 0) {
-            // Positions below the retained log are covered by the base, never by the log.
-            final long retainedFrom = firstStart;
-            pendingWitnesses.keySet().removeIf(index -> index < retainedFrom && index <= base.index());
-        }
+        // Positions below the retained log are covered by the base, never by the log.
+        final long retainedFrom = firstStart;
+        java.util.function.LongPredicate coveredByBase = baseAhead ? index -> index <= base.index()
+                : firstStart > 0 ? index -> index < retainedFrom && index <= base.index() : index -> false;
+        pendingWitnesses.keySet().removeIf(coveredByBase::test);
         if (!pendingWitnesses.isEmpty()) {
             throw new IOException("Retained Raft log is missing a durably applied point position");
         }
         // This is a serving fence. Only RaftLogBase.open and live Raft consensus
         // establish the commit index from which the fresh store can apply entries.
         long fence = Math.max(lastWitnessIndex, Math.max(prefix.metadataCommitIndex, configuration.getIndex()));
-        var covered = new ArrayList<Path>();
+        var coveredSegments = new ArrayList<Path>();
         if (baseAhead) {
             for (var segment : segments.reversed()) {
-                covered.add(segment.path().getPath());
+                coveredSegments.add(segment.path().getPath());
             }
         }
-        return new Accepted(fence, covered);
+        var matched = witnesses.stream().filter(witness -> !coveredByBase.test(witness.index())).distinct()
+                .sorted(Comparator.comparingLong(PointRecoveryWitness.Position::index)).toList();
+        return new Accepted(fence, coveredSegments, matched);
     }
 
     /**

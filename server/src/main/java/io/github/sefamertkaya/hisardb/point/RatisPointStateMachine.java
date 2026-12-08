@@ -692,6 +692,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             }
         }
         RocksPointStore replacement = null;
+        java.nio.file.Path replaced = null;
         try {
             try {
                 attempt.at(FollowerInstall.Step.RELOADING);
@@ -721,6 +722,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 keepInstallRecordUntilBeyond(base.getIndex(), attempt.voterRoot());
                 try {
                     old.close();
+                    if (!closed) {
+                        // A close that finished meanwhile may be releasing the voter directory: leave the old
+                        // generation to the next restart.
+                        replaced = old.directory();
+                    }
                 } catch (RuntimeException closeFailure) {
                     // The replacement is already serving. The old generation is only evidence on disk.
                     attempt.recordFailure(closeFailure);
@@ -746,6 +752,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 failStop("Reopening from the installed base failed", failure);
                 throw this.failure;
             }
+        }
+        if (replaced != null) {
+            // Outside the monitor: deleting the old generation may take a while.
+            attempt.retireReplaced(replaced, base);
         }
         try {
             attempt.at(FollowerInstall.Step.REOPENED);

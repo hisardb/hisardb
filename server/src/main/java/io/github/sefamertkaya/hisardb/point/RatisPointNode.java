@@ -190,13 +190,15 @@ final class RatisPointNode implements AutoCloseable {
             Optional<CheckpointPublisher.Published> base = Optional.empty();
             if (recovering) {
                 removeStaleRestores(directory);
+                StoreGenerations.removeLeftovers(directory);
                 publisher = LocalCheckpoints.openPublisher(checkpointRoot, group, incarnation, publisherHook);
                 base = publisher.current();
                 // Without a pointer the images may belong to a lost base. The specification allows an empty base
                 // only when the full history from genesis can be replayed, and verify below demands exactly that:
                 // a contiguous retained log from the first entry. A purged log must therefore never be accepted
                 // here (M1-02d3b4 keeps that requirement when verify learns to start after a base).
-                var witnesses = new ArrayList<>(PointRecoveryWitness.load(directory, incarnation));
+                var loaded = PointRecoveryWitness.read(directory, incarnation);
+                var witnesses = new ArrayList<>(loaded.positions());
                 // The base is a durably applied position too: the retained log must hold it with the same term.
                 base.ifPresent(b -> witnesses.add(new PointRecoveryWitness.Position(b.term(), b.index())));
                 // A follower install records its base before publishing it, which is the only way a base may lie beyond
@@ -205,11 +207,13 @@ final class RatisPointNode implements AutoCloseable {
                         base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())).orElse(null),
                         InstallRecord.read(directory));
                 replayThroughIndex = accepted.replayThroughIndex();
+                retireOldGenerations(directory, checkpointRoot, incarnation, loaded, witnesses, accepted, base);
             } else {
                 Files.createDirectory(log);
                 publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation, publisherHook);
             }
-            Path generation = directory.resolve(recovering ? "points-replay-" + UUID.randomUUID() : "points");
+            Path generation = directory.resolve(recovering
+                    ? StoreGenerations.REPLAY_PREFIX + UUID.randomUUID() : StoreGenerations.GENESIS);
             if (base.isPresent()) {
                 store = CheckpointRestore.restore(publisher, generation,
                         directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), LocalCheckpoints.identity(group, incarnation),
@@ -219,6 +223,9 @@ final class RatisPointNode implements AutoCloseable {
                 }
             } else {
                 store = RocksPointStore.create(generation, incarnation, beforeWrite);
+                // The new generation is a witness for what it applies from now on: its directory entry must survive a
+                // power loss. The restore path syncs it already.
+                StoreGenerations.syncDirectory(directory);
             }
             // Superseded images go only now, after the base has been verified against the log and used.
             publisher.pruneSuperseded();
@@ -289,6 +296,29 @@ final class RatisPointNode implements AutoCloseable {
                 throw new IOException("Ratis could not recover the retained voter log", failure);
             }
             throw failure;
+        }
+    }
+
+    /**
+     * ADR 0006 decision 2, after the retained log was verified against every witness: makes the base the restart relies
+     * on durable, records the positions that still need checking in a new witness ledger, and retires every old
+     * generation, the genesis included. From here a stop leaves the ledger, which the next restart reads instead of
+     * the generations. The ledger keeps every position the log matched, the highest witness, which sets the serving
+     * fence, and the base; it leaves out only positions that the base covers below the retained log.
+     */
+    private static void retireOldGenerations(Path voterRoot, Path checkpointRoot, ByteString incarnation,
+            PointRecoveryWitness.Loaded loaded, List<PointRecoveryWitness.Position> witnesses,
+            RatisLogRecovery.Accepted accepted, Optional<CheckpointPublisher.Published> base) throws IOException {
+        // A kill right after a publication's pointer rename can leave a switched pointer that only the page cache
+        // holds (M1-04c). The ledger may name that base, so the switch must be durable first.
+        StoreGenerations.syncDirectory(checkpointRoot);
+        var ledger = new ArrayList<>(accepted.matched());
+        witnesses.stream().max(java.util.Comparator.comparingLong(PointRecoveryWitness.Position::index))
+                .ifPresent(ledger::add);
+        base.ifPresent(b -> ledger.add(new PointRecoveryWitness.Position(b.term(), b.index())));
+        WitnessLedger.write(voterRoot, incarnation, ledger);
+        for (Path generation : loaded.generations()) {
+            StoreGenerations.retire(voterRoot, generation);
         }
     }
 

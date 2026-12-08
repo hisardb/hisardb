@@ -22,6 +22,7 @@ import org.rocksdb.Logger;
 import org.rocksdb.ReadOptions;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
+import org.rocksdb.Status;
 import org.rocksdb.WALRecoveryMode;
 
 /**
@@ -29,19 +30,39 @@ import org.rocksdb.WALRecoveryMode;
  * The prior stores provide positions only and are never reused for serving or replay.
  */
 final class PointRecoveryWitness {
-    private static final String GENESIS = "points";
-    private static final String REPLAY_PREFIX = "points-replay-";
+    private static final String GENESIS = StoreGenerations.GENESIS;
     private static final int FORMAT_VERSION = 1;
     private static final int STATE_BYTES = 2 * Integer.BYTES + 3 * Long.BYTES + PointCommand.IDENTITY_BYTES;
     private static final int MAX_OUTCOMES = 65_536;
     private static final byte[] STATE_KEY = ascii("point-state");
     private static final Pattern MANIFEST_POINTER = Pattern.compile("MANIFEST-[0-9]+\n");
+    private static final System.Logger LOG = System.getLogger(PointRecoveryWitness.class.getName());
 
     record Position(long term, long index) {}
 
     private PointRecoveryWitness() {}
 
+    /**
+     * What a restart reads as witnesses: the positions of the witness ledger and of every old generation, and the
+     * generations it read them from, which the restart retires once a new ledger holds their positions.
+     */
+    record Loaded(List<Position> positions, List<Path> generations) {
+        Loaded {
+            positions = List.copyOf(positions);
+            generations = List.copyOf(generations);
+        }
+    }
+
     static List<Position> load(Path voterRoot, ByteString incarnation) throws IOException {
+        return read(voterRoot, incarnation).positions();
+    }
+
+    /**
+     * Reads the witness ledger, if present, and every old generation (ADR 0006 decisions 1 to 3). A voter directory
+     * needs the ledger or its genesis generation: after the first restart retired the genesis, a missing ledger would
+     * silently drop every earlier witness, so the start is refused.
+     */
+    static Loaded read(Path voterRoot, ByteString incarnation) throws IOException {
         if (!Files.isDirectory(voterRoot, NOFOLLOW_LINKS)) {
             throw new IOException("Missing or invalid voter directory");
         }
@@ -49,12 +70,16 @@ final class PointRecoveryWitness {
             throw new IllegalArgumentException("A 16-byte incarnation is required");
         }
         RocksDB.loadLibrary();
-        var positions = new ArrayList<Position>();
-        readGeneration(voterRoot.resolve(GENESIS), incarnation, false, positions, false, null);
-        try (var candidates = Files.newDirectoryStream(voterRoot, REPLAY_PREFIX + "*")) {
-            for (Path generation : candidates) {
-                readGeneration(generation, incarnation, true, positions, false, null);
-            }
+        var ledger = WitnessLedger.read(voterRoot, incarnation);
+        var generations = StoreGenerations.list(voterRoot);
+        boolean genesis = generations.stream().anyMatch(path -> path.getFileName().toString().equals(GENESIS));
+        if (ledger.isEmpty() && !genesis) {
+            throw new IOException("The voter directory has neither a witness ledger nor its genesis generation");
+        }
+        var positions = new ArrayList<Position>(ledger.orElse(List.of()));
+        for (Path generation : generations) {
+            boolean replay = !generation.getFileName().toString().equals(GENESIS);
+            readGeneration(generation, incarnation, replay, positions, false, null);
         }
         positions.sort(Comparator.comparingLong(Position::index));
         Position previous = null;
@@ -65,7 +90,7 @@ final class PointRecoveryWitness {
             }
             previous = position;
         }
-        return List.copyOf(positions);
+        return new Loaded(positions, generations);
     }
 
     /** Reads the durable position and validates the binding without modifying the image. Legacy images lack a binding. */
@@ -103,10 +128,43 @@ final class PointRecoveryWitness {
             }
         }
         requireManifest(directory, current);
+        try {
+            readMarker(directory, incarnation, WALRecoveryMode.AbsoluteConsistency, positions, checkBinding,
+                    expectedBinding);
+            return;
+        } catch (RocksDBException failure) {
+            boolean corruption = failure.getStatus() != null && failure.getStatus().getCode() == Status.Code.Corruption;
+            if (checkBinding || !corruption) {
+                throw new IOException("Could not read prior point generation: " + directory.getFileName(), failure);
+            }
+            // ADR 0006 decision 3: the strict read also refuses the torn tail that a crash or a failed sync leaves in
+            // the newest WAL. Accept the generation only if its WAL framing confines the damage to that tail.
+            var verdict = WalFraming.check(directory);
+            if (!(verdict instanceof WalFraming.Verdict.TailOnly tail)) {
+                throw new IOException("Could not read prior point generation: " + directory.getFileName()
+                        + " (WAL framing: " + verdict + ")", failure);
+            }
+            int before = positions.size();
+            try {
+                readMarker(directory, incarnation, WALRecoveryMode.PointInTimeRecovery, positions, false, null);
+            } catch (RocksDBException fallback) {
+                fallback.addSuppressed(failure);
+                throw new IOException("Could not read prior point generation: " + directory.getFileName(), fallback);
+            }
+            String accepted = positions.size() > before ? positions.getLast().term() + ":" + positions.getLast().index()
+                    : "none";
+            LOG.log(System.Logger.Level.WARNING, "Point generation " + directory.getFileName() + " has a damaged WAL tail"
+                    + " in " + tail.file().getFileName() + " from offset " + tail.offset() + " of " + tail.length()
+                    + " bytes; its witness is the last intact position, " + accepted + " (" + failure.getMessage() + ")");
+        }
+    }
+
+    private static void readMarker(Path directory, ByteString incarnation, WALRecoveryMode mode, List<Position> positions,
+            boolean checkBinding, CheckpointManifest.Identity expectedBinding) throws IOException, RocksDBException {
         var handles = new ArrayList<ColumnFamilyHandle>();
         try (var logger = new SilentLogger(); var options = new DBOptions();
                 var familyOptions = new ColumnFamilyOptions(); var reads = new ReadOptions().setVerifyChecksums(true)) {
-            options.setLogger(logger).setParanoidChecks(true).setWalRecoveryMode(WALRecoveryMode.AbsoluteConsistency);
+            options.setLogger(logger).setParanoidChecks(true).setWalRecoveryMode(mode);
             var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
                     new ColumnFamilyDescriptor(ascii("values"), familyOptions),
                     new ColumnFamilyDescriptor(ascii("outcomes"), familyOptions),
@@ -137,8 +195,6 @@ final class PointRecoveryWitness {
                     handles.forEach(ColumnFamilyHandle::close);
                 }
             }
-        } catch (RocksDBException failure) {
-            throw new IOException("Could not read prior point generation: " + directory.getFileName(), failure);
         }
     }
 

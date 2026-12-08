@@ -4,6 +4,7 @@ import io.github.sefamertkaya.hisardb.point.CheckpointManifest.Identity;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -23,7 +24,7 @@ import org.apache.ratis.server.protocol.TermIndex;
  */
 final class FollowerInstall implements AutoCloseable {
     private static final long MAX_BACKOFF_MILLIS = 2_000;
-    private static final String GENERATION_PREFIX = "points-replay-";
+    private static final String GENERATION_PREFIX = StoreGenerations.REPLAY_PREFIX;
     private static final String RESTORE_PREFIX = "restore-";
 
     private final RatisPointStateMachine machine;
@@ -350,6 +351,26 @@ final class FollowerInstall implements AutoCloseable {
         return CheckpointRestore.restore(publisher, voterRoot.resolve(GENERATION_PREFIX + UUID.randomUUID()),
                 voterRoot.resolve(RESTORE_PREFIX + UUID.randomUUID()), identity, LocalCheckpoints.MAX_BYTES,
                 beforeWrite);
+    }
+
+    /**
+     * Retires the generation an install reload replaced (ADR 0006 decision 2). The caller has closed its store without
+     * error, and the installed base is durably published: by this process, which syncs the pointer switch, or by an
+     * earlier one, whose restart synced it. The replaced generation applied nothing beyond that base, because an
+     * install answers only with a base that covers the follower's whole log. The ledger first records the base, so the
+     * voter directory never lacks both its ledger and its genesis. A failure is recorded, not fatal: the generation
+     * then stays a witness until the next restart retires it.
+     */
+    void retireReplaced(Path generation, TermIndex base) {
+        try {
+            var ledger = new java.util.ArrayList<>(
+                    WitnessLedger.read(voterRoot, identity.incarnation()).orElse(List.of()));
+            ledger.add(new PointRecoveryWitness.Position(base.getTerm(), base.getIndex()));
+            WitnessLedger.write(voterRoot, identity.incarnation(), ledger);
+            StoreGenerations.retire(voterRoot, generation);
+        } catch (IOException | RuntimeException failure) {
+            lastFailure = failure;
+        }
     }
 
     @Override

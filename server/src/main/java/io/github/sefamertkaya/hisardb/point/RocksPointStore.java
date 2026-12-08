@@ -107,6 +107,11 @@ final class RocksPointStore implements AutoCloseable {
         pins = new PinnedSnapshots(db, values);
     }
 
+    /** The directory of this store generation. */
+    Path directory() {
+        return directory;
+    }
+
     /** A random identifier of this opened instance: new after every restart and every install reopen. */
     ByteString generation() {
         return generation;

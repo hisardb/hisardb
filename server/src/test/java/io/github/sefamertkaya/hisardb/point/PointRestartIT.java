@@ -149,6 +149,55 @@ class PointRestartIT {
         }
     }
 
+    /**
+     * ADR 0006 decision 3 on three voters: a killed follower whose store WAL was damaged before its tail refuses to
+     * start and changes nothing; with only its last record cut short it restarts, retires the damaged generation and
+     * rebuilds the committed history from the log.
+     */
+    @Test
+    @Timeout(110)
+    void aFollowerRestartsOverATornStoreWalTailButNotOverEarlierDamage(@TempDir Path directory) throws Exception {
+        try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
+            cluster.startVoters(PointVoterProcess.Cut.NONE);
+            int leaderSlot = awaitLeader(cluster, -1);
+            var leader = cluster.voters.get(leaderSlot);
+            var seed = cluster.put(SEED_KEY, SEED, 1);
+            var first = cluster.put(TARGET_KEY, A, 2);
+            var second = cluster.put(TARGET_KEY, B, 3);
+            for (var request : List.of(seed, first, second)) {
+                assertEquals(PutResponse.getDefaultInstance(), deadline(leader.stub()).put(request));
+            }
+            int victim = (leaderSlot + 1) % cluster.voters.size();
+            long barrier = leader.sampleProgress().committed();
+            awaitApplied(cluster.voters.get(victim), barrier);
+            cluster.voters.get(victim).kill();
+            cluster.disks.afterKill(victim);
+
+            Path genesis = cluster.voterPath(victim).resolve(StoreGenerations.GENESIS);
+            Path wal = WalFraming.walFiles(genesis).getLast();
+            byte[] intact = Files.readAllBytes(wal);
+            try (var file = FileChannel.open(wal, StandardOpenOption.WRITE)) {
+                file.write(java.nio.ByteBuffer.wrap(new byte[] {(byte) ~intact[intact.length / 2]}), intact.length / 2);
+            }
+            try (var refused = cluster.refusedStart(victim)) {
+                String console = refused.awaitExitBeforeReady();
+                assertTrue(console.contains("WAL framing"), console);
+            }
+            assertTrue(Files.isDirectory(genesis), "the refused start retired nothing");
+            assertFalse(Files.exists(cluster.voterPath(victim).resolve(WitnessLedger.FILE)), "and wrote no ledger");
+
+            Files.write(wal, java.util.Arrays.copyOf(intact, intact.length - 20));
+            var restarted = cluster.recover(victim);
+            awaitApplied(restarted, barrier);
+            restarted.stopGracefully();
+            String console = restarted.console();
+            assertTrue(console.contains("damaged WAL tail"), console);
+            console.lines().filter(line -> line.contains("damaged WAL tail")).findFirst()
+                    .ifPresent(line -> System.out.println("Restart over a torn store WAL: " + line.strip()));
+            assertRebuiltStore(cluster.replayDirectory(victim), cluster.incarnation, barrier, seed, first, second, true);
+        }
+    }
+
     @Test
     @Timeout(45)
     void replaysLocalLogAndRejectsMissingHistoryWithoutFormatting(@TempDir Path directory) throws Exception {
@@ -331,6 +380,12 @@ class PointRestartIT {
             }
         }
 
+        /** A restart expected to refuse, with a console of its own. */
+        PointVoterProcess refusedStart(int slot) throws IOException {
+            return PointVoterProcess.start(voterPath(slot), directory.resolve("refused-" + slot), peers.get(slot).getId(),
+                    group, incarnation, true, PointVoterProcess.Cut.NONE, TARGET_KEY);
+        }
+
         PointVoterProcess recover(int slot) throws Exception {
             restarted = start(slot, true, PointVoterProcess.Cut.NONE);
             restarted.awaitReady();
@@ -347,7 +402,8 @@ class PointRestartIT {
         }
 
         Path replayDirectory(int slot) throws IOException {
-            assertTrue(Files.isDirectory(voterPath(slot).resolve("points")), "Genesis generation remains available");
+            assertFalse(Files.exists(voterPath(slot).resolve("points")), "The restart retired the genesis generation");
+            assertTrue(Files.isRegularFile(voterPath(slot).resolve(WitnessLedger.FILE)), "The witness ledger replaces it");
             try (var paths = Files.list(voterPath(slot))) {
                 var replayed = paths.filter(Files::isDirectory)
                         .filter(path -> path.getFileName().toString().startsWith("points-replay-")).toList();
