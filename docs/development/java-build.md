@@ -11,7 +11,7 @@ Run `mvn clean verify` at the repository root with JDK 25 and Maven 3.9 or later
 | Protobuf Maven Plugin and OS Maven Plugin | 0.6.1 and 1.7.1 | Integrate code generation and select native code generators automatically. |
 | JUnit Jupiter | 6.0.3 | Exercise the generated bindings. |
 
-The gRPC generator omits the legacy `javax.annotation.Generated` annotation so the module needs no annotation API dependency. These versions establish a working code-generation and Java compile combination on the verified platform. The [server reference profile](../features/point-reference.md) uses Apache Ratis 3.2.1 and RocksDB JNI 9.10.0.
+The gRPC generator omits the legacy `javax.annotation.Generated` annotation so the module needs no annotation API dependency. These versions establish a working code-generation and Java compile combination on the verified platform. The [server reference profile](../features/point-reference.md) uses Apache Ratis 3.2.1 and RocksDB JNI 9.10.0. The `ratis-patch` module builds `hisardb-ratis-server`, the upstream `ratis-server` 3.2.1 jar with a patched `RaftServerImpl` ([README](../../ratis-patch/README.md)); the server module bans the unpatched `org.apache.ratis:ratis-server`. Resolve the server classpath together with a compile phase (for example `mvn -pl server -am test-compile dependency:build-classpath`), because the reactor serves the patched module from its build output.
 
 ## M1-01a verification
 

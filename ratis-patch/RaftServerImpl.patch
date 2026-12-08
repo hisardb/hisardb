@@ -1,0 +1,70 @@
+--- a/ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java
++++ b/ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java
+@@ -14,6 +14,12 @@
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
++ */
++/*
++ * Modified by the HisarDB project from Apache Ratis 3.2.1
++ * (ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java at tag ratis-3.2.1):
++ * appendEntriesAsync acknowledges and commits only the durable, term-matching prefix of a request.
++ * The complete change is ratis-patch/RaftServerImpl.patch; see ratis-patch/README.md.
+  */
+ package org.apache.ratis.server.impl;
+ 
+@@ -1626,12 +1632,17 @@
+       }
+     }
+ 
+-    final long commitIndex = effectiveCommitIndex(proto.getLeaderCommit(), previous, entries.size());
+-    final long matchIndex = isHeartbeat? RaftLog.INVALID_LOG_INDEX: entries.get(entries.size() - 1).getIndex();
++    final long requestCommitIndex = effectiveCommitIndex(proto.getLeaderCommit(), previous, entries.size());
+     return appendLog.whenCompleteAsync((r, t) -> {
+       followerState.ifPresent(fs -> fs.updateLastRpcTime(FollowerState.UpdateType.APPEND_COMPLETE));
+       timer.stop();
+     }, getServerExecutor()).thenApply(v -> {
++      // An append may have been skipped because another request with the same start index was in flight, and that
++      // request may carry fewer entries or entries of another term. Acknowledge and commit only the prefix of this
++      // request that the log holds durably with the request's terms.
++      final long verifiedIndex = durableMatchIndex(previous, entries);
++      final long matchIndex = isHeartbeat? RaftLog.INVALID_LOG_INDEX: verifiedIndex;
++      final long commitIndex = Math.min(requestCommitIndex, verifiedIndex);
+       final boolean updated = state.updateCommitIndex(commitIndex, currentTerm, false);
+       if (updated) {
+         updateCommitInfoCache();
+@@ -1645,6 +1656,34 @@
+       return reply;
+     });
+   }
++  /**
++   * The highest index of the request (its previous entry, then its entries in order) that the log holds with the same
++   * term and has flushed, or {@link RaftLog#INVALID_LOG_INDEX} when not even the previous entry qualifies.
++   */
++  private long durableMatchIndex(TermIndex previous, List<LogEntryProto> entries) {
++    final RaftLog log = state.getLog();
++    final long flushIndex = log.getFlushIndex();
++    long matched = RaftLog.INVALID_LOG_INDEX;
++    if (previous != null) {
++      if (!state.containsTermIndex(previous)
++          || (previous.getIndex() > flushIndex && previous.getIndex() > state.getSnapshotIndex())) {
++        return RaftLog.INVALID_LOG_INDEX;
++      }
++      matched = previous.getIndex();
++    }
++    for (LogEntryProto entry : entries) {
++      if (entry.getIndex() > flushIndex) {
++        break;
++      }
++      final TermIndex stored = log.getTermIndex(entry.getIndex());
++      if (stored == null || stored.getTerm() != entry.getTerm()) {
++        break;
++      }
++      matched = entry.getIndex();
++    }
++    return matched;
++  }
++
+   private CompletableFuture<Void> appendLog(List<LogEntryProto> entries) {
+     final List<ConsecutiveIndices> entriesTermIndices = ConsecutiveIndices.convert(entries);
+     if (!appendLogTermIndices.append(entriesTermIndices)) {

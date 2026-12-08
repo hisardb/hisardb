@@ -11,6 +11,7 @@
 
     <modules>
         <module>protocol</module>
+        <module>ratis-patch</module>
         <module>server</module>
     </modules>
 
@@ -21,6 +22,9 @@
         <grpc.version>1.86.0</grpc.version>
         <junit.version>6.0.3</junit.version>
         <ratis.version>3.2.1</ratis.version>
+        <!-- The versions ratis-server ${ratis.version} itself depends on; see ratis-patch/README.md. -->
+        <ratis.thirdparty.version>1.0.10</ratis.thirdparty.version>
+        <ratis.slf4j.version>2.0.7</ratis.slf4j.version>
         <rocksdb.version>9.10.0</rocksdb.version>
     </properties>
 
@@ -46,6 +50,10 @@
                 <plugin>
                     <artifactId>maven-jar-plugin</artifactId>
                     <version>3.5.0</version>
+                </plugin>
+                <plugin>
+                    <artifactId>maven-dependency-plugin</artifactId>
+                    <version>3.9.0</version>
                 </plugin>
             </plugins>
         </pluginManagement>

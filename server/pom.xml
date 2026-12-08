@@ -17,21 +17,34 @@
             <artifactId>hisardb-protocol</artifactId>
             <version>${project.version}</version>
         </dependency>
+        <!-- ratis-server with the append acknowledgement patch (M1-05); the upstream artifact is excluded and banned. -->
         <dependency>
-            <groupId>org.apache.ratis</groupId>
-            <artifactId>ratis-server</artifactId>
-            <version>${ratis.version}</version>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>hisardb-ratis-server</artifactId>
+            <version>${project.version}</version>
         </dependency>
         <dependency>
             <groupId>org.apache.ratis</groupId>
             <artifactId>ratis-grpc</artifactId>
             <version>${ratis.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.apache.ratis</groupId>
+                    <artifactId>ratis-server</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
         <dependency>
             <groupId>org.apache.ratis</groupId>
             <artifactId>ratis-metrics-default</artifactId>
             <version>${ratis.version}</version>
             <scope>runtime</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.apache.ratis</groupId>
+                    <artifactId>ratis-server</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
         <dependency>
             <groupId>org.rocksdb</groupId>
@@ -53,6 +66,27 @@
 
     <build>
         <plugins>
+            <plugin>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>ban-unpatched-ratis-server</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <bannedDependencies>
+                                    <excludes>
+                                        <exclude>org.apache.ratis:ratis-server</exclude>
+                                    </excludes>
+                                    <message>Use hisardb-ratis-server: upstream ratis-server acknowledges skipped appends (M1-05).</message>
+                                </bannedDependencies>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
