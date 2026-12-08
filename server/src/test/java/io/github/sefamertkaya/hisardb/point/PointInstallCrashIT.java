@@ -382,8 +382,10 @@ class PointInstallCrashIT {
                     "the installed base is published before Ratis purges the old log");
             System.out.printf("Killed at the post-install purge: %d segments before, %d after the kill (%s), base %d%n",
                     segmentsBefore.size(), remaining.size(),
-                    remaining.stream().anyMatch(segmentsBefore::contains) && remaining.size() > 1
-                            ? "partial purge" : "purge complete", base);
+                    // The loop above saw a file deleted before the kill, so finding them all means the cut undid it.
+                    remaining.containsAll(segmentsBefore) ? "no deletion survived"
+                            : remaining.stream().anyMatch(segmentsBefore::contains) && remaining.size() > 1
+                                    ? "partial purge" : "purge complete", base);
 
             write(cluster, leader, 10);
             long barrier = cluster.voter(leader).sampleProgress().committed();

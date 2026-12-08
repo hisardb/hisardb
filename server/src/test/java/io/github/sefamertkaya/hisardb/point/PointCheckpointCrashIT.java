@@ -147,7 +147,9 @@ class PointCheckpointCrashIT {
             // The kill lands inside the purge only sometimes. The assertions hold for every state, partial or not.
             System.out.printf("Killed at the first purge: %d segments before, %d after the kill (%s), base %d%n",
                     segmentsBefore, remaining.size(),
-                    remaining.size() > 1 && remaining.size() < segmentsBefore ? "partial purge" : "purge complete",
+                    // The loop above saw a file deleted before the kill, so a full count means the cut undid it.
+                    remaining.size() >= segmentsBefore ? "no deletion survived"
+                            : remaining.size() > 1 ? "partial purge" : "purge complete",
                     base);
             recoverAndConverge(cluster, base);
         }
