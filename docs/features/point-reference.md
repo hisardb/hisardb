@@ -694,8 +694,8 @@ An independent review of the change found no defect.
 Limits:
 
 - `error_writes` fails every write of the device. The first failure was the WAL sync of an applied entry. A failure in a flush or a compaction, which RocksDB reports as a background error at the next write, was not produced separately.
-- These paths were not tested with a real disk error: a RocksDB failure while a local checkpoint is created (retried after a backoff), and a failed scan page read (fences). A generation whose WAL tail a failed sync left torn is only read as a position witness at restart, with `WALRecoveryMode.AbsoluteConsistency`. The review flagged that such a tail could make every restart refuse to start; this was not produced, because the failed writes never reached the device.
-- Running out of space also raises a `RocksDBException`, so it now fails stop too. A restart needs room for another full replay, so a full disk can lead to repeated restarts. This is a policy question for operations (M3).
+- These paths were not tested with a real disk error: a RocksDB failure while a local checkpoint is created (retried after a backoff), and a failed scan page read (fences). A generation whose WAL tail a failed sync left torn is only read as a position witness at restart, with `WALRecoveryMode.AbsoluteConsistency`. The review flagged that such a tail could make every restart refuse to start; this was not produced, because the failed writes never reached the device. A file-level probe later showed that the strict read does refuse a cut-short or zeroed tail; [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md) (Proposed) addresses it.
+- Running out of space also raises a `RocksDBException`, so it now fails stop too. A restart needs room for another full replay, so a full disk can lead to repeated restarts. ADR 0006 (Proposed) adds space levels, a restart reserve and the deletion of old generations.
 
 ## Power-loss cuts
 
