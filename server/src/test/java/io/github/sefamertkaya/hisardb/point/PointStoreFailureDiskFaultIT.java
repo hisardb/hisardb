@@ -34,7 +34,7 @@ class PointStoreFailureDiskFaultIT {
             cluster.awaitCaughtUp(-1);
             int victim = (leader + 1) % cluster.size();
             cluster.moveStoreOntoDevice(victim);
-            cluster.write(cluster.awaitLeader(victim), 10);
+            cluster.writeAvoiding(victim, 10);
             cluster.awaitCaughtUp(-1);
             String console = cluster.failWritesAndRecover(victim, role, "Point storage failed");
             assertTrue(console.contains("org.rocksdb.RocksDBException"), "the failure came from RocksDB:\n" + console);

@@ -50,7 +50,7 @@ class PointStorageIoErrorDiskFaultIT {
     void aCheckpointThatMeetsAWriteErrorFailsStopAndTheVoterRebuilds(DiskFaultCluster.Role role) throws Exception {
         try (var cluster = DiskFaultCluster.start(directory, Set.of(), slot -> PointVoterProcess.Options.NONE)) {
             int victim = victimOnDevice(cluster);
-            cluster.write(cluster.awaitLeader(victim), 10);
+            cluster.writeAvoiding(victim, 10);
             cluster.awaitCaughtUp(-1);
             var failing = settle(cluster, victim, role);
             // No entry may commit from here on: the victim would meet the error in its WAL sync first, which ADR 0006
@@ -73,7 +73,7 @@ class PointStorageIoErrorDiskFaultIT {
     void aCheckpointOnAFilesystemThatWentReadOnlyFailsStopAndTheVoterRebuilds() throws Exception {
         try (var cluster = DiskFaultCluster.start(directory, Set.of(), slot -> PointVoterProcess.Options.NONE)) {
             int victim = victimOnDevice(cluster);
-            cluster.write(cluster.awaitLeader(victim), 10);
+            cluster.writeAvoiding(victim, 10);
             cluster.awaitCaughtUp(-1);
             var failing = settle(cluster, victim, DiskFaultCluster.Role.FOLLOWER);
             // ext4 remounts itself read-only after it detects an error. The device stays healthy, so the first write
@@ -102,8 +102,8 @@ class PointStorageIoErrorDiskFaultIT {
                 byte[] value = new byte[VALUE_BYTES];
                 random.nextBytes(value);
                 var key = ByteString.copyFromUtf8(String.format("scan-%04d", i));
-                stub.withDeadlineAfter(20, TimeUnit.SECONDS).put(PutRequest.newBuilder().setKey(key)
-                        .setValue(ByteString.copyFrom(value)).setClusterIncarnation(cluster.incarnation)
+                SetupWrites.put(cluster::voter, victim, () -> cluster.awaitLeader(-1), PutRequest.newBuilder()
+                        .setKey(key).setValue(ByteString.copyFrom(value)).setClusterIncarnation(cluster.incarnation)
                         .setMutationId(mutation(cluster)).build());
                 keys.add(key);
             }
@@ -135,10 +135,11 @@ class PointStorageIoErrorDiskFaultIT {
             System.out.println("Repair after the read failure: " + cluster.device(victim).repair());
 
             // The convergence check compares the six tracked keys alone: remove the scan rows first.
-            var survivor = cluster.voter(cluster.awaitLeader(victim)).stub();
+            int survivor = cluster.awaitLeader(victim);
             for (var key : keys) {
-                survivor.withDeadlineAfter(20, TimeUnit.SECONDS).delete(DeleteRequest.newBuilder().setKey(key)
-                        .setClusterIncarnation(cluster.incarnation).setMutationId(mutation(cluster)).build());
+                survivor = SetupWrites.delete(cluster::voter, survivor, () -> cluster.awaitLeader(victim),
+                        DeleteRequest.newBuilder().setKey(key).setClusterIncarnation(cluster.incarnation)
+                                .setMutationId(mutation(cluster)).build());
             }
             cluster.recoverAndConverge(victim);
         }

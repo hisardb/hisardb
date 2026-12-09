@@ -211,13 +211,27 @@ final class DiskFaultCluster implements AutoCloseable {
         fail("Voter " + slot + " never became the leader");
     }
 
-    /** Writes {@code count} acknowledged puts through {@code leader} and records them. */
+    /**
+     * Writes {@code count} acknowledged puts through {@code leader} and records them. A put with an unknown outcome is
+     * retried on the current leader with the same mutation ID ({@link SetupWrites}).
+     */
     void write(int leader, int count) {
-        var stub = voter(leader).stub();
         for (int i = 0; i < count; i++) {
             int value = nextValue();
-            assertEquals(PutResponse.getDefaultInstance(),
-                    stub.withDeadlineAfter(20, TimeUnit.SECONDS).put(put(value)));
+            leader = SetupWrites.put(this::voter, leader, () -> awaitLeader(-1), put(value));
+            acknowledged(value);
+        }
+    }
+
+    /**
+     * Writes {@code count} acknowledged puts through the voter that serves committed reads, other than
+     * {@code excluded} ({@code -1} for none), and records them. Retries also skip {@code excluded}.
+     */
+    void writeAvoiding(int excluded, int count) throws Exception {
+        int leader = awaitLeader(excluded);
+        for (int i = 0; i < count; i++) {
+            int value = nextValue();
+            leader = SetupWrites.put(this::voter, leader, () -> awaitLeader(excluded), put(value));
             acknowledged(value);
         }
     }
@@ -284,13 +298,13 @@ final class DiskFaultCluster implements AutoCloseable {
      * Voters other than the victim must not have been restarted.
      */
     void recoverAndConverge(int victim) throws Exception {
-        write(awaitLeader(victim), 5);
+        writeAvoiding(victim, 5);
         awaitCaughtUp(victim);
         long barrier = voter(awaitLeader(victim)).sampleProgress().committed();
         var generationsBefore = replays(victim);
         var restarted = recover(victim);
         awaitApplied(restarted, barrier);
-        write(awaitLeader(-1), 5);
+        writeAvoiding(-1, 5);
         awaitCaughtUp(-1);
         for (int slot = 0; slot < size(); slot++) {
             voter(slot).stopGracefully();
@@ -330,7 +344,7 @@ final class DiskFaultCluster implements AutoCloseable {
         device.failWrites();
         int unknown = 0;
         if (role == Role.FOLLOWER) {
-            write(awaitLeader(victim), 20);
+            writeAvoiding(victim, 20);
         } else {
             var stub = failing.stub();
             for (int i = 0; i < 200 && unknown == 0; i++) {
@@ -358,8 +372,7 @@ final class DiskFaultCluster implements AutoCloseable {
                 exit.console());
         if (unknown != 0) {
             // A retry with the same mutation ID settles the unknown outcome without applying it twice.
-            assertEquals(PutResponse.getDefaultInstance(), voter(awaitLeader(victim)).stub()
-                    .withDeadlineAfter(20, TimeUnit.SECONDS).put(put(unknown)));
+            SetupWrites.put(this::voter, awaitLeader(victim), () -> awaitLeader(victim), put(unknown));
             acknowledged(unknown);
         }
         System.out.println("Repair after the write failure: " + device.repair());

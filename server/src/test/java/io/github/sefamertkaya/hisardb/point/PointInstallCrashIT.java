@@ -10,7 +10,6 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import com.google.protobuf.ByteString;
 import io.github.sefamertkaya.hisardb.v1.PutRequest;
-import io.github.sefamertkaya.hisardb.v1.PutResponse;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -516,15 +515,18 @@ class PointInstallCrashIT {
         }
     }
 
+    /**
+     * Writes {@code count} acknowledged puts through {@code leader} and records them. A put with an unknown outcome is
+     * retried on the current leader with the same mutation ID ({@link SetupWrites}).
+     */
     private void write(Processes cluster, int leader, int count) {
-        var stub = cluster.voter(leader).stub();
         for (int i = 0; i < count; i++) {
             int value = next++;
             int key = value % 6;
             var request = PutRequest.newBuilder().setKey(ByteString.copyFromUtf8("key-" + key))
                     .setValue(valueBytes(value)).setClusterIncarnation(cluster.incarnation)
                     .setMutationId(uuidV7(NOW, value)).build();
-            assertEquals(PutResponse.getDefaultInstance(), stub.withDeadlineAfter(20, TimeUnit.SECONDS).put(request));
+            leader = SetupWrites.put(cluster::voter, leader, () -> awaitLeader(cluster, -1), request);
             lastValue.put(key, value);
         }
     }

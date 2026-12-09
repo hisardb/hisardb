@@ -10,7 +10,6 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import com.google.protobuf.ByteString;
 import io.github.sefamertkaya.hisardb.v1.PutRequest;
-import io.github.sefamertkaya.hisardb.v1.PutResponse;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,6 +31,7 @@ import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftPeer;
 import org.junit.jupiter.api.RepeatedTest;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -155,6 +155,32 @@ class PointCheckpointCrashIT {
         }
     }
 
+    /**
+     * M1-06: setup writes survive a leader change. A write sent to a follower, which answers UNAVAILABLE, and writes
+     * sent to a killed leader, which answers nothing or UNKNOWN, are retried on the new leader with the same mutation
+     * ID. Every acknowledged value is the one the new leader reads.
+     */
+    @Test
+    @Timeout(180)
+    void setupWritesRetargetToTheNewLeaderAfterTheLeaderIsKilled() throws Exception {
+        try (var cluster = new Processes(directory, disks(directory, VICTIM + 1))) {
+            cluster.startVoters(PointVoterProcess.Options.NONE);
+            int leader = awaitLeader(cluster, -1);
+            write(cluster, (leader + 1) % cluster.size(), 5);
+            write(cluster, leader, 10);
+            cluster.voter(leader).kill();
+            cluster.disks.afterKill(leader);
+            write(cluster, leader, 20);
+            int next = awaitLeader(cluster, leader);
+            assertTrue(next != leader, "a new leader serves");
+            var stub = cluster.voter(next).stub();
+            lastValue.forEach((key, value) -> assertEquals(valueBytes(value),
+                    stub.withDeadlineAfter(20, TimeUnit.SECONDS).get(get(ByteString.copyFromUtf8("key-" + key)))
+                            .getValue(), "key-" + key));
+            assertEquals(6, lastValue.size());
+        }
+    }
+
     /** Restarts the victim after its kill and compares it with the voters that kept running. */
     private void recoverAndConverge(Processes cluster, long expectedBase) throws Exception {
         write(cluster, awaitLeader(cluster, VICTIM), 10);
@@ -217,15 +243,18 @@ class PointCheckpointCrashIT {
         }
     }
 
+    /**
+     * Writes {@code count} acknowledged puts through {@code leader} and records them. A put with an unknown outcome is
+     * retried on the current leader with the same mutation ID ({@link SetupWrites}).
+     */
     private void write(Processes cluster, int leader, int count) {
-        var stub = cluster.voter(leader).stub();
         for (int i = 0; i < count; i++) {
             int value = next++;
             int key = value % 6;
             var request = PutRequest.newBuilder().setKey(ByteString.copyFromUtf8("key-" + key))
                     .setValue(valueBytes(value)).setClusterIncarnation(cluster.incarnation)
                     .setMutationId(uuidV7(NOW, value)).build();
-            assertEquals(PutResponse.getDefaultInstance(), stub.withDeadlineAfter(20, TimeUnit.SECONDS).put(request));
+            leader = SetupWrites.put(cluster::voter, leader, () -> awaitLeader(cluster, -1), request);
             lastValue.put(key, value);
         }
     }

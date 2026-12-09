@@ -31,7 +31,7 @@ class PointLogFailureDiskFaultIT {
             cluster.awaitCaughtUp(-1);
             int victim = (leader + 1) % cluster.size();
             cluster.moveRaftOntoDevice(victim);
-            cluster.write(cluster.awaitLeader(victim), 10);
+            cluster.writeAvoiding(victim, 10);
             cluster.awaitCaughtUp(-1);
             cluster.failWritesAndRecover(victim, role, "Persistent Raft log failed");
             System.out.println("Raft log of the restarted voter:\n"

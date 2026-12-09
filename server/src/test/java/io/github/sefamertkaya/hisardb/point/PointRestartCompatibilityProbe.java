@@ -6,7 +6,6 @@ import static io.github.sefamertkaya.hisardb.point.PointFaultCluster.uuidV7;
 
 import com.google.protobuf.ByteString;
 import io.github.sefamertkaya.hisardb.v1.PutRequest;
-import io.github.sefamertkaya.hisardb.v1.PutResponse;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -77,7 +76,7 @@ public final class PointRestartCompatibilityProbe {
                 voter.requestBootstrap();
             }
             int leader = awaitLeader(voters);
-            write(voters.get(leader), incarnation, 0, 200);
+            write(voters, leader, incarnation, 0, 200);
             long bases = 0;
             for (var voter : voters) {
                 voter.requestCheckpoint();
@@ -87,7 +86,7 @@ public final class PointRestartCompatibilityProbe {
                 }
                 bases = Math.max(bases, Long.parseLong(result.substring(3)));
             }
-            write(voters.get(awaitLeader(voters)), incarnation, 200, 300);
+            write(voters, awaitLeader(voters), incarnation, 200, 300);
             long committed = awaitAllApplied(voters);
             System.out.println("created: highest base " + bases + ", committed " + committed);
         } finally {
@@ -127,7 +126,7 @@ public final class PointRestartCompatibilityProbe {
                     throw new IllegalStateException("key " + key + " reads " + answer);
                 }
             }
-            write(voters.get(awaitLeader(voters)), incarnation, 300, 350);
+            write(voters, awaitLeader(voters), incarnation, 300, 350);
             long committed = awaitAllApplied(voters);
             System.out.println("verified 300 keys, wrote 50 more, committed " + committed);
         } finally {
@@ -211,14 +210,12 @@ public final class PointRestartCompatibilityProbe {
         return committed;
     }
 
-    private static void write(PointVoterProcess leader, ByteString incarnation, int from, int to) {
-        var stub = leader.stub();
+    /** Puts keys {@code from} to {@code to} through {@code leader}, retried as {@link SetupWrites} describes. */
+    private static void write(List<PointVoterProcess> voters, int leader, ByteString incarnation, int from, int to) {
         for (int key = from; key < to; key++) {
             var request = PutRequest.newBuilder().setKey(key(key)).setValue(value(key))
                     .setClusterIncarnation(incarnation).setMutationId(uuidV7(NOW, key)).build();
-            if (!PutResponse.getDefaultInstance().equals(stub.withDeadlineAfter(20, TimeUnit.SECONDS).put(request))) {
-                throw new IllegalStateException("Put of key " + key + " failed");
-            }
+            leader = SetupWrites.put(voters::get, leader, () -> awaitLeader(voters), request);
         }
     }
 
