@@ -821,6 +821,8 @@ The node prints `HisarDB fail stop: <reason>` and exits with status 70, as for t
 - `PointApplyFailureIT`: a failed leader batch fails stop the leader; the waiting write and read end with an unknown outcome (`INTERNAL` or `UNAVAILABLE`, whichever answers first); the majority commits through a new leader.
 - `PointCheckpointIT`: an apply failure on a follower fails stop it, and its base ends before the failed entry.
 
+**Evidence.** [CI run 48353067758](https://github.com/sefamertkaya/hisardb/actions/runs/48353067758) (202 unit, 97 integration tests), [disk fault run 48347763308](https://github.com/sefamertkaya/hisardb/actions/runs/48347763308) (40 tests), a local build. An independent review found no blocker; its fixes are in.
+
 **Limits.** A voter whose damage is also in its published base, for example in a table file hard-linked into the base, refuses to start after the fail stop and stays down; rebuilding it from a trusted peer is M1-09. If every voter fails the same committed entry, every voter stops. A deterministic failure in the read path, such as a row that never fits a page, fails stop each leader that serves the scan. A close that Ratis starts by itself leaves the process running and not serving, with no fail stop. `health()` waits behind a long application or checkpoint. No child-process test covers a class A or B fail stop with a real exit.
 
 ## Storage space levels
