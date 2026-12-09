@@ -148,6 +148,7 @@ final class CheckpointPublisher implements AutoCloseable {
     private final AtomicLong generation = new AtomicLong();
     private IOException failure;
     private boolean closed;
+    private volatile java.util.function.Consumer<Throwable> ioErrors = error -> {};
 
     private CheckpointPublisher(Path root, Identity identity, Identity legacyIdentity, long maxBytes, Hook hook,
             Object fileIdentity, FileChannel lockChannel, FileLock lock) {
@@ -413,7 +414,19 @@ final class CheckpointPublisher implements AutoCloseable {
         }
     }
 
-    /** Deletes images no pointer needs. A failure leaves them for a later attempt and never fails publication. */
+    /**
+     * Sets what receives an I/O error of the local storage met while pruning (ADR 0007). It runs on the pruning
+     * thread with this publisher's monitor held, which by then is fenced, so it must not wait for a lock that a
+     * caller of this publisher may hold.
+     */
+    void onStorageIoError(java.util.function.Consumer<Throwable> sink) {
+        this.ioErrors = java.util.Objects.requireNonNull(sink, "sink");
+    }
+
+    /**
+     * Deletes images no pointer needs. A failure leaves them for a later attempt and never fails publication, except
+     * an I/O error of the local storage: it fences this publisher and goes to {@link #onStorageIoError} (ADR 0007).
+     */
     synchronized void pruneSuperseded() {
         if (current == null) {
             return;
@@ -424,14 +437,23 @@ final class CheckpointPublisher implements AutoCloseable {
                 if (!name.equals(current.imageName()) && !pins.containsKey(name)) {
                     try {
                         CheckpointStage.deleteTree(entry);
-                    } catch (IOException ignored) {
+                    } catch (IOException failed) {
+                        if (StorageErrors.isVerifiedIoError(failed)) {
+                            throw failed;
+                        }
                         // Retried by the next prune or open.
                     }
                 }
             }
             force(images);
-        } catch (IOException | RuntimeException ignored) {
-            // A later prune removes what remains. Leftover images are never selected without a pointer.
+        } catch (IOException | RuntimeException failed) {
+            if (StorageErrors.isVerifiedIoError(failed)) {
+                if (failure == null) {
+                    failure = new IOException("Pruning superseded checkpoint images failed", failed);
+                }
+                ioErrors.accept(failure);
+            }
+            // Otherwise a later prune removes what remains. Leftover images are never selected without a pointer.
         }
     }
 

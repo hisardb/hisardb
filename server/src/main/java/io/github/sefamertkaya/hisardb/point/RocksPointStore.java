@@ -64,7 +64,10 @@ final class RocksPointStore implements AutoCloseable {
 
     @FunctionalInterface
     interface BeforeWrite {
-        /** A test hook may throw a {@link RocksDBException} to stand for a RocksDB failure at the write. */
+        /**
+         * A test hook may throw a {@link RocksDBException} to stand for a RocksDB failure at the write. The command is
+         * null for a configuration or metadata entry, which only advances the progress.
+         */
         void beforeWrite(long term, long index, PointCommand command) throws IOException, RocksDBException;
     }
 
@@ -501,8 +504,9 @@ final class RocksPointStore implements AutoCloseable {
         try (var batch = new WriteBatch()) {
             var next = new State(term, index, state.watermark(), state.outcomeCount());
             stageProgress(batch, next);
+            beforeWrite.beforeWrite(term, index, null);
             persist(batch, next);
-        } catch (RocksDBException | RuntimeException e) {
+        } catch (RocksDBException | IOException | RuntimeException e) {
             throw fence("Point progress failed at index " + index, e);
         }
     }

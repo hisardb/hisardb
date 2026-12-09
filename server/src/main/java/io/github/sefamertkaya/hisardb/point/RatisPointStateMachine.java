@@ -47,6 +47,12 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private boolean closed;
 
     private final Object snapshotLock = new Object();
+
+    /** Fail-stop reasons of the local storage I/O errors of ADR 0007, apart from committed application. */
+    static final String CHECKPOINT_STORAGE_FAILED = "Point storage failed while checkpointing";
+    static final String SCAN_STORAGE_FAILED = "Point storage failed while reading a scan page";
+    static final String TRANSFER_STORAGE_FAILED = "Point storage failed while serving a checkpoint";
+    static final String INSTALL_STORAGE_FAILED = "Point storage failed during an install";
     private volatile CheckpointBackoff checkpointBackoff;
     private final java.util.concurrent.atomic.AtomicInteger requestedCheckpoints =
             new java.util.concurrent.atomic.AtomicInteger();
@@ -120,7 +126,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * the store holds a contiguous applied prefix. A positive result means that the checkpoint of exactly that prefix
      * is durably published. Any failure throws an {@link IOException}, and Ratis then logs it, records no snapshot,
      * purges nothing and tries again after a later apply batch. A runtime exception would make the Ratis updater stop
-     * and close the server, so it is rethrown as an {@link IOException}.
+     * and close the server, so it is rethrown as an {@link IOException}. An I/O error of the local storage is not
+     * retried: it fails stop first (ADR 0007). Out of space is retried (ADR 0006).
      *
      * <p>With a backoff set ({@link #useCheckpointBackoff}), an automatic attempt that falls within the backoff after
      * a failure returns -1 without checkpointing: Ratis then records nothing and asks again after a later apply batch.
@@ -158,6 +165,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 }
                 return base.index();
             } catch (IOException | RuntimeException e) {
+                if (StorageErrors.isVerifiedIoError(e)) {
+                    // ADR 0007: an I/O error of the local storage is not retried. Other failures, out of space
+                    // included (ADR 0006), are retried after the backoff.
+                    failStop(CHECKPOINT_STORAGE_FAILED, e);
+                }
                 if (backoff != null) {
                     backoff.failed();
                 }
@@ -575,11 +587,16 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
-     * Fences the node after a local storage or invariant failure outside apply, such as a scan page read (ADR 0004
-     * decision 7). The caller holds no borrowed iterator.
+     * Handles a failed scan page read (ADR 0004 decision 7). An I/O error of the local storage fails stop (ADR 0007);
+     * any other storage or invariant failure, such as a checksum mismatch, fences. The caller holds no borrowed
+     * iterator.
      */
-    synchronized void fenceStorage(String reason, Throwable cause) {
-        fence(reason, cause);
+    synchronized void scanReadFailed(String reason, Throwable cause) {
+        if (StorageErrors.isVerifiedIoError(cause)) {
+            failStop(SCAN_STORAGE_FAILED, cause);
+        } else {
+            fence(reason, cause);
+        }
     }
 
     synchronized boolean isFenced() {
@@ -603,13 +620,18 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /**
      * Fences the node for good and hands it to the fail-stop action: an install became ambiguous after its base was
-     * published or left the store missing entries (ADR 0003), or the persistent Raft log failed (ADR 0005). Only a
-     * fresh instance recovers it.
+     * published or left the store missing entries (ADR 0003), the persistent Raft log failed (ADR 0005), or the local
+     * storage reported an I/O error (ADR 0007). Only a fresh instance recovers it.
      */
     synchronized void failStop(String reason, Throwable cause) {
         var fenced = fence(reason, cause);
         installing = true;
         failStopAction.stop(reason, fenced);
+    }
+
+    /** Fails stop from a new thread, for a caller that holds a lock that must not be held while taking this monitor. */
+    void failStopLater(String reason, Throwable cause) {
+        Thread.ofPlatform().daemon().name("hisardb-fail-stop").start(() -> failStop(reason, cause));
     }
 
     synchronized long reloadsStarted() {
@@ -788,6 +810,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
             // Positions below both the applied entry and the flush index are passed by the log for good.
             recordBase = InstallRecord.retireBelow(recordRoot, Math.min(index, flushed));
         } catch (IOException | RuntimeException failure) {
+            if (StorageErrors.isVerifiedIoError(failure)) {
+                // ADR 0007. Callers hold the monitor.
+                failStop(INSTALL_STORAGE_FAILED, failure);
+                return;
+            }
             // Tried again with the next entry. Only the detection of a lost log waits for it.
             var attempt = install;
             if (attempt != null) {

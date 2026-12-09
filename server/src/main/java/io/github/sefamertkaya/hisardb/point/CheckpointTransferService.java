@@ -49,8 +49,15 @@ final class CheckpointTransferService {
     private final Set<String> members;
     private volatile Hook hook;
     private final Semaphore transfers = new Semaphore(1);
+    private final java.util.function.Consumer<Throwable> storageIoError;
 
-    CheckpointTransferService(CheckpointPublisher publisher, Identity identity, Set<String> members, Hook hook) {
+    /**
+     * {@code storageIoError} receives an I/O error of the local storage met while serving (ADR 0007), on the serving
+     * thread with no lock of this service or the publisher held.
+     */
+    CheckpointTransferService(CheckpointPublisher publisher, Identity identity, Set<String> members, Hook hook,
+            java.util.function.Consumer<Throwable> storageIoError) {
+        this.storageIoError = java.util.Objects.requireNonNull(storageIoError, "storageIoError");
         this.publisher = publisher;
         this.identity = identity;
         this.members = Set.copyOf(members);
@@ -123,6 +130,10 @@ final class CheckpointTransferService {
             send(out, CheckpointFetchResponse.newBuilder().setFooter(CheckpointFooter.getDefaultInstance()).build());
             out.onCompleted();
         } catch (IOException | RuntimeException failure) {
+            // The pin is closed by now. A send that failed because the requester went away is not a storage error.
+            if (StorageErrors.isVerifiedIoError(failure)) {
+                storageIoError.accept(failure);
+            }
             if (!out.isCancelled()) {
                 out.onError(Status.INTERNAL.withDescription("Could not serve the checkpoint").asRuntimeException());
             }

@@ -221,6 +221,12 @@ final class FollowerInstall implements AutoCloseable {
                 throw error;
             } catch (IOException | RuntimeException failure) {
                 lastFailure = failure;
+                if (StorageErrors.isVerifiedIoError(failure)) {
+                    // ADR 0007: an I/O error of the local storage, met while staging, recording or publishing, is not
+                    // retried. A failed transfer is: its failure came through gRPC.
+                    machine.failStop(RatisPointStateMachine.INSTALL_STORAGE_FAILED, failure);
+                    return;
+                }
                 if (machine.isInstalling()) {
                     // The adoption was neither published and answered nor aborted, for instance because the cleanup
                     // of a failed record write failed too. Neither retrying nor a failed answer is safe from here.
@@ -366,7 +372,7 @@ final class FollowerInstall implements AutoCloseable {
      * earlier one, whose restart synced it. The replaced generation applied nothing beyond that base, because an
      * install answers only with a base that covers the follower's whole log. The ledger first records the base, so the
      * voter directory never lacks both its ledger and its genesis. A failure is recorded, not fatal: the generation
-     * then stays a witness until the next restart retires it.
+     * then stays a witness until the next restart retires it. An I/O error of the local storage fails stop (ADR 0007).
      */
     void retireReplaced(Path generation, TermIndex base) {
         try {
@@ -377,6 +383,9 @@ final class FollowerInstall implements AutoCloseable {
             StoreGenerations.retire(voterRoot, generation);
         } catch (IOException | RuntimeException failure) {
             lastFailure = failure;
+            if (StorageErrors.isVerifiedIoError(failure)) {
+                machine.failStop(RatisPointStateMachine.INSTALL_STORAGE_FAILED, failure);
+            }
         }
     }
 

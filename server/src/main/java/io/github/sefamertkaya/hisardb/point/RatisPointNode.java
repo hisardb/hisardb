@@ -93,7 +93,7 @@ final class RatisPointNode implements AutoCloseable {
         this.stateMachine = stateMachine;
         this.voterOwner = voterOwner;
         this.scans = scans;
-        this.pages = new ScanPages(scans, incarnation, stateMachine::fenceStorage);
+        this.pages = new ScanPages(scans, incarnation, stateMachine::scanReadFailed);
     }
 
     static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation)
@@ -239,6 +239,8 @@ final class RatisPointNode implements AutoCloseable {
             }
             // Superseded images go only now, after the base has been verified against the log and used.
             publisher.pruneSuperseded();
+            // An I/O error while pruning fences the publisher (ADR 0007), and this start then stops here.
+            publisher.current();
             if (accepted != null) {
                 // Only after the installed base is restored: the log below it is then redundant.
                 RatisLogRecovery.retire(accepted);
@@ -249,6 +251,9 @@ final class RatisPointNode implements AutoCloseable {
                     checkpoints, restoredBase);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, false);
             machine.useFailStop(failStop(raftProperties));
+            // A prune runs under the publisher monitor: failing stop from another thread adds no lock order edge.
+            publisher.onStorageIoError(error -> machine.failStopLater(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED,
+                    error));
             machine.useCheckpointBackoff(checkpointBackoff(raftProperties));
             long submissionTimeout = submissionTimeout(raftProperties);
             scans = new ScanRegistry(System::nanoTime, ScanRegistry.MAX_PINS, scanLease(raftProperties),
@@ -272,7 +277,8 @@ final class RatisPointNode implements AutoCloseable {
             if (raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, false)) {
                 transfer = new CheckpointTransferService(publisher, LocalCheckpoints.identity(group, incarnation),
                         group.getPeers().stream().map(peer -> peer.getId().toString())
-                                .collect(java.util.stream.Collectors.toSet()), (file, offset) -> {});
+                                .collect(java.util.stream.Collectors.toSet()), (file, offset) -> {},
+                        error -> machine.failStop(RatisPointStateMachine.TRANSFER_STORAGE_FAILED, error));
             }
             var transferService = transfer;
             var parameters = new Parameters();
@@ -605,7 +611,7 @@ final class RatisPointNode implements AutoCloseable {
     void useScanCursors(java.util.function.Function<org.rocksdb.RocksIterator, ScanPages.Cursor> cursors) {
         byte[] secret = new byte[ScanToken.KEY_BYTES];
         new java.security.SecureRandom().nextBytes(secret);
-        pages = new ScanPages(scans, incarnation, stateMachine::fenceStorage, secret, cursors);
+        pages = new ScanPages(scans, incarnation, stateMachine::scanReadFailed, secret, cursors);
     }
 
     /**

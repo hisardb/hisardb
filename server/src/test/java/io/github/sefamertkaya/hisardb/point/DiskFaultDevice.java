@@ -69,7 +69,23 @@ final class DiskFaultDevice implements AutoCloseable {
     }
 
     /**
-     * Makes the device healthy again after {@link #failWrites()}: unmounts, checks and repairs the filesystem as an
+     * Makes every later read from the device fail with EIO while writes still succeed, without syncing the filesystem
+     * first. A read served from the page cache does not reach the device: see {@link #dropCaches()}.
+     */
+    void failReads() throws IOException, InterruptedException {
+        swap(table("1 error_reads"));
+    }
+
+    /**
+     * Writes back the dirty pages of every filesystem and drops the clean ones from the page cache, so that the next
+     * read of a file on this device reaches it. The kernel offers this only for the whole cache.
+     */
+    static void dropCaches() throws IOException, InterruptedException {
+        sudo("sh", "-c", "sync && echo 3 > /proc/sys/vm/drop_caches");
+    }
+
+    /**
+     * Makes the device healthy again after {@link #failWrites()} or {@link #failReads()}: unmounts, checks and repairs the filesystem as an
      * operator would after the error, and mounts it again. Returns the repair's report.
      */
     String repair() throws IOException, InterruptedException {

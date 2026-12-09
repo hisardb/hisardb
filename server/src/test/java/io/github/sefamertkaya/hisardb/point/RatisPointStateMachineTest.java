@@ -469,6 +469,123 @@ final class RatisPointStateMachineTest {
         }
     }
 
+    @Test
+    void aStorageIoErrorWhileCheckpointingFailsStopWhileOutOfSpaceBacksOff() throws IOException {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var injected = new java.util.concurrent.atomic.AtomicReference<IOException>();
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION, cut -> {
+            if (cut == CheckpointPublisher.Cut.MANIFEST_CHECKED) {
+                attempts.incrementAndGet();
+                var failure = injected.get();
+                if (failure != null) {
+                    throw failure;
+                }
+            }
+        });
+        var now = new java.util.concurrent.atomic.AtomicLong();
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            machine.useCheckpointBackoff(new CheckpointBackoff(java.time.Duration.ofSeconds(1),
+                    java.time.Duration.ofSeconds(3), now::get));
+            genesis(machine);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+
+            injected.set(new java.nio.file.FileSystemException("image", null, "No space left on device"));
+            assertThrows(IOException.class, machine::takeSnapshot);
+            assertEquals(java.util.List.of(), stops, "out of space is retried after the backoff (ADR 0006)");
+            machine.ensureReady();
+
+            now.addAndGet(1_000_000_000);
+            injected.set(new java.nio.file.FileSystemException("image", null, StorageErrors.EIO));
+            assertThrows(IOException.class, machine::takeSnapshot);
+            assertEquals(java.util.List.of(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED), stops);
+            assertTrue(machine.isFenced());
+            assertEquals(2, attempts.get());
+
+            injected.set(null);
+            now.addAndGet(60_000_000_000L);
+            machine.beginRequestedCheckpoint();
+            assertEquals(-1, machine.takeSnapshot(), "a stopped node publishes no later checkpoint");
+            assertEquals(2, attempts.get());
+            assertEquals(java.util.List.of(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED), stops, "one fail stop");
+        }
+    }
+
+    @Test
+    void aStorageFailureInTheMetadataPathFailsStopAndOtherFailuresFence() throws IOException {
+        var failure = new java.util.concurrent.atomic.AtomicReference<Exception>();
+        var writes = new java.util.concurrent.atomic.AtomicInteger();
+        RocksPointStore.BeforeWrite hook = (term, index, command) -> {
+            writes.incrementAndGet();
+            var injected = failure.get();
+            if (injected instanceof org.rocksdb.RocksDBException rocks) {
+                throw rocks;
+            }
+            if (injected instanceof IOException io) {
+                throw io;
+            }
+        };
+        var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
+        try (var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("metadata"),
+                INCARNATION, hook), GROUP, INCARNATION)) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            genesis(machine);
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            failure.set(new org.rocksdb.RocksDBException("While fdatasync: 000004.log: " + StorageErrors.EIO,
+                    new org.rocksdb.Status(org.rocksdb.Status.Code.IOError, org.rocksdb.Status.SubCode.None,
+                            "While fdatasync: 000004.log: " + StorageErrors.EIO)));
+            machine.notifyTermIndexUpdated(1, 2);
+            assertEquals(java.util.List.of("Point storage failed"), stops);
+            assertTrue(machine.isFenced());
+            assertEquals(1, machine.getLastAppliedTermIndex().getIndex(), "the metadata entry was not applied");
+            int attempts = writes.get();
+            failure.set(null);
+            machine.notifyTermIndexUpdated(1, 2);
+            machine.notifyTermIndexUpdated(1, 3);
+            assertEquals(attempts, writes.get(), "no later entry reaches the store again");
+            assertEquals(java.util.List.of("Point storage failed"), stops, "one fail stop");
+        }
+        try (var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("other"),
+                INCARNATION, hook), GROUP, INCARNATION)) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            failure.set(null);
+            genesis(machine);
+            failure.set(new IOException("a failure that is not RocksDB's"));
+            machine.notifyTermIndexUpdated(1, 1);
+            assertEquals(java.util.List.of(), stops, "other metadata failures only fence");
+            assertTrue(machine.isFenced());
+        }
+    }
+
+    @Test
+    void aScanReadIoErrorFailsStopWhileOtherReadFailuresFence() throws IOException {
+        try (var machine = createMachine()) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            machine.scanReadFailed("A scan page read failed", new org.rocksdb.RocksDBException(
+                    "While pread offset 0 len 4096: 000012.sst: " + StorageErrors.EIO,
+                    new org.rocksdb.Status(org.rocksdb.Status.Code.IOError, org.rocksdb.Status.SubCode.None,
+                            "While pread offset 0 len 4096: 000012.sst: " + StorageErrors.EIO)));
+            assertEquals(java.util.List.of(RatisPointStateMachine.SCAN_STORAGE_FAILED), stops);
+            assertTrue(machine.isFenced());
+        }
+        try (var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("corrupt"),
+                INCARNATION), GROUP, INCARNATION)) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            machine.scanReadFailed("A scan page read failed", new org.rocksdb.RocksDBException("block checksum mismatch",
+                    new org.rocksdb.Status(org.rocksdb.Status.Code.Corruption, org.rocksdb.Status.SubCode.None,
+                            "block checksum mismatch")));
+            assertEquals(java.util.List.of(), stops, "a corrupt block fences without a fail stop");
+            assertTrue(machine.isFenced());
+        }
+    }
+
     private static void genesis(RatisPointStateMachine machine) {
         machine.notifyConfigurationChanged(1, 0, RaftConfigurationProto.newBuilder()
                 .addPeers(VOTER.getRaftPeerProto()).build());
