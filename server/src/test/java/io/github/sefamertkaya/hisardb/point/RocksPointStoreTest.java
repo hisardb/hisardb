@@ -52,6 +52,20 @@ class RocksPointStoreTest {
         }
     }
 
+    /** ADR 0003 decision 8: the first committed bootstrap fixes the cluster profile; a later one keeps it. */
+    @Test
+    void theFirstBootstrapFixesTheClusterProfile() throws Exception {
+        try (var store = RocksPointStore.create(temp.resolve("profile"), INCARNATION)) {
+            store.advance(0, 0);
+            assertEquals(java.util.Optional.empty(), store.committedProfile(), "no bootstrap yet");
+            var off = new ClusterProfile(false, false);
+            assertEquals(OK, store.apply(1, 1, new PointCommand.Bootstrap(INCARNATION, TIME, off)));
+            assertEquals(java.util.Optional.of(off), store.committedProfile());
+            assertEquals(OK, store.apply(1, 2, new PointCommand.Bootstrap(INCARNATION, TIME)));
+            assertEquals(java.util.Optional.of(off), store.committedProfile(), "a later bootstrap keeps it");
+        }
+    }
+
     @Test
     void aScanMarkerAdvancesTheAppliedPositionAndChangesNoData() throws Exception {
         var marker = new PointCommand.ScanMarker(hex("000102030405060708090a0b0c0d0e0f"));

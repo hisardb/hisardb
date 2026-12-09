@@ -37,6 +37,8 @@ final class RocksPointStore implements AutoCloseable {
     private static final long UNINITIALIZED_WATERMARK = -1;
     private static final byte[] EMPTY = new byte[0];
     private static final byte[] STATE_KEY = "point-state".getBytes(StandardCharsets.US_ASCII);
+    /** The cluster profile of the first committed bootstrap (ADR 0003 decision 8), one byte, written once. */
+    private static final byte[] PROFILE_KEY = "cluster-profile".getBytes(StandardCharsets.US_ASCII);
     private static final BeforeWrite NO_GATE = (term, index, command) -> {};
 
     private final Path directory;
@@ -53,6 +55,9 @@ final class RocksPointStore implements AutoCloseable {
     private final ByteString generation;
     private final PinnedSnapshots pins;
     private State state = new State(-1, -1, UNINITIALIZED_WATERMARK, 0);
+    /** The profile the store holds, or null if no bootstrap wrote one. */
+    private ClusterProfile storedProfile;
+    private ClusterProfile pendingProfile;
     private CheckpointManifest.Identity checkpointIdentity;
     private byte[] pendingCheckpointBinding;
     private IOException failure;
@@ -270,6 +275,7 @@ final class RocksPointStore implements AutoCloseable {
             }
             var store = new RocksPointStore(directory, incarnation, MAX_OUTCOMES, opened, handles, beforeWrite);
             store.state = restored;
+            store.storedProfile = readProfile(opened, handles.get(0));
             store.checkpointIdentity = expectedIdentity;
             store.pendingCheckpointBinding = pending;
             return store;
@@ -397,6 +403,33 @@ final class RocksPointStore implements AutoCloseable {
         }
     }
 
+    /**
+     * The cluster profile that the committed bootstrap fixed, if the store holds a bootstrap: the stored one, or the
+     * legacy profile for a store that an earlier build bootstrapped without one.
+     */
+    synchronized java.util.Optional<ClusterProfile> committedProfile() {
+        if (storedProfile != null) {
+            return java.util.Optional.of(storedProfile);
+        }
+        return isBootstrapped() ? java.util.Optional.of(ClusterProfile.LEGACY) : java.util.Optional.empty();
+    }
+
+    private static ClusterProfile readProfile(RocksDB db, ColumnFamilyHandle metadataFamily)
+            throws RocksDBException, IOException {
+        byte[] stored = db.get(metadataFamily, PROFILE_KEY);
+        if (stored == null) {
+            return null;
+        }
+        if (stored.length != 1) {
+            throw new StorageErrors.CheckFailed("Invalid cluster profile marker");
+        }
+        try {
+            return ClusterProfile.decode(stored[0]);
+        } catch (IllegalArgumentException invalid) {
+            throw new StorageErrors.CheckFailed("Invalid cluster profile marker", invalid);
+        }
+    }
+
     /** True once the committed bootstrap is part of the applied state, as in a store restored from a later base. */
     synchronized boolean isBootstrapped() {
         return state.watermark() != UNINITIALIZED_WATERMARK;
@@ -454,9 +487,10 @@ final class RocksPointStore implements AutoCloseable {
 
     private PointResult applyDurably(long term, long index, PointCommand command) throws IOException {
         ensureNext(term, index);
+        pendingProfile = null;
         try (var batch = new WriteBatch()) {
             var application = switch (command) {
-                case PointCommand.Bootstrap bootstrap -> bootstrap(bootstrap);
+                case PointCommand.Bootstrap bootstrap -> bootstrap(batch, bootstrap);
                 case PointCommand.Get get -> {
                     requireBootstrap();
                     byte[] value = db.get(values, get.key().toByteArray());
@@ -541,9 +575,15 @@ final class RocksPointStore implements AutoCloseable {
         return failure;
     }
 
-    private Applied bootstrap(PointCommand.Bootstrap bootstrap) throws IOException {
+    private Applied bootstrap(WriteBatch batch, PointCommand.Bootstrap bootstrap)
+            throws IOException, RocksDBException {
         if (!incarnation.equals(bootstrap.incarnation())) {
             throw new StorageErrors.CheckFailed("Committed bootstrap has a different cluster incarnation");
+        }
+        if (state.watermark() == UNINITIALIZED_WATERMARK && storedProfile == null) {
+            // Only the first bootstrap fixes the profile; a later one keeps it, as it keeps the watermark.
+            batch.put(metadata, PROFILE_KEY, new byte[] {bootstrap.profile().encode()});
+            pendingProfile = bootstrap.profile();
         }
         long watermark = state.watermark() == UNINITIALIZED_WATERMARK
                 ? bootstrap.sampleMillis()
@@ -652,6 +692,10 @@ final class RocksPointStore implements AutoCloseable {
     private void persist(WriteBatch batch, State next) throws RocksDBException {
         db.write(writes, batch);
         state = next;
+        if (pendingProfile != null) {
+            storedProfile = pendingProfile;
+            pendingProfile = null;
+        }
         pendingCheckpointBinding = null;
     }
 

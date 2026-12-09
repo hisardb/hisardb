@@ -154,7 +154,9 @@ final class CheckpointStage {
                     "Checkpoint belongs to a different group, incarnation or voter configuration");
         }
         if (manifest.stateFormat() != RocksPointStore.FORMAT_VERSION
-                || manifest.commandVersion() != PointCommandCodec.VERSION
+                || (manifest.commandVersion() != PointCommandCodec.VERSION
+                        // An earlier build's base: same image layout, no profile key, so both switches count off.
+                        && manifest.commandVersion() != PointCommandCodec.VERSION_WITHOUT_PROFILE)
                 || !CheckpointManifest.BYTEWISE_COMPARATOR.equals(manifest.comparator())) {
             throw new StorageErrors.CheckFailed("Unsupported checkpoint state format, command version or comparator");
         }

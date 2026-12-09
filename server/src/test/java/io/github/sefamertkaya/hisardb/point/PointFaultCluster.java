@@ -144,12 +144,13 @@ final class PointFaultCluster implements AutoCloseable {
 
     static int awaitBootstrap(List<RatisPointNode> nodes, ByteString incarnation, int excluded) throws Exception {
         long until = System.nanoTime() + Duration.ofSeconds(15).toNanos();
-        var bootstrap = new PointCommand.Bootstrap(incarnation, NOW);
         while (System.nanoTime() < until) {
             for (int slot = 0; slot < nodes.size(); slot++) {
                 if (slot == excluded) {
                     continue;
                 }
+                // Each voter proposes its own switches as the cluster profile (ADR 0003 decision 8).
+                var bootstrap = new PointCommand.Bootstrap(incarnation, NOW, nodes.get(slot).clusterProfile());
                 try {
                     assertEquals(PointResult.Ack.OK, nodes.get(slot).submit(bootstrap).get(1, TimeUnit.SECONDS));
                     return slot;

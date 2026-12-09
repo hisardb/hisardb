@@ -44,7 +44,7 @@ final class RatisPointStateMachineTest {
 
             byte[] unsupported = PointCommandCodec.encode(new PointCommand.Get(ByteString.copyFromUtf8("key")))
                     .toByteArray();
-            unsupported[4] = 2;
+            unsupported[4] = 3;
             var badEntry = transaction(machine, 1, 2, ByteString.copyFrom(unsupported));
             assertInstanceOf(IOException.class, assertThrows(CompletionException.class,
                     () -> machine.applyTransaction(badEntry).join()).getCause());
@@ -87,6 +87,51 @@ final class RatisPointStateMachineTest {
             assertEquals(java.util.List.of("Unexpected removal of the fixed voter group"), stops);
             assertEquals(new RatisPointNode.Health(false, true, "Unexpected removal of the fixed voter group"),
                     machine.health());
+        }
+    }
+
+    /** ADR 0003 decision 8: a voter whose switches differ from the committed cluster profile stops. */
+    @Test
+    void aVoterWhoseSwitchesDifferFromTheCommittedProfileFailsStop() throws IOException {
+        var stops = new java.util.ArrayList<String>();
+        var off = new ClusterProfile(false, false);
+        try (var machine = machine("profile-mismatch", stops)) {
+            machine.useProfile(off);
+            genesis(machine);
+            var reference = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
+            assertThrows(CompletionException.class,
+                    () -> machine.applyTransaction(transaction(machine, 1, 1, reference)).join());
+            assertEquals(java.util.List.of(RatisPointStateMachine.profileMismatch(ClusterProfile.REFERENCE, off)),
+                    stops, "the committed bootstrap fixed the other profile");
+            assertTrue(machine.health().stopped());
+        }
+        stops.clear();
+        try (var machine = machine("profile-match", stops)) {
+            machine.useProfile(off);
+            genesis(machine);
+            var matching = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100, off));
+            machine.applyTransaction(transaction(machine, 1, 1, matching)).join();
+            assertEquals(java.util.List.of(), stops);
+            assertEquals(RatisPointNode.Health.SERVING, machine.health());
+            var refused = assertThrows(IllegalArgumentException.class,
+                    () -> machine.checkAdmission(new PointCommand.Bootstrap(INCARNATION, 100)));
+            assertEquals("Bootstrap profile must match this voter's switches", refused.getMessage());
+        }
+    }
+
+    /** ADR 0003 decision 8: a voter without install that the leader purged past stops instead of stalling unseen. */
+    @Test
+    void anInstallNotificationToAVoterWithoutInstallFailsStop() throws IOException {
+        var stops = new java.util.ArrayList<String>();
+        try (var machine = machine("install-off", stops)) {
+            var answer = machine.notifyInstallSnapshotFromLeader(
+                    org.apache.ratis.proto.RaftProtos.RoleInfoProto.getDefaultInstance(),
+                    org.apache.ratis.server.protocol.TermIndex.valueOf(1, 100));
+            assertEquals(java.util.List.of(RatisPointStateMachine.INSTALL_OFF_PURGED), stops);
+            org.junit.jupiter.api.Assertions.assertFalse(answer.isDone(), "Ratis gets no answer; the process ends");
+            machine.notifyInstallSnapshotFromLeader(org.apache.ratis.proto.RaftProtos.RoleInfoProto.getDefaultInstance(),
+                    org.apache.ratis.server.protocol.TermIndex.valueOf(1, 100));
+            assertEquals(1, stops.size(), "a repeated notification does not stop again");
         }
     }
 
@@ -173,7 +218,7 @@ final class RatisPointStateMachineTest {
 
             byte[] unsupported = PointCommandCodec.encode(new PointCommand.Get(ByteString.copyFromUtf8("k")))
                     .toByteArray();
-            unsupported[4] = 2;
+            unsupported[4] = 3;
             var failed = transaction(machine, 1, 3, ByteString.copyFrom(unsupported));
             var stops = new java.util.ArrayList<String>();
             machine.useFailStop((reason, cause) -> stops.add(reason));

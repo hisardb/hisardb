@@ -2,6 +2,7 @@ package io.github.sefamertkaya.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
@@ -21,9 +22,10 @@ class RatisPointNodePropertiesTest {
     }
 
     @Test
-    void withoutInstallThePurgeStaysBoundedByThePeersAndCheckpointsAreTriggered() {
+    void theReferenceProfilePurgesUpToTheBaseAndCheckpointsAreTriggered() {
+        // M1-08: follower install and checkpoint transfer are on by default.
         var properties = derive(p -> {});
-        assertFalse(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(properties));
+        assertTrue(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(properties));
         assertTrue(RaftServerConfigKeys.Snapshot.autoTriggerEnabled(properties));
         assertEquals(RaftServerConfigKeys.Snapshot.AUTO_TRIGGER_THRESHOLD_DEFAULT,
                 RaftServerConfigKeys.Snapshot.autoTriggerThreshold(properties));
@@ -40,11 +42,30 @@ class RatisPointNodePropertiesTest {
     }
 
     @Test
-    void eitherSwitchAloneKeepsThePeerBound() {
+    void eitherSwitchOffKeepsThePeerBound() {
         assertFalse(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(
-                derive(p -> p.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, true))));
+                derive(p -> p.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, false))));
         assertFalse(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(
-                derive(p -> p.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true))));
+                derive(p -> p.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, false))));
+    }
+
+    /** M1-08: the peer interceptor admits InstallSnapshot on every voter, so a tuning cannot turn on chunk mode. */
+    @Test
+    void chunkedSnapshotInstallationCannotBeTuned() {
+        var refused = assertThrows(IllegalArgumentException.class,
+                () -> derive(p -> RaftServerConfigKeys.Log.Appender.setInstallSnapshotEnabled(p, true)));
+        assertEquals("Chunked snapshot installation is not supported", refused.getMessage());
+    }
+
+    /** ADR 0003 decision 10: the image limit is 8 GiB unless configured, and must be a positive number of bytes. */
+    @Test
+    void theImageLimitIsConfigurable() {
+        assertEquals(8L << 30, RatisPointNode.maxImageBytes(derive(p -> {})));
+        assertEquals(1024, RatisPointNode.maxImageBytes(derive(p -> p.setLong(RatisPointNode.MAX_IMAGE_BYTES_KEY, 1024))));
+        for (String invalid : java.util.List.of("0", "-1", "lots")) {
+            var properties = derive(p -> p.set(RatisPointNode.MAX_IMAGE_BYTES_KEY, invalid));
+            assertThrows(IllegalArgumentException.class, () -> RatisPointNode.maxImageBytes(properties), invalid);
+        }
     }
 
     @Test

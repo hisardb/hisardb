@@ -18,7 +18,7 @@ import org.apache.ratis.protocol.RaftPeer;
  * It reports no position until publication is durable.
  */
 final class LocalCheckpoints implements AutoCloseable {
-    /** Logical size limit of one checkpoint. */
+    /** Default logical size limit of one checkpoint image; a node may configure another (ADR 0003, M1-08). */
     static final long MAX_BYTES = 8L << 30;
 
     private volatile RocksPointStore store;
@@ -55,7 +55,12 @@ final class LocalCheckpoints implements AutoCloseable {
 
     static CheckpointPublisher createPublisher(Path root, RaftGroup group, ByteString incarnation,
             CheckpointPublisher.Hook hook) throws IOException {
-        return CheckpointPublisher.create(root, identity(group, incarnation), MAX_BYTES, hook);
+        return createPublisher(root, group, incarnation, hook, MAX_BYTES);
+    }
+
+    static CheckpointPublisher createPublisher(Path root, RaftGroup group, ByteString incarnation,
+            CheckpointPublisher.Hook hook, long maxBytes) throws IOException {
+        return CheckpointPublisher.create(root, identity(group, incarnation), maxBytes, hook);
     }
 
     static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation) throws IOException {
@@ -64,8 +69,13 @@ final class LocalCheckpoints implements AutoCloseable {
 
     static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation,
             CheckpointPublisher.Hook hook) throws IOException {
+        return openPublisher(root, group, incarnation, hook, MAX_BYTES);
+    }
+
+    static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation,
+            CheckpointPublisher.Hook hook, long maxBytes) throws IOException {
         return CheckpointPublisher.open(root, identity(group, incarnation), legacyIdentity(group, incarnation),
-                MAX_BYTES, hook, false);
+                maxBytes, hook, false);
     }
 
     /** The identity a checkpoint must carry: the Raft group, the incarnation and the fixed voter set. */
@@ -111,7 +121,7 @@ final class LocalCheckpoints implements AutoCloseable {
     CheckpointPublisher.Published checkpoint() throws IOException {
         var ticket = publisher.begin();
         String name = "s-" + run + "-" + sequence.incrementAndGet();
-        var stage = CheckpointStage.stage(store, publisher.stagingDirectory(), name, identity, MAX_BYTES);
+        var stage = CheckpointStage.stage(store, publisher.stagingDirectory(), name, identity, publisher.maxBytes());
         try {
             return publisher.publish(ticket, stage.directory());
         } catch (IOException | RuntimeException | Error failure) {

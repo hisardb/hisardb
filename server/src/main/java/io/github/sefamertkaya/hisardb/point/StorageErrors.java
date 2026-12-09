@@ -97,6 +97,21 @@ final class StorageErrors {
         }
     }
 
+    /**
+     * A peer offered a checkpoint above this voter's image limit. Every voter of a group needs the same limit (ADR 0003
+     * decision 10): a retry cannot succeed while the leader's base stays above it.
+     */
+    static final class OverLimit extends IOException implements Classified {
+        OverLimit(String message) {
+            super(message);
+        }
+
+        @Override
+        public Kind kind() {
+            return Kind.VALIDATION;
+        }
+    }
+
     /** A component is closed or fenced. Its cause, if any, was handled when it arose. */
     static final class Inactive extends IOException implements Classified {
         Inactive(String message) {

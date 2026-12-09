@@ -34,6 +34,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile SnapshotInfo published;
     private volatile InstallObserver installObserver;
     private volatile FollowerInstall install;
+    /** This voter's own switches (ADR 0003 decision 8); every voter of the cluster must run the committed ones. */
+    private ClusterProfile profile = ClusterProfile.REFERENCE;
     /** True from adoption until the reload has finished: nothing may apply, checkpoint or serve in between. */
     private volatile boolean installing;
     private volatile TermIndex pendingInstall;
@@ -58,6 +60,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String SPACE_PROBE_FAILED = "Point storage failed while reading its free space";
     static final String CHECKPOINT_UNCERTAIN = "Point checkpoint publication is uncertain";
     static final String RATIS_CLOSED = "Ratis closed the point state machine by itself";
+    static final String INSTALL_OFF_PURGED = "The leader purged past this voter, whose follower install is off";
+    static final String INSTALL_OVER_LIMIT = "The leader offered a checkpoint above this voter's image limit";
     private volatile CheckpointBackoff checkpointBackoff;
     private final java.util.concurrent.atomic.AtomicInteger requestedCheckpoints =
             new java.util.concurrent.atomic.AtomicInteger();
@@ -277,6 +281,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
             if (!incarnation.equals(bootstrap.incarnation())) {
                 throw new IllegalArgumentException("Bootstrap incarnation must match the local group");
             }
+            if (!profile.equals(bootstrap.profile())) {
+                throw new IllegalArgumentException("Bootstrap profile must match this voter's switches");
+            }
         } else {
             ensureReady();
         }
@@ -329,6 +336,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
             retireInstallRecord(entry.getIndex());
             if (command instanceof PointCommand.Bootstrap && result == PointResult.Ack.OK) {
                 bootstrapped = true;
+                if (profileMismatchStops()) {
+                    // Class B (ADR 0008): this voter cannot run the cluster's switches.
+                    return CompletableFuture.failedFuture(failure);
+                }
             }
             return CompletableFuture.completedFuture(new LocalResult(result));
         } catch (IOException | RuntimeException e) {
@@ -479,6 +490,30 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /** Routes the follower installation to the attempt of {@link FollowerInstall}. Without one the node installs nothing. */
+    synchronized ClusterProfile profile() {
+        return profile;
+    }
+
+    /** Sets this voter's own switches. The start compares them with the store's committed profile. */
+    synchronized void useProfile(ClusterProfile profile) {
+        this.profile = java.util.Objects.requireNonNull(profile, "profile");
+    }
+
+    /** The reason a voter refuses or stops when its switches differ from the committed cluster profile. */
+    static String profileMismatch(ClusterProfile committed, ClusterProfile local) {
+        return "The committed cluster profile (" + committed + ") differs from this voter's (" + local + ")";
+    }
+
+    /** Fails stop if the store holds a committed profile that differs from this voter's. Callers hold the monitor. */
+    private boolean profileMismatchStops() {
+        var committed = store.committedProfile().orElse(null);
+        if (committed == null || committed.equals(profile)) {
+            return false;
+        }
+        failStop(profileMismatch(committed, profile), null);
+        return true;
+    }
+
     void useInstall(FollowerInstall install) {
         this.install = install;
     }
@@ -495,8 +530,18 @@ final class RatisPointStateMachine extends BaseStateMachine {
             return observer.notified(role, firstTermIndexInLog);
         }
         var attempt = install;
-        return attempt == null ? super.notifyInstallSnapshotFromLeader(role, firstTermIndexInLog)
-                : attempt.notified(role, firstTermIndexInLog);
+        if (attempt == null) {
+            // The leader purged an entry this voter still needs, and without install it would stall for good: the
+            // switches differ across voters (ADR 0003 decision 8), for example on a voter that never applied the
+            // committed bootstrap. Fail stop so that the mismatch is seen.
+            synchronized (this) {
+                if (!stopped) {
+                    failStop(INSTALL_OFF_PURGED, null);
+                }
+            }
+            return new CompletableFuture<>();
+        }
+        return attempt.notified(role, firstTermIndexInLog);
     }
 
     java.util.Optional<Throwable> installFailure() {
@@ -788,6 +833,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 if (failure != null) {
                     throw failure;
                 }
+                var installed = replacement.committedProfile().orElse(null);
+                if (installed != null && !installed.equals(profile)) {
+                    // ADR 0003 decision 8: the installed base carries the profile that the cluster's bootstrap fixed.
+                    // Stop before adopting it.
+                    failStop(profileMismatch(installed, profile), null);
+                    throw failure;
+                }
                 checkpoints.useStore(replacement);
                 // The base is published on disk already. Expose it before the applied position moves, so a reader that
                 // sees the follower applied up to the base also sees the base (publishedBase reads without this lock).
@@ -831,7 +883,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
             }
             synchronized (this) {
                 // Ratis has moved its log to the base, so the old instance cannot continue.
-                failStop("Reopening from the installed base failed", failure);
+                if (!stopped) {
+                    failStop("Reopening from the installed base failed", failure);
+                }
                 throw this.failure;
             }
         }

@@ -11,14 +11,17 @@ import java.util.Objects;
  * Versioned internal log format. Integers are big-endian. An entry begins with ASCII HSDB,
  * then a version byte and an operation byte.
  *
- * <p>In v1, Bootstrap (0) carries a 16-byte incarnation and an eight-byte clock sample.
+ * <p>In v2, Bootstrap (0) carries a 16-byte incarnation, an eight-byte clock sample and a one-byte cluster profile
+ * (ADR 0003 decision 8). v1 is v2 without the profile byte; a v1 bootstrap decodes with the legacy profile, both
+ * switches off, which is how builds before v2 ran outside tests.
  * Get (1) carries a length-prefixed key. Put (2) and Delete (3) carry a length-prefixed key,
  * 16-byte incarnation, 16-byte mutation ID, and eight-byte clock sample. Put ends with
  * a length-prefixed value. ScanMarker (4) carries a 16-byte scan ID. Lengths are four bytes.
  */
 final class PointCommandCodec {
     private static final int MAGIC = 0x48534442;
-    static final int VERSION = 1;
+    static final int VERSION = 2;
+    static final int VERSION_WITHOUT_PROFILE = 1;
     private static final int BOOTSTRAP = 0;
     private static final int GET = 1;
     private static final int PUT = 2;
@@ -38,6 +41,7 @@ final class PointCommandCodec {
                     output.writeByte(BOOTSTRAP);
                     bootstrap.incarnation().writeTo(output);
                     output.writeLong(bootstrap.sampleMillis());
+                    output.writeByte(bootstrap.profile().encode());
                 }
                 case PointCommand.Get get -> {
                     output.writeByte(GET);
@@ -72,13 +76,14 @@ final class PointCommandCodec {
                 throw new IllegalArgumentException("Invalid point command header");
             }
             int version = input.readUnsignedByte();
-            if (version != VERSION) {
+            if (version != VERSION && version != VERSION_WITHOUT_PROFILE) {
                 throw new IllegalArgumentException("Unsupported point command version " + version);
             }
             int operation = input.readUnsignedByte();
             PointCommand command = switch (operation) {
                 case BOOTSTRAP -> new PointCommand.Bootstrap(readBytes(input, PointCommand.IDENTITY_BYTES),
-                        input.readLong());
+                        input.readLong(), version == VERSION_WITHOUT_PROFILE ? ClusterProfile.LEGACY
+                                : ClusterProfile.decode(input.readUnsignedByte()));
                 case GET -> new PointCommand.Get(readKey(input));
                 case PUT, DELETE -> readMutation(input, operation);
                 case SCAN_MARKER -> new PointCommand.ScanMarker(readBytes(input, PointCommand.IDENTITY_BYTES));

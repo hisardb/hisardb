@@ -177,6 +177,7 @@ final class RatisPointNode implements AutoCloseable {
         boolean recovering = option == StartupOption.RECOVER;
         Path log = directory.resolve("raft");
         var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
+        maxImageBytes(raftProperties);
         // Before anything is written, so that a refused new voter leaves nothing behind.
         StorageSpace.requireVolume(directory, storageReserve(raftProperties), storageHeadroom(raftProperties),
                 !recovering);
@@ -199,7 +200,8 @@ final class RatisPointNode implements AutoCloseable {
             if (recovering) {
                 removeStaleRestores(directory);
                 StoreGenerations.removeLeftovers(directory);
-                publisher = LocalCheckpoints.openPublisher(checkpointRoot, group, incarnation, publisherHook);
+                publisher = LocalCheckpoints.openPublisher(checkpointRoot, group, incarnation, publisherHook,
+                        maxImageBytes(raftProperties));
                 base = publisher.current();
                 // Without a pointer the images may belong to a lost base. The specification allows an empty base
                 // only when the full history from genesis can be replayed, and verify below demands exactly that:
@@ -220,14 +222,15 @@ final class RatisPointNode implements AutoCloseable {
                 storage.requireRestartReserve();
             } else {
                 Files.createDirectory(log);
-                publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation, publisherHook);
+                publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation, publisherHook,
+                        maxImageBytes(raftProperties));
             }
             Path generation = directory.resolve(recovering
                     ? StoreGenerations.REPLAY_PREFIX + UUID.randomUUID() : StoreGenerations.GENESIS);
             if (base.isPresent()) {
                 store = CheckpointRestore.restore(publisher, generation,
                         directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), LocalCheckpoints.identity(group, incarnation),
-                        LocalCheckpoints.MAX_BYTES, beforeWrite);
+                        publisher.maxBytes(), beforeWrite);
                 if (!publisher.current().equals(base)) {
                     throw new StorageErrors.CheckFailed("The published base changed during restart");
                 }
@@ -249,7 +252,15 @@ final class RatisPointNode implements AutoCloseable {
             TermIndex restoredBase = base.map(b -> TermIndex.valueOf(b.term(), b.index())).orElse(null);
             var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
                     checkpoints, restoredBase);
-            boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, false);
+            boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, true);
+            var profile = new ClusterProfile(followerInstall,
+                    raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, true));
+            var committed = store.committedProfile();
+            if (committed.isPresent() && !committed.get().equals(profile)) {
+                // ADR 0003 decision 8: a voter runs the switches that the cluster's first bootstrap fixed.
+                throw new IOException(RatisPointStateMachine.profileMismatch(committed.get(), profile));
+            }
+            machine.useProfile(profile);
             machine.useFailStop(failStop(raftProperties));
             // A prune runs under the publisher monitor: failing stop from another thread adds no lock order edge.
             publisher.onStorageIoError(error -> machine.failStopLater(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED,
@@ -274,7 +285,7 @@ final class RatisPointNode implements AutoCloseable {
                 install.useReserve(storage.reserveBytes());
                 machine.useInstall(install);
             }
-            if (raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, false)) {
+            if (raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, true)) {
                 transfer = new CheckpointTransferService(publisher, LocalCheckpoints.identity(group, incarnation),
                         group.getPeers().stream().map(peer -> peer.getId().toString())
                                 .collect(java.util.stream.Collectors.toSet()), (file, offset) -> {},
@@ -284,7 +295,7 @@ final class RatisPointNode implements AutoCloseable {
             var parameters = new Parameters();
             GrpcConfigKeys.Server.setServicesCustomizer(parameters, (builder, services) -> {
                 var guarded = builder.intercept(
-                        new PeerProtocolOnly(localId, allowPeerMessage, followerInstall, transferService != null));
+                        new PeerProtocolOnly(localId, allowPeerMessage, transferService != null));
                 return transferService == null ? guarded : guarded.addService(transferService.definition());
             });
             started = RaftServer.newBuilder()
@@ -519,6 +530,11 @@ final class RatisPointNode implements AutoCloseable {
     /** Whether this node serves requests and, if not, why. */
     Health health() {
         return stateMachine.health();
+    }
+
+    /** This voter's own switches; its bootstrap proposes them as the cluster profile (ADR 0003 decision 8). */
+    ClusterProfile clusterProfile() {
+        return stateMachine.profile();
     }
 
     /** Serialize the point RPC response with changes to the serving fence. */
@@ -783,12 +799,35 @@ final class RatisPointNode implements AutoCloseable {
         }
     }
 
-    /** Internal switch that serves the published checkpoint to peers (ADR 0003). Off in every profile for now. */
+    /**
+     * The logical size limit of one checkpoint image in bytes (ADR 0003, maintainer decision of December 9, 2026):
+     * 8 GiB unless configured. A store above it publishes no base, and a follower refuses a larger offered image.
+     */
+    static final String MAX_IMAGE_BYTES_KEY = "hisardb.point.checkpoint.max-image-bytes";
+
+    static long maxImageBytes(RaftProperties properties) {
+        long bytes;
+        try {
+            bytes = properties.getLong(MAX_IMAGE_BYTES_KEY, LocalCheckpoints.MAX_BYTES);
+        } catch (NumberFormatException invalid) {
+            throw new IllegalArgumentException(MAX_IMAGE_BYTES_KEY + " must be a number of bytes", invalid);
+        }
+        if (bytes <= 0) {
+            throw new IllegalArgumentException("The checkpoint image limit must be positive");
+        }
+        return bytes;
+    }
+
+    /**
+     * Switch that serves the published checkpoint to peers (ADR 0003). On by default in the reference profile (M1-08);
+     * every voter must run the same value (ADR 0003 decision 8).
+     */
     static final String CHECKPOINT_TRANSFER_KEY = "hisardb.point.checkpoint.transfer";
 
     /**
      * Internal switch, read from the Ratis properties that a test tuning sets. It lets the leader's installation
-     * notification reach the follower and runs the install attempt. Off in every profile for now.
+     * notification reach the follower and runs the install attempt. On by default in the reference profile (M1-08);
+     * every voter must run the same value (ADR 0003 decision 8).
      */
     static final String FOLLOWER_INSTALL_KEY = "hisardb.point.follower.install";
 
@@ -963,6 +1002,11 @@ final class RatisPointNode implements AutoCloseable {
         RaftServerConfigKeys.Snapshot.setTriggerWhenStopEnabled(properties, false);
         RaftServerConfigKeys.Snapshot.setTriggerWhenRemoveEnabled(properties, false);
         tuning.accept(properties);
+        if (RaftServerConfigKeys.Log.Appender.installSnapshotEnabled(properties)) {
+            // The peer interceptor admits InstallSnapshot on every voter (ADR 0003 decision 8), which is safe only while
+            // Ratis refuses chunks: notification mode is not tunable.
+            throw new IllegalArgumentException("Chunked snapshot installation is not supported");
+        }
         if (properties.get(RaftServerConfigKeys.Log.PURGE_UPTO_SNAPSHOT_INDEX_KEY) == null) {
             // Purging past a follower is safe only when the follower can install a checkpoint instead (ADR 0003
             // decision 7, M1-02e7). Without install a lagging follower would stall for good, so the purge stays
@@ -974,8 +1018,8 @@ final class RatisPointNode implements AutoCloseable {
 
     /** Whether this node both installs checkpoints as a follower and serves them as a leader. */
     static boolean purgePastFollowers(RaftProperties properties) {
-        return properties.getBoolean(FOLLOWER_INSTALL_KEY, false)
-                && properties.getBoolean(CHECKPOINT_TRANSFER_KEY, false);
+        return properties.getBoolean(FOLLOWER_INSTALL_KEY, true)
+                && properties.getBoolean(CHECKPOINT_TRANSFER_KEY, true);
     }
 
     private static int loopbackPort(RaftPeer peer) {
@@ -983,7 +1027,11 @@ final class RatisPointNode implements AutoCloseable {
         if (address == null || !address.matches("127\\.0\\.0\\.1:[0-9]{1,5}")
                 || peer.getAdminAddress() != null || peer.getClientAddress() != null
                 || peer.getDataStreamAddress() != null) {
-            throw new IllegalArgumentException("The reference profile requires a numeric loopback peer address only");
+            // ADR 0003 (maintainer decision, December 9, 2026): peer traffic outside loopback requires mutual TLS. This
+            // build has none (an M3 exit criterion), so it refuses to start instead of exposing the Raft and checkpoint
+            // transfer protocols unauthenticated.
+            throw new IllegalArgumentException("Peer communication outside loopback requires mutual TLS, which this"
+                    + " build does not provide; every peer needs a numeric loopback address only (127.0.0.1:port)");
         }
         int port = Integer.parseInt(address.substring(LOOPBACK.length() + 1));
         if (port == 0 || port > 65_535) {
@@ -1041,13 +1089,14 @@ final class RatisPointNode implements AutoCloseable {
         private final Set<String> methods;
 
         private PeerProtocolOnly(RaftPeerId localId, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage,
-                boolean followerInstall, boolean checkpointTransfer) {
+                boolean checkpointTransfer) {
             this.localId = localId;
             this.allowPeerMessage = allowPeerMessage;
             var all = new java.util.HashSet<>(METHODS);
-            if (followerInstall) {
-                all.add(RaftServerProtocolServiceGrpc.getInstallSnapshotMethod().getFullMethodName());
-            }
+            // Also without install: the profile runs Ratis in notification mode, where a chunk request is answered with
+            // a configuration mismatch, and a notification to a voter without install fails stop (ADR 0003 decision 8)
+            // instead of stalling it unseen.
+            all.add(RaftServerProtocolServiceGrpc.getInstallSnapshotMethod().getFullMethodName());
             if (checkpointTransfer) {
                 all.add(CheckpointTransferService.FETCH);
             }

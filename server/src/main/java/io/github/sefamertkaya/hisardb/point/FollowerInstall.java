@@ -221,6 +221,11 @@ final class FollowerInstall implements AutoCloseable {
                 throw error;
             } catch (IOException | RuntimeException failure) {
                 lastFailure = failure;
+                if (failure instanceof StorageErrors.OverLimit) {
+                    // ADR 0003 decision 10: the leader's base exceeds this voter's limit; retrying would stall unseen.
+                    machine.failStop(RatisPointStateMachine.INSTALL_OVER_LIMIT, failure);
+                    return;
+                }
                 if (StorageErrors.isIoError(failure)) {
                     // ADR 0007: an I/O error of the local storage, met while staging, recording or publishing, is not
                     // retried. A failed transfer is: its failure came through gRPC.
@@ -282,7 +287,7 @@ final class FollowerInstall implements AutoCloseable {
         }
         Path stage = publisher.stagingDirectory().resolve("install-" + UUID.randomUUID());
         var staged = CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage,
-                LocalCheckpoints.MAX_BYTES, fetchDeadline, reserveBytes);
+                publisher.maxBytes(), fetchDeadline, reserveBytes);
         var offered = TermIndex.valueOf(staged.manifest().term(), staged.manifest().index());
         try {
             // Restart accepts a base beyond the log only up to the persisted Raft term. Ratis persisted the notifying
@@ -364,7 +369,7 @@ final class FollowerInstall implements AutoCloseable {
                     + " is not the installed position " + expected);
         }
         return CheckpointRestore.restore(publisher, voterRoot.resolve(GENERATION_PREFIX + UUID.randomUUID()),
-                voterRoot.resolve(RESTORE_PREFIX + UUID.randomUUID()), identity, LocalCheckpoints.MAX_BYTES,
+                voterRoot.resolve(RESTORE_PREFIX + UUID.randomUUID()), identity, publisher.maxBytes(),
                 beforeWrite);
     }
 
