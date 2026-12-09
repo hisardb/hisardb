@@ -30,28 +30,46 @@ class PointCommandTest {
     }
 
     @Test
-    void versionOneEntriesPreserveAllCommandFields() {
+    void versionTwoEntriesPreserveAllCommandFields() {
         for (PointCommand command : List.of(new PointCommand.Bootstrap(INCARNATION, SAMPLE),
+                new PointCommand.Bootstrap(INCARNATION, SAMPLE, ClusterProfile.LEGACY),
+                new PointCommand.Bootstrap(INCARNATION, SAMPLE, new ClusterProfile(true, false)),
                 new PointCommand.Get(KEY), new PointCommand.Put(KEY, ByteString.EMPTY, INCARNATION, ID, SAMPLE),
                 new PointCommand.Put(KEY, bytes("ff0080"), INCARNATION, ID, SAMPLE),
                 new PointCommand.Delete(KEY, INCARNATION, ID, SAMPLE))) {
             assertEquals(command, PointCommandCodec.decode(PointCommandCodec.encode(command)));
         }
-        assertEquals(bytes("4853444201010000000200ff"), PointCommandCodec.encode(new PointCommand.Get(KEY)));
+        assertEquals(bytes("4853444202010000000200ff"), PointCommandCodec.encode(new PointCommand.Get(KEY)));
+        assertEquals(bytes("4853444202" + "00" + "00".repeat(16) + "0000017f22e279af" + "03"),
+                PointCommandCodec.encode(new PointCommand.Bootstrap(ByteString.copyFrom(new byte[16]), SAMPLE)),
+                "a bootstrap ends with its profile byte: install 1, transfer 2");
+    }
+
+    @Test
+    void versionOneEntriesStillDecodeAndAVersionOneBootstrapHasTheLegacyProfile() {
+        assertEquals(new PointCommand.Get(KEY), PointCommandCodec.decode(bytes("4853444201010000000200ff")));
+        assertEquals(new PointCommand.Bootstrap(ByteString.copyFrom(new byte[16]), SAMPLE, ClusterProfile.LEGACY),
+                PointCommandCodec.decode(bytes("4853444201" + "00" + "00".repeat(16) + "0000017f22e279af")));
+        assertThrows(IllegalArgumentException.class, () -> PointCommandCodec.decode(
+                bytes("4853444201" + "00" + "00".repeat(16) + "0000017f22e279af" + "03")), "v1 has no profile byte");
+        assertThrows(IllegalArgumentException.class, () -> PointCommandCodec.decode(
+                bytes("4853444202" + "00" + "00".repeat(16) + "0000017f22e279af")), "v2 needs the profile byte");
+        assertThrows(IllegalArgumentException.class, () -> PointCommandCodec.decode(
+                bytes("4853444202" + "00" + "00".repeat(16) + "0000017f22e279af" + "04")), "unknown profile bits");
     }
 
     @Test
     void scanMarkerEntriesCarryExactlyTheirScanId() {
         var marker = new PointCommand.ScanMarker(bytes("000102030405060708090a0b0c0d0e0f"));
-        assertEquals(bytes("4853444201" + "04" + "000102030405060708090a0b0c0d0e0f"),
+        assertEquals(bytes("4853444202" + "04" + "000102030405060708090a0b0c0d0e0f"),
                 PointCommandCodec.encode(marker));
         assertEquals(marker, PointCommandCodec.decode(PointCommandCodec.encode(marker)));
         assertThrows(IllegalArgumentException.class,
-                () -> PointCommandCodec.decode(bytes("4853444201" + "04" + "000102030405060708090a0b0c0d0e")));
+                () -> PointCommandCodec.decode(bytes("4853444202" + "04" + "000102030405060708090a0b0c0d0e")));
         assertThrows(IllegalArgumentException.class,
-                () -> PointCommandCodec.decode(bytes("4853444201" + "04" + "000102030405060708090a0b0c0d0e0f00")));
+                () -> PointCommandCodec.decode(bytes("4853444202" + "04" + "000102030405060708090a0b0c0d0e0f00")));
         assertThrows(IllegalArgumentException.class,
-                () -> PointCommandCodec.decode(bytes("4853444201" + "05" + "000102030405060708090a0b0c0d0e0f")),
+                () -> PointCommandCodec.decode(bytes("4853444202" + "05" + "000102030405060708090a0b0c0d0e0f")),
                 "the next operation tag is unknown");
         assertThrows(IllegalArgumentException.class, () -> new PointCommand.ScanMarker(bytes("00")));
         assertThrows(IllegalArgumentException.class, () -> new PointCommand.ScanMarker(null));
@@ -60,7 +78,7 @@ class PointCommandTest {
     @Test
     void codecRejectsUnknownAndMalformedEntries() {
         assertThrows(IllegalArgumentException.class,
-                () -> PointCommandCodec.decode(bytes("4853444202010000000200ff")));
+                () -> PointCommandCodec.decode(bytes("4853444203010000000200ff")));
         assertThrows(IllegalArgumentException.class,
                 () -> PointCommandCodec.decode(bytes("4853444201ff")));
         assertThrows(IllegalArgumentException.class,

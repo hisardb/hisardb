@@ -1,6 +1,7 @@
 package io.github.sefamertkaya.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -40,8 +41,9 @@ class PointLaggingFollowerIT {
 
     @Test
     @Timeout(300)
-    void withTheRatisDefaultPurgeBoundTheLeaderKeepsWhatTheLaggingFollowerNeeds() throws Exception {
-        try (var cluster = start(PointLaggingFollowerIT::smallSegments)) {
+    void withInstallOffTheRatisDefaultPurgeBoundKeepsWhatTheLaggingFollowerNeeds() throws Exception {
+        // Install is on by default since M1-08; this case keeps the profile without it.
+        try (var cluster = start(PointLaggingFollowerIT::smallSegmentsWithoutInstall)) {
             int leader = cluster.awaitLeader();
             int lagging = (leader + 1) % PointFaultCluster.VOTERS;
             int other = (leader + 2) % PointFaultCluster.VOTERS;
@@ -73,7 +75,7 @@ class PointLaggingFollowerIT {
 
     @Test
     @Timeout(300)
-    void withPurgeUpToTheSnapshotTheLeaderPurgesPastTheLaggingFollower() throws Exception {
+    void withPurgeUpToTheSnapshotAndInstallOffTheFollowerPurgedPastFailsStop() throws Exception {
         try (var cluster = start(PointLaggingFollowerIT::purgingUpToTheSnapshot)) {
             int leader = cluster.awaitLeader();
             int lagging = (leader + 1) % PointFaultCluster.VOTERS;
@@ -94,17 +96,20 @@ class PointLaggingFollowerIT {
             long committed = cluster.nodes().get(leader).logProgress().committed();
             long previousApplied = follower.logProgress().applied();
             long until = System.nanoTime() + Duration.ofSeconds(20).toNanos();
-            boolean caughtUp = false;
-            while (System.nanoTime() < until && !caughtUp) {
+            while (System.nanoTime() < until && !follower.health().stopped()) {
                 var progress = follower.logProgress();
                 assertTrue(progress.applied() >= previousApplied, "applied never decreases");
                 assertTrue(progress.applied() <= progress.flushed(), "applied never passes the local flush");
                 previousApplied = progress.applied();
-                caughtUp = progress.applied() >= committed;
                 Thread.sleep(50);
             }
+            // Before M1-08 the follower stalled here unseen; now the install notification stops it (ADR 0003
+            // decision 8).
+            assertEquals(new RatisPointNode.Health(false, true, RatisPointStateMachine.INSTALL_OFF_PURGED),
+                    follower.health());
+            assertTrue(follower.logProgress().applied() < committed, "the follower applied no gap");
             System.out.printf("Lagging follower after the purge: flushed at isolation %d, leader committed %d, "
-                    + "follower applied %d, caught up %s%n", followerFlushed, committed, previousApplied, caughtUp);
+                    + "follower applied %d, stopped%n", followerFlushed, committed, follower.logProgress().applied());
         }
     }
 
@@ -151,6 +156,44 @@ class PointLaggingFollowerIT {
         }
     }
 
+    /**
+     * M1-08 (ADR 0003 decision 10): a follower whose image limit is below the leader's base cannot install it. It
+     * fails stop instead of retrying unseen. The follower is cut off from the start, so the leader is another voter.
+     */
+    @Test
+    @Timeout(300)
+    void aFollowerWhoseImageLimitIsBelowTheOfferedBaseFailsStop() throws Exception {
+        var starts = new AtomicInteger();
+        isolated.set(0);
+        try (var cluster = start(properties -> {
+            smallSegments(properties);
+            RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
+            if (starts.getAndIncrement() == 0) {
+                properties.setLong(RatisPointNode.MAX_IMAGE_BYTES_KEY, 1024);
+            }
+        })) {
+            int leader = cluster.awaitLeaderExcluding(0);
+            int other = leader == 1 ? 2 : 1;
+            write(cluster, leader, 1, 300);
+            var leaderNode = cluster.nodes().get(leader);
+            awaitApplied(cluster.nodes().get(other), leaderNode.logProgress().committed());
+            leaderNode.takeCheckpoint(30).orElseThrow();
+            cluster.nodes().get(other).takeCheckpoint(30).orElseThrow();
+            await(() -> lowestSegmentStart(cluster.voterRoot(leader)) > 1, "the leader purges past the cut-off voter");
+            assertTrue(leaderNode.publishedBase().isPresent());
+
+            isolated.set(-1);
+            var follower = cluster.nodes().get(0);
+            long until = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            while (!follower.health().stopped() && System.nanoTime() < until) {
+                Thread.sleep(50);
+            }
+            assertEquals(new RatisPointNode.Health(false, true, RatisPointStateMachine.INSTALL_OVER_LIMIT),
+                    follower.health());
+            assertFalse(cluster.nodes().get(leader).health().stopped());
+        }
+    }
+
     private PointFaultCluster start(Consumer<RaftProperties> tuning) throws IOException {
         var hooks = List.<RocksPointStore.BeforeWrite>of((t, i, c) -> {}, (t, i, c) -> {}, (t, i, c) -> {});
         return PointFaultCluster.start(directory, hooks, (sender, receiver) -> {
@@ -170,6 +213,16 @@ class PointLaggingFollowerIT {
         RaftServerConfigKeys.Log.setPreallocatedSize(properties, SizeInBytes.valueOf("4KB"));
     }
 
+    private static void withoutInstall(RaftProperties properties) {
+        properties.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, false);
+        properties.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, false);
+    }
+
+    private static void smallSegmentsWithoutInstall(RaftProperties properties) {
+        smallSegments(properties);
+        withoutInstall(properties);
+    }
+
     private static final long TRIGGER_THRESHOLD = 300;
 
     /** Small segments, both install switches and a low checkpoint trigger; the purge settings stay derived. */
@@ -183,6 +236,7 @@ class PointLaggingFollowerIT {
 
     private static void purgingUpToTheSnapshot(RaftProperties properties) {
         smallSegments(properties);
+        withoutInstall(properties);
         RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
         RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, true);
     }

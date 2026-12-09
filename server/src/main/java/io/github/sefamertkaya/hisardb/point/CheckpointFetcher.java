@@ -171,7 +171,8 @@ final class CheckpointFetcher {
             throw new StorageErrors.TransferFailed("The offered checkpoint is older than requested");
         }
         if (manifest.totalBytes() > maxBytes) {
-            throw new StorageErrors.TransferFailed("The offered checkpoint exceeds the size limit");
+            throw new StorageErrors.OverLimit("The offered checkpoint exceeds the size limit: " + manifest.totalBytes()
+                    + " bytes above " + maxBytes);
         }
         Path parent = stage.toAbsolutePath().getParent();
         if (Files.getFileStore(parent).getUsableSpace() - manifest.totalBytes() < freeAfter) {

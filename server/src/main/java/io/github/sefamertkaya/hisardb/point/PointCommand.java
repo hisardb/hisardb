@@ -14,10 +14,17 @@ sealed interface PointCommand {
     int IDENTITY_BYTES = 16;
     long MAX_TIMESTAMP_MILLIS = (1L << 48) - 1;
 
-    record Bootstrap(ByteString incarnation, long sampleMillis) implements PointCommand {
+    /** The first committed bootstrap also fixes the cluster profile (ADR 0003 decision 8). */
+    record Bootstrap(ByteString incarnation, long sampleMillis, ClusterProfile profile) implements PointCommand {
         public Bootstrap {
             validateIncarnation(incarnation);
             validateSample(sampleMillis);
+            java.util.Objects.requireNonNull(profile, "profile");
+        }
+
+        /** A bootstrap for the reference profile. */
+        Bootstrap(ByteString incarnation, long sampleMillis) {
+            this(incarnation, sampleMillis, ClusterProfile.REFERENCE);
         }
     }
 

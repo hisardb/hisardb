@@ -130,6 +130,8 @@ class CheckpointRestoreTest {
         Path generation = temp.resolve("restored");
         var restored = track(CheckpointRestore.restore(publisher, generation, IDENTITY, LIMIT,
                 (term, index, command) -> {}));
+        assertEquals(java.util.Optional.of(ClusterProfile.REFERENCE), restored.committedProfile(),
+                "the base carries the profile of the committed bootstrap");
         for (Entry entry : script) {
             if (entry.index() > BASE) {
                 assertEquals(referenceResults.get((int) entry.index()), applyTo(restored, entry),

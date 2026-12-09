@@ -553,7 +553,8 @@ final class PointVoterProcess implements AutoCloseable {
                             && bootstrap.join() == PointResult.Ack.OK) {
                         bootstrapped = true;
                     } else {
-                        bootstrap = node.submit(new PointCommand.Bootstrap(incarnation, PointFaultCluster.NOW));
+                        bootstrap = node.submit(new PointCommand.Bootstrap(incarnation, PointFaultCluster.NOW,
+                                node.clusterProfile()));
                     }
                 }
                 Position reached = gate.reached.get();

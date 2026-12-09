@@ -181,6 +181,10 @@ class CheckpointStageTest {
             rewrite(stage, new CheckpointManifest(good.identity(), good.stateFormat(), good.commandVersion() + 1,
                     good.comparator(), good.term(), good.index(), good.files()));
             assertRejected(stage, "Unsupported");
+            // M1-08: an earlier build's base (command version 1) has the same layout and is still accepted.
+            rewrite(stage, new CheckpointManifest(good.identity(), good.stateFormat(),
+                    PointCommandCodec.VERSION_WITHOUT_PROFILE, good.comparator(), good.term(), good.index(), good.files()));
+            verifyAs(stage, good.identity());
             rewrite(stage, new CheckpointManifest(good.identity(), good.stateFormat(), good.commandVersion(),
                     "reverse-bytewise", good.term(), good.index(), good.files()));
             assertRejected(stage, "Unsupported");

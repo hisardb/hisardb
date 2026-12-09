@@ -145,6 +145,11 @@ final class CheckpointPublisher implements AutoCloseable {
     private final Identity identity;
     private final Identity legacyIdentity;
     private final long maxBytes;
+
+    /** The logical size limit of one image this publisher stages, publishes or adopts. */
+    long maxBytes() {
+        return maxBytes;
+    }
     private final Hook hook;
     private final Object fileIdentity;
     private final FileChannel lockChannel;
