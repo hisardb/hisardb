@@ -158,7 +158,12 @@ class PointScanRpcIT {
                 long committed = node.logProgress().committed();
                 assertEquals(ScanResponse.getDefaultInstance(), scan(stub, start(hex("40"), hex("40"), 3)),
                         "equal bounds answer an empty final page");
-                assertEquals(committed, node.logProgress().committed(), "without consensus");
+                // No command was committed for it. Ratis may still append its own entry meanwhile, such as the
+                // configuration entry of a re-election on a slow runner (CI runs 48312844465 and 48347763142).
+                for (long index = committed + 1; index <= node.logProgress().committed(); index++) {
+                    var command = node.commandAt(index);
+                    assertTrue(command.isEmpty(), "without consensus: entry " + index + " is " + command);
+                }
 
                 // Input and token errors.
                 assertReason(Status.Code.INVALID_ARGUMENT, null, () -> scan(stub, ScanRequest.getDefaultInstance()));
