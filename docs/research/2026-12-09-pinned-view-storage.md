@@ -41,13 +41,15 @@ ADR 0006 decision 9 lists what `R` covers. With the settings the node uses, whic
 
 The total is about 800 MiB. The worst case of a deeper compaction is larger and grows with the store: a compaction between deeper levels rewrites part of the next level. `H` must cover what is written while the leader's sample is up to one second old, and the skew between voters. The skew comes from checkpoints at different indexes and from compactions at different times, so it is of the same order as the compaction item.
 
-## Proposal
+## Decision
 
-- Set the defaults to `R` = 1 GiB and `H` = 1 GiB. With them, a voter volume needs about 2 GiB beyond its data to stay at Normal.
-- Keep both configurable. Document that `H` should also cover about one second of the expected write rate.
-- Bound the pin cost by time, not bytes: keep the 30-second lease without renewal, and the 64 pins per process. The levels bound the bytes.
+The maintainer approved on December 9, 2026:
 
-These are not measured on Linux, nor at a realistic write rate. The compaction items are the RocksDB defaults' worst cases, not observations.
+- `R` = 1 GiB and `H` = 1 GiB by default, both configurable. A voter volume needs about 2 GiB beyond its data to stay at Normal. `H` should also cover about one second of the expected write rate.
+- A start refuses with an explicit error when the volume cannot hold `R + H` (implemented in M1-03e2, see the [storage space levels](../features/point-reference.md#storage-space-levels)).
+- The pin cost is bounded by time, not bytes: the 30-second lease without renewal and the 64 pins per process stay. At the maintainer's request, M1-03e3 keeps a view only 10 seconds after its terminal page, which also shortens what a finished scan retains. The levels bound the bytes.
+
+The sizes are not measured on Linux, nor at a realistic write rate. The compaction items are the RocksDB defaults' worst cases, not observations.
 
 ## Limits
 

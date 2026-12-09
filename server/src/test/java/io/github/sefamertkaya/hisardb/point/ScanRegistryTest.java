@@ -345,6 +345,54 @@ class ScanRegistryTest {
         assertEquals(0, store.pins().pinned());
     }
 
+    /**
+     * M1-03e3: a view whose terminal page was read holds its pin only for the terminal hold, never past its lease,
+     * and gives way first, the oldest hold first, to a new scan that finds every pin in use. A view still being read
+     * never gives way.
+     */
+    @Test
+    void aFinishedViewHoldsBrieflyAndGivesWayToANewScan() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var registry = registry(3);
+            long index = 2;
+            var reading = registry.reserve(ALL, TERM, store.generation());
+            store.apply(TERM, index++, new PointCommand.ScanMarker(reading), capture(registry, store, true));
+            var older = registry.reserve(ALL, TERM, store.generation());
+            store.apply(TERM, index++, new PointCommand.ScanMarker(older), capture(registry, store, true));
+            var newer = registry.reserve(ALL, TERM, store.generation());
+            store.apply(TERM, index++, new PointCommand.ScanMarker(newer), capture(registry, store, true));
+            registry.finish(older);
+            now.addAndGet(1);
+            registry.finish(newer);
+            registry.finish(older);
+            assertEquals(3, store.liveSnapshots());
+
+            var first = registry.reserve(ALL, TERM, store.generation());
+            assertTrue(registry.captured(older).isEmpty(), "the oldest hold gave way");
+            assertTrue(registry.captured(newer).isPresent());
+            var second = registry.reserve(ALL, TERM, store.generation());
+            assertTrue(registry.captured(newer).isEmpty(), "then the next one");
+            assertTrue(registry.captured(reading).isPresent(), "a view still being read never gives way");
+            assertThrows(ScanRegistry.CapacityExhausted.class, () -> registry.reserve(ALL, TERM, store.generation()));
+            assertEquals(1, store.liveSnapshots(), "the evicted views released their snapshots");
+            registry.release(first);
+            registry.release(second);
+
+            // The hold never extends a lease that ends sooner.
+            now.addAndGet(ScanRegistry.LEASE.toNanos() - ScanRegistry.TERMINAL_HOLD.toNanos());
+            registry.finish(reading);
+            now.addAndGet(ScanRegistry.TERMINAL_HOLD.toNanos() - 1);
+            assertTrue(registry.captured(reading).isEmpty(), "the lease ended before the hold");
+            // A reservation that was never captured has nothing to replay and is not finished.
+            var reserved = registry.reserve(ALL, TERM, store.generation());
+            registry.finish(reserved);
+            assertEquals(1, registry.size());
+            now.addAndGet(ScanRegistry.TERMINAL_HOLD.toNanos());
+            assertEquals(1, registry.size(), "an uncaptured reservation keeps its lease");
+            assertEquals(0, store.liveSnapshots());
+        }
+    }
+
     private static void assertNothingPinned(RocksPointStore store, ScanRegistry registry, ByteString scanId,
             String path) throws IOException {
         assertEquals(0, store.liveSnapshots(), "no snapshot " + path);

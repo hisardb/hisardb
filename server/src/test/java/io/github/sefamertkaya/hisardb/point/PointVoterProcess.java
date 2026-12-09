@@ -40,6 +40,9 @@ import org.apache.ratis.util.ProtoUtils;
 final class PointVoterProcess implements AutoCloseable {
     enum Cut { NONE, BEFORE_COMMIT, BEFORE_BATCH, BEFORE_REPLY }
 
+    /** The reserve and the headroom of every voter process: the provisional sizes before M1-03e2. */
+    static final long TEST_VOLUME_RESERVE_BYTES = 64L << 20;
+
     /**
      * Extra behavior of a child voter. {@code publisherCut} holds the checkpoint publication at that cut point once
      * the parent arms it. {@code purging} shrinks log segments and purges as soon as a base is published.
@@ -410,6 +413,10 @@ final class PointVoterProcess implements AutoCloseable {
             java.util.function.BiPredicate<RaftPeerId, RaftPeerId> allowed = (sender, receiver) ->
                     !Files.exists(control.resolve("isolate")) && !Files.exists(control.resolve(senderFile(sender)));
             java.util.function.Consumer<RaftProperties> extra = properties -> {
+                // The disk fault devices hold 256 to 1,024 MiB, less than the production R + H of 2 GiB. A test that
+                // studies the levels sets its own sizes below.
+                properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, TEST_VOLUME_RESERVE_BYTES);
+                properties.setLong(RatisPointNode.STORAGE_HEADROOM_KEY, TEST_VOLUME_RESERVE_BYTES);
                 if (!args[11].equals("-")) {
                     for (String entry : args[11].split(",")) {
                         int split = entry.indexOf('=');

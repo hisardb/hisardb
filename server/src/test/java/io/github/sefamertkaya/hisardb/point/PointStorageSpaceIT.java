@@ -118,9 +118,13 @@ class PointStorageSpaceIT {
                     PointFaultCluster.uuidV7(PointFaultCluster.NOW, 1), PointFaultCluster.NOW)).get(10, TimeUnit.SECONDS));
         }
         RocksPointStore.BeforeWrite noGate = (term, index, command) -> {};
+        // A reserve of the whole volume passes the volume check but not the preflight: some of it is always used.
+        long total = java.nio.file.Files.getFileStore(voter).getTotalSpace();
         var refused = assertThrows(IOException.class, () -> RatisPointNode.recover(voter, local.getId(), group,
-                incarnation, noGate, (s, r) -> true,
-                properties -> properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, PLENTY)));
+                incarnation, noGate, (s, r) -> true, properties -> {
+                    properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, total);
+                    properties.setLong(RatisPointNode.STORAGE_HEADROOM_KEY, 0);
+                }));
         assertTrue(refused.getMessage().contains("Storage space below the restart reserve"), refused::toString);
         assertEquals(List.of(), StoreGenerations.list(voter), "the refused restart built no generation");
         assertTrue(WitnessLedger.read(voter, incarnation).isPresent(), "the ledger holds the retired witnesses");
@@ -139,6 +143,56 @@ class PointStorageSpaceIT {
                 }
             }
         }
+    }
+
+    /**
+     * The defaults of M1-03e2 and the start check on the voter's real volume: a volume smaller than {@code R + H}
+     * refuses every start, a new voter also needs {@code R + H} free, and a restart still needs only {@code R}, so a
+     * voter at Low can rejoin.
+     */
+    @Test
+    @Timeout(60)
+    void aVolumeThatCannotHoldTheReserveAndHeadroomRefusesTheStart() throws Exception {
+        assertEquals(1L << 30, R, "the default reserve");
+        assertEquals(1L << 30, H, "the default headroom");
+        var local = PointFaultCluster.newPeers().getFirst();
+        var group = RaftGroup.valueOf(RaftGroupId.randomId(), local);
+        var incarnation = PointFaultCluster.newIncarnation();
+        Path voter = directory.resolve("voter");
+        long total = java.nio.file.Files.getFileStore(directory).getTotalSpace();
+        RocksPointStore.BeforeWrite noGate = (term, index, command) -> {};
+
+        var tooSmall = assertThrows(StorageSpace.VolumeTooSmall.class, () -> RatisPointNode.start(voter,
+                local.getId(), group, incarnation, index -> {}, noGate, (s, r) -> true, sizes(total, 1)));
+        assertTrue(tooSmall.getMessage().contains("bytes in all")
+                && tooSmall.getMessage().contains(RatisPointNode.STORAGE_RESERVE_KEY)
+                && tooSmall.getMessage().contains(RatisPointNode.STORAGE_HEADROOM_KEY), tooSmall::getMessage);
+        assertFalse(java.nio.file.Files.exists(voter), "a refused new voter writes nothing");
+        // R + H equals the volume, but some of it is always used: a new voter cannot be at Normal.
+        var notFree = assertThrows(StorageSpace.VolumeTooSmall.class, () -> RatisPointNode.start(voter,
+                local.getId(), group, incarnation, index -> {}, noGate, (s, r) -> true, sizes(0, total)));
+        assertTrue(notFree.getMessage().contains("A new voter needs free space"), notFree::getMessage);
+        assertFalse(java.nio.file.Files.exists(voter), "a refused new voter writes nothing");
+
+        try (var node = RatisPointNode.start(voter, local.getId(), group, incarnation)) {
+            PointFaultCluster.awaitBootstrap(List.of(node), incarnation, -1);
+        }
+        var restart = assertThrows(StorageSpace.VolumeTooSmall.class, () -> RatisPointNode.recover(voter,
+                local.getId(), group, incarnation, noGate, (s, r) -> true, sizes(total, 1)));
+        assertTrue(restart.getMessage().contains("bytes in all"), restart::getMessage);
+        assertEquals(1, StoreGenerations.list(voter).size(), "the refused restart retired nothing");
+        try (var node = RatisPointNode.recover(voter, local.getId(), group, incarnation, noGate, (s, r) -> true,
+                sizes(1L << 20, total - (1L << 20)))) {
+            await(() -> node.storage().level() == StorageSpace.Level.LOW, "a voter at Low restarted");
+        }
+    }
+
+    private static java.util.function.Consumer<org.apache.ratis.conf.RaftProperties> sizes(long reserve,
+            long headroom) {
+        return properties -> {
+            properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, reserve);
+            properties.setLong(RatisPointNode.STORAGE_HEADROOM_KEY, headroom);
+        };
     }
 
     private static void level(RatisPointNode node, long usable, StorageSpace.Level expected) {

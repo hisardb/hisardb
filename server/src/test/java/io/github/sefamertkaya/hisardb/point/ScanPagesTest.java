@@ -233,6 +233,15 @@ class ScanPagesTest {
             put(store, hex("03"), hex("cc"));
             assertEquals(last, pages.next(pages.resolve(first.continuation())), "the replay returns the same page");
             assertEquals(1, store.liveSnapshots());
+
+            // The view stays only for the terminal hold, counted from the first terminal read: a replay does not
+            // extend it.
+            now.addAndGet(ScanRegistry.TERMINAL_HOLD.toNanos() - 1);
+            assertEquals(last, pages.next(pages.resolve(first.continuation())), "a replay within the hold");
+            now.addAndGet(1);
+            assertThrows(RatisPointNode.ScanRestartRequired.class, () -> pages.resolve(first.continuation()));
+            assertEquals(0, registry.size(), "the hold ended long before the lease");
+            assertEquals(0, store.liveSnapshots());
         }
     }
 

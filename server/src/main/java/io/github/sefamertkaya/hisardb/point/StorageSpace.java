@@ -22,12 +22,13 @@ import java.util.function.LongSupplier;
  */
 final class StorageSpace implements AutoCloseable {
     /**
-     * Provisional defaults until M1-03e measures what a restart, a checkpoint stage, segment preallocation and the
-     * skew between voters need. They suit test volumes, not production ones.
+     * The defaults of M1-03e2 (docs/research/2026-12-09-pinned-view-storage.md). With the RocksDB and Ratis defaults the
+     * node uses, the space taken between two samples without notice (WAL preallocation, memtable flushes, an L0 to L1
+     * compaction, a log segment) adds up to about 800 MiB. They are derived from those settings, not measured on Linux.
      */
-    static final long DEFAULT_RESERVE_BYTES = 64L << 20;
+    static final long DEFAULT_RESERVE_BYTES = 1L << 30;
 
-    static final long DEFAULT_HEADROOM_BYTES = 64L << 20;
+    static final long DEFAULT_HEADROOM_BYTES = 1L << 30;
     static final Duration DEFAULT_SAMPLE_INTERVAL = Duration.ofSeconds(1);
 
     /** How long the node waits between two checkpoints it asks for because space is low. */
@@ -170,6 +171,43 @@ final class StorageSpace implements AutoCloseable {
         if (bytes < reserveBytes) {
             throw new IOException("Storage space below the restart reserve: " + bytes + " usable bytes, reserve "
                     + reserveBytes);
+        }
+    }
+
+    /** The voter's volume cannot hold the reserve plus the headroom: the node refuses to start. */
+    static final class VolumeTooSmall extends IOException {
+        VolumeTooSmall(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * Refuses a voter whose volume could never reach Normal: one whose total size is below {@code R + H}, and a new
+     * voter whose usable space is below {@code R + H}. A restarting voter needs only {@code R} usable bytes (decision 7,
+     * {@link #requireRestartReserve()}), so that a voter at Low can rejoin and let checkpoints and purges free space.
+     */
+    static void requireVolume(Path directory, long reserveBytes, long headroomBytes, boolean creating)
+            throws IOException {
+        Path existing = directory.toAbsolutePath();
+        while (!Files.exists(existing) && existing.getParent() != null) {
+            existing = existing.getParent();
+        }
+        var store = Files.getFileStore(existing);
+        requireVolume(store.getTotalSpace(), store.getUsableSpace(), reserveBytes, headroomBytes, creating);
+    }
+
+    static void requireVolume(long totalBytes, long usableBytes, long reserveBytes, long headroomBytes,
+            boolean creating) throws VolumeTooSmall {
+        long needed = reserveBytes + headroomBytes;
+        String limits = " the storage reserve " + reserveBytes + " (" + RatisPointNode.STORAGE_RESERVE_KEY
+                + ") plus the headroom " + headroomBytes + " (" + RatisPointNode.STORAGE_HEADROOM_KEY + ") = " + needed
+                + " bytes. Give the voter a larger volume or configure a smaller reserve and headroom.";
+        if (totalBytes < needed) {
+            throw new VolumeTooSmall("The voter volume holds " + totalBytes + " bytes in all, less than" + limits);
+        }
+        if (creating && usableBytes < needed) {
+            throw new VolumeTooSmall("A new voter needs free space for" + limits + " The volume has only "
+                    + usableBytes + " usable bytes.");
         }
     }
 

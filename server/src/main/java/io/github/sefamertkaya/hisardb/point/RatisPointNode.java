@@ -81,6 +81,7 @@ final class RatisPointNode implements AutoCloseable {
     private final ScanRegistry scans;
     private volatile ScanPages pages;
     private volatile boolean scanRpc;
+    private volatile int scanPageLimit = DEFAULT_SCAN_PAGE_LIMIT;
     private volatile long submissionTimeoutMillis = SUBMISSION_TIMEOUT_MILLIS;
     private boolean closed;
 
@@ -174,6 +175,11 @@ final class RatisPointNode implements AutoCloseable {
             }
         }
         boolean recovering = option == StartupOption.RECOVER;
+        Path log = directory.resolve("raft");
+        var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
+        // Before anything is written, so that a refused new voter leaves nothing behind.
+        StorageSpace.requireVolume(directory, storageReserve(raftProperties), storageHeadroom(raftProperties),
+                !recovering);
         VoterGenesis owner = recovering ? VoterGenesis.open(directory, localId, group, incarnation)
                 : VoterGenesis.create(directory, localId, group, incarnation);
         RaftServer started = null;
@@ -184,8 +190,6 @@ final class RatisPointNode implements AutoCloseable {
         ScanRegistry scans = null;
         StorageSpace storage = null;
         try {
-            Path log = directory.resolve("raft");
-            var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
             storage = storageSpace(raftProperties, directory);
             Duration sampleInterval = storageSampleInterval(raftProperties);
             Path checkpointRoot = directory.resolve("checkpoints");
@@ -247,7 +251,8 @@ final class RatisPointNode implements AutoCloseable {
             machine.useFailStop(failStop(raftProperties));
             machine.useCheckpointBackoff(checkpointBackoff(raftProperties));
             long submissionTimeout = submissionTimeout(raftProperties);
-            scans = new ScanRegistry(System::nanoTime, ScanRegistry.MAX_PINS, scanLease(raftProperties));
+            scans = new ScanRegistry(System::nanoTime, ScanRegistry.MAX_PINS, scanLease(raftProperties),
+                    scanTerminalHold(raftProperties));
             machine.useScans(scans);
             var record = recovering ? InstallRecord.read(directory) : List.<PointRecoveryWitness.Position>of();
             for (var position : record) {
@@ -304,6 +309,7 @@ final class RatisPointNode implements AutoCloseable {
             storage.start(sampleInterval, localId.toString());
             node.transferService = transfer;
             node.scanRpc = raftProperties.getBoolean(SCAN_RPC_KEY, false);
+            node.scanPageLimit = scanPageLimit(raftProperties);
             node.submissionTimeoutMillis = submissionTimeout;
             return node;
         } catch (IOException | RuntimeException | Error failure) {
@@ -503,6 +509,14 @@ final class RatisPointNode implements AutoCloseable {
      * anyway.
      */
     CompletableFuture<ScanRegistry.Captured> openScan(ScanQuery query) {
+        return openScan(query, () -> {});
+    }
+
+    /**
+     * Like {@link #openScan(ScanQuery)}; {@code settled} runs once when the marker's submission has ended, or at once
+     * if nothing was submitted. A cancelled acquisition completes before that, while its marker is still proposed.
+     */
+    CompletableFuture<ScanRegistry.Captured> openScan(ScanQuery query, Runnable settled) {
         ByteString scanId;
         long term;
         try {
@@ -514,6 +528,7 @@ final class RatisPointNode implements AutoCloseable {
             }
             scanId = scans.reserve(query, term, stateMachine.storeGeneration());
         } catch (IOException | RuntimeException failure) {
+            settled.run();
             return CompletableFuture.failedFuture(failure);
         }
         var result = new CompletableFuture<ScanRegistry.Captured>();
@@ -524,28 +539,36 @@ final class RatisPointNode implements AutoCloseable {
             }
         });
         submit(new PointCommand.ScanMarker(scanId)).whenComplete((applied, failure) -> {
-            if (failure != null) {
-                result.completeExceptionally(failure instanceof CompletionException c && c.getCause() != null
-                        ? c.getCause() : failure);
-                return;
-            }
             try {
-                beforeScanDelivery.run();
-                var view = scans.captured(scanId).orElseThrow(() -> new ScanRestartRequired(
-                        "The scan marker applied without capturing a view on this leader"));
-                var info = server.getDivision(groupId).getInfo();
-                if (!view.generation().equals(stateMachine.storeGeneration()) || !info.isLeader()
-                        || info.getCurrentTerm() != view.term()) {
-                    throw new ScanRestartRequired("The term or store generation changed during the scan acquisition");
-                }
-                if (!result.complete(view)) {
-                    scans.release(scanId);
-                }
-            } catch (IOException | RuntimeException rejected) {
-                result.completeExceptionally(rejected);
+                acquired(scanId, result, failure);
+            } finally {
+                settled.run();
             }
         });
         return result;
+    }
+
+    private void acquired(ByteString scanId, CompletableFuture<ScanRegistry.Captured> result, Throwable failure) {
+        if (failure != null) {
+            result.completeExceptionally(failure instanceof CompletionException c && c.getCause() != null
+                    ? c.getCause() : failure);
+            return;
+        }
+        try {
+            beforeScanDelivery.run();
+            var view = scans.captured(scanId).orElseThrow(() -> new ScanRestartRequired(
+                    "The scan marker applied without capturing a view on this leader"));
+            var info = server.getDivision(groupId).getInfo();
+            if (!view.generation().equals(stateMachine.storeGeneration()) || !info.isLeader()
+                    || info.getCurrentTerm() != view.term()) {
+                throw new ScanRestartRequired("The term or store generation changed during the scan acquisition");
+            }
+            if (!result.complete(view)) {
+                scans.release(scanId);
+            }
+        } catch (IOException | RuntimeException rejected) {
+            result.completeExceptionally(rejected);
+        }
     }
 
     private volatile Runnable beforeScanDelivery = () -> {};
@@ -568,6 +591,11 @@ final class RatisPointNode implements AutoCloseable {
     /** Whether the point service serves Scan and CloseScan ({@link #SCAN_RPC_KEY}, off by default). */
     boolean scanRpcEnabled() {
         return scanRpc;
+    }
+
+    /** How many scan requests the point service serves at once, from marker to reply (M1-03e3). */
+    int scanPageLimit() {
+        return scanPageLimit;
     }
 
     /**
@@ -764,10 +792,22 @@ final class RatisPointNode implements AutoCloseable {
     /** The absolute lease of a scan view in milliseconds (default 30 seconds). Internal, for tests. */
     static final String SCAN_LEASE_KEY = "hisardb.point.scan.lease-ms";
 
-    /** The storage reserve R in bytes (ADR 0006 decision 4; provisional default 64 MiB until M1-03e). */
+    /** How long a view stays after its terminal continuation page, in milliseconds (default 10 s). Internal, for tests. */
+    static final String SCAN_TERMINAL_HOLD_KEY = "hisardb.point.scan.terminal-hold-ms";
+
+    /**
+     * How many scan requests the point service serves at once, from marker to reply (default 16). Each holds up to
+     * 2 MiB of rows and its serialized response; a request beyond the limit is refused before anything is proposed.
+     * Internal, for tests.
+     */
+    static final String SCAN_PAGE_LIMIT_KEY = "hisardb.point.scan.page-limit";
+
+    static final int DEFAULT_SCAN_PAGE_LIMIT = 16;
+
+    /** The storage reserve R in bytes (ADR 0006 decisions 4 and 9; default 1 GiB, M1-03e2). */
     static final String STORAGE_RESERVE_KEY = "hisardb.point.storage.reserve-bytes";
 
-    /** The storage headroom H in bytes (ADR 0006 decision 4; provisional default 64 MiB until M1-03e). */
+    /** The storage headroom H in bytes (ADR 0006 decisions 4 and 9; default 1 GiB, M1-03e2). */
     static final String STORAGE_HEADROOM_KEY = "hisardb.point.storage.headroom-bytes";
 
     /** How often the free space is sampled, in milliseconds (default 1000). Internal, for tests. */
@@ -782,9 +822,25 @@ final class RatisPointNode implements AutoCloseable {
      */
     static final String STORAGE_ADMISSION_KEY = "hisardb.point.storage.admission";
 
-    private static StorageSpace storageSpace(RaftProperties properties, Path directory) {
+    private static long storageReserve(RaftProperties properties) {
         long reserve = properties.getLong(STORAGE_RESERVE_KEY, StorageSpace.DEFAULT_RESERVE_BYTES);
+        if (reserve < 0) {
+            throw new IllegalArgumentException("The storage reserve must be non-negative");
+        }
+        return reserve;
+    }
+
+    private static long storageHeadroom(RaftProperties properties) {
         long headroom = properties.getLong(STORAGE_HEADROOM_KEY, StorageSpace.DEFAULT_HEADROOM_BYTES);
+        if (headroom < 0 || headroom > Long.MAX_VALUE - storageReserve(properties)) {
+            throw new IllegalArgumentException("The storage headroom must be non-negative and fit with the reserve");
+        }
+        return headroom;
+    }
+
+    private static StorageSpace storageSpace(RaftProperties properties, Path directory) {
+        long reserve = storageReserve(properties);
+        long headroom = storageHeadroom(properties);
         long spacing = properties.getLong(STORAGE_CHECKPOINT_SPACING_KEY,
                 StorageSpace.DEFAULT_CHECKPOINT_SPACING.toMillis());
         if (spacing <= 0 || spacing > Duration.ofDays(1).toMillis()) {
@@ -811,6 +867,22 @@ final class RatisPointNode implements AutoCloseable {
             throw new IllegalArgumentException("The submission timeout must be between 1 ms and one hour");
         }
         return millis;
+    }
+
+    private static int scanPageLimit(RaftProperties properties) {
+        int limit = properties.getInt(SCAN_PAGE_LIMIT_KEY, DEFAULT_SCAN_PAGE_LIMIT);
+        if (limit < 1 || limit > 1024) {
+            throw new IllegalArgumentException("The scan page limit must be between 1 and 1,024");
+        }
+        return limit;
+    }
+
+    private static Duration scanTerminalHold(RaftProperties properties) {
+        long millis = properties.getLong(SCAN_TERMINAL_HOLD_KEY, ScanRegistry.TERMINAL_HOLD.toMillis());
+        if (millis < 0 || millis > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException("The terminal hold of a scan view must be between 0 and one day");
+        }
+        return Duration.ofMillis(millis);
     }
 
     private static Duration scanLease(RaftProperties properties) {

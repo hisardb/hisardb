@@ -135,4 +135,17 @@ class StorageSpaceTest {
         usable.set(R);
         space.requireRestartReserve();
     }
+
+    @Test
+    void theVolumeMustHoldTheReserveAndHeadroom() throws IOException {
+        long needed = 3 + 5;
+        assertThrows(StorageSpace.VolumeTooSmall.class,
+                () -> StorageSpace.requireVolume(needed - 1, needed - 1, 3, 5, false));
+        assertThrows(StorageSpace.VolumeTooSmall.class,
+                () -> StorageSpace.requireVolume(needed - 1, needed - 1, 3, 5, true));
+        // A new voter needs R + H free; a restart needs only the size, and decision 7 then asks for R.
+        assertThrows(StorageSpace.VolumeTooSmall.class, () -> StorageSpace.requireVolume(needed, needed - 1, 3, 5, true));
+        StorageSpace.requireVolume(needed, 0, 3, 5, false);
+        StorageSpace.requireVolume(needed, needed, 3, 5, true);
+    }
 }

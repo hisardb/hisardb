@@ -29,9 +29,17 @@ final class ScanRegistry implements AutoCloseable {
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration SWEEP = Duration.ofSeconds(1);
 
+    /**
+     * How long a view stays after its terminal continuation page: long enough to replay a lost terminal response after
+     * a client deadline of a few seconds (twice the 5 s submission timeout), never longer than the lease. Such a view
+     * also gives way to a new scan when the pins are full.
+     */
+    static final Duration TERMINAL_HOLD = Duration.ofSeconds(10);
+
     private final LongSupplier nanos;
     private final int maxPins;
     private final long leaseNanos;
+    private final long terminalHoldNanos;
     private final SecureRandom random = new SecureRandom();
     private final Map<ByteString, View> views = new HashMap<>();
     private long releaseFailures;
@@ -53,7 +61,9 @@ final class ScanRegistry implements AutoCloseable {
         final ScanQuery query;
         final long term;
         final ByteString generation;
-        final long deadline;
+        long deadline;
+        /** Its terminal continuation page was read; the view only waits for a replay. */
+        boolean finished;
         PinnedSnapshots pins;
         PinnedSnapshots.Pin pin;
 
@@ -75,16 +85,21 @@ final class ScanRegistry implements AutoCloseable {
     }
 
     ScanRegistry() {
-        this(System::nanoTime, MAX_PINS, LEASE);
+        this(System::nanoTime, MAX_PINS, LEASE, TERMINAL_HOLD);
     }
 
     ScanRegistry(LongSupplier nanos, int maxPins, Duration lease) {
-        if (maxPins < 1 || lease.isNegative() || lease.isZero()) {
+        this(nanos, maxPins, lease, TERMINAL_HOLD);
+    }
+
+    ScanRegistry(LongSupplier nanos, int maxPins, Duration lease, Duration terminalHold) {
+        if (maxPins < 1 || lease.isNegative() || lease.isZero() || terminalHold.isNegative()) {
             throw new IllegalArgumentException("Invalid scan registry limits");
         }
         this.nanos = Objects.requireNonNull(nanos, "nanos");
         this.maxPins = maxPins;
         this.leaseNanos = lease.toNanos();
+        this.terminalHoldNanos = terminalHold.toNanos();
     }
 
     /** Expires leases on a timer as well as on access. Stopped by {@link #close()}. */
@@ -118,7 +133,7 @@ final class ScanRegistry implements AutoCloseable {
             throw new RatisPointNode.UnavailableException("The point node is closing");
         }
         expireLocked();
-        if (views.size() >= maxPins) {
+        if (views.size() >= maxPins && !evictFinished()) {
             throw new CapacityExhausted();
         }
         ByteString scanId;
@@ -174,6 +189,23 @@ final class ScanRegistry implements AutoCloseable {
             throw new IOException("No captured view for this scan");
         }
         return view.pins.borrow(view.pin);
+    }
+
+    /**
+     * Records that the terminal continuation page of a captured view was read. The view then stays only for
+     * {@link #TERMINAL_HOLD}, within its lease, so that the same token can replay a lost terminal response, and it is
+     * the first to go when a new scan finds every pin in use. A replay calls this again; it never extends the hold.
+     */
+    synchronized void finish(ByteString scanId) {
+        var view = views.get(scanId);
+        if (view == null || !view.captured()) {
+            return;
+        }
+        view.finished = true;
+        long holdEnds = nanos.getAsLong() + terminalHoldNanos;
+        if (holdEnds - view.deadline < 0) {
+            view.deadline = holdEnds;
+        }
     }
 
     /** Releases a reservation or view. Idempotent; an unknown ID is ignored. */
@@ -234,6 +266,21 @@ final class ScanRegistry implements AutoCloseable {
             return null;
         }
         return view;
+    }
+
+    /** Releases the finished view whose hold ends first, if there is one. */
+    private boolean evictFinished() {
+        View oldest = null;
+        for (View view : views.values()) {
+            if (view.finished && (oldest == null || view.deadline - oldest.deadline < 0)) {
+                oldest = view;
+            }
+        }
+        if (oldest == null) {
+            return false;
+        }
+        releaseLocked(oldest);
+        return true;
     }
 
     private int expireLocked() {

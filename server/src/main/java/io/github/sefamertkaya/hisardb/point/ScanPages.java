@@ -123,11 +123,16 @@ final class ScanPages {
     }
 
     /**
-     * The page after {@code continuation.lastKey()}. A terminal continuation keeps the view until its lease ends or it
-     * is closed, so a lost terminal response can be replayed with the same token, which returns the same page.
+     * The page after {@code continuation.lastKey()}. A terminal continuation keeps the view for
+     * {@link ScanRegistry#TERMINAL_HOLD} within its lease, unless it is closed or a new scan needs its pin, so a lost
+     * terminal response can be replayed with the same token, which returns the same page.
      */
     Page next(Continuation continuation) throws IOException {
-        return read(continuation.view(), continuation.lastKey());
+        var page = read(continuation.view(), continuation.lastKey());
+        if (page.terminal()) {
+            registry.finish(continuation.view().scanId());
+        }
+        return page;
     }
 
     /**

@@ -53,7 +53,11 @@ class PointScanRpcIT {
     @Test
     @Timeout(180)
     void pagesFollowTheViewAcrossMutationsAndATerminalPageReplaysUntilClosed() throws Exception {
-        try (var cluster = start(properties -> {}, (t, i, c) -> {})) {
+        try (var cluster = start(properties -> {
+            // No view in this test may end by time: the eviction check below counts the finished views.
+            properties.setLong(RatisPointNode.SCAN_LEASE_KEY, Duration.ofMinutes(10).toMillis());
+            properties.setLong(RatisPointNode.SCAN_TERMINAL_HOLD_KEY, Duration.ofMinutes(10).toMillis());
+        }, (t, i, c) -> {})) {
             int leader = cluster.awaitLeader();
             var node = cluster.nodes().get(leader);
             int followerSlot = (leader + 1) % PointFaultCluster.VOTERS;
@@ -130,6 +134,25 @@ class PointScanRpcIT {
                     stub.withDeadlineAfter(10, TimeUnit.SECONDS).closeScan(close(held));
                 }
                 assertEquals(0, node.scans().size());
+                assertEquals(0, node.liveSnapshots());
+
+                // M1-03e3: clients that read a multi-page scan to its end and never close it do not exhaust the
+                // pins. Each finished view waits briefly for a replay and gives way to a new scan.
+                put(stub, cluster, hex("5000"), hex("cc"));
+                put(stub, cluster, hex("5001"), hex("dd"));
+                for (int i = 0; i < ScanRegistry.MAX_PINS + 6; i++) {
+                    var page = scan(stub, start(hex("50"), hex("51"), 1));
+                    var request = ScanRequest.newBuilder().setContinuation(page.getContinuation()).build();
+                    var end = scan(stub, request);
+                    assertFalse(end.hasContinuation());
+                    assertEquals(List.of(row(hex("5000"), hex("cc")), row(hex("5001"), hex("dd"))),
+                            List.of(page.getRows(0), end.getRows(0)));
+                    if (i == ScanRegistry.MAX_PINS + 5) {
+                        assertEquals(end, scan(stub, request), "the newest finished view still replays");
+                    }
+                }
+                assertEquals(ScanRegistry.MAX_PINS, node.scans().size(), "finished views wait for a replay");
+                node.scans().releaseAll();
                 assertEquals(0, node.liveSnapshots());
 
                 long committed = node.logProgress().committed();
@@ -345,6 +368,93 @@ class PointScanRpcIT {
                         "the undelivered first page releases its view before the lease ends", Duration.ofSeconds(5));
             }
         }
+    }
+
+    /**
+     * M1-03e3: with every page slot in use, a start and a continuation are refused with a reason before anything is
+     * proposed, and the refused continuation keeps its view, so the same request succeeds once a slot is free.
+     */
+    @Test
+    @Timeout(120)
+    void scanRequestsBeyondThePageLimitAreRefusedBeforeAnythingIsProposed() throws Exception {
+        var hold = new AtomicBoolean();
+        var released = new java.util.concurrent.atomic.AtomicReference<>(new java.util.concurrent.CountDownLatch(1));
+        RocksPointStore.BeforeWrite gate = (term, index, command) -> {
+            if (hold.get() && command instanceof PointCommand.ScanMarker) {
+                try {
+                    released.get().await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        try (var cluster = start(properties -> properties.setInt(RatisPointNode.SCAN_PAGE_LIMIT_KEY, 1), gate)) {
+            int leader = cluster.awaitLeader();
+            var node = cluster.nodes().get(leader);
+            try (var rpc = cluster.rpc(leader)) {
+                var stub = rpc.stub();
+                put(stub, cluster, hex("01"), hex("aa"));
+                put(stub, cluster, hex("02"), hex("bb"));
+                var first = scan(stub, start(null, null, 1));
+                var next = ScanRequest.newBuilder().setContinuation(first.getContinuation()).build();
+
+                long before = allMarkers(node);
+                hold.set(true);
+                var held = rpc.futureStub().withDeadlineAfter(30, TimeUnit.SECONDS).scan(start(null, null, 1));
+                await(() -> allMarkers(node) == before + 1, "the held start committed its marker",
+                        Duration.ofSeconds(10));
+                assertReason(Status.Code.RESOURCE_EXHAUSTED, PointRpcService.SCAN_PAGE_CAPACITY_EXHAUSTED,
+                        () -> scan(stub, start(null, null, 1)));
+                assertReason(Status.Code.RESOURCE_EXHAUSTED, PointRpcService.SCAN_PAGE_CAPACITY_EXHAUSTED,
+                        () -> scan(stub, next));
+                Thread.sleep(300);
+                assertEquals(before + 1, allMarkers(node), "the refused requests proposed nothing");
+                assertEquals(2, node.scans().size(), "the refused continuation kept its view");
+
+                hold.set(false);
+                released.get().countDown();
+                assertEquals(List.of(row(hex("01"), hex("aa"))), held.get(30, TimeUnit.SECONDS).getRowsList());
+                var end = scan(stub, next);
+                assertEquals(List.of(row(hex("02"), hex("bb"))), end.getRowsList(), "the same request, retried");
+                assertFalse(end.hasContinuation());
+
+                // A start whose caller leaves while its marker is held answers at once, but keeps its slot until the
+                // marker's submission ends: the marker is still proposed.
+                long beforeCancel = allMarkers(node);
+                int viewsBefore = node.scans().size();
+                released.set(new java.util.concurrent.CountDownLatch(1));
+                hold.set(true);
+                var cancelled = assertThrows(StatusRuntimeException.class, () -> stub.withDeadlineAfter(1,
+                        TimeUnit.SECONDS).scan(start(null, null, 1)));
+                assertEquals(Status.Code.DEADLINE_EXCEEDED, cancelled.getStatus().getCode());
+                await(() -> allMarkers(node) == beforeCancel + 1, "the cancelled start's marker committed",
+                        Duration.ofSeconds(10));
+                assertReason(Status.Code.RESOURCE_EXHAUSTED, PointRpcService.SCAN_PAGE_CAPACITY_EXHAUSTED,
+                        () -> scan(stub, start(null, null, 1)));
+                hold.set(false);
+                released.get().countDown();
+                await(() -> {
+                    try {
+                        scan(stub, start(null, null, ScanQuery.MAX_ROWS));
+                        return true;
+                    } catch (StatusRuntimeException busy) {
+                        return false;
+                    }
+                }, "the slot returned once the marker applied", Duration.ofSeconds(10));
+                await(() -> node.scans().size() == viewsBefore, "the cancelled start left no view", Duration.ofSeconds(10));
+            }
+        }
+    }
+
+    private static long allMarkers(RatisPointNode node) throws Exception {
+        long count = 0;
+        long committed = node.logProgress().committed();
+        for (long index = 1; index <= committed; index++) {
+            if (node.commandAt(index).orElse(null) instanceof PointCommand.ScanMarker) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private PointFaultCluster start(Consumer<RaftProperties> tuning, RocksPointStore.BeforeWrite hook)

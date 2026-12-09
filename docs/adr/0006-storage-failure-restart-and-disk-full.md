@@ -61,6 +61,8 @@ Why this keeps the check's strength within the failure model. A batch is applied
 
    `H` must cover the writes in flight while the leader's sample lags, and the skew between voters (rule 5). M1-03e measures both and sets the defaults, with the other budgets: the retained log under the purge bound, images, pinned scan views, and live store amplification.
 
+   *Implementation note (M1-03e2, December 9, 2026).* Approved by the maintainer: `R` and `H` default to 1 GiB each and stay configurable. With the RocksDB and Ratis defaults, WAL preallocation, memtable flushes, an L0 to L1 compaction and a log segment can take about 800 MiB between two samples ([pinned view note](../research/2026-12-09-pinned-view-storage.md)); the sizes are derived, not measured on Linux. Pinned views keep the versions written during their hold, so their bytes grow with the write rate; the levels bound them (Low stops Puts, Critical releases the views), not `R` or `H`. A start refuses with an explicit error when the voter volume is smaller than `R + H`, and a new voter also when less than `R + H` is free. A restart keeps rule 7 and needs only `R` free, so a voter at Low can rejoin.
+
 ## Alternatives considered
 
 Witnesses:

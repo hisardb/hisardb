@@ -27,8 +27,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -41,19 +42,33 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     static final String SCAN_RESTART_REQUIRED = "SCAN_RESTART_REQUIRED";
     static final String SCAN_CAPACITY_EXHAUSTED = "SCAN_CAPACITY_EXHAUSTED";
     static final String STORAGE_SPACE_LOW = "STORAGE_SPACE_LOW";
+    static final String SCAN_PAGE_CAPACITY_EXHAUSTED = "SCAN_PAGE_CAPACITY_EXHAUSTED";
 
     private final RatisPointNode node;
     private final Clock clock;
-    /** Reads pages off the Ratis reply threads. A page copies at most 2 MiB. */
-    private final Executor pageReaders = Executors.newCachedThreadPool(task -> {
-        var thread = new Thread(task, "point-scan-page");
-        thread.setDaemon(true);
-        return thread;
-    });
+    /**
+     * The scan requests served at once, each from its marker to its reply (M1-03e3). A request holds up to 2 MiB of
+     * rows and its serialized response, and each one proposes a Raft entry; one beyond the limit is refused before
+     * anything is proposed.
+     */
+    private final Semaphore pageSlots;
+    /** Reads pages off the Ratis reply threads; one thread per slot, so no read waits in a queue. */
+    private final ExecutorService pageReaders;
 
     private PointRpcService(RatisPointNode node, Clock clock) {
         this.node = Objects.requireNonNull(node);
         this.clock = Objects.requireNonNull(clock);
+        int limit = node.scanPageLimit();
+        this.pageSlots = new Semaphore(limit);
+        var readers = new java.util.concurrent.ThreadPoolExecutor(limit, limit, 60, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(), task -> {
+                    var thread = new Thread(task, "point-scan-page");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        // Idle readers end, as the cached pool's did, so a stopped service leaves no threads behind for long.
+        readers.allowCoreThreadTimeOut(true);
+        this.pageReaders = readers;
     }
 
     // The reference profile is restricted to a local integration test endpoint.
@@ -119,6 +134,8 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         }
         CompletableFuture<ScanPages.Page> page;
         boolean start;
+        // Returns the slot once every part that holds it has ended; a no-op until a slot is taken.
+        Runnable done = () -> {};
         var pages = node.pages();
         try {
             switch (request.getPositionCase()) {
@@ -129,7 +146,14 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                         // An empty interval needs neither consensus nor a view.
                         page = CompletableFuture.completedFuture(new ScanPages.Page(List.of(), null));
                     } else {
-                        var acquisition = node.openScan(query);
+                        if (!pageSlots.tryAcquire()) {
+                            response.onError(pagesBusy());
+                            return;
+                        }
+                        // The slot is held until the page is answered and the marker's submission has ended: a
+                        // cancelled start answers at once while its marker is still proposed.
+                        done = slotParts(2);
+                        var acquisition = node.openScan(query, done);
                         // A caller that leaves before the view is delivered gives its reservation back.
                         context.addListener(cancelled -> acquisition.cancel(false), Runnable::run);
                         page = acquisition.thenApplyAsync(view -> read(() -> pages.first(view), view, true),
@@ -139,19 +163,58 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                 case CONTINUATION -> {
                     start = false;
                     var continuation = pages.resolve(request.getContinuation());
+                    if (!pageSlots.tryAcquire()) {
+                        // The view stays: the same request can be retried.
+                        response.onError(pagesBusy());
+                        return;
+                    }
+                    done = slotParts(1);
                     page = node.confirmScan(continuation.view()).thenApplyAsync(
                             view -> read(() -> pages.next(continuation), view, false), pageReaders);
                 }
                 default -> throw new IllegalArgumentException("A scan request sets either start or continuation");
             }
         } catch (IllegalArgumentException invalid) {
+            done.run();
             response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
             return;
         } catch (RatisPointNode.ScanRestartRequired restart) {
+            done.run();
             response.onError(scanFailure(restart));
             return;
+        } catch (RuntimeException | Error unexpected) {
+            done.run();
+            throw unexpected;
         }
-        page.whenComplete((result, failure) -> context.run(() -> {
+        Runnable answered = done;
+        page.whenComplete((result, failure) -> {
+            try {
+                deliver(result, failure, context, start, pages, response);
+            } finally {
+                answered.run();
+            }
+        });
+    }
+
+    /** Releases one taken slot when it has run {@code parts} times. */
+    private Runnable slotParts(int parts) {
+        var left = new java.util.concurrent.atomic.AtomicInteger(parts);
+        return () -> {
+            if (left.decrementAndGet() == 0) {
+                pageSlots.release();
+            }
+        };
+    }
+
+    private static RuntimeException pagesBusy() {
+        return reason(Status.RESOURCE_EXHAUSTED.withDescription(
+                "The scan pages this process serves at once are in use; nothing was proposed"),
+                SCAN_PAGE_CAPACITY_EXHAUSTED);
+    }
+
+    private void deliver(ScanPages.Page result, Throwable failure, Context context, boolean start, ScanPages pages,
+            StreamObserver<ScanResponse> response) {
+        context.run(() -> {
             if (failure != null) {
                 if (!context.isCancelled()) {
                     response.onError(scanFailure(failure));
@@ -174,7 +237,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                     pages.releaseFor(result.continuation());
                 }
             }
-        }));
+        });
     }
 
     @FunctionalInterface
