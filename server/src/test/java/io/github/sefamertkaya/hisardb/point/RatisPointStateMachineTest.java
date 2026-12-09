@@ -192,11 +192,14 @@ final class RatisPointStateMachineTest {
         var checkpoints = LocalCheckpoints.create(checkpointRoot, store, GROUP, INCARNATION);
         try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
             assertNull(machine.getLatestSnapshot(), "no snapshot before one is published");
-            assertThrows(IOException.class, machine::takeSnapshot, "nothing is applied yet");
+            assertTrue(machine.takeSnapshot() < 1, "nothing is applied yet");
             assertNull(machine.getLatestSnapshot());
             machine.notifyConfigurationChanged(1, 0, RaftConfigurationProto.newBuilder()
                     .addPeers(VOTER.getRaftPeerProto()).build());
             machine.notifyTermIndexUpdated(1, 0);
+            // M1-08: no base before the bootstrap, where the voter checks the cluster profile.
+            assertTrue(machine.takeSnapshot() < 1, "nothing is published before the bootstrap");
+            assertNull(machine.getLatestSnapshot());
             var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
             machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
             var put = PointCommandCodec.encode(new PointCommand.Put(ByteString.copyFromUtf8("k"),

@@ -1013,7 +1013,31 @@ final class RatisPointNode implements AutoCloseable {
             // bounded by the commit indexes of known peers. A tuning may still set the key, for tests only.
             RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, purgePastFollowers(properties));
         }
+        requireLoopbackBinding(properties, port);
         return properties;
+    }
+
+    /**
+     * ADR 0003 decision 9: the peer rule covers what Ratis will bind after the tuning, not only the peer addresses. One
+     * gRPC server on 127.0.0.1 at the voter's port, no separate admin or client server (Ratis opens one only for a
+     * positive port other than the server port) and no data stream.
+     */
+    static void requireLoopbackBinding(RaftProperties properties, int port) {
+        int serverPort = GrpcConfigKeys.Server.port(properties, ignored -> {});
+        boolean loopback = RaftConfigKeys.Rpc.type(properties, ignored -> {}) == SupportedRpcType.GRPC
+                && LOOPBACK.equals(GrpcConfigKeys.Server.host(properties, ignored -> {})) && serverPort == port
+                && sharedPort(GrpcConfigKeys.Admin.port(properties), serverPort)
+                && sharedPort(GrpcConfigKeys.Client.port(properties), serverPort)
+                && RaftConfigKeys.DataStream.type(properties, ignored -> {})
+                        == org.apache.ratis.datastream.SupportedDataStreamType.DISABLED;
+        if (!loopback) {
+            throw new IllegalArgumentException("Peer communication outside loopback requires mutual TLS, which this"
+                    + " build does not provide; the Raft server must bind one gRPC server to 127.0.0.1 at the peer port");
+        }
+    }
+
+    private static boolean sharedPort(int port, int serverPort) {
+        return port <= 0 || port == serverPort;
     }
 
     /** Whether this node both installs checkpoints as a follower and serves them as a leader. */

@@ -49,6 +49,37 @@ class RatisPointNodePropertiesTest {
                 derive(p -> p.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, false))));
     }
 
+    /** ADR 0003 decision 9: a tuning cannot bind peer traffic outside loopback or open another server. */
+    @Test
+    void theLoopbackRuleCoversTheBindingAfterTheTuning() {
+        java.util.List<java.util.function.Consumer<RaftProperties>> outside = java.util.List.of(
+                p -> org.apache.ratis.grpc.GrpcConfigKeys.Server.setHost(p, "0.0.0.0"),
+                p -> org.apache.ratis.grpc.GrpcConfigKeys.Server.setHost(p, "localhost"),
+                p -> org.apache.ratis.grpc.GrpcConfigKeys.Server.setPort(p, 9999),
+                p -> org.apache.ratis.grpc.GrpcConfigKeys.Admin.setPort(p, 9998),
+                p -> org.apache.ratis.grpc.GrpcConfigKeys.Client.setPort(p, 9997),
+                p -> org.apache.ratis.RaftConfigKeys.DataStream.setType(p,
+                        org.apache.ratis.datastream.SupportedDataStreamType.NETTY),
+                p -> org.apache.ratis.RaftConfigKeys.Rpc.setType(p, org.apache.ratis.rpc.SupportedRpcType.NETTY));
+        for (var tuning : outside) {
+            var refused = assertThrows(IllegalArgumentException.class, () -> derive(tuning));
+            assertTrue(refused.getMessage().startsWith("Peer communication outside loopback requires mutual TLS"),
+                    refused.getMessage());
+        }
+        // A shared admin or client port opens no separate server: the port of the server itself, 0 or -1.
+        RatisPointNode.properties(directory, 5000, p -> {
+            org.apache.ratis.grpc.GrpcConfigKeys.Admin.setPort(p, 5000);
+            org.apache.ratis.grpc.GrpcConfigKeys.Client.setPort(p, 5000);
+        });
+        assertThrows(IllegalArgumentException.class, () -> RatisPointNode.properties(directory, 5000,
+                p -> org.apache.ratis.grpc.GrpcConfigKeys.Admin.setPort(p, 5001)));
+        derive(p -> {
+            org.apache.ratis.grpc.GrpcConfigKeys.Admin.setPort(p, 0);
+            org.apache.ratis.grpc.GrpcConfigKeys.Client.setPort(p, -1);
+            org.apache.ratis.grpc.GrpcConfigKeys.Admin.setHost(p, "0.0.0.0");
+        });
+    }
+
     /** M1-08: the peer interceptor admits InstallSnapshot on every voter, so a tuning cannot turn on chunk mode. */
     @Test
     void chunkedSnapshotInstallationCannotBeTuned() {

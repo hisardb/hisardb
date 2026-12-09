@@ -167,6 +167,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
             }
             try {
                 checkActive();
+                if (!bootstrapApplied()) {
+                    // ADR 0003 decision 8: a voter checks the cluster profile when it applies the bootstrap. A base below
+                    // the bootstrap would let a voter with unchecked switches purge, so none is published before it.
+                    return super.takeSnapshot();
+                }
                 var base = checkpoints.checkpoint();
                 checkActive();
                 published = new PublishedSnapshot(TermIndex.valueOf(base.term(), base.index()));
@@ -492,6 +497,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
     /** Routes the follower installation to the attempt of {@link FollowerInstall}. Without one the node installs nothing. */
     synchronized ClusterProfile profile() {
         return profile;
+    }
+
+    private synchronized boolean bootstrapApplied() {
+        return bootstrapped;
     }
 
     /** Sets this voter's own switches. The start compares them with the store's committed profile. */
