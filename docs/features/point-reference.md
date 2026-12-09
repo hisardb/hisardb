@@ -895,3 +895,7 @@ Limits:
 - One kernel (the Azure variant) and ext4 with default mount options. The AWS kernel ran only the probe.
 - A partially durable purge was not produced: each purge cut kept either all old segments or none.
 - The power loss hits one voter at a time. A correlated loss of a majority was not tested.
+
+## Raft timing
+
+M1-07 pins the Ratis 3.2.1 timing defaults in `RatisPointNode.properties`: an election timeout drawn from 150 to 300 ms and a request timeout of 3 s. A tuning may still override them. Leader step-down and the other Ratis timing keys keep their defaults. The [timing note](../research/2026-12-09-raft-timing-profile.md) measured three profiles under 0 to 16 fsync loads on the same disk (macOS ARM64, two runs each). No profile changed its leader in 60 s of writes, although single fsync calls took up to 1.27 s. After a SIGKILL of the leader, the defaults elected a new leader in 0.23 to 0.44 s and committed the first write after 0.35 to 0.60 s; a 1 to 2 s timeout took 1.2 to 2.7 s. A pause of the whole host longer than the timeout still changes the leader, as the [integration note](../research/2026-12-07-integration-execution.md#the-original-unavailable) observed; clients then retry on the new leader. Linux and separate hosts were not measured.

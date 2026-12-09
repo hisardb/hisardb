@@ -1,6 +1,6 @@
 # Current state
 
-**December 9, 2026 · M1-08: follower install on by default.** The Java 25 reference profile serves point RPCs in a fixed group and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 10, 2026 · M1-07: Raft timing decided.** The Java 25 reference profile serves point RPCs in a fixed group and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -114,7 +114,9 @@
 
 **M1-08 follow-up Done:** the ADR 0006 dead follower test with the new defaults (`PointDeadFollowerSpaceIT`), the commit versus apply analysis in ADR 0003 (no base before the bootstrap), the loopback binding check after tuning, M1-10 (reuse CI results for the same commit, Ready after M1-07; the `ci.yml` restriction is lifted) and M1-11 (the image limit and the space rules, research and decision only). GitHub Actions runs on a 10 USD budget: push each commit once (`main` after local verification).
 
-**Resume:** M1-07 in the [backlog](BACKLOG.md) (decide the Raft timing profile), on branch `m1-07-timing`: its probe and matrix script are committed there. First action: merge `main` into that branch, run `scripts/research/raft_timing_matrix.sh` and write the research note the probe names. M1-02d3d (an intermittent Linux failure) is still open. Unmeasured: the checkpoint cost on the updater thread, the `R` and `H` items on Linux at a realistic write rate, and the CPU cost of the Ratis patch.
+**M1-07 Done** ([Raft timing](features/point-reference.md#raft-timing)): the reference profile keeps the Ratis defaults (election timeout 150 to 300 ms, request timeout 3 s), now pinned in code. Under 0 to 16 fsync loops no profile changed its leader, and the defaults fail over fastest. Linux and host-wide pauses were not measured.
+
+**Resume:** M1-10 in the [backlog](BACKLOG.md) (reuse a successful verification of the same commit), as the maintainer ordered after M1-07. First action: read `.github/workflows/ci.yml` and `disk-faults.yml` and the branch protection rules (`gh api repos/sefamertkaya/hisardb/branches/main/protection`), then design the reuse rule with its check. M1-02d3d (an intermittent Linux failure) is still open. Unmeasured: the checkpoint cost on the updater thread, the `R` and `H` items on Linux at a realistic write rate, and the CPU cost of the Ratis patch.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
