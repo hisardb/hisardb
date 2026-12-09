@@ -462,8 +462,15 @@ A fail stop now fences the node and runs the configured action. `exit`, the defa
 - an answer that Ratis does not consume within the deadline;
 - a failed Raft log write, reported by `notifyLogFailed`, except during the node's own close ([ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md)). Ratis 3.2.1 keeps the division running after it, with a log that accepts no further entry. `RatisPointStateMachineTest` covers the callback, and a real failed write on Linux is in [Raft log write failure](#raft-log-write-failure).
 - a RocksDB failure while committed state is applied, such as a WAL sync that failed with EIO (console reason `Point storage failed`; maintainer decision, December 8, 2026). After a failed sync neither the files nor the page cache can be trusted, so the node neither retries the write nor serves from that store; the restart builds a fresh generation. See [Point storage write failure](#point-storage-write-failure).
+- an I/O error of the local storage (EIO) on any other path, with no retry ([ADR 0007](../adr/0007-local-storage-io-errors-fail-stop.md), maintainer decision, December 9, 2026). The console reason names the path:
+  - `Point storage failed while checkpointing`: creating or pruning a local checkpoint;
+  - `Point storage failed while reading a scan page`;
+  - `Point storage failed while serving a checkpoint`;
+  - `Point storage failed during an install`: staging, recording or publishing an install, retiring its record, or retiring the generation it replaced.
 
-Other fences keep the process running fenced until a restart: an application failure that is not RocksDB's (for example a malformed stored entry) and a failed scan page read. A RocksDB failure while a local checkpoint is created neither fences nor fails stop: the checkpoint is retried after a backoff, and if RocksDB keeps the error, the next applied entry fails stop. These paths are not tested with a real disk error.
+  See [Local storage I/O errors](#local-storage-io-errors). Out of space keeps the handling of [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md), and a transfer failure between voters is retried.
+
+Other fences keep the process running fenced until a restart: an application failure that is not RocksDB's (for example a malformed stored entry), and a scan page read that fails for another reason than an I/O error (for example a corrupt block). A local checkpoint that fails for another reason than an I/O error, out of space included, is retried after a backoff.
 
 | Case | Evidence |
 | --- | --- |
@@ -728,8 +735,47 @@ An independent review of the change found no defect.
 Limits:
 
 - `error_writes` fails every write of the device. The first failure was the WAL sync of an applied entry. A failure in a flush or a compaction, which RocksDB reports as a background error at the next write, was not produced separately.
-- These paths were not tested with a real disk error: a RocksDB failure while a local checkpoint is created (retried after a backoff), and a failed scan page read (fences). The review flagged that a WAL tail torn by a failed sync could make every restart refuse to start; the failed writes here never reached the device, so this was not produced. A file-level probe showed that the strict witness read does refuse a cut-short or zeroed tail; since M1-04e a restart accepts damage confined to the tail ([Witness ledger and torn store WAL tails](#witness-ledger-and-torn-store-wal-tails)).
+- At the time, a RocksDB failure while a local checkpoint was created (then retried after a backoff) and a failed scan page read (then a fence) were not tested with a real disk error. M1-04g made both fail stop and tested them ([Local storage I/O errors](#local-storage-io-errors)). The review flagged that a WAL tail torn by a failed sync could make every restart refuse to start; the failed writes here never reached the device, so this was not produced. A file-level probe showed that the strict witness read does refuse a cut-short or zeroed tail; since M1-04e a restart accepts damage confined to the tail ([Witness ledger and torn store WAL tails](#witness-ledger-and-torn-store-wal-tails)).
 - Running out of space also raises a `RocksDBException`, so it still fails stop. Since M1-04e a restart deletes old generations, and since M1-04f space levels and a restart reserve keep a full disk exceptional ([Storage space levels](#storage-space-levels)).
+
+## Local storage I/O errors
+
+M1-04g applies [ADR 0007](../adr/0007-local-storage-io-errors-fail-stop.md): a verified I/O error of the voter's own storage fails stop on every path, with no retry. `StorageErrors` decides what counts. A failure counts if an `IOException`, or a `RocksDBException` with an `IOError` status other than out of space, carries the C library's EIO text: `Input/output error` in glibc and macOS, `I/O error` in musl. The check follows causes and suppressed failures, and ignores any chain that passed through gRPC. The table in the ADR lists the paths and what changed on each.
+
+- A local checkpoint that fails with EIO fails stop. One that fails for another reason, out of space included, is still retried after the backoff.
+- A prune that fails with EIO fences the publisher. It then fails stop from a new thread, because it runs under the publisher's monitor.
+- A scan page read that fails with EIO fails stop. A corrupt block still fences.
+- The checkpoint transfer service fails stop on an EIO while it reads its published image. A requester that cancels is not a storage error.
+- A follower install fails stop on an EIO while it stages, records or publishes an image, retires its record, or retires the generation it replaced. A failed or refused transfer is still retried, and so is a fetch refused for lack of space (ADR 0006 decision 8).
+- The restore of a base no longer copies a table file whose hard link failed with EIO: the start is refused, or the reload fails stop.
+- `RocksPointStore.advance`, the metadata path of `notifyTermIndexUpdated`, now runs the store's test write hook with a null command, so a test can inject a failure into it.
+
+Unit tests:
+
+- `StorageErrorsTest` covers what counts and what does not:
+  - local EIO in both texts, also under wrappers and as a suppressed failure;
+  - out of space, a corrupt block, RocksDB's own `IO error:` prefix, and chains that passed through gRPC.
+- `RatisPointStateMachineTest`:
+  - Checkpoints: out of space backs off, then an EIO fails stop once, and no later checkpoint is published.
+  - The metadata path: an injected RocksDB failure fails stop once, the entry is not applied, and no later entry reaches the store. Another failure only fences.
+  - Scan reads: an EIO fails stop, and a corrupt block only fences.
+
+`PointStorageIoErrorDiskFaultIT` uses a real kernel EIO on a dm-flakey device, as in [Point storage write failure](#point-storage-write-failure). The voter's directory is on the device, and its Raft log stays on the normal disk.
+
+- **Checkpoint, as a follower and as the leader.** The test waits until the victim has applied everything committed. It then fails the device's writes (`error_writes`) and requests a checkpoint, while no entry commits.
+- **Scan page.** The victim leads and holds 240 rows of 1 KiB random values. A requested checkpoint flushes them into table files. The test reads a first page of 32 rows and drops the page cache. A few writes then read the filesystem metadata back, and the test fails the device's reads (`error_reads`, writes still succeed) before it asks for the continuation. The continuation's marker applies, and the page read is the first operation to fail.
+
+Each victim exits with status 70 and exactly one fail-stop line with the path's reason, and its console reports EIO. After `e2fsck -fy` repairs the device, the victim restarts through the verified path, rebuilds a fresh generation and equals the other voters. The scan rows are deleted first, because the convergence check compares the tracked keys alone. The scan's cause was `RocksDBException: While pread offset 34629 len 4169: .../points-replay-<uuid>/000010.sst: Input/output error`, and the client saw `UNAVAILABLE`: the process ended before it answered.
+
+Evidence: all three cases passed in [run 48280575339](https://github.com/sefamertkaya/hisardb/actions/runs/48280575339), on Linux 7.0.0-1018-aws.
+
+Limits:
+
+- The checkpoint run did not record which step met the error first: the memtable flush or the staging of the image. Both are on the device.
+- `drop_caches` drops the page cache of the whole runner, not only that of the device. The fault itself stays on the isolated loop device.
+- Only EIO is covered. `EROFS`, after ext4 remounts itself read-only, and `EUCLEAN` or `EBADMSG` keep their path's handling.
+- The free-space sampler, the publisher's close and a background RocksDB error on an idle node still do not act on an EIO at once (ADR 0007 consequences).
+- The serving side of a transfer, pruning, the install record and the retirement of a replaced generation have no real-disk test. Their classification is the same `StorageErrors` check.
 
 ## Storage space levels
 
