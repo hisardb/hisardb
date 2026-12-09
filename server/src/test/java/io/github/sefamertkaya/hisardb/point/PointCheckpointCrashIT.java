@@ -163,7 +163,8 @@ class PointCheckpointCrashIT {
     @Test
     @Timeout(180)
     void setupWritesRetargetToTheNewLeaderAfterTheLeaderIsKilled() throws Exception {
-        try (var cluster = new Processes(directory, disks(directory, VICTIM + 1))) {
+        // The subject is the client, not the disk: the disk fault subclass runs it on the normal disks too.
+        try (var cluster = new Processes(directory, VoterDisks.normal(directory))) {
             cluster.startVoters(PointVoterProcess.Options.NONE);
             int leader = awaitLeader(cluster, -1);
             write(cluster, (leader + 1) % cluster.size(), 5);
