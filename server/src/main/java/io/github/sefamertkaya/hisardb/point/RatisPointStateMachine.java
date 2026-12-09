@@ -754,13 +754,15 @@ final class RatisPointStateMachine extends BaseStateMachine {
                     throw failure;
                 }
                 checkpoints.useStore(replacement);
+                // The base is published on disk already. Expose it before the applied position moves, so a reader that
+                // sees the follower applied up to the base also sees the base (publishedBase reads without this lock).
+                published = new PublishedSnapshot(base);
                 setLastAppliedTermIndex(base);
                 getLifeCycle().startAndTransition(() -> {});
                 var old = store;
                 store = replacement;
                 bootstrapped = replacement.isBootstrapped();
                 replayThroughIndex = Math.max(replayThroughIndex, base.getIndex());
-                published = new PublishedSnapshot(base);
                 pendingInstall = null;
                 installTarget = null;
                 installing = false;
