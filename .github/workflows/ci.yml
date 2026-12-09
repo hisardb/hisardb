@@ -28,8 +28,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # M1-10: a push of a commit that an earlier push already verified successfully, for example a branch fast-forwarded
+  # to main, reuses that result instead of running again. A pull request always verifies: it tests a merge commit.
+  # When the lookup finds nothing or fails, the full verification runs. See .github/scripts/reusable-run.sh.
+  reuse:
+    name: Look for a verification of this commit
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - name: Check out the lookup script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Find a successful run of this commit
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(.github/scripts/reusable-run.sh "$GITHUB_REPOSITORY" ci.yml "$GITHUB_SHA" "$GITHUB_RUN_ID")
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ -n "$run" ]; then
+            echo "Reused the successful verification of $GITHUB_SHA in $run" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   verify:
     name: Build and verify (Linux x86-64, JDK 25)
+    needs: reuse
+    # Runs unless a reusable run was found; also when the lookup was skipped (pull request) or failed.
+    if: ${{ !cancelled() && needs.reuse.outputs.run == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

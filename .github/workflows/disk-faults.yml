@@ -1,4 +1,6 @@
 name: Disk faults
+# The title names the test selection, so that only a run of the same selection is reused (M1-10).
+run-name: "Disk faults: ${{ inputs.tests || '*DiskFaultIT' }}"
 
 # The Linux disk fault suites (M1-04): integration tests named *DiskFaultIT, which put voter storage on dm-flakey
 # devices over loop devices and need root. The default build excludes them, so ci.yml does not run them. This
@@ -33,8 +35,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # M1-10: a push or a full manual run of a commit that an earlier push or full manual run already verified
+  # successfully reuses that result. A pull request and a narrower manual selection always run.
+  reuse:
+    name: Look for a verification of this commit
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tests == '*DiskFaultIT')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - name: Check out the lookup script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Find a successful run of this commit and selection
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(.github/scripts/reusable-run.sh "$GITHUB_REPOSITORY" disk-faults.yml "$GITHUB_SHA" "$GITHUB_RUN_ID" \
+            "Disk faults: *DiskFaultIT")
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ -n "$run" ]; then
+            echo "Reused the successful disk fault run of $GITHUB_SHA in $run" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   disk-faults:
     name: Disk fault suites (Linux x86-64, JDK 25)
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.run == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
