@@ -55,6 +55,7 @@ This was read from the upstream source of tag `ratis-3.2.1` and checked against 
    - A restart recovers a voter whose published base is intact. A voter whose base shares the damage, for example through a table file hard-linked into the base, refuses to start and stays down until it is rebuilt (M1-09).
    - If the cause is common to every voter, such as a bug in applying one committed entry, every voter stops on that entry. A fence would also have left the group unavailable; the stop makes it visible, and no voter serves past it.
    - During the node's own orderly close, a fence does not stop the process, and a Raft log failure only fences ([ADR 0007](0007-local-storage-io-errors-fail-stop.md) decision 3). A close that Ratis starts, such as a group removal, is not the node's own.
+   - A running node whose division Ratis closes by itself, for example after an `Error` reached the state machine updater, would stay up and never serve again. It fails stop (`Ratis closed the point state machine by itself`, M1-04j). A start that fails before the node runs throws instead. This includes a JVM pause longer than the Ratis close threshold, which used to leave the process up without serving. Not covered: a close that waits forever on a stuck updater, and an `Error` in the Raft log worker, whose thread then ends without closing the division.
    - A failure that only reports a closing or installing node, or a closed store generation (a `STATE` failure), refuses the entry without a stop: it is no evidence of damage.
    - A local checkpoint publication whose outcome is uncertain fences the publisher for good: no later base, no purge. It fails stop as well (`Point checkpoint publication is uncertain`), and the restart validates whichever pointer survived.
 2. **Transient serving fences are out of scope.** They refuse a request while a condition lasts and serve again once it ends, so they neither fence nor fail stop:
@@ -97,7 +98,6 @@ This was read from the upstream source of tag `ratis-3.2.1` and checked against 
 - A corrupt block met by a scan on the leader ends the leader's process. Every live scan ends; the client restarts its scan on the new leader.
 - A voter with damaged state can loop between start and fail stop, or refuse to start. Each attempt prints its reason. Rebuilding it from a trusted peer is M1-09, which depends on enabling follower installs outside tests safely (M1-08, [ADR 0003](0003-follower-checkpoint-install.md)).
 - A deterministic failure in the read path, such as a row that never fits a page, is common to every voter. Each leader that serves the scan fails stop in turn as the client retries.
-- A close that Ratis starts by itself, for example after an `Error` in application, leaves the process running and not serving; `health()` reports it as closing. This is not covered here and has no test.
 - `health()` takes the machine monitor, so it waits behind a long application or checkpoint. M3-01 may need a reading that does not block.
 - In-process tests replace the fail-stop action with a recording one; `FailStop.FENCE` keeps a stopped node fenced in a running test JVM. In-process clusters (`PointFaultCluster`) use `fence` by default.
 
@@ -109,5 +109,6 @@ This was read from the upstream source of tag `ratis-3.2.1` and checked against 
   - an undecodable committed command, a noncontiguous application, a configuration that is not the fixed voter set and a group removal fail stop;
   - an unexpected snapshot installation and an entry beyond an offered base fail stop;
   - an uncertain local publication fails stop;
+  - a close that Ratis starts by itself fails stop;
   - `health()` reports `SERVING`, a transient reason, and the reason of a fail stop.
 - In-process three-voter test: a corrupt block under a scan on the leader fails stop the leader, and writes commit through the new leader.
