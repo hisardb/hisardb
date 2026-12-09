@@ -499,10 +499,10 @@ On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 wit
 
 M1-02e7 sets the purge and checkpoint profile that the node derives from its switches ([ADR 0003](../adr/0003-follower-checkpoint-install.md) decision 7). `RatisPointNode.properties` applies it after the test tuning, so an explicit `purge.upto.snapshot.index` in a tuning is kept.
 
-- **Purge bound.** With both `hisardb.point.follower.install` and `hisardb.point.checkpoint.transfer` on, the node purges up to its published base. A follower that needs the purged prefix then installs. With either switch off, the Ratis default bound (the lowest known peer commit index) stays, as in [Lagging follower and the purge bound](#lagging-follower-and-the-purge-bound). Both switches are off by default and enabled only in tests, so the untuned node keeps the default bound.
+- **Purge bound.** With both `hisardb.point.follower.install` and `hisardb.point.checkpoint.transfer` on, the node purges up to its published base. A follower that needs the purged prefix then installs. With either switch off, the Ratis default bound (the lowest known peer commit index) stays, as in [Lagging follower and the purge bound](#lagging-follower-and-the-purge-bound). Both switches are on by default since M1-08, so the untuned node purges up to its base; before M1-08 they were on only in tests.
 - **Checkpoint trigger.** Every profile now turns on the Ratis trigger: the updater checkpoints once the configured number of entries (Ratis default 400000) has been applied since the last base. Before this change nothing triggered a checkpoint outside explicit requests, so the log was never purged in normal operation.
 - **Failed checkpoints.** Ratis logs a failed checkpoint and asks again after the next apply batch. The state machine spaces out automatic attempts after a failure, from 1 second doubling up to 5 minutes, and a success resets the spacing. Within the spacing an automatic attempt returns no snapshot, so Ratis records and purges nothing. A requested checkpoint (`takeCheckpoint`) and an install's own checkpoint ignore the spacing. Ratis completes a request with whichever attempt ends next, so when the published base is still below the applied index sampled before the request, `takeCheckpoint` sends one more request, which every later attempt sees. A runtime exception reaches Ratis as an `IOException`, because Ratis 3.2.1 stops the updater and closes the server on any other exception from `takeSnapshot`; an `Error` still does that. Staging now checks the file count and size limits from the file sizes before it reads any file for its digest, so a store above the 8 GiB image limit fails without hashing it.
-- **Same switches on every voter.** The leader decides the purge and the follower installs. A leader with both switches leaves a follower without install stalled, and nothing checks the switches across voters. Enabling install on every voter before the transfer avoids that state by the switch semantics; that order is not tested.
+- **Same switches on every voter.** The leader decides the purge and the follower installs. A leader with both switches leaves a follower without install stalled. Since M1-08 the committed cluster profile checks the switches across voters ([Install on by default](#install-on-by-default)).
 
 Evidence:
 
@@ -515,8 +515,7 @@ Independent review. A read-only review of the first version found a blocker and 
 
 Limits:
 
-- The switches stay off outside tests until the ADR 0003 open decisions on peer authentication and on bandwidth and space limits are made. The untuned node keeps the Ratis default purge bound, and the trigger now purges its log as well.
-- A mixed switch configuration, the enable order and a cluster-wide check are not tested.
+- (Superseded by M1-08.) The switches stayed off outside tests until the ADR 0003 decisions on peer authentication and on bandwidth and space limits; a mixed switch configuration had no check.
 - The cost of a checkpoint on the updater thread is not measured. Apply pauses for a memtable flush, hard links and several digest passes over the store. With the default threshold that happens once every 400000 applied entries.
 - No preservation window: a short absence across one checkpoint and the purge gap needs a full install. Whether a follower can be sent into repeated installs under sustained writes is not tested.
 - Real checkpoint failures (full disk, an oversized store) were not produced; failures were injected through the publisher hook. While checkpoints keep failing the log grows without bound.
@@ -524,6 +523,18 @@ Limits:
 - The bounded-log case ran on one machine with in-process voters and loopback.
 
 On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 114 server unit and 67 integration tests. The same tests passed on Linux x86-64 in [CI run 47811672814](https://github.com/sefamertkaya/hisardb/actions/runs/47811672814) for commit aa545a8.
+
+## Install on by default
+
+M1-08 turns follower install and checkpoint transfer on by default in the reference profile ([ADR 0003](../adr/0003-follower-checkpoint-install.md) decisions 8 to 10, maintainer decisions of December 9, 2026). A test may still turn either off with `hisardb.point.follower.install` or `hisardb.point.checkpoint.transfer`.
+
+- **Cluster profile.** The bootstrap command carries the proposing voter's switches, and a voter admits a bootstrap only with its own (`Bootstrap profile must match this voter's switches`). The store writes the profile of the first committed bootstrap once, under the metadata key `cluster-profile`, and a checkpoint image carries it. A voter whose switches differ fails stop when it applies the bootstrap (also when a restart replays it from the log) or reloads an installed base, and refuses to start when the base it restores holds another profile. The reason names both: `The committed cluster profile (follower install on, checkpoint transfer on) differs from this voter's (follower install off, checkpoint transfer off)`. A store bootstrapped by an earlier build has no key and counts as both switches off, so a restart from such a base refuses the new defaults until the voter turns both off (not driven by a test). A base published by an earlier build (manifest command version 1) is still accepted.
+- **Point log format v2.** A bootstrap ends with a profile byte (bit 1 install, bit 2 transfer). Every entry is written as v2; v1 entries still decode, and a v1 bootstrap has both switches off.
+- **A voter without install that the leader purged past** fails stop (`The leader purged past this voter, whose follower install is off`) instead of stalling unseen. The peer interceptor admits the install notification on every voter for this; Ratis runs in notification mode and answers a chunk request with a configuration mismatch.
+- **Peers outside loopback.** A voter refuses to start unless every peer address is a numeric loopback address: `Peer communication outside loopback requires mutual TLS, which this build does not provide; every peer needs a numeric loopback address only (127.0.0.1:port)`. The peer server binds to 127.0.0.1. Mutual TLS is M3-04.
+- **Image limit.** `hisardb.point.checkpoint.max-image-bytes` sets the logical size limit of one image, 8 GiB by default. Every voter needs the same value: a follower offered a base above its own limit fails stop (`The leader offered a checkpoint above this voter's image limit`). An invalid value refuses the start before anything is written. The publisher, the restart restore and the follower's fetch and restore use the node's limit. ADR 0006 rule 8 stays: a fetch needs the image size above the reserve `R` free. No rate limit.
+- **Profile change.** The profile of a running cluster cannot change, like its voter set.
+- **Chunked installation.** A tuning that enables Ratis chunked snapshot installation refuses the start: the peer interceptor admits InstallSnapshot on every voter, which is safe only in notification mode.
 
 ## M1 crash matrix evidence
 
