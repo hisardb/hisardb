@@ -54,6 +54,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String TRANSFER_STORAGE_FAILED = "Point storage failed while serving a checkpoint";
     static final String INSTALL_STORAGE_FAILED = "Point storage failed during an install";
     static final String SPACE_PROBE_FAILED = "Point storage failed while reading its free space";
+    static final String CHECKPOINT_UNCERTAIN = "Point checkpoint publication is uncertain";
     private volatile CheckpointBackoff checkpointBackoff;
     private final java.util.concurrent.atomic.AtomicInteger requestedCheckpoints =
             new java.util.concurrent.atomic.AtomicInteger();
@@ -171,6 +172,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
                     // ADR 0007: an I/O error of the local storage is not retried. Other failures, out of space
                     // included (ADR 0006), are retried after the backoff.
                     failStop(CHECKPOINT_STORAGE_FAILED, e);
+                } else if (checkpoints.publisherFenced()) {
+                    // ADR 0008: a publication whose outcome is uncertain fences the publisher for good, so no base
+                    // and no purge would follow. The restart validates whichever pointer survived.
+                    failStop(CHECKPOINT_UNCERTAIN, e);
                 }
                 if (backoff != null) {
                     backoff.failed();
@@ -237,6 +242,23 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
+    /**
+     * Whether this node serves requests and, if not, why (ADR 0008 decision 3): a transient refusal, such as an install
+     * or a close, or the reason of a fail stop that left the process running, as in-process tests do.
+     */
+    synchronized RatisPointNode.Health health() {
+        if (failure != null) {
+            // A fail stop also marks an install as running, to block reloads: report the failure, not that.
+            return new RatisPointNode.Health(false, stopped, failure.getMessage());
+        }
+        try {
+            ensureReady();
+            return RatisPointNode.Health.SERVING;
+        } catch (IOException refused) {
+            return new RatisPointNode.Health(false, stopped, refused.getMessage());
+        }
+    }
+
     synchronized void replyWhileReady(Runnable reply) throws IOException {
         ensureReady();
         reply.run();
@@ -285,7 +307,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             var entry = transaction.getLogEntry();
             if (installing && transaction.getServerRole() == org.apache.ratis.proto.RaftProtos.RaftPeerRole.LEADER) {
                 // A skipped apply would give a waiting client a made-up result.
-                return CompletableFuture.failedFuture(fence("A leader cannot apply while an install is pending", null));
+                return CompletableFuture.failedFuture(fenceForGood("A leader cannot apply while an install is pending", null));
             }
             if (coveredByInstall(entry.getIndex())) {
                 // The base being installed already holds this entry. No client waits on a follower's apply.
@@ -322,7 +344,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     @Override
     public synchronized void notifyConfigurationChanged(long term, long index, RaftConfigurationProto configuration) {
         if (!RatisLogRecovery.matchesFixedVoters(configuration, voters)) {
-            fence("Committed configuration does not match the fixed voter group", null);
+            fenceForGood("Committed configuration does not match the fixed voter group", null);
         }
         // Ratis 3.2.1 calls notifyTermIndexUpdated for the same configuration entry.
     }
@@ -344,15 +366,22 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /**
      * A RocksDB failure in committed application fails stop: after a failed sync the page cache cannot be trusted, so
-     * the node neither retries the write nor serves from that store (maintainer decision, December 8, 2026). Other
-     * application failures fence. A closing node refuses entries before they reach the store, so its own close never
-     * fails stop here. Callers hold the monitor.
+     * the node neither retries the write nor serves from that store (maintainer decision, December 8, 2026; ADR 0006
+     * decision 6). Every other application failure is a permanent fence and fails stop too (ADR 0008), unless the node
+     * closes or already stopped: then the entry is refused and replayed from the retained log at the next start. A
+     * closing node refuses entries before they reach the store, so its own close never fails stop here. Callers hold
+     * the monitor.
      */
     private IOException applyFailed(String reason, Exception failure) {
         if (failure instanceof RocksPointStore.StorageFailure) {
             failStop("Point storage failed", failure);
+            return this.failure;
         }
-        return fence(reason, failure);
+        if (StorageErrors.classify(failure) == StorageErrors.Kind.STATE) {
+            // A closing or installing node, or a closed store generation, refused the entry: no evidence of damage.
+            return fence(reason, failure);
+        }
+        return fenceForGood(reason, failure);
     }
 
     /**
@@ -416,7 +445,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     @Override
     public synchronized void notifyGroupRemove() {
-        fence("Unexpected removal of the fixed voter group", null);
+        fenceForGood("Unexpected removal of the fixed voter group", null);
     }
 
     @Override
@@ -547,7 +576,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             skippedDuringInstall = true;
             return true;
         }
-        fence("An entry beyond the offered base arrived during an install", null);
+        fenceForGood("An entry beyond the offered base arrived during an install", null);
         return false;
     }
 
@@ -592,15 +621,17 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
-     * Handles a failed scan page read (ADR 0004 decision 7). An I/O error of the local storage fails stop (ADR 0007);
-     * any other storage or invariant failure, such as a checksum mismatch, fences. The caller holds no borrowed
-     * iterator.
+     * Handles a failed scan page read (ADR 0004 decision 7). An I/O error of the local storage fails stop (ADR 0007),
+     * and so does any other storage or invariant failure, such as a checksum mismatch, as a permanent fence of class A
+     * (ADR 0008). A closed or busy component fails only the page. The caller holds no borrowed iterator.
      */
     synchronized void scanReadFailed(String reason, Throwable cause) {
-        if (StorageErrors.isIoError(cause)) {
-            failStop(SCAN_STORAGE_FAILED, cause);
-        } else {
-            fence(reason, cause);
+        switch (StorageErrors.classify(cause)) {
+            case IO_ERROR -> failStop(SCAN_STORAGE_FAILED, cause);
+            // A closed or busy component, or a full volume (ADR 0006), is transient: only this page fails (ADR 0008
+            // decision 2).
+            case STATE, OUT_OF_SPACE -> { }
+            default -> fenceForGood(reason, cause);
         }
     }
 
@@ -625,8 +656,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /**
      * Fences the node for good and hands it to the fail-stop action: an install became ambiguous after its base was
-     * published or left the store missing entries (ADR 0003), the persistent Raft log failed (ADR 0005), or the local
-     * storage reported an I/O error (ADR 0007). Only a fresh instance recovers it.
+     * published or left the store missing entries (ADR 0003), the persistent Raft log failed, the local storage reported
+     * an I/O error (ADR 0007), or a permanent fence of class A or B was met (ADR 0008). Only a fresh instance recovers
+     * it.
      */
     synchronized void failStop(String reason, Throwable cause) {
         var fenced = fence(reason, cause);
@@ -704,7 +736,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             }
             return;
         }
-        fence("Unexpected snapshot installation in the retained-log profile", null);
+        fenceForGood("Unexpected snapshot installation in the retained-log profile", null);
     }
 
     /**
@@ -904,6 +936,19 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 }
             }
         }
+    }
+
+    /**
+     * A permanent fence of class A or B (ADR 0008): the node fails stop on every role. During the node's own orderly
+     * close, or once a failure already fenced it, it only fences. A close that Ratis starts, such as a group removal,
+     * is not the node's own. Callers hold the monitor.
+     */
+    private IOException fenceForGood(String reason, Throwable cause) {
+        if (orderlyClose || failure != null) {
+            return fence(reason, cause);
+        }
+        failStop(reason, cause);
+        return failure;
     }
 
     /** Callers hold the monitor. */

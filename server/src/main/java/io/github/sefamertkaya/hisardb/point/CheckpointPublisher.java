@@ -365,6 +365,11 @@ final class CheckpointPublisher implements AutoCloseable {
         }
     }
 
+    /** Whether a failure fenced this publisher for good: only a fresh owner, after a restart, publishes again. */
+    synchronized boolean isFenced() {
+        return failure != null;
+    }
+
     private void ensureUsable() throws IOException {
         if (closed) {
             throw new StorageErrors.Inactive("Checkpoint publisher is closed");

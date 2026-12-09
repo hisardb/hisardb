@@ -181,7 +181,12 @@ class PointCheckpointIT {
                 }
             });
         }
-        try (var cluster = PointFaultCluster.start(directory, hooks, (a, b) -> true, smallSegments())) {
+        // Several voters share this JVM: the fail stop fences and is recorded instead of ending the test run.
+        Consumer<RaftProperties> tuning = properties -> {
+            smallSegments().accept(properties);
+            properties.set(RatisPointNode.FAIL_STOP_KEY, "fence");
+        };
+        try (var cluster = PointFaultCluster.start(directory, hooks, (a, b) -> true, tuning)) {
             long applied = writeAndAwait(cluster);
             int leader = cluster.awaitLeader();
             int fencedSlot = (leader + 1) % PointFaultCluster.VOTERS;
@@ -205,6 +210,7 @@ class PointCheckpointIT {
                     return true;
                 }
             }, "the victim fences on the injected failure");
+            assertTrue(fenced.health().stopped(), "the failed application fails stop (ADR 0008)");
             assertThrows(IOException.class, () -> fenced.takeCheckpoint(3), "a fenced voter reports no new base");
             Path image = soleImage(cluster.voterRoot(fencedSlot));
             // The polling above can publish a later base before the failure, for example after a metadata entry.

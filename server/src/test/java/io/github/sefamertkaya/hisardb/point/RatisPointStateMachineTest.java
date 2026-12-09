@@ -65,8 +65,28 @@ final class RatisPointStateMachineTest {
                     .addPeers(different.getRaftPeerProto()).build());
             machine.notifyTermIndexUpdated(2, 1);
             assertEquals(0, machine.getLastAppliedTermIndex().getIndex());
-            var failure = assertThrows(IOException.class, machine::ensureReady);
-            assertEquals("Committed configuration does not match the fixed voter group", failure.getMessage());
+            assertThrows(IOException.class, machine::ensureReady);
+            var health = machine.health();
+            assertEquals(new RatisPointNode.Health(false, true,
+                    "Committed configuration does not match the fixed voter group"), health, "class B fails stop");
+        }
+    }
+
+    @Test
+    void healthReportsServingATransientReasonAndAFailStop() throws IOException {
+        try (var machine = createMachine()) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            assertEquals(new RatisPointNode.Health(false, false, "The committed point bootstrap has not been applied"),
+                    machine.health());
+            genesis(machine);
+            var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            assertEquals(RatisPointNode.Health.SERVING, machine.health());
+            machine.notifyGroupRemove();
+            assertEquals(java.util.List.of("Unexpected removal of the fixed voter group"), stops);
+            assertEquals(new RatisPointNode.Health(false, true, "Unexpected removal of the fixed voter group"),
+                    machine.health());
         }
     }
 
@@ -105,8 +125,16 @@ final class RatisPointStateMachineTest {
                     .toByteArray();
             unsupported[4] = 2;
             var failed = transaction(machine, 1, 3, ByteString.copyFrom(unsupported));
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
             assertThrows(CompletionException.class, () -> machine.applyTransaction(failed).join());
-            assertThrows(IOException.class, machine::takeSnapshot, "a fenced machine publishes nothing");
+            assertEquals(java.util.List.of("Committed point application failed"), stops, "class B fails stop");
+            // The undecodable entry fails stop (ADR 0008). A stopped machine refuses to publish or returns at once.
+            try {
+                assertTrue(machine.takeSnapshot() <= 2, "a stopped machine publishes nothing");
+            } catch (IOException refused) {
+                // Also nothing published.
+            }
             assertEquals(2, machine.getLatestSnapshot().getIndex(), "no base covers the failed entry");
             assertEquals(2, checkpoints.current().orElseThrow().index());
         }
@@ -124,9 +152,17 @@ final class RatisPointStateMachineTest {
             machine.notifyTermIndexUpdated(1, 0);
             machine.applyTransaction(transaction(machine, 1, 1,
                     PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
             assertThrows(IOException.class, machine::takeSnapshot);
             assertNull(machine.getLatestSnapshot(), "an uncertain publication is not reported to Ratis");
-            assertThrows(IOException.class, machine::takeSnapshot, "the fenced publisher refuses another attempt");
+            assertEquals(java.util.List.of(RatisPointStateMachine.CHECKPOINT_UNCERTAIN), stops,
+                    "a publisher fenced for good fails stop (ADR 0008)");
+            try {
+                assertTrue(machine.takeSnapshot() < 1, "the stopped machine publishes nothing");
+            } catch (IOException refused) {
+                // Also nothing published.
+            }
             assertNull(machine.getLatestSnapshot());
             try (var staging = java.nio.file.Files.list(directory.resolve("checkpoints")
                     .resolve(CheckpointPublisher.STAGING))) {
@@ -337,6 +373,8 @@ final class RatisPointStateMachineTest {
     @Test
     void anEntryBeyondTheOfferedBaseDuringAnInstallFencesTheNodeForGood() throws IOException {
         try (var machine = createMachine()) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
             machine.notifyTermIndexUpdated(1, 0);
             machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 10));
             machine.notifyTermIndexUpdated(1, 11);
@@ -345,6 +383,29 @@ final class RatisPointStateMachineTest {
             var failure = assertThrows(IOException.class, machine::checkActive);
             assertEquals("An entry beyond the offered base arrived during an install", failure.getMessage());
             assertTrue(machine.isFenced());
+            assertEquals(java.util.List.of("An entry beyond the offered base arrived during an install"), stops,
+                    "class B fails stop");
+        }
+    }
+
+    @Test
+    void anUnexpectedSnapshotInstallationOrANoncontiguousApplicationFailsStop() throws IOException {
+        try (var machine = createMachine()) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            machine.pause();
+            assertEquals(java.util.List.of("Unexpected snapshot installation in the retained-log profile"), stops);
+        }
+        try (var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("gap"),
+                INCARNATION), GROUP, INCARNATION)) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            genesis(machine);
+            var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            assertThrows(CompletionException.class,
+                    () -> machine.applyTransaction(transaction(machine, 1, 3, bootstrap)).join());
+            assertEquals(java.util.List.of("Committed point application failed"), stops, "a gap fails stop");
         }
     }
 
@@ -449,7 +510,8 @@ final class RatisPointStateMachineTest {
             failure.set(new IOException("a failure that is not RocksDB's"));
             assertThrows(CompletionException.class,
                     () -> machine.applyTransaction(transaction(machine, 1, 2, bootstrap)).join());
-            assertEquals(java.util.List.of(), stops, "other application failures only fence");
+            assertEquals(java.util.List.of("Committed point application failed"), stops,
+                    "any other application failure is a permanent fence and fails stop too (ADR 0008)");
             assertTrue(machine.isFenced());
         }
         try (var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("closing-storage"),
@@ -557,13 +619,14 @@ final class RatisPointStateMachineTest {
             genesis(machine);
             failure.set(new IOException("a failure that is not RocksDB's"));
             machine.notifyTermIndexUpdated(1, 1);
-            assertEquals(java.util.List.of(), stops, "other metadata failures only fence");
+            assertEquals(java.util.List.of("Committed point metadata application failed"), stops,
+                    "any other metadata failure is a permanent fence and fails stop too (ADR 0008)");
             assertTrue(machine.isFenced());
         }
     }
 
     @Test
-    void aScanReadIoErrorFailsStopWhileOtherReadFailuresFence() throws IOException {
+    void aScanReadFailureFailsStopUnlessItIsTransient() throws IOException {
         try (var machine = createMachine()) {
             var stops = new java.util.ArrayList<String>();
             machine.useFailStop((reason, cause) -> stops.add(reason));
@@ -581,8 +644,25 @@ final class RatisPointStateMachineTest {
             machine.scanReadFailed("A scan page read failed", new org.rocksdb.RocksDBException("block checksum mismatch",
                     new org.rocksdb.Status(org.rocksdb.Status.Code.Corruption, org.rocksdb.Status.SubCode.None,
                             "block checksum mismatch")));
-            assertEquals(java.util.List.of(), stops, "a corrupt block fences without a fail stop");
+            assertEquals(java.util.List.of("A scan page read failed"), stops, "a corrupt block fails stop (ADR 0008)");
             assertTrue(machine.isFenced());
+        }
+        try (var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("invariant"),
+                INCARNATION), GROUP, INCARNATION)) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            machine.scanReadFailed("A scan page read failed", new IllegalStateException("broken invariant"));
+            assertEquals(java.util.List.of("A scan page read failed"), stops, "a failed check fails stop");
+        }
+        try (var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("closing"),
+                INCARNATION), GROUP, INCARNATION)) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            machine.scanReadFailed("A scan page read failed", new org.rocksdb.RocksDBException("shutting down",
+                    new org.rocksdb.Status(org.rocksdb.Status.Code.ShutdownInProgress, org.rocksdb.Status.SubCode.None,
+                            "shutting down")));
+            assertEquals(java.util.List.of(), stops, "a closing store fails only the page");
+            org.junit.jupiter.api.Assertions.assertFalse(machine.isFenced());
         }
     }
 

@@ -506,6 +506,19 @@ final class RatisPointNode implements AutoCloseable {
         return Optional.empty();
     }
 
+    /**
+     * The node's availability (ADR 0008 decision 3). {@code stopped} means a fail stop, which ends the process unless
+     * a test replaced the fail-stop action. M3-01 exposes this through the deployment's probes.
+     */
+    record Health(boolean serving, boolean stopped, String reason) {
+        static final Health SERVING = new Health(true, false, "");
+    }
+
+    /** Whether this node serves requests and, if not, why. */
+    Health health() {
+        return stateMachine.health();
+    }
+
     /** Serialize the point RPC response with changes to the serving fence. */
     void replyWhileHealthy(Runnable reply) throws IOException {
         stateMachine.replyWhileReady(reply);

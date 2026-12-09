@@ -322,8 +322,10 @@ class PointScanRpcIT {
 
     @Test
     @Timeout(180)
-    void anIteratorFailureReturnsNoRowsReleasesTheViewAndFences() throws Exception {
-        try (var cluster = start(properties -> {}, (t, i, c) -> {})) {
+    void anIteratorFailureReturnsNoRowsReleasesTheViewAndFailsStopTheLeader() throws Exception {
+        // Several voters share this JVM: the fail stop fences and is recorded instead of ending the test run.
+        try (var cluster = start(properties -> properties.set(RatisPointNode.FAIL_STOP_KEY, "fence"),
+                (t, i, c) -> {})) {
             int leader = cluster.awaitLeader();
             var node = cluster.nodes().get(leader);
             try (var rpc = cluster.rpc(leader)) {
@@ -336,10 +338,21 @@ class PointScanRpcIT {
                 node.useScanCursors(iterator -> new FailingCursor(ScanPages.rocksCursor(iterator), calls, 3, 0));
                 assertReason(Status.Code.INTERNAL, null, () -> scan(stub, start(null, null, 2)));
                 assertEquals(3, calls.get());
-                assertTrue(node.isFenced(), "the storage failure fences the node");
+                // A corrupt block is a permanent fence of class A: the leader fails stop (ADR 0008).
+                var health = node.health();
+                assertTrue(health.stopped() && !health.serving(), health.toString());
+                assertEquals("A scan page read failed", health.reason());
                 assertEquals(0, node.scans().size());
                 assertEquals(0, node.liveSnapshots());
-                assertReason(Status.Code.INTERNAL, null, () -> scan(stub, start(null, null, 2)));
+                // A stopped node refuses as unavailable, so a client retargets.
+                assertReason(Status.Code.UNAVAILABLE, null, () -> scan(stub, start(null, null, 2)));
+            }
+            // The exit of a real process ends the leadership; here the stopped node is closed instead.
+            node.close();
+            int next = cluster.awaitLeaderExcluding(leader);
+            try (var rpc = cluster.rpc(next)) {
+                put(rpc.stub(), cluster, hex("09"), hex("bb"));
+                assertTrue(cluster.nodes().get(next).health().serving());
             }
         }
     }

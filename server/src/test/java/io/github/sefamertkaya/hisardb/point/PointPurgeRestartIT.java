@@ -165,6 +165,10 @@ class PointPurgeRestartIT {
                 assertThrows(IOException.class, () -> node.takeCheckpoint(3));
             }
             assertTrue(fired.get() >= PointFaultCluster.VOTERS, "the injected failure ran on every voter");
+            for (var node : cluster.nodes()) {
+                // The publisher is fenced for good, so the voter fails stop (ADR 0008).
+                assertEquals(RatisPointStateMachine.CHECKPOINT_UNCERTAIN, node.health().reason());
+            }
             Thread.sleep(2_000);
             for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
                 assertEquals(0, lowestSegmentStart(directory.resolve("point-" + slot)),

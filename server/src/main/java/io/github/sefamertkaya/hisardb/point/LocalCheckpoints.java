@@ -99,6 +99,11 @@ final class LocalCheckpoints implements AutoCloseable {
                 ByteString.copyFrom(CheckpointManifest.sha256(bytes)));
     }
 
+    /** Whether the publisher is fenced for good (ADR 0008). */
+    boolean publisherFenced() {
+        return publisher.isFenced();
+    }
+
     /**
      * Stages the applied prefix and publishes it. The caller must keep the store from advancing for the duration,
      * as the Ratis updater thread does while it runs a snapshot.

@@ -41,7 +41,8 @@ class PointApplyFailureIT {
 
     @Test
     @Timeout(60)
-    void aFailedLeaderBatchFencesQueuedReadsAndLaterCommittedProgress(@TempDir Path directory) throws Exception {
+    void aFailedLeaderBatchFailsStopAndFencesQueuedReadsAndLaterCommittedProgress(@TempDir Path directory)
+            throws Exception {
         var gatedSlot = new AtomicInteger(-1);
         var partition = new PointFaultCluster.Partition();
         var pause = new LeaderApplyGate(KEY);
@@ -51,7 +52,9 @@ class PointApplyFailureIT {
                 throw new IOException("Injected leader write failure before RocksDB sync");
             }
         });
-        try (var cluster = PointFaultCluster.start(directory, hooks, partition)) {
+        // Several voters share this JVM: the fail stop fences and is recorded instead of ending the test run.
+        try (var cluster = PointFaultCluster.start(directory, hooks, partition,
+                properties -> properties.set(RatisPointNode.FAIL_STOP_KEY, "fence"))) {
             int leaderSlot = cluster.awaitLeader();
             RatisPointNode failedLeader = cluster.nodes().get(leaderSlot);
             gatedSlot.set(leaderSlot);
@@ -74,9 +77,16 @@ class PointApplyFailureIT {
                 assertEquals(failedIndex - 1, failedLeader.logProgress().applied());
 
                 pause.release();
-                assertEquals(Status.Code.INTERNAL, failureStatus(pendingWrite));
-                assertEquals(Status.Code.INTERNAL, failureStatus(queuedRead));
+                // The leader fails stop (ADR 0008). Whether the failed apply or the stopped node answers first, the
+                // outcome is unknown to the client: INTERNAL or UNAVAILABLE.
+                var unknown = java.util.Set.of(Status.Code.INTERNAL, Status.Code.UNAVAILABLE);
+                var write = failureStatus(pendingWrite);
+                assertTrue(unknown.contains(write), write.toString());
+                var queued = failureStatus(queuedRead);
+                assertTrue(unknown.contains(queued), queued.toString());
                 assertEquals(failedIndex - 1, failedLeader.logProgress().applied());
+                // A failed check of committed application is a permanent fence: the leader fails stop (ADR 0008).
+                assertTrue(failedLeader.health().stopped(), failedLeader.health().toString());
             }
 
             partition.isolate(cluster.peerId(leaderSlot));
@@ -97,7 +107,7 @@ class PointApplyFailureIT {
             try (var rpc = cluster.rpc(leaderSlot)) {
                 var read = assertThrows(StatusRuntimeException.class, () -> rpc.stub()
                         .withDeadlineAfter(5, TimeUnit.SECONDS).get(PointFaultCluster.get(KEY)));
-                assertEquals(Status.Code.INTERNAL, read.getStatus().getCode());
+                assertEquals(Status.Code.UNAVAILABLE, read.getStatus().getCode());
             }
 
             failedLeader.close();

@@ -82,6 +82,12 @@ final class PointFaultCluster implements AutoCloseable {
         if (beforeWrites.size() != VOTERS || beforeLogFlushes.size() != VOTERS) {
             throw new IllegalArgumentException("Provide one write hook and one flush hook per voter");
         }
+        // Several voters share this JVM: a fail stop fences and stays visible through health() instead of ending the
+        // test run. A tuning may still choose another action.
+        Consumer<RaftProperties> fenced = properties -> {
+            properties.set(RatisPointNode.FAIL_STOP_KEY, "fence");
+            tuning.accept(properties);
+        };
         var incarnation = newIncarnation();
         var peers = newPeers();
         var group = RaftGroup.valueOf(RaftGroupId.randomId(), peers);
@@ -90,7 +96,7 @@ final class PointFaultCluster implements AutoCloseable {
             for (int slot = 0; slot < VOTERS; slot++) {
                 var peer = peers.get(slot);
                 nodes.add(RatisPointNode.start(directory.resolve(peer.getId().toString()), peer.getId(), group,
-                        incarnation, beforeLogFlushes.get(slot), beforeWrites.get(slot), allowPeerMessage, tuning,
+                        incarnation, beforeLogFlushes.get(slot), beforeWrites.get(slot), allowPeerMessage, fenced,
                         publisherHook));
             }
             return new PointFaultCluster(directory, incarnation, peers, nodes, group);

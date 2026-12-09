@@ -23,8 +23,9 @@ import org.rocksdb.RocksIterator;
  * previous page and skips it by byte equality, never by deriving a next key. It stops at the row limit, or before the
  * serialized response with its token would exceed {@link #MAX_PAGE_BYTES}, and looks ahead one row to decide whether
  * a token follows. The iterator status is checked after every seek and next. A storage or invariant failure discards
- * the page, closes the borrow, releases the view and then fences the node through the failure callback; it never
- * returns rows, an empty page or a terminal page.
+ * the page, closes the borrow, releases the view and then reports the failure through the callback, which
+ * fails stop the node unless the failure is transient (ADR 0008); it never returns rows, an empty page or a terminal
+ * page.
  *
  * <p>A page is returned only if its view is still live after the read, so a lease that ends or a leadership change
  * that releases the view during the read requires a restart. This class neither submits markers nor checks the term:
@@ -74,7 +75,7 @@ final class ScanPages {
     /** A verified token of a live view: the scan continues after {@code lastKey}. */
     record Continuation(ScanRegistry.Captured view, ByteString lastKey) {}
 
-    /** A storage or invariant failure while reading a page. The node is fenced by the time it is thrown. */
+    /** A storage or invariant failure while reading a page. It was reported to the failure callback first. */
     static final class StorageFailure extends IOException {
         StorageFailure(String message, Throwable cause) {
             super(message, cause);
