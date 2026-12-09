@@ -72,7 +72,7 @@ final class PointVoterProcess implements AutoCloseable {
         }
     }
 
-    record Progress(long flushed, long committed, long applied, boolean leader) {}
+    record Progress(long flushed, long committed, long applied, boolean leader, long term) {}
 
     // The before-commit log-worker hook has an index but no term.
     record CutPoint(long term, long index, long flushed, long committed, long applied) {}
@@ -193,7 +193,7 @@ final class PointVoterProcess implements AutoCloseable {
     private static Progress parseProgress(String encoded) {
         String[] values = encoded.split(" ");
         return new Progress(Long.parseLong(values[0]), Long.parseLong(values[1]), Long.parseLong(values[2]),
-                Boolean.parseBoolean(values[3]));
+                Boolean.parseBoolean(values[3]), Long.parseLong(values[4]));
     }
 
     void requestBootstrap() throws IOException {
@@ -513,7 +513,8 @@ final class PointVoterProcess implements AutoCloseable {
         private static Progress reportProgress(RatisPointNode node, Path control, Progress previous)
                 throws IOException {
             var log = node.logProgress();
-            var update = new Progress(log.flushed(), log.committed(), log.applied(), node.isLeader());
+            var update = new Progress(log.flushed(), log.committed(), log.applied(), node.isLeader(),
+                    node.currentTerm());
             if (previous == null || !update.equals(previous)) {
                 publish(control, "progress", encodeProgress(update));
             }
@@ -521,8 +522,8 @@ final class PointVoterProcess implements AutoCloseable {
         }
 
         private static String encodeProgress(Progress progress) {
-            return "%d %d %d %s".formatted(progress.flushed(), progress.committed(),
-                    progress.applied(), progress.leader());
+            return "%d %d %d %s %d".formatted(progress.flushed(), progress.committed(),
+                    progress.applied(), progress.leader(), progress.term());
         }
 
         private static void report(RatisPointNode node, Path control, ByteString incarnation, Gate gate,
