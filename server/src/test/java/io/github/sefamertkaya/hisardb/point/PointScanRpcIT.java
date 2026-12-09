@@ -432,7 +432,21 @@ class PointScanRpcIT {
                 hold.set(false);
                 released.get().countDown();
                 assertEquals(List.of(row(hex("01"), hex("aa"))), held.get(30, TimeUnit.SECONDS).getRowsList());
-                var end = scan(stub, next);
+                // The server returns the slot after the page is sent and the marker's submission ends, so the client may
+                // see the page first (CI run 48368117364). A busy answer is retryable with the same request.
+                ScanResponse end = null;
+                long retryUntil = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+                while (end == null) {
+                    try {
+                        end = scan(stub, next);
+                    } catch (StatusRuntimeException busy) {
+                        if (busy.getStatus().getCode() != Status.Code.RESOURCE_EXHAUSTED
+                                || System.nanoTime() > retryUntil) {
+                            throw busy;
+                        }
+                        Thread.sleep(20);
+                    }
+                }
                 assertEquals(List.of(row(hex("02"), hex("bb"))), end.getRowsList(), "the same request, retried");
                 assertFalse(end.hasContinuation());
 

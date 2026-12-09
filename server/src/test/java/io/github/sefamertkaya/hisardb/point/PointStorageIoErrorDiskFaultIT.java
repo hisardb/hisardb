@@ -81,7 +81,10 @@ class PointStorageIoErrorDiskFaultIT {
             cluster.device(victim).sync();
             cluster.device(victim).remountReadOnly();
             failing.requestCheckpoint();
-            String console = awaitFailStop(failing, RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED, EROFS);
+            // A committed entry that the follower applies meanwhile may meet the read-only volume first (disk fault run
+            // 48368116251): either local write fails stop on EROFS.
+            String console = awaitFailStop(failing, Set.of(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED,
+                    "Point storage failed"), EROFS);
             System.out.println("Checkpoint failure on a read-only filesystem: " + DiskFaultCluster.stopReport(console));
             System.out.println("Repair after the read-only remount: " + cluster.device(victim).repair());
             cluster.recoverAndConverge(victim);
@@ -177,6 +180,16 @@ class PointStorageIoErrorDiskFaultIT {
      * Checks one fail stop with status 70, {@code reason} and a cause that reports {@code errno}, the C library's text,
      * which only this test reads, and returns the console.
      */
+    private static String awaitFailStop(PointVoterProcess voter, Set<String> reasons, String errno) throws Exception {
+        var exit = voter.awaitExit(Duration.ofSeconds(60));
+        assertEquals(FailStop.EXIT_STATUS, exit.status(), exit.console());
+        List<String> stops = exit.console().lines().filter(line -> line.startsWith("HisarDB fail stop:")).toList();
+        assertEquals(1, stops.size(), exit.console());
+        assertTrue(reasons.contains(stops.get(0).substring("HisarDB fail stop: ".length())), exit.console());
+        assertTrue(exit.console().contains(errno), "the cause reports " + errno + ":\n" + exit.console());
+        return exit.console();
+    }
+
     private static String awaitFailStop(PointVoterProcess voter, String reason, String errno) throws Exception {
         var exit = voter.awaitExit(Duration.ofSeconds(60));
         assertEquals(FailStop.EXIT_STATUS, exit.status(), exit.console());
