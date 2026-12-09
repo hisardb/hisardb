@@ -64,7 +64,7 @@ final class PointRecoveryWitness {
      */
     static Loaded read(Path voterRoot, ByteString incarnation) throws IOException {
         if (!Files.isDirectory(voterRoot, NOFOLLOW_LINKS)) {
-            throw new IOException("Missing or invalid voter directory");
+            throw new StorageErrors.CheckFailed("Missing or invalid voter directory");
         }
         if (incarnation == null || incarnation.size() != PointCommand.IDENTITY_BYTES) {
             throw new IllegalArgumentException("A 16-byte incarnation is required");
@@ -74,7 +74,8 @@ final class PointRecoveryWitness {
         var generations = StoreGenerations.list(voterRoot);
         boolean genesis = generations.stream().anyMatch(path -> path.getFileName().toString().equals(GENESIS));
         if (ledger.isEmpty() && !genesis) {
-            throw new IOException("The voter directory has neither a witness ledger nor its genesis generation");
+            throw new StorageErrors.CheckFailed(
+                    "The voter directory has neither a witness ledger nor its genesis generation");
         }
         var positions = new ArrayList<Position>(ledger.orElse(List.of()));
         for (Path generation : generations) {
@@ -86,7 +87,7 @@ final class PointRecoveryWitness {
         for (Position position : positions) {
             if (previous != null && (position.term() < previous.term()
                     || (position.index() == previous.index() && position.term() != previous.term()))) {
-                throw new IOException("Prior point generations disagree on their durable Raft positions");
+                throw new StorageErrors.CheckFailed("Prior point generations disagree on their durable Raft positions");
             }
             previous = position;
         }
@@ -103,7 +104,7 @@ final class PointRecoveryWitness {
         var positions = new ArrayList<Position>();
         readGeneration(checkpoint, incarnation, false, positions, true, expectedBinding);
         if (positions.size() != 1) {
-            throw new IOException("A checkpoint requires exactly one point-state marker");
+            throw new StorageErrors.CheckFailed("A checkpoint requires exactly one point-state marker");
         }
         return positions.getFirst();
     }
@@ -112,7 +113,8 @@ final class PointRecoveryWitness {
             List<Position> positions, boolean checkBinding, CheckpointManifest.Identity expectedBinding)
             throws IOException {
         if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) {
-            throw new IOException("Missing or invalid prior point generation: " + directory.getFileName());
+            throw new StorageErrors.CheckFailed(
+                    "Missing or invalid prior point generation: " + directory.getFileName());
         }
         Path current = directory.resolve("CURRENT");
         try (var entries = Files.newDirectoryStream(directory)) {
@@ -123,7 +125,8 @@ final class PointRecoveryWitness {
             }
             while (files.hasNext()) {
                 if (!Files.isRegularFile(files.next(), NOFOLLOW_LINKS)) {
-                    throw new IOException("Unexpected file type in prior point generation: " + directory.getFileName());
+                    throw new StorageErrors.CheckFailed(
+                            "Unexpected file type in prior point generation: " + directory.getFileName());
                 }
             }
         }
@@ -175,7 +178,8 @@ final class PointRecoveryWitness {
                     int length = db.get(handles.getFirst(), reads, STATE_KEY, marker);
                     if (length == RocksDB.NOT_FOUND) {
                         if (db.getLatestSequenceNumber() != 0) {
-                            throw new IOException("A previously written point generation has no state marker");
+                            throw new StorageErrors.CheckFailed(
+                                    "A previously written point generation has no state marker");
                         }
                     } else {
                         Position position = decode(marker, length, incarnation);
@@ -186,7 +190,8 @@ final class PointRecoveryWitness {
                                 CheckpointBinding.requireMatches(binding, bindingLength, expectedBinding,
                                         position.index());
                             } else if (bindingLength != RocksDB.NOT_FOUND) {
-                                throw new IOException("A legacy checkpoint cannot contain an embedded binding");
+                                throw new StorageErrors.CheckFailed(
+                                        "A legacy checkpoint cannot contain an embedded binding");
                             }
                         }
                         positions.add(position);
@@ -200,29 +205,31 @@ final class PointRecoveryWitness {
 
     private static void requireManifest(Path directory, Path current) throws IOException {
         if (!Files.isRegularFile(current, NOFOLLOW_LINKS)) {
-            throw new IOException("Missing or invalid CURRENT in prior point generation: " + directory.getFileName());
+            throw new StorageErrors.CheckFailed(
+                    "Missing or invalid CURRENT in prior point generation: " + directory.getFileName());
         }
         try (var input = Files.newInputStream(current, READ, NOFOLLOW_LINKS)) {
             String target = new String(input.readNBytes(64), StandardCharsets.US_ASCII);
             if (!MANIFEST_POINTER.matcher(target).matches() || input.read() != -1
                     || !Files.isRegularFile(directory.resolve(target.stripTrailing()), NOFOLLOW_LINKS)) {
-                throw new IOException("Invalid manifest pointer in prior point generation: " + directory.getFileName());
+                throw new StorageErrors.CheckFailed(
+                        "Invalid manifest pointer in prior point generation: " + directory.getFileName());
             }
         }
     }
 
     private static Position decode(byte[] marker, int length, ByteString incarnation) throws IOException {
         if (length != STATE_BYTES) {
-            throw new IOException("Invalid prior point-state marker length");
+            throw new StorageErrors.CheckFailed("Invalid prior point-state marker length");
         }
         var fields = ByteBuffer.wrap(marker);
         if (fields.getInt() != FORMAT_VERSION) {
-            throw new IOException("Unsupported prior point-state marker version");
+            throw new StorageErrors.CheckFailed("Unsupported prior point-state marker version");
         }
         byte[] identity = new byte[PointCommand.IDENTITY_BYTES];
         fields.get(identity);
         if (!incarnation.equals(ByteString.copyFrom(identity))) {
-            throw new IOException("Prior point-state marker has a different incarnation");
+            throw new StorageErrors.CheckFailed("Prior point-state marker has a different incarnation");
         }
         long term = fields.getLong();
         long index = fields.getLong();
@@ -230,7 +237,7 @@ final class PointRecoveryWitness {
         int outcomes = fields.getInt();
         if (term <= 0 || index < 0 || watermark < -1 || watermark > PointCommand.MAX_TIMESTAMP_MILLIS
                 || outcomes < 0 || outcomes > MAX_OUTCOMES || (watermark == -1 && outcomes != 0)) {
-            throw new IOException("Invalid fields in prior point-state marker");
+            throw new StorageErrors.CheckFailed("Invalid fields in prior point-state marker");
         }
         return new Position(term, index);
     }

@@ -84,7 +84,12 @@ final class CheckpointPublisher implements AutoCloseable {
     }
 
     /** The caller's stage is older than, or conflicts with, the published checkpoint, or its ticket is retired. */
-    static final class PublicationRejectedException extends IOException {
+    static final class PublicationRejectedException extends IOException implements StorageErrors.Classified {
+        @Override
+        public StorageErrors.Kind kind() {
+            return StorageErrors.Kind.STATE;
+        }
+
         PublicationRejectedException(String message) {
             super(message);
         }
@@ -110,10 +115,11 @@ final class CheckpointPublisher implements AutoCloseable {
             synchronized (CheckpointPublisher.this) {
                 ensureUsable();
                 if (released) {
-                    throw new IOException("Checkpoint pin is closed");
+                    throw new StorageErrors.Inactive("Checkpoint pin is closed");
                 }
                 if (!identity.equals(expected)) {
-                    throw new IOException("Checkpoint belongs to a different group, incarnation or voter configuration");
+                    throw new StorageErrors.CheckFailed(
+                            "Checkpoint belongs to a different group, incarnation or voter configuration");
                 }
                 verifyPublished(published, Math.min(limit, maxBytes));
                 return published;
@@ -263,7 +269,7 @@ final class CheckpointPublisher implements AutoCloseable {
     synchronized Pin pin() throws IOException {
         ensureUsable();
         if (current == null) {
-            throw new IOException("No published checkpoint to pin");
+            throw new StorageErrors.CheckFailed("No published checkpoint to pin");
         }
         pins.merge(current.imageName(), 1, Integer::sum);
         return new Pin(current);
@@ -281,12 +287,12 @@ final class CheckpointPublisher implements AutoCloseable {
         requireCurrent(ticket);
         Path realStage = stage.toAbsolutePath();
         if (!staging.equals(realStage.getParent()) || !Files.isDirectory(realStage, NOFOLLOW_LINKS)) {
-            throw new IOException("A stage must be a directory directly inside the staging directory");
+            throw new StorageErrors.CheckFailed("A stage must be a directory directly inside the staging directory");
         }
         // Cheap checks first. Nothing is hashed until the stage sits in the owner's private directory.
         CheckpointManifest manifest = CheckpointStage.readManifest(realStage, identity);
         if (manifest.totalBytes() > maxBytes) {
-            throw new IOException("Checkpoint manifest exceeds the size limit");
+            throw new StorageErrors.CheckFailed("Checkpoint manifest exceeds the size limit");
         }
         if (current != null) {
             if (manifest.index() < current.index()) {
@@ -319,7 +325,7 @@ final class CheckpointPublisher implements AutoCloseable {
             // Only this owner can reach the image now, so what is verified is what the pointer will name.
             var verified = CheckpointStage.verify(image, identity, maxBytes);
             if (!verified.manifest().equals(manifest)) {
-                throw new IOException("The staged image changed after its manifest was checked");
+                throw new StorageErrors.CheckFailed("The staged image changed after its manifest was checked");
             }
             CheckpointStage.syncImage(image);
             force(images);
@@ -361,10 +367,10 @@ final class CheckpointPublisher implements AutoCloseable {
 
     private void ensureUsable() throws IOException {
         if (closed) {
-            throw new IOException("Checkpoint publisher is closed");
+            throw new StorageErrors.Inactive("Checkpoint publisher is closed");
         }
         if (failure != null) {
-            throw new IOException("Checkpoint publisher is fenced", failure);
+            throw new StorageErrors.Inactive("Checkpoint publisher is fenced", failure);
         }
     }
 
@@ -393,13 +399,13 @@ final class CheckpointPublisher implements AutoCloseable {
         PointerRecord record = decodePointer(readPointer(pointer));
         Path image = images.resolve(record.imageName());
         if (!Files.isDirectory(image, NOFOLLOW_LINKS)) {
-            throw new IOException("The published pointer names a missing checkpoint image");
+            throw new StorageErrors.CheckFailed("The published pointer names a missing checkpoint image");
         }
         var verified = CheckpointStage.verifyPublished(image, identity, legacyIdentity, maxBytes);
         CheckpointManifest manifest = verified.manifest();
         if (manifest.term() != record.term() || manifest.index() != record.index()
                 || !MessageDigest.isEqual(manifestDigest(image), record.manifestDigest())) {
-            throw new IOException("The published pointer does not match its checkpoint image");
+            throw new StorageErrors.CheckFailed("The published pointer does not match its checkpoint image");
         }
         current = new Published(record.term(), record.index(), record.imageName(), image, manifest);
         if (pruneOnOpen) {
@@ -410,7 +416,7 @@ final class CheckpointPublisher implements AutoCloseable {
     private void verifyPublished(Published published, long limit) throws IOException {
         var verified = CheckpointStage.verifyPublished(published.directory(), identity, legacyIdentity, limit);
         if (!published.manifest().equals(verified.manifest())) {
-            throw new IOException("The pinned checkpoint manifest changed after publication");
+            throw new StorageErrors.CheckFailed("The pinned checkpoint manifest changed after publication");
         }
     }
 
@@ -438,7 +444,7 @@ final class CheckpointPublisher implements AutoCloseable {
                     try {
                         CheckpointStage.deleteTree(entry);
                     } catch (IOException failed) {
-                        if (StorageErrors.isVerifiedIoError(failed)) {
+                        if (StorageErrors.isIoError(failed)) {
                             throw failed;
                         }
                         // Retried by the next prune or open.
@@ -447,7 +453,7 @@ final class CheckpointPublisher implements AutoCloseable {
             }
             force(images);
         } catch (IOException | RuntimeException failed) {
-            if (StorageErrors.isVerifiedIoError(failed)) {
+            if (StorageErrors.isIoError(failed)) {
                 if (failure == null) {
                     failure = new IOException("Pruning superseded checkpoint images failed", failed);
                 } else {
@@ -489,51 +495,51 @@ final class CheckpointPublisher implements AutoCloseable {
 
     private static PointerRecord decodePointer(byte[] encoded) throws IOException {
         if (encoded.length <= CheckpointManifest.DIGEST_BYTES) {
-            throw new IOException("Truncated checkpoint pointer");
+            throw new StorageErrors.CheckFailed("Truncated checkpoint pointer");
         }
         int bodyLength = encoded.length - CheckpointManifest.DIGEST_BYTES;
         byte[] body = java.util.Arrays.copyOf(encoded, bodyLength);
         if (!MessageDigest.isEqual(CheckpointManifest.sha256(body),
                 java.util.Arrays.copyOfRange(encoded, bodyLength, encoded.length))) {
-            throw new IOException("Checkpoint pointer digest mismatch");
+            throw new StorageErrors.CheckFailed("Checkpoint pointer digest mismatch");
         }
         try {
             ByteBuffer in = ByteBuffer.wrap(body);
             if (in.getInt() != POINTER_MAGIC || in.getInt() != POINTER_VERSION) {
-                throw new IOException("Unsupported checkpoint pointer");
+                throw new StorageErrors.CheckFailed("Unsupported checkpoint pointer");
             }
             long term = in.getLong();
             long index = in.getLong();
             int length = Short.toUnsignedInt(in.getShort());
             if (term < 0 || index < 0 || length == 0 || length > MAX_NAME_BYTES || length > in.remaining()) {
-                throw new IOException("Invalid checkpoint pointer fields");
+                throw new StorageErrors.CheckFailed("Invalid checkpoint pointer fields");
             }
             byte[] name = new byte[length];
             in.get(name);
             byte[] digest = new byte[CheckpointManifest.DIGEST_BYTES];
             if (in.remaining() != digest.length) {
-                throw new IOException("Invalid checkpoint pointer length");
+                throw new StorageErrors.CheckFailed("Invalid checkpoint pointer length");
             }
             in.get(digest);
             String imageName = new String(name, StandardCharsets.US_ASCII);
             if (!IMAGE_NAME.matcher(imageName).matches()) {
-                throw new IOException("Invalid checkpoint image name");
+                throw new StorageErrors.CheckFailed("Invalid checkpoint image name");
             }
             return new PointerRecord(term, index, imageName, digest);
         } catch (BufferUnderflowException e) {
-            throw new IOException("Malformed checkpoint pointer", e);
+            throw new StorageErrors.CheckFailed("Malformed checkpoint pointer", e);
         }
     }
 
     private static byte[] readPointer(Path pointer) throws IOException {
         var attributes = Files.readAttributes(pointer, BasicFileAttributes.class, NOFOLLOW_LINKS);
         if (!attributes.isRegularFile() || attributes.size() > MAX_POINTER_BYTES) {
-            throw new IOException("The checkpoint pointer must be a small regular file");
+            throw new StorageErrors.CheckFailed("The checkpoint pointer must be a small regular file");
         }
         try (var in = Files.newInputStream(pointer, READ, NOFOLLOW_LINKS)) {
             byte[] bytes = in.readNBytes(MAX_POINTER_BYTES + 1);
             if (bytes.length > MAX_POINTER_BYTES) {
-                throw new IOException("The checkpoint pointer must be a small regular file");
+                throw new StorageErrors.CheckFailed("The checkpoint pointer must be a small regular file");
             }
             return bytes;
         }
@@ -552,16 +558,17 @@ final class CheckpointPublisher implements AutoCloseable {
     private static CheckpointPublisher acquire(Path root, Identity identity, Identity legacyIdentity, long maxBytes,
             Hook hook) throws IOException {
         if (!Files.readAttributes(root, BasicFileAttributes.class, NOFOLLOW_LINKS).isDirectory()) {
-            throw new IOException("The checkpoint root must be an existing directory");
+            throw new StorageErrors.CheckFailed("The checkpoint root must be an existing directory");
         }
         Path lockPath = root.resolve(LOCK_FILE);
         var attributes = Files.readAttributes(lockPath, BasicFileAttributes.class, NOFOLLOW_LINKS);
         Object key = attributes.fileKey();
         if (!attributes.isRegularFile() || attributes.size() != 0 || key == null) {
-            throw new IOException("The publisher lock must be an existing empty regular file with a stable identity");
+            throw new StorageErrors.CheckFailed(
+                    "The publisher lock must be an existing empty regular file with a stable identity");
         }
         if (!LOCKS_IN_THIS_PROCESS.add(key)) {
-            throw new IOException("The checkpoint root is already owned by this process");
+            throw new StorageErrors.CheckFailed("The checkpoint root is already owned by this process");
         }
         FileChannel channel = null;
         try {
@@ -573,11 +580,11 @@ final class CheckpointPublisher implements AutoCloseable {
                 throw new IOException("The checkpoint root lock overlaps a lock in this process", e);
             }
             if (exclusive == null) {
-                throw new IOException("The checkpoint root is already owned by another process");
+                throw new StorageErrors.CheckFailed("The checkpoint root is already owned by another process");
             }
             if (!key.equals(Files.readAttributes(lockPath, BasicFileAttributes.class, NOFOLLOW_LINKS).fileKey())) {
                 exclusive.release();
-                throw new IOException("The publisher lock file was replaced while it was being locked");
+                throw new StorageErrors.CheckFailed("The publisher lock file was replaced while it was being locked");
             }
             return new CheckpointPublisher(root, identity, legacyIdentity, maxBytes, hook, key, channel, exclusive);
         } catch (IOException | RuntimeException | Error failure) {
@@ -623,7 +630,8 @@ final class CheckpointPublisher implements AutoCloseable {
         for (Path directory : List.of(staging, images)) {
             if (!Files.isDirectory(directory, NOFOLLOW_LINKS)
                     || !Files.getFileStore(directory).equals(Files.getFileStore(root))) {
-                throw new IOException("The checkpoint root needs real staging and image directories on its filesystem");
+                throw new StorageErrors.CheckFailed(
+                        "The checkpoint root needs real staging and image directories on its filesystem");
             }
         }
     }

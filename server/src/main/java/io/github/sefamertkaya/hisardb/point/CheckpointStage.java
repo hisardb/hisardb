@@ -57,7 +57,7 @@ final class CheckpointStage {
             throw new IllegalArgumentException("Invalid stage name or size limit");
         }
         if (!Files.isDirectory(stagingRoot, NOFOLLOW_LINKS)) {
-            throw new IOException("Missing or invalid staging directory");
+            throw new StorageErrors.CheckFailed("Missing or invalid staging directory");
         }
         Path stage = stagingRoot.resolve(name);
         Files.createDirectory(stage);
@@ -80,7 +80,7 @@ final class CheckpointStage {
             force(stagingRoot);
             Staged verified = verify(stage, identity, maxBytes);
             if (!verified.manifest().equals(manifest)) {
-                throw new IOException("Staged checkpoint differs from the captured manifest");
+                throw new StorageErrors.CheckFailed("Staged checkpoint differs from the captured manifest");
             }
             return verified;
         } catch (IOException | RuntimeException | Error failure) {
@@ -108,25 +108,25 @@ final class CheckpointStage {
         requireDirectory(stage);
         Set<String> entries = names(stage);
         if (!entries.equals(Set.of(DATA, MANIFEST))) {
-            throw new IOException("A checkpoint stage requires exactly a data directory and a manifest");
+            throw new StorageErrors.CheckFailed("A checkpoint stage requires exactly a data directory and a manifest");
         }
         CheckpointManifest manifest = readManifest(stage, expected, legacy);
         if (manifest.totalBytes() > maxBytes) {
-            throw new IOException("Checkpoint manifest exceeds the size limit");
+            throw new StorageErrors.CheckFailed("Checkpoint manifest exceeds the size limit");
         }
         Path data = stage.resolve(DATA);
         requireDirectory(data);
         List<FileEntry> actual = inventory(data, maxBytes);
         if (!actual.equals(manifest.files())) {
-            throw new IOException("Checkpoint files differ from the manifest inventory");
+            throw new StorageErrors.CheckFailed("Checkpoint files differ from the manifest inventory");
         }
         var position = PointRecoveryWitness.readCheckpointPosition(data, expected.incarnation(),
                 manifest.isLegacy() ? null : expected);
         if (position.term() != manifest.term() || position.index() != manifest.index()) {
-            throw new IOException("Manifest position disagrees with the embedded point-state marker");
+            throw new StorageErrors.CheckFailed("Manifest position disagrees with the embedded point-state marker");
         }
         if (!inventory(data, maxBytes).equals(manifest.files())) {
-            throw new IOException("Opening the checkpoint changed its files");
+            throw new StorageErrors.CheckFailed("Opening the checkpoint changed its files");
         }
         return new Staged(stage, manifest);
     }
@@ -143,23 +143,24 @@ final class CheckpointStage {
         Path manifestPath = stage.resolve(MANIFEST);
         requireRegular(manifestPath);
         if (Files.size(manifestPath) > MAX_MANIFEST_BYTES) {
-            throw new IOException("Checkpoint manifest is too large");
+            throw new StorageErrors.CheckFailed("Checkpoint manifest is too large");
         }
         CheckpointManifest manifest = CheckpointManifest.decode(Files.readAllBytes(manifestPath));
         if (manifest.isLegacy() && legacy == null) {
-            throw new IOException("Legacy checkpoint manifests require an existing published pointer");
+            throw new StorageErrors.CheckFailed("Legacy checkpoint manifests require an existing published pointer");
         }
         if (!manifest.identity().equals(manifest.isLegacy() ? legacy : expected)) {
-            throw new IOException("Checkpoint belongs to a different group, incarnation or voter configuration");
+            throw new StorageErrors.CheckFailed(
+                    "Checkpoint belongs to a different group, incarnation or voter configuration");
         }
         if (manifest.stateFormat() != RocksPointStore.FORMAT_VERSION
                 || manifest.commandVersion() != PointCommandCodec.VERSION
                 || !CheckpointManifest.BYTEWISE_COMPARATOR.equals(manifest.comparator())) {
-            throw new IOException("Unsupported checkpoint state format, command version or comparator");
+            throw new StorageErrors.CheckFailed("Unsupported checkpoint state format, command version or comparator");
         }
         if (!manifest.isLegacy()
                 && manifest.configurationIndex() != CheckpointManifest.FIXED_CONFIGURATION_INDEX) {
-            throw new IOException("Unsupported checkpoint configuration index");
+            throw new StorageErrors.CheckFailed("Unsupported checkpoint configuration index");
         }
         return manifest;
     }
@@ -208,7 +209,7 @@ final class CheckpointStage {
             requireRegular(file);
             total += Files.size(file);
             if (total > maxBytes || count++ == CheckpointManifest.MAX_FILES) {
-                throw new IOException("Checkpoint exceeds its file or size limit");
+                throw new StorageErrors.CheckFailed("Checkpoint exceeds its file or size limit");
             }
         }
         var files = new ArrayList<FileEntry>();
@@ -219,16 +220,16 @@ final class CheckpointStage {
             long length = Files.size(file);
             total += length;
             if (total > maxBytes || files.size() == CheckpointManifest.MAX_FILES) {
-                throw new IOException("Checkpoint exceeds its file or size limit");
+                throw new StorageErrors.CheckFailed("Checkpoint exceeds its file or size limit");
             }
             try {
                 files.add(new FileEntry(name, length, ByteString.copyFrom(digest(file, length))));
             } catch (IllegalArgumentException e) {
-                throw new IOException("Unexpected checkpoint file name: " + name, e);
+                throw new StorageErrors.CheckFailed("Unexpected checkpoint file name: " + name, e);
             }
         }
         if (files.isEmpty()) {
-            throw new IOException("Checkpoint contains no files");
+            throw new StorageErrors.CheckFailed("Checkpoint contains no files");
         }
         return files;
     }
@@ -259,20 +260,20 @@ final class CheckpointStage {
             }
         }
         if (read != expectedLength) {
-            throw new IOException("Checkpoint file changed while it was hashed: " + file.getFileName());
+            throw new StorageErrors.CheckFailed("Checkpoint file changed while it was hashed: " + file.getFileName());
         }
         return digest.digest();
     }
 
     private static void requireDirectory(Path path) throws IOException {
         if (!Files.isDirectory(path, NOFOLLOW_LINKS)) {
-            throw new IOException("Expected a directory that is not a link: " + path.getFileName());
+            throw new StorageErrors.CheckFailed("Expected a directory that is not a link: " + path.getFileName());
         }
     }
 
     private static void requireRegular(Path path) throws IOException {
         if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) {
-            throw new IOException("Expected a regular file that is not a link: " + path.getFileName());
+            throw new StorageErrors.CheckFailed("Expected a regular file that is not a link: " + path.getFileName());
         }
     }
 

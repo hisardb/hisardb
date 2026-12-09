@@ -24,11 +24,12 @@ final class CheckpointBinding {
     static void requireMatches(byte[] value, int length, CheckpointManifest.Identity expected, long appliedIndex)
             throws IOException {
         if (length == org.rocksdb.RocksDB.NOT_FOUND) {
-            throw new IOException("Missing embedded checkpoint binding");
+            throw new StorageErrors.CheckFailed("Missing embedded checkpoint binding");
         }
         if (length != ENCODED_BYTES || appliedIndex < CONFIGURATION_INDEX
                 || !Arrays.equals(value, encode(expected))) {
-            throw new IOException("Embedded checkpoint binding disagrees with the expected checkpoint identity");
+            throw new StorageErrors.CheckFailed(
+                    "Embedded checkpoint binding disagrees with the expected checkpoint identity");
         }
     }
 }

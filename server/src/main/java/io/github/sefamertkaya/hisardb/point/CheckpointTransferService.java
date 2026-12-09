@@ -131,7 +131,7 @@ final class CheckpointTransferService {
             out.onCompleted();
         } catch (IOException | RuntimeException failure) {
             // The pin is closed by now. A send that failed because the requester went away is not a storage error.
-            if (StorageErrors.isVerifiedIoError(failure)) {
+            if (StorageErrors.isIoError(failure)) {
                 storageIoError.accept(failure);
             }
             if (!out.isCancelled()) {
@@ -148,7 +148,7 @@ final class CheckpointTransferService {
         MessageDigest digest = sha256();
         try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
             if (channel.size() != file.length()) {
-                throw new IOException("The published image no longer matches its manifest");
+                throw new StorageErrors.CheckFailed("The published image no longer matches its manifest");
             }
             var buffer = ByteBuffer.allocate((int) Math.min(CHUNK_BYTES, Math.max(1, file.length())));
             long offset = 0;
@@ -157,7 +157,7 @@ final class CheckpointTransferService {
                 buffer.limit((int) Math.min(buffer.capacity(), file.length() - offset));
                 while (buffer.hasRemaining()) {
                     if (channel.read(buffer) < 0) {
-                        throw new IOException("The published image is shorter than its manifest");
+                        throw new StorageErrors.CheckFailed("The published image is shorter than its manifest");
                     }
                 }
                 buffer.flip();
@@ -174,7 +174,7 @@ final class CheckpointTransferService {
             }
         }
         if (!MessageDigest.isEqual(digest.digest(), file.sha256().toByteArray())) {
-            throw new IOException("The published image no longer matches its manifest digest");
+            throw new StorageErrors.CheckFailed("The published image no longer matches its manifest digest");
         }
         return true;
     }

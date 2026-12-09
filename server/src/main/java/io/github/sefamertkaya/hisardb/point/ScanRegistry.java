@@ -47,7 +47,12 @@ final class ScanRegistry implements AutoCloseable {
     private boolean closed;
 
     /** The registry is full: the scan is refused before anything is submitted. */
-    static final class CapacityExhausted extends IOException {
+    static final class CapacityExhausted extends IOException implements StorageErrors.Classified {
+        @Override
+        public StorageErrors.Kind kind() {
+            return StorageErrors.Kind.STATE;
+        }
+
         CapacityExhausted() {
             super("All " + MAX_PINS + " scan pins of this process are in use");
         }
@@ -186,7 +191,7 @@ final class ScanRegistry implements AutoCloseable {
     synchronized PinnedSnapshots.Borrow borrow(ByteString scanId) throws IOException {
         var view = live(scanId);
         if (view == null || !view.captured()) {
-            throw new IOException("No captured view for this scan");
+            throw new StorageErrors.CheckFailed("No captured view for this scan");
         }
         return view.pins.borrow(view.pin);
     }

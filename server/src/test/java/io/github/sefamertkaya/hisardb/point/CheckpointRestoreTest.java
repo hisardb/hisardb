@@ -257,7 +257,7 @@ class CheckpointRestoreTest {
     }
 
     @Test
-    void aFailedLinkFallsBackToACopyWithTheSameState() throws Exception {
+    void aFilesystemWithoutLinksFallsBackToACopyWithTheSameState() throws Exception {
         var script = history();
         var live = boundStore("live");
         for (Entry entry : script) {
@@ -271,9 +271,15 @@ class CheckpointRestoreTest {
         var restored = track(RocksPointStore.restore(temp.resolve("copied"), data, INCARNATION, 2, BASE,
                 (term, index, command) -> {}, (link, existing) -> {
                     attempts[0]++;
-                    throw new IOException("links are not available");
+                    throw new UnsupportedOperationException("links are not available");
                 }));
         assertTrue(attempts[0] > 0, "the linker must have been tried");
+        // ADR 0007: an I/O failure of the link is a storage failure, and a copy would hide it.
+        assertThrows(IOException.class, () -> RocksPointStore.restore(temp.resolve("refused"), data, INCARNATION, 2,
+                BASE, (term, index, command) -> {}, (link, existing) -> {
+                    throw new java.nio.file.FileSystemException(link.toString(), null, "Read-only file system");
+                }));
+        assertFalse(Files.exists(temp.resolve("refused")), "a refused restore leaves no generation");
         try (Stream<Path> tables = Files.list(data)) {
             for (Path table : tables.filter(path -> path.getFileName().toString().endsWith(".sst")).toList()) {
                 Path copy = temp.resolve("copied").resolve(table.getFileName());

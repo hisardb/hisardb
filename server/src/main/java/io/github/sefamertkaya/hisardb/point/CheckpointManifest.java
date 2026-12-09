@@ -126,27 +126,27 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
 
     static CheckpointManifest decode(byte[] encoded) throws IOException {
         if (encoded.length <= DIGEST_BYTES) {
-            throw new IOException("Truncated checkpoint manifest");
+            throw new StorageErrors.CheckFailed("Truncated checkpoint manifest");
         }
         int bodyLength = encoded.length - DIGEST_BYTES;
         byte[] body = java.util.Arrays.copyOf(encoded, bodyLength);
         if (!MessageDigest.isEqual(sha256(body), java.util.Arrays.copyOfRange(encoded, bodyLength, encoded.length))) {
-            throw new IOException("Checkpoint manifest digest mismatch");
+            throw new StorageErrors.CheckFailed("Checkpoint manifest digest mismatch");
         }
         try {
             ByteBuffer in = ByteBuffer.wrap(body);
             if (in.getInt() != MAGIC) {
-                throw new IOException("Unsupported checkpoint manifest");
+                throw new StorageErrors.CheckFailed("Unsupported checkpoint manifest");
             }
             int version = in.getInt();
             if (version != LEGACY_VERSION && version != VERSION) {
-                throw new IOException("Unsupported checkpoint manifest");
+                throw new StorageErrors.CheckFailed("Unsupported checkpoint manifest");
             }
             int stateFormat = in.getInt();
             int commandVersion = in.getInt();
             int comparatorLength = Short.toUnsignedInt(in.getShort());
             if (comparatorLength > MAX_COMPARATOR_BYTES) {
-                throw new IOException("Invalid checkpoint comparator name");
+                throw new StorageErrors.CheckFailed("Invalid checkpoint comparator name");
             }
             String comparator = new String(take(in, comparatorLength), StandardCharsets.US_ASCII);
             var identity = new Identity(ByteString.copyFrom(take(in, GROUP_BYTES)),
@@ -156,13 +156,13 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
             long index = in.getLong();
             int count = in.getInt();
             if (count < 1 || count > MAX_FILES) {
-                throw new IOException("Invalid checkpoint file count");
+                throw new StorageErrors.CheckFailed("Invalid checkpoint file count");
             }
             var files = new ArrayList<FileEntry>(count);
             for (int i = 0; i < count; i++) {
                 int nameLength = Short.toUnsignedInt(in.getShort());
                 if (nameLength == 0 || nameLength > MAX_NAME_BYTES) {
-                    throw new IOException("Invalid checkpoint file name length");
+                    throw new StorageErrors.CheckFailed("Invalid checkpoint file name length");
                 }
                 String name = new String(take(in, nameLength), StandardCharsets.US_ASCII);
                 long length = in.getLong();
@@ -172,16 +172,16 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
             if (version == VERSION) {
                 configurationIndex = in.getLong();
                 if (configurationIndex < 0) {
-                    throw new IOException("Invalid checkpoint configuration index");
+                    throw new StorageErrors.CheckFailed("Invalid checkpoint configuration index");
                 }
             }
             if (in.hasRemaining()) {
-                throw new IOException("Trailing bytes in checkpoint manifest");
+                throw new StorageErrors.CheckFailed("Trailing bytes in checkpoint manifest");
             }
             return new CheckpointManifest(identity, stateFormat, commandVersion, comparator, term, index, files,
                     configurationIndex);
         } catch (BufferUnderflowException | IllegalArgumentException e) {
-            throw new IOException("Malformed checkpoint manifest", e);
+            throw new StorageErrors.CheckFailed("Malformed checkpoint manifest", e);
         }
     }
 

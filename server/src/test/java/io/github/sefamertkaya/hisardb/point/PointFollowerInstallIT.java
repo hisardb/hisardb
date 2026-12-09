@@ -126,7 +126,7 @@ class PointFollowerInstallIT {
             for (var node : cluster.nodes()) {
                 node.onTransferChunk((file, offset) -> {
                     if (failures.incrementAndGet() <= 3) {
-                        throw new IOException("injected transfer failure " + failures.get());
+                        throw new StorageErrors.TransferFailed("injected transfer failure " + failures.get());
                     }
                 });
             }

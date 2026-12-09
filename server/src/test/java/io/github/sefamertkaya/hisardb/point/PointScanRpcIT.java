@@ -620,7 +620,9 @@ class PointScanRpcIT {
         public void status() throws RocksDBException {
             cursor.status();
             if (calls.incrementAndGet() == failAt) {
-                throw new RocksDBException("injected iterator failure");
+                // A corrupt block fences (ADR 0007, ADR 0008). An I/O error would fail stop this test's JVM.
+                throw new RocksDBException("injected block checksum mismatch", new org.rocksdb.Status(
+                        org.rocksdb.Status.Code.Corruption, org.rocksdb.Status.SubCode.None, "block checksum mismatch"));
             }
         }
     }

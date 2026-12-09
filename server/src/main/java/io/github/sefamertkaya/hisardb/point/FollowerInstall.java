@@ -221,7 +221,7 @@ final class FollowerInstall implements AutoCloseable {
                 throw error;
             } catch (IOException | RuntimeException failure) {
                 lastFailure = failure;
-                if (StorageErrors.isVerifiedIoError(failure)) {
+                if (StorageErrors.isIoError(failure)) {
                     // ADR 0007: an I/O error of the local storage, met while staging, recording or publishing, is not
                     // retried. A failed transfer is: its failure came through gRPC.
                     machine.failStop(RatisPointStateMachine.INSTALL_STORAGE_FAILED, failure);
@@ -278,7 +278,7 @@ final class FollowerInstall implements AutoCloseable {
         }
         var peer = leader == null ? null : group.getPeer(RaftPeerId.valueOf(leader));
         if (peer == null || localId.equals(peer.getId())) {
-            throw new IOException("The notifying leader is not a peer of the group");
+            throw new StorageErrors.CheckFailed("The notifying leader is not a peer of the group");
         }
         Path stage = publisher.stagingDirectory().resolve("install-" + UUID.randomUUID());
         var staged = CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage,
@@ -290,7 +290,8 @@ final class FollowerInstall implements AutoCloseable {
             // follower has seen that term.
             long term = machine.currentTerm();
             if (offered.getTerm() > term) {
-                throw new IOException("The offered base term " + offered.getTerm() + " is above the local term " + term);
+                throw new StorageErrors.CheckFailed(
+                        "The offered base term " + offered.getTerm() + " is above the local term " + term);
             }
             machine.beginInstall(offered);
         } catch (IOException | RuntimeException refused) {
@@ -356,9 +357,10 @@ final class FollowerInstall implements AutoCloseable {
      * and must see exactly the position that the attempt answered.
      */
     RocksPointStore reopen(TermIndex expected) throws IOException {
-        var current = publisher.current().orElseThrow(() -> new IOException("No published base to reopen from"));
+        var current = publisher.current().orElseThrow(() -> new StorageErrors.CheckFailed(
+                "No published base to reopen from"));
         if (current.term() != expected.getTerm() || current.index() != expected.getIndex()) {
-            throw new IOException("The published base " + current.term() + ":" + current.index()
+            throw new StorageErrors.CheckFailed("The published base " + current.term() + ":" + current.index()
                     + " is not the installed position " + expected);
         }
         return CheckpointRestore.restore(publisher, voterRoot.resolve(GENERATION_PREFIX + UUID.randomUUID()),
@@ -383,7 +385,7 @@ final class FollowerInstall implements AutoCloseable {
             StoreGenerations.retire(voterRoot, generation);
         } catch (IOException | RuntimeException failure) {
             lastFailure = failure;
-            if (StorageErrors.isVerifiedIoError(failure)) {
+            if (StorageErrors.isIoError(failure)) {
                 machine.failStop(RatisPointStateMachine.INSTALL_STORAGE_FAILED, failure);
             }
         }

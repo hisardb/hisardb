@@ -117,7 +117,7 @@ final class RatisPointStateMachineTest {
         var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
         var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION, cut -> {
             if (cut == CheckpointPublisher.Cut.POINTER_SWITCHED) {
-                throw new IOException("Injected failure after the pointer switch");
+                throw new StorageErrors.CheckFailed("Injected failure after the pointer switch");
             }
         });
         try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
@@ -141,7 +141,7 @@ final class RatisPointStateMachineTest {
         var first = new java.util.concurrent.atomic.AtomicBoolean(true);
         var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION, cut -> {
             if (cut == CheckpointPublisher.Cut.MANIFEST_CHECKED && first.getAndSet(false)) {
-                throw new IOException("Injected rejection before the stage moved");
+                throw new StorageErrors.CheckFailed("Injected rejection before the stage moved");
             }
         });
         try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
@@ -167,7 +167,7 @@ final class RatisPointStateMachineTest {
             if (cut == CheckpointPublisher.Cut.MANIFEST_CHECKED) {
                 attempts.incrementAndGet();
                 if (failures.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
-                    throw new IOException("Injected checkpoint failure");
+                    throw new StorageErrors.CheckFailed("Injected checkpoint failure");
                 }
             }
         });
@@ -209,7 +209,7 @@ final class RatisPointStateMachineTest {
             if (cut == CheckpointPublisher.Cut.MANIFEST_CHECKED) {
                 attempts.incrementAndGet();
                 if (failures.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
-                    throw new IOException("Injected checkpoint failure");
+                    throw new StorageErrors.CheckFailed("Injected checkpoint failure");
                 }
             }
         });
@@ -499,7 +499,7 @@ final class RatisPointStateMachineTest {
             machine.ensureReady();
 
             now.addAndGet(1_000_000_000);
-            injected.set(new java.nio.file.FileSystemException("image", null, StorageErrors.EIO));
+            injected.set(new java.nio.file.FileSystemException("image", null, "Read-only file system"));
             assertThrows(IOException.class, machine::takeSnapshot);
             assertEquals(java.util.List.of(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED), stops);
             assertTrue(machine.isFenced());
@@ -535,9 +535,9 @@ final class RatisPointStateMachineTest {
             machine.useFailStop((reason, cause) -> stops.add(reason));
             genesis(machine);
             machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
-            failure.set(new org.rocksdb.RocksDBException("While fdatasync: 000004.log: " + StorageErrors.EIO,
+            failure.set(new org.rocksdb.RocksDBException("While fdatasync: 000004.log: " + "Input/output error",
                     new org.rocksdb.Status(org.rocksdb.Status.Code.IOError, org.rocksdb.Status.SubCode.None,
-                            "While fdatasync: 000004.log: " + StorageErrors.EIO)));
+                            "While fdatasync: 000004.log: " + "Input/output error")));
             machine.notifyTermIndexUpdated(1, 2);
             assertEquals(java.util.List.of("Point storage failed"), stops);
             assertTrue(machine.isFenced());
@@ -568,9 +568,9 @@ final class RatisPointStateMachineTest {
             var stops = new java.util.ArrayList<String>();
             machine.useFailStop((reason, cause) -> stops.add(reason));
             machine.scanReadFailed("A scan page read failed", new org.rocksdb.RocksDBException(
-                    "While pread offset 0 len 4096: 000012.sst: " + StorageErrors.EIO,
+                    "While pread offset 0 len 4096: 000012.sst: " + "Input/output error",
                     new org.rocksdb.Status(org.rocksdb.Status.Code.IOError, org.rocksdb.Status.SubCode.None,
-                            "While pread offset 0 len 4096: 000012.sst: " + StorageErrors.EIO)));
+                            "While pread offset 0 len 4096: 000012.sst: " + "Input/output error")));
             assertEquals(java.util.List.of(RatisPointStateMachine.SCAN_STORAGE_FAILED), stops);
             assertTrue(machine.isFenced());
         }
@@ -585,6 +585,37 @@ final class RatisPointStateMachineTest {
             assertTrue(machine.isFenced());
         }
     }
+
+    @Test
+    void aFreeSpaceProbeIoErrorFailsStop() throws Exception {
+        try (var machine = createMachine()) {
+            var stops = new java.util.concurrent.CopyOnWriteArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            var space = new StorageSpace(() -> {
+                throw new java.io.UncheckedIOException(new IOException("Input/output error"));
+            }, 0, 0, true, java.time.Duration.ofSeconds(1), System::nanoTime);
+            space.useActions(new StorageSpace.Actions() {
+                @Override
+                public void requestCheckpoint() {}
+
+                @Override
+                public void releaseViews() {}
+
+                @Override
+                public void probeFailed(Throwable failure) {
+                    machine.spaceProbeFailed(failure);
+                }
+            });
+            assertEquals(StorageSpace.Level.NORMAL, space.sample(), "the level stays");
+            long deadline = System.nanoTime() + 5_000_000_000L;
+            while (stops.isEmpty() && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertEquals(java.util.List.of(RatisPointStateMachine.SPACE_PROBE_FAILED), stops);
+            space.close();
+        }
+    }
+
 
     private static void genesis(RatisPointStateMachine machine) {
         machine.notifyConfigurationChanged(1, 0, RaftConfigurationProto.newBuilder()

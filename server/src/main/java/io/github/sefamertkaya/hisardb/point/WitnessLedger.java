@@ -56,32 +56,32 @@ final class WitnessLedger {
             return Optional.empty();
         }
         if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) {
-            throw new IOException("The witness ledger is not a regular file");
+            throw new StorageErrors.CheckFailed("The witness ledger is not a regular file");
         }
         long size = Files.size(file);
         long count = (size - HEADER_BYTES - DIGEST_BYTES) / POSITION_BYTES;
         if (count < 0 || count > MAX_POSITIONS || size != HEADER_BYTES + count * POSITION_BYTES + DIGEST_BYTES) {
-            throw new IOException("The witness ledger has an invalid length");
+            throw new StorageErrors.CheckFailed("The witness ledger has an invalid length");
         }
         var body = ByteBuffer.wrap(Files.readAllBytes(file));
         if (body.capacity() != size) {
-            throw new IOException("The witness ledger changed while it was read");
+            throw new StorageErrors.CheckFailed("The witness ledger changed while it was read");
         }
         byte[] digest = digest(body.array(), body.capacity() - DIGEST_BYTES);
         if (!MessageDigest.isEqual(digest, java.util.Arrays.copyOfRange(body.array(), body.capacity() - DIGEST_BYTES,
                 body.capacity()))) {
-            throw new IOException("The witness ledger is damaged");
+            throw new StorageErrors.CheckFailed("The witness ledger is damaged");
         }
         if (body.getInt() != MAGIC || body.getInt() != VERSION) {
-            throw new IOException("The witness ledger has an unknown format");
+            throw new StorageErrors.CheckFailed("The witness ledger has an unknown format");
         }
         byte[] identity = new byte[PointCommand.IDENTITY_BYTES];
         body.get(identity);
         if (!incarnation.equals(ByteString.copyFrom(identity))) {
-            throw new IOException("The witness ledger belongs to a different incarnation");
+            throw new StorageErrors.CheckFailed("The witness ledger belongs to a different incarnation");
         }
         if (body.getInt() != count) {
-            throw new IOException("The witness ledger has an invalid position count");
+            throw new StorageErrors.CheckFailed("The witness ledger has an invalid position count");
         }
         var positions = new ArrayList<PointRecoveryWitness.Position>();
         long previous = -1;
@@ -89,7 +89,7 @@ final class WitnessLedger {
             long term = body.getLong();
             long index = body.getLong();
             if (term <= 0 || index <= previous) {
-                throw new IOException("The witness ledger has invalid positions");
+                throw new StorageErrors.CheckFailed("The witness ledger has invalid positions");
             }
             previous = index;
             positions.add(new PointRecoveryWitness.Position(term, index));
@@ -104,7 +104,7 @@ final class WitnessLedger {
                 .sorted(Comparator.comparingLong(PointRecoveryWitness.Position::index)).toList());
         for (int i = 1; i < sorted.size(); i++) {
             if (sorted.get(i).index() == sorted.get(i - 1).index()) {
-                throw new IOException("Witnesses with one index and two terms cannot be recorded");
+                throw new StorageErrors.CheckFailed("Witnesses with one index and two terms cannot be recorded");
             }
         }
         if (sorted.size() > MAX_POSITIONS) {

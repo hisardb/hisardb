@@ -137,7 +137,7 @@ final class RocksPointStore implements AutoCloseable {
     /** RocksDB's own count of the snapshots it holds for this generation. */
     synchronized long liveSnapshots() throws IOException {
         if (closed) {
-            throw new IOException("Point store is closed");
+            throw new StorageErrors.Inactive("Point store is closed");
         }
         try {
             return db.getLongProperty("rocksdb.num-snapshots");
@@ -189,8 +189,9 @@ final class RocksPointStore implements AutoCloseable {
 
     /**
      * Builds a fresh writable generation in {@code directory} from the files of a verified checkpoint and opens it. The
-     * checkpoint is never opened in place. Immutable SST files are hard-linked when the filesystem allows it and copied
-     * otherwise. Every other file is copied, because RocksDB rewrites them on open. The persisted state must carry the
+     * checkpoint is never opened in place. Immutable SST files are hard-linked, and copied only on a filesystem without
+     * hard links: a link that fails with an I/O error stops the restore (ADR 0007). Every other file is copied, because
+     * RocksDB rewrites them on open. The persisted state must carry the
      * expected position and incarnation and an occupancy counter that matches the stored retry outcomes. On any failure
      * the partial generation is removed. The caller applies the committed suffix from {@code expectedIndex + 1}.
      */
@@ -257,14 +258,15 @@ final class RocksPointStore implements AutoCloseable {
             }
             State restored = readState(opened, handles.get(0), incarnation);
             if (restored.term() != expectedTerm || restored.index() != expectedIndex) {
-                throw new IOException("The restored state is at term " + restored.term() + ", index "
+                throw new StorageErrors.CheckFailed("The restored state is at term " + restored.term() + ", index "
                         + restored.index() + " instead of the checkpoint position");
             }
             requireOccupancy(opened, handles, restored);
             byte[] pending = expectedIdentity == null ? null
                     : prepareCheckpointBinding(opened, handles.getFirst(), expectedIdentity, restored.index());
             if (expectedIdentity != null && (pending != null) != legacy) {
-                throw new IOException("The restored checkpoint binding does not match the manifest version");
+                throw new StorageErrors.CheckFailed(
+                        "The restored checkpoint binding does not match the manifest version");
             }
             var store = new RocksPointStore(directory, incarnation, MAX_OUTCOMES, opened, handles, beforeWrite);
             store.state = restored;
@@ -310,21 +312,22 @@ final class RocksPointStore implements AutoCloseable {
 
     private static void materialize(Path source, Path target, FileLinker linker) throws IOException {
         if (!Files.isDirectory(source, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("The checkpoint data directory is missing");
+            throw new StorageErrors.CheckFailed("The checkpoint data directory is missing");
         }
         var copied = new ArrayList<Path>();
         try (var entries = Files.newDirectoryStream(source)) {
             for (Path file : entries) {
                 if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                    throw new IOException("Unexpected entry in the checkpoint: " + file.getFileName());
+                    throw new StorageErrors.CheckFailed("Unexpected entry in the checkpoint: " + file.getFileName());
                 }
                 Path destination = target.resolve(file.getFileName().toString());
                 if (file.getFileName().toString().endsWith(".sst")) {
                     try {
                         linker.link(destination, file);
                     } catch (IOException | UnsupportedOperationException linkFailure) {
-                        if (StorageErrors.isVerifiedIoError(linkFailure)) {
-                            // ADR 0007: a copy would hide the device error.
+                        if (StorageErrors.isIoError(linkFailure)) {
+                            // ADR 0007: an I/O failure of the link is a storage failure, and a copy would hide it.
+                            // Only a filesystem without hard links falls back to a copy.
                             throw linkFailure instanceof IOException io ? io
                                     : new IOException("Linking a table file failed", linkFailure);
                         }
@@ -353,16 +356,16 @@ final class RocksPointStore implements AutoCloseable {
             throws RocksDBException, IOException {
         byte[] marker = db.get(metadataFamily, STATE_KEY);
         if (marker == null || marker.length != 2 * Integer.BYTES + 3 * Long.BYTES + ID_BYTES) {
-            throw new IOException("The checkpoint has no valid point-state marker");
+            throw new StorageErrors.CheckFailed("The checkpoint has no valid point-state marker");
         }
         ByteBuffer in = ByteBuffer.wrap(marker);
         if (in.getInt() != FORMAT_VERSION) {
-            throw new IOException("Unsupported point-state format");
+            throw new StorageErrors.CheckFailed("Unsupported point-state format");
         }
         byte[] stored = new byte[ID_BYTES];
         in.get(stored);
         if (!incarnation.equals(ByteString.copyFrom(stored))) {
-            throw new IOException("The checkpoint belongs to a different incarnation");
+            throw new StorageErrors.CheckFailed("The checkpoint belongs to a different incarnation");
         }
         long term = in.getLong();
         long index = in.getLong();
@@ -371,7 +374,7 @@ final class RocksPointStore implements AutoCloseable {
         if (term <= 0 || index < 0 || watermark < UNINITIALIZED_WATERMARK
                 || watermark > PointCommand.MAX_TIMESTAMP_MILLIS || count < 0 || count > MAX_OUTCOMES
                 || (watermark == UNINITIALIZED_WATERMARK && count != 0)) {
-            throw new IOException("Invalid fields in the point-state marker");
+            throw new StorageErrors.CheckFailed("Invalid fields in the point-state marker");
         }
         return new State(term, index, watermark, count);
     }
@@ -389,7 +392,7 @@ final class RocksPointStore implements AutoCloseable {
                 iterator.status();
             }
             if (entries != restored.outcomeCount()) {
-                throw new IOException("The retry occupancy counter disagrees with the stored outcomes");
+                throw new StorageErrors.CheckFailed("The retry occupancy counter disagrees with the stored outcomes");
             }
         }
     }
@@ -407,7 +410,7 @@ final class RocksPointStore implements AutoCloseable {
         ensureHealthy();
         if (!incarnation.equals(identity.incarnation()) || (checkpointIdentity != null
                 && !checkpointIdentity.equals(identity))) {
-            throw new IOException("Cannot change the point store's checkpoint identity");
+            throw new StorageErrors.CheckFailed("Cannot change the point store's checkpoint identity");
         }
         if (checkpointIdentity != null) {
             return;
@@ -487,13 +490,13 @@ final class RocksPointStore implements AutoCloseable {
     synchronized PointRecoveryWitness.Position checkpointTo(Path checkpointDirectory) throws IOException {
         ensureHealthy();
         if (state.index() < 0) {
-            throw new IOException("No applied prefix is available to checkpoint");
+            throw new StorageErrors.CheckFailed("No applied prefix is available to checkpoint");
         }
         // RocksDB hard-links immutable files only within one filesystem. Otherwise it copies the whole database while
         // the monitor blocks ordered application, and the caller's size limit could apply only after that copy.
         Path target = checkpointDirectory.toAbsolutePath().getParent();
         if (target == null || !Files.getFileStore(directory).equals(Files.getFileStore(target))) {
-            throw new IOException("A checkpoint must be staged on the live store's filesystem");
+            throw new StorageErrors.CheckFailed("A checkpoint must be staged on the live store's filesystem");
         }
         try (var checkpoint = Checkpoint.create(db)) {
             checkpoint.createCheckpoint(checkpointDirectory.toString());
@@ -518,10 +521,10 @@ final class RocksPointStore implements AutoCloseable {
 
     synchronized void ensureHealthy() throws IOException {
         if (closed) {
-            throw new IOException("Point store is closed");
+            throw new StorageErrors.Inactive("Point store is closed");
         }
         if (failure != null) {
-            throw new IOException("Point store is fenced", failure);
+            throw new StorageErrors.Inactive("Point store is fenced", failure);
         }
     }
 
@@ -534,13 +537,13 @@ final class RocksPointStore implements AutoCloseable {
 
     private IOException fence(String message, Exception cause) {
         failure = cause instanceof RocksDBException ? new StorageFailure(message, cause)
-                : new IOException(message, cause);
+                : new StorageErrors.CheckFailed(message, cause);
         return failure;
     }
 
     private Applied bootstrap(PointCommand.Bootstrap bootstrap) throws IOException {
         if (!incarnation.equals(bootstrap.incarnation())) {
-            throw new IOException("Committed bootstrap has a different cluster incarnation");
+            throw new StorageErrors.CheckFailed("Committed bootstrap has a different cluster incarnation");
         }
         long watermark = state.watermark() == UNINITIALIZED_WATERMARK
                 ? bootstrap.sampleMillis()
@@ -550,7 +553,7 @@ final class RocksPointStore implements AutoCloseable {
 
     private void requireBootstrap() throws IOException {
         if (state.watermark() == UNINITIALIZED_WATERMARK) {
-            throw new IOException("Point application requires a committed bootstrap");
+            throw new StorageErrors.CheckFailed("Point application requires a committed bootstrap");
         }
     }
 
@@ -606,13 +609,13 @@ final class RocksPointStore implements AutoCloseable {
                 byte[] entry = iterator.key();
                 if (entry.length <= Long.BYTES + ID_BYTES
                         || entry.length > Long.BYTES + ID_BYTES + PointCommand.MAX_KEY_BYTES) {
-                    throw new IOException("Malformed point expiry entry");
+                    throw new StorageErrors.CheckFailed("Malformed point expiry entry");
                 }
                 var encoded = ByteBuffer.wrap(entry);
                 long expiration = encoded.getLong();
                 long timestamp = encoded.getLong(entry.length - ID_BYTES) >>> 16;
                 if (expiration != timestamp + RETENTION_MILLIS || remaining == 0) {
-                    throw new IOException("Inconsistent point expiry entry");
+                    throw new StorageErrors.CheckFailed("Inconsistent point expiry entry");
                 }
                 if (expiration > watermark) {
                     break;
@@ -631,7 +634,7 @@ final class RocksPointStore implements AutoCloseable {
 
     private static void validateFingerprint(byte[] fingerprint) throws IOException {
         if (fingerprint == null || fingerprint.length != FINGERPRINT_BYTES) {
-            throw new IOException("Invalid point outcome fingerprint");
+            throw new StorageErrors.CheckFailed("Invalid point outcome fingerprint");
         }
     }
 

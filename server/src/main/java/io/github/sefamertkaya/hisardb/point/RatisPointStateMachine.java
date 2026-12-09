@@ -53,6 +53,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String SCAN_STORAGE_FAILED = "Point storage failed while reading a scan page";
     static final String TRANSFER_STORAGE_FAILED = "Point storage failed while serving a checkpoint";
     static final String INSTALL_STORAGE_FAILED = "Point storage failed during an install";
+    static final String SPACE_PROBE_FAILED = "Point storage failed while reading its free space";
     private volatile CheckpointBackoff checkpointBackoff;
     private final java.util.concurrent.atomic.AtomicInteger requestedCheckpoints =
             new java.util.concurrent.atomic.AtomicInteger();
@@ -61,6 +62,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile FailStop failStopAction = FailStop.FENCE;
     /** How many times Ratis has started a reload, which is when it consumed an install answer. */
     private long reloadsStarted;
+    private boolean stopped;
     private volatile ScanRegistry scans;
 
     RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation) {
@@ -165,7 +167,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 }
                 return base.index();
             } catch (IOException | RuntimeException e) {
-                if (StorageErrors.isVerifiedIoError(e)) {
+                if (StorageErrors.isIoError(e)) {
                     // ADR 0007: an I/O error of the local storage is not retried. Other failures, out of space
                     // included (ADR 0006), are retried after the backoff.
                     failStop(CHECKPOINT_STORAGE_FAILED, e);
@@ -272,7 +274,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     public synchronized TransactionContext startTransaction(RaftClientRequest request) throws IOException {
         ensureActive();
         if (!(request.getMessage() instanceof LocalCommand)) {
-            throw new IOException("Point commands require the local admission path");
+            throw new StorageErrors.CheckFailed("Point commands require the local admission path");
         }
         return super.startTransaction(request);
     }
@@ -312,7 +314,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static PointCommand decodeCommand(LogEntryProto entry) throws IOException {
         ByteString bytes = entry.getStateMachineLogEntry().getLogData();
         if (bytes.size() > PointCommand.MAX_MESSAGE_BYTES) {
-            throw new IOException("Persisted point command exceeds its size limit");
+            throw new StorageErrors.CheckFailed("Persisted point command exceeds its size limit");
         }
         return PointCommandCodec.decode(com.google.protobuf.ByteString.copyFrom(bytes.asReadOnlyByteBuffer()));
     }
@@ -369,7 +371,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
-     * Ratis 3.2.1 calls this whenever the leader it knows changes, including to none when an election starts. A view
+     * Ratis 3.2.1 calls this when this node learns of a new leader, itself included, but not when the leader it knows
+     * becomes none ({@code ServerState.setLeader}); a step-down of this node reaches {@link #notifyNotLeader}. A view
      * is bound to the term of its marker, so every view of this process ends.
      */
     @Override
@@ -418,7 +421,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     @Override
     public CompletableFuture<Message> query(Message message) {
-        return CompletableFuture.failedFuture(new IOException("Point reads require committed markers"));
+        return CompletableFuture.failedFuture(new StorageErrors.CheckFailed("Point reads require committed markers"));
     }
 
     @Override
@@ -490,13 +493,15 @@ final class RatisPointStateMachine extends BaseStateMachine {
         ensureActive();
         var base = published;
         if (base != null && offered.getIndex() <= base.getIndex()) {
-            throw new IOException("The offered position " + offered + " is not ahead of the published base "
+            throw new StorageErrors.CheckFailed(
+                    "The offered position " + offered + " is not ahead of the published base "
                     + base.getTermIndex());
         }
         // The attempt fetches only offers at or beyond the log end, which is at or beyond the applied prefix. This is
         // the local guard that an answer never moves the store back.
         if (offered.getIndex() <= getLastAppliedTermIndex().getIndex()) {
-            throw new IOException("The offered position " + offered + " is not ahead of the applied prefix "
+            throw new StorageErrors.CheckFailed(
+                    "The offered position " + offered + " is not ahead of the applied prefix "
                     + getLastAppliedTermIndex());
         }
         installTarget = offered;
@@ -520,7 +525,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         ensureActive();
         var current = published;
         if (current == null || !current.getTermIndex().equals(base)) {
-            throw new IOException("The base " + base + " is not the one this follower reports");
+            throw new StorageErrors.CheckFailed("The base " + base + " is not the one this follower reports");
         }
         installTarget = base;
         skippedDuringInstall = false;
@@ -574,7 +579,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             var log = getServer().getNow(null).getDivision(getGroupId()).getRaftLog();
             return log.getNextIndex() - 1;
         } catch (NullPointerException | IOException missing) {
-            throw new IOException("The Raft division is not available", missing);
+            throw new StorageErrors.Inactive("The Raft division is not available", missing);
         }
     }
 
@@ -582,7 +587,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         try {
             return getServer().getNow(null).getDivision(getGroupId()).getInfo().getCurrentTerm();
         } catch (NullPointerException | IOException missing) {
-            throw new IOException("The Raft division is not available", missing);
+            throw new StorageErrors.Inactive("The Raft division is not available", missing);
         }
     }
 
@@ -592,7 +597,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * iterator.
      */
     synchronized void scanReadFailed(String reason, Throwable cause) {
-        if (StorageErrors.isVerifiedIoError(cause)) {
+        if (StorageErrors.isIoError(cause)) {
             failStop(SCAN_STORAGE_FAILED, cause);
         } else {
             fence(reason, cause);
@@ -625,13 +630,31 @@ final class RatisPointStateMachine extends BaseStateMachine {
      */
     synchronized void failStop(String reason, Throwable cause) {
         var fenced = fence(reason, cause);
+        stopped = true;
         installing = true;
         failStopAction.stop(reason, fenced);
     }
 
-    /** Fails stop from a new thread, for a caller that holds a lock that must not be held while taking this monitor. */
+    /**
+     * Fails stop from a new thread, for a caller that holds a lock that must not be held while taking this monitor, or
+     * that runs on a foreign thread. Nothing happens if the node already failed stop or closes itself (ADR 0007
+     * decision 3).
+     */
     void failStopLater(String reason, Throwable cause) {
-        Thread.ofPlatform().daemon().name("hisardb-fail-stop").start(() -> failStop(reason, cause));
+        Thread.ofPlatform().daemon().name("hisardb-fail-stop").start(() -> {
+            synchronized (this) {
+                if (!stopped && !orderlyClose) {
+                    failStop(reason, cause);
+                }
+            }
+        });
+    }
+
+    /** Reading the volume's free space failed. An I/O error fails stop (ADR 0007). Called from the sampler thread. */
+    void spaceProbeFailed(Throwable failure) {
+        if (StorageErrors.isIoError(failure)) {
+            failStopLater(SPACE_PROBE_FAILED, failure);
+        }
     }
 
     synchronized long reloadsStarted() {
@@ -810,7 +833,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             // Positions below both the applied entry and the flush index are passed by the log for good.
             recordBase = InstallRecord.retireBelow(recordRoot, Math.min(index, flushed));
         } catch (IOException | RuntimeException failure) {
-            if (StorageErrors.isVerifiedIoError(failure)) {
+            if (StorageErrors.isIoError(failure)) {
                 // ADR 0007. Callers hold the monitor.
                 failStop(INSTALL_STORAGE_FAILED, failure);
                 return;
@@ -884,7 +907,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     /** Callers hold the monitor. */
     private IOException fence(String reason, Throwable cause) {
         if (failure == null) {
-            failure = new IOException(reason, cause);
+            failure = new StorageErrors.Inactive(reason, cause);
             notifyAll();
         }
         return failure;

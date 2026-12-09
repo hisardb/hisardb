@@ -41,7 +41,7 @@ final class InstallRecord {
         positions.removeIf(position -> position.index() == index);
         positions.add(new PointRecoveryWitness.Position(term, index));
         if (positions.size() > MAX_POSITIONS) {
-            throw new IOException("Too many outstanding install positions");
+            throw new StorageErrors.CheckFailed("Too many outstanding install positions");
         }
         store(voterRoot, positions);
     }

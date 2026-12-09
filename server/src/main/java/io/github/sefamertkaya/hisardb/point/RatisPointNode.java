@@ -229,7 +229,7 @@ final class RatisPointNode implements AutoCloseable {
                         directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), LocalCheckpoints.identity(group, incarnation),
                         LocalCheckpoints.MAX_BYTES, beforeWrite);
                 if (!publisher.current().equals(base)) {
-                    throw new IOException("The published base changed during restart");
+                    throw new StorageErrors.CheckFailed("The published base changed during restart");
                 }
             } else {
                 store = RocksPointStore.create(generation, incarnation, beforeWrite);
@@ -310,6 +310,11 @@ final class RatisPointNode implements AutoCloseable {
                 @Override
                 public void releaseViews() {
                     registry.releaseAll();
+                }
+
+                @Override
+                public void probeFailed(Throwable failure) {
+                    machine.spaceProbeFailed(failure);
                 }
             });
             storage.start(sampleInterval, localId.toString());
@@ -727,7 +732,7 @@ final class RatisPointNode implements AutoCloseable {
             if (reply.getMessage() instanceof RatisPointStateMachine.LocalResult applied) {
                 return applied.result();
             }
-            throw new IOException("Unexpected reply from the local point state machine");
+            throw new StorageErrors.CheckFailed("Unexpected reply from the local point state machine");
         } catch (IOException e) {
             throw new CompletionException(e);
         }
@@ -983,13 +988,23 @@ final class RatisPointNode implements AutoCloseable {
     }
 
     /** The scan must start again: its view is gone or was never captured (reason SCAN_RESTART_REQUIRED). */
-    static final class ScanRestartRequired extends IOException {
+    static final class ScanRestartRequired extends IOException implements StorageErrors.Classified {
         ScanRestartRequired(String message) {
             super(message);
         }
+
+        @Override
+        public StorageErrors.Kind kind() {
+            return StorageErrors.Kind.STATE;
+        }
     }
 
-    static final class UnavailableException extends IOException {
+    static final class UnavailableException extends IOException implements StorageErrors.Classified {
+        @Override
+        public StorageErrors.Kind kind() {
+            return StorageErrors.Kind.STATE;
+        }
+
         UnavailableException(String message) {
             super(message);
         }

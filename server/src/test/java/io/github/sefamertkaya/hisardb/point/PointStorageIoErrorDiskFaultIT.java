@@ -26,10 +26,10 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * Real I/O errors of a voter's local storage outside committed application (M1-04g, ADR 0007): a local checkpoint
- * that meets a write error and a scan page that meets a read error. Everything of the voter except its Raft log lives
- * on a dm-flakey device ({@link DiskFaultDevice}). In both cases the voter must fail stop with status 70 at the first
- * error instead of retrying, and after an operator repairs the device it rebuilds a fresh generation and equals the
- * others.
+ * that meets a write error or a filesystem that ext4 remounted read-only, and a scan page that meets a read error.
+ * Everything of the voter except its Raft log lives on a dm-flakey device ({@link DiskFaultDevice}). In each case the
+ * voter must fail stop with status 70 at the first error instead of retrying, and after an operator repairs the device
+ * it rebuilds a fresh generation and equals the others.
  *
  * <p>Runs only on Linux with passwordless sudo, through {@code .github/workflows/disk-faults.yml}; the default build
  * excludes {@code *DiskFaultIT}.
@@ -38,6 +38,8 @@ class PointStorageIoErrorDiskFaultIT {
     private static final int ROWS = 240;
     private static final int PAGE = 32;
     private static final int VALUE_BYTES = 1024;
+    private static final String EIO = "Input/output error";
+    private static final String EROFS = "Read-only file system";
 
     @TempDir
     Path directory;
@@ -55,13 +57,33 @@ class PointStorageIoErrorDiskFaultIT {
             // decision 6 already covers. A requested checkpoint flushes the memtable and stages an image, both on
             // the device.
             // A sync first commits the filesystem journal: a commit that failed under the fault would remount ext4
-            // read-only, and the checkpoint would then see EROFS, which ADR 0007 does not cover.
+            // read-only, and the checkpoint would then see EROFS instead of EIO.
             cluster.device(victim).sync();
             cluster.device(victim).failWrites();
             failing.requestCheckpoint();
-            String console = awaitFailStop(failing, RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED);
+            String console = awaitFailStop(failing, RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED, EIO);
             System.out.println("Checkpoint failure as " + role + ": " + DiskFaultCluster.stopReport(console));
             System.out.println("Repair after the checkpoint failure: " + cluster.device(victim).repair());
+            cluster.recoverAndConverge(victim);
+        }
+    }
+
+    @Test
+    @Timeout(600)
+    void aCheckpointOnAFilesystemThatWentReadOnlyFailsStopAndTheVoterRebuilds() throws Exception {
+        try (var cluster = DiskFaultCluster.start(directory, Set.of(), slot -> PointVoterProcess.Options.NONE)) {
+            int victim = victimOnDevice(cluster);
+            cluster.write(cluster.awaitLeader(victim), 10);
+            cluster.awaitCaughtUp(-1);
+            var failing = settle(cluster, victim, DiskFaultCluster.Role.FOLLOWER);
+            // ext4 remounts itself read-only after it detects an error. The device stays healthy, so the first write
+            // the checkpoint makes fails with EROFS, not EIO. Before ADR 0007's revision this was retried.
+            cluster.device(victim).sync();
+            cluster.device(victim).remountReadOnly();
+            failing.requestCheckpoint();
+            String console = awaitFailStop(failing, RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED, EROFS);
+            System.out.println("Checkpoint failure on a read-only filesystem: " + DiskFaultCluster.stopReport(console));
+            System.out.println("Repair after the read-only remount: " + cluster.device(victim).repair());
             cluster.recoverAndConverge(victim);
         }
     }
@@ -108,7 +130,7 @@ class PointStorageIoErrorDiskFaultIT {
             var refused = assertThrows(StatusRuntimeException.class, () -> stub.withDeadlineAfter(20, TimeUnit.SECONDS)
                     .scan(ScanRequest.newBuilder().setContinuation(first.getContinuation()).build()));
             System.out.println("The continuation answered " + refused.getStatus());
-            String console = awaitFailStop(failing, RatisPointStateMachine.SCAN_STORAGE_FAILED);
+            String console = awaitFailStop(failing, RatisPointStateMachine.SCAN_STORAGE_FAILED, EIO);
             System.out.println("Scan read failure: " + DiskFaultCluster.stopReport(console));
             System.out.println("Repair after the read failure: " + cluster.device(victim).repair());
 
@@ -150,15 +172,18 @@ class PointStorageIoErrorDiskFaultIT {
         return PointFaultCluster.uuidV7(PointFaultCluster.NOW, cluster.nextValue());
     }
 
-    /** Checks one fail stop with status 70, {@code reason} and a cause that reports EIO, and returns the console. */
-    private static String awaitFailStop(PointVoterProcess voter, String reason) throws Exception {
+    /**
+     * Checks one fail stop with status 70, {@code reason} and a cause that reports {@code errno}, the C library's text,
+     * which only this test reads, and returns the console.
+     */
+    private static String awaitFailStop(PointVoterProcess voter, String reason, String errno) throws Exception {
         var exit = voter.awaitExit(Duration.ofSeconds(60));
         assertEquals(FailStop.EXIT_STATUS, exit.status(), exit.console());
         List<String> stops = exit.console().lines().filter(line -> line.startsWith("HisarDB fail stop:")).toList();
         assertEquals(List.of("HisarDB fail stop: " + reason), stops, exit.console());
-        assertTrue(exit.console().contains(StorageErrors.EIO), "the cause reports EIO:\n" + exit.console());
-        exit.console().lines().filter(line -> line.contains(StorageErrors.EIO)).findFirst()
-                .ifPresent(line -> System.out.println("EIO cause of " + reason + ": " + line.strip()));
+        assertTrue(exit.console().contains(errno), "the cause reports " + errno + ":\n" + exit.console());
+        exit.console().lines().filter(line -> line.contains(errno)).findFirst()
+                .ifPresent(line -> System.out.println("Cause of " + reason + ": " + line.strip()));
         return exit.console();
     }
 }

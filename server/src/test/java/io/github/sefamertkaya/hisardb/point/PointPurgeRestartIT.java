@@ -120,7 +120,7 @@ class PointPurgeRestartIT {
         CheckpointPublisher.Hook hook = cut -> {
             if (failing.get() && cut == CheckpointPublisher.Cut.MANIFEST_CHECKED) {
                 fired.incrementAndGet();
-                throw new IOException("Injected publication failure");
+                throw new StorageErrors.CheckFailed("Injected publication failure");
             }
         };
         // The failure spaces out automatic attempts for an hour, so the control run below must bypass that spacing.
@@ -156,7 +156,7 @@ class PointPurgeRestartIT {
         CheckpointPublisher.Hook hook = cut -> {
             if (cut == CheckpointPublisher.Cut.POINTER_SWITCHED) {
                 fired.incrementAndGet();
-                throw new IOException("Injected failure after the pointer switch");
+                throw new StorageErrors.CheckFailed("Injected failure after the pointer switch");
             }
         };
         try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, purging(), hook)) {

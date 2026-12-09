@@ -37,9 +37,14 @@ final class StorageSpace implements AutoCloseable {
     enum Level { NORMAL, LOW, CRITICAL }
 
     /** Rejected for lack of space before anything was proposed (reason {@code STORAGE_SPACE_LOW}). */
-    static final class SpaceLow extends IOException {
+    static final class SpaceLow extends IOException implements StorageErrors.Classified {
         SpaceLow(String message) {
             super(message);
+        }
+
+        @Override
+        public StorageErrors.Kind kind() {
+            return StorageErrors.Kind.OUT_OF_SPACE;
         }
     }
 
@@ -50,6 +55,9 @@ final class StorageSpace implements AutoCloseable {
 
         /** Releases the pinned scan views, whose snapshots hold back space. */
         void releaseViews();
+
+        /** Reading the free space failed with an I/O error of the local storage, which fails stop (ADR 0007). */
+        default void probeFailed(Throwable failure) {}
     }
 
     private final long reserveBytes;
@@ -128,7 +136,13 @@ final class StorageSpace implements AutoCloseable {
         try {
             bytes = usable.getAsLong();
         } catch (RuntimeException failure) {
-            // An unreadable filesystem keeps the last level; the next write failure, if any, fails stop.
+            // The level stays. An I/O error of the local storage fails stop (ADR 0007); a probe that fails otherwise
+            // is tried again at the next sample.
+            Throwable cause = failure instanceof java.io.UncheckedIOException unchecked ? unchecked.getCause()
+                    : failure;
+            if (StorageErrors.isIoError(cause)) {
+                runQuietly(() -> actions.probeFailed(cause));
+            }
             return level;
         }
         lastUsable = bytes;
@@ -169,15 +183,21 @@ final class StorageSpace implements AutoCloseable {
         long bytes = usable.getAsLong();
         lastUsable = bytes;
         if (bytes < reserveBytes) {
-            throw new IOException("Storage space below the restart reserve: " + bytes + " usable bytes, reserve "
+            throw new StorageErrors.CheckFailed(
+                    "Storage space below the restart reserve: " + bytes + " usable bytes, reserve "
                     + reserveBytes);
         }
     }
 
     /** The voter's volume cannot hold the reserve plus the headroom: the node refuses to start. */
-    static final class VolumeTooSmall extends IOException {
+    static final class VolumeTooSmall extends IOException implements StorageErrors.Classified {
         VolumeTooSmall(String message) {
             super(message);
+        }
+
+        @Override
+        public StorageErrors.Kind kind() {
+            return StorageErrors.Kind.OUT_OF_SPACE;
         }
     }
 

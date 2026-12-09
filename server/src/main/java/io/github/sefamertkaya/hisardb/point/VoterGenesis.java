@@ -67,7 +67,7 @@ final class VoterGenesis implements AutoCloseable {
         byte[] expected = encode(localId, group, incarnation);
         Path root = voterRoot.toAbsolutePath();
         if (!Files.readAttributes(root, BasicFileAttributes.class, NOFOLLOW_LINKS).isDirectory()) {
-            throw new IOException("Voter root must be an existing directory");
+            throw new StorageErrors.CheckFailed("Voter root must be an existing directory");
         }
         VoterGenesis owner = acquire(root);
         try {
@@ -84,10 +84,11 @@ final class VoterGenesis implements AutoCloseable {
         var attributes = Files.readAttributes(lockPath, BasicFileAttributes.class, NOFOLLOW_LINKS);
         Object identity = attributes.fileKey();
         if (!attributes.isRegularFile() || attributes.size() != 0 || identity == null) {
-            throw new IOException("Voter lock must be an existing empty regular file with a stable identity");
+            throw new StorageErrors.CheckFailed(
+                    "Voter lock must be an existing empty regular file with a stable identity");
         }
         if (!LOCKS_IN_THIS_PROCESS.add(identity)) {
-            throw new IOException("Voter directory is already owned by this process");
+            throw new StorageErrors.CheckFailed("Voter directory is already owned by this process");
         }
 
         FileChannel opened = null;
@@ -100,7 +101,7 @@ final class VoterGenesis implements AutoCloseable {
                 throw new IOException("Voter directory lock overlaps a lock in this process", e);
             }
             if (exclusive == null) {
-                throw new IOException("Voter directory is already owned by another process");
+                throw new StorageErrors.CheckFailed("Voter directory is already owned by another process");
             }
             return new VoterGenesis(identity, opened, exclusive);
         } catch (IOException | RuntimeException | Error failure) {
@@ -137,11 +138,12 @@ final class VoterGenesis implements AutoCloseable {
     private static void requireExactManifest(Path path, byte[] expected) throws IOException {
         var attributes = Files.readAttributes(path, BasicFileAttributes.class, NOFOLLOW_LINKS);
         if (!attributes.isRegularFile() || attributes.size() != expected.length) {
-            throw new IOException("Voter genesis manifest has an unexpected file type or size");
+            throw new StorageErrors.CheckFailed("Voter genesis manifest has an unexpected file type or size");
         }
         try (var input = Files.newInputStream(path, READ, NOFOLLOW_LINKS)) {
             if (!Arrays.equals(expected, input.readNBytes(expected.length + 1))) {
-                throw new IOException("Voter genesis manifest does not match the expected identity and configuration");
+                throw new StorageErrors.CheckFailed(
+                        "Voter genesis manifest does not match the expected identity and configuration");
             }
         }
     }

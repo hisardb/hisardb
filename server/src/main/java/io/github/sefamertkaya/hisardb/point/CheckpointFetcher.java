@@ -110,8 +110,8 @@ final class CheckpointFetcher {
                     reserveBytes));
         } catch (StatusRuntimeException failed) {
             CheckpointStage.deleteTree(stage);
-            throw new IOException("The peer refused or interrupted the checkpoint transfer: " + failed.getStatus(),
-                    failed);
+            throw new StorageErrors.TransferFailed(
+                    "The peer refused or interrupted the checkpoint transfer: " + failed.getStatus(), failed);
         }
     }
 
@@ -131,10 +131,11 @@ final class CheckpointFetcher {
                 receiveFile(stream, file, data.resolve(file.name()));
             }
             if (!stream.hasNext() || !stream.next().hasFooter()) {
-                throw new IOException("The checkpoint stream ended without its footer or sent extra data");
+                throw new StorageErrors.TransferFailed(
+                        "The checkpoint stream ended without its footer or sent extra data");
             }
             if (stream.hasNext()) {
-                throw new IOException("The checkpoint stream continued after its footer");
+                throw new StorageErrors.TransferFailed("The checkpoint stream continued after its footer");
             }
             CheckpointStage.syncImage(stage);
             return CheckpointStage.verify(stage, identity, maxBytes);
@@ -151,29 +152,30 @@ final class CheckpointFetcher {
     private static CheckpointManifest receiveHeader(Iterator<CheckpointFetchResponse> stream, Identity identity,
             long minimumIndex, Path stage, long maxBytes, long freeAfter) throws IOException {
         if (!stream.hasNext()) {
-            throw new IOException("The checkpoint stream is empty");
+            throw new StorageErrors.TransferFailed("The checkpoint stream is empty");
         }
         var first = stream.next();
         if (!first.hasHeader()) {
-            throw new IOException("The checkpoint stream does not start with a header");
+            throw new StorageErrors.TransferFailed("The checkpoint stream does not start with a header");
         }
         var header = first.getHeader();
         CheckpointManifest manifest = CheckpointManifest.decode(header.getManifest().toByteArray());
         if (manifest.isLegacy() || !manifest.identity().equals(identity)) {
-            throw new IOException("The offered checkpoint belongs to another group, incarnation or voter set");
+            throw new StorageErrors.TransferFailed(
+                    "The offered checkpoint belongs to another group, incarnation or voter set");
         }
         if (manifest.term() != header.getTerm() || manifest.index() != header.getIndex()) {
-            throw new IOException("The header position disagrees with the manifest");
+            throw new StorageErrors.TransferFailed("The header position disagrees with the manifest");
         }
         if (manifest.index() < minimumIndex) {
-            throw new IOException("The offered checkpoint is older than requested");
+            throw new StorageErrors.TransferFailed("The offered checkpoint is older than requested");
         }
         if (manifest.totalBytes() > maxBytes) {
-            throw new IOException("The offered checkpoint exceeds the size limit");
+            throw new StorageErrors.TransferFailed("The offered checkpoint exceeds the size limit");
         }
         Path parent = stage.toAbsolutePath().getParent();
         if (Files.getFileStore(parent).getUsableSpace() - manifest.totalBytes() < freeAfter) {
-            throw new IOException("Not enough free space for the offered checkpoint and the storage reserve");
+            throw new StorageSpace.SpaceLow("Not enough free space for the offered checkpoint and the storage reserve");
         }
         Files.write(stage.resolve(CheckpointStage.MANIFEST), header.getManifest().toByteArray());
         return manifest;
@@ -186,17 +188,17 @@ final class CheckpointFetcher {
         try (FileChannel channel = FileChannel.open(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
             while (written < file.length()) {
                 if (!stream.hasNext()) {
-                    throw new IOException("The checkpoint stream ended inside " + file.name());
+                    throw new StorageErrors.TransferFailed("The checkpoint stream ended inside " + file.name());
                 }
                 var part = stream.next();
                 if (!part.hasChunk()) {
-                    throw new IOException("Expected a chunk of " + file.name());
+                    throw new StorageErrors.TransferFailed("Expected a chunk of " + file.name());
                 }
                 var chunk = part.getChunk();
                 ByteString data = chunk.getData();
                 if (!chunk.getName().equals(file.name()) || chunk.getOffset() != written || data.isEmpty()
                         || data.size() > file.length() - written) {
-                    throw new IOException("Out of order, empty or oversized chunk for " + file.name());
+                    throw new StorageErrors.TransferFailed("Out of order, empty or oversized chunk for " + file.name());
                 }
                 digest.update(data.asReadOnlyByteBuffer());
                 ByteBuffer buffer = data.asReadOnlyByteBuffer();
@@ -208,7 +210,7 @@ final class CheckpointFetcher {
             channel.force(true);
         }
         if (!MessageDigest.isEqual(digest.digest(), file.sha256().toByteArray())) {
-            throw new IOException("Digest mismatch in " + file.name());
+            throw new StorageErrors.TransferFailed("Digest mismatch in " + file.name());
         }
     }
 

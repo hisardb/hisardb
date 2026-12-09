@@ -77,6 +77,17 @@ final class DiskFaultDevice implements AutoCloseable {
     }
 
     /**
+     * Makes ext4 remount this filesystem read-only, as it does after it detects an error: every later write fails
+     * with EROFS while reads still succeed and the device stays healthy. Sets the error behavior to remount-ro and
+     * raises a filesystem error through ext4's {@code trigger_fs_error} attribute. {@link #repair()} undoes it.
+     */
+    void remountReadOnly() throws IOException, InterruptedException {
+        sudo("mount", "-o", "remount,errors=remount-ro", mountPoint.toString());
+        String dm = "dm-" + sudo("dmsetup", "info", "-c", "--noheadings", "-o", "minor", name).strip();
+        sudo("sh", "-c", "echo hisardb-test > /sys/fs/ext4/" + dm + "/trigger_fs_error");
+    }
+
+    /**
      * Writes back the dirty pages of every filesystem and drops the clean ones from the page cache, so that the next
      * read of a file on this device reaches it. The kernel offers this only for the whole cache.
      */
@@ -85,8 +96,9 @@ final class DiskFaultDevice implements AutoCloseable {
     }
 
     /**
-     * Makes the device healthy again after {@link #failWrites()} or {@link #failReads()}: unmounts, checks and repairs the filesystem as an
-     * operator would after the error, and mounts it again. Returns the repair's report.
+     * Makes the device healthy again after {@link #failWrites()}, {@link #failReads()} or {@link #remountReadOnly()}:
+     * unmounts, checks and repairs the filesystem as an operator would after the error, and mounts it again. Returns
+     * the repair's report.
      */
     String repair() throws IOException, InterruptedException {
         swap(table(""));

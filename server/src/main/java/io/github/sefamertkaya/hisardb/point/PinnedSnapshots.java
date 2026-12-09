@@ -71,11 +71,11 @@ final class PinnedSnapshots {
     /** Pins the current state of the generation. Fails if the generation is closed or RocksDB gives no snapshot. */
     synchronized Pin pin() throws IOException {
         if (closed) {
-            throw new IOException("The store generation is closed");
+            throw new StorageErrors.Inactive("The store generation is closed");
         }
         Snapshot snapshot = source.take();
         if (snapshot == null) {
-            throw new IOException("RocksDB returned no snapshot");
+            throw new StorageErrors.CheckFailed("RocksDB returned no snapshot");
         }
         var pin = new Pin(snapshot);
         pins.add(pin);
@@ -96,7 +96,7 @@ final class PinnedSnapshots {
     /** Lends the pinned snapshot for one page. The caller must close the borrow, and holds no other lock meanwhile. */
     synchronized Borrow borrow(Pin pin) throws IOException {
         if (closed || pin.released) {
-            throw new IOException("The view is released");
+            throw new StorageErrors.Inactive("The view is released");
         }
         pin.borrowers++;
         borrowers++;
