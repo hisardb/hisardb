@@ -226,7 +226,7 @@ On December 6, 2026, `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 wi
 - A published base equals the applied position on every one of three voters, verifies, and restores to a store whose data, retry outcomes and expiry entries equal the live store once writes stopped. Only metadata entries (new terms, configuration) can follow the base.
 - With 16 KB log segments the log rolls into several segments. At that size the Ratis default purge gap (1024 entries) removes none of them on any voter after a published base, during a wait after the request and after shutdown. A control run with a purge gap of 1 removes the first segment. This test was written when the node pinned the purge gap and no longer proves a pin.
 - A restart reads the old data and publishes again at or beyond the old position.
-- An apply failure on a follower fences it. It reports no new base, a request on it fails, and its single published base ends before the failed entry. A rejected publication removes its stage at once and leaves the owner usable. An uncertain publication (failure after the pointer switch) reports nothing to Ratis and refuses later attempts. A state machine without checkpoints reports no snapshot.
+- An apply failure on a follower fences it and, since M1-04i, fails stop ([permanent fences](#permanent-fences-fail-stop)). It reports no new base, a request on it fails, and its single published base ends before the failed entry. A rejected publication removes its stage at once and leaves the owner usable. An uncertain publication (failure after the pointer switch) reports nothing to Ratis and refuses later attempts. A state machine without checkpoints reports no snapshot.
 - A damaged pointer keeps the voter from starting and releases its locks, so the repaired root starts.
 
 ```sh
@@ -471,7 +471,7 @@ A fail stop now fences the node and runs the configured action. `exit`, the defa
 
   See [Local storage I/O errors](#local-storage-io-errors). Out of space keeps the handling of [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md), and a transfer failure between voters is retried.
 
-Other fences keep the process running fenced until a restart: an application failure that is not RocksDB's (for example a malformed stored entry), and a scan page read that fails for another reason than an I/O error (for example a corrupt block). A local checkpoint that fails for another reason than an I/O error, out of space included, is retried after a backoff.
+Since M1-04i every other permanent fence fails stop too ([permanent fences](#permanent-fences-fail-stop)): an application failure that is not RocksDB's (for example a malformed stored entry), and a scan page read that fails for another reason than an I/O error (for example a corrupt block). A local checkpoint that fails for another reason than an I/O error, out of space included, is retried after a backoff.
 
 | Case | Evidence |
 | --- | --- |
@@ -661,7 +661,7 @@ M1-03d serves Scan and CloseScan on the leader ([ADR 0004](../adr/0004-single-gr
 - **Continuation.** The token is checked first (malformed or altered on a live view: invalid argument; unknown version or scan ID: restart required). The node then checks the view's term and generation, commits a fresh marker, checks them again after the reply and once more after the read. NotLeader, another term or another generation releases the view and requires a restart. A timeout or other transient failure in the same term keeps the view, so the same token can be retried while the lease lasts.
 - **Lease.** Every lookup of a view checks its lease, and the sweeper releases expired views. A page whose lease ends while it is read requires a restart. `hisardb.point.scan.lease-ms` overrides the 30-second lease for tests.
 - **Close.** CloseScan releases the view of a token at once. It succeeds for an unknown, closed or expired view and for a token of another version or process.
-- **Failures.** A storage failure while a page is read answers `INTERNAL` with no rows, releases the view and fences the node (M1-03c). A fenced node answers later scans `INTERNAL`, as it answers point operations.
+- **Failures.** A storage failure while a page is read answers `INTERNAL` with no rows, releases the view and fails stop the node ([permanent fences](#permanent-fences-fail-stop), M1-04i; M1-03c fenced it). A closed or busy component fails only the page.
 - **Submission timeout.** A local submission, a marker included, waits five seconds for its Ratis reply and then answers `DEADLINE_EXCEEDED`. `hisardb.point.submission-timeout-ms` overrides it for tests.
 - **Page limit (M1-03e3).** The service serves at most 16 scan requests at once, each from its marker to its reply. A start whose caller leaves is answered at once but keeps its slot until its marker's submission ends, so cancelled starts cannot propose markers without limit. A non-empty start or a continuation beyond that answers `RESOURCE_EXHAUSTED` with `SCAN_PAGE_CAPACITY_EXHAUSTED` before anything is proposed; a refused continuation keeps its view, so the same request can be retried. Equal bounds and CloseScan need no slot. Pages are read on a pool of one thread per slot, so a read never waits in a queue; idle readers end after a minute. `hisardb.point.scan.page-limit` overrides the limit for tests. With 16 slots a process holds at most about 64 MiB of rows and serialized responses for scans.
 
@@ -757,7 +757,7 @@ The table in the ADR lists the paths and what changed on each:
 
 - A local checkpoint that meets an I/O error fails stop. One that fails for another reason is still retried after the backoff: out of space, a HisarDB check, or a fenced or closed component.
 - A prune that meets an I/O error fences the publisher. It then fails stop from a new thread, because it runs under the publisher's monitor.
-- A scan page read that meets an I/O error fails stop. A corrupt block or a failed check still fences ([ADR 0008](../adr/0008-fenced-voter-by-role-and-evidence.md) proposes what a fence should do by role).
+- A scan page read that meets an I/O error fails stop. Since M1-04i a corrupt block or a failed check fails stop too ([permanent fences](#permanent-fences-fail-stop)).
 - The checkpoint transfer service fails stop on an I/O error while it reads its published image. A requester that cancels is not a storage error.
 - A follower install fails stop on an I/O error while it stages, records or publishes an image, retires its record, or retires the generation it replaced. These are still retried:
   - a failed or refused transfer;
@@ -802,6 +802,26 @@ Limits:
 - A failure to release the publisher's lock at the node's own close is dropped (ADR 0007 decision 3): the process is ending, and the next start verifies the voter.
 - The serving side of a transfer, pruning, the install record, the retirement of a replaced generation, and the free-space sampler have no real-disk test. Their classification is the same `StorageErrors` check, and the sampler has a unit test.
 - A failure that HisarDB raises without declaring its kind counts as an I/O error. A review of a new failure site must check its kind.
+
+## Permanent fences fail stop
+
+[ADR 0008](../adr/0008-fenced-voter-by-role-and-evidence.md) (accepted with changes, December 9, 2026) ends the permanent fence of M1-04i. Before it, a fenced leader kept its leadership and refused every request, which stopped the group, and a fenced follower kept acknowledging appends and could be elected. Now every permanent fence fails stop on every role:
+
+- class A, local state damaged: a scan page read that fails with a corrupt block or a failed check, and a HisarDB check of stored rows that fails during committed application;
+- class B, history or role untrusted: a committed command that does not decode or exceeds its limit, a noncontiguous application, a committed configuration that is not the fixed voter set, a group removal, an unexpected snapshot installation, an entry beyond an offered base, and a leader apply while an install is pending.
+
+The node prints `HisarDB fail stop: <reason>` and exits with status 70, as for the other fail stops; a leader's exit lets the two other voters elect. A local checkpoint publication whose outcome is uncertain fences the publisher for good and fails stop too (`Point checkpoint publication is uncertain`). During the node's own orderly close, or once a failure already fenced it, a fence does not stop again; a close that Ratis starts, such as a group removal, is not the node's own. A failure that only reports a closing or installing node refuses the entry without a stop. Transient refusals are out of scope and keep serving afterwards: a pending install, the replay after a start, the node's close, `STORAGE_SPACE_LOW`, `SCAN_PAGE_CAPACITY_EXHAUSTED`, and a refused publication. A scan page read that fails because a component is closed or busy (a `STATE` failure), or because the volume is full, fails only that page.
+
+**Health.** `RatisPointNode.health()` reports `serving`, or the reason the node refuses requests and whether it failed stop. A permanent fence reports through the fail-stop line and status 70. M3-01 exposes the state through the deployment's probes. In-process clusters (`PointFaultCluster`) run with the `fence` fail-stop action by default, so a stopped node stays in the JVM; it answers `UNAVAILABLE`, because a fail stop also blocks reloads as an install does.
+
+**Tests.**
+- `RatisPointStateMachineTest`: a corrupt block or a failed check under a scan fails stop, and a closing store fails only the page; a failed check in committed application and in the metadata path, an undecodable command and a noncontiguous application fail stop; a configuration that is not the fixed voter set, a group removal, an unexpected snapshot installation and an entry beyond an offered base fail stop; an uncertain local publication fails stop; `health()` reports a transient reason, serving, and the reason of a fail stop.
+- `PointPurgeRestartIT`: an uncertain pointer switch on every voter fails stop each of them, and nothing is purged.
+- `PointScanRpcIT`: a corrupt block under a scan on the leader answers `INTERNAL`, releases the view and fails stop the leader; once that node is closed, as its exit would, a new leader commits a write.
+- `PointApplyFailureIT`: a failed leader batch fails stop the leader; the waiting write and read end with an unknown outcome (`INTERNAL` or `UNAVAILABLE`, whichever answers first); the majority commits through a new leader.
+- `PointCheckpointIT`: an apply failure on a follower fails stop it, and its base ends before the failed entry.
+
+**Limits.** A voter whose damage is also in its published base, for example in a table file hard-linked into the base, refuses to start after the fail stop and stays down; rebuilding it from a trusted peer is M1-09. If every voter fails the same committed entry, every voter stops. A deterministic failure in the read path, such as a row that never fits a page, fails stop each leader that serves the scan. A close that Ratis starts by itself leaves the process running and not serving, with no fail stop. `health()` waits behind a long application or checkpoint. No child-process test covers a class A or B fail stop with a real exit.
 
 ## Storage space levels
 

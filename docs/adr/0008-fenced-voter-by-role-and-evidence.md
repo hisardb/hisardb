@@ -1,26 +1,30 @@
 # ADR 0008 | A fenced voter, by role and evidence
 
-**Status** Proposed (December 9, 2026). Awaits a maintainer decision. Until then, the fence behaves as described under "Today". I/O errors are decided in [ADR 0007](0007-local-storage-io-errors-fail-stop.md), and a RocksDB failure in committed application in [ADR 0006](0006-storage-failure-restart-and-disk-full.md) decision 6. This ADR covers the fences that remain.
+**Status** Accepted with changes (maintainer decision, December 9, 2026). Implemented in M1-04i. The proposal's election pause, leadership transfer and log-only replica were not adopted; they are recorded under "Alternatives considered" with the conditions for revisiting them. I/O errors are decided in [ADR 0007](0007-local-storage-io-errors-fail-stop.md), and a RocksDB failure in committed application in [ADR 0006](0006-storage-failure-restart-and-disk-full.md) decision 6. This ADR covers the fences that remain.
 
 ## Context
 
-### Today
+### Before this decision
 
 A fence sets a failure on the state machine:
 - `startTransaction` throws for every client request;
 - `applyTransaction` returns a failed future;
 - reads, scans, checkpoints and serving are refused.
 
-The process keeps running, and Ratis is not told. The node fences, and does not fail stop, on these failures:
+The process keeps running, and Ratis is not told. The failure is never cleared: only a fresh instance serves again. The node fenced, and did not fail stop, on these failures:
 
-| Evidence | Where it is met | Role |
-| --- | --- | --- |
-| RocksDB `Corruption` or a HisarDB check while reading a scan page | `scanReadFailed` | leader (only a leader serves scans) |
-| A HisarDB check of stored rows during committed application: an expiry entry, an outcome fingerprint, the occupancy counter | `RocksPointStore.apply` | any |
-| A committed command that does not decode or exceeds its size limit | `applyTransaction` | any |
-| A noncontiguous application | `RocksPointStore.ensureNext` | any |
-| A committed configuration that is not the fixed voter set, or a removal of the group | `notifyConfigurationChanged`, `notifyGroupRemove` | any |
-| An unexpected snapshot installation, an entry beyond an offered base, or a leader apply during an install | install paths | any |
+| Evidence | Where it is met | Role | Class |
+| --- | --- | --- | --- |
+| RocksDB `Corruption` or a HisarDB check while reading a scan page | `scanReadFailed` | leader (only a leader serves scans) | A |
+| A HisarDB check of stored rows during committed application: an expiry entry, an outcome fingerprint, the occupancy counter | `RocksPointStore.apply` | any | A |
+| A committed command that does not decode or exceeds its size limit | `applyTransaction` | any | B |
+| A noncontiguous application | `RocksPointStore.ensureNext` | any | B |
+| A committed configuration that is not the fixed voter set, or a removal of the group | `notifyConfigurationChanged`, `notifyGroupRemove` | any | B |
+| An unexpected snapshot installation, an entry beyond an offered base, or a leader apply during an install | install paths | any | B |
+
+**Class A: local state damaged, log intact.** The damage is in the state machine's own data; the Raft log is checksummed separately.
+
+**Class B: the replicated history or the role cannot be trusted.**
 
 ### What Ratis 3.2.1 does with a fenced node
 
@@ -37,56 +41,73 @@ This was read from the upstream source of tag `ratis-3.2.1` and checked against 
   - `takeSnapshot` fails, so this voter never purges its log.
   - Ratis evicts cached log segments only below the state machine's applied index (`SegmentedRaftLog.checkAndEvictCache`). The cache of a fenced follower may therefore keep growing. This is inferred from the source and has not been measured.
 - **A fenced follower can win an election.** Votes and pre-votes compare only logs, terms and priorities (`VoteContext`), and its log is current. Once elected, it is a fenced leader and stops the group.
-- **Ratis offers the controls a fenced node needs, inside the process.**
+- **Ratis offers controls inside the process.**
   - `RaftServer.leaderElectionManagementAsync(LeaderElectionManagementRequest.newPause(...))` makes `RoleInfo.startLeaderElection` return at once, forced elections included.
     - The pause is in memory only, and it does not check the role.
     - A follower whose election timer fires still turns into an idle candidate until the next append from a leader, and it still votes for others.
-  - `RaftServer.transferLeadershipAsync(new TransferLeadershipRequest(..., null, timeoutMs))` steps the leader down in the same term (`FORCE`). After a step-down for any reason other than lost heartbeats, the node may campaign again at once, so the pause must come first.
+  - `RaftServer.transferLeadershipAsync(new TransferLeadershipRequest(..., null, timeoutMs))` steps the leader down in the same term (`FORCE`). After a step-down for any reason other than lost heartbeats, the node may campaign again at once, so a pause would have to come first.
 
-## Proposal
+## Decision
 
-The response follows what the evidence says about the voter's log and about its role.
+1. **A permanent fence fails stop on every role.** Every failure of class A or B, on a leader or a follower, fences the node and hands it to the fail-stop action that ADR 0006 and ADR 0007 use: the process prints `HisarDB fail stop: <reason>` and exits with status 70. The restart verifies the voter again through the recovery path.
+   - A leader's exit ends its leadership; the two other voters elect a new leader after their election timeout.
+   - A follower's exit takes away one copy of the log and one vote until it restarts.
+   - A restart recovers a voter whose published base is intact. A voter whose base shares the damage, for example through a table file hard-linked into the base, refuses to start and stays down until it is rebuilt (M1-09).
+   - If the cause is common to every voter, such as a bug in applying one committed entry, every voter stops on that entry. A fence would also have left the group unavailable; the stop makes it visible, and no voter serves past it.
+   - During the node's own orderly close, a fence does not stop the process, and a Raft log failure only fences ([ADR 0007](0007-local-storage-io-errors-fail-stop.md) decision 3). A close that Ratis starts, such as a group removal, is not the node's own.
+   - A failure that only reports a closing or installing node, or a closed store generation (a `STATE` failure), refuses the entry without a stop: it is no evidence of damage.
+   - A local checkpoint publication whose outcome is uncertain fences the publisher for good: no later base, no purge. It fails stop as well (`Point checkpoint publication is uncertain`), and the restart validates whichever pointer survived.
+2. **Transient serving fences are out of scope.** They refuse a request while a condition lasts and serve again once it ends, so they neither fence nor fail stop:
+   - an install that is pending, and the replay of the retained prefix after a start (`UNAVAILABLE`);
+   - the node's own close (`UNAVAILABLE`);
+   - free space below a level ([ADR 0006](0006-storage-failure-restart-and-disk-full.md), `STORAGE_SPACE_LOW`);
+   - a full scan budget (`SCAN_PAGE_CAPACITY_EXHAUSTED`) and a refused checkpoint publication, which a later attempt retries;
+   - a scan page read that fails because a component is closed or busy, or the volume is full: only that page fails.
+3. **Health.** A node reports whether it serves, and why not:
+   - a running node answers `RatisPointNode.health()`: serving, or not serving with the reason that refuses requests and whether it failed stop;
+   - a permanent fence ends the process, and the fail-stop line with status 70 is its report.
 
-**Class A: local state damaged, log intact.** The damage is in the state machine's own data, and the Raft log is checksummed separately. Its acknowledgements remain valid. Examples: RocksDB `Corruption` on a read, or a HisarDB check of stored rows that fails.
-
-**Class B: the replicated history or the role cannot be trusted.** Examples: an undecodable committed command, a noncontiguous application, a voter set that is not the fixed one, an unexpected install.
-
-1. **Class B fails stop on every role.** The node cannot trust the log it would keep acknowledging. A restart verifies it again. If the cause is common to every voter, such as a bug, all voters stop on the same entry. Today they would all fence and leave the group unavailable anyway, but now the stop is visible and no voter serves past it.
-2. **Class A on a leader: leadership ends at once.**
-   1. The leader pauses its own elections.
-   2. It steps down with a `FORCE` transfer.
-   3. It then behaves as in point 3.
-
-   If it is still the leader after twice the maximum election timeout, it fails stop.
-3. **Class A on a follower: a log-only replica.**
-   - The node stays fenced and keeps its elections paused. It keeps appending and acknowledging, so the group keeps three copies of the log and three votes. It applies nothing and serves nothing.
-   - It fails stop when its unapplied suffix passes a bound, so that the log and the log cache stay bounded. A restart then verifies the voter again: it recovers when the published base is intact, and it refuses to start when the damage is also in the base.
-   - The pause is lost at a restart, but a restart verifies again anyway.
-4. **Health.** A fenced voter reports a non-serving state with its reason, so that an operator or the M3 probes can replace it.
-
-### Recommendation
-
-Adopt the proposal as one change. Point 1 needs no new mechanism. Points 2 and 3 are worth their cost:
-- A fenced follower's acknowledgements keep commits going when another voter is down.
-- Hard links share table files between the live store and the published base, so corruption in a table file usually makes the restart refuse. A fail stop would then lose the voter for good, until an operator acts.
-
-If the cache measurement in the acceptance tests shows that the bound in point 3 would have to be too small to matter, replace point 3 by a fail stop. Points 1 and 2 stand either way.
+   M3-01 exposes this state through the deployment's probes.
 
 ## Alternatives considered
 
-- **Keep today's fence.** Rejected: one fenced leader stops the group, and a fenced follower can become that leader.
-- **Fail stop on every fence, any role and any evidence.** This is the simplest, and it uses only the tested fail-stop path. It is the right fallback, but it gives up the fenced follower's log copy and vote even where they are sound, and a voter whose base shares the damage cannot come back by itself.
-- **Step down without pausing elections.** Rejected: after a `FORCE` step-down the node may be elected again at once.
-- **Narrow ADR 0006 decision 6 so that RocksDB `Corruption` in committed application leads to a log-only replica too.** Not proposed: decision 6 is accepted, and a follower whose application fails on every entry gains little by staying.
+- **Keep the fence.** Rejected: one fenced leader stops the group, and a fenced follower can become that leader.
+- **Election suppression on a fenced node** (pause its elections through `leaderElectionManagementAsync`). Not adopted:
+  - it helps only a node that stays running, and under decision 1 no fenced node does;
+  - the pause is in memory only and does not check the role, and a paused follower still turns into an idle candidate when its timer fires;
+  - it is untested in this profile.
+
+  **Revisit** if a fenced node must stay running (for example, if the log-only replica is adopted), or if Ratis offers a persistent pause that checks the role.
+- **Leadership transfer before the stop** (a `FORCE` step-down of a fenced leader). Not adopted:
+  - the exit already ends the leadership, and the healthy voters elect after their election timeout;
+  - a transfer needs an election pause first, or the node may campaign again at once;
+  - it adds a path that can itself hang, and would still need a fail stop as its fallback.
+
+  **Revisit** if the measured failover after a leader's fail stop exceeds the availability target that M1-07 sets, or if a step-down proves faster in a measurement under the chosen timing profile.
+- **A log-only replica** (a fenced follower that keeps appending and acknowledging, with elections paused, and fails stop past a bound on its unapplied suffix). Not adopted:
+  - its log cache growth is inferred, not measured, and its log is never purged;
+  - it depends on the election pause above, and it is a Ratis behavior no test exercises;
+  - what it keeps, one log copy and one vote, matters only while another voter is also down.
+
+  **Revisit** if voters with damaged state stay down long enough to cost availability before M1-09 can rebuild them, if a measurement shows the cache of a fenced follower stays bounded, or if larger groups make a lost vote cheaper to keep than to restore.
+- **Fail stop on class B only, and keep class A as a fence.** Rejected: a class A fence on a leader stops the group.
+
+## Consequences
+
+- A corrupt block met by a scan on the leader ends the leader's process. Every live scan ends; the client restarts its scan on the new leader.
+- A voter with damaged state can loop between start and fail stop, or refuse to start. Each attempt prints its reason. Rebuilding it from a trusted peer is M1-09, which depends on enabling follower installs outside tests safely (M1-08, [ADR 0003](0003-follower-checkpoint-install.md)).
+- A deterministic failure in the read path, such as a row that never fits a page, is common to every voter. Each leader that serves the scan fails stop in turn as the client retries.
+- A close that Ratis starts by itself, for example after an `Error` in application, leaves the process running and not serving; `health()` reports it as closing. This is not covered here and has no test.
+- `health()` takes the machine monitor, so it waits behind a long application or checkpoint. M3-01 may need a reading that does not block.
+- In-process tests replace the fail-stop action with a recording one; `FailStop.FENCE` keeps a stopped node fenced in a running test JVM. In-process clusters (`PointFaultCluster`) use `fence` by default.
 
 ## Acceptance tests
 
-In-process tests with three voters and `FailStop.FENCE` replaced by a recording action, plus one child-process run:
-- A corrupt block under a scan on the leader:
-  - leadership moves within twice the maximum election timeout;
-  - writes commit through the new leader;
-  - the old leader stays a follower through five forced elections and a transfer aimed at it.
-- With a fenced follower and one healthy voter stopped, writes still commit (the fenced follower's acknowledgement counts).
-- A fenced follower stops by itself once its unapplied suffix passes the bound, and its restart recovers or refuses as the base allows.
-- The cache measurement: a fenced follower under steady writes, compared with a healthy one; the result sets the bound or replaces point 3.
-- Class B on a follower and on a leader fails stop with status 70.
+- Unit tests (`RatisPointStateMachineTest`), with a recording fail-stop action:
+  - a corrupt block or a failed check under a scan fails stop, and a closing store fails only the page;
+  - a failed check of stored rows in committed application and in the metadata path fails stop;
+  - an undecodable committed command, a noncontiguous application, a configuration that is not the fixed voter set and a group removal fail stop;
+  - an unexpected snapshot installation and an entry beyond an offered base fail stop;
+  - an uncertain local publication fails stop;
+  - `health()` reports `SERVING`, a transient reason, and the reason of a fail stop.
+- In-process three-voter test: a corrupt block under a scan on the leader fails stop the leader, and writes commit through the new leader.
