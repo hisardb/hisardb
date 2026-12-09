@@ -793,6 +793,8 @@ Each victim exits with status 70 and exactly one fail-stop line with the path's 
 
 Evidence: all three cases passed in [run 48280575339](https://github.com/sefamertkaya/hisardb/actions/runs/48280575339) on Linux 7.0.0-1018-aws, and again after the review's fixes with every other disk fault suite (38 tests) in [run 48282308977](https://github.com/sefamertkaya/hisardb/actions/runs/48282308977) on Linux 7.0.0-1020-azure. An independent review found no blocking defect. Its fixes are in: the musl text, a prune EIO kept visible behind an earlier publisher failure, a restore that no longer copies a table file after an EIO, and a device sync before each fault so that a failed journal commit cannot turn the error into `EROFS`.
 
+M1-04h evidence: the read-only remount case and every other disk fault test (39 tests) passed in [run 48309171895](https://github.com/sefamertkaya/hisardb/actions/runs/48309171895) for commit 9a5747e on Linux 7.0.0-1018-aws. The voter that went read-only failed stop with `Point storage failed while checkpointing`, caused by `FileSystemException: …/checkpoints/staging/…: Read-only file system`, and rebuilt after the repair. [CI run 48309122810](https://github.com/sefamertkaya/hisardb/actions/runs/48309122810) and a local build each passed 196 unit and 96 integration tests. An independent review found a background error listener that RocksJava never calls for the main flush reasons (dropped, ADR 0007 consequences) and undeclared checks in `PointRecoveryWitness` and `WitnessLedger` (now declared).
+
 Limits:
 
 - `drop_caches` drops the page cache of the whole runner, not only that of the device. The fault itself stays on the isolated loop device.
