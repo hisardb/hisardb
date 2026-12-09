@@ -322,6 +322,8 @@ final class RatisPointNode implements AutoCloseable {
             node.scanRpc = raftProperties.getBoolean(SCAN_RPC_KEY, true);
             node.scanPageLimit = scanPageLimit(raftProperties);
             node.submissionTimeoutMillis = submissionTimeout;
+            // Last: a start that fails before this point throws, and the close of its division is not a fail stop.
+            machine.startedRunning();
             return node;
         } catch (IOException | RuntimeException | Error failure) {
             closeAfterFailure(storage, failure);

@@ -159,6 +159,38 @@ class PointApplyFailureIT {
         }
     }
 
+    /**
+     * M1-04j: an {@code Error} thrown by application escapes to the Ratis state machine updater, which closes the division by
+     * itself. The node did not start that close, so it fails stop instead of staying up without serving.
+     */
+    @Test
+    @Timeout(60)
+    void aCloseThatRatisStartsByItselfFailsStop(@TempDir Path directory) throws Exception {
+        var gatedSlot = new AtomicInteger(-1);
+        var hooks = selectedGate(gatedSlot, (term, index, command) -> {
+            if (command instanceof PointCommand.Put put && put.key().equals(KEY)) {
+                throw new AssertionError("Injected error in a follower's application");
+            }
+        });
+        try (var cluster = PointFaultCluster.start(directory, hooks, (from, to) -> true)) {
+            int leaderSlot = cluster.awaitLeader();
+            int failedSlot = (leaderSlot + 1) % PointFaultCluster.VOTERS;
+            RatisPointNode failed = cluster.nodes().get(failedSlot);
+            gatedSlot.set(failedSlot);
+            try (var rpc = cluster.rpc(leaderSlot)) {
+                rpc.stub().withDeadlineAfter(5, TimeUnit.SECONDS).put(cluster.put(KEY, NEW_VALUE, 1));
+            }
+            long deadline = System.nanoTime() + WAIT.toNanos();
+            while (!failed.health().stopped() && System.nanoTime() < deadline) {
+                TimeUnit.MILLISECONDS.sleep(20);
+            }
+            var health = failed.health();
+            assertTrue(health.stopped(), health.toString());
+            assertEquals(RatisPointStateMachine.RATIS_CLOSED, health.reason());
+            assertTrue(cluster.nodes().get(leaderSlot).health().serving(), "the majority keeps serving");
+        }
+    }
+
     private static List<RocksPointStore.BeforeWrite> selectedGate(AtomicInteger selected,
             RocksPointStore.BeforeWrite gate) {
         return IntStream.range(0, PointFaultCluster.VOTERS)

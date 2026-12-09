@@ -90,6 +90,56 @@ final class RatisPointStateMachineTest {
         }
     }
 
+    /** M1-04j: only a close of a running node that the node did not start fails stop. */
+    @Test
+    void aCloseThatRatisStartsOnARunningNodeFailsStop() throws IOException {
+        var stops = new java.util.ArrayList<String>();
+        try (var machine = machine("ratis-close", stops)) {
+            machine.startedRunning();
+            machine.close();
+            assertEquals(java.util.List.of(RatisPointStateMachine.RATIS_CLOSED), stops);
+            assertTrue(machine.health().stopped());
+        }
+        stops.clear();
+        try (var machine = machine("orderly", stops)) {
+            machine.startedRunning();
+            machine.beginOrderlyClose();
+            machine.close();
+            assertEquals(java.util.List.of(), stops, "the node's own close");
+        }
+        try (var machine = machine("refused-start", stops)) {
+            machine.close();
+            assertEquals(java.util.List.of(), stops, "a start that never ran");
+        }
+        try (var machine = machine("closed-while-starting", stops)) {
+            machine.beginClose();
+            machine.startedRunning();
+            assertEquals(java.util.List.of(RatisPointStateMachine.RATIS_CLOSED), stops,
+                    "a close before the start finished");
+        }
+        stops.clear();
+        try (var machine = machine("fenced-first", stops)) {
+            genesis(machine);
+            machine.startedRunning();
+            machine.beginClose();
+            var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
+            assertThrows(CompletionException.class,
+                    () -> machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join());
+            assertTrue(machine.isFenced());
+            assertEquals(java.util.List.of(), stops, "a closing node refuses the entry without a stop");
+            machine.close();
+            assertEquals(java.util.List.of(RatisPointStateMachine.RATIS_CLOSED), stops, "a fence is not a stop");
+            assertTrue(machine.health().stopped());
+        }
+    }
+
+    private RatisPointStateMachine machine(String name, java.util.List<String> stops) throws IOException {
+        var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve(name), INCARNATION), GROUP,
+                INCARNATION);
+        machine.useFailStop((reason, cause) -> stops.add(reason));
+        return machine;
+    }
+
     @Test
     void takeSnapshotPublishesTheAppliedPrefixAndNothingAfterAFailure() throws IOException {
         var checkpointRoot = directory.resolve("checkpoints");

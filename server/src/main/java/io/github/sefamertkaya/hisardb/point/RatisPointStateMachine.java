@@ -44,6 +44,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private boolean closing;
     /** Set when the node closes itself, as opposed to Ratis closing a failed division. */
     private boolean orderlyClose;
+    /** Set once the node has started: from then on a close that the node did not start fails stop (M1-04j). */
+    private boolean running;
     private boolean closed;
 
     private final Object snapshotLock = new Object();
@@ -55,6 +57,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String INSTALL_STORAGE_FAILED = "Point storage failed during an install";
     static final String SPACE_PROBE_FAILED = "Point storage failed while reading its free space";
     static final String CHECKPOINT_UNCERTAIN = "Point checkpoint publication is uncertain";
+    static final String RATIS_CLOSED = "Ratis closed the point state machine by itself";
     private volatile CheckpointBackoff checkpointBackoff;
     private final java.util.concurrent.atomic.AtomicInteger requestedCheckpoints =
             new java.util.concurrent.atomic.AtomicInteger();
@@ -886,6 +889,30 @@ final class RatisPointStateMachine extends BaseStateMachine {
         beginClose();
     }
 
+    /**
+     * The node finished starting. Ratis may have closed the division meanwhile: then the node fails stop now, as
+     * {@link #close()} would have once running.
+     */
+    synchronized void startedRunning() {
+        running = true;
+        if (closing) {
+            closedByRatis();
+        }
+    }
+
+    /**
+     * A close of a running node that the node did not start: Ratis closed the division by itself, for example after an
+     * {@code Error} reached its state machine updater. The process would stay up without serving, so it fails stop (M1-04j).
+     * A group removal already failed stop. A JVM pause beyond the Ratis close threshold closes the division too, so it
+     * fails stop as well. Callers hold the monitor.
+     */
+    private void closedByRatis() {
+        if (running && !orderlyClose && !stopped) {
+            // Also when a transient failure fenced the node: the closed division would never serve again.
+            failStop(RATIS_CLOSED, failure);
+        }
+    }
+
     synchronized boolean orderlyCloseStarted() {
         return orderlyClose;
     }
@@ -905,7 +932,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
      */
     @Override
     public void close() throws IOException {
-        beginClose();
+        synchronized (this) {
+            // One section: a start that completes in between would otherwise see neither the close nor the stop.
+            closedByRatis();
+            beginClose();
+        }
         RocksPointStore ended;
         do {
             ended = store;
