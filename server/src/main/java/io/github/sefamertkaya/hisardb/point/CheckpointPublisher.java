@@ -450,6 +450,9 @@ final class CheckpointPublisher implements AutoCloseable {
             if (StorageErrors.isVerifiedIoError(failed)) {
                 if (failure == null) {
                     failure = new IOException("Pruning superseded checkpoint images failed", failed);
+                } else {
+                    // Keep the EIO visible: the earlier failure may say nothing about the device.
+                    failure.addSuppressed(failed);
                 }
                 ioErrors.accept(failure);
             }

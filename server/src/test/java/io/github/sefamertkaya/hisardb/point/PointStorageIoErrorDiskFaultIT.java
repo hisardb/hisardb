@@ -54,6 +54,9 @@ class PointStorageIoErrorDiskFaultIT {
             // No entry may commit from here on: the victim would meet the error in its WAL sync first, which ADR 0006
             // decision 6 already covers. A requested checkpoint flushes the memtable and stages an image, both on
             // the device.
+            // A sync first commits the filesystem journal: a commit that failed under the fault would remount ext4
+            // read-only, and the checkpoint would then see EROFS, which ADR 0007 does not cover.
+            cluster.device(victim).sync();
             cluster.device(victim).failWrites();
             failing.requestCheckpoint();
             String console = awaitFailStop(failing, RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED);
@@ -97,9 +100,10 @@ class PointStorageIoErrorDiskFaultIT {
             // RocksDB, and the page cache is dropped. Writes still succeed, so the continuation's marker applies and
             // the read is the first operation to fail.
             DiskFaultDevice.dropCaches();
-            // Dropping the caches also dropped the filesystem metadata that the WAL append needs. A few writes read
-            // it back, but no block of the scan rows beyond the first page.
-            cluster.write(victim, 3);
+            // Dropping the caches also dropped the filesystem metadata that the WAL append needs. Some writes read it
+            // back, but no block of the scan rows beyond the first page; the sync then commits their metadata.
+            cluster.write(victim, 12);
+            cluster.device(victim).sync();
             cluster.device(victim).failReads();
             var refused = assertThrows(StatusRuntimeException.class, () -> stub.withDeadlineAfter(20, TimeUnit.SECONDS)
                     .scan(ScanRequest.newBuilder().setContinuation(first.getContinuation()).build()));
@@ -153,6 +157,8 @@ class PointStorageIoErrorDiskFaultIT {
         List<String> stops = exit.console().lines().filter(line -> line.startsWith("HisarDB fail stop:")).toList();
         assertEquals(List.of("HisarDB fail stop: " + reason), stops, exit.console());
         assertTrue(exit.console().contains(StorageErrors.EIO), "the cause reports EIO:\n" + exit.console());
+        exit.console().lines().filter(line -> line.contains(StorageErrors.EIO)).findFirst()
+                .ifPresent(line -> System.out.println("EIO cause of " + reason + ": " + line.strip()));
         return exit.console();
     }
 }

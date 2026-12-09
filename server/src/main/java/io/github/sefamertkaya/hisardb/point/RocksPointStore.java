@@ -323,6 +323,11 @@ final class RocksPointStore implements AutoCloseable {
                     try {
                         linker.link(destination, file);
                     } catch (IOException | UnsupportedOperationException linkFailure) {
+                        if (StorageErrors.isVerifiedIoError(linkFailure)) {
+                            // ADR 0007: a copy would hide the device error.
+                            throw linkFailure instanceof IOException io ? io
+                                    : new IOException("Linking a table file failed", linkFailure);
+                        }
                         Files.copy(file, destination);
                     }
                 } else {

@@ -13,9 +13,10 @@ import org.rocksdb.Status;
 /**
  * Classifies failures by ADR 0007: a verified I/O error of the local storage fails stop, with no retry.
  *
- * <p>Java exposes no errno, so a failure counts only if a local file or RocksDB operation reported the operating
- * system's text for EIO, {@value #EIO}, which Linux and macOS both use: an {@link IOException} whose message carries
- * it, or a {@link RocksDBException} with an {@code IOError} status, other than out of space, whose message carries it.
+ * <p>Java exposes no errno, so a failure counts only if a local file or RocksDB operation reported the C library's text
+ * for EIO: {@value #EIO} (glibc and macOS) or {@value #EIO_MUSL} (musl). That is an {@link IOException} whose message
+ * carries it, or a {@link RocksDBException} with an {@code IOError} status, other than out of space, whose message
+ * carries it. RocksDB's own prefix, {@code IO error:}, is not such a text.
  * The check follows causes and suppressed failures, so an EIO met while cleaning up after another failure counts too.
  *
  * <p>A cause chain that passed through gRPC came from a peer or the network, not from this node's storage: no message
@@ -23,8 +24,10 @@ import org.rocksdb.Status;
  * other failure keeps the handling of its path.
  */
 final class StorageErrors {
-    /** {@code strerror(EIO)} on Linux and macOS. */
+    /** {@code strerror(EIO)} in glibc and macOS. */
     static final String EIO = "Input/output error";
+    /** {@code strerror(EIO)} in musl. */
+    static final String EIO_MUSL = "I/O error";
 
     private StorageErrors() {}
 
@@ -69,6 +72,6 @@ final class StorageErrors {
     }
 
     private static boolean contains(String message) {
-        return message != null && message.contains(EIO);
+        return message != null && (message.contains(EIO) || message.contains(EIO_MUSL));
     }
 }

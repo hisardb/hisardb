@@ -25,6 +25,14 @@ final class StorageErrorsTest {
                 new RocksDBException("While fdatasync: 000004.log: " + StorageErrors.EIO))), "a wrapped cause");
         assertTrue(StorageErrors.isVerifiedIoError(new IllegalStateException("wrapped",
                 new IOException(StorageErrors.EIO))), "under an unchecked wrapper");
+        assertTrue(StorageErrors.isVerifiedIoError(new IOException(StorageErrors.EIO_MUSL)), "musl");
+    }
+
+    @Test
+    void rocksDbsOwnPrefixIsNotAnEioReport() {
+        assertFalse(StorageErrors.isVerifiedIoError(rocks(org.rocksdb.Status.Code.IOError,
+                org.rocksdb.Status.SubCode.None, "IO error: No such file or directory")));
+        assertFalse(StorageErrors.isVerifiedIoError(new IOException("IO error: Permission denied")));
     }
 
     @Test
