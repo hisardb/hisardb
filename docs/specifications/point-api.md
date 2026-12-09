@@ -4,7 +4,7 @@ The [Protobuf schema](../../protocol/src/main/proto/hisardb/v1/point.proto) and 
 
 ## Binary API
 
-The `hisardb.v1.PointService` schema defines five unary gRPC operations. Scan and CloseScan serve the single-group scan of [ADR 0004](../adr/0004-single-group-scan.md) on the leader. Until M1-03e they stay behind the internal switch `hisardb.point.scan.rpc`, which is off by default; with the switch off the server answers them `UNIMPLEMENTED`. The schema assigns the field numbers and generates Java messages and stubs at build time.
+The `hisardb.v1.PointService` schema defines five unary gRPC operations. Scan and CloseScan serve the single-group scan of [ADR 0004](../adr/0004-single-group-scan.md) on the leader. Since M1-03e4 they are served by default; an operator can turn them off with `hisardb.point.scan.rpc`, and the server then answers them `UNIMPLEMENTED`. The [scan usage guide](../features/scan-usage.md) shows tested Java examples. The schema assigns the field numbers and generates Java messages and stubs at build time.
 
 | RPC | Request fields | Successful response | When the operation takes effect |
 | --- | --- | --- | --- |

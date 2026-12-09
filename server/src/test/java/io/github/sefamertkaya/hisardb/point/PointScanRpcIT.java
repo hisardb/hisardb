@@ -273,7 +273,7 @@ class PointScanRpcIT {
 
             node.close();
             try (var restarted = RatisPointNode.recover(cluster.voterRoot(leader), cluster.peerId(leader),
-                    cluster.group(), cluster.incarnation(), (t, i, c) -> {}, allow(), withScans(shortLease))) {
+                    cluster.group(), cluster.incarnation(), (t, i, c) -> {}, allow(), shortLease)) {
                 await(() -> restarted.logProgress().applied() > 0, "the restarted voter applies", Duration.ofSeconds(60));
                 try (var rpc = new PointFaultCluster.Rpc(restarted, PointFaultCluster.CLOCK)) {
                     assertReason(Status.Code.FAILED_PRECONDITION, PointRpcService.SCAN_RESTART_REQUIRED,
@@ -446,6 +446,23 @@ class PointScanRpcIT {
         }
     }
 
+    /** Scans are served by default (M1-03e4); an operator who turns them off gets UNIMPLEMENTED for both RPCs. */
+    @Test
+    @Timeout(60)
+    void anOperatorCanTurnScansOff() throws Exception {
+        try (var cluster = start(properties -> properties.setBoolean(RatisPointNode.SCAN_RPC_KEY, false),
+                (t, i, c) -> {})) {
+            int leader = cluster.awaitLeader();
+            try (var rpc = cluster.rpc(leader)) {
+                var stub = rpc.stub();
+                assertReason(Status.Code.UNIMPLEMENTED, null, () -> scan(stub, start(null, null, 1)));
+                assertReason(Status.Code.UNIMPLEMENTED, null, () -> stub.withDeadlineAfter(10, TimeUnit.SECONDS)
+                        .closeScan(close(ByteString.EMPTY)));
+                assertEquals(0, cluster.nodes().get(leader).scans().size());
+            }
+        }
+    }
+
     private static long allMarkers(RatisPointNode node) throws Exception {
         long count = 0;
         long committed = node.logProgress().committed();
@@ -459,14 +476,7 @@ class PointScanRpcIT {
 
     private PointFaultCluster start(Consumer<RaftProperties> tuning, RocksPointStore.BeforeWrite hook)
             throws IOException {
-        return PointFaultCluster.start(directory, List.of(hook, hook, hook), allow(), withScans(tuning));
-    }
-
-    private static Consumer<RaftProperties> withScans(Consumer<RaftProperties> tuning) {
-        return properties -> {
-            properties.setBoolean(RatisPointNode.SCAN_RPC_KEY, true);
-            tuning.accept(properties);
-        };
+        return PointFaultCluster.start(directory, List.of(hook, hook, hook), allow(), tuning);
     }
 
     private java.util.function.BiPredicate<RaftPeerId, RaftPeerId> allow() {

@@ -113,7 +113,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     }
 
     /**
-     * Serves a page of a single-group scan (ADR 0004 decisions 5 to 7, M1-03d) when the internal switch is on. A start
+     * Serves a page of a single-group scan (ADR 0004 decisions 5 to 7, M1-03d) unless an operator turned scans off. A start
      * acquires a view through a committed marker; a continuation commits a fresh marker in the view's term. Rows are
      * read only after the successful Ratis reply, and the term, generation and lease are checked again after the
      * read. A start whose caller is gone before the reply releases its view, since no token reached anyone.

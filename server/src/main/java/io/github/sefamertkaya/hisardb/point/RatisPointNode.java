@@ -308,7 +308,7 @@ final class RatisPointNode implements AutoCloseable {
             });
             storage.start(sampleInterval, localId.toString());
             node.transferService = transfer;
-            node.scanRpc = raftProperties.getBoolean(SCAN_RPC_KEY, false);
+            node.scanRpc = raftProperties.getBoolean(SCAN_RPC_KEY, true);
             node.scanPageLimit = scanPageLimit(raftProperties);
             node.submissionTimeoutMillis = submissionTimeout;
             return node;
@@ -588,7 +588,7 @@ final class RatisPointNode implements AutoCloseable {
         return pages;
     }
 
-    /** Whether the point service serves Scan and CloseScan ({@link #SCAN_RPC_KEY}, off by default). */
+    /** Whether the point service serves Scan and CloseScan ({@link #SCAN_RPC_KEY}, on by default). */
     boolean scanRpcEnabled() {
         return scanRpc;
     }
@@ -784,8 +784,8 @@ final class RatisPointNode implements AutoCloseable {
     static final String CHECKPOINT_BACKOFF_KEY = "hisardb.point.checkpoint.backoff-ms";
 
     /**
-     * Internal switch that serves Scan and CloseScan (M1-03d). Off by default until M1-03e measures the retained
-     * storage of pinned views and sets the budgets (ADR 0004 decision 9); the service then answers UNIMPLEMENTED.
+     * Whether the point service serves Scan and CloseScan (default true since M1-03e4, once the budgets of ADR 0004
+     * decision 9 are enforced). An operator can turn scans off; the service then answers them UNIMPLEMENTED.
      */
     static final String SCAN_RPC_KEY = "hisardb.point.scan.rpc";
 
