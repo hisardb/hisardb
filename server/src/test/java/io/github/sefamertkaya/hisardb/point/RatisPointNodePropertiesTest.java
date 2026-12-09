@@ -49,6 +49,22 @@ class RatisPointNodePropertiesTest {
                 derive(p -> p.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, false))));
     }
 
+    /** M1-07: the reference profile pins the Ratis 3.2.1 timing defaults; a tuning may still change them. */
+    @Test
+    void theRaftTimingIsPinnedToTheMeasuredDefaults() {
+        var properties = derive(p -> {});
+        assertEquals(RaftServerConfigKeys.Rpc.TIMEOUT_MIN_DEFAULT, RaftServerConfigKeys.Rpc.timeoutMin(properties));
+        assertEquals(RaftServerConfigKeys.Rpc.TIMEOUT_MAX_DEFAULT, RaftServerConfigKeys.Rpc.timeoutMax(properties));
+        assertEquals(RaftServerConfigKeys.Rpc.REQUEST_TIMEOUT_DEFAULT,
+                RaftServerConfigKeys.Rpc.requestTimeout(properties));
+        assertEquals(150, RaftServerConfigKeys.Rpc.timeoutMin(properties).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
+        assertEquals(300, RaftServerConfigKeys.Rpc.timeoutMax(properties).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
+        assertEquals(3000,
+                RaftServerConfigKeys.Rpc.requestTimeout(properties).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
+        var tuned = derive(p -> p.set(RaftServerConfigKeys.Rpc.TIMEOUT_MIN_KEY, "1000ms"));
+        assertEquals(1000, RaftServerConfigKeys.Rpc.timeoutMin(tuned).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
+    }
+
     /** ADR 0003 decision 9: a tuning cannot bind peer traffic outside loopback or open another server. */
     @Test
     void theLoopbackRuleCoversTheBindingAfterTheTuning() {

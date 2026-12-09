@@ -977,12 +977,24 @@ final class RatisPointNode implements AutoCloseable {
         };
     }
 
+    static final org.apache.ratis.util.TimeDuration ELECTION_TIMEOUT_MIN =
+            org.apache.ratis.util.TimeDuration.valueOf(150, TimeUnit.MILLISECONDS);
+    static final org.apache.ratis.util.TimeDuration ELECTION_TIMEOUT_MAX =
+            org.apache.ratis.util.TimeDuration.valueOf(300, TimeUnit.MILLISECONDS);
+    static final org.apache.ratis.util.TimeDuration REQUEST_TIMEOUT =
+            org.apache.ratis.util.TimeDuration.valueOf(3, TimeUnit.SECONDS);
+
     static RaftProperties properties(Path log, int port, Consumer<RaftProperties> tuning) {
         var properties = new RaftProperties();
         RaftConfigKeys.Rpc.setType(properties, SupportedRpcType.GRPC);
         GrpcConfigKeys.Server.setHost(properties, LOOPBACK);
         GrpcConfigKeys.Server.setPort(properties, port);
         GrpcConfigKeys.setMessageSizeMax(properties, RPC_MESSAGE_BYTES);
+        // M1-07: the Ratis 3.2.1 defaults, pinned so that an upgrade cannot change them unnoticed. They gave the fastest
+        // failover and no leader change under the measured fsync load (docs/research/2026-12-09-raft-timing-profile.md).
+        RaftServerConfigKeys.Rpc.setTimeoutMin(properties, ELECTION_TIMEOUT_MIN);
+        RaftServerConfigKeys.Rpc.setTimeoutMax(properties, ELECTION_TIMEOUT_MAX);
+        RaftServerConfigKeys.Rpc.setRequestTimeout(properties, REQUEST_TIMEOUT);
         RaftServerConfigKeys.setStorageDir(properties, List.of(log.toFile()));
         RaftServerConfigKeys.Log.setUseMemory(properties, false);
         RaftServerConfigKeys.Log.setUnsafeFlushEnabled(properties, false);
