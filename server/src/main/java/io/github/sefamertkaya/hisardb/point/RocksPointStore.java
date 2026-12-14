@@ -164,6 +164,23 @@ final class RocksPointStore implements AutoCloseable {
         return create(directory, incarnation, MAX_OUTCOMES, beforeWrite);
     }
 
+    /**
+     * Options for every writable generation. Each new table then carries RocksDB's whole-file CRC32C, which a
+     * checkpoint compares with its own read (ADR 0009 decision B4). RocksJava 9.10.0 has no setter for the generator,
+     * so the built-in one is named through an options string. Tables written before this option have no value.
+     */
+    static DBOptions writableOptions() {
+        var properties = new java.util.Properties();
+        properties.setProperty("file_checksum_gen_factory", "FileChecksumGenCrc32cFactory");
+        try (var config = new org.rocksdb.ConfigOptions()) {
+            DBOptions options = DBOptions.getDBOptionsFromProps(config, properties);
+            if (options == null) {
+                throw new IllegalStateException("RocksDB rejected the file checksum generator option");
+            }
+            return options;
+        }
+    }
+
     private static RocksPointStore create(Path directory, ByteString incarnation, int outcomeBudget,
             BeforeWrite beforeWrite) throws IOException {
         Objects.requireNonNull(beforeWrite, "beforeWrite");
@@ -175,7 +192,7 @@ final class RocksPointStore implements AutoCloseable {
         RocksDB.loadLibrary();
         var handles = new ArrayList<ColumnFamilyHandle>();
         RocksDB opened = null;
-        try (var options = new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true);
+        try (var options = writableOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true);
                 var familyOptions = new ColumnFamilyOptions()) {
             var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
                     new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), familyOptions),
@@ -252,7 +269,7 @@ final class RocksPointStore implements AutoCloseable {
                 force(directory.getParent());
                 force(staging.getParent());
             }
-            try (var options = new DBOptions().setCreateIfMissing(false).setCreateMissingColumnFamilies(false)
+            try (var options = writableOptions().setCreateIfMissing(false).setCreateMissingColumnFamilies(false)
                     .setParanoidChecks(true).setWalRecoveryMode(WALRecoveryMode.AbsoluteConsistency);
                     var familyOptions = new ColumnFamilyOptions()) {
                 var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),

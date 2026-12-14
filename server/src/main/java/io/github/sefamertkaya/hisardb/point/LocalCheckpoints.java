@@ -113,19 +113,52 @@ final class LocalCheckpoints implements AutoCloseable {
      */
     CheckpointPublisher.Published checkpoint() throws IOException {
         var ticket = publisher.begin();
+        return seal(ticket, capture(), () -> false);
+    }
+
+    /** Creates the RocksDB checkpoint of the applied prefix in a new stage. Application waits only for this call. */
+    CheckpointStage.Captured capture() throws IOException {
         String name = "s-" + run + "-" + sequence.incrementAndGet();
-        var stage = CheckpointStage.stage(store, publisher.stagingDirectory(), name, identity, publisher.maxBytes());
-        try {
-            return publisher.publish(ticket, stage.directory());
+        return CheckpointStage.capture(store, publisher.stagingDirectory(), name);
+    }
+
+    /**
+     * Hashes with one read, seals and publishes a captured stage (ADR 0009 decision B). The published image stays
+     * pinned meanwhile, so the shared tables whose digests are reused keep their inodes. A failed or cancelled stage
+     * is removed: it keeps hard links to live table files, so it must not wait for the next start.
+     */
+    CheckpointPublisher.Published seal(CheckpointPublisher.Ticket ticket, CheckpointStage.Captured captured,
+            java.util.function.BooleanSupplier cancelled) throws IOException {
+        try (var pin = publisher.current().isPresent() ? publisher.pin() : null) {
+            var reference = pin == null ? null : pin.published();
+            var sealed = CheckpointStage.seal(captured, publisher.stagingDirectory(), identity, publisher.maxBytes(),
+                    reference, cancelled, readObserver);
+            lastSealed = sealed;
+            if (cancelled.getAsBoolean()) {
+                throw new CheckpointStage.Cancelled();
+            }
+            return publisher.publish(ticket, sealed);
         } catch (IOException | RuntimeException | Error failure) {
-            // A rejected stage keeps hard links to live table files, so it must not wait for the next start.
             try {
-                CheckpointStage.deleteTree(stage.directory());
+                CheckpointStage.deleteTree(captured.directory());
             } catch (IOException cleanup) {
                 failure.addSuppressed(cleanup);
             }
             throw failure;
         }
+    }
+
+    private volatile CheckpointStage.ReadObserver readObserver = CheckpointStage.ReadObserver.NONE;
+    private volatile CheckpointStage.Sealed lastSealed;
+
+    /** Lets a test observe which files a sealing reads. */
+    void observeReads(CheckpointStage.ReadObserver observer) {
+        this.readObserver = java.util.Objects.requireNonNull(observer, "observer");
+    }
+
+    /** The last stage this owner sealed, for tests and measurements: how many bytes it read and reused. */
+    CheckpointStage.Sealed lastSealed() {
+        return lastSealed;
     }
 
     /** Points later checkpoints at the store generation that replaced the old one after a follower install. */

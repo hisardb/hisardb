@@ -45,6 +45,19 @@ public class RocksDbFileChecksumProbe {
         System.out.println("SETTER_SEARCH done");
     }
 
+    // Compares RocksDB's 4-byte value with java.util.zip.CRC32C over the whole file, in both byte orders.
+    private static String crcMatch(Path dir, String name, byte[] checksum) throws java.io.IOException {
+        if (checksum == null || checksum.length != 4) {
+            return "";
+        }
+        var crc = new java.util.zip.CRC32C();
+        crc.update(Files.readAllBytes(dir.resolve(name.startsWith("/") ? name.substring(1) : name)));
+        int value = (int) crc.getValue();
+        int bigEndian = java.nio.ByteBuffer.wrap(checksum).getInt();
+        int littleEndian = java.nio.ByteBuffer.wrap(checksum).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt();
+        return " javaCrc32cEqualsBigEndian=" + (value == bigEndian) + " equalsLittleEndian=" + (value == littleEndian);
+    }
+
     private static void run(String label, Path root, Properties properties) throws Exception {
         Path dir = Files.createTempDirectory(root, label);
         try (var config = new ConfigOptions();
@@ -59,7 +72,7 @@ public class RocksDbFileChecksumProbe {
                 for (var file : db.getLiveFilesMetaData()) {
                     byte[] checksum = file.fileChecksum();
                     System.out.println(label + " FILE " + file.fileName() + " checksumBytes="
-                            + (checksum == null ? "null" : checksum.length));
+                            + (checksum == null ? "null" : checksum.length) + crcMatch(dir, file.fileName(), checksum));
                 }
                 handles.forEach(ColumnFamilyHandle::close);
             }

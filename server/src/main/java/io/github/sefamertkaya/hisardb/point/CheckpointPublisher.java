@@ -290,12 +290,47 @@ final class CheckpointPublisher implements AutoCloseable {
     synchronized Published publish(Ticket ticket, Path stage) throws IOException {
         ensureUsable();
         requireCurrent(ticket);
+        Path realStage = requireStage(stage);
+        // Cheap checks first. Nothing is hashed until the stage sits in the owner's private directory.
+        CheckpointManifest manifest = CheckpointStage.readManifest(realStage, identity);
+        return publishChecked(ticket, realStage, manifest, image -> {
+            // Only this owner can reach the image now, so what is verified is what the pointer will name.
+            var verified = CheckpointStage.verify(image, identity, maxBytes);
+            if (!verified.manifest().equals(manifest)) {
+                throw new StorageErrors.CheckFailed("The staged image changed after its manifest was checked");
+            }
+        });
+    }
+
+    /**
+     * Publishes a stage this process sealed (ADR 0009 decision B). Instead of rehashing the image after the move, it
+     * checks the metadata fence: the same manifest, file names and file stamps as when each file was hashed or matched.
+     * Everything else is as in {@link #publish(Ticket, Path)}. The full verification remains at open and for pins.
+     */
+    synchronized Published publish(Ticket ticket, CheckpointStage.Sealed sealed) throws IOException {
+        ensureUsable();
+        requireCurrent(ticket);
+        Path realStage = requireStage(sealed.directory());
+        CheckpointStage.checkSealed(realStage, identity, sealed);
+        return publishChecked(ticket, realStage, sealed.manifest(),
+                image -> CheckpointStage.checkSealed(image, identity, sealed));
+    }
+
+    @FunctionalInterface
+    private interface ImageCheck {
+        void check(Path image) throws IOException;
+    }
+
+    private Path requireStage(Path stage) throws IOException {
         Path realStage = stage.toAbsolutePath();
         if (!staging.equals(realStage.getParent()) || !Files.isDirectory(realStage, NOFOLLOW_LINKS)) {
             throw new StorageErrors.CheckFailed("A stage must be a directory directly inside the staging directory");
         }
-        // Cheap checks first. Nothing is hashed until the stage sits in the owner's private directory.
-        CheckpointManifest manifest = CheckpointStage.readManifest(realStage, identity);
+        return realStage;
+    }
+
+    private Published publishChecked(Ticket ticket, Path realStage, CheckpointManifest manifest, ImageCheck afterMove)
+            throws IOException {
         if (manifest.totalBytes() > maxBytes) {
             throw new StorageErrors.CheckFailed("Checkpoint manifest exceeds the size limit");
         }
@@ -327,11 +362,7 @@ final class CheckpointPublisher implements AutoCloseable {
             CheckpointStage.deleteTree(pointerTmp);
             Files.move(realStage, image, ATOMIC_MOVE);
             hook.at(Cut.IMAGE_MOVED);
-            // Only this owner can reach the image now, so what is verified is what the pointer will name.
-            var verified = CheckpointStage.verify(image, identity, maxBytes);
-            if (!verified.manifest().equals(manifest)) {
-                throw new StorageErrors.CheckFailed("The staged image changed after its manifest was checked");
-            }
+            afterMove.check(image);
             CheckpointStage.syncImage(image);
             force(images);
             force(staging);

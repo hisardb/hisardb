@@ -97,6 +97,46 @@ final class StorageErrors {
         }
     }
 
+    /**
+     * A table's bytes differ from the checksum RocksDB recorded when it wrote the table (ADR 0009 decision B4). The
+     * live store shares the damaged inode, so the voter fails stop (ADR 0008 class A).
+     */
+    static final class Damaged extends IOException implements Classified {
+        Damaged(String message) {
+            super(message);
+        }
+
+        @Override
+        public Kind kind() {
+            return Kind.CORRUPTION;
+        }
+    }
+
+    /** Whether a {@link Damaged} failure is anywhere in the cause chain or among the suppressed failures. */
+    static boolean isDamaged(Throwable failure) {
+        var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+        var pending = new ArrayDeque<Throwable>();
+        if (failure != null) {
+            pending.push(failure);
+        }
+        while (!pending.isEmpty()) {
+            Throwable link = pending.pop();
+            if (!seen.add(link)) {
+                continue;
+            }
+            if (link instanceof Damaged) {
+                return true;
+            }
+            if (link.getCause() != null) {
+                pending.push(link.getCause());
+            }
+            for (Throwable suppressed : link.getSuppressed()) {
+                pending.push(suppressed);
+            }
+        }
+        return false;
+    }
+
     /** A component is closed or fenced. Its cause, if any, was handled when it arose. */
     static final class Inactive extends IOException implements Classified {
         Inactive(String message) {

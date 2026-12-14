@@ -59,6 +59,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String INSTALL_STORAGE_FAILED = "Point storage failed during an install";
     static final String SPACE_PROBE_FAILED = "Point storage failed while reading its free space";
     static final String CHECKPOINT_UNCERTAIN = "Point checkpoint publication is uncertain";
+    /** ADR 0009 decision B4: a table differs from the checksum RocksDB recorded when it wrote it (ADR 0008 class A). */
+    static final String CHECKPOINT_TABLE_DAMAGED = "A point table differs from its recorded checksum";
     static final String RATIS_CLOSED = "Ratis closed the point state machine by itself";
     static final String INSTALL_OFF_PURGED = "The leader purged past this voter, whose follower install is off";
     private volatile CheckpointBackoff checkpointBackoff;
@@ -183,6 +185,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
                     // ADR 0007: an I/O error of the local storage is not retried. Other failures, out of space
                     // included (ADR 0006), are retried after the backoff.
                     failStop(CHECKPOINT_STORAGE_FAILED, e);
+                } else if (StorageErrors.isDamaged(e)) {
+                    failStop(CHECKPOINT_TABLE_DAMAGED, e);
                 } else if (checkpoints.publisherFenced()) {
                     // ADR 0008: a publication whose outcome is uncertain fences the publisher for good, so no base
                     // and no purge would follow. The restart validates whichever pointer survived.

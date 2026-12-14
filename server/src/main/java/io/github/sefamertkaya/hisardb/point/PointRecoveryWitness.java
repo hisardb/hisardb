@@ -80,7 +80,7 @@ final class PointRecoveryWitness {
         var positions = new ArrayList<Position>(ledger.orElse(List.of()));
         for (Path generation : generations) {
             boolean replay = !generation.getFileName().toString().equals(GENESIS);
-            readGeneration(generation, incarnation, replay, positions, false, null);
+            readGeneration(generation, incarnation, replay, positions, false, null, null);
         }
         positions.sort(Comparator.comparingLong(Position::index));
         Position previous = null;
@@ -102,15 +102,34 @@ final class PointRecoveryWitness {
         }
         RocksDB.loadLibrary();
         var positions = new ArrayList<Position>();
-        readGeneration(checkpoint, incarnation, false, positions, true, expectedBinding);
+        return readCheckpoint(checkpoint, incarnation, expectedBinding).position();
+    }
+
+    /**
+     * What a read-only open of a checkpoint shows: its durable position and the whole-file checksum RocksDB recorded
+     * for each table that has one, keyed by file name (ADR 0009 decision B4).
+     */
+    record CheckpointRead(Position position, java.util.Map<String, byte[]> fileChecksums) {}
+
+    /** Like {@link #readCheckpointPosition}, and also collects the tables' recorded checksums from the same open. */
+    static CheckpointRead readCheckpoint(Path checkpoint, ByteString incarnation,
+            CheckpointManifest.Identity expectedBinding) throws IOException {
+        if (incarnation == null || incarnation.size() != PointCommand.IDENTITY_BYTES) {
+            throw new IllegalArgumentException("A 16-byte incarnation is required");
+        }
+        RocksDB.loadLibrary();
+        var positions = new ArrayList<Position>();
+        var checksums = new java.util.HashMap<String, byte[]>();
+        readGeneration(checkpoint, incarnation, false, positions, true, expectedBinding, checksums);
         if (positions.size() != 1) {
             throw new StorageErrors.CheckFailed("A checkpoint requires exactly one point-state marker");
         }
-        return positions.getFirst();
+        return new CheckpointRead(positions.getFirst(), java.util.Map.copyOf(checksums));
     }
 
     private static void readGeneration(Path directory, ByteString incarnation, boolean replay,
-            List<Position> positions, boolean checkBinding, CheckpointManifest.Identity expectedBinding)
+            List<Position> positions, boolean checkBinding, CheckpointManifest.Identity expectedBinding,
+            java.util.Map<String, byte[]> checksums)
             throws IOException {
         if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) {
             throw new StorageErrors.CheckFailed(
@@ -133,7 +152,7 @@ final class PointRecoveryWitness {
         requireManifest(directory, current);
         try {
             readMarker(directory, incarnation, WALRecoveryMode.AbsoluteConsistency, positions, checkBinding,
-                    expectedBinding);
+                    expectedBinding, checksums);
             return;
         } catch (RocksDBException failure) {
             boolean corruption = failure.getStatus() != null && failure.getStatus().getCode() == Status.Code.Corruption;
@@ -149,7 +168,7 @@ final class PointRecoveryWitness {
             }
             int before = positions.size();
             try {
-                readMarker(directory, incarnation, WALRecoveryMode.PointInTimeRecovery, positions, false, null);
+                readMarker(directory, incarnation, WALRecoveryMode.PointInTimeRecovery, positions, false, null, null);
             } catch (RocksDBException fallback) {
                 fallback.addSuppressed(failure);
                 throw new IOException("Could not read prior point generation: " + directory.getFileName(), fallback);
@@ -163,7 +182,8 @@ final class PointRecoveryWitness {
     }
 
     private static void readMarker(Path directory, ByteString incarnation, WALRecoveryMode mode, List<Position> positions,
-            boolean checkBinding, CheckpointManifest.Identity expectedBinding) throws IOException, RocksDBException {
+            boolean checkBinding, CheckpointManifest.Identity expectedBinding, java.util.Map<String, byte[]> checksums)
+            throws IOException, RocksDBException {
         var handles = new ArrayList<ColumnFamilyHandle>();
         try (var logger = new SilentLogger(); var options = new DBOptions();
                 var familyOptions = new ColumnFamilyOptions(); var reads = new ReadOptions().setVerifyChecksums(true)) {
@@ -195,6 +215,15 @@ final class PointRecoveryWitness {
                             }
                         }
                         positions.add(position);
+                        if (checksums != null) {
+                            for (var file : db.getLiveFilesMetaData()) {
+                                byte[] checksum = file.fileChecksum();
+                                if (checksum != null && checksum.length > 0) {
+                                    String name = file.fileName();
+                                    checksums.put(name.startsWith("/") ? name.substring(1) : name, checksum);
+                                }
+                            }
+                        }
                     }
                 } finally {
                     handles.forEach(ColumnFamilyHandle::close);
