@@ -127,10 +127,11 @@ final class PointVoterProcess implements AutoCloseable {
                 .build().toByteArray());
         var command = new java.util.ArrayList<String>();
         command.add(java.toString());
+        command.add("--enable-native-access=ALL-UNNAMED");
+        command.add("-D" + WATCHDOG_PROPERTY + "=" + CHILD_WATCHDOG.toSeconds());
+        // After the default watchdog, so that an option may override it: the last definition wins.
         command.addAll(jvmOptions);
-        command.addAll(List.of("--enable-native-access=ALL-UNNAMED",
-                "-D" + WATCHDOG_PROPERTY + "=" + CHILD_WATCHDOG.toSeconds(),
-                "-cp", classpath, Child.class.getName(), voterDirectory.toAbsolutePath().toString(),
+        command.addAll(List.of("-cp", classpath, Child.class.getName(), voterDirectory.toAbsolutePath().toString(),
                 control.toString(), HEX.formatHex(id.toByteString().toByteArray()), groupProto,
                 HEX.formatHex(incarnation.toByteArray()), Boolean.toString(recover), cut.name(),
                 HEX.formatHex(key.toByteArray()),

@@ -48,6 +48,7 @@ final class DiskFaultCluster implements AutoCloseable {
     private final Map<Integer, DiskFaultDevice> devices = new TreeMap<>();
     private final Map<Integer, Integer> lastValue = new TreeMap<>();
     private int next = 1;
+    private List<String> jvmOptions = List.of();
     private int processes;
 
     private DiskFaultCluster(Path directory, Set<Integer> wholeOnDevice) throws IOException {
@@ -60,14 +61,18 @@ final class DiskFaultCluster implements AutoCloseable {
     /** Starts and bootstraps three voters; slot {@code s} runs with {@code options.apply(s)}. */
     static DiskFaultCluster start(Path directory, Set<Integer> wholeOnDevice,
             IntFunction<PointVoterProcess.Options> options) throws Exception {
-        return start(directory, wholeOnDevice, options, DEVICE_MEGABYTES);
+        return start(directory, wholeOnDevice, options, DEVICE_MEGABYTES, List.of());
     }
 
-    /** Like {@link #start(Path, Set, IntFunction)}, with devices of {@code megabytes} for {@code wholeOnDevice}. */
+    /**
+     * Like {@link #start(Path, Set, IntFunction)}, with devices of {@code megabytes} for {@code wholeOnDevice}, and
+     * {@code jvmOptions} for every voter process, restarts included.
+     */
     static DiskFaultCluster start(Path directory, Set<Integer> wholeOnDevice,
-            IntFunction<PointVoterProcess.Options> options, int megabytes) throws Exception {
+            IntFunction<PointVoterProcess.Options> options, int megabytes, List<String> jvmOptions) throws Exception {
         DiskFaultDevice.requireAvailable();
         var cluster = new DiskFaultCluster(directory, wholeOnDevice);
+        cluster.jvmOptions = List.copyOf(jvmOptions);
         try {
             for (int slot : cluster.wholeOnDevice) {
                 Path mount = Files.createDirectory(directory.resolve("disk-" + slot));
@@ -77,7 +82,7 @@ final class DiskFaultCluster implements AutoCloseable {
             for (int slot = 0; slot < cluster.peers.size(); slot++) {
                 var voter = PointVoterProcess.start(cluster.voterPath(slot), cluster.control(), cluster.peers.get(slot)
                         .getId(), cluster.group, cluster.incarnation, false, PointVoterProcess.Cut.NONE,
-                        ByteString.EMPTY, options.apply(slot));
+                        ByteString.EMPTY, options.apply(slot), cluster.jvmOptions);
                 cluster.voters.add(voter);
                 cluster.everStarted.add(voter);
             }
@@ -120,7 +125,7 @@ final class DiskFaultCluster implements AutoCloseable {
 
     PointVoterProcess recover(int slot, PointVoterProcess.Options options) throws Exception {
         var restarted = PointVoterProcess.start(voterPath(slot), control(), peers.get(slot).getId(), group,
-                incarnation, true, PointVoterProcess.Cut.NONE, ByteString.EMPTY, options);
+                incarnation, true, PointVoterProcess.Cut.NONE, ByteString.EMPTY, options, jvmOptions);
         voters.set(slot, restarted);
         everStarted.add(restarted);
         try {
@@ -134,7 +139,7 @@ final class DiskFaultCluster implements AutoCloseable {
     /** Starts a stopped voter through the verified restart path, expects it to refuse, and returns its console. */
     String refusedRecover(int slot, PointVoterProcess.Options options) throws Exception {
         var refused = PointVoterProcess.start(voterPath(slot), control(), peers.get(slot).getId(), group,
-                incarnation, true, PointVoterProcess.Cut.NONE, ByteString.EMPTY, options);
+                incarnation, true, PointVoterProcess.Cut.NONE, ByteString.EMPTY, options, jvmOptions);
         everStarted.add(refused);
         return refused.awaitExitBeforeReady();
     }

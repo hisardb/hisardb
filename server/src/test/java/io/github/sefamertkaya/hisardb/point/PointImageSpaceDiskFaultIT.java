@@ -57,6 +57,9 @@ class PointImageSpaceDiskFaultIT {
     private static final int OVERWRITES = 2 * DEVICE_MEGABYTES;
     private static final int HOT_KEYS = 32;
     private static final Duration ADMISSION_WAIT = Duration.ofSeconds(60);
+    /** These voters outlive the child watchdog's default of 180 seconds. */
+    private static final java.util.List<String> LONG_LIVED =
+            java.util.List.of("-D" + PointVoterProcess.WATCHDOG_PROPERTY + "=1500");
 
     @TempDir
     Path directory;
@@ -99,7 +102,8 @@ class PointImageSpaceDiskFaultIT {
     @Timeout(1500)
     void aLeaderKeepsItsLogBoundedAndReachesLowBeforeCritical() throws Throwable {
         int victim = 0;
-        try (var cluster = DiskFaultCluster.start(directory, Set.of(victim), slot -> options(), DEVICE_MEGABYTES)) {
+        try (var cluster = DiskFaultCluster.start(directory, Set.of(victim), slot -> options(), DEVICE_MEGABYTES,
+                LONG_LIVED)) {
             this.cluster = cluster;
             incarnation = cluster.incarnation;
             cluster.lead(victim);
@@ -177,7 +181,8 @@ class PointImageSpaceDiskFaultIT {
     @Timeout(900)
     void aFollowerWithoutRoomForTheImageWaitsAndInstallsOnceSpaceReturns() throws Throwable {
         int victim = 1;
-        try (var cluster = DiskFaultCluster.start(directory, Set.of(victim), slot -> options(), DEVICE_MEGABYTES)) {
+        try (var cluster = DiskFaultCluster.start(directory, Set.of(victim), slot -> options(), DEVICE_MEGABYTES,
+                LONG_LIVED)) {
             this.cluster = cluster;
             incarnation = cluster.incarnation;
             int leader = 0;
