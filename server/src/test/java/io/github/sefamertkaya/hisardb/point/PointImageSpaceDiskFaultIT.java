@@ -124,9 +124,9 @@ class PointImageSpaceDiskFaultIT {
                 assertTrue(cluster.voter(victim).isAlive());
             }
 
+            int fresh = 0;
             try (var watch = SpaceWatch.start(root)) {
                 // New keys: the store grows until the leader stays Low.
-                int fresh = 0;
                 while (true) {
                     try {
                         putAdmitted(stub, key("fresh-", fresh), value(OVERWRITES + fresh));
@@ -140,7 +140,7 @@ class PointImageSpaceDiskFaultIT {
                     }
                 }
                 System.out.printf("Low after %d new MiB: %s%n", fresh, watch.report());
-                // Low serves reads and Deletes, and stays below Critical while it keeps taking checkpoints.
+                // Low serves reads and rejects Puts, and stays above Critical while it keeps taking checkpoints.
                 assertEquals(value(OVERWRITES + fresh - 1), deadline(stub).get(PointFaultCluster.get(
                         key("fresh-", fresh - 1))).getValue(), "Low serves reads");
                 TimeUnit.SECONDS.sleep(10);
@@ -148,10 +148,18 @@ class PointImageSpaceDiskFaultIT {
                 assertSpaceLow(() -> deadline(stub).put(put(key("fresh-", refused), value(0))));
                 assertTrue(watch.minUsable() >= RESERVE, "the leader never reached Critical: " + watch.report());
                 assertTrue(cluster.voter(victim).isAlive());
+            }
 
+            try (var watch = SpaceWatch.start(root)) {
+                // Deletes are the way back. Their tombstones and the compactions they cause write new table files
+                // while the current image still holds the old ones, so the leader may pass through Critical, where it
+                // rejects Deletes too; they are retried until served. The voter must stay up throughout.
+                int deleteRejections = 0;
                 for (int i = 0; i < fresh; i++) {
-                    deadline(stub).delete(delete(key("fresh-", i)));
+                    deleteRejections += deleteAdmitted(stub, key("fresh-", i));
                 }
+                System.out.printf("Deletes: %d rejections, %s%n", deleteRejections, watch.report());
+                assertTrue(cluster.voter(victim).isAlive(), "the Deletes did not fill the device");
                 long until = System.nanoTime() + Duration.ofSeconds(180).toNanos();
                 while (true) {
                     try {
@@ -167,7 +175,7 @@ class PointImageSpaceDiskFaultIT {
                     }
                 }
                 System.out.printf("Normal after the Deletes: %s%n", watch.report());
-                assertTrue(watch.minUsable() >= RESERVE, "the leader never reached Critical: " + watch.report());
+                assertTrue(watch.minUsable() > 0 && cluster.voter(victim).isAlive(), "the leader stayed up");
             }
         }
     }
@@ -299,6 +307,32 @@ class PointImageSpaceDiskFaultIT {
                     // The deadline passed: the outcome is unknown. The same mutation ID makes the retry safe.
                     unknownOutcomes++;
                     System.out.println("A Put outlived its deadline: " + rejected.getStatus());
+                } else {
+                    assertSpaceLow(rejected);
+                    rejections++;
+                }
+                if (System.nanoTime() > until) {
+                    throw rejected;
+                }
+                TimeUnit.MILLISECONDS.sleep(200);
+            }
+        }
+    }
+
+    /** Deletes through the leader, retrying while it rejects for space. Returns the number of rejections. */
+    private int deleteAdmitted(PointServiceGrpc.PointServiceBlockingStub stub, ByteString key)
+            throws InterruptedException {
+        var request = delete(key);
+        long until = System.nanoTime() + Duration.ofSeconds(180).toNanos();
+        int rejections = 0;
+        while (true) {
+            try {
+                deadline(stub).delete(request);
+                return rejections;
+            } catch (StatusRuntimeException rejected) {
+                if (rejected.getStatus().getCode() == Status.Code.CANCELLED
+                        || rejected.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED) {
+                    unknownOutcomes++;
                 } else {
                     assertSpaceLow(rejected);
                     rejections++;
