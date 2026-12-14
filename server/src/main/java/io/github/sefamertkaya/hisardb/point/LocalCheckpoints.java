@@ -18,8 +18,11 @@ import org.apache.ratis.protocol.RaftPeer;
  * It reports no position until publication is durable.
  */
 final class LocalCheckpoints implements AutoCloseable {
-    /** Default logical size limit of one checkpoint image; a node may configure another (ADR 0003, M1-08). */
-    static final long MAX_BYTES = 8L << 30;
+    /**
+     * Size bound of one checkpoint image: the manifest's structural limit. ADR 0003 decision 10, as amended for M1-11,
+     * removed the configurable image limit; rule 8 of ADR 0006 decides whether a follower has room for an image.
+     */
+    static final long MAX_BYTES = CheckpointManifest.MAX_TOTAL_BYTES;
 
     private volatile RocksPointStore store;
     private final CheckpointPublisher publisher;
@@ -55,12 +58,7 @@ final class LocalCheckpoints implements AutoCloseable {
 
     static CheckpointPublisher createPublisher(Path root, RaftGroup group, ByteString incarnation,
             CheckpointPublisher.Hook hook) throws IOException {
-        return createPublisher(root, group, incarnation, hook, MAX_BYTES);
-    }
-
-    static CheckpointPublisher createPublisher(Path root, RaftGroup group, ByteString incarnation,
-            CheckpointPublisher.Hook hook, long maxBytes) throws IOException {
-        return CheckpointPublisher.create(root, identity(group, incarnation), maxBytes, hook);
+        return CheckpointPublisher.create(root, identity(group, incarnation), MAX_BYTES, hook);
     }
 
     static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation) throws IOException {
@@ -69,13 +67,8 @@ final class LocalCheckpoints implements AutoCloseable {
 
     static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation,
             CheckpointPublisher.Hook hook) throws IOException {
-        return openPublisher(root, group, incarnation, hook, MAX_BYTES);
-    }
-
-    static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation,
-            CheckpointPublisher.Hook hook, long maxBytes) throws IOException {
         return CheckpointPublisher.open(root, identity(group, incarnation), legacyIdentity(group, incarnation),
-                maxBytes, hook, false);
+                MAX_BYTES, hook, false);
     }
 
     /** The identity a checkpoint must carry: the Raft group, the incarnation and the fixed voter set. */

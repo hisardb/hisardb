@@ -61,7 +61,6 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String CHECKPOINT_UNCERTAIN = "Point checkpoint publication is uncertain";
     static final String RATIS_CLOSED = "Ratis closed the point state machine by itself";
     static final String INSTALL_OFF_PURGED = "The leader purged past this voter, whose follower install is off";
-    static final String INSTALL_OVER_LIMIT = "The leader offered a checkpoint above this voter's image limit";
     private volatile CheckpointBackoff checkpointBackoff;
     private final java.util.concurrent.atomic.AtomicInteger requestedCheckpoints =
             new java.util.concurrent.atomic.AtomicInteger();

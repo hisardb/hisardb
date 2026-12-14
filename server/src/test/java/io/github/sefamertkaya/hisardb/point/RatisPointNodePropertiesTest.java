@@ -104,17 +104,6 @@ class RatisPointNodePropertiesTest {
         assertEquals("Chunked snapshot installation is not supported", refused.getMessage());
     }
 
-    /** ADR 0003 decision 10: the image limit is 8 GiB unless configured, and must be a positive number of bytes. */
-    @Test
-    void theImageLimitIsConfigurable() {
-        assertEquals(8L << 30, RatisPointNode.maxImageBytes(derive(p -> {})));
-        assertEquals(1024, RatisPointNode.maxImageBytes(derive(p -> p.setLong(RatisPointNode.MAX_IMAGE_BYTES_KEY, 1024))));
-        for (String invalid : java.util.List.of("0", "-1", "lots")) {
-            var properties = derive(p -> p.set(RatisPointNode.MAX_IMAGE_BYTES_KEY, invalid));
-            assertThrows(IllegalArgumentException.class, () -> RatisPointNode.maxImageBytes(properties), invalid);
-        }
-    }
-
     @Test
     void anExplicitTestSettingIsKept() {
         assertTrue(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(

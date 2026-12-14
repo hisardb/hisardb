@@ -177,7 +177,6 @@ final class RatisPointNode implements AutoCloseable {
         boolean recovering = option == StartupOption.RECOVER;
         Path log = directory.resolve("raft");
         var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
-        maxImageBytes(raftProperties);
         // Before anything is written, so that a refused new voter leaves nothing behind.
         StorageSpace.requireVolume(directory, storageReserve(raftProperties), storageHeadroom(raftProperties),
                 !recovering);
@@ -200,8 +199,7 @@ final class RatisPointNode implements AutoCloseable {
             if (recovering) {
                 removeStaleRestores(directory);
                 StoreGenerations.removeLeftovers(directory);
-                publisher = LocalCheckpoints.openPublisher(checkpointRoot, group, incarnation, publisherHook,
-                        maxImageBytes(raftProperties));
+                publisher = LocalCheckpoints.openPublisher(checkpointRoot, group, incarnation, publisherHook);
                 base = publisher.current();
                 // Without a pointer the images may belong to a lost base. The specification allows an empty base
                 // only when the full history from genesis can be replayed, and verify below demands exactly that:
@@ -222,8 +220,7 @@ final class RatisPointNode implements AutoCloseable {
                 storage.requireRestartReserve();
             } else {
                 Files.createDirectory(log);
-                publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation, publisherHook,
-                        maxImageBytes(raftProperties));
+                publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation, publisherHook);
             }
             Path generation = directory.resolve(recovering
                     ? StoreGenerations.REPLAY_PREFIX + UUID.randomUUID() : StoreGenerations.GENESIS);
@@ -797,25 +794,6 @@ final class RatisPointNode implements AutoCloseable {
         try (voterOwner; stateMachine; server) {
             // Drain Ratis callbacks and close the point store before releasing directory ownership.
         }
-    }
-
-    /**
-     * The logical size limit of one checkpoint image in bytes (ADR 0003, maintainer decision of December 9, 2026):
-     * 8 GiB unless configured. A store above it publishes no base, and a follower refuses a larger offered image.
-     */
-    static final String MAX_IMAGE_BYTES_KEY = "hisardb.point.checkpoint.max-image-bytes";
-
-    static long maxImageBytes(RaftProperties properties) {
-        long bytes;
-        try {
-            bytes = properties.getLong(MAX_IMAGE_BYTES_KEY, LocalCheckpoints.MAX_BYTES);
-        } catch (NumberFormatException invalid) {
-            throw new IllegalArgumentException(MAX_IMAGE_BYTES_KEY + " must be a number of bytes", invalid);
-        }
-        if (bytes <= 0) {
-            throw new IllegalArgumentException("The checkpoint image limit must be positive");
-        }
-        return bytes;
     }
 
     /**

@@ -60,13 +60,19 @@ final class DiskFaultCluster implements AutoCloseable {
     /** Starts and bootstraps three voters; slot {@code s} runs with {@code options.apply(s)}. */
     static DiskFaultCluster start(Path directory, Set<Integer> wholeOnDevice,
             IntFunction<PointVoterProcess.Options> options) throws Exception {
+        return start(directory, wholeOnDevice, options, DEVICE_MEGABYTES);
+    }
+
+    /** Like {@link #start(Path, Set, IntFunction)}, with devices of {@code megabytes} for {@code wholeOnDevice}. */
+    static DiskFaultCluster start(Path directory, Set<Integer> wholeOnDevice,
+            IntFunction<PointVoterProcess.Options> options, int megabytes) throws Exception {
         DiskFaultDevice.requireAvailable();
         var cluster = new DiskFaultCluster(directory, wholeOnDevice);
         try {
             for (int slot : cluster.wholeOnDevice) {
                 Path mount = Files.createDirectory(directory.resolve("disk-" + slot));
                 cluster.devices.put(slot, DiskFaultDevice.create(directory.resolve("disk-" + slot + ".img"), mount,
-                        DEVICE_MEGABYTES));
+                        megabytes));
             }
             for (int slot = 0; slot < cluster.peers.size(); slot++) {
                 var voter = PointVoterProcess.start(cluster.voterPath(slot), cluster.control(), cluster.peers.get(slot)

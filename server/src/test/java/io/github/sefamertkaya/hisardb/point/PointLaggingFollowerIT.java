@@ -157,19 +157,20 @@ class PointLaggingFollowerIT {
     }
 
     /**
-     * M1-08 (ADR 0003 decision 10): a follower whose image limit is below the leader's base cannot install it. It
-     * fails stop instead of retrying unseen. The follower is cut off from the start, so the leader is another voter.
+     * M1-11a (ADR 0003 decision 10 as amended): the image limit is gone. The removed setting, at a value far below the
+     * leader's base, no longer refuses an install: the cut-off follower installs the base and catches up. The follower
+     * is cut off from the start, so the leader is another voter.
      */
     @Test
     @Timeout(300)
-    void aFollowerWhoseImageLimitIsBelowTheOfferedBaseFailsStop() throws Exception {
+    void theRemovedImageLimitSettingNoLongerRefusesAnInstall() throws Exception {
         var starts = new AtomicInteger();
         isolated.set(0);
         try (var cluster = start(properties -> {
             smallSegments(properties);
             RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
             if (starts.getAndIncrement() == 0) {
-                properties.setLong(RatisPointNode.MAX_IMAGE_BYTES_KEY, 1024);
+                properties.setLong("hisardb.point.checkpoint.max-image-bytes", 1024);
             }
         })) {
             int leader = cluster.awaitLeaderExcluding(0);
@@ -180,17 +181,14 @@ class PointLaggingFollowerIT {
             leaderNode.takeCheckpoint(30).orElseThrow();
             cluster.nodes().get(other).takeCheckpoint(30).orElseThrow();
             await(() -> lowestSegmentStart(cluster.voterRoot(leader)) > 1, "the leader purges past the cut-off voter");
-            assertTrue(leaderNode.publishedBase().isPresent());
+            assertTrue(leaderNode.publishedBase().orElseThrow().getIndex() > 0);
 
             isolated.set(-1);
             var follower = cluster.nodes().get(0);
-            long until = System.nanoTime() + Duration.ofSeconds(30).toNanos();
-            while (!follower.health().stopped() && System.nanoTime() < until) {
-                Thread.sleep(50);
-            }
-            assertEquals(new RatisPointNode.Health(false, true, RatisPointStateMachine.INSTALL_OVER_LIMIT),
-                    follower.health());
-            assertFalse(cluster.nodes().get(leader).health().stopped());
+            awaitApplied(follower, leaderNode.logProgress().committed());
+            assertTrue(follower.reloadsStarted() > 0, "the follower caught up through an installed base");
+            assertFalse(follower.health().stopped(), "no fail stop");
+            assertFalse(leaderNode.health().stopped());
         }
     }
 

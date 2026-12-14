@@ -229,7 +229,7 @@ class CheckpointFetcherTest {
         var failure = assertThrows(IOException.class,
                 () -> CheckpointFetcher.receive(stream(), IDENTITY, 0, stage, total - 1));
         assertTrue(failure.getMessage().contains("offered checkpoint exceeds the size limit"), failure.getMessage());
-        assertTrue(failure instanceof StorageErrors.OverLimit, "a follower install fails stop on it, not retries");
+        assertTrue(failure instanceof StorageErrors.TransferFailed, "a failed transfer, which an install retries");
         assertFalse(Files.exists(stage));
         // The exact size passes the limit.
         var staged = CheckpointFetcher.receive(stream(), IDENTITY, 0, temp.resolve("exact"), total);

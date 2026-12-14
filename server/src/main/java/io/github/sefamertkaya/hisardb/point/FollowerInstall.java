@@ -221,11 +221,6 @@ final class FollowerInstall implements AutoCloseable {
                 throw error;
             } catch (IOException | RuntimeException failure) {
                 lastFailure = failure;
-                if (failure instanceof StorageErrors.OverLimit) {
-                    // ADR 0003 decision 10: the leader's base exceeds this voter's limit; retrying would stall unseen.
-                    machine.failStop(RatisPointStateMachine.INSTALL_OVER_LIMIT, failure);
-                    return;
-                }
                 if (StorageErrors.isIoError(failure)) {
                     // ADR 0007: an I/O error of the local storage, met while staging, recording or publishing, is not
                     // retried. A failed transfer is: its failure came through gRPC.
