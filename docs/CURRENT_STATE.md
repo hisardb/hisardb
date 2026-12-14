@@ -1,6 +1,6 @@
 # Current state
 
-**December 14, 2026 · M1-11 measured, decision awaiting approval; M1-12 found.** The Java 25 reference profile serves point RPCs in a fixed group and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 14, 2026 · M1-11 decided; M1-12 active.** The Java 25 reference profile serves point RPCs in a fixed group and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -118,9 +118,9 @@
 
 **M1-10 Done** ([CI documentation](development/java-build.md#continuous-integration)): a push of a commit that an earlier push already verified reuses that run; a branch fast-forwarded to `main` is built once if the branch run succeeded first. Push the branch, wait for its CI, then fast-forward `main`.
 
-**M1-11 measured** ([research note](research/2026-12-10-checkpoint-image-limit.md)): the image limit fails liveness and the space rules already cover what it guarded; rules 7 and 8 match the measured restart and install peaks. The proposed decision (remove the limit, add a byte-based checkpoint trigger, amend ADR 0006 rule 9) waits for the maintainer; nothing is implemented. The probe found M1-12: a voter restarted over a retained log larger than its heap runs out of memory in the Ratis log cache, every time.
+**M1-11 measured** ([research note](research/2026-12-10-checkpoint-image-limit.md)): the image limit fails liveness and the space rules already cover what it guarded; rules 7 and 8 match the measured restart and install peaks. The maintainer decided on December 14, 2026: the image limit goes (M1-11a), a byte-based checkpoint trigger is approved in principle with its threshold to be measured (M1-11b), and the volume sizing is a guideline; nothing is implemented yet. The probe found M1-12: a voter restarted over a retained log larger than its heap runs out of memory in the Ratis log cache, every time.
 
-**Resume:** M1-12 in the [backlog](BACKLOG.md) (restart over a retained log larger than the heap), the earliest Ready task and an availability defect. First action: trace `safeCacheEvictIndex` and `SegmentedRaftLogCache.evictCache` in the Ratis 3.2.1 source, then write a failing test that restarts one child voter with a small `-Xmx` over a retained log larger than it. If the maintainer approves M1-11 first, implement M1-11 before M1-12 proposal work overlaps it (both bound the retained log).
+**Resume:** M1-12 in the [backlog](BACKLOG.md) (restart over a retained log larger than the heap), the earliest Ready task and an availability defect. First action: trace `safeCacheEvictIndex` and `SegmentedRaftLogCache.evictCache` in the Ratis 3.2.1 source, then write a failing test that restarts one child voter with a small `-Xmx` over a retained log larger than it. The maintainer ordered M1-12 before M1-11a and M1-11b, and to solve it independently of the checkpoint threshold.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

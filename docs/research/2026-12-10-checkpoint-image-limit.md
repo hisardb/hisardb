@@ -1,6 +1,6 @@
 # Checkpoint image limit and the space rules (M1-11)
 
-**Status:** measured December 14, 2026; decision proposed, awaiting maintainer approval. Nothing here changes behavior yet.
+**Status:** measured December 14, 2026. The maintainer decided the same day: proposal 1 approved, proposal 2 approved in principle with the threshold to be measured (M1-11b), proposal 3 approved as a deployment guideline, not a guarantee ([ADR 0003 decision 10](../adr/0003-follower-checkpoint-install.md), [ADR 0006 rule 9](../adr/0006-storage-failure-restart-and-disk-full.md)). Nothing is implemented yet (M1-11a).
 
 **Question.** When the store outgrows `hisardb.point.checkpoint.max-image-bytes` (8 GiB by default), no checkpoint is published, Ratis stops purging and the log grows until the volume reaches Critical ([backlog M1-11](../BACKLOG.md)). What should replace the fixed limit? And does [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md) rule 8 (a fetch needs the image size above `R` free) bound the disk use of an image over its whole life?
 
@@ -92,7 +92,7 @@ The old generation is retired before the restore, and the replay rebuilds about 
 - **The retained log is bounded by entries, not bytes.** The Ratis trigger checkpoints every 400,000 entries, which at 1 MiB per Put is about 400 GiB of log. Only the Low level, which asks for a checkpoint, bounds it in bytes today. A byte bound would keep restarts and the log within predictable sizes, whatever the limit decision.
 - **Volume sizing.** Per voter, the measured worst case is the live store (1.1 to 1.9 times the data at 1 and 2 GiB, up to 2.6 times at 256 MiB), plus the current image once it has diverged (up to the store's size), plus a second image pinned by a running transfer (one transfer at a time), plus the log since the last base, plus `R + H`. This is about four times the data plus the retained log. The levels turn a volume smaller than that into a visible Low or Critical state rather than a failure.
 
-## Decision proposed (needs maintainer approval)
+## Decision proposed (decided December 14, 2026; see the status above)
 
 1. **Remove the image limit.** Delete `hisardb.point.checkpoint.max-image-bytes` and its 8 GiB default. Every store publishes checkpoints, so the purge always progresses. A follower checks an offered image only against rule 8 and the manifest's per-file checks; `INSTALL_OVER_LIMIT` goes away. Decision 10's requirement of one limit on every voter becomes moot. This changes a documented default and the failure behavior of large stores (ADR 0003 decision 10).
 2. **Bound the retained log in bytes.** The state machine requests a checkpoint when the log applied since the last base exceeds a byte threshold, in addition to the Ratis entry trigger. Proposed default: 1 GiB, configurable, so that the retained log, a restart's replay and the heap it needs stay bounded. The threshold must stay well below the heap until M1-12 is fixed.
