@@ -1,6 +1,6 @@
 # hisardb-ratis-server
 
-Apache Ratis server `${ratis.version}` (3.2.1) with two classes replaced. The first is accepted in [ADR 0005](../docs/adr/0005-ratis-append-acknowledgement-patch.md); the second (M1-12) is proposed in its amendment and awaits maintainer approval.
+Apache Ratis server `${ratis.version}` (3.2.1) with two classes replaced. Both are accepted in [ADR 0005](../docs/adr/0005-ratis-append-acknowledgement-patch.md), the second (M1-12) by its amendment.
 
 ## What changes
 
