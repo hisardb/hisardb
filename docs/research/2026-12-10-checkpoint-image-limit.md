@@ -103,17 +103,17 @@ The old generation is retired before the restore, and the replay rebuilds about 
 
 ## Acceptance results without the limit (M1-11a, December 14, 2026)
 
-`PointImageSpaceDiskFaultIT` runs on the disk fault workflow (GitHub Actions ubuntu runner, Linux x86-64, JDK 25, ext4 on a loop device). One voter keeps its whole directory, Raft log included, on a 1 GiB device; `R` is 128 MiB and `H` 256 MiB, scaled down from the 1 GiB defaults; values are random 1 MiB blobs; the space sampler runs every 200 ms and asks for a checkpoint every second below Normal; nothing else triggers a checkpoint. A watcher samples the device every 20 ms, so the minimums below are upper bounds on the true minimum. Runs 49372172881, 49373531411, 49375009251, 49376293004, 49378516912 and 49380834968; the last one passed both tests, the earlier ones failed on test defects (fixed: a child watchdog of 180 s, an unsettled ballast, assertions stronger than the rules) and still produced the measurements.
+`PointImageSpaceDiskFaultIT` runs on the disk fault workflow (GitHub Actions ubuntu runner, Linux x86-64, JDK 25, ext4 on a loop device). One voter keeps its whole directory, Raft log included, on a 1 GiB device; `R` is 128 MiB and `H` 256 MiB, scaled down from the 1 GiB defaults; values are random 1 MiB blobs; the space sampler runs every 200 ms and asks for a checkpoint every second below Normal; nothing else triggers a checkpoint. A watcher samples the device every 20 ms, so the minimums below are upper bounds on the true minimum. Runs 49372172881, 49373531411, 49375009251, 49376293004, 49378516912, 49380834968 and 49388287355; the last two passed both tests (the last one with the check that the first rejection came at Low), the earlier ones failed on test defects (fixed: a child watchdog of 180 s, an unsettled ballast, assertions stronger than the rules) and still produced the measurements.
 
 | Check | Observed | Runs |
 | --- | --- | --- |
-| 2 GiB of overwrites on 32 keys through the leader on the 1 GiB volume | all committed; 7 to 11 Puts rejected at Low and retried; Raft log at most 205 to 214 MB; usable space never below 320 MB (above `R`) | 4 of 4 |
-| New keys until the leader stays Low | Low after 478 to 483 MiB; the first rejection is a Put, with reads served | 3 of 3 |
-| Usable space while held at Low | minimum 221, 125 and 186 MB: in one run below `R`, so the leader passed through Critical; the voter stayed up | 3 |
-| Deletes of the new keys, then Puts | one run rejected a Delete for space (Critical); with retries, the leader returned to Normal; minimum 132.9 MB, again just below `R` | 2 |
-| Follower whose free space minus the image is below `R` | fetch refused, voter up, no catch-up for 20 s, usable space unchanged (234 MB) | 4 of 4 |
-| Install once space returns | peak use 201.22 MB for an image of 201.18 MB; minimum usable 602 MB | 4 of 4 |
-| Restart over a retained log of 67 MB | peak use 78 MB in 3 runs and 145 MB in 1 run, above `R` (134 MB) | 4 |
+| 2 GiB of overwrites on 32 keys through the leader on the 1 GiB volume | all committed; 6 to 11 Puts rejected at Low and retried; Raft log at most 205 to 214 MB; usable space never below 320 MB (above `R`) | 5 of 5 |
+| New keys until the leader stays Low | Low after 478 to 483 MiB; the first rejection is a Put, with usable space still above `R` (checked in the last run) | 4 of 4 |
+| Usable space while held at Low | minimum 221, 125, 186 and 123 MB: in two runs below `R`, so the leader passed through Critical after Low; the voter stayed up | 4 |
+| Deletes of the new keys, then Puts | one run rejected a Delete for space (Critical); with retries, the leader returned to Normal; minimum 132.9 and 152.1 MB | 3 |
+| Follower whose free space minus the image is below `R` | fetch refused, voter up, no catch-up for 20 s, usable space unchanged (234 MB) | 5 of 5 |
+| Install once space returns | peak use 201.22 MB for an image of 201.18 MB; minimum usable 602 MB | 5 of 5 |
+| Restart over a retained log of 67 MB | peak use 78 MB in 4 runs and 145 MB in 1 run, above `R` (134 MB) | 5 |
 | Puts slower than the 20 s client deadline | 1 or 2 per run under Low with checkpoints every second; retried with the same mutation ID | 3 |
 
 Findings:
