@@ -1,6 +1,6 @@
 # ADR 0009 | Checkpoints off the apply path, one hashing pass and a replay debt bound
 
-**Status** Proposed (M1-14, December 15, 2026), revised after an independent adversarial review the same day. Awaits maintainer approval; nothing is implemented. On acceptance it amends [ADR 0003](0003-follower-checkpoint-install.md) decision 7 (the checkpoint no longer stalls apply) and [ADR 0006](0006-storage-failure-restart-and-disk-full.md) (a new admission level, and the replay part of rule 9). Evidence: [M1-14 note](../research/2026-12-15-async-checkpoint.md) and [M1-11b measurements](../research/2026-12-15-checkpoint-cost.md).
+**Status** Accepted with conditions (maintainer decision, December 15, 2026); implementation in progress (M1-14). Proposed and revised after an independent adversarial review the same day. See "Maintainer decision" below. On acceptance it amends [ADR 0003](0003-follower-checkpoint-install.md) decision 7 (the checkpoint no longer stalls apply) and [ADR 0006](0006-storage-failure-restart-and-disk-full.md) (a new admission level, and the replay part of rule 9). Evidence: [M1-14 note](../research/2026-12-15-async-checkpoint.md) and [M1-11b measurements](../research/2026-12-15-checkpoint-cost.md).
 
 ## Context
 
@@ -61,8 +61,10 @@ Only RocksDB's own checkpoint needs a frozen store, and the store monitor alread
    - The *trigger* only decides when a checkpoint starts: the entry trigger now, and a byte trigger once M1-11 decides one.
    - The *bound* `D_max` limits `D` on the leader by admission, whether checkpoints are fast, slow or failing.
 2. **Admission on the leader.** Before proposing, the leader estimates `D` as its last sample plus the bytes it admitted since. Each admitted entry counts its command size plus a fixed per-entry overhead for the log entry header (to be measured). It takes a fresh sample when it becomes leader, before it admits anything, so that entries it appended as a follower are counted.
-   - At `D ≥ D_max` it rejects Put and Delete with `RESOURCE_EXHAUSTED` and the new stable reason `CHECKPOINT_BACKLOG`.
-   - At `D ≥ D_max + G` it also rejects every other request that would propose an entry, as Critical does. `G` is a small allowance (proposed 16 MiB) that keeps reads working while mutations are held.
+   - At `D ≥ D_max` it rejects Put with `RESOURCE_EXHAUSTED` and the new stable reason `CHECKPOINT_BACKLOG`.
+   - At `D ≥ D_max + G` it also rejects Delete and every other request that would propose an entry, as Critical does. `G` is a small allowance (proposed 16 MiB) that keeps reads working while Puts are held.
+
+   *Revision (December 15, 2026, before implementation).* Deletes are held only at `D_max + G`, like reads, because ADR 0006 admits Deletes at Low so that a volume can free space. Rejecting them at `D_max` would block that path whenever the debt and the space level are high together. A Delete entry is small, so `G` bounds what they add.
 
    Each rejection happens before anything is proposed, so it has no effect: back off and retry with the same handle. The node keeps its role and returns to service when a base publishes. While the leader admits, the log after its base stays below `D_max + G + P + S`, where `P` is the Ratis pending byte limit (64 MiB by default).
 3. **A request mark, re-sent while it holds.** While `D ≥ D_max / 2` and the applied index is above the published base, the node requests a checkpoint. It sends the request again after each backoff interval for as long as the condition holds, so a failed or cancelled publication is retried. A start refuses a `D_max / 2` that is not above `S + G`, since the sample alone could then hold the mark. The mark acts like a byte trigger. Without it, values large enough to fill `D_max` long before 400,000 entries would meet the bound before any trigger fired, and nothing would start a checkpoint once Puts were rejected. **Maintainer decision needed:** M1-14 keeps the entry trigger, as instructed, but proposes this mark, derived from the bound, as part of the bound. M1-11 still chooses and measures the tuned trigger.
@@ -100,6 +102,16 @@ The 400,000-entry trigger stays. The manifest format, SHA-256 per file and the p
   - `takeSnapshot` reports failures through recorded outcomes, not exceptions.
 - Existing images and stores stay valid. Digests of reused tables are the digests of their first hashing. Tables written before decision B4 have no CRC32C.
 
+## Maintainer decision (December 15, 2026)
+
+- **Approved:** the background publication, durable publication before purge, the lifecycle rules and the reuse of table digests (decisions A and B).
+- **Accepted trade-off, on one condition:** a device error during a publication may be caught at the next use instead of at publication, provided that every use-time SHA-256 verification stays complete: start, restore, transfer send and receipt.
+- **Approved in principle:** the replay debt admission (decision C). `D_max = R / 5` and the request mark at `D_max / 2` are provisional. They are fixed after the new checkpoint measurements and the restart acceptance tests.
+- **To verify:** the admission's effect on sustained throughput, read availability, leader changes, and Deletes freeing space at Low.
+- **Added to the acceptance tests:** a process killed at every cut while a background publication runs.
+- **Follow-up (M1-15):** a timed fail-stop for a leader held at `D_max` for long when the cause is specific to that leader.
+- **Process:** the revised concurrency and admission design gets an independent review before implementation.
+
 ## Independent review (December 15, 2026)
 
 A read-only adversarial review checked the Ratis claims against the 3.2.1 bytecode and found them correct:
@@ -135,7 +147,7 @@ Its minor findings are applied:
    - a failed publication completes pending snapshot requests and leaves no request stuck;
    - an idle log starts no further capture.
 2. **No stall.** Under sustained Puts on stores of 1 and 4 GiB, a checkpoint produces no `DEADLINE_EXCEEDED`. The longest apply pause equals the capture time within a stated margin. Measured on macOS and on the Linux runner.
-3. **Crash cuts.** A process killed at each publication cut, with apply running, restarts from the old or the new base with a contiguous log after it. The existing crash harness, on the disk fault runner where power loss matters.
+3. **Crash cuts** (required by the maintainer). A process killed at every cut of a background publication (capture done, during hashing, each `CheckpointPublisher.Cut`) while apply keeps running and Puts keep arriving, and also during the capture, restarts from the old or the new base with a contiguous log after it. The existing crash harness, on the disk fault runner where power loss matters.
 4. **Reuse.**
    - A table shared with the published image is not read (counted through a hook); a copied table and a WAL file are read.
    - A shared table corrupted on disk after its publication makes the next restore and transfer fail verification, although the next checkpoint succeeds.
@@ -150,7 +162,8 @@ Its minor findings are applied:
    - A CRC32C mismatch fails stop.
    - Out of space and other failures retry after the backoff.
 7. **Debt bound.**
-   - The leader rejects Puts and Deletes with `CHECKPOINT_BACKLOG` at `D_max` and other proposals at `D_max + G`, and resumes after a publication.
+   - The leader rejects Puts with `CHECKPOINT_BACKLOG` at `D_max`, and Deletes and other proposals at `D_max + G`; it resumes after a publication.
+   - The maintainer's checks: the sustained write rate with admission against without it; Gets keep succeeding while Puts are held; a leader change with a large debt on the new leader; Deletes at Low still free space while the debt is above `D_max`.
    - With publications failing, the mark's request is re-sent and `D` stays below `D_max + G + P + S`.
    - A new leader samples before admitting.
    - On the disk fault runner, a leader restarted over a log at the bound stays within `R`, with 1 MiB values and with small values. This replaces the restart test that M1-11b moved to M1-11.
