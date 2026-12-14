@@ -1,6 +1,6 @@
 # Current state
 
-**December 14, 2026 · M1-11 decided; M1-12 active.** The Java 25 reference profile serves point RPCs in a fixed group and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 14, 2026 · M1-11 decided; M1-12 fixed on branch `m1-12`, awaiting approval.** The Java 25 reference profile serves point RPCs in a fixed group and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -120,7 +120,9 @@
 
 **M1-11 measured** ([research note](research/2026-12-10-checkpoint-image-limit.md)): the image limit fails liveness and the space rules already cover what it guarded; rules 7 and 8 match the measured restart and install peaks. The maintainer decided on December 14, 2026: the image limit goes (M1-11a), a byte-based checkpoint trigger is approved in principle with its threshold to be measured (M1-11b), and the volume sizing is a guideline; nothing is implemented yet. The probe found M1-12: a voter restarted over a retained log larger than its heap runs out of memory in the Ratis log cache, every time.
 
-**Resume:** M1-12 in the [backlog](BACKLOG.md) (restart over a retained log larger than the heap), the earliest Ready task and an availability defect. First action: trace `safeCacheEvictIndex` and `SegmentedRaftLogCache.evictCache` in the Ratis 3.2.1 source, then write a failing test that restarts one child voter with a small `-Xmx` over a retained log larger than it. The maintainer ordered M1-12 before M1-11a and M1-11b, and to solve it independently of the checkpoint threshold.
+**M1-12 fixed, not merged:** branch `m1-12` patches a second Ratis class, `SegmentedRaftLog`, so that a restart can evict the cache of the segments closed on disk ([ADR 0005 amendment](adr/0005-ratis-append-acknowledgement-patch.md)). `PointRestartHeapIT` fails on the upstream class and passes with the patch. A second patched class changes the baseline like ADR 0005, so it waits for maintainer approval before `main`.
+
+**Resume:** if the maintainer approved the M1-12 patch, fast-forward `main` to `m1-12` after its CI run succeeded, then check the disk fault run of `main`. Otherwise continue with M1-11a in the [backlog](BACKLOG.md) (remove the image limit and test the space rules) on a branch from `main`; first action: list every use of `max-image-bytes`, `MAX_BYTES` and `INSTALL_OVER_LIMIT` and the tests that rely on them.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
