@@ -1,6 +1,6 @@
 # Current state
 
-**December 14, 2026 · M1-11 decided; M1-12 done.** The Java 25 reference profile serves point RPCs in a fixed group and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 14, 2026 · M1-11a and M1-12 done; M1-11b next.** The Java 25 reference profile serves point RPCs in a fixed group and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -118,11 +118,13 @@
 
 **M1-10 Done** ([CI documentation](development/java-build.md#continuous-integration)): a push of a commit that an earlier push already verified reuses that run; a branch fast-forwarded to `main` is built once if the branch run succeeded first. Push the branch, wait for its CI, then fast-forward `main`.
 
-**M1-11 measured** ([research note](research/2026-12-10-checkpoint-image-limit.md)): the image limit fails liveness and the space rules already cover what it guarded; rules 7 and 8 match the measured restart and install peaks. The maintainer decided on December 14, 2026: the image limit goes (M1-11a), a byte-based checkpoint trigger is approved in principle with its threshold to be measured (M1-11b), and the volume sizing is a guideline; nothing is implemented yet. The probe found M1-12: a voter restarted over a retained log larger than its heap runs out of memory in the Ratis log cache, every time.
+**M1-11 measured** ([research note](research/2026-12-10-checkpoint-image-limit.md)): the image limit fails liveness and the space rules already cover what it guarded; rules 7 and 8 match the measured restart and install peaks. The maintainer decided on December 14, 2026: the image limit goes (M1-11a), a byte-based checkpoint trigger is approved in principle with its threshold to be measured (M1-11b), and the volume sizing is a guideline. The probe found M1-12: a voter restarted over a retained log larger than its heap runs out of memory in the Ratis log cache, every time.
 
 **M1-12 done:** the patched Ratis build also replaces `SegmentedRaftLog`, so that a restart can evict the cache of the segments closed on disk ([ADR 0005 amendment](adr/0005-ratis-append-acknowledgement-patch.md), accepted December 14). `PointRestartHeapIT` fails on the upstream class and passes with the patch. The upstream report waits for the maintainer to file it as issue C of the [Ratis issue drafts](research/2026-12-08-ratis-jira-draft.md).
 
-**Resume:** M1-11a in the [backlog](BACKLOG.md) (remove the image limit and test the space rules) on a branch from `main`; first action: list every use of `max-image-bytes`, `MAX_BYTES` and `INSTALL_OVER_LIMIT` and the tests that rely on them.
+**M1-11a done:** the image limit is gone; every store publishes checkpoints, bounded only by the manifest's structural limits (M1-13 studies them). `PointImageSpaceDiskFaultIT` confirms on Linux that the log stays bounded, that Low comes first and that rule 8 holds; it found that rule 7 does not bound a restart by itself (1.2 to 2.2 times the retained log), which constrains the M1-11b threshold ([measurements](research/2026-12-10-checkpoint-image-limit.md#acceptance-results-without-the-limit-m1-11a-december-14-2026)).
+
+**Resume:** M1-11b in the [backlog](BACKLOG.md): measure the checkpoint cost by store size on macOS and on the Linux runner and propose the byte threshold for maintainer approval; first action: write the measurement plan into a new research note, with a probe that times each step of `LocalCheckpoints.publish` (RocksDB checkpoint, SHA-256, sync, verification) at 1, 4 and 16 GiB, and check the runner's disk space for 16 GiB. Material unknown: whether a restart at the chosen threshold fits the 1 GiB default `R`.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

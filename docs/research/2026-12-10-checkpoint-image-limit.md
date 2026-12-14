@@ -101,6 +101,29 @@ The old generation is retired before the restore, and the replay rebuilds about 
 
 **Acceptance tests for this design** (to implement after approval): sustained writes on a voter volume too small for the store, under the reference profile, keep publishing checkpoints and purging, reach Low (Puts rejected) before Critical, and return to Normal after Deletes and a checkpoint; a follower offered an image above its free space minus `R` refuses the fetch and installs once space returns; a restart over a retained log at the byte threshold completes within `R`; a store above the old 8 GiB, or a scaled-down equivalent, keeps its log bounded.
 
+## Acceptance results without the limit (M1-11a, December 14, 2026)
+
+`PointImageSpaceDiskFaultIT` runs on the disk fault workflow (GitHub Actions ubuntu runner, Linux x86-64, JDK 25, ext4 on a loop device). One voter keeps its whole directory, Raft log included, on a 1 GiB device; `R` is 128 MiB and `H` 256 MiB, scaled down from the 1 GiB defaults; values are random 1 MiB blobs; the space sampler runs every 200 ms and asks for a checkpoint every second below Normal; nothing else triggers a checkpoint. A watcher samples the device every 20 ms, so the minimums below are upper bounds on the true minimum. Runs 49372172881, 49373531411, 49375009251, 49376293004, 49378516912 and 49380834968; the last one passed both tests, the earlier ones failed on test defects (fixed: a child watchdog of 180 s, an unsettled ballast, assertions stronger than the rules) and still produced the measurements.
+
+| Check | Observed | Runs |
+| --- | --- | --- |
+| 2 GiB of overwrites on 32 keys through the leader on the 1 GiB volume | all committed; 7 to 11 Puts rejected at Low and retried; Raft log at most 205 to 214 MB; usable space never below 320 MB (above `R`) | 4 of 4 |
+| New keys until the leader stays Low | Low after 478 to 483 MiB; the first rejection is a Put, with reads served | 3 of 3 |
+| Usable space while held at Low | minimum 221, 125 and 186 MB: in one run below `R`, so the leader passed through Critical; the voter stayed up | 3 |
+| Deletes of the new keys, then Puts | one run rejected a Delete for space (Critical); with retries, the leader returned to Normal; minimum 132.9 MB, again just below `R` | 2 |
+| Follower whose free space minus the image is below `R` | fetch refused, voter up, no catch-up for 20 s, usable space unchanged (234 MB) | 4 of 4 |
+| Install once space returns | peak use 201.22 MB for an image of 201.18 MB; minimum usable 602 MB | 4 of 4 |
+| Restart over a retained log of 67 MB | peak use 78 MB in 3 runs and 145 MB in 1 run, above `R` (134 MB) | 4 |
+| Puts slower than the 20 s client deadline | 1 or 2 per run under Low with checkpoints every second; retried with the same mutation ID | 3 |
+
+Findings:
+
+- **The log stays bounded without the limit.** Writes of twice the volume commit; the purge after the checkpoints that Low asks for keeps the log to about a fifth of the volume.
+- **Low comes before Critical, but does not prevent it.** Below Low the voter keeps taking checkpoints; each starts a new WAL, and compactions rewrite files that the held image keeps, so usable space can fall below `R`. Critical rejects every request and keeps the voter up, as ADR 0006 specifies; no run hit ENOSPC or a fail stop. Deletes, the way back, can pass through Critical too, so a client must retry them.
+- **Rule 8 holds as measured on macOS:** the refusal leaves the disk untouched, and an install adds exactly the image.
+- **Rule 7 does not bound a restart by itself.** The replay writes the retained log into the new store's WAL and then into table files, so a restart takes about 1.2 to 2.2 times the retained log. Rule 9 asks `R` to cover that, but nothing bounds the retained log in bytes: only the 400000-entry trigger and the checkpoints that Low asks for. With the 1 GiB default `R`, a restart fits while the retained log stays below about 450 MiB (inference from the ratio). The byte trigger of M1-11b is what can bound it, so its threshold must keep about 2.2 times the threshold within `R`.
+- **The structural limits are the next wall.** A checkpoint above 4096 files or 1 TiB fails and purges nothing; with RocksDB's default 64 MiB table files the file count binds at roughly 256 GiB (inference, not measured).
+
 ## Limits
 
 - One host, macOS on APFS. Linux, ext4 or XFS, and the disk fault runner were not measured. Space was counted as file sizes, not allocated blocks.
