@@ -1,0 +1,158 @@
+# ADR 0009 | Checkpoints off the apply path, one hashing pass and a replay debt bound
+
+**Status** Proposed (M1-14, December 15, 2026), revised after an independent adversarial review the same day. Awaits maintainer approval; nothing is implemented. On acceptance it amends [ADR 0003](0003-follower-checkpoint-install.md) decision 7 (the checkpoint no longer stalls apply) and [ADR 0006](0006-storage-failure-restart-and-disk-full.md) (a new admission level, and the replay part of rule 9). Evidence: [M1-14 note](../research/2026-12-15-async-checkpoint.md) and [M1-11b measurements](../research/2026-12-15-checkpoint-cost.md).
+
+## Context
+
+Ratis calls `takeSnapshot` on its updater thread, and the node runs the whole checkpoint there: the RocksDB checkpoint, five SHA-256 passes over the image, two sync passes and the publication. Apply stops for 2.7 to 4.5 s per GiB of image on an M2 and 8.1 to 11.7 s on the Linux runner. From about 1 GiB every checkpoint holds writes past the 5 s submission timeout, which answers them `DEADLINE_EXCEEDED` with an unknown outcome. The maintainer classified this as an availability defect (December 15, 2026). Taking the checkpoint off the apply path must not weaken durability, corruption detection, publication, purge or follower install.
+
+Only RocksDB's own checkpoint needs a frozen store, and the store monitor already provides that: `checkpointTo` and `apply` are synchronized on the store, and the image embeds the applied marker read under that monitor (2 to 113 ms measured). Once apply continues during a publication, though, the log after the published base grows by what is committed meanwhile. No trigger threshold then bounds the log that a restart replays.
+
+## Decision
+
+### A. The publication runs beside apply
+
+1. **Capture on the caller, under the store monitor.** When a checkpoint is due, `takeSnapshot` creates the RocksDB checkpoint in a new stage directory through `RocksPointStore.checkpointTo`, as today. It runs on the updater, under the snapshot lock. Apply pauses only for that call. A capture is due only if the applied index is above the published base, so an idle log never captures again and `publish` never meets an equal position.
+2. **One background publication at a time.** A single platform thread owned by the state machine (`hisardb-checkpoint`) takes the captured stage. It pins the current published image, hashes (decision B), syncs, writes the manifest and calls the publisher. It takes neither the store monitor, nor the snapshot lock, nor the state machine monitor, nor any Ratis lock. No new capture starts while a publication runs. Each publication carries the store generation it was captured from.
+3. **Ratis sees only durable bases, and `takeSnapshot` never throws.** Every call returns the index of the latest base whose pointer switch and directory sync have completed, or `-1` before the first one. It never returns a captured or staged position. The contract permits this: an equal index is accepted, a repeated purge at the same index deletes nothing, and nothing past the returned index can be purged ([note §2](../research/2026-12-15-async-checkpoint.md#2-the-ratis-contract-for-a-lagging-snapshot-index)). Durable publication therefore still precedes purge by construction.
+   - **Why it must not throw:** Ratis completes pending snapshot requests only on a normal return. Today a failed checkpoint throws, which leaves the one-shot request pending until it times out (5 minutes), and swallows later requests meanwhile.
+   - **Failures:** a capture failure and every background failure are recorded, and the call still returns the durable index.
+   - **While a publication runs:** the call does nothing else and returns at once, because the auto trigger calls it after every apply batch until the index advances.
+4. **Outcomes are taken monotonically.** The thread records its outcome and completes a `done` future. Whoever next holds the snapshot lock (`takeSnapshot`, or the install path) takes the outcome. A success raises `published`, which `getLatestSnapshot` reports, only if it belongs to the current store generation and lies above the current base. Otherwise the outcome is discarded. So the reported index never decreases, which `RaftLogIndex.updateIncreasingly` asserts. After `done`, a separate request thread sends Ratis a snapshot request, so that an idle log reports the new base. It sends it without anything waiting on it: the request takes the Ratis server monitor, and `pause` runs under that monitor.
+
+   Failures keep their current handling:
+   - an I/O error of the local storage fails stop (ADR 0007), through `failStopLater` from the publication thread;
+   - an uncertain publication, which fences the publisher, fails stop the same way (ADR 0008);
+   - a CRC32C mismatch (decision B4) fails stop as damage to the local store (ADR 0008 class A);
+   - any other failure, out of space included, spaces out the next automatic attempt (ADR 0003 decision 7). The stage is removed, as today.
+5. **The node decides when a checkpoint starts.** Ratis calls `takeSnapshot` for its own reasons. A call starts a capture only if no publication is pending, the applied index is above the published base, and one of these holds:
+   - a checkpoint was requested: by the space levels, by `checkpointNow` or by an install;
+   - the entry trigger (400,000 entries) has been reached since the published base;
+   - the replay debt is at or above the request mark (decision C3).
+
+   The existing conditions still apply: bootstrap applied, no install running, backoff ready unless requested.
+6. **Waiting, and the lock order.** The lock order stays: snapshot lock, then the state machine monitor.
+   - **Callers that need a base now** (`checkpointNow`, and an install's own checkpoint through `publishCheckpoint`) take the snapshot lock only to start or join a capture and later to take the outcome. They wait on `done` without holding it, on their own thread: a gRPC thread or the install executor, never the updater or a Ratis thread. If a publication of an older capture was pending, `publishCheckpoint` captures again after it, so that the base it returns covers the applied index it was asked for.
+   - **`beginInstall` and `adoptPublished`** raise the publication's cancel flag and wait for `done` while holding the snapshot lock only. Then they take the outcome and only after that take the monitor. `FollowerInstall` calls them on its own executor.
+   - **`FollowerInstall.once`** first waits for a pending publication and takes its outcome. Only then does it read `publisher.current()`, so that no background switch lands between that read and its install record.
+   - **`pause` never waits** and does not take the snapshot lock, because Ratis calls it under its server monitor. It raises the cancel flag only. A publication that still completes after a fence publishes a valid base of the fenced generation. The monotonic rule above discards it if a reload has moved past it.
+   - **`close`** raises the flag and waits for the publication thread after the Ratis server has stopped.
+   - **Cancellation and crashes.** The publication thread checks the flag between files and before it calls the publisher. A cancelled stage is deleted. A crash at any point is today's crash during a publication: `CheckpointPublisher.open` removes stages and `pointer.tmp`, and the restart uses whichever pointer is durable. The log after that pointer was never purged.
+
+### B. One hashing pass
+
+1. **Reuse the digest of a shared table file.** For each `*.sst` file of a new stage, the stage looks for a file in the pinned published image for which `Files.isSameFile` is true, whose size is equal and whose `fileKey` is not null. If one exists, the stage takes that file's digest from the published manifest without reading the file. The pin keeps the inode alive, so a reused inode number cannot match. Every other file is read exactly once, computing its SHA-256 and its CRC32C, and then synced:
+   - metadata files and WAL files (RocksDB may hard-link a WAL file into a checkpoint, and WAL recycling would rewrite it in place);
+   - new tables;
+   - tables a restore copied;
+   - any file on a file system without a `fileKey`.
+2. **Metadata fences replace passes 2 to 5.** For each file the stage takes the file key, size and modification time before and after reading it. The two must be equal, so a write during the read fails the stage. It keeps them in memory; a matched file is recorded when it is matched. Two checks then compare the file names and these attributes with that record: after the read-only open that reads the position marker, and after the move into `images/`. A difference fails closed, as a digest mismatch does today. The publisher accepts the in-memory record from the stage it was handed, instead of rehashing a path. Its manifest checks, ticket, pointer, directory syncs, second sync pass and fencing are unchanged.
+3. **What this keeps, and what it gives up.**
+   - **Changes through the file system are still caught.** Passes 2 to 5 detected a change made through the file system between pass 1 and the pointer switch ([note §3](../research/2026-12-15-async-checkpoint.md#3-what-each-of-the-five-hashing-passes-guarantees)). The fences detect every such change that alters the size, the inode or the modification time. A writer that changes a file in place without changing its size and then restores its modification time would pass them. Only a process with write access to the voter's checkpoint root or live store can do that. The failure model does not cover such a process, and use-time verification still catches the change.
+   - **The one weakening: a device error during the publication window.** When an image is larger than the page cache available to the voter (the 16 GiB M2 run; a Kubernetes pod whose cache counts against its memory limit), passes 2 to 5 re-read part of the device. They could then catch a device error that appeared during the seconds to minutes between pass 1 and the switch. Without them, that error is caught at the next use instead: start, restore, transfer send or receipt, each of which verifies the whole image. The same holds today for an error one second after a publication. **Maintainer decision needed:** accept this shift.
+   - **What makes up for it.** Decision B4, which this ADR makes part of B: every newly read table is compared with an independent value RocksDB computed when it wrote the file. That covers creation to first checkpoint, a longer window that nothing checks today.
+   - **Reuse and corruption.** Reuse keeps the original digest of a shared table that the device corrupted after its first hashing. Today pass 1 would rehash the corrupted bytes, and the new manifest would certify them. With reuse, the mismatch surfaces at the next use. If that use is the verification at start, the voter does not start (ADR 0008 class A) instead of restoring from damaged bytes. Its live store shares the damaged inode, so it would fail later anyway.
+4. **RocksDB's CRC32C as a creation-time reference.** The store sets `file_checksum_gen_factory=FileChecksumGenCrc32cFactory` through `DBOptions.getDBOptionsFromProps`, which RocksJava 9.10.0 supports where no setter exists. The single pass computes `java.util.zip.CRC32C` beside SHA-256 and compares it with RocksDB's 4-byte value for the file. The byte order (big-endian is expected) and the source of the values (`getLiveFilesMetaData` on the read-only open of the image) are verified by the first implementation test. A mismatch fails stop (decision A4). Tables without a value (written before the option, or copied) are skipped. The manifest's SHA-256 stays the integrity contract; a 32-bit checksum is not a replacement.
+
+### C. The replay debt bound, separate from the trigger
+
+1. **Terms.**
+   - The *replay debt* `D` of a voter is the size of its Raft log after its published base. It is sampled from the segment files, counting the whole segment that holds the base, so the sample overestimates by at most one segment `S`.
+   - The *trigger* only decides when a checkpoint starts: the entry trigger now, and a byte trigger once M1-11 decides one.
+   - The *bound* `D_max` limits `D` on the leader by admission, whether checkpoints are fast, slow or failing.
+2. **Admission on the leader.** Before proposing, the leader estimates `D` as its last sample plus the bytes it admitted since. Each admitted entry counts its command size plus a fixed per-entry overhead for the log entry header (to be measured). It takes a fresh sample when it becomes leader, before it admits anything, so that entries it appended as a follower are counted.
+   - At `D ≥ D_max` it rejects Put and Delete with `RESOURCE_EXHAUSTED` and the new stable reason `CHECKPOINT_BACKLOG`.
+   - At `D ≥ D_max + G` it also rejects every other request that would propose an entry, as Critical does. `G` is a small allowance (proposed 16 MiB) that keeps reads working while mutations are held.
+
+   Each rejection happens before anything is proposed, so it has no effect: back off and retry with the same handle. The node keeps its role and returns to service when a base publishes. While the leader admits, the log after its base stays below `D_max + G + P + S`, where `P` is the Ratis pending byte limit (64 MiB by default).
+3. **A request mark, re-sent while it holds.** While `D ≥ D_max / 2` and the applied index is above the published base, the node requests a checkpoint. It sends the request again after each backoff interval for as long as the condition holds, so a failed or cancelled publication is retried. A start refuses a `D_max / 2` that is not above `S + G`, since the sample alone could then hold the mark. The mark acts like a byte trigger. Without it, values large enough to fill `D_max` long before 400,000 entries would meet the bound before any trigger fired, and nothing would start a checkpoint once Puts were rejected. **Maintainer decision needed:** M1-14 keeps the entry trigger, as instructed, but proposes this mark, derived from the bound, as part of the bound. M1-11 still chooses and measures the tuned trigger.
+4. **What the startup check guarantees, and what it does not.** A node refuses to start when `2.5 × (D_max + G + P + S)` exceeds `R`, with the reason `Replay debt bound exceeds the restart reserve`.
+   - **The factor.** M1-11a measured a restart at 1.2 to 2.2 times the replayed log (Linux, 1 MiB values) and asserted 2.5 times.
+   - **The proposed default** is `D_max = R / 5`, 204 MiB for the default `R` of 1 GiB. That gives `2.5 × (204 + 16 + 64 + 32) MiB` = 790 MiB and leaves about 230 MiB for rule 9's other items. Any `R` must be at least 280 MiB plus 2.5 times `D_max`. Tests with a smaller `R` must also lower `P` and `S`.
+   - **What it covers.** The check bounds the replay of a leader whose admission has run since its last sample. It is not a restart guarantee for a follower, and not for a newly elected leader whose debt was already above the bound when it won: both can exceed it by their own lag in publishing. The factor is a measured model and stays one until the acceptance test on the disk fault runner confirms it, with large and with small values.
+5. **Followers are not bounded by admission.** A follower cannot refuse appends (ADR 0006 rule 5). Its debt is the leader's admitted log plus its own lag in publishing, which is one publication while its checkpoints succeed. If they keep failing, its debt grows. A restart may then exceed `R`, meet the restart preflight or an out-of-space error, and fail stop: an availability loss, not a safety loss. Each voter exports `D` as a metric. Extending admission to the followers' reported debt is left open.
+
+### D. Unchanged
+
+The 400,000-entry trigger stays. The manifest format, SHA-256 per file and the publisher's pointer protocol, fencing and pruning stay. So do use-time verification, ADR 0003's install and its fail-stop rules, the space levels and rules 7 and 8 of ADR 0006, and the structural limits (M1-13). M1-11 re-measures the checkpoint cost after M1-14 and updates the threshold proposal.
+
+## Alternatives considered
+
+- **Keep the checkpoint on the updater and only cut the passes.** It costs a fifth of today but still grows with the store and stalls apply. It does not meet the availability requirement.
+- **Take it off the apply path without reusing digests.** It removes the stall, but a publication still reads the whole image once: about 12 s at 16 GiB on the M2. The debt then reaches `D_max` at a sustained write rate of about `D_max / (2C)`, about 8 MiB/s at the proposed default. Reuse keeps `C` near the changed bytes.
+- **Keep one re-read of the newly hashed files after the move.** It would restore detection of a device error in the publication window for those files only, through the page cache when they are cached. B4 covers a longer window at no extra read, so it is not proposed. The maintainer may still prefer it.
+- **Return `-1` until a publication completes.** Equivalent for purge, but it forgets the base Ratis already knows; returning the durable base is more direct and fits the contract.
+- **Replace SHA-256 with RocksDB's file checksums.** Rejected: 32 bits, missing on tables written before the option, not bound to the image identity, a manifest format change, and only built-in generators are reachable from Java.
+- **Hash tables when RocksDB creates them** (`AbstractEventListener.onTableFileCreated`). It would spread the cost further, but adds a cache keyed by files that compaction may delete before they are hashed. Deferred until the re-measurement shows it is needed.
+- **A Ratis patch for asynchronous snapshots.** Unneeded: the contract already allows a lagging index.
+- **Bound the debt only by the trigger** (`2.5 × T ≤ R`). Rejected at the maintainer's direction and by the model: with apply running during a publication, the debt reaches `T + w·C` or more and grows without limit while checkpoints fail.
+
+## Consequences
+
+- Apply pauses only for the capture: the RocksDB checkpoint with its memtable flush, which grows with the memtable size rather than the store. Writes no longer time out behind a checkpoint unless the capture itself is slow. To be measured.
+- Hashing, syncing and publication use CPU and I/O in the background. A publication still syncs every file once more after the move and waits for the publisher monitor. A transfer holds that monitor while it verifies its pinned image, so a running transfer can delay a publication by a full image verification. A stage pins its table files while it is published, and compactions now continue meanwhile; rule 9's "one checkpoint stage" covers it.
+- If the leader's checkpoints fail persistently for a reason other than an I/O error, the group stops accepting writes at `D_max` and every proposing request at `D_max + G`. That happens much sooner than it would reach a full disk. Nothing makes the leader step down. This is the price of a bounded replay; whether a leader should step down is left open.
+- A new admission reason, `CHECKPOINT_BACKLOG`, joins `STORAGE_SPACE_LOW` in the point API's error table. Clients already retry `RESOURCE_EXHAUSTED` with the same handle.
+- The minimum `R` rises to 280 MiB plus 2.5 times `D_max` with the default `P` and `S`.
+- Internal API changes:
+  - `CheckpointStage` and `CheckpointPublisher` exchange an in-memory staged record;
+  - the publisher keeps verifying full images at open and for pins;
+  - `takeSnapshot` reports failures through recorded outcomes, not exceptions.
+- Existing images and stores stay valid. Digests of reused tables are the digests of their first hashing. Tables written before decision B4 have no CRC32C.
+
+## Independent review (December 15, 2026)
+
+A read-only adversarial review checked the Ratis claims against the 3.2.1 bytecode and found them correct:
+- equal index accepted;
+- `-1` and the purge gap;
+- auto trigger and idle requests;
+- install notifications decided from the log start index, not the snapshot index;
+- `getLatestSnapshot` callers safe with a lagging durable base;
+- stop and remove triggers off.
+
+It found two blocking defects, which this revision fixes:
+- `pause` waiting for the publication under the Ratis server monitor, while the publication's request needs that monitor (decisions A4 and A6);
+- a leader stuck at `D_max`, because a thrown `takeSnapshot` leaves the one-shot request pending and the mark was sent once (A3 and C3).
+
+It also found important gaps, now addressed:
+- the claim that passes 2 to 5 never re-read the device (B3);
+- the bound overstated for followers and new leaders, entry overhead and samples on leader change (C2 and C4);
+- lock order, install races and monotonic outcomes (A4 and A6);
+- the idle capture loop (A1 and C3).
+
+Its minor findings are applied:
+- reuse limited to `*.sst` with a `fileKey`;
+- CRC32C byte order and failure class;
+- sizing;
+- the publication's remaining costs and the corrected rate;
+- the stuck-group consequence.
+
+## Acceptance tests
+
+1. **Ratis contract.** With small segments and a small purge gap:
+   - a publication held at each `Cut` leaves `takeSnapshot` returning the previous base, Ratis's snapshot index unchanged and no segment past that base deleted;
+   - releasing it reports the new base through the request, also with no further writes, and purges;
+   - a failed publication completes pending snapshot requests and leaves no request stuck;
+   - an idle log starts no further capture.
+2. **No stall.** Under sustained Puts on stores of 1 and 4 GiB, a checkpoint produces no `DEADLINE_EXCEEDED`. The longest apply pause equals the capture time within a stated margin. Measured on macOS and on the Linux runner.
+3. **Crash cuts.** A process killed at each publication cut, with apply running, restarts from the old or the new base with a contiguous log after it. The existing crash harness, on the disk fault runner where power loss matters.
+4. **Reuse.**
+   - A table shared with the published image is not read (counted through a hook); a copied table and a WAL file are read.
+   - A shared table corrupted on disk after its publication makes the next restore and transfer fail verification, although the next checkpoint succeeds.
+   - A file whose size or modification time changes during or after hashing fails the publication closed, as does a name that appears or disappears.
+5. **Install and lifecycle.**
+   - An install or adoption during a publication cancels or completes it first, and no base below the install's base is reported after it.
+   - `pause` during a publication returns without waiting, and the division keeps answering heartbeats.
+   - An install's own checkpoint and `checkpointNow` return only a published base that covers the applied index they were called at.
+6. **Failures.**
+   - An I/O error in the publication thread fails stop (ADR 0007).
+   - An uncertain publication fails stop (ADR 0008).
+   - A CRC32C mismatch fails stop.
+   - Out of space and other failures retry after the backoff.
+7. **Debt bound.**
+   - The leader rejects Puts and Deletes with `CHECKPOINT_BACKLOG` at `D_max` and other proposals at `D_max + G`, and resumes after a publication.
+   - With publications failing, the mark's request is re-sent and `D` stays below `D_max + G + P + S`.
+   - A new leader samples before admitting.
+   - On the disk fault runner, a leader restarted over a log at the bound stays within `R`, with 1 MiB values and with small values. This replaces the restart test that M1-11b moved to M1-11.
+8. **CRC32C.** Byte order and the read-only source are confirmed first. A table altered between creation and its first checkpoint fails that checkpoint, and tables without a checksum pass.
+9. **Re-measurement.** `CheckpointCostProbe` is extended with the capture time, the bytes hashed against the bytes reused and the apply latency under load. It runs at 1, 4 and 16 GiB on macOS and at 1 and 4 GiB on the Linux runner. M1-11 then updates the threshold proposal.
