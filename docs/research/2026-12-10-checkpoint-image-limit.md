@@ -1,12 +1,12 @@
 # Checkpoint image limit and the space rules (M1-11)
 
-**Status:** plan and code inventory (December 10, 2026). The measurements and the decision are pending. Nothing here changes behavior.
+**Status:** measured December 14, 2026; decision proposed, awaiting maintainer approval. Nothing here changes behavior yet.
 
 **Question.** When the store outgrows `hisardb.point.checkpoint.max-image-bytes` (8 GiB by default), no checkpoint is published, Ratis stops purging and the log grows until the volume reaches Critical ([backlog M1-11](../BACKLOG.md)). What should replace the fixed limit? And does [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md) rule 8 (a fetch needs the image size above `R` free) bound the disk use of an image over its whole life?
 
 ## Disk use of each step, from the code
 
-`S` is the logical size of an image (the manifest's `totalBytes`), `L` the live store, `G` the retained Raft log. "New bytes" are blocks that the step allocates beyond what is already on the volume. The list was read from commit bb4a1b3 and has not been measured yet.
+`S` is the logical size of an image (the manifest's `totalBytes`), `L` the live store, `G` the retained Raft log. "New bytes" are blocks that the step allocates beyond what is already on the volume. The list was read from commit bb4a1b3; the results below measure the steps that add the most.
 
 | Step | Where | New bytes at the step | Held until | Space check today |
 | --- | --- | --- | --- | --- |
@@ -31,18 +31,79 @@ What this suggests, to be checked by measurement:
 
 ## Alternatives to evaluate
 
-1. **Keep a fixed cap and add an admission rule.** As the store approaches the cap, the leader goes to Low (rejects Puts, admits Deletes), so the store and the log stay bounded and the group degrades visibly. This is etcd's model: a backend quota, 2 GiB by default, that raises a `NOSPACE` alarm and makes the cluster accept only reads and deletes ([etcd maintenance guide](https://etcd.io/docs/v3.5/op-guide/maintenance/#space-quota), to be re-read before the decision). It keeps one limit on every voter (ADR 0003 decision 10). The open question is how close to the cap admission must stop, given the flush, the compaction and the writes in flight.
+1. **Keep a fixed cap and add an admission rule.** As the store approaches the cap, the leader goes to Low (rejects Puts, admits Deletes), so the store and the log stay bounded and the group degrades visibly. This is etcd's model: when the backend of any member exceeds its space quota, etcd raises the cluster-wide `NOSPACE` alarm and accepts only reads and deletes until an operator compacts, defragments and disarms the alarm ([etcd v3.5 maintenance guide](https://etcd.io/docs/v3.5/op-guide/maintenance/#space-quota), read December 14, 2026; the page names no default size). It keeps one limit on every voter (ADR 0003 decision 10). The open question is how close to the cap admission must stop, given the flush, the compaction and the writes in flight.
 2. **Derive the limit from the volume.** For example, (capacity − `R` − `H`) divided by the number of copies that the inventory above shows can coexist. It adapts to the deployment, but voters with different volumes derive different limits, which decision 10 forbids, unless the limit is committed through the log (like the cluster profile) or the start refuses unequal volumes.
 3. **Remove the limit.** Then only the space levels protect the volume. That is enough only if every step in the table has a space check, which today the leader side lacks; and the transfer time grows with the store with no bound.
 4. **A limit from the shard size.** M2 splits the key space into divisions. A per-division size bound (CockroachDB's range maximum, TiKV's region split size) makes every image small and makes this question local to M1's single group. M1 still needs one of the options above until then.
 
-## Measurements planned
+## Method
 
-A probe in `scripts/research/` (to be written), run on macOS ARM64 and, where it needs Linux, on the disk fault runner:
+Two probes, both on macOS ARM64 (Darwin 27.2.0, 8 cores, 16 GB, internal APFS SSD, AC power), Java 25.0.2, RocksDB 9.10.0, Ratis 3.2.1, December 14, 2026. Both count the bytes of regular files and each hard-linked inode once, so a table file shared by an image and a store counts once.
 
-1. **Checkpoint creation under compaction.** A store of 1, 2 and 4 GiB with uniform overwrites. Take a checkpoint, keep writing, and sample the allocated bytes of the voter directory (`du`, which counts each hard-linked block once) every 250 ms. Expected: the image's divergence grows toward `S` as compaction rewrites the levels. Measure the time to reach 50 % and 100 % of `S`.
-2. **Transfer plus restore on a follower.** A three-voter group with install on (the reference profile) and a follower lagging past the base. Sample the follower's allocated bytes through fetch, publication, restore, reload and retirement. Expected peak: old generation + previous image + fetched image, about `3S`.
-3. **Restart restore.** Stop a voter with a retained log of size `G`, restart, and sample through retirement, restore and replay. Expected peak: base + new generation's replay of `G`, with the old generation already gone.
-4. **The link fallback.** Confirm by test, not measurement, that a filesystem without hard links doubles the restore, and record whether the reference deployment (M3) can rule it out.
+- [CheckpointDivergenceProbe](../../scripts/research/CheckpointDivergenceProbe.java) opens a RocksDB store with the families and options of `RocksPointStore` (RocksDB defaults, synced writes), loads `S` of incompressible 64 KiB values under distinct keys, takes a RocksDB checkpoint as `checkpointTo` does, and overwrites uniformly chosen keys. It samples the live store, the image and both together. Image only = both − live: the bytes that only the image keeps.
 
-The results set how many copies of `S` each rule must reserve. With them, the decision chooses among the alternatives above. Changing the default or adding an admission rule changes a documented guarantee, so it needs maintainer approval (ADR 0003 decision 10, ADR 0006 amendment).
+  ```sh
+  java --enable-native-access=ALL-UNNAMED -cp ~/.m2/repository/org/rocksdb/rocksdbjni/9.10.0/rocksdbjni-9.10.0.jar \
+      scripts/research/CheckpointDivergenceProbe.java OUT 1024 64 6 30
+  ```
+
+- [InstallSpaceProbe](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/InstallSpaceProbe.java) runs three child voters with the reference install profile and production log sizes (32 MiB segments), loads `S` as 1 MiB values, and checkpoints every voter. **Install:** it stops a follower, overwrites every key, checkpoints the others so that they purge past it, and restarts it; the follower restores its own base, fetches the leader's image and reloads. **Restart:** it overwrites every key again without a checkpoint, so that about `S` of log is retained above the last base, stops the other follower and restarts it. A sampler walks the restarted voter's directory every 100 ms. Its Javadoc gives the command; `resume DIR SLOT` restarts the voters of an earlier run, which diagnosed the failure below with a stderr SLF4J provider on the classpath.
+
+## Results
+
+**An image diverges from the live store as compaction rewrites the files it shares** (64 KiB values, overwrites after the checkpoint, image only in GiB):
+
+| `S` | 0.2 `S` written | 0.4 `S` | 0.6 `S` | 1.0 `S` | 1.4 `S` | Later | Live store during the run |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| 256 MiB | 0 | 0 | 0 | 0 | 0 | 0 after 3 `S` | 1.0–2.6 × `S` |
+| 1 GiB | 0 | 0.24 | 0.47 | 0.88 | 1.00 | 1.00 to 6 `S` | 1.20–1.86 GiB |
+| 2 GiB | 0.42 | 1.88 | 2.00 | 2.00 | 2.00 | 2.00 to 2.5 `S` | 2.20–2.81 GiB |
+
+At 256 MiB the image's files sat in the bottom level and compaction never reached them, so the live store kept them instead. At 1 and 2 GiB the image held its full size of its own after 0.6 to 1.4 `S` of overwrites, and kept it until it was deleted.
+
+**A follower's install adds exactly the fetched image:**
+
+| `S` | Image fetched | Before | Peak | Increase | After the reload | Leader's peak |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 MiB | 134 MB | 69 MB | 204 MB | +134 MB | 134 MB | 143 MB |
+| 1 GiB | 1.54 GB | 1.08 GB | 2.62 GB | +1.54 GB | 1.81 GB | 1.82 GB |
+| 2 GiB | 2.62 GB | 2.18 GB | 4.80 GB | +2.62 GB | 2.89 GB | 2.89 GB |
+
+At the peak the follower held its old image, its old generation (which shares the old image's files) and the fetched image. The restore links the fetched image into the new generation, and the reload then retires the old generation and prunes the old image. The image was 1.2 to 2.0 times `S`, because the leader's store still held versions that compaction had not yet removed.
+
+**A restart over a retained log of about `S` adds little:**
+
+| `S` | Retained log | Before | Peak | Increase |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 MiB | 71 MB | 273 MB | 340 MB | +67 MB |
+| 1 GiB | 1.08 GB | 4.43 GB | 4.57 GB | +134 MB |
+| 2 GiB | 2.15 GB | 8.79 GB | 8.86 GB | +70 MB |
+
+The old generation is retired before the restore, and the replay rebuilds about what it held. The increase is of the order of the memtables and WAL (64 MiB write buffers). One 2 GiB sample started from a generation whose replay had been cut short, which removed less than the replay rebuilt (+1.38 GB); it does not represent a restart of a voter that had applied its log.
+
+**A restart over a long retained log can run out of heap.** The first 2 GiB restart failed stop ("Ratis closed the point state machine by itself") with 380 entries left to replay. With logging on, a restart of that voter alone while the two others served reproduced it: `OutOfMemoryError: Java heap space` in Ratis's `StateMachineUpdater`, while `LogSegment.loadCache` loaded a segment (default heap of the child: 4 GiB). Two restarts of all three voters at once succeeded. In the Ratis 3.2.1 bytecode, the log cache evicts a closed segment only below `safeCacheEvictIndex`, which the log worker sets to the snapshot index at start and raises only when it finalizes a segment it wrote or syncs with a snapshot. The segments read at a restart are never finalized by the worker, so the replay keeps every entry above the last base in memory until the worker rolls a new segment. When all voters restarted, the new term's entries rolled a segment early, which is likely why those restarts survived (an inference, not traced). This is a separate availability defect: [M1-12](../BACKLOG.md).
+
+## Analysis
+
+- **The fixed limit fails liveness and protects nothing that the space rules do not.** A checkpoint costs no space when it is created (hard links, one flush). Its cost appears later, as divergence, up to its own size per retained image, and that growth is gradual (seconds to minutes of overwrites), so the sampled levels see it. The follower's fetch, the only step that adds a whole image at once, is covered by rule 8, whose check matched the measured increase exactly. A store above the limit gains nothing from refusing its checkpoint; it loses the purge, so its log grows until Critical.
+- **The limit is also measured on the wrong quantity.** An image's size is the physical size of the store at that moment, 1.2 to 2.0 times the logical data in these runs, and it varies with compaction. A store of 4 to 6 GiB of data can cross 8 GiB and recross it as compaction runs.
+- **Rule 8 holds for an install.** The measured increase equals the image size. It does not cover the appends that the follower receives during a long fetch, which `R` already budgets for.
+- **Rule 7 holds for a restart** while the retained log stays modest: the measured increase was at most 134 MB, inside `R` (1 GiB). The restart's real limit is memory (M1-12), not disk.
+- **The retained log is bounded by entries, not bytes.** The Ratis trigger checkpoints every 400,000 entries, which at 1 MiB per Put is about 400 GiB of log. Only the Low level, which asks for a checkpoint, bounds it in bytes today. A byte bound would keep restarts and the log within predictable sizes, whatever the limit decision.
+- **Volume sizing.** Per voter, the measured worst case is the live store (1.1 to 1.9 times the data at 1 and 2 GiB, up to 2.6 times at 256 MiB), plus the current image once it has diverged (up to the store's size), plus a second image pinned by a running transfer (one transfer at a time), plus the log since the last base, plus `R + H`. This is about four times the data plus the retained log. The levels turn a volume smaller than that into a visible Low or Critical state rather than a failure.
+
+## Decision proposed (needs maintainer approval)
+
+1. **Remove the image limit.** Delete `hisardb.point.checkpoint.max-image-bytes` and its 8 GiB default. Every store publishes checkpoints, so the purge always progresses. A follower checks an offered image only against rule 8 and the manifest's per-file checks; `INSTALL_OVER_LIMIT` goes away. Decision 10's requirement of one limit on every voter becomes moot. This changes a documented default and the failure behavior of large stores (ADR 0003 decision 10).
+2. **Bound the retained log in bytes.** The state machine requests a checkpoint when the log applied since the last base exceeds a byte threshold, in addition to the Ratis entry trigger. Proposed default: 1 GiB, configurable, so that the retained log, a restart's replay and the heap it needs stay bounded. The threshold must stay well below the heap until M1-12 is fixed.
+3. **Keep rules 7 and 8 and the levels as they are, and amend ADR 0006 rule 9:** `R` does not budget for image divergence. The levels cover it, and the deployment sizes the volume for about four times the data plus the log bound plus `R + H` (M3-01).
+4. **Alternatives rejected:** a limit derived from the volume (voters with different volumes would disagree, which decision 10 forbids, and the levels already measure the volume); an etcd-style quota that rejects Puts near the limit (the physical size swings with compaction, so the state would flap, and Deletes add tombstones before compaction); keeping 8 GiB (the failure this task exists for). M2's divisions keep each image small in the long run.
+
+**Acceptance tests for this design** (to implement after approval): sustained writes on a voter volume too small for the store, under the reference profile, keep publishing checkpoints and purging, reach Low (Puts rejected) before Critical, and return to Normal after Deletes and a checkpoint; a follower offered an image above its free space minus `R` refuses the fetch and installs once space returns; a restart over a retained log at the byte threshold completes within `R`; a store above the old 8 GiB, or a scaled-down equivalent, keeps its log bounded.
+
+## Limits
+
+- One host, macOS on APFS. Linux, ext4 or XFS, and the disk fault runner were not measured. Space was counted as file sizes, not allocated blocks.
+- 64 KiB values (divergence) and 1 MiB values (install and restart) with uniform overwrites. Small values, skewed keys and Deletes compact differently.
+- One install and one restart per size; compaction timing makes single samples noisy, as the 2 GiB cut-short replay shows.
+- The heap failure was reproduced twice out of four restarts at 2 GiB; its rate and exact trigger are for M1-12.
