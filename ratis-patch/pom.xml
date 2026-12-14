@@ -11,9 +11,10 @@
     </parent>
     <artifactId>hisardb-ratis-server</artifactId>
     <description>
-        Apache Ratis server ${ratis.version} with RaftServerImpl replaced by a patched copy that acknowledges and
-        commits only the durable, term-matching prefix of an AppendEntries request. Every other class is the
-        unmodified upstream class. See README.md.
+        Apache Ratis server ${ratis.version} with two classes replaced by patched copies: RaftServerImpl acknowledges and
+        commits only the durable, term-matching prefix of an AppendEntries request, and SegmentedRaftLog lets a restart
+        evict the cache of the segments closed on disk. Every other class is the unmodified upstream class. See
+        README.md.
     </description>
 
     <dependencies>
@@ -80,7 +81,7 @@
                                     <artifactId>ratis-server</artifactId>
                                     <version>${ratis.version}</version>
                                     <outputDirectory>${project.build.outputDirectory}</outputDirectory>
-                                    <excludes>org/apache/ratis/server/impl/RaftServerImpl.class,org/apache/ratis/server/impl/RaftServerImpl$*.class</excludes>
+                                    <excludes>org/apache/ratis/server/impl/RaftServerImpl.class,org/apache/ratis/server/impl/RaftServerImpl$*.class,org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.class,org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog$*.class</excludes>
                                 </artifactItem>
                             </artifactItems>
                             <overWriteReleases>true</overWriteReleases>

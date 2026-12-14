@@ -103,6 +103,13 @@ final class PointVoterProcess implements AutoCloseable {
     static PointVoterProcess start(Path voterDirectory, Path controlDirectory, RaftPeerId id,
             RaftGroup group, ByteString incarnation, boolean recover, Cut cut, ByteString key, Options options)
             throws IOException {
+        return start(voterDirectory, controlDirectory, id, group, incarnation, recover, cut, key, options, List.of());
+    }
+
+    /** Like the variant above, with extra options for the child JVM, such as a heap limit. */
+    static PointVoterProcess start(Path voterDirectory, Path controlDirectory, RaftPeerId id,
+            RaftGroup group, ByteString incarnation, boolean recover, Cut cut, ByteString key, Options options,
+            List<String> jvmOptions) throws IOException {
         if (recover && options.publisherCut() != null) {
             throw new IllegalArgumentException("A replay process does not inject a publication cut");
         }
@@ -118,7 +125,10 @@ final class PointVoterProcess implements AutoCloseable {
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         String groupProto = Base64.getEncoder().encodeToString(ProtoUtils.toRaftGroupProtoBuilder(group)
                 .build().toByteArray());
-        var process = new ProcessBuilder(List.of(java.toString(), "--enable-native-access=ALL-UNNAMED",
+        var command = new java.util.ArrayList<String>();
+        command.add(java.toString());
+        command.addAll(jvmOptions);
+        command.addAll(List.of("--enable-native-access=ALL-UNNAMED",
                 "-D" + WATCHDOG_PROPERTY + "=" + CHILD_WATCHDOG.toSeconds(),
                 "-cp", classpath, Child.class.getName(), voterDirectory.toAbsolutePath().toString(),
                 control.toString(), HEX.formatHex(id.toByteString().toByteArray()), groupProto,
@@ -126,7 +136,8 @@ final class PointVoterProcess implements AutoCloseable {
                 HEX.formatHex(key.toByteArray()),
                 options.publisherCut() == null ? "NONE" : options.publisherCut().name(),
                 Boolean.toString(options.purging()), Boolean.toString(options.installing()),
-                options.properties().isEmpty() ? "-" : options.properties()))
+                options.properties().isEmpty() ? "-" : options.properties()));
+        var process = new ProcessBuilder(command)
                 .redirectErrorStream(true)
                 .redirectOutput(console.toFile())
                 .start();
