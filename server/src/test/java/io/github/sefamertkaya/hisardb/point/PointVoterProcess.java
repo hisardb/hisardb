@@ -79,7 +79,9 @@ final class PointVoterProcess implements AutoCloseable {
 
     private static final HexFormat HEX = HexFormat.of();
     private static final Duration CONTROL_TIMEOUT = Duration.ofSeconds(20);
-    private static final Duration CHILD_WATCHDOG = Duration.ofMinutes(3);
+    // A research probe may run longer (M1-11): it sets this property, and the parent passes it on to each child.
+    static final String WATCHDOG_PROPERTY = "hisardb.probe.child-watchdog-seconds";
+    private static final Duration CHILD_WATCHDOG = Duration.ofSeconds(Long.getLong(WATCHDOG_PROPERTY, 180));
     private static final Duration INSTALL_TIMEOUT = Duration.ofSeconds(90);
 
     private final Path control;
@@ -117,6 +119,7 @@ final class PointVoterProcess implements AutoCloseable {
         String groupProto = Base64.getEncoder().encodeToString(ProtoUtils.toRaftGroupProtoBuilder(group)
                 .build().toByteArray());
         var process = new ProcessBuilder(List.of(java.toString(), "--enable-native-access=ALL-UNNAMED",
+                "-D" + WATCHDOG_PROPERTY + "=" + CHILD_WATCHDOG.toSeconds(),
                 "-cp", classpath, Child.class.getName(), voterDirectory.toAbsolutePath().toString(),
                 control.toString(), HEX.formatHex(id.toByteString().toByteArray()), groupProto,
                 HEX.formatHex(incarnation.toByteArray()), Boolean.toString(recover), cut.name(),
@@ -131,7 +134,12 @@ final class PointVoterProcess implements AutoCloseable {
     }
 
     void awaitReady() throws IOException, InterruptedException {
-        int port = Integer.parseInt(awaitFile("ready"));
+        awaitReady(CONTROL_TIMEOUT);
+    }
+
+    /** Like {@link #awaitReady()}, for a restart that restores a large store (research probes). */
+    void awaitReady(Duration timeout) throws IOException, InterruptedException {
+        int port = Integer.parseInt(awaitFile("ready", timeout));
         if (channel == null) {
             channel = ManagedChannelBuilder.forAddress(InetAddress.getLoopbackAddress().getHostAddress(), port)
                     .disableRetry().usePlaintext().build();
@@ -215,6 +223,10 @@ final class PointVoterProcess implements AutoCloseable {
     /** The outcome of the requested checkpoint: {@code OK <index>}, {@code EMPTY} or {@code FAILED <message>}. */
     String awaitCheckpointResult() throws IOException, InterruptedException {
         return awaitFile("checkpoint-result");
+    }
+
+    String awaitCheckpointResult(Duration timeout) throws IOException, InterruptedException {
+        return awaitFile("checkpoint-result", timeout);
     }
 
     void armPublisherCut() throws IOException {
