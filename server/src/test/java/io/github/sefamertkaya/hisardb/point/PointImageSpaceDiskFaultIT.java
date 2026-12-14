@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 import org.apache.ratis.server.RaftServerConfigKeys;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -60,7 +61,19 @@ class PointImageSpaceDiskFaultIT {
     @TempDir
     Path directory;
     private ByteString incarnation;
+    private DiskFaultCluster cluster;
     private int mutation = 1;
+
+    /** The voters' console tails, which the CI log keeps: their processes write nothing else that survives the run. */
+    @AfterEach
+    void printConsoles() {
+        if (cluster == null) {
+            return;
+        }
+        for (int slot = 0; slot < cluster.size(); slot++) {
+            System.out.println("Voter " + slot + ": " + cluster.voter(slot).describe());
+        }
+    }
 
     private static PointVoterProcess.Options options() {
         // Segments that hold several 1 MiB entries, as outside tests; the purging profile's 16 KB segments would not.
@@ -86,6 +99,7 @@ class PointImageSpaceDiskFaultIT {
     void aLeaderKeepsItsLogBoundedAndReachesLowBeforeCritical() throws Throwable {
         int victim = 0;
         try (var cluster = DiskFaultCluster.start(directory, Set.of(victim), slot -> options(), DEVICE_MEGABYTES)) {
+            this.cluster = cluster;
             incarnation = cluster.incarnation;
             cluster.lead(victim);
             Path root = cluster.voterPath(victim);
@@ -163,6 +177,7 @@ class PointImageSpaceDiskFaultIT {
     void aFollowerWithoutRoomForTheImageWaitsAndInstallsOnceSpaceReturns() throws Throwable {
         int victim = 1;
         try (var cluster = DiskFaultCluster.start(directory, Set.of(victim), slot -> options(), DEVICE_MEGABYTES)) {
+            this.cluster = cluster;
             incarnation = cluster.incarnation;
             int leader = 0;
             int other = 2;
@@ -192,10 +207,19 @@ class PointImageSpaceDiskFaultIT {
             await(() -> lowestSegmentStart(leaderRoot) > victimFlushed + 1, "the leader purges past the victim");
             long image = newestImageBytes(leaderRoot);
 
-            // Leave the victim less than the image plus R, though more than R.
+            // Leave the victim less than the image plus R, though more than R. Its own checkpoint first flushes the
+            // memtables and drops their WAL, which would otherwise free space under the ballast. Below Normal the
+            // victim keeps asking for checkpoints, so the ballast is topped up until the space settles.
             Path root = cluster.voterPath(victim);
+            cluster.voter(victim).requestCheckpoint();
+            String own = cluster.voter(victim).awaitCheckpointResult(Duration.ofSeconds(120));
+            assertTrue(own.startsWith("OK "), "the victim published its own checkpoint: " + own);
             Path ballast = root.resolve("ballast");
-            fillTo(ballast, root, image + RESERVE - 64 * MIB);
+            long target = image + RESERVE - 96 * MIB;
+            for (int round = 0; round < 5; round++) {
+                fillTo(ballast, root, target);
+                TimeUnit.SECONDS.sleep(3);
+            }
             System.out.printf("Image %d bytes; the victim has %d usable bytes%n", image, usable(root));
             for (int slot = 0; slot < cluster.size(); slot++) {
                 cluster.voter(slot).healInbound();
@@ -204,7 +228,10 @@ class PointImageSpaceDiskFaultIT {
             assertTrue(cluster.voter(victim).isAlive(), "the refused fetch is retried, not a fail stop");
             assertTrue(cluster.voter(victim).progress().applied() < committed,
                     "without room for the image the victim cannot catch up");
-            assertTrue(usable(root) >= image + RESERVE - 96 * MIB, "the refused fetch wrote nothing large");
+            long waited = usable(root);
+            System.out.printf("After the refused fetches the victim has %d usable bytes%n", waited);
+            assertTrue(waited < image + RESERVE, "the victim still lacked room for the image: " + waited);
+            assertTrue(waited >= target - 32 * MIB, "the refused fetch wrote nothing large: " + waited);
 
             Files.delete(ballast);
             long before = usable(root);
