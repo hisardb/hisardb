@@ -67,6 +67,10 @@ class PointImageSpaceDiskFaultIT {
     private DiskFaultCluster cluster;
     private int mutation = 1;
     private int unknownOutcomes;
+    // The usable space the watch had seen when the leader first rejected a Put for space: Low, not Critical, if it
+    // is at least R. A read cannot tell them apart, since Critical serves reads too.
+    private SpaceWatch rejectionWatch;
+    private long minAtFirstRejection = -1;
 
     /** The voters' console tails, which the CI log keeps: their processes write nothing else that survives the run. */
     @AfterEach
@@ -112,12 +116,17 @@ class PointImageSpaceDiskFaultIT {
             System.out.println("Usable on the leader's device: " + usable(root));
             try (var watch = SpaceWatch.start(root)) {
                 // Overwrites: the store stays small, the log is what grows.
+                rejectionWatch = watch;
                 int rejections = 0;
                 for (int i = 0; i < OVERWRITES; i++) {
                     rejections += putAdmitted(stub, key("hot-", i % HOT_KEYS), value(i));
                 }
                 System.out.printf("Overwrites: %d MiB written, %d Put rejections, %d unknown outcomes, %s%n",
                         OVERWRITES, rejections, unknownOutcomes, watch.report());
+                if (minAtFirstRejection >= 0) {
+                    assertTrue(minAtFirstRejection >= RESERVE,
+                            "the first rejection came at Low: " + minAtFirstRejection);
+                }
                 assertTrue(watch.minUsable() >= RESERVE, "the leader never reached Critical: " + watch.report());
                 assertTrue(watch.maxLogBytes() < DEVICE_MEGABYTES * MIB / 2,
                         "the purge kept the log bounded: " + watch.report());
@@ -127,11 +136,17 @@ class PointImageSpaceDiskFaultIT {
             int fresh = 0;
             try (var watch = SpaceWatch.start(root)) {
                 // New keys: the store grows until the leader stays Low.
+                rejectionWatch = watch;
+                minAtFirstRejection = -1;
                 while (true) {
                     try {
                         putAdmitted(stub, key("fresh-", fresh), value(OVERWRITES + fresh));
                         fresh++;
                     } catch (StatusRuntimeException stillLow) {
+                        if (stillLow.getStatus().getCode() == Status.Code.CANCELLED
+                                || stillLow.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED) {
+                            continue;
+                        }
                         assertSpaceLow(stillLow);
                         break;
                     }
@@ -140,9 +155,11 @@ class PointImageSpaceDiskFaultIT {
                     }
                 }
                 System.out.printf("Low after %d new MiB: %s%n", fresh, watch.report());
-                // The first rejection comes at Low: reads are still served. Low may pass into Critical while the
-                // voter keeps taking checkpoints (new WALs, compactions behind a held image); Critical rejects
-                // everything and keeps the voter up, which is all ADR 0006 promises below Low.
+                rejectionWatch = null;
+                assertTrue(minAtFirstRejection >= RESERVE, "the first rejection came at Low: " + minAtFirstRejection);
+                // Low serves reads. It may pass into Critical while the voter keeps taking checkpoints (new WALs,
+                // compactions behind a held image); Critical rejects every request and keeps the voter up, which is
+                // all ADR 0006 promises below Low.
                 assertEquals(value(OVERWRITES + fresh - 1), deadline(stub).get(PointFaultCluster.get(
                         key("fresh-", fresh - 1))).getValue(), "Low serves reads");
                 TimeUnit.SECONDS.sleep(10);
@@ -245,6 +262,7 @@ class PointImageSpaceDiskFaultIT {
             }
             TimeUnit.SECONDS.sleep(20);
             assertTrue(cluster.voter(victim).isAlive(), "the refused fetch is retried, not a fail stop");
+            // The child reports no install failure, so the cause, rule 8, shows only as an untouched disk below.
             assertTrue(cluster.voter(victim).progress().applied() < committed,
                     "without room for the image the victim cannot catch up");
             long waited = usable(root);
@@ -315,6 +333,9 @@ class PointImageSpaceDiskFaultIT {
                 } else {
                     assertSpaceLow(rejected);
                     rejections++;
+                    if (rejectionWatch != null && minAtFirstRejection < 0) {
+                        minAtFirstRejection = rejectionWatch.minUsable();
+                    }
                 }
                 if (System.nanoTime() > until) {
                     throw rejected;

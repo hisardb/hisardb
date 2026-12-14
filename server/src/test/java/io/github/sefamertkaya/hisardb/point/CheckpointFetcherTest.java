@@ -222,6 +222,7 @@ class CheckpointFetcherTest {
         assertEquals(published.manifest().totalBytes(), staged.manifest().totalBytes());
     }
 
+    /** Only a test bound below the manifest's structural limit reaches this check; production uses that limit. */
     @Test
     void anImageAboveTheSizeLimitIsRejectedBeforeAnyFileIsWritten() throws Exception {
         Path stage = temp.resolve("too-big");
