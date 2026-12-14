@@ -1,0 +1,74 @@
+name: Research probe
+run-name: "Research probe: CheckpointCostProbe ${{ inputs.sizes }} x${{ inputs.samples }}"
+
+# Manual measurement runs of a probe from scripts/research on the Linux runner (M1-11b). It never runs on a push or
+# a pull request, and it is not a test: it prints measurements for a research note. Start it with
+#   gh workflow run research-probe.yml --ref <branch> -f sizes=1024,4096 -f samples=3
+# See docs/research/2026-12-15-checkpoint-cost.md.
+on:
+  workflow_dispatch:
+    inputs:
+      sizes:
+        description: 'Comma-separated store sizes in MiB'
+        default: '1024,4096'
+        type: string
+      samples:
+        description: 'Checkpoints per size'
+        default: '3'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  checkpoint-cost:
+    name: Checkpoint cost (Linux x86-64, JDK 25)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # Third-party actions are pinned to full commit SHAs. The comment names the reviewed tag.
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 25 and the Maven dependency cache
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Record the machine
+        run: |
+          uname -srm
+          java -version
+          nproc
+          free -m
+          df -h "$RUNNER_TEMP"
+          findmnt -T "$RUNNER_TEMP"
+
+      - name: Build the server classes and the probe
+        run: |
+          mvn -B -ntp -q -pl server -am compile dependency:build-classpath \
+            -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
+          javac -d "$RUNNER_TEMP/probe" -cp "server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
+            scripts/research/CheckpointCostProbe.java
+
+      - name: Measure
+        # The inputs reach the shell only through the environment. bash here means pipefail: a failed probe fails.
+        shell: bash
+        env:
+          SIZES: ${{ inputs.sizes }}
+          SAMPLES: ${{ inputs.samples }}
+        run: |
+          [[ "$SIZES" =~ ^[0-9]+(,[0-9]+)*$ && "$SAMPLES" =~ ^[0-9]+$ ]] || { echo "Invalid inputs"; exit 1; }
+          java --enable-native-access=ALL-UNNAMED \
+            -cp "$RUNNER_TEMP/probe:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
+            io.github.sefamertkaya.hisardb.point.CheckpointCostProbe "$RUNNER_TEMP/cost" "$SIZES" "$SAMPLES" true \
+            2>&1 | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/cost.txt"
+          {
+            echo '```'
+            grep -e '^ENV' -e '^LOAD' -e '^SAMPLE' "$RUNNER_TEMP/cost.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
