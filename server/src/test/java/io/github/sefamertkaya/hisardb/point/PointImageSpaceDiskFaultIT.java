@@ -139,32 +139,45 @@ class PointImageSpaceDiskFaultIT {
                 rejectionWatch = watch;
                 minAtFirstRejection = -1;
                 while (true) {
-                    try {
-                        putAdmitted(stub, key("fresh-", fresh), value(OVERWRITES + fresh));
-                        fresh++;
-                    } catch (StatusRuntimeException stillLow) {
-                        if (stillLow.getStatus().getCode() == Status.Code.CANCELLED
-                                || stillLow.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED) {
-                            continue;
+                    while (true) {
+                        try {
+                            putAdmitted(stub, key("fresh-", fresh), value(OVERWRITES + fresh));
+                            fresh++;
+                        } catch (StatusRuntimeException stillLow) {
+                            if (stillLow.getStatus().getCode() == Status.Code.CANCELLED
+                                    || stillLow.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED) {
+                                continue;
+                            }
+                            assertSpaceLow(stillLow);
+                            break;
                         }
-                        assertSpaceLow(stillLow);
+                        if (fresh > DEVICE_MEGABYTES) {
+                            fail("The leader admitted more new data than its volume holds: " + watch.report());
+                        }
+                    }
+                    System.out.printf("Low after %d new MiB: %s%n", fresh, watch.report());
+                    assertTrue(minAtFirstRejection >= RESERVE,
+                            "the first rejection came at Low: " + minAtFirstRejection);
+                    // Low serves reads. It may pass into Critical while the voter keeps taking checkpoints (new WALs,
+                    // compactions behind a held image); Critical rejects every request and keeps the voter up, which
+                    // is all ADR 0006 promises below Low.
+                    assertEquals(value(OVERWRITES + fresh - 1), deadline(stub).get(PointFaultCluster.get(
+                            key("fresh-", fresh - 1))).getValue(), "Low serves reads");
+                    TimeUnit.SECONDS.sleep(10);
+                    // Low is a level, not a latch (ADR 0006). A background publication that finishes while the leader
+                    // is Low lets it purge the log that publication covers (ADR 0009), which can lift it back to
+                    // Normal. The store has then not outgrown the volume yet, so the fill goes on.
+                    try {
+                        deadline(stub).put(put(key("fresh-", fresh), value(OVERWRITES + fresh)));
+                    } catch (StatusRuntimeException held) {
+                        assertSpaceLow(held);
                         break;
                     }
-                    if (fresh > DEVICE_MEGABYTES) {
-                        fail("The leader admitted more new data than its volume holds: " + watch.report());
-                    }
+                    fresh++;
+                    System.out.printf("Left Low within 10 s, %d MiB usable: %s%n", usable(root) / MIB,
+                            watch.report());
                 }
-                System.out.printf("Low after %d new MiB: %s%n", fresh, watch.report());
                 rejectionWatch = null;
-                assertTrue(minAtFirstRejection >= RESERVE, "the first rejection came at Low: " + minAtFirstRejection);
-                // Low serves reads. It may pass into Critical while the voter keeps taking checkpoints (new WALs,
-                // compactions behind a held image); Critical rejects every request and keeps the voter up, which is
-                // all ADR 0006 promises below Low.
-                assertEquals(value(OVERWRITES + fresh - 1), deadline(stub).get(PointFaultCluster.get(
-                        key("fresh-", fresh - 1))).getValue(), "Low serves reads");
-                TimeUnit.SECONDS.sleep(10);
-                int refused = fresh;
-                assertSpaceLow(() -> deadline(stub).put(put(key("fresh-", refused), value(0))));
                 System.out.printf("Held at Low for 10 s: Critical %s, %s%n",
                         watch.minUsable() < RESERVE ? "reached" : "not reached", watch.report());
                 assertTrue(cluster.voter(victim).isAlive(), "the voter stays up below Low");
