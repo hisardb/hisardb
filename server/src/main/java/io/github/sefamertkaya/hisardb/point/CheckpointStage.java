@@ -82,7 +82,7 @@ final class CheckpointStage {
     interface ReadObserver {
         ReadObserver NONE = name -> {};
 
-        void reading(String name);
+        void reading(String name) throws IOException;
     }
 
     private CheckpointStage() {}

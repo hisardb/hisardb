@@ -199,6 +199,15 @@ final class FollowerInstall implements AutoCloseable {
     }
 
     private void run(Attempt attempt) {
+        try {
+            runAttempt(attempt);
+        } finally {
+            // ADR 0009 decision A6: captures resume. An adoption, if any, keeps them off through its install flag.
+            machine.endInstallAttempt();
+        }
+    }
+
+    private void runAttempt(Attempt attempt) {
         long backoff = 100;
         long startTerm = attempt.term;
         while (!closed && !machine.isFenced() && !attempt.future.isDone()) {
@@ -259,6 +268,9 @@ final class FollowerInstall implements AutoCloseable {
         // An answer must cover what the leader no longer has and must not lie below this follower's last log entry
         // (see RatisPointStateMachine.lastLogIndex). Ratis refuses appends until the answer, so the log end is fixed.
         long need = Math.max(needIndex, logEnd.get());
+        // ADR 0009 decision A6: stop other captures, then wait for a pending publication and take its outcome, so that
+        // no background pointer switch lands between this read and the install record.
+        machine.beginInstallAttempt();
         var own = publisher.current();
         if ((own.isEmpty() || own.get().index() < need) && machine.getLastAppliedTermIndex().getIndex() >= need) {
             // The follower already applied all of its log and what the leader no longer has: the leader's view of it
@@ -273,7 +285,13 @@ final class FollowerInstall implements AutoCloseable {
             // reloads from it.
             var base = TermIndex.valueOf(own.get().term(), own.get().index());
             InstallRecord.write(voterRoot, base.getTerm(), base.getIndex());
-            machine.adoptPublished(base);
+            try {
+                machine.adoptPublished(base);
+            } catch (IOException | RuntimeException failure) {
+                // The record may be on disk: retire it once the log passes it.
+                machine.keepInstallRecordUntilBeyond(base.getIndex(), voterRoot);
+                throw failure;
+            }
             return base;
         }
         var peer = leader == null ? null : group.getPeer(RaftPeerId.valueOf(leader));

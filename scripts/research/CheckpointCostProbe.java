@@ -99,6 +99,10 @@ public final class CheckpointCostProbe {
                 if (dropCaches) {
                     dropCaches();
                 }
+                index = measureSealed(store, publisher, storeMib, sample, random, index);
+                if (dropCaches) {
+                    dropCaches();
+                }
                 long t0 = System.nanoTime();
                 var staged = CheckpointStage.stage(store, publisher.stagingDirectory(), "s-probe-" + sample, IDENTITY,
                         LocalCheckpoints.MAX_BYTES);
@@ -131,6 +135,52 @@ public final class CheckpointCostProbe {
             }
         }
         deleteTree(dir);
+    }
+
+    /**
+     * M1-14 (ADR 0009): the capture on the caller, which application waits for, then sealing with one read and reused
+     * table digests and publishing on another thread, while this thread keeps applying Puts as the updater would. The
+     * reference image is the one the previous sample's publication left, as in production. Prints a {@code SEALED} line.
+     */
+    private static long measureSealed(RocksPointStore store, CheckpointPublisher publisher, int storeMib, int sample,
+            Random random, long index) throws Exception {
+        long c0 = System.nanoTime();
+        var captured = CheckpointStage.capture(store, publisher.stagingDirectory(), "c-probe-" + sample);
+        long captureNanos = System.nanoTime() - c0;
+        var sealedRef = new java.util.concurrent.atomic.AtomicReference<CheckpointStage.Sealed>();
+        try (var background = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            long p0 = System.nanoTime();
+            var publication = background.submit(() -> {
+                try (var pin = publisher.pinIfPublished()) {
+                    var sealed = CheckpointStage.seal(captured, publisher.stagingDirectory(), IDENTITY,
+                            LocalCheckpoints.MAX_BYTES, pin == null ? null : pin.published(), () -> false,
+                            CheckpointStage.ReadObserver.NONE);
+                    sealedRef.set(sealed);
+                    var published = publisher.publish(publisher.begin(), sealed);
+                    return System.nanoTime() - p0;
+                }
+            });
+            var value = new byte[VALUE_BYTES];
+            long writes = 0;
+            long maxApply = 0;
+            long totalApply = 0;
+            while (!publication.isDone()) {
+                random.nextBytes(value);
+                long a0 = System.nanoTime();
+                store.apply(1, ++index, put(random.nextInt(storeMib), value, index));
+                long took = System.nanoTime() - a0;
+                maxApply = Math.max(maxApply, took);
+                totalApply += took;
+                writes++;
+            }
+            long publishNanos = publication.get();
+            var sealed = sealedRef.get();
+            System.out.printf("SEALED storeMiB=%d sample=%d captureMs=%d sealPublishMs=%d hashedBytes=%d reusedBytes=%d"
+                    + " writesDuring=%d meanApplyMs=%.2f maxApplyMs=%.2f%n", storeMib, sample, ms(captureNanos),
+                    ms(publishNanos), sealed.hashedBytes(), sealed.reusedBytes(), writes,
+                    writes == 0 ? 0.0 : totalApply / 1e6 / writes, maxApply / 1e6);
+        }
+        return index;
     }
 
     private static PointCommand.Put put(int key, byte[] value, long index) {

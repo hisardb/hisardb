@@ -17,6 +17,7 @@ import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.storage.RaftStorage;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.server.protocol.TermIndex;
+import org.apache.ratis.server.raftlog.RaftLog;
 import org.apache.ratis.server.storage.FileInfo;
 import org.apache.ratis.statemachine.SnapshotInfo;
 import org.apache.ratis.statemachine.TransactionContext;
@@ -31,7 +32,21 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile long replayThroughIndex;
     private final LocalCheckpoints checkpoints;
     private final TermIndex restoredBase;
+    /** The durable base: restored, installed or published by this process (ADR 0009 decision A4). */
     private volatile SnapshotInfo published;
+    /** The base last returned to Ratis, or the restored or installed one; never above {@link #published}. */
+    private volatile SnapshotInfo reported;
+    /** The publication captured and not yet taken. Written under the snapshot lock. */
+    private volatile Publication pending;
+    /** Set while a follower install attempt runs: only its own capture may start. Under the snapshot lock. */
+    private boolean installAttempt;
+    private final java.util.concurrent.atomic.AtomicBoolean requested = new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile long triggerEntries = 400_000;
+    private final java.util.concurrent.ExecutorService publications;
+    private volatile Runnable reportRequest = () -> {};
+    private final Object reportSignal = new Object();
+    private final java.util.concurrent.atomic.AtomicLong failedPublications = new java.util.concurrent.atomic.AtomicLong();
+    private static final System.Logger LOG = System.getLogger(RatisPointStateMachine.class.getName());
     private volatile InstallObserver installObserver;
     private volatile FollowerInstall install;
     /** This voter's own switches (ADR 0003 decision 8); every voter of the cluster must run the committed ones. */
@@ -58,14 +73,14 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String TRANSFER_STORAGE_FAILED = "Point storage failed while serving a checkpoint";
     static final String INSTALL_STORAGE_FAILED = "Point storage failed during an install";
     static final String SPACE_PROBE_FAILED = "Point storage failed while reading its free space";
+    static final String DEBT_SAMPLE_FAILED = "Raft log storage failed while sampling the replay debt";
     static final String CHECKPOINT_UNCERTAIN = "Point checkpoint publication is uncertain";
     /** ADR 0009 decision B4: a table differs from the checksum RocksDB recorded when it wrote it (ADR 0008 class A). */
     static final String CHECKPOINT_TABLE_DAMAGED = "A point table differs from its recorded checksum";
+    static final String CHECKPOINT_UNRECOVERABLE = "A checkpoint hit an unrecoverable error";
     static final String RATIS_CLOSED = "Ratis closed the point state machine by itself";
     static final String INSTALL_OFF_PURGED = "The leader purged past this voter, whose follower install is off";
     private volatile CheckpointBackoff checkpointBackoff;
-    private final java.util.concurrent.atomic.AtomicInteger requestedCheckpoints =
-            new java.util.concurrent.atomic.AtomicInteger();
     private volatile long recordBase = -1;
     private java.nio.file.Path recordRoot;
     private volatile FailStop failStopAction = FailStop.FENCE;
@@ -99,9 +114,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
         this.restoredBase = restoredBase;
         if (restoredBase != null) {
             this.published = new PublishedSnapshot(restoredBase);
+            this.reported = this.published;
             this.bootstrapped = store.isBootstrapped();
         }
         this.checkpoints = checkpoints;
+        // Named like Ratis's own threads of this division, so that a thread dump and a test hook can tell the voters apart.
+        this.publications = checkpoints == null ? null : java.util.concurrent.Executors.newSingleThreadExecutor(
+                task -> Thread.ofPlatform().daemon().name(getId() + "@" + getGroupId() + "-checkpoint").unstarted(task));
         this.store = store;
         this.incarnation = incarnation;
         this.beforeLogFlush = beforeLogFlush;
@@ -133,94 +152,430 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
-     * Runs on the Ratis updater thread after every dispatched apply has finished and before the next one starts, so
-     * the store holds a contiguous applied prefix. A positive result means that the checkpoint of exactly that prefix
-     * is durably published. Any failure throws an {@link IOException}, and Ratis then logs it, records no snapshot,
-     * purges nothing and tries again after a later apply batch. A runtime exception would make the Ratis updater stop
-     * and close the server, so it is rethrown as an {@link IOException}. An I/O error of the local storage is not
-     * retried: it fails stop first (ADR 0007). Out of space is retried (ADR 0006).
-     *
-     * <p>With a backoff set ({@link #useCheckpointBackoff}), an automatic attempt that falls within the backoff after
-     * a failure returns -1 without checkpointing: Ratis then records nothing and asks again after a later apply batch.
-     * A requested checkpoint ({@link #beginRequestedCheckpoint}) always tries.
+     * Runs on the Ratis updater thread after every dispatched apply has finished and before the next one starts, and
+     * returns at once (ADR 0009 decision A). It takes the outcome of a finished background publication, may capture the
+     * applied prefix and hand it to the publication thread, and returns the index of the latest durably published base,
+     * or -1 before the first one. It never returns a captured or staged position, so durable publication still precedes
+     * purge, and it never throws: Ratis completes a pending snapshot request only on a normal return. Failures are
+     * recorded, logged and handled by the publication; an I/O error of the local storage fails stop (ADR 0007).
      */
     @Override
-    public long takeSnapshot() throws IOException {
-        return takeSnapshot(true);
-    }
-
-    /** Publishes a checkpoint of the applied prefix now, outside the backoff. See {@link #takeSnapshot()}. */
-    long publishCheckpoint() throws IOException {
-        return takeSnapshot(false);
-    }
-
-    private long takeSnapshot(boolean automatic) throws IOException {
-        // Ratis calls this on the updater thread and an install attempt may call it on its own. The lock keeps the
-        // install check, the publication and the reported base together, and orders them against an install start.
+    public long takeSnapshot() {
         synchronized (snapshotLock) {
             if (checkpoints == null || installing) {
-                return super.takeSnapshot();
-            }
-            var backoff = checkpointBackoff;
-            // Read the request mark under the lock: an install's own checkpoint may have held it for long.
-            if (automatic && requestedCheckpoints.get() == 0 && backoff != null && !backoff.ready()) {
-                return super.takeSnapshot();
+                return RaftLog.INVALID_LOG_INDEX;
             }
             try {
+                takeOutcomeLocked();
+                if (captureDueLocked()) {
+                    startLocked(false);
+                }
+            } catch (IOException | RuntimeException | Error failure) {
+                // Handled where it was met (captureFailed). Nothing reaches Ratis.
+                LOG.log(System.Logger.Level.DEBUG, "No checkpoint was started", failure);
+            }
+            var base = published;
+            reported = base;
+            synchronized (reportSignal) {
+                reportSignal.notifyAll();
+            }
+            long index = base == null ? RaftLog.INVALID_LOG_INDEX : base.getIndex();
+            long now = System.nanoTime();
+            if (index >= 0 && index == lastReturned && now - lastReturnedNanos < REPEAT_NANOS) {
+                // Ratis already has this base. While a publication is pending, its entry trigger stays true and it
+                // calls on every apply batch; -1 completes a pending request but skips its log line and purge. The
+                // base is still repeated every REPEAT_NANOS, so the purge follows followers that catch up.
+                return RaftLog.INVALID_LOG_INDEX;
+            }
+            lastReturned = index;
+            lastReturnedNanos = now;
+            return index;
+        }
+    }
+
+    /** How often an unchanged base is returned to Ratis again, so that it purges past followers that caught up. */
+    private static final long REPEAT_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+
+    /** The index takeSnapshot last returned to Ratis, and when. Under the snapshot lock. */
+    private long lastReturned = RaftLog.INVALID_LOG_INDEX;
+    private long lastReturnedNanos;
+
+    /**
+     * Publishes a checkpoint that covers the applied index now, outside the backoff, for an install attempt of this
+     * voter (ADR 0009 decision A6). Waits on the calling thread, never under a lock. Returns the published index.
+     */
+    long publishCheckpoint() throws IOException {
+        long applied = getLastAppliedTermIndex().getIndex();
+        checkpointCovering(applied, Long.MAX_VALUE, true);
+        var base = published;
+        return base == null ? RaftLog.INVALID_LOG_INDEX : base.getIndex();
+    }
+
+    /**
+     * Makes sure that a published base covers {@code applied}, capturing one outside the backoff if needed, and waits for
+     * it until {@code deadlineNanos} ({@link System#nanoTime}, or {@link Long#MAX_VALUE} for none). A pending
+     * publication of an older capture is awaited first and followed by a new capture. Fails with the failure of the
+     * publication this call started. Returns without a base before the bootstrap is applied or without checkpoints.
+     */
+    void checkpointCovering(long applied, long deadlineNanos, boolean ownInstall) throws IOException {
+        while (true) {
+            Publication publication;
+            boolean mine = false;
+            synchronized (snapshotLock) {
+                takeOutcomeLocked();
+                if (checkpoints == null) {
+                    return;
+                }
+                var base = published;
+                if (base != null && base.getIndex() >= applied) {
+                    return;
+                }
                 checkActive();
+                if (installAttempt && !ownInstall) {
+                    throw new RatisPointNode.UnavailableException("A checkpoint is being installed");
+                }
                 if (!bootstrapApplied()) {
-                    // ADR 0003 decision 8: a voter checks the cluster profile when it applies the bootstrap. A base below
-                    // the bootstrap would let a voter with unchecked switches purge, so none is published before it.
-                    return super.takeSnapshot();
+                    return;
                 }
-                var base = checkpoints.checkpoint();
-                checkActive();
-                published = new PublishedSnapshot(TermIndex.valueOf(base.term(), base.index()));
-                if (backoff != null) {
-                    backoff.succeeded();
+                publication = pending;
+                if (publication == null) {
+                    publication = startLocked(true);
+                    mine = true;
                 }
-                return base.index();
-            } catch (IOException | RuntimeException e) {
-                if (StorageErrors.isIoError(e)) {
-                    // ADR 0007: an I/O error of the local storage is not retried. Other failures, out of space
-                    // included (ADR 0006), are retried after the backoff.
-                    failStop(CHECKPOINT_STORAGE_FAILED, e);
-                } else if (StorageErrors.isDamaged(e)) {
-                    failStop(CHECKPOINT_TABLE_DAMAGED, e);
-                } else if (checkpoints.publisherFenced()) {
-                    // ADR 0008: a publication whose outcome is uncertain fences the publisher for good, so no base
-                    // and no purge would follow. The restart validates whichever pointer survived.
-                    failStop(CHECKPOINT_UNCERTAIN, e);
-                }
-                if (backoff != null) {
-                    backoff.failed();
-                }
-                throw e instanceof IOException io ? io : new IOException("Taking a checkpoint failed", e);
+            }
+            var outcome = await(publication, deadlineNanos);
+            if (mine && outcome.failure() != null) {
+                throw outcome.failure() instanceof IOException io ? io
+                        : new IOException("The checkpoint publication failed", outcome.failure());
             }
         }
     }
+
+    /** Waits until Ratis has taken the base published now, so that it may purge up to it (ADR 0009 decision A4). */
+    void awaitReported(long deadlineNanos) throws IOException {
+        var target = published;
+        if (target == null || checkpoints == null) {
+            return;
+        }
+        while (reportedIndex() < target.getIndex()) {
+            if (installing) {
+                // The reload resets Ratis to the installed base, which lies above this one; an aborted install
+                // leaves the report thread to catch up.
+                return;
+            }
+            // Outside reportSignal: takeSnapshot takes it on the updater, and must not wait behind this monitor.
+            checkActive();
+            reportRequest.run();
+            long left = deadlineNanos - System.nanoTime();
+            if (left <= 0) {
+                // Not a storage error: the caller may retry (ADR 0007 classifies a plain IOException as one).
+                throw new RatisPointNode.UnavailableException("Ratis did not take the published base "
+                        + target.getTermIndex() + " in time");
+            }
+            synchronized (reportSignal) {
+                if (reportedIndex() >= target.getIndex()) {
+                    return;
+                }
+                try {
+                    java.util.concurrent.TimeUnit.NANOSECONDS.timedWait(reportSignal,
+                            Math.min(left, java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(100)));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while waiting for Ratis to take the base", interrupted);
+                }
+            }
+        }
+    }
+
+    private long reportedIndex() {
+        var base = reported;
+        return base == null ? RaftLog.INVALID_LOG_INDEX : base.getIndex();
+    }
+
+    /**
+     * Whether Ratis has not yet taken a finished publication: one is done but not taken, or the durable base is above
+     * the reported one. The node's report thread then asks Ratis for a snapshot (ADR 0009 decision A4).
+     */
+    boolean reportLagging() {
+        if (checkpoints == null) {
+            return false;
+        }
+        var publication = pending;
+        var base = published;
+        return (publication != null && publication.done().isDone())
+                || (base != null && reportedIndex() < base.getIndex());
+    }
+
+    /** Runs when a publication finishes. The node sets it to wake its report thread; it must not block. */
+    void useReportRequest(Runnable request) {
+        this.reportRequest = java.util.Objects.requireNonNull(request, "request");
+    }
+
+    /** The number of entries since the published base that starts a checkpoint (Ratis's auto-trigger threshold). */
+    void useCheckpointTrigger(long entries) {
+        if (entries <= 0) {
+            throw new IllegalArgumentException("The checkpoint trigger must be positive");
+        }
+        this.triggerEntries = entries;
+    }
+
+    /**
+     * Deposits a one-shot checkpoint request if the backoff is ready (ADR 0009 decision A5, revised). The space sampler
+     * and the replay debt mark call this. Returns whether a request was deposited, so the caller then asks Ratis.
+     */
+    boolean requestCheckpoint() {
+        synchronized (snapshotLock) {
+            var backoff = checkpointBackoff;
+            if (checkpoints == null || (backoff != null && !backoff.ready())) {
+                return false;
+            }
+            requested.set(true);
+            return true;
+        }
+    }
+
+    /** How many background publications failed, cancellations excluded. Exported as a metric. */
+    long failedPublications() {
+        return failedPublications.get();
+    }
+
+    /** The base last returned to Ratis, or the restored or installed one. */
+    java.util.Optional<TermIndex> reportedBase() {
+        var base = reported;
+        return base == null ? java.util.Optional.empty() : java.util.Optional.of(base.getTermIndex());
+    }
+
+    /** Whether a background publication is pending: captured and not yet taken. */
+    boolean publicationPending() {
+        return pending != null;
+    }
+
+    /**
+     * Stops every capture except the install's own until {@link #endInstallAttempt}, then waits for a pending
+     * publication and takes its outcome (ADR 0009 decision A6). Holds no lock while it waits.
+     */
+    void beginInstallAttempt() throws IOException {
+        synchronized (snapshotLock) {
+            installAttempt = true;
+        }
+        awaitNoPublication(false);
+    }
+
+    void endInstallAttempt() {
+        synchronized (snapshotLock) {
+            installAttempt = false;
+        }
+    }
+
+    /** Test hook: runs at the local checkpoint cuts before the publisher's own. */
+    void onLocalCheckpointCut(LocalCheckpoints.Hook hook) {
+        checkpoints.onCut(hook);
+    }
+
+    /** Waits until no publication is pending and takes the last outcome. For tests. */
+    void awaitPublication() throws IOException {
+        awaitNoPublication(false);
+    }
+
+    /** Waits, without a lock, until no publication is pending, cancelling it first if asked. */
+    private void awaitNoPublication(boolean cancel) throws IOException {
+        while (true) {
+            Publication publication;
+            synchronized (snapshotLock) {
+                takeOutcomeLocked();
+                publication = pending;
+                if (publication == null) {
+                    return;
+                }
+            }
+            if (cancel) {
+                publication.cancelled().set(true);
+            }
+            await(publication, Long.MAX_VALUE);
+        }
+    }
+
+    private static Outcome await(Publication publication, long deadlineNanos) throws IOException {
+        try {
+            if (deadlineNanos == Long.MAX_VALUE) {
+                return publication.done().get();
+            }
+            long left = deadlineNanos - System.nanoTime();
+            return publication.done().get(Math.max(0, left), java.util.concurrent.TimeUnit.NANOSECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while waiting for a checkpoint publication", interrupted);
+        } catch (java.util.concurrent.TimeoutException late) {
+            throw new IOException("The checkpoint publication did not complete in time", late);
+        } catch (java.util.concurrent.ExecutionException impossible) {
+            throw new IllegalStateException("A publication completes only normally", impossible);
+        }
+    }
+
+    /** Whether a capture should start now. Callers hold the snapshot lock. */
+    private boolean captureDueLocked() throws IOException {
+        if (pending != null || installAttempt || !bootstrapApplied()) {
+            return false;
+        }
+        synchronized (this) {
+            if (closing || failure != null) {
+                return false;
+            }
+        }
+        var base = published;
+        long baseIndex = base == null ? 0 : base.getIndex();
+        long applied = getLastAppliedTermIndex().getIndex();
+        if (applied <= baseIndex) {
+            // An idle log never captures again, and a publication never meets an equal position. A request deposited
+            // meanwhile has no reason left: the base already covers what was applied.
+            requested.set(false);
+            return false;
+        }
+        var backoff = checkpointBackoff;
+        if (backoff != null && !backoff.ready()) {
+            return false;
+        }
+        return requested.getAndSet(false) || applied - baseIndex >= triggerEntries;
+    }
+
+    /**
+     * Captures the applied prefix on the calling thread and hands it to the publication thread. The store monitor makes
+     * the capture atomic with application. Callers hold the snapshot lock.
+     */
+    private Publication startLocked(boolean forced) throws IOException {
+        var generation = store.generation();
+        CheckpointStage.Captured captured;
+        try {
+            captured = checkpoints.capture();
+        } catch (IOException | RuntimeException | Error failure) {
+            captureFailed(failure, forced);
+            throw failure;
+        }
+        var publication = new Publication(captured, generation, forced, new java.util.concurrent.atomic.AtomicBoolean(),
+                new CompletableFuture<>());
+        try {
+            publications.execute(() -> publish(publication));
+        } catch (java.util.concurrent.RejectedExecutionException closingDown) {
+            try {
+                CheckpointStage.deleteTree(captured.directory());
+            } catch (IOException cleanup) {
+                closingDown.addSuppressed(cleanup);
+            }
+            throw new StorageErrors.Inactive("The checkpoint publication thread has stopped", closingDown);
+        }
+        pending = publication;
+        return publication;
+    }
+
+    private void captureFailed(Throwable failure, boolean forced) {
+        LOG.log(System.Logger.Level.WARNING, "Capturing a checkpoint failed", failure);
+        failedPublications.incrementAndGet();
+        if (StorageErrors.isIoError(failure)) {
+            // ADR 0007: not retried. The lock order allows the monitor here.
+            failStop(CHECKPOINT_STORAGE_FAILED, failure);
+        } else if (failure instanceof Error) {
+            failStop(CHECKPOINT_UNRECOVERABLE, failure);
+        } else if (!forced && checkpointBackoff != null) {
+            // Out of space included (ADR 0006): retried after the backoff.
+            checkpointBackoff.failed();
+        }
+    }
+
+    /**
+     * Runs on the publication thread: hashes, seals and publishes a captured stage (ADR 0009 decisions A2 and B). It
+     * takes no snapshot lock, no state machine or store monitor and no Ratis lock. A failure that ends the node fails
+     * stop from a new thread.
+     */
+    private void publish(Publication publication) {
+        Outcome outcome = null;
+        try {
+            outcome = new Outcome(checkpoints.publishCaptured(publication.captured(), publication.cancelled()::get),
+                    null);
+        } catch (IOException | RuntimeException | Error failure) {
+            outcome = new Outcome(null, failure);
+            boolean cancelled = publication.cancelled().get() && failure instanceof CheckpointStage.Cancelled;
+            if (!cancelled) {
+                LOG.log(System.Logger.Level.WARNING, "Publishing a checkpoint failed", failure);
+                failedPublications.incrementAndGet();
+                if (StorageErrors.isIoError(failure)) {
+                    failStopLater(CHECKPOINT_STORAGE_FAILED, failure);
+                } else if (StorageErrors.isDamaged(failure)) {
+                    // ADR 0009 decision B4: damage to the local store (ADR 0008 class A).
+                    failStopLater(CHECKPOINT_TABLE_DAMAGED, failure);
+                } else if (checkpoints.publisherFenced()) {
+                    // ADR 0008: an uncertain publication fences the publisher for good.
+                    failStopLater(CHECKPOINT_UNCERTAIN, failure);
+                } else if (failure instanceof Error) {
+                    failStopLater(CHECKPOINT_UNRECOVERABLE, failure);
+                }
+            }
+        } finally {
+            // Completed on every path, so that no waiter on {@code done} is left behind by a failure while failing stop.
+            publication.done().complete(outcome != null ? outcome
+                    : new Outcome(null, new IllegalStateException("The checkpoint publication ended abnormally")));
+            reportRequest.run();
+        }
+    }
+
+    /**
+     * Takes a finished publication's outcome (ADR 0009 decision A4). A success raises the published base only if it
+     * belongs to the current store generation and lies above the current base, so the base never moves back. Callers
+     * hold the snapshot lock.
+     */
+    private void takeOutcomeLocked() {
+        var publication = pending;
+        if (publication == null || !publication.done().isDone()) {
+            return;
+        }
+        pending = null;
+        var outcome = publication.done().join();
+        var backoff = checkpointBackoff;
+        if (outcome.base() != null) {
+            var position = TermIndex.valueOf(outcome.base().term(), outcome.base().index());
+            boolean adopted;
+            synchronized (this) {
+                var base = published;
+                adopted = publication.generation().equals(store.generation());
+                if (adopted && (base == null || position.getIndex() > base.getIndex())) {
+                    published = new PublishedSnapshot(position);
+                }
+            }
+            // An outcome of a replaced store generation says nothing about this one.
+            if (adopted && backoff != null) {
+                backoff.succeeded();
+            }
+        } else if (!publication.cancelled().get() && !publication.forced() && backoff != null) {
+            // As for a capture (captureFailed), a forced attempt does not move the automatic backoff.
+            backoff.failed();
+        }
+    }
+
+    /** Raises the cancel flag of a pending publication. Never waits and takes no lock: Ratis may hold its own. */
+    private void cancelPublication() {
+        var publication = pending;
+        if (publication != null) {
+            publication.cancelled().set(true);
+        }
+    }
+
+    private record Publication(CheckpointStage.Captured captured, com.google.protobuf.ByteString generation,
+            boolean forced, java.util.concurrent.atomic.AtomicBoolean cancelled, CompletableFuture<Outcome> done) {}
+
+    private record Outcome(CheckpointPublisher.Published base, Throwable failure) {}
 
     /** Spaces out automatic checkpoint attempts after failures, so a persistent failure does not repeat per batch. */
     void useCheckpointBackoff(CheckpointBackoff backoff) {
         this.checkpointBackoff = java.util.Objects.requireNonNull(backoff, "backoff");
     }
 
-    /** Marks a requested checkpoint as pending, so the next Ratis attempt ignores the backoff. */
-    void beginRequestedCheckpoint() {
-        requestedCheckpoints.incrementAndGet();
-    }
-
-    void endRequestedCheckpoint() {
-        requestedCheckpoints.decrementAndGet();
-    }
-
     /**
-     * Reports the base this store was restored from at start and any base published since. Ratis replays from the
-     * entry after the reported index, so a base is reported only together with a store that already holds it.
+     * Reports the base last returned to Ratis, which is the base this store was restored or installed from at first.
+     * Ratis replays from the entry after it and compares it with the applied index before it asks for a snapshot, so it
+     * is kept apart from the durable base (ADR 0009 decision A4, revised).
      */
     @Override
     public SnapshotInfo getLatestSnapshot() {
-        return published;
+        return reported;
     }
 
     /** Fails when the machine is closing or fenced. Safe to call from any thread. */
@@ -571,9 +926,19 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * running, and later ones fail. Rejects an offer that is not ahead of the applied prefix, so nothing rolls back.
      */
     void beginInstall(TermIndex offered) throws IOException {
-        synchronized (snapshotLock) {
-            synchronized (this) {
-                beginInstallLocked(offered);
+        // ADR 0009 decision A6: cancel and wait for a pending publication without holding a lock. The install attempt
+        // flag keeps a new capture from starting meanwhile.
+        while (true) {
+            awaitNoPublication(true);
+            synchronized (snapshotLock) {
+                takeOutcomeLocked();
+                if (pending != null) {
+                    continue;
+                }
+                synchronized (this) {
+                    beginInstallLocked(offered);
+                }
+                return;
             }
         }
     }
@@ -603,9 +968,17 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * published: the node fences and Ratis reloads it from that base, replaying the retained log after it.
      */
     void adoptPublished(TermIndex base) throws IOException {
-        synchronized (snapshotLock) {
-            synchronized (this) {
-                adoptPublishedLocked(base);
+        while (true) {
+            awaitNoPublication(true);
+            synchronized (snapshotLock) {
+                takeOutcomeLocked();
+                if (pending != null) {
+                    continue;
+                }
+                synchronized (this) {
+                    adoptPublishedLocked(base);
+                }
+                return;
             }
         }
     }
@@ -721,6 +1094,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * it.
      */
     synchronized void failStop(String reason, Throwable cause) {
+        cancelPublication();
         var fenced = fence(reason, cause);
         stopped = true;
         installing = true;
@@ -784,6 +1158,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     @Override
     public synchronized void pause() {
+        // ADR 0009 decision A6: Ratis calls this under its server monitor, so it only raises the cancel flag.
+        cancelPublication();
         var observer = installObserver;
         if (observer != null) {
             observer.paused();
@@ -856,6 +1232,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 // The base is published on disk already. Expose it before the applied position moves, so a reader that
                 // sees the follower applied up to the base also sees the base (publishedBase reads without this lock).
                 published = new PublishedSnapshot(base);
+                // Ratis reads the reported base right after this returns and resets its snapshot index to it.
+                reported = published;
                 setLastAppliedTermIndex(base);
                 getLifeCycle().startAndTransition(() -> {});
                 var old = store;
@@ -1003,6 +1381,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             closedByRatis();
             beginClose();
         }
+        stopPublications();
         RocksPointStore ended;
         do {
             ended = store;
@@ -1013,6 +1392,34 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
 
+
+    /**
+     * Cancels a pending publication and waits for the publication thread to end, outside every lock (ADR 0009 decision
+     * A6). Ratis calls {@link #close()} after its server has stopped. The store and the publisher close only after this,
+     * so the publication never meets a closed store and its pin never closes after the publisher.
+     */
+    private void stopPublications() {
+        if (publications == null) {
+            return;
+        }
+        cancelPublication();
+        publications.shutdown();
+        boolean interrupted = false;
+        while (true) {
+            try {
+                if (publications.awaitTermination(1, java.util.concurrent.TimeUnit.MINUTES)) {
+                    break;
+                }
+                LOG.log(System.Logger.Level.WARNING, "Still waiting for a checkpoint publication to end");
+            } catch (InterruptedException e) {
+                // Ratis waits for this thread without interrupting it; keep waiting and restore the flag after.
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
 
     private void endViews(RocksPointStore generation) {
         var registry = scans;

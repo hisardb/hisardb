@@ -115,6 +115,75 @@ class PointCheckpointCrashIT {
         }
     }
 
+    /** Every cut of a background publication: the two local ones before the publisher's, then the publisher's own. */
+    static Stream<String> backgroundCuts() {
+        return Stream.concat(Stream.of(LocalCheckpoints.Cut.values()).map(Enum::name),
+                Stream.of(CheckpointPublisher.Cut.values()).map(Enum::name));
+    }
+
+    /**
+     * ADR 0009 acceptance test 3, required by the maintainer: a voter killed at every cut of a background publication
+     * while apply keeps running and writes keep arriving restarts from the old or the new base with a contiguous log
+     * after it. While the publication is held, the victim applies the new writes and Ratis purges nothing past the
+     * first base.
+     */
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("backgroundCuts")
+    @Timeout(300)
+    void aVoterKilledAtABackgroundPublicationCutWhileWritesContinueRestartsFromADurableBase(String cut)
+            throws Exception {
+        boolean local = Stream.of(LocalCheckpoints.Cut.values()).anyMatch(c -> c.name().equals(cut));
+        try (var cluster = new Processes(directory, disks(directory, VICTIM + 1))) {
+            cluster.startVoters(new PointVoterProcess.Options(null, true));
+            write(cluster, awaitLeader(cluster, -1), 60);
+            awaitCaughtUp(cluster, -1);
+            var victim = cluster.voter(VICTIM);
+            victim.requestCheckpoint();
+            long first = checkpointIndex(victim.awaitCheckpointResult());
+            await(() -> lowestSegmentStart(cluster.voterPath(VICTIM)) > 0, "the first base purges the prefix");
+            write(cluster, awaitLeader(cluster, -1), 30);
+            awaitCaughtUp(cluster, -1);
+            long appliedBefore = victim.sampleProgress().applied();
+
+            if (local) {
+                victim.armLocalCut(LocalCheckpoints.Cut.valueOf(cut));
+            } else {
+                victim.armPublisherCut(CheckpointPublisher.Cut.valueOf(cut));
+            }
+            victim.requestCheckpoint();
+            assertEquals(cut, victim.awaitCutName());
+            long appliedAtCut = victim.sampleProgress().applied();
+            // Apply is off the publication: the victim keeps applying new writes while its publication is held.
+            write(cluster, awaitLeader(cluster, -1), 40);
+            awaitCaughtUp(cluster, -1);
+            assertTrue(victim.sampleProgress().applied() > appliedAtCut, "the victim applies during the publication");
+            assertTrue(lowestSegmentStart(cluster.voterPath(VICTIM)) <= first + 1,
+                    "the purge boundary stays at the first base while the publication is held at " + cut);
+            victim.kill();
+            cluster.disks.afterKill(VICTIM);
+
+            long expectedBase;
+            var pointer = pointerOf(cluster, VICTIM);
+            assertTrue(pointer.isPresent(), "the pointer survives a kill at " + cut);
+            boolean switched = !local && CheckpointPublisher.Cut.valueOf(cut).ordinal()
+                    >= CheckpointPublisher.Cut.POINTER_SWITCHED.ordinal();
+            boolean renameLost = switched && cut.equals(CheckpointPublisher.Cut.POINTER_SWITCHED.name())
+                    && cluster.disks.cutsPower() && pointer.get().index() == first;
+            if (switched && !renameLost) {
+                expectedBase = pointer.get().index();
+                assertTrue(expectedBase >= appliedBefore && expectedBase <= appliedAtCut,
+                        "the switched pointer names the checkpoint that was in flight: " + expectedBase);
+                assertTrue(expectedBase > first);
+            } else {
+                expectedBase = first;
+                assertEquals(first, pointer.get().index(), "an unswitched pointer still names the first base");
+            }
+            recoverAndConverge(cluster, expectedBase);
+            System.out.printf("Verified %s at background cut %s: first base %d, in-flight base %d, restarted from %d%n",
+                    cluster.disks.cutsPower() ? "power loss" : "kill", cut, first, appliedAtCut, expectedBase);
+        }
+    }
+
     @RepeatedTest(3)
     @Timeout(300)
     void aVoterKilledWhileTheLogPrefixIsPurgedRestartsFromItsBase() throws Exception {

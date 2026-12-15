@@ -245,6 +245,16 @@ final class PointVoterProcess implements AutoCloseable {
         Files.writeString(control.resolve("publisher-armed"), "");
     }
 
+    /** Arms a hold at a local cut in a child started without a fixed publisher cut. */
+    void armLocalCut(LocalCheckpoints.Cut cut) throws IOException {
+        Files.writeString(control.resolve("publisher-armed"), cut.name());
+    }
+
+    /** Waits until the child holds a checkpoint at the cut it was armed with, and returns that cut's name. */
+    String awaitCutName() throws IOException, InterruptedException {
+        return awaitFile("publisher-cut", INSTALL_TIMEOUT);
+    }
+
     /** Arms a hold at {@code cut} in a child started without a fixed publisher cut. */
     void armPublisherCut(CheckpointPublisher.Cut cut) throws IOException {
         Files.writeString(control.resolve("publisher-armed"), cut.name());
@@ -441,6 +451,9 @@ final class PointVoterProcess implements AutoCloseable {
                 // studies the levels sets its own sizes below.
                 properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, TEST_VOLUME_RESERVE_BYTES);
                 properties.setLong(RatisPointNode.STORAGE_HEADROOM_KEY, TEST_VOLUME_RESERVE_BYTES);
+                // Nor the replay debt bound of ADR 0009 decision C4, which needs a reserve of at least 280 MiB plus 2.5
+                // times D_max with the default Ratis limits. A test of the bound sets its own sizes below.
+                properties.setBoolean(RatisPointNode.REPLAY_DEBT_ADMISSION_KEY, false);
                 if (!args[11].equals("-")) {
                     for (String entry : args[11].split(",")) {
                         int split = entry.indexOf('=');
@@ -459,6 +472,8 @@ final class PointVoterProcess implements AutoCloseable {
                     : RatisPointNode.start(directory, id, group, incarnation, gate::beforeLogFlush,
                             gate::beforeWrite, allowed, tuning, publication::at)) {
                 gate.node = node;
+                // ADR 0009 acceptance test 3: the cuts of a local checkpoint before the publisher's own.
+                node.onLocalCheckpointCut(local -> publication.atName(local.name()));
                 if (installing) {
                     node.onInstallStep(step -> {
                         Path armed = control.resolve("install-step");
@@ -629,16 +644,21 @@ final class PointVoterProcess implements AutoCloseable {
         }
 
         void at(CheckpointPublisher.Cut reached) throws IOException {
+            atName(reached.name());
+        }
+
+        /** Holds at a publisher cut or at a local cut ({@link LocalCheckpoints.Cut}), named as armed. */
+        void atName(String reached) throws IOException {
             Path armed = control.resolve("publisher-armed");
             if (!Files.exists(armed)) {
                 return;
             }
             String named = Files.readString(armed);
-            var wanted = cut != null ? cut : named.isEmpty() ? null : CheckpointPublisher.Cut.valueOf(named);
-            if (wanted != reached) {
+            String wanted = cut != null ? cut.name() : named.isEmpty() ? null : named;
+            if (!reached.equals(wanted)) {
                 return;
             }
-            publish(control, "publisher-cut", reached.name());
+            publish(control, "publisher-cut", reached);
             try {
                 if (!released.await(CHILD_WATCHDOG.toNanos(), TimeUnit.NANOSECONDS)) {
                     throw new IOException("Publication cut watchdog expired");

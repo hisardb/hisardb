@@ -192,6 +192,8 @@ class PointStorageSpaceIT {
         return properties -> {
             properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, reserve);
             properties.setLong(RatisPointNode.STORAGE_HEADROOM_KEY, headroom);
+            // Reserves this small cannot hold the replay debt bound (ADR 0009 decision C4); this test studies the levels.
+            properties.setBoolean(RatisPointNode.REPLAY_DEBT_ADMISSION_KEY, false);
         };
     }
 

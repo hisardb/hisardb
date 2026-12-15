@@ -271,6 +271,12 @@ final class CheckpointPublisher implements AutoCloseable {
         return java.util.Optional.ofNullable(current);
     }
 
+    /** Pins the published base if there is one, in one step. */
+    synchronized Pin pinIfPublished() throws IOException {
+        ensureUsable();
+        return current == null ? null : pin();
+    }
+
     synchronized Pin pin() throws IOException {
         ensureUsable();
         if (current == null) {
@@ -475,7 +481,9 @@ final class CheckpointPublisher implements AutoCloseable {
      * an I/O error of the local storage: it fences this publisher and goes to {@link #onStorageIoError} (ADR 0007).
      */
     synchronized void pruneSuperseded() {
-        if (current == null) {
+        // ADR 0009 decision A6: a pin may close after its owner closed, and the directory lock may then belong to a
+        // successor owner. A closed owner deletes nothing.
+        if (closed || current == null) {
             return;
         }
         try (var entries = Files.newDirectoryStream(images)) {

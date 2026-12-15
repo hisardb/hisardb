@@ -112,8 +112,27 @@ final class LocalCheckpoints implements AutoCloseable {
      * as the Ratis updater thread does while it runs a snapshot.
      */
     CheckpointPublisher.Published checkpoint() throws IOException {
-        var ticket = publisher.begin();
-        return seal(ticket, capture(), () -> false);
+        return publishCaptured(capture(), () -> false);
+    }
+
+    /**
+     * Takes a ticket and publishes a captured stage. The publication thread calls this, so that the caller of the
+     * capture never waits for the publisher monitor (ADR 0009 decision A3). The stage is removed on any failure.
+     */
+    CheckpointPublisher.Published publishCaptured(CheckpointStage.Captured captured,
+            java.util.function.BooleanSupplier cancelled) throws IOException {
+        CheckpointPublisher.Ticket ticket;
+        try {
+            ticket = publisher.begin();
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                CheckpointStage.deleteTree(captured.directory());
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+        return seal(ticket, captured, cancelled);
     }
 
     /** Creates the RocksDB checkpoint of the applied prefix in a new stage. Application waits only for this call. */
@@ -129,10 +148,20 @@ final class LocalCheckpoints implements AutoCloseable {
      */
     CheckpointPublisher.Published seal(CheckpointPublisher.Ticket ticket, CheckpointStage.Captured captured,
             java.util.function.BooleanSupplier cancelled) throws IOException {
-        try (var pin = publisher.current().isPresent() ? publisher.pin() : null) {
+        var hook = cutHook;
+        var observer = readObserver;
+        var first = new java.util.concurrent.atomic.AtomicBoolean(true);
+        CheckpointStage.ReadObserver reads = name -> {
+            if (first.getAndSet(false)) {
+                hook.at(Cut.HASHING);
+            }
+            observer.reading(name);
+        };
+        try (var pin = publisher.pinIfPublished()) {
+            hook.at(Cut.CAPTURED);
             var reference = pin == null ? null : pin.published();
             var sealed = CheckpointStage.seal(captured, publisher.stagingDirectory(), identity, publisher.maxBytes(),
-                    reference, cancelled, readObserver);
+                    reference, cancelled, reads);
             lastSealed = sealed;
             if (cancelled.getAsBoolean()) {
                 throw new CheckpointStage.Cancelled();
@@ -146,6 +175,28 @@ final class LocalCheckpoints implements AutoCloseable {
             }
             throw failure;
         }
+    }
+
+    /**
+     * Points of a local checkpoint before the publisher's own cuts (ADR 0009 acceptance test 3): the stage is captured
+     * and its publication thread has taken it, or the first file is being hashed.
+     */
+    enum Cut { CAPTURED, HASHING }
+
+    @FunctionalInterface
+    interface Hook {
+        void at(Cut cut) throws IOException;
+    }
+
+    private volatile Hook cutHook = cut -> {};
+
+    /**
+     * Test hook: runs at the local cuts of every later checkpoint, on the publication thread. A plain {@link IOException}
+     * from it counts as a storage I/O error and fails the node stop; throw {@link StorageErrors.CheckFailed} for a
+     * failure the node retries.
+     */
+    void onCut(Hook hook) {
+        this.cutHook = java.util.Objects.requireNonNull(hook, "hook");
     }
 
     private volatile CheckpointStage.ReadObserver readObserver = CheckpointStage.ReadObserver.NONE;

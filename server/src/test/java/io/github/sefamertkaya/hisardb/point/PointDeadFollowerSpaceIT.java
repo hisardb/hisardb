@@ -193,6 +193,8 @@ class PointDeadFollowerSpaceIT {
             RaftServerConfigKeys.Snapshot.setAutoTriggerThreshold(properties, TRIGGER_THRESHOLD);
             properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, RESERVE);
             properties.setLong(RatisPointNode.STORAGE_HEADROOM_KEY, HEADROOM);
+            // A 128 KiB reserve cannot hold the replay debt bound (ADR 0009 decision C4).
+            properties.setBoolean(RatisPointNode.REPLAY_DEBT_ADMISSION_KEY, false);
             properties.setLong(RatisPointNode.STORAGE_SAMPLE_KEY, 100);
             properties.setLong(RatisPointNode.STORAGE_CHECKPOINT_SPACING_KEY, 200);
             profile.accept(properties);

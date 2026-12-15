@@ -35,6 +35,8 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
+    private static final System.Logger LOG = System.getLogger(PointRpcService.class.getName());
+
     static final Metadata.Key<String> REJECTION_REASON =
             Metadata.Key.of("hisardb-reason", Metadata.ASCII_STRING_MARSHALLER);
 
@@ -42,6 +44,8 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     static final String SCAN_RESTART_REQUIRED = "SCAN_RESTART_REQUIRED";
     static final String SCAN_CAPACITY_EXHAUSTED = "SCAN_CAPACITY_EXHAUSTED";
     static final String STORAGE_SPACE_LOW = "STORAGE_SPACE_LOW";
+    /** ADR 0009 decision C2: the leader's replay debt is at its bound; nothing was proposed. */
+    static final String CHECKPOINT_BACKLOG = "CHECKPOINT_BACKLOG";
     static final String SCAN_PAGE_CAPACITY_EXHAUSTED = "SCAN_PAGE_CAPACITY_EXHAUSTED";
 
     private final RatisPointNode node;
@@ -384,11 +388,18 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         return switch (failure) {
             case StorageSpace.SpaceLow ignored -> reason(Status.RESOURCE_EXHAUSTED
                     .withDescription("Storage space is low on the leader; nothing was proposed"), STORAGE_SPACE_LOW);
+            case ReplayDebt.Backlog ignored -> reason(Status.RESOURCE_EXHAUSTED.withDescription(
+                    "The leader's replay debt is at its bound until a checkpoint publishes; nothing was proposed"),
+                    CHECKPOINT_BACKLOG);
             case RatisPointNode.UnavailableException ignored -> Status.UNAVAILABLE
                     .withDescription("Point group cannot serve this request").asRuntimeException();
             case TimeoutException ignored -> Status.DEADLINE_EXCEEDED
                     .withDescription("Point consensus timed out").asRuntimeException();
-            default -> Status.INTERNAL.withDescription("Point request failed").asRuntimeException();
+            default -> {
+                // Unexpected: the client sees only INTERNAL, so the cause is kept here.
+                LOG.log(System.Logger.Level.WARNING, "A point request failed unexpectedly", failure);
+                yield Status.INTERNAL.withDescription("Point request failed").asRuntimeException();
+            }
         };
     }
 

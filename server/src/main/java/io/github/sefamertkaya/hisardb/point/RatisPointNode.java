@@ -180,6 +180,7 @@ final class RatisPointNode implements AutoCloseable {
         // Before anything is written, so that a refused new voter leaves nothing behind.
         StorageSpace.requireVolume(directory, storageReserve(raftProperties), storageHeadroom(raftProperties),
                 !recovering);
+        var debtLimits = replayDebtLimits(raftProperties);
         VoterGenesis owner = recovering ? VoterGenesis.open(directory, localId, group, incarnation)
                 : VoterGenesis.create(directory, localId, group, incarnation);
         RaftServer started = null;
@@ -263,6 +264,7 @@ final class RatisPointNode implements AutoCloseable {
             publisher.onStorageIoError(error -> machine.failStopLater(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED,
                     error));
             machine.useCheckpointBackoff(checkpointBackoff(raftProperties));
+            machine.useCheckpointTrigger(RaftServerConfigKeys.Snapshot.autoTriggerThreshold(raftProperties));
             long submissionTimeout = submissionTimeout(raftProperties);
             scans = new ScanRegistry(System::nanoTime, ScanRegistry.MAX_PINS, scanLease(raftProperties),
                     scanTerminalHold(raftProperties));
@@ -308,6 +310,13 @@ final class RatisPointNode implements AutoCloseable {
             scans.startSweeper();
             var node = new RatisPointNode(started, group.getGroupId(), incarnation, machine, owner, scans);
             node.storage = storage;
+            if (debtLimits != null) {
+                var division = started.getDivision(group.getGroupId());
+                node.replayDebt = new ReplayDebt(() -> division.getRaftStorage().getStorageDir().getCurrentDir().toPath(),
+                        () -> machine.publishedBase().map(TermIndex::getIndex).orElse(-1L), System::nanoTime,
+                        debtLimits);
+            }
+            machine.useReportRequest(() -> java.util.concurrent.locks.LockSupport.unpark(node.reporter));
             var registry = scans;
             storage.useActions(new StorageSpace.Actions() {
                 @Override
@@ -330,6 +339,8 @@ final class RatisPointNode implements AutoCloseable {
             node.scanRpc = raftProperties.getBoolean(SCAN_RPC_KEY, true);
             node.scanPageLimit = scanPageLimit(raftProperties);
             node.submissionTimeoutMillis = submissionTimeout;
+            // After everything that can fail: the catch below does not stop this thread.
+            node.reporter.start();
             // Last: a start that fails before this point throws, and the close of its division is not a fail stop.
             machine.startedRunning();
             return node;
@@ -382,20 +393,20 @@ final class RatisPointNode implements AutoCloseable {
 
     private CheckpointTransferService transferService;
     private volatile StorageSpace storage;
+    private volatile ReplayDebt replayDebt;
 
     /** The free-space level of this voter (ADR 0006). Package-private for tests, which may replace its probe. */
     StorageSpace storage() {
         return storage;
     }
 
-    /** Asks Ratis for a checkpoint without waiting, so that it can purge the log. Called when space is low. */
+    /**
+     * Asks for a checkpoint without waiting, so that Ratis can purge the log. Called when space is low and by the replay
+     * debt mark. A one-shot request is deposited only while the backoff is ready (ADR 0009 decision A5, revised).
+     */
     void requestCheckpointQuietly() {
-        var request = SnapshotManagementRequest.newCreate(clientId, server.getId(), groupId, CallId.getAndIncrement(),
-                TimeUnit.MINUTES.toMillis(5), 1);
-        try {
-            server.snapshotManagementAsync(request);
-        } catch (RuntimeException ignored) {
-            // Asked again at a later sample.
+        if (stateMachine.requestCheckpoint()) {
+            sendSnapshotRequest();
         }
     }
 
@@ -422,6 +433,21 @@ final class RatisPointNode implements AutoCloseable {
     /** How many times Ratis has reloaded this node's state machine from an installed base. */
     long reloadsStarted() {
         return stateMachine.reloadsStarted();
+    }
+
+    /** Test hook: runs at the local checkpoint cuts (captured, hashing) of this voter. */
+    void onLocalCheckpointCut(LocalCheckpoints.Hook hook) {
+        stateMachine.onLocalCheckpointCut(hook);
+    }
+
+    /** The base Ratis last took from the state machine (ADR 0009 decision A4). */
+    Optional<TermIndex> reportedBase() {
+        return stateMachine.reportedBase();
+    }
+
+    /** The first index the Raft log still holds: it rises when Ratis purges. */
+    long logStartIndex() throws IOException {
+        return server.getDivision(groupId).getRaftLog().getStartIndex();
     }
 
     /** The newest base this process published or restored, including one installed from the leader. */
@@ -466,47 +492,102 @@ final class RatisPointNode implements AutoCloseable {
     }
 
     /**
-     * Asks Ratis to take a snapshot of the applied prefix and returns the base this process has published. Ratis
-     * replies with success before it validates the result, and also when the gap since the last snapshot is zero, so
-     * the reply is no proof of publication. A fenced or closed state machine fails the call. Callers compare the
-     * returned position with what they need.
+     * Publishes a checkpoint that covers the applied prefix, waits until Ratis has taken it, and returns the base this
+     * process has published (ADR 0009 decisions A4 and A6). The capture runs on this thread and the publication in the
+     * background; this thread waits for both, never under a lock. A capture or publication that this call started and
+     * that failed fails the call, as does a fenced or closed state machine. Without an applied bootstrap the base may
+     * stay empty, so callers compare the returned position with what they need.
      */
     Optional<TermIndex> takeCheckpoint(long timeoutSeconds) throws IOException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
         long applied = stateMachine.getLastAppliedTermIndex().getIndex();
-        // A requested checkpoint tries even within the backoff that spaces out automatic attempts after a failure.
-        stateMachine.beginRequestedCheckpoint();
-        try {
-            requestSnapshot(timeoutSeconds);
-            var base = stateMachine.publishedBase();
-            if (base.isEmpty() || base.get().getIndex() < applied) {
-                // Ratis completes a request with whatever attempt ends next. One that had already started as an
-                // automatic attempt may have been skipped by the backoff or may predate the request. Every attempt
-                // that starts after the first reply sees the request mark, so a second request does try.
-                requestSnapshot(timeoutSeconds);
-            }
-        } finally {
-            stateMachine.endRequestedCheckpoint();
+        stateMachine.checkpointCovering(applied, deadline, false);
+        stateMachine.awaitReported(deadline);
+        var base = stateMachine.publishedBase();
+        if (base.isPresent() && base.get().getIndex() >= applied) {
+            // Durable and covering the request: an install or a fail stop that began since does not undo it.
+            return base;
         }
-        // Ratis also replies with success when it found nothing to snapshot, which includes a fenced state machine.
         stateMachine.checkActive();
-        return stateMachine.publishedBase();
+        return base;
     }
 
-    private void requestSnapshot(long timeoutSeconds) throws IOException {
+    /**
+     * Sends Ratis a snapshot request without waiting for it, so that it calls {@code takeSnapshot} on its updater even
+     * when the log is idle. The reply proves nothing: Ratis also answers from its gap check and its request timeout.
+     */
+    private void sendSnapshotRequest() {
         var request = SnapshotManagementRequest.newCreate(clientId, server.getId(), groupId, CallId.getAndIncrement(),
-                TimeUnit.SECONDS.toMillis(timeoutSeconds), 1);
+                TimeUnit.SECONDS.toMillis(30), 1);
         try {
-            var reply = server.snapshotManagementAsync(request).get(timeoutSeconds, TimeUnit.SECONDS);
-            if (!reply.isSuccess()) {
-                throw new IOException("Ratis refused the snapshot request", reply.getException());
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Interrupted while taking a snapshot", e);
-        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
-            throw new IOException("The snapshot request did not complete", e);
+            server.snapshotManagementAsync(request);
+        } catch (RuntimeException ignored) {
+            // Sent again by the report thread or at a later sample.
         }
     }
+
+    /**
+     * ADR 0009 decision A4: while a finished publication has not reached Ratis, asks again with growing spacing. Ratis
+     * skips a request while the applied index minus the reported base is below its gap, so the request is repeated
+     * until the reported base catches up. It holds no lock while sending.
+     */
+    private void reportLoop() {
+        long spacing = REPORT_SPACING_MIN_NANOS;
+        while (reporting) {
+            checkDebtMark();
+            if (stateMachine.reportLagging()) {
+                sendSnapshotRequest();
+                java.util.concurrent.locks.LockSupport.parkNanos(spacing);
+                spacing = Math.min(spacing * 2, REPORT_SPACING_MAX_NANOS);
+            } else {
+                spacing = REPORT_SPACING_MIN_NANOS;
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.SECONDS.toNanos(1));
+            }
+        }
+    }
+
+    /**
+     * ADR 0009 decision C3: refreshes the debt sample on any role and, while the debt is at or above the request mark
+     * and the applied prefix is ahead of the base, asks for a checkpoint. The request is deposited only while the backoff
+     * is ready, so a failing publication is retried at the backoff's pace, for as long as the mark holds.
+     */
+    private void checkDebtMark() {
+        var debt = replayDebt;
+        if (debt == null) {
+            return;
+        }
+        try {
+            long estimate = debt.refresh(currentTerm());
+            long base = stateMachine.publishedBase().map(TermIndex::getIndex).orElse(-1L);
+            if (estimate >= debt.limits().markBytes() && !stateMachine.publicationPending()
+                    && stateMachine.getLastAppliedTermIndex().getIndex() > base) {
+                requestCheckpointQuietly();
+            }
+        } catch (IOException unavailable) {
+            failStopOnSampling(unavailable);
+        } catch (RuntimeException unavailable) {
+            // Sampled again on the next round.
+        }
+    }
+
+    /** ADR 0007: an I/O error reading the Raft log directory is not retried. Anything else is sampled again. */
+    private void failStopOnSampling(IOException failure) {
+        if (StorageErrors.isIoError(failure)) {
+            stateMachine.failStopLater(RatisPointStateMachine.DEBT_SAMPLE_FAILED, failure);
+        }
+    }
+
+    /** The voter's last replay debt estimate in bytes (ADR 0009 decision C5's metric), or -1 when it is off. */
+    long replayDebt() {
+        var debt = replayDebt;
+        return debt == null ? -1 : debt.estimate();
+    }
+
+    private static final long REPORT_SPACING_MIN_NANOS = TimeUnit.MILLISECONDS.toNanos(20);
+    private static final long REPORT_SPACING_MAX_NANOS = TimeUnit.SECONDS.toNanos(2);
+    private volatile boolean reporting = true;
+    private final Thread reporter = Thread.ofPlatform().daemon().name("hisardb-checkpoint-report")
+            .unstarted(this::reportLoop);
 
     Optional<PointCommand> commandAt(long index) throws IOException {
         var entry = server.getDivision(groupId).getRaftLog().get(index);
@@ -717,26 +798,71 @@ final class RatisPointNode implements AutoCloseable {
     CompletableFuture<PointResult> submit(PointCommand command) {
         try {
             var space = storage;
-            if (space != null && leadsQuietly()) {
+            var debt = replayDebt;
+            boolean leads = (space != null || debt != null) && leadsQuietly();
+            if (space != null && leads) {
                 // ADR 0006 decision 4: rejected before anything is proposed, so the attempt has no effect.
                 // Not atomic with the proposal: a node that becomes the leader in between proposes unchecked.
+                // Checked first, so that a leader both low on space and at its debt bound reports STORAGE_SPACE_LOW.
                 space.requireAdmits(command);
             }
             stateMachine.checkAdmission(command);
+            var encoded = PointCommandCodec.encode(command);
+            boolean reserved = false;
+            if (debt != null && leads) {
+                // ADR 0009 decision C2: the same leader-only, before-proposing rule as the space levels. The first
+                // admission of a term samples the log on this thread.
+                try {
+                    debt.admit(currentTerm(), command instanceof PointCommand.Put, encoded.size());
+                } catch (IOException sampling) {
+                    failStopOnSampling(sampling);
+                    throw sampling;
+                }
+                reserved = true;
+            }
             var request = RaftClientRequest.newBuilder()
                     .setClientId(clientId)
                     .setServerId(server.getId())
                     .setGroupId(groupId)
                     .setCallId(CallId.getAndIncrement())
                     .setType(RaftClientRequest.writeRequestType(ReplicationLevel.MAJORITY))
-                    .setMessage(new RatisPointStateMachine.LocalCommand(PointCommandCodec.encode(command)))
+                    .setMessage(new RatisPointStateMachine.LocalCommand(encoded))
                     .build();
-            return server.submitClientRequestAsync(request)
-                    .handle((reply, failure) -> complete(reply, failure, command))
+            CompletableFuture<RaftClientReply> submitted;
+            try {
+                submitted = server.submitClientRequestAsync(request);
+            } catch (IOException | RuntimeException notSubmitted) {
+                if (reserved) {
+                    debt.release(encoded.size());
+                }
+                throw notSubmitted;
+            }
+            boolean held = reserved;
+            return submitted
+                    .handle((reply, failure) -> {
+                        if (held && notProposed(reply, failure)) {
+                            // Ratis refused it before appending, through the future: nothing entered the log.
+                            debt.release(encoded.size());
+                        }
+                        return complete(reply, failure, command);
+                    })
                     .orTimeout(submissionTimeoutMillis, TimeUnit.MILLISECONDS);
         } catch (IOException | RuntimeException failure) {
             return CompletableFuture.failedFuture(failure);
         }
+    }
+
+    /** Whether Ratis refused a request before appending it to its log (ADR 0009 decision C2 releases its reservation). */
+    private static boolean notProposed(RaftClientReply reply, Throwable failure) {
+        Throwable cause = failure;
+        while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        if (cause == null && reply != null) {
+            cause = reply.getException();
+        }
+        return cause instanceof NotLeaderException || cause instanceof LeaderNotReadyException
+                || cause instanceof ResourceUnavailableException;
     }
 
     private boolean leadsQuietly() {
@@ -788,6 +914,8 @@ final class RatisPointNode implements AutoCloseable {
             // First, so that no sample asks for a checkpoint or releases views while the node closes.
             space.close();
         }
+        reporting = false;
+        java.util.concurrent.locks.LockSupport.unpark(reporter);
         stateMachine.beginOrderlyClose();
         // Views end before Ratis closes the state machine, which then waits for any open iterator outside its monitor.
         scans.close();
@@ -858,6 +986,37 @@ final class RatisPointNode implements AutoCloseable {
 
     /** The spacing of checkpoints asked for because space is low, in milliseconds (default 30 s). Internal. */
     static final String STORAGE_CHECKPOINT_SPACING_KEY = "hisardb.point.storage.checkpoint-spacing-ms";
+
+    /**
+     * Whether the leader holds proposals by replay debt (ADR 0009 decision C, default true). Internal: tests whose
+     * reserve is too small for the startup check turn it off. Off, the node neither admits by debt nor requests
+     * checkpoints at the mark, and skips the startup check.
+     */
+    static final String REPLAY_DEBT_ADMISSION_KEY = "hisardb.point.replay-debt.admission";
+
+    /** The bound {@code D_max} in bytes. Default: a fifth of the storage reserve (provisional, ADR 0009). */
+    static final String REPLAY_DEBT_MAX_KEY = "hisardb.point.replay-debt.max-bytes";
+
+    /** The read allowance {@code G} in bytes (default 16 MiB, provisional). */
+    static final String REPLAY_DEBT_READ_ALLOWANCE_KEY = "hisardb.point.replay-debt.read-allowance-bytes";
+
+    /**
+     * The limits of ADR 0009 decision C, checked against the restart reserve, or null when debt admission is off.
+     * Refuses a start whose bound does not fit the reserve.
+     */
+    static ReplayDebt.Limits replayDebtLimits(RaftProperties properties) {
+        if (!properties.getBoolean(REPLAY_DEBT_ADMISSION_KEY, true)) {
+            return null;
+        }
+        long reserve = storageReserve(properties);
+        var limits = new ReplayDebt.Limits(properties.getLong(REPLAY_DEBT_MAX_KEY, reserve / 5),
+                properties.getLong(REPLAY_DEBT_READ_ALLOWANCE_KEY, ReplayDebt.DEFAULT_READ_ALLOWANCE_BYTES),
+                ReplayDebt.DEFAULT_ENTRY_OVERHEAD_BYTES);
+        ReplayDebt.requireFits(limits, reserve, RaftServerConfigKeys.Write.byteLimit(properties).getSize(),
+                RaftServerConfigKeys.Write.elementLimit(properties),
+                RaftServerConfigKeys.Log.segmentSizeMax(properties).getSize());
+        return limits;
+    }
 
     /**
      * Whether the leader rejects requests by space level (default true). Internal: tests turn it off to show that an

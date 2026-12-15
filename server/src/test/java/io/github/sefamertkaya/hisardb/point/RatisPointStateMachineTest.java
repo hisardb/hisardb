@@ -1,6 +1,7 @@
 package io.github.sefamertkaya.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -206,7 +207,7 @@ final class RatisPointStateMachineTest {
                     ByteString.copyFromUtf8("v"), INCARNATION, mutationId(100, 1), 100));
             machine.applyTransaction(transaction(machine, 1, 2, put)).join();
 
-            assertEquals(2, machine.takeSnapshot());
+            assertEquals(2, snapshot(machine));
             assertEquals(1, machine.getLatestSnapshot().getTerm());
             assertEquals(2, machine.getLatestSnapshot().getIndex());
             assertEquals(java.util.List.of(), machine.getLatestSnapshot().getFiles());
@@ -217,7 +218,10 @@ final class RatisPointStateMachineTest {
             var staged = CheckpointStage.verify(image, LocalCheckpoints.identity(GROUP, INCARNATION),
                     LocalCheckpoints.MAX_BYTES);
             assertEquals(2, staged.manifest().index());
-            assertEquals(2, machine.takeSnapshot(), "a repeat at the same position publishes the same base");
+            // Ratis already has base 2: a repeat within 10 s returns -1, which skips its log line and purge.
+            assertEquals(-1, machine.takeSnapshot(), "a repeat at the same position is not returned again at once");
+            assertEquals(2, machine.getLatestSnapshot().getIndex(), "the reported base stays");
+            assertFalse(machine.publicationPending(), "an idle log captures nothing again");
 
             byte[] unsupported = PointCommandCodec.encode(new PointCommand.Get(ByteString.copyFromUtf8("k")))
                     .toByteArray();
@@ -227,12 +231,9 @@ final class RatisPointStateMachineTest {
             machine.useFailStop((reason, cause) -> stops.add(reason));
             assertThrows(CompletionException.class, () -> machine.applyTransaction(failed).join());
             assertEquals(java.util.List.of("Committed point application failed"), stops, "class B fails stop");
-            // The undecodable entry fails stop (ADR 0008). A stopped machine refuses to publish or returns at once.
-            try {
-                assertTrue(machine.takeSnapshot() <= 2, "a stopped machine publishes nothing");
-            } catch (IOException refused) {
-                // Also nothing published.
-            }
+            // The undecodable entry fails stop (ADR 0008). A stopped machine captures nothing and never throws.
+            assertTrue(machine.takeSnapshot() <= 2, "a stopped machine publishes nothing");
+            assertFalse(machine.publicationPending());
             assertEquals(2, machine.getLatestSnapshot().getIndex(), "no base covers the failed entry");
             assertEquals(2, checkpoints.current().orElseThrow().index());
         }
@@ -250,17 +251,16 @@ final class RatisPointStateMachineTest {
             machine.notifyTermIndexUpdated(1, 0);
             machine.applyTransaction(transaction(machine, 1, 1,
                     PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
-            var stops = new java.util.ArrayList<String>();
+            machine.useCheckpointBackoff(new CheckpointBackoff(java.time.Duration.ofMinutes(1),
+                    java.time.Duration.ofMinutes(5), () -> 0));
+            var stops = new java.util.concurrent.CopyOnWriteArrayList<String>();
             machine.useFailStop((reason, cause) -> stops.add(reason));
-            assertThrows(IOException.class, machine::takeSnapshot);
-            assertNull(machine.getLatestSnapshot(), "an uncertain publication is not reported to Ratis");
+            assertEquals(-1, snapshot(machine), "an uncertain publication is not reported to Ratis");
+            assertNull(machine.getLatestSnapshot());
+            awaitStops(stops, 1);
             assertEquals(java.util.List.of(RatisPointStateMachine.CHECKPOINT_UNCERTAIN), stops,
                     "a publisher fenced for good fails stop (ADR 0008)");
-            try {
-                assertTrue(machine.takeSnapshot() < 1, "the stopped machine publishes nothing");
-            } catch (IOException refused) {
-                // Also nothing published.
-            }
+            assertEquals(-1, machine.takeSnapshot(), "the stopped machine publishes nothing");
             assertNull(machine.getLatestSnapshot());
             try (var staging = java.nio.file.Files.list(directory.resolve("checkpoints")
                     .resolve(CheckpointPublisher.STAGING))) {
@@ -282,13 +282,18 @@ final class RatisPointStateMachineTest {
             machine.notifyTermIndexUpdated(1, 0);
             machine.applyTransaction(transaction(machine, 1, 1,
                     PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
-            assertThrows(IOException.class, machine::takeSnapshot);
+            var now = new java.util.concurrent.atomic.AtomicLong();
+            machine.useCheckpointBackoff(new CheckpointBackoff(java.time.Duration.ofSeconds(1),
+                    java.time.Duration.ofSeconds(1), now::get));
+            assertEquals(-1, snapshot(machine));
             assertNull(machine.getLatestSnapshot());
             try (var staging = java.nio.file.Files.list(directory.resolve("checkpoints")
                     .resolve(CheckpointPublisher.STAGING))) {
                 assertEquals(0, staging.count(), "the rejected stage is removed at once");
             }
-            assertEquals(1, machine.takeSnapshot(), "a failure before the switch does not fence the owner");
+            assertEquals(1, machine.failedPublications());
+            now.addAndGet(1_000_000_000);
+            assertEquals(1, snapshot(machine), "a failure before the switch does not fence the owner");
         }
     }
 
@@ -313,21 +318,23 @@ final class RatisPointStateMachineTest {
             machine.applyTransaction(transaction(machine, 1, 1,
                     PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
 
-            assertThrows(IOException.class, machine::takeSnapshot);
+            assertEquals(-1, snapshot(machine));
             assertEquals(1, attempts.get());
             assertEquals(-1, machine.takeSnapshot(), "within the backoff Ratis gets no snapshot");
             now.addAndGet(999_999_999);
             assertEquals(-1, machine.takeSnapshot());
+            assertFalse(machine.publicationPending());
             assertEquals(1, attempts.get(), "no attempt ran within the backoff");
 
             now.addAndGet(1);
-            assertThrows(IOException.class, machine::takeSnapshot);
+            assertEquals(-1, snapshot(machine));
             assertEquals(2, attempts.get());
             assertEquals(java.time.Duration.ofSeconds(2), backoff.delay(), "the spacing doubles");
             now.addAndGet(1_000_000_000);
             assertEquals(-1, machine.takeSnapshot());
+            assertFalse(machine.publicationPending());
             now.addAndGet(1_000_000_000);
-            assertEquals(1, machine.takeSnapshot());
+            assertEquals(1, snapshot(machine));
             assertEquals(3, attempts.get());
             assertEquals(java.time.Duration.ZERO, backoff.delay(), "a success resets the spacing");
             assertEquals(1, machine.getLatestSnapshot().getIndex());
@@ -335,7 +342,7 @@ final class RatisPointStateMachineTest {
     }
 
     @Test
-    void aRequestedCheckpointTriesWithinTheBackoff() throws IOException {
+    void anInstallOrACheckpointNowTriesWithinTheBackoffAndARequestDoesNot() throws IOException {
         var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
         var failures = new java.util.concurrent.atomic.AtomicInteger(2);
         var attempts = new java.util.concurrent.atomic.AtomicInteger();
@@ -354,24 +361,29 @@ final class RatisPointStateMachineTest {
             machine.notifyTermIndexUpdated(1, 0);
             machine.applyTransaction(transaction(machine, 1, 1,
                     PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
-            assertThrows(IOException.class, machine::takeSnapshot);
+            assertEquals(-1, snapshot(machine));
             assertEquals(-1, machine.takeSnapshot());
+            // ADR 0009 decision A5, revised: a one-shot request from the space sampler or the debt mark obeys it.
+            assertFalse(machine.requestCheckpoint(), "no request is deposited within the backoff");
+            assertEquals(-1, machine.takeSnapshot());
+            assertEquals(1, attempts.get());
 
             assertThrows(IOException.class, machine::publishCheckpoint, "an install tries within the backoff");
             assertEquals(2, attempts.get());
             assertEquals(-1, machine.takeSnapshot());
-            machine.beginRequestedCheckpoint();
-            try {
-                assertEquals(1, machine.takeSnapshot(), "a requested checkpoint ignores the backoff");
-            } finally {
-                machine.endRequestedCheckpoint();
-            }
-            assertEquals(3, attempts.get());
+            machine.checkpointCovering(1, System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(30),
+                    false);
+            assertEquals(3, attempts.get(), "a checkpoint asked for now ignores the backoff");
+            assertEquals(1, machine.publishedBase().orElseThrow().getIndex());
+            assertEquals(-1, machine.getLatestSnapshot() == null ? -1 : machine.getLatestSnapshot().getIndex(),
+                    "Ratis has not taken it yet");
+            assertEquals(1, machine.takeSnapshot());
+            assertEquals(1, machine.reportedBase().orElseThrow().getIndex());
         }
     }
 
     @Test
-    void anUncheckedCheckpointFailureReachesRatisAsAnIOException() throws IOException {
+    void anUncheckedPublicationFailureNeverReachesRatis() throws IOException {
         var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
         var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION, cut -> {
             if (cut == CheckpointPublisher.Cut.MANIFEST_CHECKED) {
@@ -382,8 +394,11 @@ final class RatisPointStateMachineTest {
             machine.notifyTermIndexUpdated(1, 0);
             machine.applyTransaction(transaction(machine, 1, 1,
                     PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
-            // Ratis 3.2.1 logs an IOException and retries, but stops the updater and closes the server on anything else.
-            var failure = assertThrows(IOException.class, machine::takeSnapshot);
+            // Ratis 3.2.1 stops the updater on anything but an IOException, and completes a pending request only on a
+            // normal return (ADR 0009 decision A3): the failure is recorded instead.
+            assertEquals(-1, snapshot(machine));
+            assertEquals(1, machine.failedPublications());
+            var failure = assertThrows(IOException.class, machine::publishCheckpoint);
             assertInstanceOf(IllegalStateException.class, failure.getCause());
         }
     }
@@ -414,7 +429,7 @@ final class RatisPointStateMachineTest {
             machine.notifyTermIndexUpdated(1, 0);
             machine.applyTransaction(transaction(machine, 1, 1,
                     PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
-            assertEquals(1, machine.takeSnapshot());
+            assertEquals(1, snapshot(machine));
         }
         Path image;
         try (var images = java.nio.file.Files.list(checkpointRoot.resolve(CheckpointPublisher.IMAGES))) {
@@ -515,7 +530,7 @@ final class RatisPointStateMachineTest {
             machine.notifyTermIndexUpdated(1, 0);
             var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
             machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
-            assertEquals(1, machine.takeSnapshot());
+            assertEquals(1, snapshot(machine));
             // An offer that is not ahead of the published base is refused and changes nothing.
             assertThrows(IOException.class,
                     () -> machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 1)));
@@ -533,7 +548,23 @@ final class RatisPointStateMachineTest {
             assertTrue(machine.takeSnapshot() < 0, "Ratis is told that nothing was snapshotted");
             assertEquals(1, checkpoints.current().orElseThrow().index(), "and nothing was published");
             machine.abortInstall();
-            assertEquals(2, machine.takeSnapshot(), "after the abort snapshots work again");
+            assertEquals(2, snapshot(machine), "after the abort snapshots work again");
+        }
+    }
+
+    /** One background checkpoint as Ratis drives it: a call starts it, and the call after it finished reports it. */
+    private static long snapshot(RatisPointStateMachine machine) throws IOException {
+        machine.useCheckpointTrigger(1);
+        machine.takeSnapshot();
+        machine.awaitPublication();
+        return machine.takeSnapshot();
+    }
+
+    /** A fail stop from the publication thread arrives on a thread of its own. */
+    private static void awaitStops(java.util.List<String> stops, int count) {
+        long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        while (stops.size() < count && System.nanoTime() < until) {
+            Thread.onSpinWait();
         }
     }
 
@@ -645,7 +676,7 @@ final class RatisPointStateMachineTest {
         });
         var now = new java.util.concurrent.atomic.AtomicLong();
         try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
-            var stops = new java.util.ArrayList<String>();
+            var stops = new java.util.concurrent.CopyOnWriteArrayList<String>();
             machine.useFailStop((reason, cause) -> stops.add(reason));
             machine.useCheckpointBackoff(new CheckpointBackoff(java.time.Duration.ofSeconds(1),
                     java.time.Duration.ofSeconds(3), now::get));
@@ -654,21 +685,23 @@ final class RatisPointStateMachineTest {
                     PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
 
             injected.set(new java.nio.file.FileSystemException("image", null, "No space left on device"));
-            assertThrows(IOException.class, machine::takeSnapshot);
+            assertEquals(-1, snapshot(machine));
             assertEquals(java.util.List.of(), stops, "out of space is retried after the backoff (ADR 0006)");
             machine.ensureReady();
 
             now.addAndGet(1_000_000_000);
             injected.set(new java.nio.file.FileSystemException("image", null, "Read-only file system"));
-            assertThrows(IOException.class, machine::takeSnapshot);
+            assertEquals(-1, snapshot(machine));
+            awaitStops(stops, 1);
             assertEquals(java.util.List.of(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED), stops);
             assertTrue(machine.isFenced());
             assertEquals(2, attempts.get());
 
             injected.set(null);
             now.addAndGet(60_000_000_000L);
-            machine.beginRequestedCheckpoint();
+            assertTrue(machine.requestCheckpoint());
             assertEquals(-1, machine.takeSnapshot(), "a stopped node publishes no later checkpoint");
+            assertFalse(machine.publicationPending());
             assertEquals(2, attempts.get());
             assertEquals(java.util.List.of(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED), stops, "one fail stop");
         }

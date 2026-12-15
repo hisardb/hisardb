@@ -223,8 +223,8 @@ class PointFollowerInstallIT {
     /**
      * Crash matrix row "delay final publication of local S until after follower installation at a later S and
      * purge" (M1-02f1). The follower's own publication of its prefix is held before its pointer switch while the
-     * other voters purge past it and it is notified to install. The install waits behind the held publication, which
-     * holds the snapshot lock, so it cannot finish first. After the release the local base is published, then the
+     * other voters purge past it and it is notified to install. The install waits for the held publication without holding a
+     * lock (ADR 0009 decision A6), so it cannot finish first. After the release the local base is published, then the
      * install publishes the later base, and neither the live pointer nor a restart over the retained log goes back to
      * the local base.
      */
@@ -333,9 +333,16 @@ class PointFollowerInstallIT {
                 .orElse("(no such thread)");
     }
 
+    /**
+     * Whether the thread waits inside the state machine: blocked on a lock, or, since ADR 0009 decision A6, waiting for
+     * a pending publication without holding one.
+     */
     private static boolean blocked(String threadName) {
-        return Thread.getAllStackTraces().keySet().stream()
-                .anyMatch(t -> t.getName().equals(threadName) && t.getState() == Thread.State.BLOCKED);
+        return Thread.getAllStackTraces().entrySet().stream()
+                .anyMatch(e -> e.getKey().getName().equals(threadName)
+                        && (e.getKey().getState() == Thread.State.BLOCKED || e.getKey().getState() == Thread.State.WAITING)
+                        && java.util.Arrays.stream(e.getValue())
+                                .anyMatch(f -> f.getClassName().endsWith(".RatisPointStateMachine")));
     }
 
     /** Isolates a follower, lets the other two checkpoint and purge past it, and heals. Returns what it had flushed. */
