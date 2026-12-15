@@ -66,3 +66,70 @@ SETTER_SEARCH done
 Today the stall throttles writes. Without it the leader keeps committing while a publication runs. With trigger `T`, write rate `w` and publication time `C`, the log after the published base peaks at about `T + w·C`. If checkpoints run back to back it peaks at about `2·w·C`. With M1-11b's numbers (60 MiB/s, `C` = 60 s at 16 GiB) that is 3.6 to 7 GiB, far above what the default 1 GiB `R` can replay (about 465 MiB at 2.2 times). If publications keep failing, the log grows until the space levels stop it. So no trigger threshold bounds the replay at a restart. A bound needs admission: the leader must stop admitting bytes once the log after its base reaches a limit. Ratis's pending-request limits (`raft.server.write.byte-limit` 64 MB, `element-limit` 4096 by default, from the 3.2.1 constants) bound what is admitted but not yet in the log.
 
 Reusing digests makes `C` follow the table bytes written since the previous base (flushes and compactions) instead of the whole store. That keeps `w·C` small at any store size, so the bound is rarely reached. How much smaller `C` gets is to be measured.
+
+## 7. Re-measurement after M1-14 (ADR 0009 acceptance test 9)
+
+**Question.** With M1-14, how long does apply stop for a checkpoint? How long does the background publication take, and how much hashing does digest reuse save?
+
+**Method.** `CheckpointCostProbe` ([script](../../scripts/research/CheckpointCostProbe.java)) was extended with a `SEALED` line per sample. The probe:
+- runs `CheckpointStage.capture` on the calling thread;
+- runs `seal` and `publish` on another thread, as the state machine's publication thread does, with the previous sample's image as the reference;
+- keeps applying 1 MiB Puts on the calling thread while that publication runs, at half the load rate it measured on the same machine;
+- reports the capture time, the publication time, the bytes hashed and reused, and the mean and maximum apply time of those Puts.
+
+The old synchronous pipeline is still measured once per sample in the same run (`SAMPLE totalMs`), for comparison. Sample 1 of each size has no reference image, so it hashes everything.
+
+The paced write rate is half the load rate: 42, 29 and 25 MiB/s on macOS. With unpaced writes, the 4 GiB Linux run filled the runner's disk ([run 49447294619](https://github.com/sefamertkaya/hisardb/actions/runs/49447294619)).
+
+**macOS** (Apple M2, 8 cores, 16 GiB RAM, APFS, Java 25.0.2, page cache not dropped). Command:
+
+```
+java --enable-native-access=ALL-UNNAMED -cp <probe>:server/target/classes:<deps> io.github.sefamertkaya.hisardb.point.CheckpointCostProbe <dir> 1024,4096,16384 3 false
+```
+
+| Store | Capture (stops apply) | Background publication | Hashed / reused bytes, samples 2–3 | Apply during publication: mean / max | Old synchronous stall |
+| --- | --- | --- | --- | --- | --- |
+| 1 GiB | 98–126 ms | 0.2–0.7 s | 0.05–0.77 GB / 0.40–1.16 GB | 4–9 ms / 6–14 ms | 2.8–3.0 s |
+| 4 GiB | 127–402 ms | 0.6–5.0 s | 0.84–1.07 GB / 3.96–3.98 GB | 8–26 ms / 14–126 ms | 14.8–20.1 s |
+| 16 GiB | 391–1304 ms | 5.5–23.1 s | 4.6–5.6 GB / 13.6–14.4 GB | 39–53 ms / 96–208 ms | 59.9–64.6 s |
+
+Without a publication, a Put took 12, 17 and 20 ms on average while the store loaded (the inverse of the load rate).
+
+**Findings (macOS):**
+
+1. **Apply now stops only for the capture.** That is at most 0.4 s up to 4 GiB and 1.3 s at 16 GiB, against 3 to 65 s before. All of these are below the 5 s submission timeout. The capture is longer than M1-11b's RocksDB checkpoint alone (at most 113 ms), because it also flushes the memtable written since the last flush.
+2. **Writes during a publication slow down but do not stall.** The longest Put was 208 ms at 16 GiB. The mean rises at most to about 2.7 times the unloaded mean, because the hashing reads compete for the device.
+3. **Reuse cuts the bytes hashed by 1.5 to 23 times after the first checkpoint.** It covers 34% to 96% of the image bytes. What remains is what changed since the previous base: new tables from flushes and compactions. Under these 5% overwrites, compactions rewrite large tables, so the share varies from sample to sample.
+
+**Linux** (GitHub-hosted `ubuntu-latest`, x86-64, 2 vCPUs, Java 25.0.5, [run 49452175632](https://github.com/sefamertkaya/hisardb/actions/runs/49452175632) on commit `d377ef1`, `research-probe.yml` with sizes `1024,4096`, 3 samples, cold pipeline `true`). The paced write rate is 16.9 and 18.9 MiB/s.
+
+| Store | Capture (stops apply) | Background publication | Hashed / reused bytes, samples 2–3 | Apply during publication: mean / max | Old synchronous stall |
+| --- | --- | --- | --- | --- | --- |
+| 1 GiB | 428–463 ms | 0.05–5.8 s | 0.05–0.78 GB / 0.39–1.23 GB | 4–20 ms / 4–301 ms | 8.9–16.5 s |
+| 4 GiB | 167–271 ms | 31.8–83.1 s | 2.68–2.87 GB / 2.25–2.52 GB | 40–51 ms / 487–659 ms | 50.7–70.0 s |
+
+Without a publication, a Put took 30 and 26 ms on average while the store loaded.
+
+**Findings (Linux):**
+
+4. **The capture holds on Linux too.** It stops apply for at most 0.46 s, against 9 to 70 s for the old pipeline. The longest Put during a publication was 659 ms. Both are well below the 5 s submission timeout.
+5. **The publication is slow on the runner.** At 4 GiB it took 32 to 45 s with reuse and 83 s without. Reuse covered 44% to 48% of the image there, so it still hashed 2.7 to 2.9 GB. The warm hashing pass of the old pipeline runs at about 1.6 GB/s (`hashPassMs`), but its cold verification reads at about 190 MB/s (`verifyColdMs`). The publication is therefore bound by reading the new tables from the device while writes compete for it, not by SHA-256.
+6. **This makes the provisional `D_max` the throughput limit on slow storage.** ADR 0009 estimates that the debt reaches `D_max` at a sustained write rate of about `D_max / (2C)`, where `C` is the publication time. With the provisional default of 204 MiB, that gives:
+
+   | Machine and store | Publication time `C` | Sustained rate before admission holds Puts |
+   | --- | --- | --- |
+   | Linux runner, 1 GiB | up to 5.8 s | about 18 MiB/s |
+   | Linux runner, 4 GiB | 32–83 s | about 1.2–3.2 MiB/s |
+   | M2, 4 GiB | up to 5.0 s | about 20 MiB/s |
+   | M2, 16 GiB | 5.5–23.1 s | about 4.4–18.5 MiB/s |
+
+   This is an inference from the probe, not a measurement of admission; acceptance test 7 measures it in a cluster. If it holds, a 4 GiB store on a runner-class disk accepts a few MiB/s of sustained Puts. It returns `CHECKPOINT_BACKLOG` above that, where the old pipeline timed out. Three levers decide the final values, and the maintainer chooses among them:
+   - a larger `D_max`, which needs a larger `R`;
+   - a cheaper publication, for example a reference image kept warm in the page cache or a lower compaction rewrite;
+   - accepting this bound as the price of a bounded restart on slow storage.
+
+**Limitations.**
+- One machine per platform, three samples per size; page cache not dropped on macOS; the Linux runner is a shared 2-vCPU VM, so its device speed varies between runs.
+- The Puts come from the probe's thread, not through Ratis and gRPC.
+- The pacing at half the load rate is a choice, not a measured production load.
+- Acceptance test 2 also asks for the absence of `DEADLINE_EXCEEDED` in a cluster under sustained Puts. That test is not yet written.
