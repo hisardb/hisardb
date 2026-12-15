@@ -552,6 +552,118 @@ final class RatisPointStateMachineTest {
         }
     }
 
+    /** A machine with base 1 published and a Put applied at 2, whose next publication holds at {@code HASHING}. */
+    private record Held(RatisPointStateMachine machine, LocalCheckpoints checkpoints,
+            java.util.concurrent.CountDownLatch reached, java.util.concurrent.CountDownLatch release) {}
+
+    private Held heldAfterBaseOne() throws IOException {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION);
+        var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints);
+        genesis(machine);
+        machine.applyTransaction(transaction(machine, 1, 1,
+                PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+        assertEquals(1, snapshot(machine));
+        machine.applyTransaction(transaction(machine, 1, 2, PointCommandCodec.encode(new PointCommand.Put(
+                ByteString.copyFromUtf8("k"), ByteString.copyFromUtf8("v"), INCARNATION, mutationId(100, 1), 100))))
+                .join();
+        var reached = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        machine.onLocalCheckpointCut(cut -> {
+            if (cut == LocalCheckpoints.Cut.HASHING && reached.getCount() > 0) {
+                reached.countDown();
+                try {
+                    release.await(30, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        machine.takeSnapshot();
+        return new Held(machine, checkpoints, reached, release);
+    }
+
+    /** ADR 0009 acceptance test 5: pause only raises the cancel flag and returns while a publication is held. */
+    @Test
+    void pauseDuringAPublicationReturnsWithoutWaiting() throws Exception {
+        var held = heldAfterBaseOne();
+        try (var machine = held.machine()) {
+            machine.useFailStop((reason, cause) -> {});
+            assertTrue(held.reached().await(10, java.util.concurrent.TimeUnit.SECONDS), "the publication is held");
+            long start = System.nanoTime();
+            // No pending install: this pause also fences the machine, which must not wait either.
+            machine.pause();
+            long tookMillis = (System.nanoTime() - start) / 1_000_000;
+            assertTrue(tookMillis < 1_000, "pause returned in " + tookMillis + " ms while the publication was held");
+            assertTrue(machine.publicationPending(), "the held publication is still running");
+            held.release().countDown();
+            machine.awaitPublication();
+            assertEquals(1, held.checkpoints().current().orElseThrow().index(),
+                    "the cancelled publication switched no pointer");
+            assertEquals(1, machine.publishedBase().orElseThrow().getIndex());
+        } finally {
+            held.release().countDown();
+        }
+    }
+
+    /**
+     * ADR 0009 acceptance test 5: an install that begins during a publication cancels it and waits for it, holding no
+     * lock, so Ratis can still call takeSnapshot; no base of the cancelled capture is published or reported after it.
+     */
+    @Test
+    void anInstallDuringAPublicationCancelsAndWaitsForItWithoutBlockingTheUpdater() throws Exception {
+        var held = heldAfterBaseOne();
+        var install = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (var machine = held.machine()) {
+            assertTrue(held.reached().await(10, java.util.concurrent.TimeUnit.SECONDS), "the publication is held");
+            var begun = install.submit(() -> {
+                machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 10));
+                return null;
+            });
+            Thread.sleep(300);
+            assertFalse(begun.isDone(), "the install waits for the held publication");
+            var updater = java.util.concurrent.CompletableFuture.supplyAsync(machine::takeSnapshot);
+            assertTrue(updater.get(5, java.util.concurrent.TimeUnit.SECONDS) <= 1,
+                    "takeSnapshot answers while the install waits, and reports nothing above base 1");
+            held.release().countDown();
+            begun.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            assertFalse(machine.publicationPending());
+            assertEquals(1, held.checkpoints().current().orElseThrow().index(), "the capture at 2 was cancelled");
+            assertEquals(-1, machine.takeSnapshot(), "nothing is reported while installing");
+            assertEquals(1, machine.getLatestSnapshot().getIndex(), "the reported base never moved back");
+            machine.abortInstall();
+            assertEquals(2, snapshot(machine), "after the abort a new capture covers 2");
+        } finally {
+            held.release().countDown();
+            install.shutdownNow();
+        }
+    }
+
+    /** ADR 0009 acceptance test 6: a table whose content differs from RocksDB's CRC32C fails stop (decision B4). */
+    @Test
+    void aDamagedTableFoundByAPublicationFailsStop() throws Exception {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION);
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            var stops = new java.util.concurrent.CopyOnWriteArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            genesis(machine);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            // CheckpointSealTest shows that a real mismatch raises Damaged; here the state machine's answer to it.
+            machine.onLocalCheckpointCut(cut -> {
+                if (cut == LocalCheckpoints.Cut.HASHING) {
+                    throw new StorageErrors.Damaged("Injected CRC32C mismatch");
+                }
+            });
+            assertEquals(-1, snapshot(machine));
+            awaitStops(stops, 1);
+            assertEquals(java.util.List.of(RatisPointStateMachine.CHECKPOINT_TABLE_DAMAGED), stops);
+            assertTrue(checkpoints.current().isEmpty(), "nothing was published");
+            assertEquals(1, machine.failedPublications());
+        }
+    }
+
     /** One background checkpoint as Ratis drives it: a call starts it, and the call after it finished reports it. */
     private static long snapshot(RatisPointStateMachine machine) throws IOException {
         machine.useCheckpointTrigger(1);
