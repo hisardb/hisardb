@@ -181,6 +181,35 @@ Its minor findings, applied:
 
 It did not verify by a run that the B2 fences hold for WAL files (RocksDB copies the last WAL and links older ones). The implementation tests check it.
 
+## Implementation notes (M1-14)
+
+- **Waiting without a lock.** `beginInstall` and `adoptPublished` cancel a pending publication and wait for it holding no lock, then take the snapshot lock and the monitor. This is stronger than A6's "holding only the snapshot lock": the updater never waits behind a publication. The install-attempt flag keeps a new capture from starting in between, and both methods check again under the lock.
+- **Who captures.** The updater captures for the entry trigger (counted from the durable base, not the reported one, so a base Ratis has not yet taken starts no second capture) and for a one-shot request. `checkpointNow` and an install's own checkpoint capture on their own thread, outside the backoff; the store monitor makes the capture atomic with application. Ratis rejects a returned index above its applied index (`StateMachineUpdater.takeSnapshot`, "Bug in StateMachine"); a captured position never exceeds the updater's applied index when it is reported, because it was applied before it was captured.
+- **The sample overestimates by up to two segments.** Ratis preallocates the open segment up to the segment size (`SegmentedRaftLogOutputStream.actualPreallocateSize`), so the sample may count the base's segment and the open segment's unwritten tail. The mark's floor is therefore `D_max / 2 > 2 × S + G`.
+- **Tests with a small reserve.** Debt admission has an internal switch, `hisardb.point.replay-debt.admission`. Test harnesses whose reserve is below the startup check's minimum turn it off: the disk fault voter process (64 MiB), the dead follower space test (128 KiB) and the storage level test. The bound itself is tested with its own sizes.
+- **Per-entry overhead.** A provisional 256 bytes, deliberately high, until measured.
+
+- **An unchanged base is not returned on every batch.** While a publication is pending, Ratis's entry trigger stays true and calls `takeSnapshot` after every apply batch. Each non-negative return logs "Took a snapshot" and calls `RaftLog.purge`; a return of -1 still completes a pending snapshot request but skips both (`StateMachineUpdater.takeSnapshot` bytecode, Ratis 3.2.1). `takeSnapshot` therefore returns an index that it already returned only once every 10 seconds, and -1 in between. It keeps repeating the base because the purge index is also capped by the followers' commit indexes (`purgeUptoSnapshotIndex` is off), so a repeat lets the purge follow followers that caught up.
+- **`takeCheckpoint` keeps a covering base.** It returns a durable base that covers the requested index even if an install or a fail stop began after the publication. Before this change, an install that started right after a local publication made the call fail although its base was durable.
+
+## Implementation review (December 15, 2026)
+
+An independent read-only review of the implementation (decisions A and C, the local cuts and the hook) found no blocker and no counterexample to the eight invariants it attacked: purge order, no throw or wait on the updater, lock order, monotonic outcomes, install interplay, use-time verification, atomic admission and cleanup. Its findings and what was done:
+
+| Finding | Done |
+| --- | --- |
+| Ratis logs and calls purge on every apply batch while a publication is pending | An unchanged base is returned every 10 s, -1 in between (above) |
+| Most acceptance tests are missing | Open; tracked in M1-14 |
+| A reservation is released only when submission throws synchronously, while Ratis 3.2.1 refuses through the future | Also released when the reply or failure is `NotLeaderException`, `LeaderNotReadyException` or `ResourceUnavailableException` |
+| An I/O error while sampling the log does not fail stop | Fails stop (`Raft log storage failed while sampling the replay debt`), ADR 0007 |
+| The report thread outlives a start that fails after it started | Started after everything that can fail |
+| A timeout waiting for Ratis to take the base reads as an I/O error | `UnavailableException` (STATE) |
+| `done` is not completed in a `finally` | Completed in a `finally` |
+| A failed forced publication moves the automatic backoff; a discarded outcome resets it | The publication carries `forced`; only an adopted outcome resets the backoff |
+| A request token outlives its reason on an idle log | Cleared when the applied index does not pass the base |
+| `awaitReported` holds `reportSignal` across the monitor | The activity check runs outside `reportSignal` |
+| A plain `IOException` from the test hook fails the node stop | Documented on the hook |
+
 ## Acceptance tests
 
 1. **Ratis contract.** With small segments and a small purge gap:

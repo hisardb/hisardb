@@ -215,7 +215,7 @@ Limits of this evidence: The occupancy check compares counts only and does not m
 
 ## Local checkpoints in the node
 
-M1-02d3b2 connects checkpoint publication to the Ratis snapshot path. Each voter owns a checkpoint root, `checkpoints/`, next to its point store and Raft log. `RatisPointNode.start` creates it and `recover` opens it, so a damaged root keeps the voter from starting. A voter identifies its checkpoints by the Raft group ID, the incarnation and a digest of the fixed voter list.
+Since M1-14 the capture alone runs on the updater and publication runs on a background thread; see [checkpoints off the apply path](#checkpoints-off-the-apply-path). The rest of this section describes the M1-02d3b2 design. M1-02d3b2 connects checkpoint publication to the Ratis snapshot path. Each voter owns a checkpoint root, `checkpoints/`, next to its point store and Raft log. `RatisPointNode.start` creates it and `recover` opens it, so a damaged root keeps the voter from starting. A voter identifies its checkpoints by the Raft group ID, the incarnation and a digest of the fixed voter list.
 
 `RatisPointNode.takeCheckpoint` sends Ratis a snapshot management request with a creation gap of 1. Ratis calls `RatisPointStateMachine.takeSnapshot` on its updater thread after every dispatched apply has finished and before the next one starts. The state machine then stages the store's applied prefix, publishes it and returns the published index. A fenced or closed state machine and any staging or publication failure throw instead, so Ratis records no snapshot. `getLatestSnapshot` reports the base the store was restored from at start and any base published since, with the term and index of the published manifest and an empty file list. Restart from a base is described below. Ratis acknowledges the request before it validates the returned index, so `takeCheckpoint` returns the state machine's own record instead of trusting the reply.
 
@@ -234,6 +234,63 @@ mvn -pl server -am -Dtest=RatisPointStateMachineTest -Dit.test=PointCheckpointIT
 ```
 
 Limits of this evidence: Restart now depends on a checkpoint root it does not use. A damaged root, or a missing one, keeps an otherwise intact voter from starting, and opening re-hashes the whole base at each start. The purge gap blocks a purge only while the advance is below 2^31 - 1 entries, which follows from Ratis source arithmetic and was not driven. Whether a follower can apply entries that its own log has not yet flushed, and so publish a base that covers entries not locally durable, is unverified and belongs to M1-02d3b3. Closing the node during a snapshot, a real process termination around publication, Linux behavior and the use of the empty file list by every Ratis consumer are not tested. Staging and hashing stop application on the updater thread, and their duration is unmeasured.
+
+## Checkpoints off the apply path
+
+M1-14 implements [ADR 0009](../adr/0009-checkpoint-off-the-apply-path.md). It replaces the synchronous behavior described in the section above.
+
+**Capture and background publication.** `takeSnapshot` returns at once and never throws:
+- It takes the outcome of a finished publication.
+- When a checkpoint is due, it captures the applied prefix (`RocksPointStore.checkpointTo` into a new stage, under the store monitor) and hands the stage to the voter's single publication thread.
+- It returns the index of the latest durably published base, or -1 before the first one. Ratis therefore never sees a captured or staged position, and nothing past a durable base is purged.
+
+A checkpoint is due only if no publication is pending and the applied index is above the published base. One of these must also hold:
+- a one-shot request from the space levels or the replay debt mark, which is deposited only while the backoff is ready;
+- the Ratis entry trigger (400,000 entries), counted from the durable base.
+
+`takeCheckpoint` and an install's own checkpoint capture on their own thread, outside the backoff. They wait without holding a lock, and fail with the failure of the publication they started.
+
+**What Ratis is told.** The machine keeps two positions:
+- `publishedBase()` is the durable base;
+- `getLatestSnapshot()` is the base last returned to Ratis, or the restored or installed one.
+
+Ratis skips a snapshot request while the applied index minus the reported base is below its gap, so a report thread re-sends requests, with growing spacing, until Ratis has taken a finished publication. `takeCheckpoint` returns only after that. It returns a durable base that covers the requested index even if an install or a fail stop began meanwhile.
+
+`takeSnapshot` returns an index it already returned at most once every 10 seconds, and -1 in between. Ratis completes a pending request on -1 but skips its log line and its purge call; the repeat lets the purge follow followers that caught up.
+
+**Failures.** They are logged and counted, and a failed outcome spaces out the next automatic attempt:
+- an I/O error of the local storage fails stop from a new thread (ADR 0007);
+- so does an uncertain publication (ADR 0008);
+- a table that differs from RocksDB's recorded CRC32C (`CHECKPOINT_TABLE_DAMAGED`) fails stop as well.
+
+**Lifecycle.**
+- `pause` and `failStop` only raise the publication's cancel flag.
+- An install attempt first stops other captures, then waits for a pending publication. `beginInstall` and `adoptPublished` cancel and wait for it holding no lock.
+- `close` waits for the publication thread before it closes the store and the publisher.
+- A closed publisher prunes nothing.
+
+**One hashing pass** (decision B):
+- The stage takes the digest of a table that shares its inode and size with the pinned published image from that image's manifest.
+- It reads every other file once, computing SHA-256 and CRC32C, with stamps (file key, size, modification time) taken before and after the read.
+- After the read-only open and after the move into `images/`, the publisher checks names and stamps instead of rehashing.
+- Writable generations enable RocksDB's CRC32C file checksums through an options string.
+- Fetched install images, restore, start and transfers keep the full SHA-256 verification.
+
+**Replay debt** (decision C):
+- The leader samples the Raft log after its published base at each new term, when the base moves, and at least once a second, and adds what it admits.
+- It rejects Puts at `D_max` and every other proposing request at `D_max + G` with `RESOURCE_EXHAUSTED` / `CHECKPOINT_BACKLOG`. A leader that is also low on space reports `STORAGE_SPACE_LOW` first.
+- While the debt is at or above `D_max / 2`, every voter requests a checkpoint at the backoff's pace.
+- A start refuses when `2.5 × (D_max + G + P + 4096 × h + S)` exceeds the reserve `R`, or when the mark is not above `2 × S + G`.
+
+**Configuration.** All provisional values are fixed after the M1-14 measurements.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `hisardb.point.replay-debt.max-bytes` | `R / 5` (provisional) | The bound `D_max` |
+| `hisardb.point.replay-debt.read-allowance-bytes` | 16 MiB (provisional) | The read allowance `G` |
+| `hisardb.point.replay-debt.admission` | `true` | Internal switch for tests whose reserve cannot hold the bound |
+
+The per-entry overhead `h` is a provisional 256 bytes.
 
 ## Restart from the published base
 
