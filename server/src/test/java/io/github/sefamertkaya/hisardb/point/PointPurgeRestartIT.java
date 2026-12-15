@@ -166,8 +166,10 @@ class PointPurgeRestartIT {
             }
             assertTrue(fired.get() >= PointFaultCluster.VOTERS, "the injected failure ran on every voter");
             for (var node : cluster.nodes()) {
-                // The publisher is fenced for good, so the voter fails stop (ADR 0008).
-                assertEquals(RatisPointStateMachine.CHECKPOINT_UNCERTAIN, node.health().reason());
+                // The publisher is fenced for good, so the voter fails stop (ADR 0008). Since ADR 0009 the fail stop
+                // comes from a thread of its own after the publication thread reported the failure.
+                await(() -> RatisPointStateMachine.CHECKPOINT_UNCERTAIN.equals(node.health().reason()),
+                        "the voter fails stop with an uncertain publication");
             }
             Thread.sleep(2_000);
             for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {

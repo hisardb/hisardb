@@ -39,6 +39,11 @@ jobs:
           java-version: '25'
           cache: maven
 
+      # The 4 GiB store, its images and the Puts during a background publication exceed the 12 GB the runner leaves
+      # free. Toolchains this job does not use are removed first.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
       - name: Record the machine
         run: |
           uname -srm
@@ -69,6 +74,6 @@ jobs:
             2>&1 | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/cost.txt"
           {
             echo '```'
-            grep -e '^ENV' -e '^LOAD' -e '^SAMPLE' "$RUNNER_TEMP/cost.txt"
+            grep -e '^ENV' -e '^LOAD' -e '^SEALED' -e '^SAMPLE' "$RUNNER_TEMP/cost.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

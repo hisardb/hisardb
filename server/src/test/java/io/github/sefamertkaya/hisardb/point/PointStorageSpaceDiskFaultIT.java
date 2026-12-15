@@ -87,7 +87,9 @@ class PointStorageSpaceDiskFaultIT {
             assertSpaceLow(() -> deadline(stub).put(cluster.put(rejected)));
             System.out.println("Low at " + usable(root) + " usable bytes");
 
-            // Critical: every request is rejected, and the voter stays up and leads.
+            // Critical: every request is rejected, and the voter stays up and leads. Low requested a checkpoint, whose
+            // flush preallocates a new store WAL; since ADR 0009 that may happen while this fills, so wait for it first.
+            settle(root);
             fillTo(ballast, root, RESERVE / 2);
             awaitRejected(() -> deadline(stub).get(get(lastAcknowledged)));
             assertSpaceLow(() -> deadline(stub).put(cluster.put(rejected)));
@@ -234,6 +236,20 @@ class PointStorageSpaceDiskFaultIT {
     private DeleteRequest delete(ByteString key, int mutation) {
         return DeleteRequest.newBuilder().setKey(key).setClusterIncarnation(incarnation)
                 .setMutationId(PointFaultCluster.uuidV7(PointFaultCluster.NOW, mutation)).build();
+    }
+
+    /** Waits until the usable space stops changing for 1.5 s, at most 30 s: the voter has finished allocating. */
+    private static void settle(Path root) throws Exception {
+        long until = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        long last = usable(root);
+        int stable = 0;
+        while (stable < 3 && System.nanoTime() < until) {
+            TimeUnit.MILLISECONDS.sleep(500);
+            long now = usable(root);
+            stable = now == last ? stable + 1 : 0;
+            last = now;
+        }
+        System.out.println("Settled at " + last + " usable bytes");
     }
 
     /** Grows the ballast with synced zeros until the device has at most {@code target} usable bytes. */

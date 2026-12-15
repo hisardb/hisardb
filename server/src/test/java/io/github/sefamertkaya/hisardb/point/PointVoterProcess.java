@@ -367,8 +367,33 @@ final class PointVoterProcess implements AutoCloseable {
         }
     }
 
+    /** The child's thread dump through jcmd, or why it could not be taken. */
+    private String threadDump() {
+        try {
+            var jcmd = Path.of(System.getProperty("java.home"), "bin", "jcmd").toString();
+            var dump = new ProcessBuilder(jcmd, Long.toString(process.pid()), "Thread.print")
+                    .redirectErrorStream(true).start();
+            var output = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return new String(dump.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                } catch (IOException e) {
+                    return "Reading the thread dump failed: " + e;
+                }
+            });
+            if (!dump.waitFor(20, TimeUnit.SECONDS)) {
+                dump.destroyForcibly();
+                return "jcmd did not answer in 20 s";
+            }
+            return output.get(5, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            return "No thread dump: " + e;
+        }
+    }
+
     private void awaitExit(String reason) throws IOException, InterruptedException {
         if (!process.waitFor(CONTROL_TIMEOUT.toNanos(), TimeUnit.NANOSECONDS)) {
+            // The console is not kept by CI, so print where the child's threads stand before reporting.
+            System.out.println("Threads of the child voter that did not exit after " + reason + ":\n" + threadDump());
             throw new IOException("Child voter did not exit after " + reason + ". Console: " + console);
         }
     }

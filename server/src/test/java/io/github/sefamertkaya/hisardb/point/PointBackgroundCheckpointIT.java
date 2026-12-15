@@ -134,7 +134,8 @@ class PointBackgroundCheckpointIT {
                 }
                 assertBacklog(held);
                 assertTrue(puts * 2048L < bound, "admitted " + puts + " puts of 2 KiB under a bound of " + bound);
-                assertTrue(failures.get() > 0, "the mark asked for checkpoints, which failed");
+                // The report thread checks the mark about once a second, and the bound may be reached before that.
+                await(() -> failures.get() > 0, "the mark asks for checkpoints, which fail");
 
                 // A Delete and Gets still pass within G.
                 deadline(rpc.stub()).delete(delete(cluster, ByteString.copyFromUtf8("key-0"), 5_000));

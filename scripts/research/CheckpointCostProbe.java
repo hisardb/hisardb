@@ -99,7 +99,7 @@ public final class CheckpointCostProbe {
                 if (dropCaches) {
                     dropCaches();
                 }
-                index = measureSealed(store, publisher, storeMib, sample, random, index);
+                index = measureSealed(store, publisher, storeMib, sample, random, index, storeMib / loadSeconds / 2);
                 if (dropCaches) {
                     dropCaches();
                 }
@@ -140,10 +140,12 @@ public final class CheckpointCostProbe {
     /**
      * M1-14 (ADR 0009): the capture on the caller, which application waits for, then sealing with one read and reused
      * table digests and publishing on another thread, while this thread keeps applying Puts as the updater would. The
-     * reference image is the one the previous sample's publication left, as in production. Prints a {@code SEALED} line.
+     * reference image is the one the previous sample's publication left, as in production. The Puts during the publication
+     * run at half the load rate of this machine, a sustained rate the device can absorb, so that their latency shows
+     * the effect of the publication rather than a growing queue. Prints a {@code SEALED} line.
      */
     private static long measureSealed(RocksPointStore store, CheckpointPublisher publisher, int storeMib, int sample,
-            Random random, long index) throws Exception {
+            Random random, long index, double writeMibps) throws Exception {
         long c0 = System.nanoTime();
         var captured = CheckpointStage.capture(store, publisher.stagingDirectory(), "c-probe-" + sample);
         long captureNanos = System.nanoTime() - c0;
@@ -162,9 +164,17 @@ public final class CheckpointCostProbe {
             });
             var value = new byte[VALUE_BYTES];
             long writes = 0;
+            long spacing = (long) (1e9 / writeMibps);
+            long next = System.nanoTime();
             long maxApply = 0;
             long totalApply = 0;
             while (!publication.isDone()) {
+                long wait = next - System.nanoTime();
+                if (wait > 0) {
+                    java.util.concurrent.locks.LockSupport.parkNanos(wait);
+                    continue;
+                }
+                next += spacing;
                 random.nextBytes(value);
                 long a0 = System.nanoTime();
                 store.apply(1, ++index, put(random.nextInt(storeMib), value, index));
@@ -176,8 +186,8 @@ public final class CheckpointCostProbe {
             long publishNanos = publication.get();
             var sealed = sealedRef.get();
             System.out.printf("SEALED storeMiB=%d sample=%d captureMs=%d sealPublishMs=%d hashedBytes=%d reusedBytes=%d"
-                    + " writesDuring=%d meanApplyMs=%.2f maxApplyMs=%.2f%n", storeMib, sample, ms(captureNanos),
-                    ms(publishNanos), sealed.hashedBytes(), sealed.reusedBytes(), writes,
+                    + " writeMiBps=%.1f writesDuring=%d meanApplyMs=%.2f maxApplyMs=%.2f%n", storeMib, sample, ms(captureNanos),
+                    ms(publishNanos), sealed.hashedBytes(), sealed.reusedBytes(), writeMibps, writes,
                     writes == 0 ? 0.0 : totalApply / 1e6 / writes, maxApply / 1e6);
         }
         return index;
