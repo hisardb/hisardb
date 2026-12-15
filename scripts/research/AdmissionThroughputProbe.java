@@ -74,6 +74,7 @@ public final class AdmissionThroughputProbe {
             for (String mode : modes) {
                 Path directory = root.resolve(size + "-" + mode);
                 deleteTree(directory);
+                Files.createDirectories(directory);
                 try {
                     run(directory, size, mode, seconds, writers);
                 } finally {
