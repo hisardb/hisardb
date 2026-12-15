@@ -552,6 +552,60 @@ final class RatisPointStateMachineTest {
         }
     }
 
+    /**
+     * ADR 0009 acceptance test 3's adoption case. An install attempt waits for a publication that is pending when it
+     * begins, and from then on nothing but its own capture may start. A due trigger, a deposited request and an outside
+     * {@code checkpointNow} all find no way in, so the adoption that follows never meets a raced capture and finishes
+     * without retrying.
+     */
+    @Test
+    void noCaptureStartsBetweenAnInstallAttemptAndItsAdoption() throws Exception {
+        var held = heldAfterBaseOne();
+        try (var machine = held.machine()) {
+            assertTrue(held.reached().await(10, java.util.concurrent.TimeUnit.SECONDS));
+            var attempt = java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    machine.beginInstallAttempt();
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+            Thread.sleep(200);
+            assertFalse(attempt.isDone(), "the attempt waits for the pending publication");
+            held.release().countDown();
+            attempt.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            var base = machine.publishedBase().orElseThrow();
+            assertEquals(2, base.getIndex(), "the pending publication's outcome was taken");
+
+            machine.useCheckpointTrigger(1);
+            for (int index = 3; index <= 5; index++) {
+                machine.applyTransaction(transaction(machine, 1, index, PointCommandCodec.encode(new PointCommand.Put(
+                        ByteString.copyFromUtf8("k" + index), ByteString.copyFromUtf8("v"), INCARNATION,
+                        mutationId(100, index), 100)))).join();
+            }
+            assertTrue(machine.requestCheckpoint(), "a request is deposited");
+            long returned = machine.takeSnapshot();
+            assertTrue(returned == 2 || returned < 0, "takeSnapshot reports at most the durable base: " + returned);
+            assertFalse(machine.publicationPending(), "neither the trigger nor the request captures");
+            var refused = assertThrows(RatisPointNode.UnavailableException.class, () -> machine.checkpointCovering(5,
+                    System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5), false));
+            assertTrue(refused.getMessage().contains("being installed"), refused::getMessage);
+            assertFalse(machine.publicationPending());
+
+            java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    machine.adoptPublished(base);
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            }).get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertTrue(machine.isInstalling(), "the adoption fenced the machine");
+            assertTrue(machine.takeSnapshot() < 0, "nothing is reported or captured during the adoption");
+            assertFalse(machine.publicationPending());
+            assertEquals(2, held.checkpoints().current().orElseThrow().index(), "and nothing more was published");
+        }
+    }
+
     /** A machine with base 1 published and a Put applied at 2, whose next publication holds at {@code HASHING}. */
     private record Held(RatisPointStateMachine machine, LocalCheckpoints checkpoints,
             java.util.concurrent.CountDownLatch reached, java.util.concurrent.CountDownLatch release) {}

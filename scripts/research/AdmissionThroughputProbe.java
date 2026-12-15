@@ -1,0 +1,314 @@
+package io.github.sefamertkaya.hisardb.point;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
+import org.apache.ratis.conf.RaftProperties;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.server.protocol.TermIndex;
+
+/**
+ * M1-14 research probe for ADR 0009 acceptance tests 2 and 7: sustained Puts on a three-voter in-process group, with
+ * the replay debt admission at several restart reserves and without it. See docs/research/2026-12-15-async-checkpoint.md.
+ *
+ * <p>Arguments: {@code DIR SIZES_MIB MODES SECONDS WRITERS}, for example {@code /tmp/adm 1024,4096 R1024,R2048,off 120 4}.
+ * For each size and mode it starts a fresh group under {@code DIR}, loads that many distinct keys with random 1 MiB
+ * values through the leader (retrying a {@code CHECKPOINT_BACKLOG} rejection), and prints a {@code LOAD} line. Then, for
+ * {@code SECONDS}, {@code WRITERS} closed-loop threads overwrite random loaded keys, so the store keeps its size, while
+ * one reader issues a linearizable Get every 20 ms. A writer that is rejected with {@code CHECKPOINT_BACKLOG} waits 50 ms
+ * and tries a new Put. The probe samples the leader's replay debt from its log directory every 250 ms. It prints one
+ * {@code RUN} line per mode.
+ *
+ * <p>Modes: {@code R<MiB>} runs with admission on and that restart reserve, so {@code D_max = R / 5} and the request
+ * mark is {@code D_max / 2}. {@code off} runs without admission and with Ratis's entry trigger set to the default
+ * mark's bytes in 1 MiB entries (102 entries), so checkpoints start at the same point but nothing bounds the debt.
+ *
+ * <p>A Put that has no reply within the 5 s submission timeout counts as a timeout: the RPC layer answers it with
+ * {@code DEADLINE_EXCEEDED}. Everything runs in one JVM on one disk, so the three voters share the device; the numbers
+ * describe this machine, not a deployment.
+ *
+ * <p>Build and run from the repository root (the same commands as .github/workflows/research-probe.yml):
+ * <pre>
+ * mvn -B -o -q -pl server -am compile dependency:build-classpath -Dmdep.outputFile=/tmp/cp.txt
+ * javac -d /tmp/probe -cp server/target/classes:$(cat /tmp/cp.txt) scripts/research/AdmissionThroughputProbe.java \
+ *     server/src/test/java/io/github/sefamertkaya/hisardb/point/PointFaultCluster.java
+ * java --enable-native-access=ALL-UNNAMED -cp /tmp/probe:server/target/classes:$(cat /tmp/cp.txt) \
+ *     io.github.sefamertkaya.hisardb.point.AdmissionThroughputProbe /tmp/adm 1024 R1024,off 120 4
+ * </pre>
+ */
+public final class AdmissionThroughputProbe {
+    private static final long MIB = 1L << 20;
+    private static final int VALUE_BYTES = PointCommand.MAX_VALUE_BYTES - 1024;
+    private static final int LOAD_IN_FLIGHT = 8;
+
+    private AdmissionThroughputProbe() {
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path root = Files.createDirectories(Path.of(args[0]));
+        int[] sizes = Arrays.stream(args[1].split(",")).mapToInt(Integer::parseInt).toArray();
+        String[] modes = args[2].split(",");
+        int seconds = Integer.parseInt(args[3]);
+        int writers = Integer.parseInt(args[4]);
+        System.out.printf("ENV java=%s os=%s %s cpus=%d maxHeapMiB=%d%n", System.getProperty("java.version"),
+                System.getProperty("os.name"), System.getProperty("os.arch"),
+                Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory() / MIB);
+        for (int size : sizes) {
+            for (String mode : modes) {
+                Path directory = root.resolve(size + "-" + mode);
+                deleteTree(directory);
+                try {
+                    run(directory, size, mode, seconds, writers);
+                } finally {
+                    deleteTree(directory);
+                }
+            }
+        }
+    }
+
+    private static void run(Path directory, int sizeMib, String mode, int seconds, int writers) throws Exception {
+        boolean admission = !mode.equals("off");
+        long reserve = admission ? Long.parseLong(mode.substring(1)) * MIB : 1024 * MIB;
+        Consumer<RaftProperties> tuning = properties -> {
+            properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, reserve);
+            properties.setBoolean(RatisPointNode.REPLAY_DEBT_ADMISSION_KEY, admission);
+            if (!admission) {
+                RaftServerConfigKeys.Snapshot.setAutoTriggerThreshold(properties, reserve / 5 / 2 / MIB);
+            }
+        };
+        RocksPointStore.BeforeWrite none = (term, index, command) -> {};
+        try (var cluster = PointFaultCluster.start(directory, List.of(none, none, none), (from, to) -> true, tuning)) {
+            int leader = cluster.awaitLeader();
+            var node = cluster.nodes().get(leader);
+            Path log = logDirectory(cluster.voterRoot(leader));
+            var random = new Random(sizeMib);
+            var mutations = new AtomicLong(1);
+
+            long loadStart = System.nanoTime();
+            var permits = new Semaphore(LOAD_IN_FLIGHT);
+            var loadFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            for (int key = 0; key < sizeMib; key++) {
+                permits.acquire();
+                if (loadFailure.get() != null) {
+                    throw new IOException("Loading failed", loadFailure.get());
+                }
+                int k = key;
+                var value = randomValue(random);
+                Thread.ofVirtual().start(() -> {
+                    try {
+                        putAdmitted(cluster, node, k, value, mutations);
+                    } catch (Throwable failure) {
+                        loadFailure.compareAndSet(null, failure);
+                    } finally {
+                        permits.release();
+                    }
+                });
+            }
+            permits.acquire(LOAD_IN_FLIGHT);
+            permits.release(LOAD_IN_FLIGHT);
+            if (loadFailure.get() != null) {
+                throw new IOException("Loading failed", loadFailure.get());
+            }
+            double loadSeconds = (System.nanoTime() - loadStart) / 1e9;
+            System.out.printf("LOAD storeMiB=%d mode=%s seconds=%.1f MiBps=%.1f%n", sizeMib, mode, loadSeconds,
+                    sizeMib / loadSeconds);
+
+            var stop = new AtomicBoolean();
+            var latencies = new ConcurrentLinkedQueue<Long>();
+            var getLatencies = new ConcurrentLinkedQueue<Long>();
+            var accepted = new AtomicLong();
+            var rejected = new AtomicLong();
+            var timeouts = new AtomicLong();
+            var errors = new ConcurrentLinkedQueue<String>();
+            var gets = new AtomicLong();
+            var getRejected = new AtomicLong();
+            var getTimeouts = new AtomicLong();
+            var threads = new ArrayList<Thread>();
+            for (int w = 0; w < writers; w++) {
+                var writerRandom = new Random(sizeMib * 31L + w);
+                threads.add(Thread.ofPlatform().name("writer-" + w).start(() -> {
+                    while (!stop.get()) {
+                        int key = writerRandom.nextInt(sizeMib);
+                        var value = randomValue(writerRandom);
+                        long started = System.nanoTime();
+                        try {
+                            node.submit(put(cluster, key, value, mutations)).get(30, TimeUnit.SECONDS);
+                            latencies.add(System.nanoTime() - started);
+                            accepted.incrementAndGet();
+                        } catch (ExecutionException failure) {
+                            if (failure.getCause() instanceof ReplayDebt.Backlog) {
+                                rejected.incrementAndGet();
+                                sleep(50);
+                            } else if (failure.getCause() instanceof TimeoutException) {
+                                timeouts.incrementAndGet();
+                            } else {
+                                errors.add(String.valueOf(failure.getCause()));
+                                sleep(50);
+                            }
+                        } catch (Exception failure) {
+                            errors.add(String.valueOf(failure));
+                        }
+                    }
+                }));
+            }
+            threads.add(Thread.ofPlatform().name("reader").start(() -> {
+                var readerRandom = new Random(7);
+                while (!stop.get()) {
+                    long started = System.nanoTime();
+                    try {
+                        node.submit(new PointCommand.Get(key(readerRandom.nextInt(sizeMib))))
+                                .get(30, TimeUnit.SECONDS);
+                        getLatencies.add(System.nanoTime() - started);
+                        gets.incrementAndGet();
+                    } catch (ExecutionException failure) {
+                        if (failure.getCause() instanceof ReplayDebt.Backlog) {
+                            getRejected.incrementAndGet();
+                        } else if (failure.getCause() instanceof TimeoutException) {
+                            getTimeouts.incrementAndGet();
+                        } else {
+                            errors.add("get " + failure.getCause());
+                        }
+                    } catch (Exception failure) {
+                        errors.add("get " + failure);
+                    }
+                    sleep(20);
+                }
+            }));
+
+            long runStart = System.nanoTime();
+            long maxDebt = 0;
+            long sumDebt = 0;
+            long samples = 0;
+            long firstBase = node.publishedBase().map(TermIndex::getIndex).orElse(-1L);
+            long lastBase = firstBase;
+            int bases = 0;
+            while (System.nanoTime() - runStart < TimeUnit.SECONDS.toNanos(seconds)) {
+                long base = node.publishedBase().map(TermIndex::getIndex).orElse(-1L);
+                if (base != lastBase) {
+                    bases++;
+                    lastBase = base;
+                }
+                try {
+                    long debt = ReplayDebt.sample(log, base);
+                    maxDebt = Math.max(maxDebt, debt);
+                    sumDebt += debt;
+                    samples++;
+                } catch (IOException raced) {
+                    // A segment closed or purged under the listing; the next sample sees it.
+                }
+                sleep(250);
+            }
+            stop.set(true);
+            for (var thread : threads) {
+                thread.join(TimeUnit.SECONDS.toMillis(60));
+            }
+            double runSeconds = (System.nanoTime() - runStart) / 1e9;
+            long[] sorted = latencies.stream().mapToLong(Long::longValue).sorted().toArray();
+            long[] getSorted = getLatencies.stream().mapToLong(Long::longValue).sorted().toArray();
+            long limit = admission ? reserve / 5 : -1;
+            System.out.printf("RUN storeMiB=%d mode=%s DmaxMiB=%.0f seconds=%.0f writers=%d accepted=%d MiBps=%.1f"
+                    + " rejected=%d timeouts=%d errors=%d p50Ms=%.0f p99Ms=%.0f p999Ms=%.0f maxMs=%.0f"
+                    + " meanDebtMiB=%.0f maxDebtMiB=%.0f bases=%d failedPublications=%d gets=%d getRejected=%d"
+                    + " getTimeouts=%d getP99Ms=%.0f getMaxMs=%.0f%n",
+                    sizeMib, mode, limit / (double) MIB, runSeconds, writers, accepted.get(),
+                    accepted.get() * (VALUE_BYTES / (double) MIB) / runSeconds, rejected.get(), timeouts.get(),
+                    errors.size(), percentile(sorted, 0.5), percentile(sorted, 0.99), percentile(sorted, 0.999),
+                    percentile(sorted, 1.0), samples == 0 ? 0 : sumDebt / (double) samples / MIB,
+                    maxDebt / (double) MIB, bases, node.failedPublications(), gets.get(), getRejected.get(),
+                    getTimeouts.get(), percentile(getSorted, 0.99), percentile(getSorted, 1.0));
+            errors.stream().distinct().limit(5).forEach(error -> System.out.println("ERROR " + error));
+        }
+    }
+
+    private static void putAdmitted(PointFaultCluster cluster, RatisPointNode node, int key, ByteString value,
+            AtomicLong mutations) throws Exception {
+        while (true) {
+            try {
+                node.submit(put(cluster, key, value, mutations)).get(60, TimeUnit.SECONDS);
+                return;
+            } catch (ExecutionException failure) {
+                if (!(failure.getCause() instanceof ReplayDebt.Backlog)) {
+                    throw failure;
+                }
+                sleep(50);
+            }
+        }
+    }
+
+    private static PointCommand.Put put(PointFaultCluster cluster, int key, ByteString value, AtomicLong mutations) {
+        return new PointCommand.Put(key(key), value, cluster.incarnation(),
+                PointFaultCluster.uuidV7(PointFaultCluster.NOW, (int) mutations.getAndIncrement()),
+                PointFaultCluster.NOW);
+    }
+
+    private static ByteString key(int key) {
+        return ByteString.copyFromUtf8(String.format("key-%08d", key));
+    }
+
+    private static ByteString randomValue(Random random) {
+        var bytes = new byte[VALUE_BYTES];
+        random.nextBytes(bytes);
+        return ByteString.copyFrom(bytes);
+    }
+
+    private static double percentile(long[] sortedNanos, double fraction) {
+        if (sortedNanos.length == 0) {
+            return 0;
+        }
+        int index = (int) Math.min(sortedNanos.length - 1, Math.ceil(fraction * sortedNanos.length) - 1);
+        return sortedNanos[Math.max(0, index)] / 1e6;
+    }
+
+    private static Path logDirectory(Path voterRoot) throws IOException {
+        try (Stream<Path> groups = Files.list(voterRoot.resolve("raft"))) {
+            return groups.filter(Files::isDirectory).findFirst().orElseThrow().resolve("current");
+        }
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void deleteTree(Path directory) throws IOException {
+        if (!Files.exists(directory)) {
+            return;
+        }
+        Files.walkFileTree(directory, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                Files.delete(file);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult postVisitDirectory(Path dir, IOException failure) throws IOException {
+                if (failure != null) {
+                    throw failure;
+                }
+                Files.delete(dir);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+}

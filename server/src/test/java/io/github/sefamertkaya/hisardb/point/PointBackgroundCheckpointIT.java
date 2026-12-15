@@ -93,6 +93,133 @@ class PointBackgroundCheckpointIT {
     }
 
     /**
+     * Acceptance test 1c: while Ratis answers every snapshot request from its gap check, without calling
+     * {@code takeSnapshot}, the durable base stays unreported and the requests keep coming. Once Ratis calls it again,
+     * the base reaches Ratis's own snapshot index with no further write, and Ratis purges.
+     */
+    @Test
+    @Timeout(120)
+    void requestsAnsweredFromTheGapCheckAreResentUntilRatisHoldsTheDurableBase() throws Exception {
+        try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, purging())) {
+            int leader = cluster.awaitLeader();
+            write(cluster, leader, 0, 40);
+            var node = cluster.nodes().get(0);
+            long before = node.ratisSnapshotIndex();
+            node.useSnapshotRequestGap(Long.MAX_VALUE / 4);
+            var unreported = org.junit.jupiter.api.Assertions.assertThrows(RatisPointNode.UnavailableException.class,
+                    () -> node.takeCheckpoint(3), "Ratis never takes the base while it answers from its gap check");
+            assertTrue(unreported.getMessage().contains("did not take the published base"), unreported::getMessage);
+            TermIndex base = node.publishedBase().orElseThrow();
+            assertTrue(base.getIndex() > Math.max(before, 0), "a base was published: " + base);
+            var answered = node.snapshotRequest().get(10, TimeUnit.SECONDS);
+            assertTrue(answered.isSuccess(), answered::toString);
+            assertTrue(answered.getLogIndex() < base.getIndex(), "the gap check answers with the old index: " + answered);
+            TimeUnit.SECONDS.sleep(2);
+            assertTrue(node.ratisSnapshotIndex() < base.getIndex(), "Ratis still holds the old snapshot index");
+            assertTrue(firstSegmentRetained(cluster.voterRoot(0)), "and purges nothing past it");
+
+            // The report thread is still asking: with the gap back to normal, its next request reaches takeSnapshot.
+            node.useSnapshotRequestGap(1);
+            await(() -> node.ratisSnapshotIndex() == base.getIndex(), "Ratis takes the durable base without writes");
+            assertEquals(Optional.of(base), node.reportedBase());
+            await(() -> !firstSegmentRetained(cluster.voterRoot(0)), "Ratis purges up to the base");
+        }
+    }
+
+    /**
+     * Acceptance test 1d: Ratis's snapshot requests complete while a publication is held and after it fails, with the
+     * old base and never the failed one, and the next publication succeeds: no request is left pending.
+     */
+    @Test
+    @Timeout(120)
+    void aFailedPublicationLeavesNoSnapshotRequestPending() throws Exception {
+        var failing = new AtomicBoolean(true);
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        CheckpointPublisher.Hook hook = cut -> {
+            if (cut == CheckpointPublisher.Cut.MANIFEST_CHECKED && failing.get()) {
+                reached.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new StorageErrors.CheckFailed("Injected publication failure");
+            }
+        };
+        try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, purging(), hook)) {
+            int leader = cluster.awaitLeader();
+            write(cluster, leader, 0, 40);
+            var node = cluster.nodes().get(0);
+            long old = node.ratisSnapshotIndex();
+            var taken = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return node.takeCheckpoint(60);
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+            assertTrue(reached.await(30, TimeUnit.SECONDS), "the publication reaches its manifest check");
+            var whileHeld = node.snapshotRequest().get(5, TimeUnit.SECONDS);
+            assertTrue(whileHeld.isSuccess(), whileHeld::toString);
+            assertTrue(whileHeld.getLogIndex() <= Math.max(old, 0), "a held publication is not reported: " + whileHeld);
+
+            release.countDown();
+            var failure = org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> taken.get(30, TimeUnit.SECONDS));
+            assertTrue(failure.getCause() instanceof java.io.UncheckedIOException, failure::toString);
+            var afterFailure = node.snapshotRequest().get(5, TimeUnit.SECONDS);
+            assertTrue(afterFailure.isSuccess(), afterFailure::toString);
+            assertTrue(afterFailure.getLogIndex() <= Math.max(old, 0), "a failed publication is not reported");
+            assertEquals(Math.max(old, -1), node.ratisSnapshotIndex(), "Ratis holds the old snapshot index");
+            assertTrue(node.health().serving(), "a failed publication is retried, not fatal");
+
+            failing.set(false);
+            TermIndex base = node.takeCheckpoint(60).orElseThrow();
+            // checkpointNow returns once takeSnapshot hands Ratis the base; Ratis records it right after that return.
+            await(() -> node.ratisSnapshotIndex() == base.getIndex(), "the next publication reaches Ratis");
+        }
+    }
+
+    /**
+     * Acceptance test 1e: once the published base covers the applied index, nothing captures again: not the report
+     * thread, the debt mark, the repeated return of the base, nor Ratis's own requests.
+     */
+    @Test
+    @Timeout(120)
+    void anIdleLogStartsNoFurtherCapture() throws Exception {
+        var captures = new java.util.concurrent.atomic.AtomicInteger();
+        try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, purging())) {
+            int leader = cluster.awaitLeader();
+            write(cluster, leader, 0, 40);
+            for (var node : cluster.nodes()) {
+                node.onLocalCheckpointCut(cut -> {
+                    if (cut == LocalCheckpoints.Cut.CAPTURED) {
+                        captures.incrementAndGet();
+                    }
+                });
+            }
+            for (var node : cluster.nodes()) {
+                long applied = node.logProgress().applied();
+                await(() -> node.takeCheckpoint(60).map(TermIndex::getIndex).orElse(-1L) >= applied,
+                        "each voter publishes what it applied");
+            }
+            int settled = captures.get();
+            long failed = cluster.nodes().stream().mapToLong(RatisPointNode::failedPublications).sum();
+            // Longer than the 10 s repeat of an unchanged base and many rounds of the report thread and the mark.
+            long until = System.nanoTime() + Duration.ofSeconds(12).toNanos();
+            while (System.nanoTime() < until) {
+                for (var node : cluster.nodes()) {
+                    assertTrue(node.snapshotRequest().get(5, TimeUnit.SECONDS).isSuccess());
+                }
+                TimeUnit.SECONDS.sleep(1);
+            }
+            assertEquals(settled, captures.get(), "an idle log captures nothing");
+            assertEquals(failed, cluster.nodes().stream().mapToLong(RatisPointNode::failedPublications).sum());
+        }
+    }
+
+    /**
      * With every publication failing, the leader holds Puts at {@code D_max} and then every proposing request at
      * {@code D_max + G}; Deletes and Gets still pass in between. The mark keeps asking for a checkpoint, and once
      * publications succeed again the leader admits Puts again.
@@ -135,7 +262,8 @@ class PointBackgroundCheckpointIT {
                 assertBacklog(held);
                 assertTrue(puts * 2048L < bound, "admitted " + puts + " puts of 2 KiB under a bound of " + bound);
                 // The report thread checks the mark about once a second, and the bound may be reached before that.
-                await(() -> failures.get() > 0, "the mark asks for checkpoints, which fail");
+                // While the mark holds it keeps asking at the backoff's pace, so failures keep coming.
+                await(() -> failures.get() >= 3, "the mark asks again after each failed publication");
 
                 // A Delete and Gets still pass within G.
                 deadline(rpc.stub()).delete(delete(cluster, ByteString.copyFromUtf8("key-0"), 5_000));
@@ -151,6 +279,7 @@ class PointBackgroundCheckpointIT {
                 }
                 assertBacklog(readsHeld);
                 assertTrue(gets > 10, "reads pass while only Puts are held: " + gets);
+                System.out.printf("Reads admitted while Puts were held: %d, within G of %d bytes%n", gets, allowance);
                 long sampled = ReplayDebt.sample(logDirectory(cluster.voterRoot(leader)),
                         node.publishedBase().map(TermIndex::getIndex).orElse(-1L));
                 assertTrue(sampled <= bound + allowance + 64 * 1024 + 4096,
@@ -173,6 +302,237 @@ class PointBackgroundCheckpointIT {
                     }
                 }
                 assertTrue(node.publishedBase().isPresent());
+            }
+        }
+    }
+
+    /**
+     * Acceptance test 7, leader change: with publications failing on every voter, a new leader whose own log after its
+     * base is at the bound samples before it admits, so its first Put is held; Gets pass; once publications succeed it
+     * admits again.
+     */
+    @Test
+    @Timeout(240)
+    void aNewLeaderWithALargeDebtSamplesBeforeItAdmits() throws Exception {
+        var failing = new AtomicBoolean(true);
+        var isolated = new java.util.concurrent.atomic.AtomicReference<org.apache.ratis.protocol.RaftPeerId>();
+        try (var cluster = PointFaultCluster.start(directory, noHooks(),
+                (from, to) -> !from.equals(isolated.get()) && !to.equals(isolated.get()), debtTuning(),
+                failingWhile(failing, new java.util.concurrent.atomic.AtomicInteger()))) {
+            int leader = cluster.awaitLeader();
+            int puts;
+            try (var rpc = cluster.rpc(leader)) {
+                puts = fillUntilHeld(cluster, rpc.stub(), 0);
+                // The estimate counts h per entry, more than the log holds. After a fresh sample the leader may admit a
+                // few more, and a handful of Deletes then puts every voter's log past the bound but well within G.
+                TimeUnit.MILLISECONDS.sleep(1_200);
+                puts += fillUntilHeld(cluster, rpc.stub(), puts);
+                for (int i = 0; i < 16; i++) {
+                    deadline(rpc.stub()).delete(delete(cluster, ByteString.copyFromUtf8("key-" + (puts - 1 - i)),
+                            6_000 + i));
+                }
+            }
+            // The followers hold the same log after the same old base.
+            long committed = cluster.nodes().get(leader).logProgress().committed();
+            for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
+                var node = cluster.nodes().get(slot);
+                await(() -> node.logProgress().applied() >= committed, "every voter applies what was admitted");
+            }
+            isolated.set(cluster.peerId(leader));
+            int next = cluster.awaitLeaderExcluding(leader);
+            try (var rpc = cluster.rpc(next)) {
+                var stub = rpc.stub();
+                var first = org.junit.jupiter.api.Assertions.assertThrows(StatusRuntimeException.class,
+                        () -> deadline(stub).put(cluster.put(ByteString.copyFromUtf8("new-leader"), VALUE, 7_000)));
+                assertBacklog(first);
+                assertTrue(cluster.nodes().get(next).replayDebt() > DEBT_BOUND - 4096,
+                        "the new leader sampled its own log: " + cluster.nodes().get(next).replayDebt());
+                assertEquals(VALUE, deadline(stub).get(PointFaultCluster.get(ByteString.copyFromUtf8("key-1")))
+                        .getValue(), "the new leader serves reads within G");
+
+                failing.set(false);
+                putOnceAdmitted(cluster, stub, ByteString.copyFromUtf8("new-leader"), 7_001);
+                assertTrue(cluster.nodes().get(next).publishedBase().isPresent());
+            }
+            System.out.printf("Leader change at the bound: %d Puts admitted before the hold%n", puts);
+        }
+    }
+
+    /**
+     * Acceptance test 7, Deletes at Low: a leader that is Low on space and above {@code D_max} reports
+     * {@code STORAGE_SPACE_LOW} for Puts (ADR 0006 is checked first), still admits Deletes up to {@code D_max + G} and
+     * applies them, then holds them with {@code CHECKPOINT_BACKLOG}. Once a checkpoint publishes and space returns, it
+     * admits Puts again.
+     */
+    @Test
+    @Timeout(240)
+    void deletesAtLowPassAboveTheBoundUntilTheReadAllowanceIsSpent() throws Exception {
+        var failing = new AtomicBoolean(true);
+        try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, debtTuning(),
+                failingWhile(failing, new java.util.concurrent.atomic.AtomicInteger()))) {
+            int leader = cluster.awaitLeader();
+            var node = cluster.nodes().get(leader);
+            try (var rpc = cluster.rpc(leader)) {
+                var stub = rpc.stub();
+                int puts = fillUntilHeld(cluster, stub, 0);
+                long low = node.storage().reserveBytes() + 1;
+                node.storage().useProbe(() -> low);
+                assertEquals(StorageSpace.Level.LOW, node.storage().sample());
+                var refused = org.junit.jupiter.api.Assertions.assertThrows(StatusRuntimeException.class,
+                        () -> deadline(stub).put(cluster.put(ByteString.copyFromUtf8("low"), VALUE, 8_000)));
+                assertEquals(PointRpcService.STORAGE_SPACE_LOW,
+                        refused.getTrailers().get(PointRpcService.REJECTION_REASON), "space is reported first");
+
+                int deletes = 0;
+                StatusRuntimeException held = null;
+                while (held == null && deletes < puts) {
+                    try {
+                        deadline(stub).delete(delete(cluster, ByteString.copyFromUtf8("key-" + deletes),
+                                10_000 + deletes));
+                        deletes++;
+                    } catch (StatusRuntimeException rejected) {
+                        held = rejected;
+                    }
+                }
+                assertTrue(deletes > 10, "Deletes pass at Low above the bound: " + deletes);
+                assertTrue(deadline(stub).get(PointFaultCluster.get(ByteString.copyFromUtf8("key-0"))).hasMissing(),
+                        "and they apply");
+                if (held != null) {
+                    assertBacklog(held);
+                }
+                System.out.printf("Deletes admitted at Low above D_max: %d of %d keys%n", deletes, puts);
+
+                failing.set(false);
+                node.storage().useProbe(() -> Long.MAX_VALUE / 4);
+                assertEquals(StorageSpace.Level.NORMAL, node.storage().sample());
+                putOnceAdmitted(cluster, stub, ByteString.copyFromUtf8("after-low"), 8_001);
+            }
+        }
+    }
+
+    /**
+     * Measures the per-entry overhead {@code h} that the debt estimate adds to each admitted command: log bytes minus
+     * command bytes, divided by the commands, over closed segments. Metadata entries Ratis writes between commands count
+     * against the commands, as the bound needs. The provisional {@code h} must not underestimate it.
+     */
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"16, 1500, 1", "16, 4000, 64", "1024, 4000, 64", "65536, 300, 16",
+            "1047552, 40, 4"})
+    @Timeout(300)
+    void thePerEntryOverheadStaysBelowTheProvisionalH(int valueBytes, int count, int inFlight) throws Exception {
+        // Several closed segments per case; small entries get small segments and buffers, large ones the production ones.
+        long segment = Math.max(64L << 10, 4L * valueBytes + (64 << 10));
+        boolean small = valueBytes < 4096;
+        Consumer<RaftProperties> tuning = properties -> {
+            RaftServerConfigKeys.Log.setSegmentSizeMax(properties, SizeInBytes.valueOf(segment));
+            RaftServerConfigKeys.Log.setPreallocatedSize(properties, SizeInBytes.valueOf(small ? 16 << 10 : 64 << 10));
+            if (small) {
+                RaftServerConfigKeys.Log.setWriteBufferSize(properties, SizeInBytes.valueOf(32 << 10));
+                RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, SizeInBytes.valueOf(16 << 10));
+            }
+            // A smaller segment than the default 32 MB needs a smaller pending limit to pass the startup check.
+            RaftServerConfigKeys.Write.setByteLimit(properties, SizeInBytes.valueOf("16MB"));
+        };
+        try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, tuning)) {
+            int leader = cluster.awaitLeader();
+            var node = cluster.nodes().get(leader);
+            var value = ByteString.copyFrom(new byte[valueBytes]);
+            long start = node.logProgress().applied();
+            var permits = new java.util.concurrent.Semaphore(inFlight);
+            var futures = new java.util.ArrayList<CompletableFuture<?>>();
+            for (int i = 0; i < count; i++) {
+                permits.acquire();
+                var put = new PointCommand.Put(ByteString.copyFromUtf8("h-" + i), value, cluster.incarnation(),
+                        PointFaultCluster.uuidV7(PointFaultCluster.NOW, 20_000 + i), PointFaultCluster.NOW);
+                futures.add(node.submit(put).whenComplete((result, failure) -> permits.release()));
+            }
+            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).get(240, TimeUnit.SECONDS);
+            long logBytes = 0;
+            long commandBytes = 0;
+            long commands = 0;
+            long entries = 0;
+            try (Stream<Path> files = Files.list(logDirectory(cluster.voterRoot(leader)))) {
+                for (Path file : (Iterable<Path>) files::iterator) {
+                    var closed = java.util.regex.Pattern.compile("log_(\\d+)-(\\d+)")
+                            .matcher(file.getFileName().toString());
+                    if (!closed.matches() || Long.parseLong(closed.group(1)) <= start) {
+                        continue;
+                    }
+                    // A closed segment is truncated to its entries after the 8-byte format header.
+                    logBytes += Files.size(file) - 8;
+                    for (long index = Long.parseLong(closed.group(1)); index <= Long.parseLong(closed.group(2));
+                            index++) {
+                        entries++;
+                        var command = node.commandAt(index);
+                        if (command.isPresent()) {
+                            commands++;
+                            commandBytes += PointCommandCodec.encode(command.get()).size();
+                        }
+                    }
+                }
+            }
+            assertTrue(commands > 0, "closed segments hold commands");
+            double h = (double) (logBytes - commandBytes) / commands;
+            System.out.printf("OVERHEAD valueBytes=%d inFlight=%d commands=%d entries=%d logBytes=%d commandBytes=%d"
+                    + " h=%.1f%n", valueBytes, inFlight, commands, entries, logBytes, commandBytes, h);
+            assertTrue(h <= ReplayDebt.DEFAULT_ENTRY_OVERHEAD_BYTES,
+                    "the provisional h of " + ReplayDebt.DEFAULT_ENTRY_OVERHEAD_BYTES + " bytes covers " + h);
+        }
+    }
+
+    private static final long DEBT_BOUND = 256 << 10;
+    private static final long DEBT_ALLOWANCE = 64 << 10;
+    // Below the 4096-byte log buffer of the small-segment profile.
+    private static final ByteString VALUE = ByteString.copyFrom(new byte[2048]);
+
+    private static Consumer<RaftProperties> debtTuning() {
+        return properties -> {
+            smallSegments().accept(properties);
+            properties.setLong(RatisPointNode.REPLAY_DEBT_MAX_KEY, DEBT_BOUND);
+            properties.setLong(RatisPointNode.REPLAY_DEBT_READ_ALLOWANCE_KEY, DEBT_ALLOWANCE);
+            properties.setLong(RatisPointNode.CHECKPOINT_BACKOFF_KEY, 100);
+        };
+    }
+
+    private static CheckpointPublisher.Hook failingWhile(AtomicBoolean failing,
+            java.util.concurrent.atomic.AtomicInteger failures) {
+        return cut -> {
+            if (cut == CheckpointPublisher.Cut.MANIFEST_CHECKED && failing.get()) {
+                failures.incrementAndGet();
+                throw new StorageErrors.CheckFailed("Injected publication failure");
+            }
+        };
+    }
+
+    /** Puts 2 KiB values from {@code first} until the leader holds one with CHECKPOINT_BACKLOG. Returns the count. */
+    private static int fillUntilHeld(PointFaultCluster cluster, PointServiceGrpc.PointServiceBlockingStub stub,
+            int first) {
+        int puts = first;
+        while (puts < first + 1_000) {
+            try {
+                deadline(stub).put(cluster.put(ByteString.copyFromUtf8("key-" + puts), VALUE, puts + 1));
+                puts++;
+            } catch (StatusRuntimeException rejected) {
+                assertBacklog(rejected);
+                return puts - first;
+            }
+        }
+        fail("The leader never held a Put");
+        return -1;
+    }
+
+    private static void putOnceAdmitted(PointFaultCluster cluster, PointServiceGrpc.PointServiceBlockingStub stub,
+            ByteString key, int mutation) throws InterruptedException {
+        long until = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (true) {
+            try {
+                deadline(stub).put(cluster.put(key, VALUE, mutation));
+                return;
+            } catch (StatusRuntimeException rejected) {
+                if (System.nanoTime() > until) {
+                    fail("The leader never admitted a Put again: " + rejected);
+                }
+                TimeUnit.MILLISECONDS.sleep(100);
             }
         }
     }

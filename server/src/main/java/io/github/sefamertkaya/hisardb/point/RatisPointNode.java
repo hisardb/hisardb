@@ -440,10 +440,30 @@ final class RatisPointNode implements AutoCloseable {
         stateMachine.onLocalCheckpointCut(hook);
     }
 
+    /** How many background publications failed, cancellations excluded. */
+    long failedPublications() {
+        return stateMachine.failedPublications();
+    }
+
     /** The base Ratis last took from the state machine (ADR 0009 decision A4). */
     Optional<TermIndex> reportedBase() {
         return stateMachine.reportedBase();
     }
+
+    /** The snapshot index Ratis itself holds: the last base {@code takeSnapshot} returned, which bounds its purge. */
+    long ratisSnapshotIndex() throws IOException {
+        return server.getDivision(groupId).getRaftLog().getSnapshotIndex();
+    }
+
+    /**
+     * Test hook: the creation gap of the snapshot requests this node sends (normally 1). A gap above the applied index
+     * makes Ratis answer each request from its gap check without calling {@code takeSnapshot}.
+     */
+    void useSnapshotRequestGap(long gap) {
+        snapshotRequestGap = gap;
+    }
+
+    private volatile long snapshotRequestGap = 1;
 
     /** The first index the Raft log still holds: it rises when Ratis purges. */
     long logStartIndex() throws IOException {
@@ -517,13 +537,18 @@ final class RatisPointNode implements AutoCloseable {
      * when the log is idle. The reply proves nothing: Ratis also answers from its gap check and its request timeout.
      */
     private void sendSnapshotRequest() {
-        var request = SnapshotManagementRequest.newCreate(clientId, server.getId(), groupId, CallId.getAndIncrement(),
-                TimeUnit.SECONDS.toMillis(30), 1);
         try {
-            server.snapshotManagementAsync(request);
+            snapshotRequest();
         } catch (RuntimeException ignored) {
             // Sent again by the report thread or at a later sample.
         }
+    }
+
+    /** Sends Ratis one snapshot request and returns its reply. Package-private so that tests can watch replies. */
+    CompletableFuture<RaftClientReply> snapshotRequest() {
+        var request = SnapshotManagementRequest.newCreate(clientId, server.getId(), groupId, CallId.getAndIncrement(),
+                TimeUnit.SECONDS.toMillis(30), snapshotRequestGap);
+        return server.snapshotManagementAsync(request);
     }
 
     /**
