@@ -8,6 +8,7 @@ import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.protobuf.ByteString;
+import io.github.sefamertkaya.hisardb.v1.PointServiceGrpc;
 import io.github.sefamertkaya.hisardb.v1.PutRequest;
 import io.github.sefamertkaya.hisardb.v1.PutResponse;
 import io.grpc.Status;
@@ -122,9 +123,19 @@ class PointReplayDebtDiskFaultIT {
             long settledUsable;
             PointVoterProcess.RestartCheck check;
             try (var watch = new UsableWatch(root)) {
+                long recovering = System.nanoTime();
                 var restarted = cluster.recover(victim, sizes.options());
+                long readyMillis = Duration.ofNanos(System.nanoTime() - recovering).toMillis();
                 try {
-                    DiskFaultCluster.awaitApplied(restarted, committed);
+                    // M1-16: the replay runs after the voter is ready, one synced batch per entry, so its length
+                    // follows the disk. A voter that keeps applying is waited for; one that stops fails the test.
+                    var applied = DiskFaultCluster.awaitAppliedWhileProgressing(restarted, committed,
+                            Duration.ofSeconds(30), Duration.ofMinutes(10));
+                    long base = restarted.restoredFrom().orElse(-1);
+                    long millis = applied.getLast().millis();
+                    System.out.printf("REPLAY valueBytes=%d base=%d committed=%d readyAfterMs=%d appliedAfterMs=%d"
+                            + " entriesPerSecond=%.0f timeline=%s%n", valueBytes, base, committed, readyMillis, millis,
+                            (committed - base) * 1000.0 / Math.max(1, millis), applied);
                 } catch (AssertionError stuck) {
                     System.out.println(
                             PointVoterProcess.describeAll("restart-at-bound", cluster.size(), cluster::voter));
@@ -150,6 +161,43 @@ class PointReplayDebtDiskFaultIT {
     }
 
     /** Puts through the leader until it rejects one with CHECKPOINT_BACKLOG; returns the Puts it admitted. */
+    /**
+     * Sends one fill Put. A Put that timed out in consensus has an unknown outcome; it is sent again with the same
+     * mutation ID, as a client does, at most five times. With 128-byte values the 256 Puts in flight queue behind apply,
+     * which syncs one RocksDB batch per entry and starts slowly on a new device, so a Put may wait longer than the
+     * 5 s submission timeout (M1-16 repeat runs). The test is about the restart, not about that latency.
+     */
+    private static void send(PointServiceGrpc.PointServiceFutureStub stub, PutRequest request, int attempt,
+            AtomicLong admitted, AtomicLong retried, AtomicReference<StatusRuntimeException> held,
+            AtomicReference<Throwable> failure, Semaphore permits) {
+        Futures.addCallback(stub.withDeadlineAfter(60, TimeUnit.SECONDS).put(request),
+                new FutureCallback<PutResponse>() {
+                    @Override
+                    public void onSuccess(PutResponse response) {
+                        admitted.incrementAndGet();
+                        permits.release();
+                    }
+
+                    @Override
+                    public void onFailure(Throwable thrown) {
+                        if (thrown instanceof StatusRuntimeException rejected
+                                && rejected.getStatus().getCode() == Status.Code.RESOURCE_EXHAUSTED
+                                && PointRpcService.CHECKPOINT_BACKLOG.equals(
+                                        rejected.getTrailers().get(PointRpcService.REJECTION_REASON))) {
+                            held.compareAndSet(null, rejected);
+                        } else if (thrown instanceof StatusRuntimeException timedOut
+                                && timedOut.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED && attempt < 5) {
+                            retried.incrementAndGet();
+                            send(stub, request, attempt + 1, admitted, retried, held, failure, permits);
+                            return;
+                        } else {
+                            failure.compareAndSet(null, thrown);
+                        }
+                        permits.release();
+                    }
+                }, MoreExecutors.directExecutor());
+    }
+
     private static long fillUntilHeld(DiskFaultCluster cluster, int leader, int valueBytes, int inFlight)
             throws Exception {
         var stub = cluster.voter(leader).futureStub();
@@ -158,6 +206,7 @@ class PointReplayDebtDiskFaultIT {
         var held = new AtomicReference<StatusRuntimeException>();
         var failure = new AtomicReference<Throwable>();
         var admitted = new AtomicLong();
+        var retried = new AtomicLong();
         long until = System.nanoTime() + Duration.ofMinutes(15).toNanos();
         for (int i = 0; held.get() == null && failure.get() == null; i++) {
             if (System.nanoTime() > until) {
@@ -169,31 +218,14 @@ class PointReplayDebtDiskFaultIT {
             var request = PutRequest.newBuilder().setKey(ByteString.copyFromUtf8("debt-" + i))
                     .setValue(ByteString.copyFrom(bytes)).setClusterIncarnation(cluster.incarnation)
                     .setMutationId(PointFaultCluster.uuidV7(PointFaultCluster.NOW, i + 1)).build();
-            Futures.addCallback(stub.withDeadlineAfter(60, TimeUnit.SECONDS).put(request),
-                    new FutureCallback<PutResponse>() {
-                        @Override
-                        public void onSuccess(PutResponse response) {
-                            admitted.incrementAndGet();
-                            permits.release();
-                        }
-
-                        @Override
-                        public void onFailure(Throwable thrown) {
-                            if (thrown instanceof StatusRuntimeException rejected
-                                    && rejected.getStatus().getCode() == Status.Code.RESOURCE_EXHAUSTED
-                                    && PointRpcService.CHECKPOINT_BACKLOG.equals(
-                                            rejected.getTrailers().get(PointRpcService.REJECTION_REASON))) {
-                                held.compareAndSet(null, rejected);
-                            } else {
-                                failure.compareAndSet(null, thrown);
-                            }
-                            permits.release();
-                        }
-                    }, MoreExecutors.directExecutor());
+            send(stub, request, 0, admitted, retried, held, failure, permits);
         }
         permits.acquire(inFlight);
         if (failure.get() != null) {
             throw new AssertionError("A Put failed otherwise than by the debt bound", failure.get());
+        }
+        if (retried.get() > 0) {
+            System.out.println("Fill: " + retried.get() + " Puts timed out in consensus and were sent again");
         }
         return admitted.get();
     }

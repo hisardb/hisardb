@@ -287,6 +287,44 @@ final class DiskFaultCluster implements AutoCloseable {
         }
     }
 
+    /** Where a voter's applied index stood {@code millis} after a wait began. */
+    record AppliedSample(long millis, long applied) {}
+
+    /**
+     * Waits until {@code voter} has applied {@code index} for as long as it keeps applying: fails when its applied index
+     * does not move for {@code stall}, or after {@code cap} in all. Returns its applied index every five seconds and at
+     * the end, so that a slow replay can be told from a stopped one (M1-16).
+     */
+    static java.util.List<AppliedSample> awaitAppliedWhileProgressing(PointVoterProcess voter, long index,
+            Duration stall, Duration cap) throws Exception {
+        long start = System.nanoTime();
+        var samples = new ArrayList<AppliedSample>();
+        long applied = voter.progress().applied();
+        long movedAt = start;
+        long sampledAt = start - Duration.ofSeconds(5).toNanos();
+        while (true) {
+            long now = System.nanoTime();
+            long current = voter.progress().applied();
+            if (current != applied) {
+                applied = current;
+                movedAt = now;
+            }
+            if (applied >= index || now - sampledAt >= Duration.ofSeconds(5).toNanos()) {
+                samples.add(new AppliedSample(Duration.ofNanos(now - start).toMillis(), applied));
+                sampledAt = now;
+            }
+            if (applied >= index) {
+                return samples;
+            }
+            if (now - movedAt > stall.toNanos() || now - start > cap.toNanos()) {
+                fail("A voter applied " + applied + " and never reached " + index + (now - movedAt > stall.toNanos()
+                        ? "; its applied index did not move for " + stall : "; still applying after " + cap)
+                        + "\nApplied over time: " + samples + "\n" + voter.describeFailure());
+            }
+            TimeUnit.MILLISECONDS.sleep(25);
+        }
+    }
+
     static void awaitApplied(PointVoterProcess voter, long index) throws Exception {
         long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
         long applied;
