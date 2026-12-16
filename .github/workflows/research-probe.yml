@@ -5,7 +5,7 @@ run-name: "Research probe: ${{ inputs.probe }} ${{ inputs.sizes }} x${{ inputs.s
 # a pull request, and it is not a test: it prints measurements for a research note. Start it with
 #   gh workflow run research-probe.yml --ref <branch> -f sizes=1024,4096 -f samples=3
 #   gh workflow run research-probe.yml --ref <branch> -f probe=AdmissionThroughputProbe -f sizes=1024,4096 \
-#     -f modes=R1024,R2048,off -f seconds=120 -f writers=4
+#     -f modes=R1024,off1024,R2048,off2048 -f seconds=120 -f writers=4
 # See docs/research/2026-12-15-checkpoint-cost.md and docs/research/2026-12-15-async-checkpoint.md.
 on:
   workflow_dispatch:
@@ -26,8 +26,8 @@ on:
         default: '3'
         type: string
       modes:
-        description: 'Admission modes, R<MiB> or off (AdmissionThroughputProbe)'
-        default: 'R1024,R2048,off'
+        description: 'Admission modes, R<MiB> or off<MiB> (AdmissionThroughputProbe; samples = repetitions)'
+        default: 'R1024,off1024,R2048,off2048'
         type: string
       seconds:
         description: 'Sustained seconds per mode (AdmissionThroughputProbe)'
@@ -45,7 +45,7 @@ jobs:
   checkpoint-cost:
     name: Checkpoint cost (Linux x86-64, JDK 25)
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 300
     steps:
       # Third-party actions are pinned to full commit SHAs. The comment names the reviewed tag.
       - name: Check out the repository
@@ -96,11 +96,11 @@ jobs:
           [[ "$SIZES" =~ ^[0-9]+(,[0-9]+)*$ && "$SAMPLES" =~ ^[0-9]+$ ]] || { echo "Invalid inputs"; exit 1; }
           classpath="$RUNNER_TEMP/probe:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")"
           if [[ "$PROBE" == AdmissionThroughputProbe ]]; then
-            [[ "$MODES" =~ ^(R[0-9]+|off)(,(R[0-9]+|off))*$ && "$SECONDS_PER_MODE" =~ ^[0-9]+$ \
+            [[ "$MODES" =~ ^(R[0-9]+|off[0-9]*)(,(R[0-9]+|off[0-9]*))*$ && "$SECONDS_PER_MODE" =~ ^[0-9]+$ \
               && "$WRITERS" =~ ^[0-9]+$ ]] || { echo "Invalid inputs"; exit 1; }
             java --enable-native-access=ALL-UNNAMED -cp "$classpath" \
               io.github.sefamertkaya.hisardb.point.AdmissionThroughputProbe "$RUNNER_TEMP/adm" "$SIZES" "$MODES" \
-              "$SECONDS_PER_MODE" "$WRITERS" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/cost.txt"
+              "$SECONDS_PER_MODE" "$WRITERS" "$SAMPLES" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/cost.txt"
           else
             java --enable-native-access=ALL-UNNAMED -cp "$classpath" \
               io.github.sefamertkaya.hisardb.point.CheckpointCostProbe "$RUNNER_TEMP/cost" "$SIZES" "$SAMPLES" true \

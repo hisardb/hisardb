@@ -28,17 +28,21 @@ import org.apache.ratis.server.protocol.TermIndex;
  * M1-14 research probe for ADR 0009 acceptance tests 2 and 7: sustained Puts on a three-voter in-process group, with
  * the replay debt admission at several restart reserves and without it. See docs/research/2026-12-15-async-checkpoint.md.
  *
- * <p>Arguments: {@code DIR SIZES_MIB MODES SECONDS WRITERS}, for example {@code /tmp/adm 1024,4096 R1024,R2048,off 120 4}.
+ * <p>Arguments: {@code DIR SIZES_MIB MODES SECONDS WRITERS [REPEATS]}, for example
+ * {@code /tmp/adm 1024,4096 R1024,off1024,R2048,off2048 120 4 2}.
  * For each size and mode it starts a fresh group under {@code DIR}, loads that many distinct keys with random 1 MiB
- * values through the leader (retrying a {@code CHECKPOINT_BACKLOG} rejection), and prints a {@code LOAD} line. Then, for
+ * values through the leader (retrying a {@code CHECKPOINT_BACKLOG} rejection), and prints a {@code LOAD} line. Every voter
+ * then takes a checkpoint, so each mode starts with no debt and no publication in flight. Then, for
  * {@code SECONDS}, {@code WRITERS} closed-loop threads overwrite random loaded keys, so the store keeps its size, while
  * one reader issues a linearizable Get every 20 ms. A writer that is rejected with {@code CHECKPOINT_BACKLOG} waits 50 ms
  * and tries a new Put. The probe samples the leader's replay debt from its log directory every 250 ms. It prints one
- * {@code RUN} line per mode.
+ * {@code RUN} line per mode and repetition; the modes alternate within each repetition.
  *
  * <p>Modes: {@code R<MiB>} runs with admission on and that restart reserve, so {@code D_max = R / 5} and the request
- * mark is {@code D_max / 2}. {@code off} runs without admission and with Ratis's entry trigger set to the default
- * mark's bytes in 1 MiB entries (102 entries), so checkpoints start at the same point but nothing bounds the debt.
+ * mark is {@code D_max / 2}. {@code off<MiB>} runs without admission and with Ratis's entry trigger set to the mark's bytes
+ * of that reserve in 1 MiB entries ({@code off1024}: 102 entries), so checkpoints start at about the same point but
+ * nothing bounds the debt. {@code off} alone means {@code off1024}. Admission requests a checkpoint from the report
+ * thread about once a second; Ratis's trigger fires on the next apply, so the two still differ in when they start one.
  *
  * <p>A Put that has no reply within the 5 s submission timeout counts as a timeout: the RPC layer answers it with
  * {@code DEADLINE_EXCEEDED}. Everything runs in one JVM on one disk, so the three voters share the device; the numbers
@@ -50,7 +54,7 @@ import org.apache.ratis.server.protocol.TermIndex;
  * javac -d /tmp/probe -cp server/target/classes:$(cat /tmp/cp.txt) scripts/research/AdmissionThroughputProbe.java \
  *     server/src/test/java/io/github/sefamertkaya/hisardb/point/PointFaultCluster.java
  * java --enable-native-access=ALL-UNNAMED -cp /tmp/probe:server/target/classes:$(cat /tmp/cp.txt) \
- *     io.github.sefamertkaya.hisardb.point.AdmissionThroughputProbe /tmp/adm 1024 R1024,off 120 4
+ *     io.github.sefamertkaya.hisardb.point.AdmissionThroughputProbe /tmp/adm 1024 R1024,off1024 120 4
  * </pre>
  */
 public final class AdmissionThroughputProbe {
@@ -67,26 +71,31 @@ public final class AdmissionThroughputProbe {
         String[] modes = args[2].split(",");
         int seconds = Integer.parseInt(args[3]);
         int writers = Integer.parseInt(args[4]);
+        int repeats = args.length > 5 ? Integer.parseInt(args[5]) : 1;
         System.out.printf("ENV java=%s os=%s %s cpus=%d maxHeapMiB=%d%n", System.getProperty("java.version"),
                 System.getProperty("os.name"), System.getProperty("os.arch"),
                 Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory() / MIB);
         for (int size : sizes) {
-            for (String mode : modes) {
-                Path directory = root.resolve(size + "-" + mode);
-                deleteTree(directory);
-                Files.createDirectories(directory);
-                try {
-                    run(directory, size, mode, seconds, writers);
-                } finally {
+            for (int repeat = 1; repeat <= repeats; repeat++) {
+                for (String mode : modes) {
+                    Path directory = root.resolve(size + "-" + mode + "-" + repeat);
                     deleteTree(directory);
+                    Files.createDirectories(directory);
+                    try {
+                        run(directory, size, mode, seconds, writers, repeat);
+                    } finally {
+                        deleteTree(directory);
+                    }
                 }
             }
         }
     }
 
-    private static void run(Path directory, int sizeMib, String mode, int seconds, int writers) throws Exception {
-        boolean admission = !mode.equals("off");
-        long reserve = admission ? Long.parseLong(mode.substring(1)) * MIB : 1024 * MIB;
+    private static void run(Path directory, int sizeMib, String mode, int seconds, int writers, int repeat)
+            throws Exception {
+        boolean admission = !mode.startsWith("off");
+        String reserveMib = admission ? mode.substring(1) : mode.substring(3);
+        long reserve = (reserveMib.isEmpty() ? 1024 : Long.parseLong(reserveMib)) * MIB;
         Consumer<RaftProperties> tuning = properties -> {
             properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, reserve);
             properties.setBoolean(RatisPointNode.REPLAY_DEBT_ADMISSION_KEY, admission);
@@ -128,8 +137,13 @@ public final class AdmissionThroughputProbe {
                 throw new IOException("Loading failed", loadFailure.get());
             }
             double loadSeconds = (System.nanoTime() - loadStart) / 1e9;
-            System.out.printf("LOAD storeMiB=%d mode=%s seconds=%.1f MiBps=%.1f%n", sizeMib, mode, loadSeconds,
+            System.out.printf("LOAD storeMiB=%d mode=%s repeat=%d seconds=%.1f MiBps=%.1f%n", sizeMib, mode, repeat,
+                    loadSeconds,
                     sizeMib / loadSeconds);
+            // Each mode starts from a durable base on every voter, with no publication in flight.
+            for (var voter : cluster.nodes()) {
+                voter.takeCheckpoint(1_800);
+            }
 
             var stop = new AtomicBoolean();
             var latencies = new ConcurrentLinkedQueue<Long>();
@@ -163,6 +177,8 @@ public final class AdmissionThroughputProbe {
                                 errors.add(String.valueOf(failure.getCause()));
                                 sleep(50);
                             }
+                        } catch (TimeoutException hung) {
+                            timeouts.incrementAndGet();
                         } catch (Exception failure) {
                             errors.add(String.valueOf(failure));
                         }
@@ -186,6 +202,8 @@ public final class AdmissionThroughputProbe {
                         } else {
                             errors.add("get " + failure.getCause());
                         }
+                    } catch (TimeoutException hung) {
+                        getTimeouts.incrementAndGet();
                     } catch (Exception failure) {
                         errors.add("get " + failure);
                     }
@@ -224,11 +242,13 @@ public final class AdmissionThroughputProbe {
             long[] sorted = latencies.stream().mapToLong(Long::longValue).sorted().toArray();
             long[] getSorted = getLatencies.stream().mapToLong(Long::longValue).sorted().toArray();
             long limit = admission ? reserve / 5 : -1;
-            System.out.printf("RUN storeMiB=%d mode=%s DmaxMiB=%.0f seconds=%.0f writers=%d accepted=%d MiBps=%.1f"
-                    + " rejected=%d timeouts=%d errors=%d p50Ms=%.0f p99Ms=%.0f p999Ms=%.0f maxMs=%.0f"
+            long mark = reserve / 5 / 2;
+            System.out.printf("RUN storeMiB=%d mode=%s repeat=%d markMiB=%.0f DmaxMiB=%.0f seconds=%.0f writers=%d"
+                    + " accepted=%d"
+                    + " MiBps=%.1f rejected=%d timeouts=%d errors=%d p50Ms=%.0f p99Ms=%.0f p999Ms=%.0f maxMs=%.0f"
                     + " meanDebtMiB=%.0f maxDebtMiB=%.0f bases=%d failedPublications=%d gets=%d getRejected=%d"
                     + " getTimeouts=%d getP99Ms=%.0f getMaxMs=%.0f%n",
-                    sizeMib, mode, limit / (double) MIB, runSeconds, writers, accepted.get(),
+                    sizeMib, mode, repeat, mark / (double) MIB, limit / (double) MIB, runSeconds, writers, accepted.get(),
                     accepted.get() * (VALUE_BYTES / (double) MIB) / runSeconds, rejected.get(), timeouts.get(),
                     errors.size(), percentile(sorted, 0.5), percentile(sorted, 0.99), percentile(sorted, 0.999),
                     percentile(sorted, 1.0), samples == 0 ? 0 : sumDebt / (double) samples / MIB,
