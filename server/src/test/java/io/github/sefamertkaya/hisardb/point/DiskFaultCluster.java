@@ -131,7 +131,7 @@ final class DiskFaultCluster implements AutoCloseable {
         try {
             restarted.awaitReady();
         } catch (IOException notReady) {
-            throw new IOException("The voter did not restart. " + restarted.describe(), notReady);
+            throw new IOException("The voter did not restart. " + restarted.describeFailure(), notReady);
         }
         return restarted;
     }
@@ -275,10 +275,15 @@ final class DiskFaultCluster implements AutoCloseable {
 
     void awaitCaughtUp(int excluded) throws Exception {
         long committed = voter(awaitLeader(excluded)).sampleProgress().committed();
-        for (int slot = 0; slot < size(); slot++) {
-            if (slot != excluded) {
-                awaitApplied(voter(slot), committed);
+        try {
+            for (int slot = 0; slot < size(); slot++) {
+                if (slot != excluded) {
+                    awaitApplied(voter(slot), committed);
+                }
             }
+        } catch (AssertionError stalled) {
+            System.out.println(PointVoterProcess.describeAll("caught-up", size(), this::voter));
+            throw stalled;
         }
     }
 
@@ -292,7 +297,7 @@ final class DiskFaultCluster implements AutoCloseable {
             }
             TimeUnit.MILLISECONDS.sleep(25);
         } while (System.nanoTime() < deadline);
-        fail("A voter applied " + applied + " and never reached " + index + "\n" + voter.describe());
+        fail("A voter applied " + applied + " and never reached " + index + "\n" + voter.describeFailure());
     }
 
     /** The store generations a restart built so far in a voter's directory. */

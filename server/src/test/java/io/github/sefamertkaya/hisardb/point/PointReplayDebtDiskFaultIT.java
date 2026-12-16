@@ -126,9 +126,8 @@ class PointReplayDebtDiskFaultIT {
                 try {
                     DiskFaultCluster.awaitApplied(restarted, committed);
                 } catch (AssertionError stuck) {
-                    for (int slot = 0; slot < cluster.size(); slot++) {
-                        System.out.println("Stuck: voter " + slot + " " + cluster.voter(slot).progress());
-                    }
+                    System.out.println(
+                            PointVoterProcess.describeAll("restart-at-bound", cluster.size(), cluster::voter));
                     throw stuck;
                 }
                 long applied = System.currentTimeMillis();

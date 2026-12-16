@@ -26,6 +26,10 @@ on:
         description: 'Failsafe -Dit.test selection, such as PointInstallDiskFaultIT or a Class#method pattern'
         default: '*DiskFaultIT'
         type: string
+      copies:
+        description: 'Independent copies of the run in parallel jobs, as a JSON array of labels, such as [1,2,3] (M1-16)'
+        default: '[1]'
+        type: string
 
 permissions:
   contents: read
@@ -67,9 +71,14 @@ jobs:
           fi
 
   disk-faults:
-    name: Disk fault suites (Linux x86-64, JDK 25)
+    name: Disk fault suites (Linux x86-64, JDK 25) ${{ matrix.copy }}
     needs: reuse
     if: ${{ !cancelled() && needs.reuse.outputs.run == '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # A manual run may repeat a selection to reproduce a rare failure; every other run is one copy.
+        copy: ${{ fromJSON(inputs.copies || '[1]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -106,9 +115,10 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: disk-fault-reports-${{ github.run_attempt }}
+          name: disk-fault-reports-${{ github.run_attempt }}-${{ matrix.copy }}
           path: |
             **/target/failsafe-reports/
+            **/target/child-consoles/
             **/hs_err_pid*.log
           if-no-files-found: warn
           retention-days: 14

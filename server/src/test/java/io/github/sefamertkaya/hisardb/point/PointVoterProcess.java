@@ -129,6 +129,8 @@ final class PointVoterProcess implements AutoCloseable {
         command.add(java.toString());
         command.add("--enable-native-access=ALL-UNNAMED");
         command.add("-D" + WATCHDOG_PROPERTY + "=" + CHILD_WATCHDOG.toSeconds());
+        // Ratis and the node log at INFO to the console (ChildLogProvider); the test JVM itself stays silent.
+        command.add("-D" + io.github.sefamertkaya.hisardb.testlog.ChildLogProvider.LEVEL_PROPERTY + "=INFO");
         // After the default watchdog, so that an option may override it: the last definition wins.
         command.addAll(jvmOptions);
         command.addAll(List.of("-cp", classpath, Child.class.getName(), voterDirectory.toAbsolutePath().toString(),
@@ -198,6 +200,32 @@ final class PointVoterProcess implements AutoCloseable {
         String[] values = awaitFile("cut").split(" ");
         return new CutPoint(Long.parseLong(values[0]), Long.parseLong(values[1]), Long.parseLong(values[2]),
                 Long.parseLong(values[3]), Long.parseLong(values[4]));
+    }
+
+    /** The child's last published Raft state (at most about a second old), or why it is not available. */
+    String raftState() {
+        try {
+            return Files.readString(control.resolve("raft-state"));
+        } catch (IOException | RuntimeException unavailable) {
+            return "(no Raft state: " + unavailable + ")";
+        }
+    }
+
+    /**
+     * Copies the child's console to {@code target/child-consoles} under {@code label}, so that CI keeps it with the
+     * test reports, and returns the copy. A failing test calls it before the temporary directory is removed.
+     */
+    Path keepConsole(String label) {
+        try {
+            Path kept = Path.of(System.getProperty("basedir", ".")).resolve("target").resolve("child-consoles");
+            Files.createDirectories(kept);
+            Path copy = kept.resolve(label.replaceAll("[^A-Za-z0-9._-]", "_") + "-" + control.getFileName() + ".log");
+            Files.copy(console, copy, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return copy;
+        } catch (IOException | RuntimeException failed) {
+            System.out.println("Could not keep the console " + console + ": " + failed);
+            return console;
+        }
     }
 
     Progress progress() throws IOException {
@@ -302,7 +330,7 @@ final class PointVoterProcess implements AutoCloseable {
 
     Exit awaitExit(Duration timeout) throws IOException, InterruptedException {
         if (!process.waitFor(timeout.toNanos(), TimeUnit.NANOSECONDS)) {
-            throw new IOException("Child voter kept running. " + describe());
+            throw new IOException("Child voter kept running. " + describeFailure());
         }
         return new Exit(process.exitValue(), Files.readString(console));
     }
@@ -353,6 +381,11 @@ final class PointVoterProcess implements AutoCloseable {
         }
     }
 
+    /** {@link #describe}, with the console kept for CI ({@link #keepConsole}): for a failure. */
+    String describeFailure() {
+        return "kept=" + keepConsole("failed") + " " + describe();
+    }
+
     /** What a failing test needs to tell a crashed child from a slow one. */
     String describe() {
         String tail;
@@ -363,7 +396,28 @@ final class PointVoterProcess implements AutoCloseable {
             tail = "(console unreadable: " + unreadable + ")";
         }
         return "alive=" + process.isAlive() + (process.isAlive() ? "" : " exit=" + process.exitValue())
-                + " console=" + console + "\n" + tail;
+                + " console=" + console + "\nraft: " + raftState() + "\n" + tail;
+    }
+
+    /**
+     * Every voter's progress and Raft state, with its console kept under {@code label}: what a test prints when a voter
+     * stalls, since the leader's next and match indexes for the stalled voter are on another process.
+     */
+    static String describeAll(String label, int voters, java.util.function.IntFunction<PointVoterProcess> voter) {
+        var report = new StringBuilder();
+        for (int slot = 0; slot < voters; slot++) {
+            var process = voter.apply(slot);
+            String progress;
+            try {
+                progress = process.progress().toString();
+            } catch (IOException | RuntimeException unavailable) {
+                progress = "(no progress: " + unavailable + ")";
+            }
+            report.append("Stuck: voter ").append(slot).append(" alive=").append(process.process.isAlive()).append(' ')
+                    .append(progress).append("\n  raft: ").append(process.raftState()).append("\n  console: ")
+                    .append(process.keepConsole(label + "-voter" + slot)).append('\n');
+        }
+        return report.toString();
     }
 
     void kill() throws IOException, InterruptedException {
@@ -407,7 +461,8 @@ final class PointVoterProcess implements AutoCloseable {
         if (!process.waitFor(CONTROL_TIMEOUT.toNanos(), TimeUnit.NANOSECONDS)) {
             // The console is not kept by CI, so print where the child's threads stand before reporting.
             System.out.println("Threads of the child voter that did not exit after " + reason + ":\n" + threadDump());
-            throw new IOException("Child voter did not exit after " + reason + ". Console: " + console);
+            throw new IOException("Child voter did not exit after " + reason + ". Console: "
+                    + keepConsole("no-exit"));
         }
     }
 
@@ -612,6 +667,7 @@ final class PointVoterProcess implements AutoCloseable {
             boolean cutReported = false;
             CompletableFuture<PointResult> bootstrap = null;
             CompletableFuture<Void> checkpoint = null;
+            var raftState = new RaftStateReport();
             long deadline = System.nanoTime() + CHILD_WATCHDOG.toNanos();
             while (System.nanoTime() < deadline) {
                 if (Files.exists(control.resolve("stop"))) {
@@ -637,6 +693,7 @@ final class PointVoterProcess implements AutoCloseable {
                                 node.clusterProfile()));
                     }
                 }
+                raftState.report(node, control);
                 Position reached = gate.reached.get();
                 if (!cutReported && reached != null && gate.canReport(reached, previous)) {
                     publish(control, "cut", "%d %d %d %d %d".formatted(reached.term(), reached.index(),
@@ -650,6 +707,40 @@ final class PointVoterProcess implements AutoCloseable {
     }
 
     private record Position(long term, long index) {}
+
+    /**
+     * Publishes the voter's Raft state ({@link RatisPointNode#raftStateSummary}) about once a second for a stalled
+     * test to read, and prints it to the console when it changes, ignoring the RPC ages, or every ten seconds, so that
+     * a kept console shows how the indexes moved.
+     */
+    private static final class RaftStateReport {
+        private static final long PUBLISH_NANOS = TimeUnit.SECONDS.toNanos(1);
+        private static final long PRINT_NANOS = TimeUnit.SECONDS.toNanos(10);
+        private long publishedAt = Long.MIN_VALUE;
+        private long printedAt = Long.MIN_VALUE;
+        private String printed = "";
+
+        void report(RatisPointNode node, Path control) {
+            long now = System.nanoTime();
+            if (publishedAt != Long.MIN_VALUE && now - publishedAt < PUBLISH_NANOS) {
+                return;
+            }
+            publishedAt = now;
+            String state;
+            try {
+                state = node.raftStateSummary();
+                publish(control, "raft-state", state);
+            } catch (IOException | RuntimeException unavailable) {
+                state = "unavailable: " + unavailable;
+            }
+            String comparable = state.replaceAll("@\\d+ms", "");
+            if (!comparable.equals(printed) || now - printedAt >= PRINT_NANOS) {
+                System.out.println(java.time.LocalTime.now() + " RAFT-STATE " + state);
+                printed = comparable;
+                printedAt = now;
+            }
+        }
+    }
 
     /** Shrinks log segments so that a few dozen writes span many, and purges as soon as a base is published. */
     static void purgingTuning(RaftProperties properties) {

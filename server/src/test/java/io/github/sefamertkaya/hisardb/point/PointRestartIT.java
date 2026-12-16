@@ -313,7 +313,7 @@ class PointRestartIT {
             }
             TimeUnit.MILLISECONDS.sleep(25);
         } while (System.nanoTime() < deadline);
-        fail("The restarted voter applied " + applied + " and never reached " + index);
+        fail("The restarted voter applied " + applied + " and never reached " + index + "\n" + voter.describeFailure());
     }
 
     private static void assertRebuiltStore(Path store, ByteString incarnation, long barrier, PutRequest seed,

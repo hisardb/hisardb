@@ -512,6 +512,35 @@ final class RatisPointNode implements AutoCloseable {
     }
 
     /**
+     * A one-line summary of this voter's Raft state for diagnostics: role, term, leader, the last log entry, the flush,
+     * commit, applied, snapshot and start indexes, and on a leader each follower's last RPC age with the next and match
+     * indexes Ratis keeps for it (in the order of its log appenders). Each value is read separately, not atomically.
+     */
+    String raftStateSummary() throws IOException {
+        var division = server.getDivision(groupId);
+        var info = division.getInfo();
+        var log = division.getRaftLog();
+        var summary = new StringBuilder()
+                .append("role=").append(info.getCurrentRole())
+                .append(" term=").append(info.getCurrentTerm())
+                .append(" leader=").append(info.getLeaderId())
+                .append(" last=").append(log.getLastEntryTermIndex())
+                .append(" flushed=").append(log.getFlushIndex())
+                .append(" committed=").append(log.getLastCommittedIndex())
+                .append(" applied=").append(stateMachine.getLastAppliedTermIndex().getIndex())
+                .append(" snapshot=").append(log.getSnapshotIndex())
+                .append(" start=").append(log.getStartIndex());
+        if (info.isLeader()) {
+            summary.append(" followers=").append(info.getRoleInfoProto().getLeaderInfo().getFollowerInfoList().stream()
+                            .map(f -> f.getId().getId().toStringUtf8() + "@" + f.getLastRpcElapsedTimeMs() + "ms")
+                            .toList())
+                    .append(" next=").append(java.util.Arrays.toString(info.getFollowerNextIndices()))
+                    .append(" match=").append(java.util.Arrays.toString(info.getFollowerMatchIndices()));
+        }
+        return summary.toString();
+    }
+
+    /**
      * Publishes a checkpoint that covers the applied prefix, waits until Ratis has taken it, and returns the base this
      * process has published (ADR 0009 decisions A4 and A6). The capture runs on this thread and the publication in the
      * background; this thread waits for both, never under a lock. A capture or publication that this call started and

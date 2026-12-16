@@ -560,10 +560,15 @@ class PointInstallCrashIT {
 
     private static void awaitCaughtUp(Processes cluster, int excluded) throws Exception {
         long committed = cluster.voter(awaitLeader(cluster, excluded)).sampleProgress().committed();
-        for (int slot = 0; slot < cluster.size(); slot++) {
-            if (slot != excluded) {
-                awaitApplied(cluster.voter(slot), committed);
+        try {
+            for (int slot = 0; slot < cluster.size(); slot++) {
+                if (slot != excluded) {
+                    awaitApplied(cluster.voter(slot), committed);
+                }
             }
+        } catch (AssertionError stalled) {
+            System.out.println(PointVoterProcess.describeAll("caught-up", cluster.size(), cluster::voter));
+            throw stalled;
         }
     }
 
@@ -577,7 +582,7 @@ class PointInstallCrashIT {
             }
             TimeUnit.MILLISECONDS.sleep(25);
         } while (System.nanoTime() < deadline);
-        fail("A voter applied " + applied + " and never reached " + index + "\n" + voter.describe());
+        fail("A voter applied " + applied + " and never reached " + index + "\n" + voter.describeFailure());
     }
 
     /** The base a voter's pointer names, read from a copy so that the inspection leaves the original alone. */
@@ -737,7 +742,7 @@ class PointInstallCrashIT {
             try {
                 restarted.awaitReady();
             } catch (IOException failed) {
-                throw new IOException("The restarted voter did not start: " + restarted.describe(), failed);
+                throw new IOException("The restarted voter did not start: " + restarted.describeFailure(), failed);
             }
             return restarted;
         }
