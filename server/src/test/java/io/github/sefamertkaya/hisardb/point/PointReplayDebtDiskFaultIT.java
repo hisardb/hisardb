@@ -42,14 +42,6 @@ import org.junit.jupiter.params.provider.CsvSource;
 class PointReplayDebtDiskFaultIT {
     private static final long MIB = 1L << 20;
     private static final int DEVICE_MEGABYTES = 1024;
-    // A reserve small enough for the device, with the Ratis limits lowered so that the startup check passes:
-    // 2.5 x (48 + 4 + 16 + 4096 x 256 B + 8) MiB = 192.5 MiB <= 256 MiB, and the mark 24 MiB > 2 x 8 + 4 MiB.
-    private static final long RESERVE = 256 * MIB;
-    private static final long HEADROOM = 256 * MIB;
-    private static final long BOUND = RESERVE / 5 / MIB * MIB;
-    private static final long ALLOWANCE = 4 * MIB;
-    private static final long PENDING = 16 * MIB;
-    private static final long SEGMENT = 8 * MIB;
     private static final java.util.List<String> LONG_LIVED =
             java.util.List.of("-D" + PointVoterProcess.WATCHDOG_PROPERTY + "=1500");
 
@@ -67,18 +59,35 @@ class PointReplayDebtDiskFaultIT {
         }
     }
 
-    private static PointVoterProcess.Options options() {
-        return PointVoterProcess.Options.NONE
-                .with(RaftServerConfigKeys.Log.SEGMENT_SIZE_MAX_KEY, SEGMENT)
-                .with(RaftServerConfigKeys.Log.PREALLOCATED_SIZE_KEY, 4 * MIB)
-                .with(RaftServerConfigKeys.Log.WRITE_BUFFER_SIZE_KEY, 8 * MIB)
-                .with(RaftServerConfigKeys.Log.Appender.BUFFER_BYTE_LIMIT_KEY, 4 * MIB)
-                .with(RaftServerConfigKeys.Write.BYTE_LIMIT_KEY, PENDING)
-                .with(RatisPointNode.STORAGE_RESERVE_KEY, RESERVE)
-                .with(RatisPointNode.STORAGE_HEADROOM_KEY, HEADROOM)
-                .with(RatisPointNode.REPLAY_DEBT_ADMISSION_KEY, true)
-                .with(RatisPointNode.REPLAY_DEBT_MAX_KEY, BOUND)
-                .with(RatisPointNode.REPLAY_DEBT_READ_ALLOWANCE_KEY, ALLOWANCE);
+    /**
+     * Sizes for one case, scaled so that the startup check passes with {@code D_max = R / 5}. With 1 MiB values,
+     * R = 256 MiB, G = 4, P = 16 and S = 8 MiB give 2.5 x (51 + 4 + 16 + 1 + 8) MiB = 200 MiB. With small values,
+     * R = 48 MiB and G = P = S = 1 MiB give 2.5 x (9 + 1 + 1 + 1 + 1) MiB = 32.5 MiB, small enough that the Puts stay
+     * below the 65,536 retained retry outcomes of the point API. Each mark lies above two segments plus G.
+     */
+    private record Sizes(long reserve, long allowance, long pending, long segment, long writeBuffer) {
+        long bound() {
+            return reserve / 5 / MIB * MIB;
+        }
+
+        PointVoterProcess.Options options() {
+            return PointVoterProcess.Options.NONE
+                    .with(RaftServerConfigKeys.Log.SEGMENT_SIZE_MAX_KEY, segment)
+                    .with(RaftServerConfigKeys.Log.PREALLOCATED_SIZE_KEY, segment / 4)
+                    .with(RaftServerConfigKeys.Log.WRITE_BUFFER_SIZE_KEY, writeBuffer)
+                    .with(RaftServerConfigKeys.Log.Appender.BUFFER_BYTE_LIMIT_KEY, writeBuffer / 2)
+                    .with(RaftServerConfigKeys.Write.BYTE_LIMIT_KEY, pending)
+                    .with(RatisPointNode.STORAGE_RESERVE_KEY, reserve)
+                    .with(RatisPointNode.STORAGE_HEADROOM_KEY, reserve)
+                    .with(RatisPointNode.REPLAY_DEBT_ADMISSION_KEY, true)
+                    .with(RatisPointNode.REPLAY_DEBT_MAX_KEY, bound())
+                    .with(RatisPointNode.REPLAY_DEBT_READ_ALLOWANCE_KEY, allowance);
+        }
+    }
+
+    private static Sizes sizes(int valueBytes) {
+        return valueBytes >= MIB / 2 ? new Sizes(256 * MIB, 4 * MIB, 16 * MIB, 8 * MIB, 8 * MIB)
+                : new Sizes(48 * MIB, MIB, MIB, MIB, MIB);
     }
 
     @ParameterizedTest(name = "values of {0} bytes")
@@ -86,8 +95,9 @@ class PointReplayDebtDiskFaultIT {
     @Timeout(1500)
     void aLeaderRestartedOverALogAtTheBoundStaysWithinTheReserve(int valueBytes, int inFlight) throws Throwable {
         int victim = 0;
-        try (var cluster = DiskFaultCluster.start(directory, Set.of(victim), slot -> options(), DEVICE_MEGABYTES,
-                LONG_LIVED)) {
+        var sizes = sizes(valueBytes);
+        try (var cluster = DiskFaultCluster.start(directory, Set.of(victim), slot -> sizes.options(),
+                DEVICE_MEGABYTES, LONG_LIVED)) {
             this.cluster = cluster;
             cluster.lead(victim);
             Path root = cluster.voterPath(victim);
@@ -98,24 +108,31 @@ class PointReplayDebtDiskFaultIT {
             long committed = cluster.voter(victim).sampleProgress().committed();
             cluster.awaitCaughtUp(-1);
             long retained = bytesUnder(logDirectory(root));
-            long bound = BOUND + ALLOWANCE + PENDING + 4096 * ReplayDebt.DEFAULT_ENTRY_OVERHEAD_BYTES + 2 * SEGMENT;
+            long bound = sizes.bound() + sizes.allowance() + sizes.pending()
+                    + 4096 * ReplayDebt.DEFAULT_ENTRY_OVERHEAD_BYTES + 2 * sizes.segment();
             System.out.printf("Held at the bound: %d Puts of %d bytes admitted, retained log %d bytes (bound %d)%n",
                     admitted, valueBytes, retained, bound);
-            assertTrue(retained >= BOUND / 2, "the log grew towards the bound: " + retained);
+            assertTrue(retained >= sizes.bound() / 2, "the log grew towards the bound: " + retained);
             assertTrue(retained <= bound, "the log stays within the debt bound: " + retained + " > " + bound);
 
             cluster.voter(victim).kill();
             long before = usable(root);
+            // The restart retires the old store generations before it checks for R and builds the new one (ADR 0006
+            // decision 7). What that frees counts towards the space the restart then uses.
+            long freed = unsharedGenerationBytes(root);
             long minUsable;
             try (var watch = new UsableWatch(root)) {
-                var restarted = cluster.recover(victim, options());
+                var restarted = cluster.recover(victim, sizes.options());
                 DiskFaultCluster.awaitApplied(restarted, committed);
                 minUsable = watch.min();
             }
-            long peak = before - minUsable;
-            System.out.printf("RESTART valueBytes=%d retained=%d usableBefore=%d peak=%d ratio=%.2f R=%d%n",
-                    valueBytes, retained, before, peak, (double) peak / retained, RESERVE);
-            assertTrue(peak <= RESERVE, "the restart took " + peak + " bytes, more than R = " + RESERVE);
+            long net = before - minUsable;
+            long peak = net + freed;
+            System.out.printf("RESTART valueBytes=%d retained=%d usableBefore=%d freedGenerations=%d net=%d peak=%d"
+                    + " ratio=%.2f R=%d%n", valueBytes, retained, before, freed, net, peak, (double) peak / retained,
+                    sizes.reserve());
+            assertTrue(peak <= sizes.reserve(), "the restart took " + peak + " bytes, more than R = "
+                    + sizes.reserve());
             assertTrue(cluster.voter(victim).isAlive());
         }
     }
@@ -167,6 +184,28 @@ class PointReplayDebtDiskFaultIT {
             throw new AssertionError("A Put failed otherwise than by the debt bound", failure.get());
         }
         return admitted.get();
+    }
+
+    /** The bytes of store generation files that no checkpoint image shares through a hard link. */
+    private static long unsharedGenerationBytes(Path root) throws IOException {
+        long total = 0;
+        try (Stream<Path> entries = Files.list(root)) {
+            for (Path entry : (Iterable<Path>) entries::iterator) {
+                String name = entry.getFileName().toString();
+                if (!Files.isDirectory(entry) || name.equals("raft") || name.equals("checkpoints")) {
+                    continue;
+                }
+                try (Stream<Path> files = Files.walk(entry)) {
+                    for (Path file : (Iterable<Path>) files::iterator) {
+                        if (Files.isRegularFile(file)
+                                && ((Number) Files.getAttribute(file, "unix:nlink")).intValue() == 1) {
+                            total += Files.size(file);
+                        }
+                    }
+                }
+            }
+        }
+        return total;
     }
 
     private static long usable(Path root) throws IOException {
