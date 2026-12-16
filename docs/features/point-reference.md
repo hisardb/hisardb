@@ -282,15 +282,15 @@ Ratis skips a snapshot request while the applied index minus the reported base i
 - While the debt is at or above `D_max / 2`, every voter requests a checkpoint at the backoff's pace.
 - A start refuses when `2.5 × (D_max + G + P + 4096 × h + S) + F` exceeds the reserve `R`, or when the mark is not above `2 × S + G`. `F` is what a new store generation may preallocate beyond its data: two WAL blocks of `1.1 × write_buffer_size`, each capped by `max_total_wal_size` and `db_write_buffer_size` when set, since a memtable switch preallocates a new WAL while the old one still holds its unused block, plus `manifest_preallocation_size`. With the RocksDB defaults `F` is 144.8 MiB, and the defaults need 939 MiB of the 1 GiB reserve.
 
-**Configuration.** All provisional values are fixed after the M1-14 measurements.
+**Configuration.** The maintainer approved these values on December 16, 2026, after the M1-14 measurements ([ADR 0009](../adr/0009-checkpoint-off-the-apply-path.md#maintainer-decision-december-16-2026)). There is no separate byte threshold for the checkpoint trigger: the request mark is the byte trigger, and Ratis's 400,000-entry trigger stays.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `hisardb.point.replay-debt.max-bytes` | `R / 5` (provisional) | The bound `D_max` |
-| `hisardb.point.replay-debt.read-allowance-bytes` | 16 MiB (provisional) | The read allowance `G` |
+| `hisardb.point.replay-debt.max-bytes` | `R / 5` | The bound `D_max` |
+| `hisardb.point.replay-debt.read-allowance-bytes` | 16 MiB | The read allowance `G` |
 | `hisardb.point.replay-debt.admission` | `true` | Internal switch for tests whose reserve cannot hold the bound |
 
-The per-entry overhead `h` is a provisional 256 bytes.
+The per-entry overhead `h` is 256 bytes, about five times the measured 44 to 54 bytes. While Puts are held, Gets stay available for as long as their marker entries fit in `G`: a read rate times the hold that stays within `G` passes, and reads past it are held (`PointBackgroundCheckpointIT`).
 
 ## Restart from the published base
 

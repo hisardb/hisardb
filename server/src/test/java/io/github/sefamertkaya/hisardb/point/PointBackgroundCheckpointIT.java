@@ -311,6 +311,107 @@ class PointBackgroundCheckpointIT {
     }
 
     /**
+     * ADR 0009 decision C2, the maintainer's read availability check: with every publication failing and Puts held at
+     * {@code D_max} at a fresh sample, Gets at a read rate whose rate times hold reserves at most half of {@code G} all
+     * pass; Gets past {@code G} stop with {@code CHECKPOINT_BACKLOG} and stay stopped at the next sample; the reads
+     * consumed {@code G} rather than stopping early, and the log stays within {@code D_max + G} plus the sample margin.
+     * Once a publication succeeds, Gets pass again.
+     */
+    @Test
+    @Timeout(240)
+    void readsPassWhileTheirRateTimesTheHoldStaysWithinGAndStopPastIt() throws Exception {
+        long bound = 256 << 10;
+        long allowance = 64 << 10;
+        long segment = 16 << 10;
+        var failing = new AtomicBoolean(true);
+        CheckpointPublisher.Hook hook = cut -> {
+            if (cut == CheckpointPublisher.Cut.MANIFEST_CHECKED && failing.get()) {
+                throw new StorageErrors.CheckFailed("Injected publication failure");
+            }
+        };
+        Consumer<RaftProperties> tuning = properties -> {
+            smallSegments().accept(properties);
+            properties.setLong(RatisPointNode.REPLAY_DEBT_MAX_KEY, bound);
+            properties.setLong(RatisPointNode.REPLAY_DEBT_READ_ALLOWANCE_KEY, allowance);
+            properties.setLong(RatisPointNode.CHECKPOINT_BACKOFF_KEY, 100);
+        };
+        var value = ByteString.copyFrom(new byte[2048]);
+        var readKey = ByteString.copyFromUtf8("key-1");
+        long reservation = PointCommandCodec.encode(new PointCommand.Get(readKey)).size()
+                + ReplayDebt.DEFAULT_ENTRY_OVERHEAD_BYTES;
+        try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, tuning, hook)) {
+            int leader = cluster.awaitLeader();
+            var node = cluster.nodes().get(leader);
+            Path log = logDirectory(cluster.voterRoot(leader));
+            try (var rpc = cluster.rpc(leader)) {
+                // Puts until one is held at a sample newer than the last admission.
+                int puts = untilHeldAtSample(n -> deadline(rpc.stub())
+                        .put(cluster.put(ByteString.copyFromUtf8("key-" + n), value, n + 1)));
+                long base = node.publishedBase().map(TermIndex::getIndex).orElse(-1L);
+                long atPutHold = ReplayDebt.sample(log, base);
+
+                // Within G: a paced read rate whose rate times hold reserves at most half of G. Every Get passes.
+                int rate = 20;
+                int paced = 100;
+                assertTrue(paced * reservation <= allowance / 2, "the paced reads stay within half of G");
+                long start = System.nanoTime();
+                for (int i = 0; i < paced; i++) {
+                    long wait = start + i * (1_000_000_000L / rate) - System.nanoTime();
+                    if (wait > 0) {
+                        TimeUnit.NANOSECONDS.sleep(wait);
+                    }
+                    try {
+                        deadline(rpc.stub()).get(PointFaultCluster.get(readKey));
+                    } catch (StatusRuntimeException rejected) {
+                        fail("Get " + i + " of " + paced + " at " + rate + "/s, " + i * reservation
+                                + " bytes reserved of G = " + allowance + ", was rejected: " + rejected);
+                    }
+                }
+                double holdSeconds = (System.nanoTime() - start) / 1e9;
+                try {
+                    deadline(rpc.stub()).put(cluster.put(ByteString.copyFromUtf8("during"), value, 5_000));
+                    fail("A Put passed while the debt was above D_max");
+                } catch (StatusRuntimeException rejected) {
+                    assertBacklog(rejected);
+                }
+
+                // Past G: Gets until one is held at a fresh sample.
+                int unpaced = untilHeldAtSample(n -> deadline(rpc.stub()).get(PointFaultCluster.get(readKey)));
+                long atReadHold = ReplayDebt.sample(log, base);
+                long readBytes = atReadHold - atPutHold;
+                int reads = paced + unpaced;
+                System.out.printf("READS after %d Puts held at a sample, within G: %d Gets at %d/s over %.1f s reserved %d"
+                        + " of G = %d bytes, all passed;"
+                        + " past G %d more passed before the hold; the log grew %d bytes by %d reads (%.1f bytes per"
+                        + " read, %d reserved), from %d at the Put hold to %d at the read hold (bound %d)%n",
+                        puts, paced, rate, holdSeconds, paced * reservation, allowance, unpaced, readBytes, reads,
+                        (double) readBytes / reads, reservation, atPutHold, atReadHold, bound + allowance);
+                assertTrue(atReadHold <= bound + allowance + 2 * segment,
+                        "the log stays within D_max + G and the sample margin: " + atReadHold);
+                assertTrue(readBytes >= allowance - 2 * segment - reservation,
+                        "the reads consumed G before they stopped: " + readBytes);
+                assertTrue(node.health().serving(), "the leader keeps its role");
+
+                // A successful publication lowers the debt, and Gets pass again.
+                failing.set(false);
+                long until = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+                while (true) {
+                    try {
+                        deadline(rpc.stub()).get(PointFaultCluster.get(readKey));
+                        break;
+                    } catch (StatusRuntimeException rejected) {
+                        assertBacklog(rejected);
+                        if (System.nanoTime() > until) {
+                            fail("Gets never passed again after publications recovered");
+                        }
+                        TimeUnit.MILLISECONDS.sleep(100);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Acceptance test 7, leader change: with publications failing on every voter, a new leader whose own log after its
      * base is at the bound samples before it admits, so its first Put is held; Gets pass; once publications succeed it
      * admits again.
@@ -542,6 +643,38 @@ class PointBackgroundCheckpointIT {
             } catch (StatusRuntimeException rejected) {
                 if (System.nanoTime() > until) {
                     fail("The leader never admitted a Put again: " + rejected);
+                }
+                TimeUnit.MILLISECONDS.sleep(100);
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface Attempt {
+        void send(int n);
+    }
+
+    /**
+     * Sends requests until one is held with {@code CHECKPOINT_BACKLOG} at a sample taken after the last admission, and
+     * returns how many passed. Between samples the estimate overcounts each admitted entry, so a hold right after an
+     * admission may lift at the next sample, about once a second.
+     */
+    private static int untilHeldAtSample(Attempt attempt) throws InterruptedException {
+        int admitted = 0;
+        long heldSince = -1;
+        long until = System.nanoTime() + Duration.ofSeconds(120).toNanos();
+        while (true) {
+            assertTrue(System.nanoTime() < until, "never held at a sample after " + admitted + " admitted");
+            try {
+                attempt.send(admitted);
+                admitted++;
+                heldSince = -1;
+            } catch (StatusRuntimeException rejected) {
+                assertBacklog(rejected);
+                if (heldSince < 0) {
+                    heldSince = System.nanoTime();
+                } else if (System.nanoTime() - heldSince > Duration.ofMillis(1_200).toNanos()) {
+                    return admitted;
                 }
                 TimeUnit.MILLISECONDS.sleep(100);
             }

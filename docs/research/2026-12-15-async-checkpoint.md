@@ -221,6 +221,7 @@ The provisional `h` of 256 bytes overestimates the measured 44 to 54 bytes by ab
 `PointBackgroundCheckpointIT`, three voters, 16 KB segments, `D_max` 256 KiB and `G` 64 KiB, with publications failing at `MANIFEST_CHECKED`:
 - **The mark re-sends its request:** at least three failed publications follow while the mark holds, at the backoff's pace.
 - **Reads while Puts are held:** 918 Gets passed between the Put hold at `D_max` and the hold at `D_max + G`. The log after the base stayed within `D_max + G + P + 4096h`.
+- **Read rate times hold within `G` (asserted, December 16, 2026):** `readsPassWhileTheirRateTimesTheHoldStaysWithinGAndStopPastIt`, `D_max` 256 KiB and `G` 64 KiB, Puts held at a fresh sample. 100 Gets at 20 per second over 5.0 s reserved 27,100 bytes, under half of `G`, and all passed. Past that, 937 more passed before Gets were held at a fresh sample. The log grew 69,520 bytes over the 1,037 reads, 67 bytes per read against 271 reserved, from 261,298 to 330,818 bytes. That is within `D_max + G` plus the two-segment margin, and above `G` less that margin. Gets passed again once a publication succeeded.
 - **Leader change:** with publications failing on every voter, a new leader elected over a log at the bound held its first Put with `CHECKPOINT_BACKLOG`. Its sample was already at the bound before it admitted anything, and it served a Get. Once publications succeeded it admitted Puts again.
 - **Deletes at Low:** with the leader's space level Low and its debt above `D_max`, a Put got `STORAGE_SPACE_LOW`. All 117 Deletes of the keys written passed and applied, and a Put passed again once space returned and a checkpoint published. That Deletes at Low free real space is shown on Linux by `PointImageSpaceDiskFaultIT`, with admission off: the child voters of the disk fault harness run without it. Admission changes only which requests are admitted, which this test covers, not how a Delete frees space.
 - **Acceptance tests 1c to 1e:**
@@ -261,6 +262,8 @@ The same cases at the sizes of the one-block `F` ([run 49692398377](https://gith
 **Limitations.** One run per case per size. The split of the peak between WAL and table files is inferred, not observed. `F` follows the store's own options; an operator who raises `write_buffer_size` raises `F` with it, and the check follows.
 
 ## 9. Proposed final values (for maintainer approval)
+
+**Approved** by the maintainer on December 16, 2026, as proposed below ([ADR 0009](../adr/0009-checkpoint-off-the-apply-path.md#maintainer-decision-december-16-2026)). The read availability condition is now asserted (section 8).
 
 | Setting | Provisional | Proposed | Evidence |
 | --- | --- | --- | --- |

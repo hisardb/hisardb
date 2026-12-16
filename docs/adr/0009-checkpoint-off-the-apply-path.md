@@ -1,6 +1,6 @@
 # ADR 0009 | Checkpoints off the apply path, one hashing pass and a replay debt bound
 
-**Status** Accepted with conditions (maintainer decision, December 15, 2026); implementation in progress (M1-14). Proposed and revised after an independent adversarial review the same day. See "Maintainer decision" below. On acceptance it amends [ADR 0003](0003-follower-checkpoint-install.md) decision 7 (the checkpoint no longer stalls apply) and [ADR 0006](0006-storage-failure-restart-and-disk-full.md) (a new admission level, and the replay part of rule 9). Evidence: [M1-14 note](../research/2026-12-15-async-checkpoint.md) and [M1-11b measurements](../research/2026-12-15-checkpoint-cost.md).
+**Status** Accepted with conditions (maintainer decision, December 15, 2026); conditions met and final values approved (maintainer decision, December 16, 2026); implemented (M1-14). Proposed and revised after an independent adversarial review the same day. See "Maintainer decision" below. On acceptance it amends [ADR 0003](0003-follower-checkpoint-install.md) decision 7 (the checkpoint no longer stalls apply) and [ADR 0006](0006-storage-failure-restart-and-disk-full.md) (a new admission level, and the replay part of rule 9). Evidence: [M1-14 note](../research/2026-12-15-async-checkpoint.md) and [M1-11b measurements](../research/2026-12-15-checkpoint-cost.md).
 
 ## Context
 
@@ -258,12 +258,25 @@ Evidence: [section 8](../research/2026-12-15-async-checkpoint.md#8-admission-und
 | 3. Crash cuts | Passed at all nine cuts, `CAPTURING` added, with power loss on Linux. The `adoptPublished` race cannot occur: an install attempt waits for a pending publication, and from then on no capture starts. No test kills an adopting follower; its reload steps are those of an install, which `PointInstallCrashIT` kills on the fetch path | `PointCheckpointCrashIT`, `PointCheckpointDiskFaultIT`, `RatisPointStateMachineTest.noCaptureStartsBetweenAnInstallAttemptAndItsAdoption` |
 | 4. Reuse | Passed | `CheckpointSealTest` |
 | 5, 6. Install, lifecycle and failures | Passed | `RatisPointStateMachineTest` |
-| 7. Debt bound | Passed: Puts held at `D_max`, the rest at `D_max + G`; Gets pass while Puts are held; the mark re-sends; a new leader over a log at the bound samples before admitting and holds its first Put; Deletes pass at Low with the debt above `D_max`; `h` is 44 to 54 B against 256; a restart at the bound stays within `R` with 1 MiB and 128-byte values once `F` is counted; in one of six runs with small values the restarted voter stopped short of the commit for 60 s, cause unknown (M1-16). Throughput with admission against without it is equal within the runs' spread of about 10% | `PointBackgroundCheckpointIT`, `PointReplayDebtDiskFaultIT`, `AdmissionThroughputProbe` |
+| 7. Debt bound | Passed: Puts held at `D_max`, the rest at `D_max + G`; Gets pass while Puts are held, all of them at a read rate whose rate times hold stays within `G`, and they stop once the reads have consumed `G` (asserted: `readsPassWhileTheirRateTimesTheHoldStaysWithinGAndStopPastIt`); the mark re-sends; a new leader over a log at the bound samples before admitting and holds its first Put; Deletes pass at Low with the debt above `D_max`; `h` is 44 to 54 B against 256; a restart at the bound stays within `R` with 1 MiB and 128-byte values once `F` is counted; in one of six runs with small values the restarted voter stopped short of the commit for 60 s, cause unknown (M1-16). Throughput with admission against without it is equal within the runs' spread of about 10% | `PointBackgroundCheckpointIT`, `PointReplayDebtDiskFaultIT`, `AdmissionThroughputProbe` |
 | 8. CRC32C | Passed | `CheckpointSealTest` |
 | 9. Re-measurement | Done | Note, section 7 |
 
-Not covered: "read rate times hold within `G`" is printed, not asserted; the cluster probe used only 1 MiB values on a shared disk, and the apply pause was measured on one store, not under the cluster load.
+Not covered: the cluster probe used only 1 MiB values on a shared disk, and the apply pause was measured on one store, not under the cluster load.
 
 **Independent review of the acceptance tests.** A read-only review of the tests and probe found five issues, all addressed: the restart peak was undercounted (now measured from the restarted voter's own `R` check, which found `F`); the leader change test had too thin a margin above the bound; the Deletes at Low test did not prove a debt above `D_max` or require the hold; the adoption race was claimed without the reason it cannot occur; and the first probe compared admission with an unmatched trigger, from different start states, once per mode. A second review, of the commit that added `F`, found that a restart can hold two preallocated WAL blocks, not one; `F` now counts two. It also asked for one source of the column family options, which the estimate now reads, and for a test at the exact boundary of the check, now added. It noted that the `F` unit test only restates the defaults; the disk fault test is what measures it.
 
-**Proposed for the maintainer's decision.** `R` stays 1 GiB, `D_max` stays `R / 5` (205 MiB), the request mark stays `D_max / 2` (102 MiB), `G` 16 MiB and `h` 256 B. `F` joins the startup check. There is no separate byte threshold for the checkpoint trigger: the mark is the byte trigger, and Ratis's 400,000-entry trigger stays as the entry ceiling. M1-11's 256 MiB threshold would lie above `D_max` and never fire.
+**Proposed for the maintainer's decision, approved December 16, 2026.** `R` stays 1 GiB, `D_max` stays `R / 5` (205 MiB), the request mark stays `D_max / 2` (102 MiB), `G` 16 MiB and `h` 256 B. `F` joins the startup check. There is no separate byte threshold for the checkpoint trigger: the mark is the byte trigger, and Ratis's 400,000-entry trigger stays as the entry ceiling. M1-11's 256 MiB threshold would lie above `D_max` and never fire.
+
+## Maintainer decision (December 16, 2026)
+
+The maintainer approved the proposed final values: `R` = 1 GiB, `D_max = R / 5`, the request mark at `D_max / 2`, `G` = 16 MiB, `h` = 256 B, `F` computed from the store options and included in the startup check, and no separate byte threshold, with Ratis's 400,000-entry trigger kept. The maintainer asked for the read availability condition to be asserted rather than printed. `PointBackgroundCheckpointIT.readsPassWhileTheirRateTimesTheHoldStaysWithinGAndStopPastIt` now asserts it, with every publication failing and Puts held at a fresh sample:
+- every Get passes at a paced rate whose rate times hold reserves at most half of `G`;
+- Gets past `G` are held with `CHECKPOINT_BACKLOG` at a fresh sample;
+- the reads grew the log by at least `G` less the two-segment sample margin, so they did not stop early;
+- the log stays within `D_max + G` plus that margin;
+- Gets pass again once a publication succeeds.
+
+On macOS, 100 Gets at 20 per second over 5 s reserved 27,100 of 65,536 bytes and all passed. Past `G`, 937 more passed before the hold, and the log grew by 69,520 bytes at 67 bytes per read.
+
+The stalled restart found by test 7 is followed up separately as M1-16, prioritized before the M1 exit review.
