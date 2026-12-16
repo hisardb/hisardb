@@ -280,7 +280,7 @@ Ratis skips a snapshot request while the applied index minus the reported base i
 - The leader samples the Raft log after its published base at each new term, when the base moves, and at least once a second, and adds what it admits.
 - It rejects Puts at `D_max` and every other proposing request at `D_max + G` with `RESOURCE_EXHAUSTED` / `CHECKPOINT_BACKLOG`. A leader that is also low on space reports `STORAGE_SPACE_LOW` first.
 - While the debt is at or above `D_max / 2`, every voter requests a checkpoint at the backoff's pace.
-- A start refuses when `2.5 × (D_max + G + P + 4096 × h + S)` exceeds the reserve `R`, or when the mark is not above `2 × S + G`.
+- A start refuses when `2.5 × (D_max + G + P + 4096 × h + S) + F` exceeds the reserve `R`, or when the mark is not above `2 × S + G`. `F` is what a new store generation may preallocate beyond its data: two WAL blocks of `1.1 × write_buffer_size`, each capped by `max_total_wal_size` and `db_write_buffer_size` when set, since a memtable switch preallocates a new WAL while the old one still holds its unused block, plus `manifest_preallocation_size`. With the RocksDB defaults `F` is 144.8 MiB, and the defaults need 939 MiB of the 1 GiB reserve.
 
 **Configuration.** All provisional values are fixed after the M1-14 measurements.
 
