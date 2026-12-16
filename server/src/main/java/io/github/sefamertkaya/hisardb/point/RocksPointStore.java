@@ -168,12 +168,14 @@ final class RocksPointStore implements AutoCloseable {
      * The bytes a new writable generation takes before it holds any data, which a restart needs on top of what it replays
      * (M1-14). RocksDB preallocates the WAL in blocks of {@code 1.1 × write_buffer_size}, capped by
      * {@code max_total_wal_size} and {@code db_write_buffer_size} when they are set ({@code
-     * DBImpl::GetWalPreallocateBlockSize}), and the MANIFEST by {@code manifest_preallocation_size}. With the defaults
-     * this is 70.4 + 4 MiB, which the restart test on the disk fault runner measured.
+     * DBImpl::GetWalPreallocateBlockSize}), and the MANIFEST by {@code manifest_preallocation_size}. Two WAL blocks count:
+     * a memtable switch preallocates a new WAL while the old one keeps its unused block until it is closed
+     * ({@code DBImpl::SwitchMemtable}), and the four column families share one WAL. With the defaults this is
+     * 2 × 70.4 + 4 MiB; the restart test on the disk fault runner measured one block and the MANIFEST.
      */
     static long fixedGenerationBytes() {
         RocksDB.loadLibrary();
-        try (var options = writableOptions(); var family = new ColumnFamilyOptions()) {
+        try (var options = writableOptions(); var family = familyOptions()) {
             long wal = family.writeBufferSize() + family.writeBufferSize() / 10;
             if (options.maxTotalWalSize() > 0) {
                 wal = Math.min(wal, options.maxTotalWalSize());
@@ -181,8 +183,13 @@ final class RocksPointStore implements AutoCloseable {
             if (options.dbWriteBufferSize() > 0) {
                 wal = Math.min(wal, options.dbWriteBufferSize());
             }
-            return Math.addExact(wal, options.manifestPreallocationSize());
+            return Math.addExact(Math.multiplyExact(2, wal), options.manifestPreallocationSize());
         }
+    }
+
+    /** Options for every column family of a writable generation, which {@link #fixedGenerationBytes} reads too. */
+    static ColumnFamilyOptions familyOptions() {
+        return new ColumnFamilyOptions();
     }
 
     /**
@@ -214,7 +221,7 @@ final class RocksPointStore implements AutoCloseable {
         var handles = new ArrayList<ColumnFamilyHandle>();
         RocksDB opened = null;
         try (var options = writableOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true);
-                var familyOptions = new ColumnFamilyOptions()) {
+                var familyOptions = familyOptions()) {
             var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
                     new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), familyOptions),
                     new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),
@@ -292,7 +299,7 @@ final class RocksPointStore implements AutoCloseable {
             }
             try (var options = writableOptions().setCreateIfMissing(false).setCreateMissingColumnFamilies(false)
                     .setParanoidChecks(true).setWalRecoveryMode(WALRecoveryMode.AbsoluteConsistency);
-                    var familyOptions = new ColumnFamilyOptions()) {
+                    var familyOptions = familyOptions()) {
                 var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
                         new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), familyOptions),
                         new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),

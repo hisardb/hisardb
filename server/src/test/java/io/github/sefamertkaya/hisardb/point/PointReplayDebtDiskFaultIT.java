@@ -61,10 +61,11 @@ class PointReplayDebtDiskFaultIT {
 
     /**
      * Sizes for one case, each passing the startup check {@code 2.5 × (D_max + G + P + 4096 × h + S) + F ≤ R}, where F
-     * is the 74.4 MiB a new store generation preallocates. With 1 MiB values, R = 320 MiB and D_max = R / 5 = 64 MiB,
-     * G = 4, P = 16 and S = 8 MiB give 232.5 + 74.4 = 306.9 MiB. With small values, R = 128 MiB with D_max = 9 MiB and
-     * G = P = S = 1 MiB give 32.5 + 74.4 = 106.9 MiB; the lower D_max keeps the Puts below the 65,536 retained retry
-     * outcomes of the point API. Each mark lies above two segments plus G.
+     * is the 144.8 MiB a new store generation may preallocate (two WAL blocks and the MANIFEST). With 1 MiB values, R =
+     * 448 MiB and D_max = 88 MiB, just under R / 5, with G = 4, P = 16 and S = 8 MiB give 292.5 + 144.8 = 437.3 MiB. With
+     * small values, R = 192 MiB with D_max = 9 MiB and G = P = S = 1 MiB give 32.5 + 144.8 = 177.3 MiB; the lower
+     * D_max keeps the Puts below the 65,536 retained retry outcomes of the point API. Each mark lies above two segments
+     * plus G.
      */
     private record Sizes(long reserve, long bound, long allowance, long pending, long segment, long writeBuffer) {
         PointVoterProcess.Options options() {
@@ -83,8 +84,8 @@ class PointReplayDebtDiskFaultIT {
     }
 
     private static Sizes sizes(int valueBytes) {
-        return valueBytes >= MIB / 2 ? new Sizes(320 * MIB, 64 * MIB, 4 * MIB, 16 * MIB, 8 * MIB, 8 * MIB)
-                : new Sizes(128 * MIB, 9 * MIB, MIB, MIB, MIB, MIB);
+        return valueBytes >= MIB / 2 ? new Sizes(448 * MIB, 88 * MIB, 4 * MIB, 16 * MIB, 8 * MIB, 8 * MIB)
+                : new Sizes(192 * MIB, 9 * MIB, MIB, MIB, MIB, MIB);
     }
 
     @ParameterizedTest(name = "values of {0} bytes")
