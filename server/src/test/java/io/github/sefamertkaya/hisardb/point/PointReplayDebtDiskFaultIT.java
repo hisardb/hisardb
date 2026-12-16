@@ -123,7 +123,14 @@ class PointReplayDebtDiskFaultIT {
             PointVoterProcess.RestartCheck check;
             try (var watch = new UsableWatch(root)) {
                 var restarted = cluster.recover(victim, sizes.options());
-                DiskFaultCluster.awaitApplied(restarted, committed);
+                try {
+                    DiskFaultCluster.awaitApplied(restarted, committed);
+                } catch (AssertionError stuck) {
+                    for (int slot = 0; slot < cluster.size(); slot++) {
+                        System.out.println("Stuck: voter " + slot + " " + cluster.voter(slot).progress());
+                    }
+                    throw stuck;
+                }
                 long applied = System.currentTimeMillis();
                 check = cluster.voter(victim).restartCheck();
                 minUsable = Math.min(check.usableBytes(), watch.minBetween(check.atMillis(), applied));
