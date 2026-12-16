@@ -416,6 +416,7 @@ final class PointVoterProcess implements AutoCloseable {
             report.append("Stuck: voter ").append(slot).append(" alive=").append(process.process.isAlive()).append(' ')
                     .append(progress).append("\n  raft: ").append(process.raftState()).append("\n  console: ")
                     .append(process.keepConsole(label + "-voter" + slot)).append('\n');
+            report.append("  threads: ").append(process.keepThreadDump(label + "-voter" + slot)).append('\n');
         }
         return report.toString();
     }
@@ -431,6 +432,23 @@ final class PointVoterProcess implements AutoCloseable {
         if (process.exitValue() != 0) {
             throw new IOException("Child voter shutdown failed with status " + process.exitValue()
                     + ". Console: " + console);
+        }
+    }
+
+    /** Writes the child's thread dump next to its kept console ({@link #keepConsole}) and returns where. */
+    String keepThreadDump(String label) {
+        if (!process.isAlive()) {
+            return "(exited)";
+        }
+        try {
+            Path kept = Path.of(System.getProperty("basedir", ".")).resolve("target").resolve("child-consoles");
+            Files.createDirectories(kept);
+            Path dump = kept.resolve(label.replaceAll("[^A-Za-z0-9._-]", "_") + "-" + control.getFileName()
+                    + "-threads.txt");
+            Files.writeString(dump, threadDump());
+            return dump.toString();
+        } catch (IOException | RuntimeException failed) {
+            return "(no thread dump: " + failed + ")";
         }
     }
 
