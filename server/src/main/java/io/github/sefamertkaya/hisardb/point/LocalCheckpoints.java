@@ -138,7 +138,18 @@ final class LocalCheckpoints implements AutoCloseable {
     /** Creates the RocksDB checkpoint of the applied prefix in a new stage. Application waits only for this call. */
     CheckpointStage.Captured capture() throws IOException {
         String name = "s-" + run + "-" + sequence.incrementAndGet();
-        return CheckpointStage.capture(store, publisher.stagingDirectory(), name);
+        var captured = CheckpointStage.capture(store, publisher.stagingDirectory(), name);
+        try {
+            cutHook.at(Cut.CAPTURING);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                CheckpointStage.deleteTree(captured.directory());
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+        return captured;
     }
 
     /**
@@ -178,10 +189,14 @@ final class LocalCheckpoints implements AutoCloseable {
     }
 
     /**
-     * Points of a local checkpoint before the publisher's own cuts (ADR 0009 acceptance test 3): the stage is captured
-     * and its publication thread has taken it, or the first file is being hashed.
+     * The local cuts of a checkpoint, before the publisher's own (ADR 0009 acceptance test 3). {@code CAPTURING} runs on
+     * the capturing thread, under the snapshot lock, once the RocksDB checkpoint exists in its stage and before the
+     * capture returns: the Ratis updater for an automatic checkpoint, which then applies nothing while a test holds it,
+     * or the caller of {@code checkpointNow}.
+     * {@code CAPTURED} and {@code HASHING} run on the publication thread: after the published image is pinned, and
+     * before the first file is read.
      */
-    enum Cut { CAPTURED, HASHING }
+    enum Cut { CAPTURING, CAPTURED, HASHING }
 
     @FunctionalInterface
     interface Hook {

@@ -178,10 +178,21 @@ final class StorageSpace implements AutoCloseable {
         }
     }
 
+    /** The usable bytes at the restart reserve check and the wall-clock time of that check. */
+    record RestartCheck(long usableBytes, long atMillis) {}
+
+    private volatile RestartCheck restartCheck;
+
+    /** The restart reserve check of this start, if it ran: what a restart may use from there is bounded by R. */
+    java.util.Optional<RestartCheck> restartCheck() {
+        return java.util.Optional.ofNullable(restartCheck);
+    }
+
     /** ADR 0006 decision 7: before a restart builds its generation, at least the reserve must be free. */
     void requireRestartReserve() throws IOException {
         long bytes = usable.getAsLong();
         lastUsable = bytes;
+        restartCheck = new RestartCheck(bytes, System.currentTimeMillis());
         if (bytes < reserveBytes) {
             throw new StorageErrors.CheckFailed(
                     "Storage space below the restart reserve: " + bytes + " usable bytes, reserve "

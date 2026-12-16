@@ -115,7 +115,10 @@ class PointCheckpointCrashIT {
         }
     }
 
-    /** Every cut of a background publication: the two local ones before the publisher's, then the publisher's own. */
+    /**
+     * Every cut of a background publication: the local ones before the publisher's (during the capture, once the stage is
+     * captured, and while hashing), then the publisher's own.
+     */
     static Stream<String> backgroundCuts() {
         return Stream.concat(Stream.of(LocalCheckpoints.Cut.values()).map(Enum::name),
                 Stream.of(CheckpointPublisher.Cut.values()).map(Enum::name));

@@ -79,12 +79,15 @@ class PointBackgroundCheckpointIT {
             // Apply is not stalled: the group keeps answering writes while the publication is held.
             write(cluster, leader, 100, 10);
             assertEquals(Optional.empty(), node.reportedBase(), "Ratis has no base before the publication is durable");
+            assertTrue(node.ratisSnapshotIndex() <= 0, "Ratis's own snapshot index stays unset");
             assertTrue(firstSegmentRetained(cluster.voterRoot(0)), "nothing is purged before the base is durable");
             assertTrue(node.health().serving());
 
             release.countDown();
             TermIndex base = taken.get(60, TimeUnit.SECONDS).orElseThrow();
             assertEquals(Optional.of(base), node.reportedBase(), "checkpointNow returns once Ratis has the base");
+            // Ratis records its index just after takeSnapshot returns.
+            await(() -> node.ratisSnapshotIndex() == base.getIndex(), "Ratis's own snapshot index reaches the base");
             // No write follows: the report thread's request makes Ratis take the base and purge.
             await(() -> !firstSegmentRetained(cluster.voterRoot(0)), "Ratis purges up to the base without writes");
             long start = cluster.nodes().get(0).logStartIndex();
@@ -183,7 +186,8 @@ class PointBackgroundCheckpointIT {
 
     /**
      * Acceptance test 1e: once the published base covers the applied index, nothing captures again: not the report
-     * thread, the debt mark, the repeated return of the base, nor Ratis's own requests.
+     * thread, the repeated return of the base, nor Ratis's own requests. (The debt mark lies above the log a base leaves
+     * behind, so it has no request to make here.)
      */
     @Test
     @Timeout(120)
@@ -323,14 +327,10 @@ class PointBackgroundCheckpointIT {
             int puts;
             try (var rpc = cluster.rpc(leader)) {
                 puts = fillUntilHeld(cluster, rpc.stub(), 0);
-                // The estimate counts h per entry, more than the log holds. After a fresh sample the leader may admit a
-                // few more, and a handful of Deletes then puts every voter's log past the bound but well within G.
-                TimeUnit.MILLISECONDS.sleep(1_200);
-                puts += fillUntilHeld(cluster, rpc.stub(), puts);
-                for (int i = 0; i < 16; i++) {
-                    deadline(rpc.stub()).delete(delete(cluster, ByteString.copyFromUtf8("key-" + (puts - 1 - i)),
-                            6_000 + i));
-                }
+                // The estimate counts h per entry, more than the log holds, so the log stops short of the bound. Deletes,
+                // admitted up to D_max + G, put every follower's sampled log clearly past it.
+                deleteUntil(cluster, rpc.stub(), i -> "key-" + i % puts, 6_000,
+                        () -> followersAbove(cluster, leader, DEBT_BOUND + 8192));
             }
             // The followers hold the same log after the same old base.
             long committed = cluster.nodes().get(leader).logProgress().committed();
@@ -345,10 +345,12 @@ class PointBackgroundCheckpointIT {
                 var first = org.junit.jupiter.api.Assertions.assertThrows(StatusRuntimeException.class,
                         () -> deadline(stub).put(cluster.put(ByteString.copyFromUtf8("new-leader"), VALUE, 7_000)));
                 assertBacklog(first);
-                assertTrue(cluster.nodes().get(next).replayDebt() > DEBT_BOUND - 4096,
+                assertTrue(cluster.nodes().get(next).replayDebt() > DEBT_BOUND,
                         "the new leader sampled its own log: " + cluster.nodes().get(next).replayDebt());
-                assertEquals(VALUE, deadline(stub).get(PointFaultCluster.get(ByteString.copyFromUtf8("key-1")))
-                        .getValue(), "the new leader serves reads within G");
+                // The Deletes above removed some keys; what matters is that the Get is served, not held.
+                var read = deadline(stub).get(PointFaultCluster.get(ByteString.copyFromUtf8("key-" + (puts - 1))));
+                assertTrue(read.hasMissing() || read.getValue().equals(VALUE), 
+                        "the new leader serves reads within G");
 
                 failing.set(false);
                 putOnceAdmitted(cluster, stub, ByteString.copyFromUtf8("new-leader"), 7_001);
@@ -374,7 +376,14 @@ class PointBackgroundCheckpointIT {
             var node = cluster.nodes().get(leader);
             try (var rpc = cluster.rpc(leader)) {
                 var stub = rpc.stub();
+                // The first Delete at Low removes this key; no other Delete touches it.
+                deadline(stub).put(cluster.put(ByteString.copyFromUtf8("low-target"), VALUE, 9_999));
                 int puts = fillUntilHeld(cluster, stub, 0);
+                // Deletes put the sampled log above D_max first, as the followers see it.
+                int deletes = deleteUntil(cluster, stub, i -> "key-" + i % puts, 10_000,
+                        () -> followersAbove(cluster, leader, DEBT_BOUND + 8192));
+                TimeUnit.MILLISECONDS.sleep(1_200);
+                assertTrue(node.replayDebt() > DEBT_BOUND, "the debt is above D_max: " + node.replayDebt());
                 long low = node.storage().reserveBytes() + 1;
                 node.storage().useProbe(() -> low);
                 assertEquals(StorageSpace.Level.LOW, node.storage().sample());
@@ -383,29 +392,31 @@ class PointBackgroundCheckpointIT {
                 assertEquals(PointRpcService.STORAGE_SPACE_LOW,
                         refused.getTrailers().get(PointRpcService.REJECTION_REASON), "space is reported first");
 
-                int deletes = 0;
+                int atLow = 0;
                 StatusRuntimeException held = null;
-                while (held == null && deletes < puts) {
+                while (held == null && atLow < 10_000) {
                     try {
-                        deadline(stub).delete(delete(cluster, ByteString.copyFromUtf8("key-" + deletes),
-                                10_000 + deletes));
-                        deletes++;
+                        String key = atLow == 0 ? "low-target" : "key-" + atLow % puts;
+                        deadline(stub).delete(delete(cluster, ByteString.copyFromUtf8(key),
+                                20_000 + atLow));
+                        atLow++;
                     } catch (StatusRuntimeException rejected) {
                         held = rejected;
                     }
                 }
-                assertTrue(deletes > 10, "Deletes pass at Low above the bound: " + deletes);
-                assertTrue(deadline(stub).get(PointFaultCluster.get(ByteString.copyFromUtf8("key-0"))).hasMissing(),
-                        "and they apply");
-                if (held != null) {
-                    assertBacklog(held);
-                }
-                System.out.printf("Deletes admitted at Low above D_max: %d of %d keys%n", deletes, puts);
+                assertTrue(atLow > 10, "Deletes pass at Low above the bound: " + atLow);
+                // Past G a Get is held too, as every other proposal; the Deletes' effect is read after recovery.
+                assertBacklog(held);
+                System.out.printf("Deletes admitted at Low above D_max until G was spent: %d, after %d above it"
+                        + " (debt %d)%n", atLow, deletes, node.replayDebt());
 
                 failing.set(false);
                 node.storage().useProbe(() -> Long.MAX_VALUE / 4);
                 assertEquals(StorageSpace.Level.NORMAL, node.storage().sample());
                 putOnceAdmitted(cluster, stub, ByteString.copyFromUtf8("after-low"), 8_001);
+                assertTrue(deadline(stub).get(PointFaultCluster.get(ByteString.copyFromUtf8("low-target")))
+                        .hasMissing(),
+                        "the first Delete admitted at Low was applied");
             }
         }
     }
@@ -544,6 +555,40 @@ class PointBackgroundCheckpointIT {
         assertEquals(Status.Code.RESOURCE_EXHAUSTED, rejected.getStatus().getCode(), rejected::toString);
         assertEquals(PointRpcService.CHECKPOINT_BACKLOG, rejected.getTrailers().get(PointRpcService.REJECTION_REASON),
                 rejected::toString);
+    }
+
+    /**
+     * Deletes the keys {@code key} names, the n-th Delete its n-th key, through the leader until {@code done} holds. A
+     * held Delete waits for the leader's next sample, which drops the per-entry overcount. Returns the Deletes admitted.
+     */
+    private static int deleteUntil(PointFaultCluster cluster, PointServiceGrpc.PointServiceBlockingStub stub,
+            java.util.function.IntFunction<String> key, int firstMutation, Condition done) throws Exception {
+        int admitted = 0;
+        long until = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (!done.test()) {
+            if (System.nanoTime() > until) {
+                fail("Timed out deleting after " + admitted + " Deletes");
+            }
+            try {
+                deadline(stub).delete(delete(cluster, ByteString.copyFromUtf8(key.apply(admitted)),
+                        firstMutation + admitted));
+                admitted++;
+            } catch (StatusRuntimeException rejected) {
+                assertBacklog(rejected);
+                Thread.sleep(200);
+            }
+        }
+        return admitted;
+    }
+
+    /** Whether every follower's own debt sample, refreshed about once a second, exceeds {@code bytes}. */
+    private static boolean followersAbove(PointFaultCluster cluster, int leader, long bytes) {
+        for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
+            if (slot != leader && cluster.nodes().get(slot).replayDebt() <= bytes) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static DeleteRequest delete(PointFaultCluster cluster, ByteString key, int mutation) {

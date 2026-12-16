@@ -117,20 +117,28 @@ class PointReplayDebtDiskFaultIT {
 
             cluster.voter(victim).kill();
             long before = usable(root);
-            // The restart retires the old store generations before it checks for R and builds the new one (ADR 0006
-            // decision 7). What that frees counts towards the space the restart then uses.
-            long freed = unsharedGenerationBytes(root);
+            // The restart removes the held stage and retires the old store generation before it checks for R (ADR 0006
+            // decision 7). The restarted voter reports the usable bytes it saw at that check and when; R bounds what
+            // the restart uses from there until it has replayed the log.
             long minUsable;
+            long settledUsable;
+            PointVoterProcess.RestartCheck check;
             try (var watch = new UsableWatch(root)) {
                 var restarted = cluster.recover(victim, sizes.options());
                 DiskFaultCluster.awaitApplied(restarted, committed);
-                minUsable = watch.min();
+                long applied = System.currentTimeMillis();
+                check = cluster.voter(victim).restartCheck();
+                minUsable = Math.min(check.usableBytes(), watch.minBetween(check.atMillis(), applied));
+                // Compaction and the first publication after the replay are left to the headroom H; shown only.
+                Thread.sleep(15_000);
+                settledUsable = Math.min(minUsable, watch.minBetween(applied, System.currentTimeMillis()));
             }
-            long net = before - minUsable;
-            long peak = net + freed;
-            System.out.printf("RESTART valueBytes=%d retained=%d usableBefore=%d freedGenerations=%d net=%d peak=%d"
-                    + " ratio=%.2f R=%d%n", valueBytes, retained, before, freed, net, peak, (double) peak / retained,
-                    sizes.reserve());
+            long peak = check.usableBytes() - minUsable;
+            System.out.printf("RESTART valueBytes=%d retained=%d usableAfterKill=%d usableAtCheck=%d freedBeforeCheck=%d"
+                    + " peak=%d ratio=%.2f R=%d afterReplay=%d%n", valueBytes, retained, before, check.usableBytes(),
+                    check.usableBytes() - before, peak, (double) peak / retained, sizes.reserve(),
+                    check.usableBytes() - settledUsable);
+            assertTrue(check.usableBytes() >= before, "the restart freed space before its check");
             assertTrue(peak <= sizes.reserve(), "the restart took " + peak + " bytes, more than R = "
                     + sizes.reserve());
             assertTrue(cluster.voter(victim).isAlive());
@@ -186,28 +194,6 @@ class PointReplayDebtDiskFaultIT {
         return admitted.get();
     }
 
-    /** The bytes of store generation files that no checkpoint image shares through a hard link. */
-    private static long unsharedGenerationBytes(Path root) throws IOException {
-        long total = 0;
-        try (Stream<Path> entries = Files.list(root)) {
-            for (Path entry : (Iterable<Path>) entries::iterator) {
-                String name = entry.getFileName().toString();
-                if (!Files.isDirectory(entry) || name.equals("raft") || name.equals("checkpoints")) {
-                    continue;
-                }
-                try (Stream<Path> files = Files.walk(entry)) {
-                    for (Path file : (Iterable<Path>) files::iterator) {
-                        if (Files.isRegularFile(file)
-                                && ((Number) Files.getAttribute(file, "unix:nlink")).intValue() == 1) {
-                            total += Files.size(file);
-                        }
-                    }
-                }
-            }
-        }
-        return total;
-    }
-
     private static long usable(Path root) throws IOException {
         return Files.getFileStore(root).getUsableSpace();
     }
@@ -232,7 +218,8 @@ class PointReplayDebtDiskFaultIT {
 
     /** The lowest usable space of a volume, sampled every 20 ms until closed. */
     private static final class UsableWatch implements AutoCloseable {
-        private final AtomicLong min = new AtomicLong(Long.MAX_VALUE);
+        private final java.util.concurrent.ConcurrentLinkedQueue<long[]> samples =
+                new java.util.concurrent.ConcurrentLinkedQueue<>();
         private final Thread thread;
         private volatile boolean running = true;
 
@@ -240,7 +227,7 @@ class PointReplayDebtDiskFaultIT {
             thread = Thread.ofPlatform().daemon().name("usable-watch").start(() -> {
                 while (running) {
                     try {
-                        min.accumulateAndGet(usable(root), Math::min);
+                        samples.add(new long[] {System.currentTimeMillis(), usable(root)});
                         Thread.sleep(20);
                     } catch (IOException | InterruptedException stopped) {
                         return;
@@ -249,8 +236,10 @@ class PointReplayDebtDiskFaultIT {
             });
         }
 
-        long min() {
-            return min.get();
+        /** The lowest usable bytes sampled from {@code fromMillis} to {@code toMillis}, wall clock. */
+        long minBetween(long fromMillis, long toMillis) {
+            return samples.stream().filter(s -> s[0] >= fromMillis && s[0] <= toMillis).mapToLong(s -> s[1]).min()
+                    .orElse(Long.MAX_VALUE);
         }
 
         @Override

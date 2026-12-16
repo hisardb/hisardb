@@ -226,6 +226,19 @@ final class PointVoterProcess implements AutoCloseable {
         return value.equals("NONE") ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(Long.parseLong(value));
     }
 
+    /** The usable bytes the child saw at its restart reserve check, and the wall-clock time of that check. */
+    record RestartCheck(long usableBytes, long atMillis) {}
+
+    /** The restart reserve check of this start; fails if the child ran none (a first start, or no reserve). */
+    RestartCheck restartCheck() throws IOException, InterruptedException {
+        String value = awaitFile("restart-check");
+        if (value.equals("NONE")) {
+            throw new AssertionError("the voter ran no restart reserve check");
+        }
+        String[] parts = value.split(" ");
+        return new RestartCheck(Long.parseLong(parts[0]), Long.parseLong(parts[1]));
+    }
+
     /** Asks the child to take a local checkpoint on its own thread. */
     void requestCheckpoint() throws IOException {
         Files.deleteIfExists(control.resolve("checkpoint-result"));
@@ -524,6 +537,9 @@ final class PointVoterProcess implements AutoCloseable {
                     var previous = reportProgress(node, control, null);
                     publish(control, "restored", node.restoredFrom().map(base -> Long.toString(base.getIndex()))
                             .orElse("NONE"));
+                    var storage = node.storage();
+                    publish(control, "restart-check", storage == null ? "NONE" : storage.restartCheck()
+                            .map(check -> check.usableBytes() + " " + check.atMillis()).orElse("NONE"));
                     publish(control, "ready", Integer.toString(server.getPort()));
                     report(node, control, incarnation, gate, recover, previous);
                 } finally {
