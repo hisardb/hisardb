@@ -166,17 +166,19 @@ final class ReplayDebt {
     }
 
     /**
-     * The startup checks of ADR 0009 decision C4 and C3: {@code 2.5 × (D_max + G + P + 4096 × h + S)} must fit in the
-     * restart reserve {@code R}, and the request mark must lie above what the sample alone may hold.
+     * The startup checks of ADR 0009 decision C4 and C3: {@code 2.5 × (D_max + G + P + 4096 × h + S) + F} must fit in the
+     * restart reserve {@code R}, where {@code F} is what a new store generation takes before it holds data, and the
+     * request mark must lie above what the sample alone may hold.
      */
     static void requireFits(Limits limits, long reserveBytes, long pendingBytes, long pendingElements,
-            long segmentBytes) {
+            long segmentBytes, long fixedGenerationBytes) {
         double bound = (double) limits.maxBytes() + limits.readAllowanceBytes() + pendingBytes
                 + (double) pendingElements * limits.entryOverheadBytes() + segmentBytes;
-        if (RESTART_FACTOR * bound > reserveBytes) {
+        if (RESTART_FACTOR * bound + fixedGenerationBytes > reserveBytes) {
             throw new IllegalArgumentException("Replay debt bound exceeds the restart reserve: 2.5 x (" + limits.maxBytes()
                     + " + " + limits.readAllowanceBytes() + " + " + pendingBytes + " + " + pendingElements + " x "
-                    + limits.entryOverheadBytes() + " + " + segmentBytes + ") bytes is above " + reserveBytes);
+                    + limits.entryOverheadBytes() + " + " + segmentBytes + ") + " + fixedGenerationBytes
+                    + " bytes is above " + reserveBytes);
         }
         if (limits.markBytes() <= 2 * segmentBytes + limits.readAllowanceBytes()) {
             throw new IllegalArgumentException("The replay debt request mark " + limits.markBytes()

@@ -103,14 +103,24 @@ class ReplayDebtTest {
     void theStartupCheckRefusesABoundThatTheReserveCannotReplay() {
         long mib = 1L << 20;
         var defaults = new ReplayDebt.Limits(1024 * mib / 5, 16 * mib, 256);
-        ReplayDebt.requireFits(defaults, 1024 * mib, 64 * mib, 4096, 32 * mib);
+        ReplayDebt.requireFits(defaults, 1024 * mib, 64 * mib, 4096, 32 * mib, 75 * mib);
+        // The fixed bytes of a new generation count too: the same bound with 230 MiB more of them no longer fits.
+        assertThrows(IllegalArgumentException.class,
+                () -> ReplayDebt.requireFits(defaults, 1024 * mib, 64 * mib, 4096, 32 * mib, 230 * mib));
         var refused = assertThrows(IllegalArgumentException.class,
-                () -> ReplayDebt.requireFits(defaults, 700 * mib, 64 * mib, 4096, 32 * mib));
+                () -> ReplayDebt.requireFits(defaults, 700 * mib, 64 * mib, 4096, 32 * mib, 0));
         assertTrue(refused.getMessage().startsWith("Replay debt bound exceeds the restart reserve"));
         var lowMark = new ReplayDebt.Limits(40 * mib, 16 * mib, 256);
         var mark = assertThrows(IllegalArgumentException.class,
-                () -> ReplayDebt.requireFits(lowMark, 1024 * mib, 64 * mib, 4096, 32 * mib));
+                () -> ReplayDebt.requireFits(lowMark, 1024 * mib, 64 * mib, 4096, 32 * mib, 0));
         assertTrue(mark.getMessage().contains("request mark"));
+    }
+
+    @Test
+    void aNewGenerationTakesItsPreallocatedWalAndManifest() {
+        long mib = 1L << 20;
+        // RocksDB defaults: a 64 MiB write buffer, so 1.1 x 64 MiB of WAL, and 4 MiB of MANIFEST.
+        assertEquals(64 * mib + 64 * mib / 10 + 4 * mib, RocksPointStore.fixedGenerationBytes());
     }
 
     private ReplayDebt debt(ReplayDebt.Limits limits) {

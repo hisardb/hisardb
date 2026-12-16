@@ -1039,7 +1039,7 @@ final class RatisPointNode implements AutoCloseable {
                 ReplayDebt.DEFAULT_ENTRY_OVERHEAD_BYTES);
         ReplayDebt.requireFits(limits, reserve, RaftServerConfigKeys.Write.byteLimit(properties).getSize(),
                 RaftServerConfigKeys.Write.elementLimit(properties),
-                RaftServerConfigKeys.Log.segmentSizeMax(properties).getSize());
+                RaftServerConfigKeys.Log.segmentSizeMax(properties).getSize(), RocksPointStore.fixedGenerationBytes());
         return limits;
     }
 

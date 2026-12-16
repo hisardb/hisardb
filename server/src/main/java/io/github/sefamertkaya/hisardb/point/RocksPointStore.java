@@ -165,6 +165,27 @@ final class RocksPointStore implements AutoCloseable {
     }
 
     /**
+     * The bytes a new writable generation takes before it holds any data, which a restart needs on top of what it replays
+     * (M1-14). RocksDB preallocates the WAL in blocks of {@code 1.1 × write_buffer_size}, capped by
+     * {@code max_total_wal_size} and {@code db_write_buffer_size} when they are set ({@code
+     * DBImpl::GetWalPreallocateBlockSize}), and the MANIFEST by {@code manifest_preallocation_size}. With the defaults
+     * this is 70.4 + 4 MiB, which the restart test on the disk fault runner measured.
+     */
+    static long fixedGenerationBytes() {
+        RocksDB.loadLibrary();
+        try (var options = writableOptions(); var family = new ColumnFamilyOptions()) {
+            long wal = family.writeBufferSize() + family.writeBufferSize() / 10;
+            if (options.maxTotalWalSize() > 0) {
+                wal = Math.min(wal, options.maxTotalWalSize());
+            }
+            if (options.dbWriteBufferSize() > 0) {
+                wal = Math.min(wal, options.dbWriteBufferSize());
+            }
+            return Math.addExact(wal, options.manifestPreallocationSize());
+        }
+    }
+
+    /**
      * Options for every writable generation. Each new table then carries RocksDB's whole-file CRC32C, which a
      * checkpoint compares with its own read (ADR 0009 decision B4). RocksJava 9.10.0 has no setter for the generator,
      * so the built-in one is named through an options string. Tables written before this option have no value.

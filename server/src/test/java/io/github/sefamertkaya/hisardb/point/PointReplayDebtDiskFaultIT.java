@@ -60,16 +60,13 @@ class PointReplayDebtDiskFaultIT {
     }
 
     /**
-     * Sizes for one case, scaled so that the startup check passes with {@code D_max = R / 5}. With 1 MiB values,
-     * R = 256 MiB, G = 4, P = 16 and S = 8 MiB give 2.5 x (51 + 4 + 16 + 1 + 8) MiB = 200 MiB. With small values,
-     * R = 48 MiB and G = P = S = 1 MiB give 2.5 x (9 + 1 + 1 + 1 + 1) MiB = 32.5 MiB, small enough that the Puts stay
-     * below the 65,536 retained retry outcomes of the point API. Each mark lies above two segments plus G.
+     * Sizes for one case, each passing the startup check {@code 2.5 × (D_max + G + P + 4096 × h + S) + F ≤ R}, where F
+     * is the 74.4 MiB a new store generation preallocates. With 1 MiB values, R = 320 MiB and D_max = R / 5 = 64 MiB,
+     * G = 4, P = 16 and S = 8 MiB give 232.5 + 74.4 = 306.9 MiB. With small values, R = 128 MiB with D_max = 9 MiB and
+     * G = P = S = 1 MiB give 32.5 + 74.4 = 106.9 MiB; the lower D_max keeps the Puts below the 65,536 retained retry
+     * outcomes of the point API. Each mark lies above two segments plus G.
      */
-    private record Sizes(long reserve, long allowance, long pending, long segment, long writeBuffer) {
-        long bound() {
-            return reserve / 5 / MIB * MIB;
-        }
-
+    private record Sizes(long reserve, long bound, long allowance, long pending, long segment, long writeBuffer) {
         PointVoterProcess.Options options() {
             return PointVoterProcess.Options.NONE
                     .with(RaftServerConfigKeys.Log.SEGMENT_SIZE_MAX_KEY, segment)
@@ -78,7 +75,7 @@ class PointReplayDebtDiskFaultIT {
                     .with(RaftServerConfigKeys.Log.Appender.BUFFER_BYTE_LIMIT_KEY, writeBuffer / 2)
                     .with(RaftServerConfigKeys.Write.BYTE_LIMIT_KEY, pending)
                     .with(RatisPointNode.STORAGE_RESERVE_KEY, reserve)
-                    .with(RatisPointNode.STORAGE_HEADROOM_KEY, reserve)
+                    .with(RatisPointNode.STORAGE_HEADROOM_KEY, 128 * MIB)
                     .with(RatisPointNode.REPLAY_DEBT_ADMISSION_KEY, true)
                     .with(RatisPointNode.REPLAY_DEBT_MAX_KEY, bound())
                     .with(RatisPointNode.REPLAY_DEBT_READ_ALLOWANCE_KEY, allowance);
@@ -86,8 +83,8 @@ class PointReplayDebtDiskFaultIT {
     }
 
     private static Sizes sizes(int valueBytes) {
-        return valueBytes >= MIB / 2 ? new Sizes(256 * MIB, 4 * MIB, 16 * MIB, 8 * MIB, 8 * MIB)
-                : new Sizes(48 * MIB, MIB, MIB, MIB, MIB);
+        return valueBytes >= MIB / 2 ? new Sizes(320 * MIB, 64 * MIB, 4 * MIB, 16 * MIB, 8 * MIB, 8 * MIB)
+                : new Sizes(128 * MIB, 9 * MIB, MIB, MIB, MIB, MIB);
     }
 
     @ParameterizedTest(name = "values of {0} bytes")
