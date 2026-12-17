@@ -230,6 +230,38 @@ final class RatisLogRecovery {
         }
     }
 
+    /**
+     * Syncs every file of the retained Raft log and the directories that name them, before {@link #verify} reads them
+     * and before Ratis opens the log (M1-19). Ratis 3.2.1 starts its log worker with the flush index at the last entry
+     * it finds, without a sync ({@code SegmentedRaftLogWorker.start}). After a kill, the page cache may still hold
+     * entries the previous process wrote but did not sync, for example while its sync was in progress. Ratis would
+     * count them as flushed: the voter would acknowledge them, and the leader could commit them, while a power loss
+     * could still drop them. A sync error fails the start.
+     */
+    static void syncRetained(Path raft, RaftGroup group) throws IOException {
+        requireDirectory(raft);
+        Path groupDir = raft.resolve(group.getGroupId().getUuid().toString());
+        requireDirectory(groupDir);
+        Path current = groupDir.resolve(RaftStorageDirectory.CURRENT_DIR_NAME);
+        requireDirectory(current);
+        try (var entries = Files.newDirectoryStream(current)) {
+            for (Path file : entries) {
+                if (Files.isRegularFile(file, NOFOLLOW_LINKS)) {
+                    force(file);
+                }
+            }
+        }
+        force(current);
+        force(groupDir);
+        force(raft);
+    }
+
+    private static void force(Path path) throws IOException {
+        try (var channel = FileChannel.open(path, READ)) {
+            channel.force(true);
+        }
+    }
+
     static boolean matchesFixedVoters(RaftConfigurationProto configuration, Set<RaftPeerProto> voters) {
         return configuration.getPeersCount() == voters.size()
                 && configuration.getPeersList().containsAll(voters)
