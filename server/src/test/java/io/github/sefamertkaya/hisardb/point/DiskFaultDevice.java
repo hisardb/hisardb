@@ -127,6 +127,24 @@ final class DiskFaultDevice implements AutoCloseable {
         binds.add(new Path[] {source, target});
     }
 
+    /**
+     * Keeps the kernel from writing back this filesystem's dirty pages on its own until the hold is closed: periodic
+     * writeback off and the dirty expiry at an hour (both host-wide), and the ext4 journal commit at an hour on this
+     * filesystem. Only a sync, memory pressure or a {@link #cut()} ends a dirty page then. A cut mounts with the default
+     * commit interval again; closing the hold restores the host-wide values.
+     */
+    AutoCloseable holdWriteback() throws IOException, InterruptedException {
+        String writeback = sudo("sysctl", "-n", "vm.dirty_writeback_centisecs").strip();
+        String expire = sudo("sysctl", "-n", "vm.dirty_expire_centisecs").strip();
+        sudo("sysctl", "-q", "-w", "vm.dirty_writeback_centisecs=0");
+        sudo("sysctl", "-q", "-w", "vm.dirty_expire_centisecs=360000");
+        sudo("mount", "-o", "remount,commit=3600", mountPoint.toString());
+        return () -> {
+            sudo("sysctl", "-q", "-w", "vm.dirty_writeback_centisecs=" + writeback);
+            sudo("sysctl", "-q", "-w", "vm.dirty_expire_centisecs=" + expire);
+        };
+    }
+
     /** What a power-loss cut dropped. */
     record Cut(long droppedSectors, long millis) {}
 
