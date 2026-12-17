@@ -77,7 +77,13 @@ class PointRaftLogStartupSyncDiskFaultIT {
             boolean durable;
             try (var hold = cluster.device(victim).holdWriteback()) {
                 // The state a kill during the log sync leaves: the entry is in the page cache, not on the device.
+                // First the preallocated padding goes, durably. Otherwise Ratis truncates it at load, and on ext4
+                // (data=ordered) the block it zeroes joins the journal's ordered data, so the next journal commit,
+                // such as a sync of the Raft metadata, writes the entry too. Appended past the synced end, the entry
+                // lands in delayed-allocation blocks that only a writeback or a sync of this file writes.
                 try (var file = FileChannel.open(victimEnd.file(), StandardOpenOption.WRITE)) {
+                    file.truncate(victimEnd.offset());
+                    file.force(true);
                     file.write(ByteBuffer.wrap(found.bytes()), victimEnd.offset());
                 }
                 System.out.printf("Copied entry %d (%d bytes) unsynced to %s at offset %d%n", target.getIndex(),
