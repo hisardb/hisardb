@@ -6,7 +6,10 @@ run-name: "Research probe: ${{ inputs.probe }} ${{ inputs.sizes }} x${{ inputs.s
 #   gh workflow run research-probe.yml --ref <branch> -f sizes=1024,4096 -f samples=3
 #   gh workflow run research-probe.yml --ref <branch> -f probe=AdmissionThroughputProbe -f sizes=1024,4096 \
 #     -f modes=R1024,off1024,R2048,off2048 -f seconds=120 -f writers=4
-# See docs/research/2026-12-15-checkpoint-cost.md and docs/research/2026-12-15-async-checkpoint.md.
+#   gh workflow run research-probe.yml --ref <branch> -f probe=StoreSyncThroughputProbe -f samples=3 -f puts=20000 \
+#     -f writers=256 -f value_bytes=128
+# See docs/research/2026-12-15-checkpoint-cost.md and docs/research/2026-12-15-async-checkpoint.md and
+# docs/research/2026-12-18-state-machine-sync.md.
 on:
   workflow_dispatch:
     inputs:
@@ -17,6 +20,7 @@ on:
         options:
           - CheckpointCostProbe
           - AdmissionThroughputProbe
+          - StoreSyncThroughputProbe
       sizes:
         description: 'Comma-separated store sizes in MiB'
         default: '1024,4096'
@@ -36,6 +40,14 @@ on:
       writers:
         description: 'Closed-loop writers (AdmissionThroughputProbe)'
         default: '4'
+        type: string
+      puts:
+        description: 'Concurrent Puts per run (StoreSyncThroughputProbe; samples = rounds, writers = Puts in flight)'
+        default: '20000'
+        type: string
+      value_bytes:
+        description: 'Value size in bytes (StoreSyncThroughputProbe)'
+        default: '128'
         type: string
 
 permissions:
@@ -80,6 +92,7 @@ jobs:
             -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
           javac -d "$RUNNER_TEMP/probe" -cp "server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
             scripts/research/CheckpointCostProbe.java scripts/research/AdmissionThroughputProbe.java \
+            scripts/research/StoreSyncThroughputProbe.java \
             server/src/test/java/io/github/sefamertkaya/hisardb/point/PointFaultCluster.java
 
       - name: Measure
@@ -92,10 +105,18 @@ jobs:
           MODES: ${{ inputs.modes }}
           SECONDS_PER_MODE: ${{ inputs.seconds }}
           WRITERS: ${{ inputs.writers }}
+          PUTS: ${{ inputs.puts }}
+          VALUE_BYTES: ${{ inputs.value_bytes }}
         run: |
           [[ "$SIZES" =~ ^[0-9]+(,[0-9]+)*$ && "$SAMPLES" =~ ^[0-9]+$ ]] || { echo "Invalid inputs"; exit 1; }
           classpath="$RUNNER_TEMP/probe:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")"
-          if [[ "$PROBE" == AdmissionThroughputProbe ]]; then
+          if [[ "$PROBE" == StoreSyncThroughputProbe ]]; then
+            [[ "$PUTS" =~ ^[0-9]+$ && "$WRITERS" =~ ^[0-9]+$ && "$VALUE_BYTES" =~ ^[0-9]+$ ]] \
+              || { echo "Invalid inputs"; exit 1; }
+            java --enable-native-access=ALL-UNNAMED -cp "$classpath" \
+              io.github.sefamertkaya.hisardb.point.StoreSyncThroughputProbe "$RUNNER_TEMP/sync" "$SAMPLES" "$PUTS" \
+              "$WRITERS" "$VALUE_BYTES" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/cost.txt"
+          elif [[ "$PROBE" == AdmissionThroughputProbe ]]; then
             [[ "$MODES" =~ ^(R[0-9]+|off[0-9]*)(,(R[0-9]+|off[0-9]*))*$ && "$SECONDS_PER_MODE" =~ ^[0-9]+$ \
               && "$WRITERS" =~ ^[0-9]+$ ]] || { echo "Invalid inputs"; exit 1; }
             java --enable-native-access=ALL-UNNAMED -cp "$classpath" \
@@ -108,6 +129,6 @@ jobs:
           fi
           {
             echo '```'
-            grep -e '^ENV' -e '^LOAD' -e '^SEALED' -e '^SAMPLE' -e '^RUN' -e '^ERROR' "$RUNNER_TEMP/cost.txt"
+            grep -e '^ENV' -e '^LOAD' -e '^SEALED' -e '^SAMPLE' -e '^RUN' -e '^ERROR' -e '^RESULT' "$RUNNER_TEMP/cost.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
