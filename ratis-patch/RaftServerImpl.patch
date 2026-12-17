@@ -1,6 +1,6 @@
 --- a/ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java
 +++ b/ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java
-@@ -15,6 +15,12 @@
+@@ -15,6 +15,13 @@
   * See the License for the specific language governing permissions and
   * limitations under the License.
   */
@@ -8,12 +8,13 @@
 + * Modified by the HisarDB project from Apache Ratis 3.2.1
 + * (ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java at tag ratis-3.2.1):
 + * appendEntriesAsync acknowledges and commits only the durable, term-matching prefix of a request.
-+ * The complete change is ratis-patch/RaftServerImpl.patch; see ratis-patch/README.md.
++ * Upstream reports: RATIS-2877 (the skipped-append acknowledgement) and RATIS-2878 (the commit index while a
++ * truncation is pending). The complete change is ratis-patch/RaftServerImpl.patch; see ratis-patch/README.md.
 + */
  package org.apache.ratis.server.impl;
  
  import org.apache.ratis.client.impl.ClientProtoUtils;
-@@ -133,6 +139,7 @@
+@@ -133,6 +140,7 @@
  import java.util.concurrent.ThreadLocalRandom;
  import java.util.concurrent.TimeUnit;
  import java.util.concurrent.atomic.AtomicBoolean;
@@ -21,7 +22,7 @@
  import java.util.concurrent.atomic.AtomicReference;
  import java.util.function.Function;
  import java.util.function.Supplier;
-@@ -261,6 +268,11 @@
+@@ -261,6 +269,11 @@
    private final ThreadGroup threadGroup;
  
    private final AtomicReference<CompletableFuture<Void>> appendLogFuture;
@@ -33,7 +34,7 @@
    private final NavigableIndices appendLogTermIndices = new NavigableIndices();
  
    RaftServerImpl(RaftGroup group, StateMachine stateMachine, RaftServerProxy proxy, RaftStorage.StartupOption option)
-@@ -1626,12 +1638,17 @@
+@@ -1626,12 +1639,17 @@
        }
      }
  
@@ -46,19 +47,17 @@
      }, getServerExecutor()).thenApply(v -> {
 +      // An append may have been skipped because another request with the same start index was in flight, and that
 +      // request may carry fewer entries or entries of another term. Acknowledge and commit only the prefix of this
-+      // request that the log holds durably with the request's terms.
++      // request that the log holds durably with the request's terms (RATIS-2877, RATIS-2878).
 +      final long verifiedIndex = durableMatchIndex(previous, entries);
 +      final long matchIndex = isHeartbeat? RaftLog.INVALID_LOG_INDEX: verifiedIndex;
 +      final long commitIndex = Math.min(requestCommitIndex, verifiedIndex);
        final boolean updated = state.updateCommitIndex(commitIndex, currentTerm, false);
        if (updated) {
          updateCommitInfoCache();
-@@ -1643,8 +1660,59 @@
-       logAppendEntries(isHeartbeat, () -> getMemberId()
-           + ": appendEntries* reply " + toAppendEntriesReplyString(reply));
+@@ -1645,6 +1663,57 @@
        return reply;
-+    });
-+  }
+     });
+   }
 +  /**
 +   * The highest index of the request (its previous entry, then its entries in order) that the log holds durably with
 +   * the same term, or {@link RaftLog#INVALID_LOG_INDEX} when not even the previous entry qualifies.
@@ -67,7 +66,7 @@
 +   * is covered by the snapshot. A truncation changes the log cache at once, but the flush index falls only when the log
 +   * worker has truncated the segment file, and the replacing entries are written after that. Hence the bound of an
 +   * overlapping append in progress, which is set before that append changes the cache: the terms are read first, so a
-+   * term read from a range such an append changed is excluded by the bound read after it.
++   * term read from a range such an append changed is excluded by the bound read after it (RATIS-2878).
 +   */
 +  private long durableMatchIndex(TermIndex previous, List<LogEntryProto> entries) {
 +    final RaftLog log = state.getLog();
@@ -107,13 +106,13 @@
 +      if (e == null) {
 +        overlappingAppendStart.compareAndSet(first, Long.MAX_VALUE);
 +      }
-     });
-   }
++    });
++  }
 +
    private CompletableFuture<Void> appendLog(List<LogEntryProto> entries) {
      final List<ConsecutiveIndices> entriesTermIndices = ConsecutiveIndices.convert(entries);
      if (!appendLogTermIndices.append(entriesTermIndices)) {
-@@ -1654,7 +1722,7 @@
+@@ -1654,7 +1723,7 @@
  
  
      return appendLogFuture.updateAndGet(f -> f.thenComposeAsync(

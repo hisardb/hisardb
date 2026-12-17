@@ -228,11 +228,11 @@ public final class SegmentedRaftLog extends RaftLogBase {
   protected void openImpl(long lastIndexInSnapshot, Consumer<LogEntryProto> consumer) throws IOException {
     loadLogSegments(lastIndexInSnapshot, consumer);
     final File openSegmentFile = Optional.ofNullable(cache.getOpenSegment()).map(LogSegment::getFile).orElse(null);
-    // HisarDB patch (M1-12): the segments closed on disk at a restart are complete, so their cache may be evicted and
-    // reloaded from the file. Upstream takes the min with the snapshot index, so the replay could evict nothing above
-    // the snapshot until the worker rolled a new segment, and a log larger than the heap ran out of memory. The
-    // snapshot index is left out on purpose: it may cover the open segment, which a roll closes in the cache before
-    // the worker renames its file (RATIS-923), and its cache must not be evicted in that window.
+    // HisarDB patch (M1-12, reported as RATIS-2879): the segments closed on disk at a restart are complete, so their
+    // cache may be evicted and reloaded from the file. Upstream takes the min with the snapshot index, so the replay
+    // could evict nothing above the snapshot until the worker rolled a new segment, and a log larger than the heap ran
+    // out of memory. The snapshot index is left out on purpose: it may cover the open segment, which a roll closes in
+    // the cache before the worker renames its file (RATIS-923), and its cache must not be evicted in that window.
     fileLogWorker.start(Math.max(cache.getEndIndex(), lastIndexInSnapshot),
         cache.getLastIndexInClosedSegments(),
         openSegmentFile);

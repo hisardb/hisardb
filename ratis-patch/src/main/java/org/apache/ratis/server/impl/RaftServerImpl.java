@@ -19,7 +19,8 @@
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java at tag ratis-3.2.1):
  * appendEntriesAsync acknowledges and commits only the durable, term-matching prefix of a request.
- * The complete change is ratis-patch/RaftServerImpl.patch; see ratis-patch/README.md.
+ * Upstream reports: RATIS-2877 (the skipped-append acknowledgement) and RATIS-2878 (the commit index while a
+ * truncation is pending). The complete change is ratis-patch/RaftServerImpl.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.impl;
 
@@ -1645,7 +1646,7 @@ class RaftServerImpl implements RaftServer.Division,
     }, getServerExecutor()).thenApply(v -> {
       // An append may have been skipped because another request with the same start index was in flight, and that
       // request may carry fewer entries or entries of another term. Acknowledge and commit only the prefix of this
-      // request that the log holds durably with the request's terms.
+      // request that the log holds durably with the request's terms (RATIS-2877, RATIS-2878).
       final long verifiedIndex = durableMatchIndex(previous, entries);
       final long matchIndex = isHeartbeat? RaftLog.INVALID_LOG_INDEX: verifiedIndex;
       final long commitIndex = Math.min(requestCommitIndex, verifiedIndex);
@@ -1670,7 +1671,7 @@ class RaftServerImpl implements RaftServer.Division,
    * is covered by the snapshot. A truncation changes the log cache at once, but the flush index falls only when the log
    * worker has truncated the segment file, and the replacing entries are written after that. Hence the bound of an
    * overlapping append in progress, which is set before that append changes the cache: the terms are read first, so a
-   * term read from a range such an append changed is excluded by the bound read after it.
+   * term read from a range such an append changed is excluded by the bound read after it (RATIS-2878).
    */
   private long durableMatchIndex(TermIndex previous, List<LogEntryProto> entries) {
     final RaftLog log = state.getLog();
