@@ -198,8 +198,6 @@ final class RatisPointNode implements AutoCloseable {
             RatisLogRecovery.Accepted accepted = null;
             Optional<CheckpointPublisher.Published> base = Optional.empty();
             if (recovering) {
-                // First: what the log holds must be on the device before anything reads or counts it (M1-19).
-                RatisLogRecovery.syncRetained(log, group);
                 removeStaleRestores(directory);
                 StoreGenerations.removeLeftovers(directory);
                 publisher = LocalCheckpoints.openPublisher(checkpointRoot, group, incarnation, publisherHook);
