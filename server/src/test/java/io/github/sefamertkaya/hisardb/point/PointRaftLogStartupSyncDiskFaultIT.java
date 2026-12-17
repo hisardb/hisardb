@@ -1,11 +1,9 @@
 package io.github.sefamertkaya.hisardb.point;
 
-import static io.github.sefamertkaya.hisardb.point.PointFaultCluster.get;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
-import io.github.sefamertkaya.hisardb.v1.GetResponse;
 import io.github.sefamertkaya.hisardb.v1.PointServiceGrpc;
 import io.github.sefamertkaya.hisardb.v1.PutResponse;
 import java.io.IOException;
@@ -19,6 +17,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.server.RaftServerConfigKeys.Log.CorruptionPolicy;
 import org.apache.ratis.server.raftlog.segmented.LogSegment;
@@ -32,86 +31,89 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * M1-19: a voter restarted over Raft log entries that only the page cache holds must make them durable before it
- * acknowledges them. Ratis 3.2.1 starts its log worker with the flush index at the last entry it finds, without a sync.
+ * M1-19: a voter restarted over Raft log entries that only the page cache holds must not count them as flushed until
+ * they are on the device. Ratis 3.2.1 starts its log worker with the flush index at the last entry it finds, without a
+ * sync, and the voter acknowledges up to that index (ADR 0005), so a leader can count such an entry toward a commit.
  *
- * <p>A previous process can leave such entries when it is killed while its log sync is in progress. The test builds
- * that state directly. The victim follower's Raft log lives on a dm-flakey device on which the kernel writes back
- * nothing on its own. While the victim and the other follower are down, the leader appends a Put it cannot commit. The
- * test copies that entry, byte for byte, to the end of the victim's open segment without a sync, then restarts the
- * victim. The victim acknowledges the entry, the leader commits it and answers the client. Then the victim's device
- * loses power, the leader is killed for good, and the victim and the other follower restart. The acknowledged Put must
- * still be in the victim's log and readable from the new majority.
+ * <p>A previous process leaves such entries when it is killed while its log sync is in progress. The test builds that
+ * state directly. The victim follower's Raft log lives on a dm-flakey device on which the kernel writes back nothing
+ * on its own. While the victim is down, the leader and the other follower commit a Put. The test copies that entry,
+ * byte for byte, to the end of the victim's open segment without a sync, then restarts the victim and waits until it
+ * reports the entry flushed. The leader resends nothing the victim already holds, so no later append syncs the
+ * segment. Then the victim's device loses power. The entry must still be in the victim's log.
  */
 class PointRaftLogStartupSyncDiskFaultIT {
     private static final SizeInBytes MAX_ENTRY = SizeInBytes.valueOf("4MB");
 
     @Test
     @Timeout(600)
-    void aRestartedVoterMakesUnsyncedLogEntriesDurableBeforeItAcknowledgesThem(@TempDir Path directory)
-            throws Exception {
+    void aRestartedVoterDoesNotCountUnsyncedLogEntriesAsFlushed(@TempDir Path directory) throws Exception {
         try (var cluster = DiskFaultCluster.start(directory, Set.of(), slot -> PointVoterProcess.Options.NONE)) {
             int leader = cluster.awaitLeader(-1);
             int victim = (leader + 1) % cluster.size();
-            int other = (leader + 2) % cluster.size();
             cluster.moveRaftOntoDevice(victim);
             leader = cluster.awaitLeader(-1);
             if (leader == victim) {
+                int other = (victim + 1) % cluster.size();
                 cluster.lead(other);
                 leader = other;
             }
-            other = 3 - leader - victim;
             cluster.write(leader, 5);
             cluster.awaitCaughtUp(-1);
 
-            cluster.voter(other).kill();
             cluster.voter(victim).kill();
-            int value = cluster.nextValue();
-            var request = cluster.put(value);
-            Path leaderLog = current(cluster, leader);
             Path victimLog = current(cluster, victim);
             var victimEnd = end(victimLog);
+            int value = cluster.nextValue();
+            var request = cluster.put(value);
+            assertEquals(PutResponse.getDefaultInstance(), deadline(cluster.voter(leader).stub()).put(request),
+                    "The leader and the other follower commit the Put");
+            cluster.acknowledged(value);
+            var found = awaitEntry(current(cluster, leader), request.getMutationId());
+            LogEntryProto target = found.entry();
+            assertEquals(victimEnd.lastIndex() + 1, target.getIndex(),
+                    "The victim's log ends right before the Put");
 
-            byte[] copied;
-            LogEntryProto target;
-            boolean commitIntact;
+            boolean durable;
             try (var hold = cluster.device(victim).holdWriteback()) {
-                var pending = cluster.voter(leader).futureStub().withDeadlineAfter(120, TimeUnit.SECONDS)
-                        .put(request);
-                var found = awaitEntry(leaderLog, request.getMutationId());
-                target = found.entry();
-                copied = found.bytes();
-                assertEquals(victimEnd.lastIndex() + 1, target.getIndex(),
-                        "The victim's log ends right before the uncommitted Put");
+                // The state a kill during the log sync leaves: the entry is in the page cache, not on the device.
                 try (var file = FileChannel.open(victimEnd.file(), StandardOpenOption.WRITE)) {
-                    file.write(ByteBuffer.wrap(copied), victimEnd.offset());
+                    file.write(ByteBuffer.wrap(found.bytes()), victimEnd.offset());
                 }
                 System.out.printf("Copied entry %d (%d bytes) unsynced to %s at offset %d%n", target.getIndex(),
-                        copied.length, victimEnd.file().getFileName(), victimEnd.offset());
-
-                cluster.recover(victim);
-                assertEquals(PutResponse.getDefaultInstance(), pending.get(60, TimeUnit.SECONDS),
-                        "The leader commits the Put once the restarted victim acknowledges it");
-                cluster.acknowledged(value);
-
-                cluster.voter(victim).kill();
+                        found.bytes().length, victimEnd.file().getFileName(), victimEnd.offset());
+                // The leader resends nothing the victim holds, so no later append syncs the segment.
+                var restarted = cluster.recover(victim);
+                awaitFlushed(restarted, target.getIndex());
+                restarted.kill();
                 var cut = cluster.device(victim).cut();
                 System.out.printf("Power-loss cut of the victim's Raft log: %d sectors dropped%n",
                         cut.droppedSectors());
-                commitIntact = entry(victimLog, target.getIndex())
+                durable = entry(victimLog, target.getIndex())
                         .filter(entry -> entry.getTerm() == target.getTerm()).isPresent();
             }
-            assertTrue(commitIntact, "An entry the restarted victim acknowledged survives its power loss");
+            assertTrue(durable, "An entry the restarted victim counted as flushed survives its power loss");
 
-            cluster.voter(leader).kill();
-            cluster.recover(other);
             cluster.recover(victim);
-            int majority = cluster.awaitLeader(leader);
-            GetResponse read = deadline(cluster.voter(majority).stub()).get(get(request.getKey()));
-            assertEquals(GetResponse.ResultCase.VALUE, read.getResultCase(),
-                    "The acknowledged Put is readable from the majority without the old leader");
-            assertEquals(request.getValue(), read.getValue());
+            cluster.awaitCaughtUp(-1);
         }
+    }
+
+    /** Waits until the voter's Raft state reports its log flushed through {@code index}. */
+    private static void awaitFlushed(PointVoterProcess voter, long index) throws Exception {
+        var flushed = Pattern.compile("flushed=(-?\\d+)");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        String state = "";
+        while (System.nanoTime() < deadline) {
+            state = voter.raftState();
+            var match = flushed.matcher(state);
+            if (match.find() && Long.parseLong(match.group(1)) >= index) {
+                System.out.println("Restarted victim: " + state);
+                return;
+            }
+            TimeUnit.MILLISECONDS.sleep(100);
+        }
+        fail("The restarted victim never reported its log flushed through " + index + ": " + state);
     }
 
     private static Path current(DiskFaultCluster cluster, int slot) {
