@@ -39,8 +39,9 @@ import org.junit.jupiter.api.io.TempDir;
  * state directly. The victim follower's Raft log lives on a dm-flakey device on which the kernel writes back nothing
  * on its own. While the victim is down, the leader and the other follower commit a Put. The test copies that entry,
  * byte for byte, to the end of the victim's open segment without a sync, then restarts the victim and waits until it
- * reports the entry flushed. The leader resends nothing the victim already holds, so no later append syncs the
- * segment. Then the victim's device loses power. The entry must still be in the victim's log.
+ * reports the entry flushed. The leader and the other follower are down by then, so no append reaches the victim: a
+ * committed write is followed by a metadata entry, and storing it would sync the segment whether or not the restart
+ * did. Then the victim's device loses power. The entry must still be in the victim's log.
  */
 class PointRaftLogStartupSyncDiskFaultIT {
     private static final SizeInBytes MAX_ENTRY = SizeInBytes.valueOf("4MB");
@@ -60,6 +61,7 @@ class PointRaftLogStartupSyncDiskFaultIT {
             }
             cluster.write(leader, 5);
             cluster.awaitCaughtUp(-1);
+            awaitSameLastIndex(cluster.voter(victim), cluster.voter(leader));
 
             cluster.voter(victim).kill();
             Path victimLog = current(cluster, victim);
@@ -70,6 +72,9 @@ class PointRaftLogStartupSyncDiskFaultIT {
                     "The leader and the other follower commit the Put");
             cluster.acknowledged(value);
             var found = awaitEntry(current(cluster, leader), request.getMutationId());
+            int other = 3 - leader - victim;
+            cluster.voter(leader).kill();
+            cluster.voter(other).kill();
             LogEntryProto target = found.entry();
             assertEquals(victimEnd.lastIndex() + 1, target.getIndex(),
                     "The victim's log ends right before the Put");
@@ -80,7 +85,7 @@ class PointRaftLogStartupSyncDiskFaultIT {
                 // First the preallocated padding goes, durably. Otherwise Ratis truncates it at load, and on ext4
                 // (data=ordered) the block it zeroes joins the journal's ordered data, so the next journal commit,
                 // such as a sync of the Raft metadata, writes the entry too. Appended past the synced end, the entry
-                // lands in delayed-allocation blocks that only a writeback or a sync of this file writes.
+                // is not in the journal's ordered data: only a writeback or a sync of this file writes it.
                 try (var file = FileChannel.open(victimEnd.file(), StandardOpenOption.WRITE)) {
                     file.truncate(victimEnd.offset());
                     file.force(true);
@@ -88,7 +93,7 @@ class PointRaftLogStartupSyncDiskFaultIT {
                 }
                 System.out.printf("Copied entry %d (%d bytes) unsynced to %s at offset %d%n", target.getIndex(),
                         found.bytes().length, victimEnd.file().getFileName(), victimEnd.offset());
-                // The leader resends nothing the victim holds, so no later append syncs the segment.
+                // Alone, the victim stores no append: only its own start can have synced the segment.
                 var restarted = cluster.recover(victim);
                 awaitFlushed(restarted, target.getIndex());
                 restarted.kill();
@@ -100,9 +105,28 @@ class PointRaftLogStartupSyncDiskFaultIT {
             }
             assertTrue(durable, "An entry the restarted victim counted as flushed survives its power loss");
 
+            cluster.recover(leader);
+            cluster.recover(other);
             cluster.recover(victim);
             cluster.awaitCaughtUp(-1);
         }
+    }
+
+    /** Waits until the follower's last log index equals the leader's, so that the next entry is the leader's Put. */
+    private static void awaitSameLastIndex(PointVoterProcess follower, PointVoterProcess leader) throws Exception {
+        var last = Pattern.compile("last=\\(t:\\d+, i:(-?\\d+)\\)");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        String states = "";
+        while (System.nanoTime() < deadline) {
+            var mine = last.matcher(follower.raftState());
+            var theirs = last.matcher(leader.raftState());
+            if (mine.find() && theirs.find() && mine.group(1).equals(theirs.group(1))) {
+                return;
+            }
+            states = follower.raftState() + " / " + leader.raftState();
+            TimeUnit.MILLISECONDS.sleep(100);
+        }
+        fail("The follower's log never reached the leader's last index: " + states);
     }
 
     /** Waits until the voter's Raft state reports its log flushed through {@code index}. */

@@ -136,13 +136,26 @@ final class DiskFaultDevice implements AutoCloseable {
     AutoCloseable holdWriteback() throws IOException, InterruptedException {
         String writeback = sudo("sysctl", "-n", "vm.dirty_writeback_centisecs").strip();
         String expire = sudo("sysctl", "-n", "vm.dirty_expire_centisecs").strip();
-        sudo("sysctl", "-q", "-w", "vm.dirty_writeback_centisecs=0");
-        sudo("sysctl", "-q", "-w", "vm.dirty_expire_centisecs=360000");
-        sudo("mount", "-o", "remount,commit=3600", mountPoint.toString());
-        return () -> {
-            sudo("sysctl", "-q", "-w", "vm.dirty_writeback_centisecs=" + writeback);
-            sudo("sysctl", "-q", "-w", "vm.dirty_expire_centisecs=" + expire);
+        AutoCloseable restore = () -> {
+            try {
+                sudo("sysctl", "-q", "-w", "vm.dirty_writeback_centisecs=" + writeback);
+            } finally {
+                sudo("sysctl", "-q", "-w", "vm.dirty_expire_centisecs=" + expire);
+            }
         };
+        try {
+            sudo("sysctl", "-q", "-w", "vm.dirty_writeback_centisecs=0");
+            sudo("sysctl", "-q", "-w", "vm.dirty_expire_centisecs=360000");
+            sudo("mount", "-o", "remount,commit=3600", mountPoint.toString());
+        } catch (IOException | InterruptedException | RuntimeException failure) {
+            try {
+                restore.close();
+            } catch (Exception restoreFailed) {
+                failure.addSuppressed(restoreFailed);
+            }
+            throw failure;
+        }
+        return restore;
     }
 
     /** What a power-loss cut dropped. */
