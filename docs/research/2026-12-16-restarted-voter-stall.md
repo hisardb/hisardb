@@ -1,6 +1,6 @@
 # M1-16: the restarted voter that stopped short of the commit
 
-**Status:** research result, December 16, 2026. Task M1-16 in the [backlog](../BACKLOG.md). The maintainer asked for three incidents to be weighed together without assuming that they share a cause:
+**Status:** research result, December 16, 2026; verified by the full disk fault suite on December 17, 2026. Task M1-16 in the [backlog](../BACKLOG.md). The maintainer asked for three incidents to be weighed together without assuming that they share a cause:
 - M1-16;
 - M1-02d3d, a voter at applied index 0;
 - the `PointRestartIT` voter that did not exit after an orderly stop.
@@ -111,5 +111,5 @@ Neither is confirmed; backlog task M1-17 waits for a recurrence, which will now 
 ## Verification state
 
 - CI passed on `1849cf2` ([run 49751708748](https://github.com/sefamertkaya/hisardb/actions/runs/49751708748)): 9 protocol, 228 unit and 132 integration tests.
-- The full disk fault suite on `1849cf2` did not run. GitHub refused to start the jobs of [run 49757447261](https://github.com/sefamertkaya/hisardb/actions/runs/49757447261) and of three copies in run 49753596200 because of the account's billing state. The last full disk fault run was at `dd95a7d` (52 of 53 passed; the failure is M1-16). Since then, the Java changes under `src/main` are the Raft state summary for diagnostics. The test changes add diagnostics and the progress-based wait, and the repeat runs above cover `PointReplayDebtDiskFaultIT`, `PointCheckpointCrashIT` and `PointRestartIT`. M1-16 stays open until the full suite has run.
+- The full disk fault suite passed on `6a30355`, whose code equals `1849cf2` ([run 50166485416](https://github.com/sefamertkaya/hisardb/actions/runs/50166485416), December 17, 2026): 53 tests in 9 classes. Its 128-byte restart replayed 64,760 entries in 25.8 s, and the 1 MiB case 195 entries in 1.1 s. Two earlier dispatches had been refused by GitHub because of the account's billing state (run 49757447261, and three copies of run 49753596200).
 - An independent read-only source review checked the RATIS-2523 analysis and the patch's coverage (December 16, 2026). It found the `overlappingAppendStart` gap above and no path for the loop in M1-16.

@@ -1,6 +1,12 @@
-# Drafts: three Apache Ratis issues from HisarDB probes
+# Three Apache Ratis issues from HisarDB probes
 
-Status: drafts for the maintainer to review and file. Not submitted. File issue A first, then replace the placeholder `[issue A]` in issue B with its key, and add a link back from A. Before attaching the probe, remove the lines of its header comment that refer to this repository. Evidence: [research note](2026-12-08-ratis-skipped-append.md).
+Status: **filed** by the maintainer on December 16, 2026, all three open at filing:
+
+* Issue A: [RATIS-2877](https://issues.apache.org/jira/browse/RATIS-2877), the skipped-append acknowledgement.
+* Issue B: [RATIS-2878](https://issues.apache.org/jira/browse/RATIS-2878), the commit index while a truncation is pending.
+* Issue C: [RATIS-2879](https://issues.apache.org/jira/browse/RATIS-2879), the restart cache eviction.
+
+The text below is the draft as reviewed before filing; its `[issue A]` and `[issue B]` placeholders stand for RATIS-2877 and RATIS-2878. The filed issues are authoritative. Evidence: [research note](2026-12-08-ratis-skipped-append.md).
 
 Issues A and B come from the skipped-append probe. Both issues use the same attachment, `RatisSkippedAppendProbe.java`. It runs every case on each run and takes the Ratis version from the classpath. Issue A uses its LONGER, EQUAL, NEWER and CONTROL cases, and issue B uses its TRUNCATE case.
 
@@ -8,7 +14,7 @@ Issue C (added December 14, 2026) is independent of A and B and can be filed in 
 
 ---
 
-## Issue A
+## Issue A (RATIS-2877)
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Critical
 
@@ -64,7 +70,7 @@ An alternative is to not skip a colliding request but to append it after the in-
 
 ---
 
-## Issue B
+## Issue B (RATIS-2878)
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Major
 
@@ -111,7 +117,7 @@ Lowering the flush index eagerly in `SegmentedRaftLog.truncateImpl`, under the w
 
 ---
 
-## Issue C
+## Issue C (RATIS-2879)
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Major
 
