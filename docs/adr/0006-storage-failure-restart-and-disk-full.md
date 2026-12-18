@@ -24,6 +24,8 @@ M1-04c made every RocksDB write failure in committed application fail stop, as a
    6. Retire every old generation, genesis included: rename it to `points-retired-<uuid>`, fsync the directory, then delete it.
    7. Run the space preflight (rule 7), then restore and replay into a new generation, as today.
 
+   Amended December 18, 2026 (M1-19): before step 1 the restart syncs every file of the retained Raft log and the directories that name them, because Ratis 3.2.1 starts its log worker with the flush index at the last entry it finds, without a sync. A sync error refuses the start. It does not cover pages a failed log sync left marked clean (ADR 0007, "fsyncgate"): a restart on the same kernel reads them back and its sync succeeds. M1-20 tracks this residual.
+
    A start requires the ledger or the genesis generation; a voter directory without both refuses. An install reload retires the generation it replaces by the same steps, but only after three things: the old store closed without error, the installed base is durably published (the adopt path included), and the new generation holds the base marker durably. Its position lies below that base, because an install starts only for an offer ahead of the applied index.
 3. **A damaged witness WAL.** Each generation is first read with `AbsoluteConsistency`, as today. If that open fails with a RocksDB `Corruption` status, the node checks the generation's WAL files itself, without RocksDB, using the WAL's record framing: 32 KiB blocks of records, each with a masked CRC32C over its type and payload (RocksDB `db/log_format.h`).
    - Every WAL file but the newest must be intact. Those files were closed and synced before the newest one began.

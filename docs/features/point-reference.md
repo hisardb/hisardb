@@ -86,7 +86,9 @@ mvn '-Dit.test=PointRestartIT' verify
 
 [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md) decisions 1 to 3 (M1-04e). The voter keeps its applied-position witnesses in `point-witnesses` in the voter directory instead of in old store generations. The file holds a magic number, format version 1, the incarnation, up to 4,096 `(term, index)` positions in index order and a SHA-256 of the rest. It is replaced as a whole through a temporary file, fsync, rename and directory fsync. A ledger that is present but damaged, of another incarnation or of an unknown format refuses the start, and so does a voter directory with neither the ledger nor its genesis generation `points`.
 
-A restart:
+A restart first syncs every file of the retained Raft log and the directories that name them (M1-19). Ratis 3.2.1 starts its log worker with the flush index at the last entry it finds, without a sync, and the voter acknowledges up to that index, so entries that a killed process left only in the page cache could otherwise count toward a commit that a power loss undoes. A sync error fails the start. The [startup sync test](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/PointRaftLogStartupSyncDiskFaultIT.java) builds that state on a disk fault device and checks that an entry the restarted voter reports flushed survives a power cut. The sync cannot help after a log sync that failed: the kernel may have marked the pages clean and dropped the error, and the restarted process reads them back and syncs them without an error. ADR 0007's fail stop does not clear the page cache. Backlog task M1-20 tracks this.
+
+Then it:
 
 1. removes leftover `points-retired-*` directories and a leftover `point-witnesses.tmp`;
 2. reads the ledger and every generation (`points`, `points-replay-*`);
