@@ -142,7 +142,7 @@ class PointCheckpointIT {
 
     @Test
     @Timeout(120)
-    void aDamagedCheckpointRootKeepsTheVoterFromStartingUntilItIsRepaired() throws Exception {
+    void withRebuildsOffADamagedCheckpointRootKeepsTheVoterFromStartingUntilItIsRepaired() throws Exception {
         org.apache.ratis.protocol.RaftGroup group;
         ByteString incarnation;
         try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, smallSegments())) {
@@ -158,7 +158,12 @@ class PointCheckpointIT {
             Files.write(pointer, bad);
             Path root = cluster.voterRoot(0);
             var id = org.apache.ratis.protocol.RaftPeerId.valueOf("point-0");
-            assertThrows(IOException.class, () -> RatisPointNode.recover(root, id, group, cluster.incarnation()));
+            // ADR 0011: with rebuilds on, the voter would rebuild its base from a peer; an operator who wants to inspect
+            // the damage first turns them off.
+            var refused = assertThrows(IOException.class, () -> RatisPointNode.recover(root, id, group,
+                    cluster.incarnation(), (term, index, command) -> {}, (a, b) -> true,
+                    properties -> properties.set(RatisPointNode.REBUILD_KEY, "never")));
+            assertTrue(refused.getMessage().contains("rebuilds are off"), refused.getMessage());
             Files.write(pointer, good);
             // The failed attempt released the voter and checkpoint locks, so the repaired root starts.
             try (var node = RatisPointNode.recover(root, id, group, cluster.incarnation())) {

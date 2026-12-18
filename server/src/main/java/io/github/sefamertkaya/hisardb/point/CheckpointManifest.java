@@ -126,12 +126,12 @@ record CheckpointManifest(Identity identity, int stateFormat, int commandVersion
 
     static CheckpointManifest decode(byte[] encoded) throws IOException {
         if (encoded.length <= DIGEST_BYTES) {
-            throw new StorageErrors.CheckFailed("Truncated checkpoint manifest");
+            throw new StorageErrors.BaseDamaged("Truncated checkpoint manifest");
         }
         int bodyLength = encoded.length - DIGEST_BYTES;
         byte[] body = java.util.Arrays.copyOf(encoded, bodyLength);
         if (!MessageDigest.isEqual(sha256(body), java.util.Arrays.copyOfRange(encoded, bodyLength, encoded.length))) {
-            throw new StorageErrors.CheckFailed("Checkpoint manifest digest mismatch");
+            throw new StorageErrors.BaseDamaged("Checkpoint manifest digest mismatch");
         }
         try {
             ByteBuffer in = ByteBuffer.wrap(body);

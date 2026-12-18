@@ -184,6 +184,7 @@ final class RatisPointNode implements AutoCloseable {
         VoterGenesis owner = recovering ? VoterGenesis.open(directory, localId, group, incarnation)
                 : VoterGenesis.create(directory, localId, group, incarnation);
         RaftServer started = null;
+        var nodeReference = new java.util.concurrent.atomic.AtomicReference<RatisPointNode>();
         RocksPointStore store = null;
         CheckpointPublisher publisher = null;
         CheckpointTransferService transfer = null;
@@ -202,7 +203,13 @@ final class RatisPointNode implements AutoCloseable {
                 RatisLogRecovery.syncRetained(log, group);
                 removeStaleRestores(directory);
                 StoreGenerations.removeLeftovers(directory);
-                publisher = LocalCheckpoints.openPublisher(checkpointRoot, group, incarnation, publisherHook);
+                var rebuild = rebuildSettings(raftProperties, directory, storage.reserveBytes());
+                String resetToken = raftProperties.get(REBUILD_LIMIT_RESET_KEY);
+                if (resetToken != null) {
+                    // ADR 0011 decision 9: a new token starts a new limit window without any edit of the record.
+                    RebuildRecord.applyReset(directory, resetToken, rebuild.clock().millis(), rebuild.events());
+                }
+                publisher = openOrRebuild(directory, log, localId, group, incarnation, publisherHook, rebuild);
                 base = publisher.current();
                 // Without a pointer the images may belong to a lost base. The specification allows an empty base
                 // only when the full history from genesis can be replayed, and verify below demands exactly that:
@@ -216,8 +223,10 @@ final class RatisPointNode implements AutoCloseable {
                 // the retained log (M1-02e6a).
                 accepted = RatisLogRecovery.verify(log, group, incarnation, LOG_BATCH_BYTES, witnesses,
                         base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())).orElse(null),
-                        InstallRecord.read(directory));
+                        InstallRecord.read(directory), RebuildRecord.readBase(directory).orElse(null));
                 replayThroughIndex = accepted.replayThroughIndex();
+                RebuildRecord.retireBase(directory,
+                        base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())));
                 retireOldGenerations(directory, checkpointRoot, incarnation, loaded, witnesses, accepted, base);
                 // ADR 0006 decision 7: the new generation needs the reserve, now that the old ones are gone.
                 storage.requireRestartReserve();
@@ -291,6 +300,16 @@ final class RatisPointNode implements AutoCloseable {
                         group.getPeers().stream().map(peer -> peer.getId().toString())
                                 .collect(java.util.stream.Collectors.toSet()), (file, offset) -> {},
                         error -> machine.failStop(RatisPointStateMachine.TRANSFER_STORAGE_FAILED, error));
+                // ADR 0011 decision 8: a rebuilding peer that needs a newer base than this one gets it captured.
+                transfer.onOlderThanRequested(minimum -> {
+                    if (machine.getLastAppliedTermIndex().getIndex() < minimum) {
+                        return false;
+                    }
+                    // "Being captured" only when a capture was requested; otherwise the requester hears that this
+                    // base is too old and asks again later.
+                    var running = nodeReference.get();
+                    return running != null && running.requestCheckpointQuietly();
+                });
             }
             var transferService = transfer;
             var parameters = new Parameters();
@@ -312,6 +331,8 @@ final class RatisPointNode implements AutoCloseable {
             scans.startSweeper();
             var node = new RatisPointNode(started, group.getGroupId(), incarnation, machine, owner, scans);
             node.storage = storage;
+            node.voterRoot = directory;
+            nodeReference.set(node);
             if (debtLimits != null) {
                 var division = started.getDivision(group.getGroupId());
                 node.replayDebt = new ReplayDebt(() -> division.getRaftStorage().getStorageDir().getCurrentDir().toPath(),
@@ -384,6 +405,99 @@ final class RatisPointNode implements AutoCloseable {
         }
     }
 
+    /**
+     * Opens the checkpoint root, and first rebuilds it from a peer when its content is damaged, when an interrupted
+     * rebuild left none, or when its pointer is gone while the retained log starts after the first entry, which no
+     * purge allows without a published base (ADR 0011 decision 2). Every other failure is thrown as before.
+     */
+    private static CheckpointPublisher openOrRebuild(Path directory, Path log, RaftPeerId localId, RaftGroup group,
+            ByteString incarnation, CheckpointPublisher.Hook hook, BaseRebuild.Settings settings) throws IOException {
+        Path root = directory.resolve(BaseRebuild.ROOT);
+        if (BaseRebuild.prepare(directory)) {
+            BaseRebuild.rebuild(directory, log, group, incarnation, localId, LOG_BATCH_BYTES,
+                    "An interrupted rebuild left no checkpoint root", settings);
+        }
+        CheckpointPublisher publisher;
+        try {
+            publisher = LocalCheckpoints.openPublisher(root, group, incarnation, hook);
+        } catch (StorageErrors.BaseDamaged damaged) {
+            BaseRebuild.rebuild(directory, log, group, incarnation, localId, LOG_BATCH_BYTES, damaged.getMessage(),
+                    settings);
+            publisher = LocalCheckpoints.openPublisher(root, group, incarnation, hook);
+        }
+        try {
+            long first = RatisLogRecovery.firstRetainedIndex(log, group);
+            if (publisher.current().isEmpty() && first > 0) {
+                publisher.close();
+                publisher = null;
+                BaseRebuild.rebuild(directory, log, group, incarnation, localId, LOG_BATCH_BYTES,
+                        "The checkpoint pointer is missing while the retained Raft log starts at index " + first,
+                        settings);
+                publisher = LocalCheckpoints.openPublisher(root, group, incarnation, hook);
+            }
+            BaseRebuild.finish(directory);
+            return publisher;
+        } catch (IOException | RuntimeException | Error failure) {
+            if (publisher != null) {
+                publisher.close();
+            }
+            throw failure;
+        }
+    }
+
+    /** Test seam: a hook and an event listener for the rebuild of the voter in one directory. */
+    record RebuildSeam(BaseRebuild.Hook hook, Consumer<String> events) {}
+
+    static final java.util.Map<Path, RebuildSeam> REBUILD_SEAMS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static BaseRebuild.Settings rebuildSettings(RaftProperties properties, Path directory, long reserveBytes) {
+        String mode = properties.get(REBUILD_KEY, "automatic");
+        if (!mode.equals("automatic") && !mode.equals("never")) {
+            throw new IllegalArgumentException("The rebuild mode must be automatic or never");
+        }
+        long idle = properties.getLong(REBUILD_IDLE_TIMEOUT_KEY, DEFAULT_REBUILD_IDLE_TIMEOUT_MILLIS);
+        long deadline = properties.getLong(REBUILD_DEADLINE_KEY, DEFAULT_REBUILD_DEADLINE_MILLIS);
+        if (idle <= 0 || idle > Duration.ofHours(1).toMillis() || deadline <= 0
+                || deadline > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException(
+                    "The rebuild idle timeout must be at most one hour and its deadline at most one day");
+        }
+        var seam = REBUILD_SEAMS.get(directory.toAbsolutePath().normalize());
+        Consumer<String> standard = BaseRebuild.Settings.standardError();
+        Consumer<String> events = seam == null ? standard : standard.andThen(seam.events());
+        return new BaseRebuild.Settings(mode.equals("automatic"), Duration.ofMillis(idle), Duration.ofMillis(deadline),
+                reserveBytes, java.time.Clock.systemUTC(), seam == null ? step -> {} : seam.hook(), events);
+    }
+
+    /**
+     * The rebuild of a damaged base from a peer at start (ADR 0011): {@code automatic} (the default) or {@code never},
+     * which refuses the start as before.
+     */
+    static final String REBUILD_KEY = "hisardb.point.rebuild";
+
+    /**
+     * A token that the operator changes to start a new window of the rebuild limit (ADR 0011 decision 9), without any
+     * edit of the voter directory. The same token again resets nothing.
+     */
+    static final String REBUILD_LIMIT_RESET_KEY = "hisardb.point.rebuild.limit-reset";
+
+    /** How long a rebuild fetch may receive nothing before it leaves the peer, in milliseconds (default one minute). */
+    static final String REBUILD_IDLE_TIMEOUT_KEY = "hisardb.point.rebuild.idle-timeout-ms";
+
+    /** How long a rebuild may try the peers before the start is refused, in milliseconds (default 30 minutes). */
+    static final String REBUILD_DEADLINE_KEY = "hisardb.point.rebuild.deadline-ms";
+
+    static final long DEFAULT_REBUILD_IDLE_TIMEOUT_MILLIS = 60_000;
+    static final long DEFAULT_REBUILD_DEADLINE_MILLIS = Duration.ofMinutes(30).toMillis();
+
+    /**
+     * The rebuild counters for metrics (ADR 0011 decision 9): rebuilds ever recorded, in the last day, and the time and
+     * cause of the last one. Read from the durable history, so they survive restarts.
+     */
+    RebuildRecord.Counters rebuildCounters() throws IOException {
+        return RebuildRecord.Counters.of(RebuildRecord.readHistory(voterRoot), System.currentTimeMillis());
+    }
+
     /** Removes generations that an interrupted restart built under a staging name. They are never authoritative. */
     private static void removeStaleRestores(Path voterRoot) throws IOException {
         try (var candidates = Files.newDirectoryStream(voterRoot, RESTORE_PREFIX + "*")) {
@@ -394,6 +508,7 @@ final class RatisPointNode implements AutoCloseable {
     }
 
     private CheckpointTransferService transferService;
+    private volatile Path voterRoot;
     private volatile StorageSpace storage;
     private volatile ReplayDebt replayDebt;
 
@@ -406,10 +521,12 @@ final class RatisPointNode implements AutoCloseable {
      * Asks for a checkpoint without waiting, so that Ratis can purge the log. Called when space is low and by the replay
      * debt mark. A one-shot request is deposited only while the backoff is ready (ADR 0009 decision A5, revised).
      */
-    void requestCheckpointQuietly() {
+    boolean requestCheckpointQuietly() {
         if (stateMachine.requestCheckpoint()) {
             sendSnapshotRequest();
+            return true;
         }
+        return false;
     }
 
     /** Test hook: observe the chunks that the transfer service sends. Needs the transfer switch. */

@@ -47,6 +47,15 @@ final class InstallRecord {
     }
 
     /**
+     * Replaces every position with exactly this one. A rebuild from a peer uses it before it publishes into a new root
+     * (ADR 0011 decision 5): no published base remains that an older position could explain, and adding instead could
+     * exhaust the limit across repeated interrupted rebuilds.
+     */
+    static synchronized void replace(Path voterRoot, long term, long index) throws IOException {
+        store(voterRoot, List.of(new PointRecoveryWitness.Position(term, index)));
+    }
+
+    /**
      * Removes the positions below {@code bound}, an index that the log durably holds and the store applied, and
      * returns the lowest remaining index or -1. Deletes the file when nothing remains.
      */

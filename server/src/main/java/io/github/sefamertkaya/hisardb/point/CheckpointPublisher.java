@@ -445,14 +445,20 @@ final class CheckpointPublisher implements AutoCloseable {
         }
         PointerRecord record = decodePointer(readPointer(pointer));
         Path image = images.resolve(record.imageName());
-        if (!Files.isDirectory(image, NOFOLLOW_LINKS)) {
-            throw new StorageErrors.CheckFailed("The published pointer names a missing checkpoint image");
+        try {
+            // Not Files.isDirectory, which reads an I/O error as false: only a missing image is damage (ADR 0011).
+            if (!Files.readAttributes(image, java.nio.file.attribute.BasicFileAttributes.class, NOFOLLOW_LINKS)
+                    .isDirectory()) {
+                throw new StorageErrors.BaseDamaged("The published pointer names a checkpoint image that is no directory");
+            }
+        } catch (java.nio.file.NoSuchFileException missing) {
+            throw new StorageErrors.BaseDamaged("The published pointer names a missing checkpoint image");
         }
         var verified = CheckpointStage.verifyPublished(image, identity, legacyIdentity, maxBytes);
         CheckpointManifest manifest = verified.manifest();
         if (manifest.term() != record.term() || manifest.index() != record.index()
                 || !MessageDigest.isEqual(manifestDigest(image), record.manifestDigest())) {
-            throw new StorageErrors.CheckFailed("The published pointer does not match its checkpoint image");
+            throw new StorageErrors.BaseDamaged("The published pointer does not match its checkpoint image");
         }
         current = new Published(record.term(), record.index(), record.imageName(), image, manifest);
         if (pruneOnOpen) {
@@ -544,13 +550,13 @@ final class CheckpointPublisher implements AutoCloseable {
 
     private static PointerRecord decodePointer(byte[] encoded) throws IOException {
         if (encoded.length <= CheckpointManifest.DIGEST_BYTES) {
-            throw new StorageErrors.CheckFailed("Truncated checkpoint pointer");
+            throw new StorageErrors.BaseDamaged("Truncated checkpoint pointer");
         }
         int bodyLength = encoded.length - CheckpointManifest.DIGEST_BYTES;
         byte[] body = java.util.Arrays.copyOf(encoded, bodyLength);
         if (!MessageDigest.isEqual(CheckpointManifest.sha256(body),
                 java.util.Arrays.copyOfRange(encoded, bodyLength, encoded.length))) {
-            throw new StorageErrors.CheckFailed("Checkpoint pointer digest mismatch");
+            throw new StorageErrors.BaseDamaged("Checkpoint pointer digest mismatch");
         }
         try {
             ByteBuffer in = ByteBuffer.wrap(body);
@@ -682,6 +688,26 @@ final class CheckpointPublisher implements AutoCloseable {
                 throw new StorageErrors.CheckFailed(
                         "The checkpoint root needs real staging and image directories on its filesystem");
             }
+        }
+    }
+
+    /**
+     * The position that the pointer of {@code root} names, read without taking the root, or nothing when there is no
+     * pointer or it does not decode. A rebuild uses it to learn what a damaged base held (ADR 0011 decision 3). An
+     * I/O error is thrown.
+     */
+    static java.util.Optional<PointRecoveryWitness.Position> pointerPosition(Path root) throws IOException {
+        Path pointer = root.resolve(POINTER);
+        if (!Files.exists(pointer, NOFOLLOW_LINKS)) {
+            return java.util.Optional.empty();
+        }
+        try {
+            PointerRecord record = decodePointer(readPointer(pointer));
+            return record.term() > 0
+                    ? java.util.Optional.of(new PointRecoveryWitness.Position(record.term(), record.index()))
+                    : java.util.Optional.empty();
+        } catch (StorageErrors.BaseDamaged | StorageErrors.CheckFailed undecodable) {
+            return java.util.Optional.empty();
         }
     }
 

@@ -131,6 +131,88 @@ class CheckpointPublisherTest {
         }
     }
 
+    /**
+     * ADR 0011 decision 2 and acceptance test 3: only damage to a base's content is {@link StorageErrors.BaseDamaged},
+     * which alone lets a voter rebuild; an identity mismatch, a size limit and a broken layout are not.
+     */
+    @Test
+    void onlyDamageToABasesContentIsClassifiedAsBaseDamaged() throws Exception {
+        var chain = new Chain("live", 1).through(5);
+        Path good = temp.resolve("good");
+        String image;
+        try (var publisher = CheckpointPublisher.create(good, IDENTITY, LIMIT)) {
+            image = publisher.publish(publisher.begin(), chain.stage(publisher, "s5")).imageName();
+        }
+        assertEquals(new PointRecoveryWitness.Position(1, 5), CheckpointPublisher.pointerPosition(good).orElseThrow());
+        var damages = new java.util.LinkedHashMap<String, Damage>();
+        damages.put("pointer", root -> flip(root.resolve(CheckpointPublisher.POINTER)));
+        damages.put("manifest", root -> flip(imageOf(root, image).resolve(CheckpointStage.MANIFEST)));
+        damages.put("file content", root -> flip(anyFile(imageOf(root, image))));
+        damages.put("missing file", root -> Files.delete(anyFile(imageOf(root, image))));
+        damages.put("extra file", root -> Files.writeString(imageOf(root, image).resolve(CheckpointStage.DATA)
+                .resolve("000099.sst"), "extra"));
+        damages.put("missing image", root -> deleteTree(imageOf(root, image)));
+        int variant = 0;
+        for (var damage : damages.entrySet()) {
+            Path root = copy(good, temp.resolve("damaged-" + variant++));
+            damage.getValue().apply(root);
+            var failure = assertThrows(IOException.class, () -> CheckpointPublisher.open(root, IDENTITY, LIMIT));
+            assertTrue(failure instanceof StorageErrors.BaseDamaged, damage.getKey() + ": " + failure);
+        }
+        Path damagedPointer = copy(good, temp.resolve("damaged-pointer"));
+        flip(damagedPointer.resolve(CheckpointPublisher.POINTER));
+        assertTrue(CheckpointPublisher.pointerPosition(damagedPointer).isEmpty());
+
+        var otherVoters = new Identity(GROUP, INCARNATION, ByteString.copyFrom(CheckpointManifest.sha256(new byte[] {7})));
+        var identity = assertThrows(IOException.class, () -> CheckpointPublisher.open(good, otherVoters, LIMIT));
+        assertFalse(identity instanceof StorageErrors.BaseDamaged, identity.toString());
+        var size = assertThrows(IOException.class, () -> CheckpointPublisher.open(good, IDENTITY, 1));
+        assertFalse(size instanceof StorageErrors.BaseDamaged, size.toString());
+        Path noLock = copy(good, temp.resolve("no-lock"));
+        Files.delete(noLock.resolve(CheckpointPublisher.LOCK_FILE));
+        var layout = assertThrows(IOException.class, () -> CheckpointPublisher.open(noLock, IDENTITY, LIMIT));
+        assertFalse(layout instanceof StorageErrors.BaseDamaged, layout.toString());
+        try (var reopened = CheckpointPublisher.open(good, IDENTITY, LIMIT)) {
+            assertEquals(5, reopened.current().orElseThrow().index());
+        }
+    }
+
+    @FunctionalInterface
+    private interface Damage {
+        void apply(Path root) throws IOException;
+    }
+
+    private static Path imageOf(Path root, String image) {
+        return root.resolve(CheckpointPublisher.IMAGES).resolve(image);
+    }
+
+    private static Path anyFile(Path image) throws IOException {
+        try (var files = Files.list(image.resolve(CheckpointStage.DATA))) {
+            return files.filter(file -> file.getFileName().toString().endsWith(".sst")).findFirst().orElseThrow();
+        }
+    }
+
+    private static void flip(Path file) throws IOException {
+        byte[] bytes = Files.readAllBytes(file);
+        bytes[bytes.length / 2] ^= 0x10;
+        // A new inode: the original may be hard-linked into the live store or the good root.
+        Files.delete(file);
+        Files.write(file, bytes);
+    }
+
+    private static void deleteTree(Path directory) throws IOException {
+        CheckpointStage.deleteTree(directory);
+    }
+
+    private static Path copy(Path from, Path to) throws IOException {
+        try (var paths = Files.walk(from)) {
+            for (Path path : paths.toList()) {
+                Files.copy(path, to.resolve(from.relativize(path).toString()));
+            }
+        }
+        return to;
+    }
+
     @Test
     void publishesDurablyAndReopensToTheSameBase() throws Exception {
         var chain = new Chain("live", 1).through(5);

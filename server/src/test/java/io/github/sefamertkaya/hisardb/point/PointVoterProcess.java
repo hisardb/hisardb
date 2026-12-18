@@ -522,6 +522,14 @@ final class PointVoterProcess implements AutoCloseable {
         }
     }
 
+    /** The property that makes a restarting child hold its base rebuild at a step (ADR 0011 acceptance test 8). */
+    static final String REBUILD_HOLD = "hisardb.test.rebuild-hold";
+
+    /** Waits until a child started with {@link #REBUILD_HOLD} holds its rebuild, and returns the step. */
+    String awaitRebuildStep() throws IOException, InterruptedException {
+        return awaitFile("rebuild-step-reached", INSTALL_TIMEOUT);
+    }
+
     private String awaitFile(String name) throws IOException, InterruptedException {
         return awaitFile(name, CONTROL_TIMEOUT);
     }
@@ -587,6 +595,25 @@ final class PointVoterProcess implements AutoCloseable {
                     }
                 }
             };
+            if (!args[11].equals("-")) {
+                for (String entry : args[11].split(",")) {
+                    if (entry.startsWith(REBUILD_HOLD + "=")) {
+                        String hold = entry.substring(REBUILD_HOLD.length() + 1);
+                        RatisPointNode.REBUILD_SEAMS.put(directory.toAbsolutePath().normalize(),
+                                new RatisPointNode.RebuildSeam(step -> {
+                                    if (step.name().equals(hold)) {
+                                        publish(control, "rebuild-step-reached", step.name());
+                                        try {
+                                            Thread.sleep(CHILD_WATCHDOG.toMillis());
+                                        } catch (InterruptedException interrupted) {
+                                            Thread.currentThread().interrupt();
+                                        }
+                                        throw new IOException("Rebuild hold watchdog expired at " + step);
+                                    }
+                                }, line -> {}));
+                    }
+                }
+            }
             java.util.function.Consumer<RaftProperties> profile = installing ? PointVoterProcess::installingTuning
                     : purging ? PointVoterProcess::purgingTuning : properties -> {};
             java.util.function.Consumer<RaftProperties> tuning = profile.andThen(extra);

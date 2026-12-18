@@ -50,6 +50,7 @@ final class CheckpointTransferService {
     private volatile Hook hook;
     private final Semaphore transfers = new Semaphore(1);
     private final java.util.function.Consumer<Throwable> storageIoError;
+    private volatile java.util.function.LongPredicate captureNewer = minimum -> false;
 
     /**
      * {@code storageIoError} receives an I/O error of the local storage met while serving (ADR 0007), on the serving
@@ -62,6 +63,15 @@ final class CheckpointTransferService {
         this.identity = identity;
         this.members = Set.copyOf(members);
         this.hook = hook;
+    }
+
+    /**
+     * ADR 0011 decision 8: what to do when a request asks for a base above the published one. The predicate returns
+     * true when this voter has applied the minimum and a checkpoint was requested or is on its way; the requester is
+     * then told to retry. It must not block.
+     */
+    void onOlderThanRequested(java.util.function.LongPredicate captureNewer) {
+        this.captureNewer = java.util.Objects.requireNonNull(captureNewer, "captureNewer");
     }
 
     /** Test seam: replaces the hook that runs before each chunk. */
@@ -108,17 +118,27 @@ final class CheckpointTransferService {
                     .withDescription("Not this group, incarnation, voter set or a member voter").asRuntimeException());
             return;
         }
+        // A request that can only be refused, or that only asks for a newer capture, does not take the transfer slot.
+        try {
+            var current = publisher.current();
+            if (current.isEmpty() || current.get().index() < request.getMinimumIndex()) {
+                refuseOlder(out, request.getMinimumIndex());
+                return;
+            }
+        } catch (IOException | RuntimeException unusable) {
+            out.onError(Status.INTERNAL.withDescription("Could not serve the checkpoint").asRuntimeException());
+            return;
+        }
         if (!transfers.tryAcquire()) {
             out.onError(Status.UNAVAILABLE.withDescription("A transfer is already running").asRuntimeException());
             return;
         }
-        try (var pin = publisher.pin()) {
-            var published = pin.published();
-            if (published.index() < request.getMinimumIndex()) {
-                out.onError(Status.FAILED_PRECONDITION
-                        .withDescription("The published checkpoint is older than requested").asRuntimeException());
+        try (var pin = publisher.pinIfPublished()) {
+            if (pin == null || pin.published().index() < request.getMinimumIndex()) {
+                refuseOlder(out, request.getMinimumIndex());
                 return;
             }
+            var published = pin.published();
             send(out, CheckpointFetchResponse.newBuilder().setHeader(CheckpointHeader.newBuilder()
                     .setTerm(published.term()).setIndex(published.index())
                     .setManifest(ByteString.copyFrom(published.manifest().encode()))).build());
@@ -139,6 +159,17 @@ final class CheckpointTransferService {
             }
         } finally {
             transfers.release();
+        }
+    }
+
+    /** ADR 0011 decision 8: asks for a newer capture if this voter applied the minimum, and tells the requester. */
+    private void refuseOlder(ServerCallStreamObserver<byte[]> out, long minimum) {
+        if (captureNewer.test(minimum)) {
+            out.onError(Status.UNAVAILABLE.withDescription(
+                    "A checkpoint at or above the requested index is being captured; retry").asRuntimeException());
+        } else {
+            out.onError(Status.FAILED_PRECONDITION
+                    .withDescription("The published checkpoint is older than requested").asRuntimeException());
         }
     }
 

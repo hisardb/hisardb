@@ -97,9 +97,21 @@ class PointPurgeRestartIT {
     void aPurgedLogWithoutItsBaseKeepsTheVoterFromStarting() throws Exception {
         var scenario = purgedCluster(false);
         Files.delete(directory.resolve("point-0").resolve("checkpoints").resolve(CheckpointPublisher.POINTER));
-        var failure = assertThrows(IOException.class, () -> recoverWithin(scenario, 0));
-        assertTrue(failure.getMessage().contains("starts after the first entry and no base covers it"),
+        // ADR 0011 decision 2: with rebuilds on, the voter would rebuild a base from a peer (PointBaseRebuildIT).
+        var failure = assertThrows(IOException.class, () -> org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(
+                Duration.ofSeconds(90), () -> RatisPointNode.recover(directory.resolve("point-0"),
+                        RaftPeerId.valueOf("point-0"), scenario.group(), scenario.incarnation(),
+                        (term, index, command) -> {}, (a, b) -> true,
+                        properties -> properties.set(RatisPointNode.REBUILD_KEY, "never")).close()));
+        assertTrue(failure.getMessage().contains("rebuilds are off")
+                && failure.getMessage().contains("pointer is missing while the retained Raft log starts at index"),
                 failure.getMessage());
+        // The restart's own log check still refuses the purged log without a base.
+        var unchecked = assertThrows(IOException.class, () -> RatisLogRecovery.verify(
+                directory.resolve("point-0").resolve("raft"), scenario.group(), scenario.incarnation(),
+                org.apache.ratis.util.SizeInBytes.valueOf("4MB"), java.util.List.of(), null, java.util.List.of()));
+        assertTrue(unchecked.getMessage().contains("starts after the first entry and no base covers it"),
+                unchecked.getMessage());
         assertRejectedStartLeftNothing(0);
     }
 

@@ -71,9 +71,23 @@ class CheckpointTransferIT {
             assertTrue(images(cluster, leader).contains(fingerprint(received)),
                     "the received stage equals a published image file for file");
 
-            // The boundary and a newer request.
+            // The boundary and a newer request. ADR 0011 decision 8: above what the voter applied, the request is
+            // refused; at or below it, the voter captures a newer base and tells the requester to retry.
             CheckpointFetcher.fetch(target, identity, member, index, stage(), LIMIT, DEADLINE);
-            refused("FAILED_PRECONDITION", target, identity, member, index + 1);
+            long applied = cluster.nodes().get(leader).logProgress().applied();
+            refused("FAILED_PRECONDITION", target, identity, member, applied + 1_000);
+            refused("being captured", target, identity, member, applied);
+            CheckpointStage.Staged newer = null;
+            long until = System.nanoTime() + java.time.Duration.ofSeconds(60).toNanos();
+            while (newer == null) {
+                try {
+                    newer = CheckpointFetcher.fetch(target, identity, member, applied, stage(), LIMIT, DEADLINE);
+                } catch (IOException retry) {
+                    assertTrue(System.nanoTime() < until, "the captured base arrives: " + retry.getMessage());
+                    Thread.sleep(100);
+                }
+            }
+            assertTrue(newer.manifest().index() >= applied);
 
             var otherGroup = new Identity(ByteString.copyFrom(new byte[16]), identity.incarnation(),
                     identity.voterDigest());

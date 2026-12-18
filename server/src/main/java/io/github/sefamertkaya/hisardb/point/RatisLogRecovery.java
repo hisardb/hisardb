@@ -80,6 +80,18 @@ final class RatisLogRecovery {
     static Accepted verify(Path raft, RaftGroup group, com.google.protobuf.ByteString incarnation,
             SizeInBytes maxEntrySize, List<PointRecoveryWitness.Position> witnesses,
             PointRecoveryWitness.Position base, List<PointRecoveryWitness.Position> installed) throws IOException {
+        return verify(raft, group, incarnation, maxEntrySize, witnesses, base, installed, null);
+    }
+
+    /**
+     * Like the variant above. {@code rebuilt} is the base that a rebuild from a peer brought in, from its durable
+     * record (ADR 0011 decision 7), or null. Only that exact base may lie beyond the retained log with a term above the
+     * persisted Raft term; the normal restart and the install keep the rule.
+     */
+    static Accepted verify(Path raft, RaftGroup group, com.google.protobuf.ByteString incarnation,
+            SizeInBytes maxEntrySize, List<PointRecoveryWitness.Position> witnesses,
+            PointRecoveryWitness.Position base, List<PointRecoveryWitness.Position> installed,
+            PointRecoveryWitness.Position rebuilt) throws IOException {
         requireDirectory(raft);
         Path groupDir = raft.resolve(group.getGroupId().getUuid().toString());
         requireDirectory(groupDir);
@@ -172,7 +184,7 @@ final class RatisLogRecovery {
         // bounded by the persisted Raft term: the install refuses an offer whose term is above the local term.
         long lastRetained = prefix.nextIndex - 1;
         boolean baseAhead = base != null && lastRetained < base.index() && installed.contains(base);
-        if (baseAhead && base.term() > hardTerm) {
+        if (baseAhead && base.term() > hardTerm && !base.equals(rebuilt)) {
             throw new StorageErrors.CheckFailed("The published base term is above the persisted Raft term");
         }
         // Ratis 3.2.1 also persists the configuration that a leader's install notification carries, at every
@@ -210,6 +222,26 @@ final class RatisLogRecovery {
         var matched = witnesses.stream().filter(witness -> !coveredByBase.test(witness.index())).distinct()
                 .sorted(Comparator.comparingLong(PointRecoveryWitness.Position::index)).toList();
         return new Accepted(fence, coveredSegments, matched);
+    }
+
+    /**
+     * The first index of the retained Raft log, from the segment names alone, or -1 when the log holds no segment. It
+     * reads nothing else and checks nothing: {@link #verify} does.
+     */
+    static long firstRetainedIndex(Path raft, RaftGroup group) throws IOException {
+        Path current = raft.resolve(group.getGroupId().getUuid().toString())
+                .resolve(RaftStorageDirectory.CURRENT_DIR_NAME);
+        long first = -1;
+        try (var entries = Files.newDirectoryStream(current)) {
+            for (Path file : entries) {
+                var matcher = SEGMENT.matcher(file.getFileName().toString());
+                if (matcher.matches()) {
+                    long start = Long.parseLong(matcher.group(matcher.group(1) != null ? 1 : 2));
+                    first = first < 0 ? start : Math.min(first, start);
+                }
+            }
+        }
+        return first;
     }
 
     /**
@@ -369,8 +401,7 @@ final class RatisLogRecovery {
                 }
                 Long witnessedTerm = pendingWitnesses.remove(nextIndex);
                 if (witnessedTerm != null && witnessedTerm != entry.getTerm()) {
-                    throw new StorageErrors.CheckFailed(
-                            "Retained Raft term disagrees with durably applied point position " + nextIndex);
+                    throw new StorageErrors.TermDisagrees(nextIndex);
                 }
                 switch (entry.getLogEntryBodyCase()) {
                     case CONFIGURATIONENTRY -> {

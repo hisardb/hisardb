@@ -518,6 +518,10 @@ class CheckpointStageTest {
         assertNotNull(failure.getMessage());
         assertTrue(failure.getMessage().contains(fragment),
                 "Expected '" + fragment + "' in: " + failure.getMessage());
+        if (fragment.equals("Unsupported")) {
+            // ADR 0011 acceptance test 3: a format this build cannot read is not damage, so it never starts a rebuild.
+            assertFalse(failure instanceof StorageErrors.BaseDamaged, failure.toString());
+        }
     }
 
     private static Path copiedFile(Path stage) throws IOException {

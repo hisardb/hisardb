@@ -115,6 +115,66 @@ final class CheckpointFetcher {
         }
     }
 
+    /**
+     * Like the variant above, with an idle timeout instead of a deadline for the transfer (ADR 0011 decision 4): the
+     * call is cancelled when no message arrives for {@code idle}, so an image of any allowed size can arrive while a
+     * stalled peer is left. {@code deadline} still bounds the whole call.
+     */
+    static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
+            Path stage, long maxBytes, Duration idle, Duration deadline, long reserveBytes) throws IOException {
+        var watchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
+            var thread = new Thread(task, "checkpoint-fetch-idle");
+            thread.setDaemon(true);
+            return thread;
+        });
+        try (Stream stream = open(target, identity, requesterId, minimumIndex, deadline)) {
+            // Only time spent waiting for the peer counts: writing and syncing a received file is local work.
+            var waitingSince = new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
+            var idled = new java.util.concurrent.atomic.AtomicBoolean();
+            long period = Math.max(1, idle.toMillis() / 4);
+            watchdog.scheduleWithFixedDelay(() -> {
+                long since = waitingSince.get();
+                if (since != NOT_WAITING && System.nanoTime() - since > idle.toNanos()) {
+                    idled.set(true);
+                    stream.close();
+                }
+            }, period, period, TimeUnit.MILLISECONDS);
+            Iterator<CheckpointFetchResponse> watched = new Iterator<>() {
+                @Override
+                public boolean hasNext() {
+                    waitingSince.set(System.nanoTime());
+                    try {
+                        return stream.responses.hasNext();
+                    } finally {
+                        waitingSince.set(NOT_WAITING);
+                    }
+                }
+
+                @Override
+                public CheckpointFetchResponse next() {
+                    waitingSince.set(System.nanoTime());
+                    try {
+                        return stream.responses.next();
+                    } finally {
+                        waitingSince.set(NOT_WAITING);
+                    }
+                }
+            };
+            try {
+                return receive(watched, identity, minimumIndex, stage, maxBytes, Math.max(SPACE_MARGIN, reserveBytes));
+            } catch (StatusRuntimeException failed) {
+                CheckpointStage.deleteTree(stage);
+                throw new StorageErrors.TransferFailed((idled.get() ? "The peer sent nothing for " + idle.toMillis()
+                        + " ms: " : "The peer refused or interrupted the checkpoint transfer: ") + failed.getStatus(),
+                        failed);
+            }
+        } finally {
+            watchdog.shutdownNow();
+        }
+    }
+
+    private static final long NOT_WAITING = Long.MIN_VALUE;
+
     /** The receive state machine, apart from the transport so that tests can feed it any stream. */
     static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
             long minimumIndex, Path stage, long maxBytes) throws IOException {

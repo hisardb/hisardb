@@ -339,7 +339,7 @@ final class CheckpointStage {
         requireDirectory(stage);
         Set<String> entries = names(stage);
         if (!entries.equals(Set.of(DATA, MANIFEST))) {
-            throw new StorageErrors.CheckFailed("A checkpoint stage requires exactly a data directory and a manifest");
+            throw new StorageErrors.BaseDamaged("A checkpoint stage requires exactly a data directory and a manifest");
         }
         CheckpointManifest manifest = readManifest(stage, expected, legacy);
         if (manifest.totalBytes() > maxBytes) {
@@ -349,7 +349,8 @@ final class CheckpointStage {
         requireDirectory(data);
         List<FileEntry> actual = inventory(data, maxBytes);
         if (!actual.equals(manifest.files())) {
-            throw new StorageErrors.CheckFailed("Checkpoint files differ from the manifest inventory");
+            throw new StorageErrors.BaseDamaged("Checkpoint files differ from the manifest inventory: "
+                    + differing(actual, manifest.files()));
         }
         var position = PointRecoveryWitness.readCheckpointPosition(data, expected.incarnation(),
                 manifest.isLegacy() ? null : expected);
@@ -360,6 +361,18 @@ final class CheckpointStage {
             throw new StorageErrors.CheckFailed("Opening the checkpoint changed its files");
         }
         return new Staged(stage, manifest);
+    }
+
+    /** Names the files whose entries differ between two inventories, at most eight, for an operator's message. */
+    private static String differing(List<FileEntry> actual, List<FileEntry> expected) {
+        var names = new java.util.TreeSet<String>();
+        var actualSet = Set.copyOf(actual);
+        var expectedSet = Set.copyOf(expected);
+        actual.stream().filter(entry -> !expectedSet.contains(entry)).forEach(entry -> names.add(entry.name()));
+        expected.stream().filter(entry -> !actualSet.contains(entry)).forEach(entry -> names.add(entry.name()));
+        var shown = names.stream().limit(8).toList();
+        return String.join(", ", shown) + (names.size() > shown.size() ? " and " + (names.size() - shown.size())
+                + " more" : "");
     }
 
     /**
