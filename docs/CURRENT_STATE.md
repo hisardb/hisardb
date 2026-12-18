@@ -1,6 +1,6 @@
 # Current state
 
-**December 18, 2026 · M1-18 done (ADR 0010 accepted); M1-09 active: ADR 0011 accepted, implementation next.** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 18, 2026 · M1-09 done (ADR 0011 implemented); next: M1-20.** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -142,7 +142,16 @@
 
 **M1-19 done** (December 18, 2026): Ratis 3.2.1 starts its log worker with the flush index at the last loaded entry without a sync, so a voter restarted after a kill could acknowledge entries only the page cache held. The verified restart now syncs every retained log file and its directories before it reads anything. A disk fault test restarts a follower alone over an unsynced copied entry and cuts power: it failed 3 of 3 without the fix and passed 5 of 5 with it; the full disk fault suite (54 tests) and CI passed on `bc5b867`. An upstream [issue draft](research/2026-12-18-ratis-startup-flush-index-draft.md) waits for the maintainer to file it. The review found a residual, M1-20: pages a failed log sync left marked clean survive a fail stop on the same kernel.
 
-**Resume:** M1-09, Active: implement [ADR 0011](adr/0011-rebuild-a-damaged-base-from-a-peer.md) (accepted December 18, 2026) with its ten acceptance tests; first action: add `StorageErrors.BaseDamaged` at the publisher's damage sites and the `need` computation of decision 3 on top of `RatisLogRecovery.verify`. Meanwhile M1-20 (Ready) is the next independent durability task. Material unknowns: the M1-17 exit hang; whether the second WAL block of `F` occurs (read from the RocksDB source, not observed); fill Puts on a cold runner came within 0.4 s of the 5 s timeout.
+**M1-09 done** (December 18, 2026; [ADR 0011 implementation notes](adr/0011-rebuild-a-damaged-base-from-a-peer.md#implementation-notes-m1-09-december-18-2026)).
+- A voter whose published base is damaged rebuilds it at start from a verified peer base, keeping its log, term and vote, and then equals a healthy voter. A peer captures a newer base on request.
+- The persisted-term check is relaxed only for the exact base that `rebuilt-base` names. The history `point-rebuilds` limits rebuilds to 3 an hour, and a new `hisardb.point.rebuild.limit-reset` token lifts the limit without editing a file.
+- Every step prints a `HisarDB rebuild:` line. Metrics and health export are part of M3-01.
+- An independent review's two important findings are fixed and tested.
+- Evidence: local `mvn clean verify`, Linux CI run 50301890936 (408 tests) and the disk fault suite run 50296184815 (63 tests, power loss after each rebuild step).
+- The CI job timeout is now 45 minutes; the suite takes about 30.
+- Limits: a missing pointer over an empty log still refuses; no rebuild test uses a peer of another group; no test drives the install path's term refusal.
+
+**Resume:** M1-20, Ready: decide how a restart after a log I/O fail stop learns what the device holds when a failed sync left pages marked clean. First action: read the M1-20 backlog entry and the startup sync paragraph of the point reference ("Witness ledger and torn store WAL tails"), then write a disk fault probe that fails a log sync (`failWrites`), restarts on the same kernel and shows what the voter reads back. M1-13 (Ready) is the other open M1 task. Material unknowns: the M1-17 exit hang; whether the second WAL block of `F` occurs (read from the RocksDB source, not observed); fill Puts on a cold runner came within 0.4 s of the 5 s timeout.
 
 
 
