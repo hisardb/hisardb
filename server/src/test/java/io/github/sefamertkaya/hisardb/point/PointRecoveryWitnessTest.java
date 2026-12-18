@@ -14,15 +14,18 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * ADR 0006 decisions 1 and 3 through {@link PointRecoveryWitness}, one test per damage shape of the torn WAL probe
- * (docs/research/2026-12-08-storage-failure-restart.md). A store writes synchronous batches and its files are copied
- * while it is still open, as a crash leaves them; each test damages the copy's newest WAL and reads it as a witness.
+ * ADR 0006 decisions 1 and 3, as ADR 0010 decision 4 amends decision 3, through {@link PointRecoveryWitness}, one test
+ * per damage shape of the torn WAL probe (docs/research/2026-12-08-storage-failure-restart.md). A store writes batches
+ * without a sync and its files are copied while it is still open, as a crash leaves them; each test damages the copy's
+ * active WAL, which no MANIFEST size covers, and reads it as a witness. Damage below a recorded synced size is in
+ * {@link ManifestWalsTest}.
  */
 class PointRecoveryWitnessTest {
     private static final ByteString INCARNATION = ByteString.copyFrom(new byte[] {
@@ -96,18 +99,23 @@ class PointRecoveryWitnessTest {
         byte[] data = wal.toByteArray();
         Path generation = Files.createDirectory(directory.resolve("fragments"));
         Files.write(generation.resolve("000007.log"), data);
-        assertInstanceOf(WalFraming.Verdict.Intact.class, WalFraming.check(generation));
+        assertInstanceOf(WalFraming.Verdict.Intact.class, WalFraming.check(generation, Map.of()));
 
         java.util.Arrays.fill(data, first, lastFragment, (byte) 0);
         Files.write(generation.resolve("000007.log"), data);
-        var tail = assertInstanceOf(WalFraming.Verdict.TailOnly.class, WalFraming.check(generation));
+        var tail = assertInstanceOf(WalFraming.Verdict.Prefix.class, WalFraming.check(generation, Map.of()));
         assertEquals(first, tail.offset());
 
         var withLaterBatch = new java.io.ByteArrayOutputStream();
         withLaterBatch.write(data);
         withLaterBatch.write(record(1, 100));
         Files.write(generation.resolve("000007.log"), withLaterBatch.toByteArray());
-        assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(generation));
+        // ADR 0010 decision 4: an intact later batch after the damage is part of the unsynced tail, unless the
+        // MANIFEST records the file as synced past the damage.
+        assertEquals(first, assertInstanceOf(WalFraming.Verdict.Prefix.class,
+                WalFraming.check(generation, Map.of())).offset());
+        assertInstanceOf(WalFraming.Verdict.Damaged.class,
+                WalFraming.check(generation, Map.of(7L, (long) withLaterBatch.size())));
     }
 
     @Test
@@ -121,33 +129,46 @@ class PointRecoveryWitnessTest {
         Path generation = Files.createDirectory(directory.resolve("unfinished"));
         Files.write(generation.resolve("000007.log"), wal.toByteArray());
         assertEquals(first, WalFraming.firstNotIntact(wal.toByteArray()));
-        var tail = assertInstanceOf(WalFraming.Verdict.TailOnly.class, WalFraming.check(generation));
+        var tail = assertInstanceOf(WalFraming.Verdict.Prefix.class, WalFraming.check(generation, Map.of()));
         assertEquals(first, tail.offset());
 
-        // The same batch in an older file, or a fragment out of sequence, is damage.
+        // The same batch in an older file that a newer one follows is the start of the unsynced tail (ADR 0010
+        // decision 4), and damage once the MANIFEST records the older file as synced.
         Files.write(generation.resolve("000009.log"), record(1, 100));
-        assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(generation));
+        assertEquals(first, assertInstanceOf(WalFraming.Verdict.Prefix.class,
+                WalFraming.check(generation, Map.of())).offset());
+        assertInstanceOf(WalFraming.Verdict.Damaged.class,
+                WalFraming.check(generation, Map.of(7L, (long) wal.size())));
         Files.delete(generation.resolve("000009.log"));
+
+        // A fragment out of sequence is not intact: below a synced size it is damage.
         var outOfSequence = new java.io.ByteArrayOutputStream();
         outOfSequence.write(record(1, 1000));
+        int stray = outOfSequence.size();
         outOfSequence.write(record(3, 100));
         outOfSequence.write(record(1, 100));
         Files.write(generation.resolve("000007.log"), outOfSequence.toByteArray());
-        assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(generation));
+        assertEquals(stray, assertInstanceOf(WalFraming.Verdict.Prefix.class,
+                WalFraming.check(generation, Map.of())).offset());
+        assertInstanceOf(WalFraming.Verdict.Damaged.class,
+                WalFraming.check(generation, Map.of(7L, (long) outOfSequence.size())));
 
-        // A full record or a metadata record inside the unfinished batch is damage.
+        // A full record or a metadata record inside the unfinished batch ends it unfinished.
         for (int type : new int[] {1, 9}) {
             var restarted = new java.io.ByteArrayOutputStream();
             restarted.write(wal.toByteArray());
             restarted.write(record(type, 100));
             Files.write(generation.resolve("000007.log"), restarted.toByteArray());
-            assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(generation), "type " + type);
+            assertEquals(first, assertInstanceOf(WalFraming.Verdict.Prefix.class,
+                    WalFraming.check(generation, Map.of()), "type " + type).offset());
+            assertInstanceOf(WalFraming.Verdict.Damaged.class,
+                    WalFraming.check(generation, Map.of(7L, (long) restarted.size())), "type " + type);
         }
 
         // A cut inside the middle fragment, off any block boundary, is a torn tail from the first fragment.
         Files.write(generation.resolve("000007.log"), java.util.Arrays.copyOf(wal.toByteArray(),
                 WalFraming.BLOCK_BYTES + 5_000));
-        assertEquals(first, assertInstanceOf(WalFraming.Verdict.TailOnly.class, WalFraming.check(generation))
+        assertEquals(first, assertInstanceOf(WalFraming.Verdict.Prefix.class, WalFraming.check(generation, Map.of()))
                 .offset());
     }
 
@@ -164,7 +185,7 @@ class PointRecoveryWitnessTest {
         wal.write(fragment);
         Path generation = Files.createDirectory(directory.resolve("planted"));
         Files.write(generation.resolve("000007.log"), wal.toByteArray());
-        assertEquals(first, assertInstanceOf(WalFraming.Verdict.TailOnly.class, WalFraming.check(generation))
+        assertEquals(first, assertInstanceOf(WalFraming.Verdict.Prefix.class, WalFraming.check(generation, Map.of()))
                 .offset());
     }
 
@@ -216,45 +237,49 @@ class PointRecoveryWitnessTest {
     }
 
     @Test
-    void damageInTheMiddleRefuses() throws IOException {
+    void damageInTheMiddleOfTheActiveWalGivesThePrefixBeforeIt() throws IOException {
+        // ADR 0010 decision 4: the store writes without a sync, so its pages may persist out of order; the intact
+        // records after the damage are part of the unsynced tail.
         Path voter = voterWithGenesis();
         Path wal = newestWal(voter.resolve("points"));
         flip(wal, Files.size(wal) / 2);
-        assertRefused(voter, "before an intact record");
+        assertPrefix(voter);
     }
 
     @Test
-    void damageInTheLastBlockBeforeAnIntactRecordRefuses() throws IOException {
+    void damageInTheLastBlockBeforeAnIntactRecordGivesThePrefixBeforeIt() throws IOException {
         // RocksDB's reader skips the rest of a block after a bad record (review finding D1).
         Path voter = voterWithGenesis();
         Path wal = newestWal(voter.resolve("points"));
         assertTrue(Files.size(wal) - 5_000 > WalFraming.BLOCK_BYTES, "the flip lies in the last block");
         flip(wal, Files.size(wal) - 5_000);
-        assertRefused(voter, "before an intact record");
+        assertPrefix(voter);
     }
 
     @Test
-    void damageInTheMiddleWithTheLastRecordCutShortRefuses() throws IOException {
+    void damageInTheMiddleWithTheLastRecordCutShortGivesThePrefixBeforeIt() throws IOException {
         Path voter = voterWithGenesis();
         Path wal = newestWal(voter.resolve("points"));
         flip(wal, Files.size(wal) / 2);
         truncate(wal, Files.size(wal) - 20);
-        assertRefused(voter, "before an intact record");
+        assertPrefix(voter);
     }
 
     @Test
-    void aDamagedEarlierWalFileRefuses() throws IOException {
+    void damageBelowARecordedSyncedSizeRefuses() throws IOException {
         Path voter = voterWithGenesis();
         Path generation = voter.resolve("points");
         Path wal = newestWal(generation);
         long number = Long.parseLong(wal.getFileName().toString().replace(".log", ""));
-        // The newest file is cut at its tail; an older file with damage at its end precedes it.
-        Path older = generation.resolve(String.format("%06d.log", number - 1));
-        Files.copy(wal, older);
-        truncate(older, Files.size(older) - 20);
-        truncate(wal, Files.size(wal) - 20);
-        assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(generation));
-        assertThrows(IOException.class, () -> PointRecoveryWitness.load(voter, INCARNATION));
+        long size = Files.size(wal);
+        flip(wal, size / 2);
+        var verdict = assertInstanceOf(WalFraming.Verdict.Damaged.class,
+                WalFraming.check(generation, Map.of(number, size)));
+        assertTrue(verdict.reason().contains("below its synced size"), verdict::toString);
+        flip(wal, size / 2); // intact again, but shorter than its synced size
+        truncate(wal, size - 20);
+        verdict = assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(generation, Map.of(number, size)));
+        assertTrue(verdict.reason().contains("less than its synced size"), verdict::toString);
     }
 
     @Test
@@ -267,7 +292,10 @@ class PointRecoveryWitnessTest {
         reseal(data, middle, 7 + length);
         Files.write(wal, data);
         assertEquals(middle, WalFraming.firstNotIntact(data), "an otherwise valid record of unknown type stops the walk");
-        assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(directory));
+        assertEquals(middle, assertInstanceOf(WalFraming.Verdict.Prefix.class, WalFraming.check(directory, Map.of()))
+                .offset());
+        assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(directory, Map.of(1L, (long) data.length)),
+                "below a synced size an unknown type is damage");
     }
 
     @Test
@@ -370,11 +398,82 @@ class PointRecoveryWitnessTest {
         return voter;
     }
 
-    private static void assertRefused(Path voter, String reason) throws IOException {
-        var refused = assertThrows(IOException.class, () -> PointRecoveryWitness.load(voter, INCARNATION));
-        assertTrue(refused.getMessage().contains(reason), refused::toString);
-        var verdict = assertInstanceOf(WalFraming.Verdict.Damaged.class, WalFraming.check(voter.resolve("points")));
-        assertTrue(verdict.reason().contains(reason), verdict::toString);
+    /**
+     * The witness of a generation whose active WAL is damaged is the position of the last intact record before the
+     * damage: each batch of the shared store applies one index, batch {@code i} index {@code i}, and a batch that crosses a
+     * block boundary is split into a first and a last fragment.
+     */
+    /**
+     * ADR 0010 decision 4 on RocksDB itself (review finding S2): a memtable switch closes a WAL file that no sync
+     * covered, because the flush that would sync it has not run, and a newer WAL file follows. Damage in the closed file
+     * ends the unsynced tail there: the check accepts the prefix before it, and PointInTimeRecovery returns that
+     * prefix, without "SST file is ahead of WALs" and without the newer file's batches.
+     */
+    @Test
+    void damageInAClosedUnsyncedWalGivesThePrefixBeforeItDespiteANewerFile() throws Exception {
+        Path live = directory.resolve("switch-live");
+        Path voter = Files.createDirectory(directory.resolve("switch"));
+        int first = 200;
+        try (var store = RocksPointStore.create(live, INCARNATION)) {
+            for (long index = 0; index < first; index++) {
+                store.advance(TERM, index);
+            }
+            var db = (org.rocksdb.RocksDB) field(store, "db");
+            db.pauseBackgroundWork();
+            try (var flush = new org.rocksdb.FlushOptions().setWaitForFlush(false).setAllowWriteStall(true)) {
+                db.flush(flush, (org.rocksdb.ColumnFamilyHandle) field(store, "metadata"));
+            }
+            for (long index = first; index < 2L * first; index++) {
+                store.advance(TERM, index);
+            }
+            copy(live, voter.resolve("points"));
+            db.continueBackgroundWork();
+        }
+        Path generation = voter.resolve("points");
+        List<Path> wals = WalFraming.walFiles(generation);
+        assertEquals(2, wals.size(), wals::toString);
+        assertEquals(Map.of(), ManifestWals.syncedSizes(generation), "no sync covered the closed file");
+        Path closed = wals.getFirst();
+        byte[] data = Files.readAllBytes(closed);
+        flip(closed, data.length / 2);
+        var verdict = assertInstanceOf(WalFraming.Verdict.Prefix.class, WalFraming.check(generation));
+        assertEquals(closed, verdict.file());
+        int batches = completeBatchesBefore(data, verdict.offset());
+        assertTrue(batches > 0 && batches < first, "the damage lies inside the closed file: " + batches);
+        assertEquals(List.of(position(batches - 1)), PointRecoveryWitness.load(voter, INCARNATION));
+    }
+
+    private static Object field(Object owner, String name) throws ReflectiveOperationException {
+        var field = owner.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(owner);
+    }
+
+    /** The batches that full records and last fragments complete before {@code offset}, all intact. */
+    private static int completeBatchesBefore(byte[] data, long offset) {
+        int batches = 0;
+        for (int at = 0; at < offset; ) {
+            int blockEnd = (int) Math.min((long) (at / WalFraming.BLOCK_BYTES + 1) * WalFraming.BLOCK_BYTES,
+                    data.length);
+            if (blockEnd - at < 7) {
+                at = blockEnd;
+                continue;
+            }
+            int type = data[at + 6];
+            at += WalFraming.intactRecord(data, at, blockEnd);
+            if (type == 1 || type == 4) {
+                batches++;
+            }
+        }
+        return batches;
+    }
+
+    private static void assertPrefix(Path voter) throws IOException {
+        Path wal = newestWal(voter.resolve("points"));
+        var verdict = assertInstanceOf(WalFraming.Verdict.Prefix.class, WalFraming.check(voter.resolve("points")));
+        int intact = completeBatchesBefore(Files.readAllBytes(wal), verdict.offset());
+        assertTrue(intact > 0 && intact <= LAST, "the damage lies inside the WAL: " + intact);
+        assertEquals(List.of(position(intact - 1)), PointRecoveryWitness.load(voter, INCARNATION));
     }
 
     private static PointRecoveryWitness.Position position(long index) {

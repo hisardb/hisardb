@@ -150,13 +150,14 @@ class PointRestartIT {
     }
 
     /**
-     * ADR 0006 decision 3 on three voters: a killed follower whose store WAL was damaged before its tail refuses to
-     * start and changes nothing; with only its last record cut short it restarts, retires the damaged generation and
-     * rebuilds the committed history from the log.
+     * ADR 0006 decision 3, amended by ADR 0010 decision 4, on three voters: a killed follower whose active store WAL
+     * was damaged in its middle restarts, accepts the batches before the damage as its witness, retires the damaged
+     * generation and rebuilds the committed history from the log. Damage below a recorded synced size refuses
+     * ({@code PointWitnessRestartIT}).
      */
     @Test
     @Timeout(110)
-    void aFollowerRestartsOverATornStoreWalTailButNotOverEarlierDamage(@TempDir Path directory) throws Exception {
+    void aFollowerRestartsOverADamagedUnsyncedStoreWal(@TempDir Path directory) throws Exception {
         try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters(PointVoterProcess.Cut.NONE);
             int leaderSlot = awaitLeader(cluster, -1);
@@ -179,20 +180,13 @@ class PointRestartIT {
             try (var file = FileChannel.open(wal, StandardOpenOption.WRITE)) {
                 file.write(java.nio.ByteBuffer.wrap(new byte[] {(byte) ~intact[intact.length / 2]}), intact.length / 2);
             }
-            try (var refused = cluster.refusedStart(victim)) {
-                String console = refused.awaitExitBeforeReady();
-                assertTrue(console.contains("WAL framing"), console);
-            }
-            assertTrue(Files.isDirectory(genesis), "the refused start retired nothing");
-            assertFalse(Files.exists(cluster.voterPath(victim).resolve(WitnessLedger.FILE)), "and wrote no ledger");
-
-            Files.write(wal, java.util.Arrays.copyOf(intact, intact.length - 20));
             var restarted = cluster.recover(victim);
             awaitApplied(restarted, barrier);
             restarted.stopGracefully();
+            assertFalse(Files.exists(genesis), "the damaged generation was retired");
             String console = restarted.console();
-            assertTrue(console.contains("damaged WAL tail"), console);
-            console.lines().filter(line -> line.contains("damaged WAL tail")).findFirst()
+            assertTrue(console.contains("unsynced WAL tail"), console);
+            console.lines().filter(line -> line.contains("unsynced WAL tail")).findFirst()
                     .ifPresent(line -> System.out.println("Restart over a torn store WAL: " + line.strip()));
             assertRebuiltStore(cluster.replayDirectory(victim), cluster.incarnation, barrier, seed, first, second, true);
         }
@@ -378,12 +372,6 @@ class PointRestartIT {
                 voter.awaitReady();
                 voter.requestBootstrap();
             }
-        }
-
-        /** A restart expected to refuse, with a console of its own. */
-        PointVoterProcess refusedStart(int slot) throws IOException {
-            return PointVoterProcess.start(voterPath(slot), directory.resolve("refused-" + slot), peers.get(slot).getId(),
-                    group, incarnation, true, PointVoterProcess.Cut.NONE, TARGET_KEY);
         }
 
         PointVoterProcess recover(int slot) throws Exception {

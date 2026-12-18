@@ -8,21 +8,25 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
 import java.util.zip.CRC32C;
 
 /**
- * Reads the record framing of a store generation's RocksDB WAL files without RocksDB (ADR 0006 decision 3). A WAL file
- * is a sequence of 32 KiB blocks of records. Each record has a masked CRC32C over its type and payload, a length and a
- * type ({@code db/log_format.h} of RocksDB 9.10.0); the last bytes of a block that cannot hold a header are padding.
+ * Reads the record framing of a store generation's RocksDB WAL files without RocksDB (ADR 0006 decision 3, amended by
+ * ADR 0010 decision 4). A WAL file is a sequence of 32 KiB blocks of records. Each record has a masked CRC32C over its
+ * type and payload, a length and a type ({@code db/log_format.h} of RocksDB 9.10.0); the last bytes of a block that
+ * cannot hold a header are padding.
  *
- * <p>The check decides only whether damage is confined to the last batch of the newest WAL file: every older file must
- * be intact, and in the newest one no intact record that starts a batch may follow the first record that is not
- * intact; only middle or last fragments of that batch may (see {@link #nextBatchStart}). A header cut short at the end
- * of the file is not intact, and neither is a fragmented batch whose last fragment the file does not hold. A record
- * type this class does not know counts as not intact and as starting a batch, so a format change fails closed. The
- * check is tied to the pinned RocksDB release; an upgrade must re-run
- * {@code scripts/research/torn_wal/TornWalProbe.java}.
+ * <p>The store writes its batches without a sync and syncs its WAL only at defined points (ADR 0010 decision 2), so a
+ * power loss can leave any number of unsynced batches, in any WAL file that was not synced, with their pages persisted
+ * in any order. The MANIFEST records the synced size of each closed WAL file ({@link ManifestWals}). The check
+ * therefore requires every WAL file to hold complete, intact batches up to its recorded synced size, and accepts the
+ * prefix of complete batches before the first record that is not intact, in WAL order; what follows it, intact or not,
+ * is the unsynced tail that RocksDB's point-in-time recovery drops. A header cut short at the end of the file is not
+ * intact, and neither is a fragmented batch whose last fragment the file does not hold. A record type this class does
+ * not know counts as not intact, so a format change fails closed below a synced size. The check is tied to the pinned
+ * RocksDB release; an upgrade must re-run {@code scripts/research/torn_wal/TornWalProbe.java}.
  */
 final class WalFraming {
     static final int BLOCK_BYTES = 32 * 1024;
@@ -36,47 +40,59 @@ final class WalFraming {
         /** Every WAL file is intact. The damage RocksDB reported lies elsewhere. */
         record Intact() implements Verdict {}
 
-        /** Only the tail of the newest WAL file, from {@code offset}, is not intact. */
-        record TailOnly(Path file, long offset, long length) implements Verdict {}
+        /**
+         * The first record that is not intact lies in {@code file} at {@code offset}, at or after the file's synced
+         * size, and every file holds intact batches up to its synced size. The witness is the prefix before it.
+         */
+        record Prefix(Path file, long offset, long length) implements Verdict {}
 
-        /** Damage that is not confined to the tail. */
+        /** Damage below a recorded synced size, or a WAL file that is not a regular file. */
         record Damaged(String reason) implements Verdict {}
     }
 
     private WalFraming() {}
 
+    /** Checks {@code generation} against the synced sizes its MANIFEST records. */
     static Verdict check(Path generation) throws IOException {
-        var files = walFiles(generation);
-        for (int i = 0; i < files.size(); i++) {
-            Path file = files.get(i);
+        return check(generation, ManifestWals.syncedSizes(generation));
+    }
+
+    /** Checks {@code generation} against {@code synced}, the synced size of each WAL file by number. */
+    static Verdict check(Path generation, Map<Long, Long> synced) throws IOException {
+        Verdict.Prefix first = null;
+        for (Path file : walFiles(generation)) {
             if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) {
                 return new Verdict.Damaged("WAL " + file.getFileName() + " is not a regular file");
             }
             byte[] data = Files.readAllBytes(file);
+            long size = synced.getOrDefault(number(file), 0L);
+            if (data.length < size) {
+                return new Verdict.Damaged("WAL " + file.getFileName() + " holds " + data.length
+                        + " bytes, less than its synced size " + size);
+            }
             var walk = walk(data);
             if (walk == null) {
                 continue;
             }
-            int firstBad = walk.damage();
-            if (i < files.size() - 1) {
-                return new Verdict.Damaged("WAL " + file.getFileName() + " is damaged at " + firstBad
-                        + " and a newer WAL file follows");
+            if (walk.damage() < size) {
+                return new Verdict.Damaged("WAL " + file.getFileName() + " is damaged at " + walk.damage()
+                        + ", below its synced size " + size);
             }
-            int intact = nextBatchStart(data, walk.stop());
-            if (intact >= 0) {
-                return new Verdict.Damaged("WAL " + file.getFileName() + " is damaged at " + firstBad
-                        + " before an intact record at " + intact);
+            if (first == null) {
+                first = new Verdict.Prefix(file, walk.damage(), data.length);
             }
-            return new Verdict.TailOnly(file, firstBad, data.length);
         }
-        return new Verdict.Intact();
+        return first == null ? new Verdict.Intact() : first;
+    }
+
+    static long number(Path wal) {
+        return Long.parseLong(wal.getFileName().toString().replace(".log", ""));
     }
 
     /**
      * Where the walk from the start of a WAL file stopped. {@code damage} is the first offset that is not intact: the
      * first fragment of an unfinished batch, or else the record that is not intact. {@code stop} is where the walk
-     * ended, the end of the file for a batch it ends inside; everything before it was walked as intact records, so
-     * the search for a later batch starts there and never reads the payload of an intact fragment (M1-04f review).
+     * ended, the end of the file for a batch it ends inside.
      */
     record Walk(int damage, int stop) {}
 
@@ -134,26 +150,6 @@ final class WalFraming {
             offset += length;
         }
         return batch >= 0 ? new Walk(batch, data.length) : null;
-    }
-
-    /**
-     * The first offset at or after {@code from} where an intact record starts that does not continue a fragmented
-     * batch, or -1. A batch larger than the rest of its block is written as a first fragment followed by middle and
-     * last fragments at the start of the next blocks, so the pages of the one unsynced last batch may survive out of
-     * order and leave an intact middle or last fragment after a damaged first one. A full or first record, or a
-     * metadata record, after the damage belongs to a later batch, and an unknown type fails closed.
-     */
-    static int nextBatchStart(byte[] data, int from) {
-        for (int at = from; at + LEGACY_HEADER <= data.length; at++) {
-            int type = data[at + 6] & 0xff;
-            if (type == 3 || type == 4 || type == 7 || type == 8) {
-                continue; // a middle or last fragment, legacy or recyclable
-            }
-            if (intactRecord(data, at, blockEnd(at, data.length)) > 0) {
-                return at;
-            }
-        }
-        return -1;
     }
 
     private static int blockEnd(int offset, int length) {

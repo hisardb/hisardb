@@ -13,7 +13,6 @@ import java.util.List;
 import org.rocksdb.ColumnFamilyDescriptor;
 import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.ColumnFamilyOptions;
-import org.rocksdb.DBOptions;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
 
@@ -57,7 +56,7 @@ final class PointStoreInspection {
 
     static void readStore(Path path, StoreCheck check) throws Exception {
         var handles = new ArrayList<ColumnFamilyHandle>();
-        try (var options = new DBOptions(); var familyOptions = new ColumnFamilyOptions()) {
+        try (var options = RocksPointStore.writableOptions(); var familyOptions = new ColumnFamilyOptions()) {
             var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
                     new ColumnFamilyDescriptor(ascii("values"), familyOptions),
                     new ColumnFamilyDescriptor(ascii("outcomes"), familyOptions),

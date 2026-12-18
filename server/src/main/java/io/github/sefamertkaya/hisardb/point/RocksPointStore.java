@@ -74,6 +74,25 @@ final class RocksPointStore implements AutoCloseable {
          * null for a configuration or metadata entry, which only advances the progress.
          */
         void beforeWrite(long term, long index, PointCommand command) throws IOException, RocksDBException;
+
+        /** A test hook may throw a {@link RocksDBException} to stand for a failed WAL sync at {@code point}. */
+        default void beforeSync(SyncPoint point) throws RocksDBException {}
+    }
+
+    /**
+     * Where the store syncs its WAL (ADR 0010 decision 2). Every batch is written with the WAL on and without a sync:
+     * the durability of an applied entry comes from the Raft log. A failed sync fences the store, and the caller fails
+     * stop (ADR 0007).
+     */
+    enum SyncPoint {
+        /** A new generation was created or restored, at a start or an install reload, before anything relies on it. */
+        OPENED,
+        /** Before a checkpoint capture, so that a writeback error of the WAL surfaces before RocksDB copies it. */
+        CAPTURE,
+        /** The restart replay reached its serving fence, before reads are served. */
+        REPLAY_END,
+        /** The node closes itself in order. */
+        CLOSE
     }
 
     /**
@@ -108,7 +127,8 @@ final class RocksPointStore implements AutoCloseable {
         values = families.get(1);
         outcomes = families.get(2);
         expiry = families.get(3);
-        writes = new WriteOptions().setSync(true).setDisableWAL(false);
+        // ADR 0010 decision 1: the WAL on, no sync per batch. The store syncs at its SyncPoints.
+        writes = new WriteOptions().setSync(false).setDisableWAL(false);
         byte[] id = new byte[ID_BYTES];
         new java.security.SecureRandom().nextBytes(id);
         generation = ByteString.copyFrom(id);
@@ -194,12 +214,14 @@ final class RocksPointStore implements AutoCloseable {
 
     /**
      * Options for every writable generation. Each new table then carries RocksDB's whole-file CRC32C, which a
-     * checkpoint compares with its own read (ADR 0009 decision B4). RocksJava 9.10.0 has no setter for the generator,
-     * so the built-in one is named through an options string. Tables written before this option have no value.
+     * checkpoint compares with its own read (ADR 0009 decision B4), and the MANIFEST records each closed WAL file's
+     * synced size, which the witness check reads (ADR 0010 decision 4). RocksJava 9.10.0 has no setter for either, so
+     * both are set through an options string. Tables written before this option have no checksum value.
      */
     static DBOptions writableOptions() {
         var properties = new java.util.Properties();
         properties.setProperty("file_checksum_gen_factory", "FileChecksumGenCrc32cFactory");
+        properties.setProperty("track_and_verify_wals_in_manifest", "true");
         try (var config = new org.rocksdb.ConfigOptions()) {
             DBOptions options = DBOptions.getDBOptionsFromProps(config, properties);
             if (options == null) {
@@ -227,7 +249,14 @@ final class RocksPointStore implements AutoCloseable {
                     new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),
                     new ColumnFamilyDescriptor("expiry".getBytes(StandardCharsets.US_ASCII), familyOptions));
             opened = RocksDB.open(options, directory.toString(), descriptors, handles);
-            return new RocksPointStore(directory, incarnation, outcomeBudget, opened, handles, beforeWrite);
+            var store = new RocksPointStore(directory, incarnation, outcomeBudget, opened, handles, beforeWrite);
+            try {
+                store.syncWal(SyncPoint.OPENED);
+            } catch (IOException failure) {
+                store.close();
+                throw failure;
+            }
+            return store;
         } catch (RocksDBException | RuntimeException e) {
             handles.forEach(ColumnFamilyHandle::close);
             if (opened != null) {
@@ -323,6 +352,13 @@ final class RocksPointStore implements AutoCloseable {
             store.storedProfile = readProfile(opened, handles.get(0));
             store.checkpointIdentity = expectedIdentity;
             store.pendingCheckpointBinding = pending;
+            // An install reload retires the generation this one replaces only after this sync (ADR 0006 rule 2).
+            try {
+                store.syncWal(SyncPoint.OPENED);
+            } catch (IOException | RuntimeException failure) {
+                store.writes.close(); // the handles and the database close below
+                throw failure;
+            }
             return store;
         } catch (RocksDBException failure) {
             abandonRestore(handles, opened, failure, directory, staging);
@@ -564,7 +600,8 @@ final class RocksPointStore implements AutoCloseable {
     /**
      * Creates an immutable RocksDB checkpoint of the contiguous applied prefix. The store monitor excludes ordered
      * application while the checkpoint is created, so its embedded marker equals the returned position. A failed attempt
-     * leaves the live store unchanged and serving.
+     * leaves the live store unchanged and serving, except a failed WAL sync before the capture, which fences it (see
+     * {@link #syncWal}).
      */
     synchronized PointRecoveryWitness.Position checkpointTo(Path checkpointDirectory) throws IOException {
         ensureHealthy();
@@ -577,12 +614,29 @@ final class RocksPointStore implements AutoCloseable {
         if (target == null || !Files.getFileStore(directory).equals(Files.getFileStore(target))) {
             throw new StorageErrors.CheckFailed("A checkpoint must be staged on the live store's filesystem");
         }
+        syncWal(SyncPoint.CAPTURE);
         try (var checkpoint = Checkpoint.create(db)) {
             checkpoint.createCheckpoint(checkpointDirectory.toString());
         } catch (RocksDBException | RuntimeException e) {
             throw new IOException("Could not create a point checkpoint", e);
         }
         return new PointRecoveryWitness.Position(state.term(), state.index());
+    }
+
+    /**
+     * Syncs the WAL files of this generation (ADR 0010 decision 2). Any failure, whatever its status (out of space
+     * included), fences the store with a {@link StorageFailure}: every later write and sync is refused, and the caller
+     * fails stop (ADR 0007), because the page cache can no longer be trusted.
+     */
+    synchronized void syncWal(SyncPoint point) throws IOException {
+        ensureHealthy();
+        try {
+            beforeWrite.beforeSync(point);
+            db.syncWal();
+        } catch (RocksDBException | RuntimeException e) {
+            failure = new StorageFailure("Point store WAL sync failed at " + point, e);
+            throw failure;
+        }
     }
 
     /** Records a committed Raft configuration or metadata entry. */

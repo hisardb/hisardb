@@ -15,8 +15,9 @@ import org.rocksdb.WriteOptions;
  * synced as in production. It is not a benchmark: one host, three voters on one disk.
  *
  * <p>Arguments: {@code DIR ROUNDS PUTS IN_FLIGHT VALUE_BYTES}. Each round starts a new group twice, first with the
- * production store (one synced RocksDB batch per entry, {@code sync=true}), then with the sync of each voter's store
- * {@code WriteOptions} turned off by reflection right after the start ({@code sync=false}; the store WAL stays on).
+ * sync of each voter's store {@code WriteOptions} turned on by reflection right after the start (one synced RocksDB
+ * batch per entry, {@code sync=true}, the policy before ADR 0010), then with the production store ({@code sync=false}
+ * since ADR 0010; the store WAL stays on).
  * Each run writes 200 warmup Puts, 200 Puts one at a time, then {@code PUTS} Puts with at most {@code IN_FLIGHT}
  * outstanding to the leader, and waits until every voter has applied them. It prints one {@code RESULT} line per run.
  * Keep {@code PUTS} below the 65,536 retry outcomes the store retains per 60 s, which would otherwise bound the rate.

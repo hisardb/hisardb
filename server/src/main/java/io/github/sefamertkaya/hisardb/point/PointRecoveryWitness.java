@@ -16,7 +16,6 @@ import java.util.regex.Pattern;
 import org.rocksdb.ColumnFamilyDescriptor;
 import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.ColumnFamilyOptions;
-import org.rocksdb.DBOptions;
 import org.rocksdb.InfoLogLevel;
 import org.rocksdb.Logger;
 import org.rocksdb.ReadOptions;
@@ -159,10 +158,17 @@ final class PointRecoveryWitness {
             if (checkBinding || !corruption) {
                 throw new IOException("Could not read prior point generation: " + directory.getFileName(), failure);
             }
-            // ADR 0006 decision 3: the strict read also refuses the torn tail that a crash or a failed sync leaves in
-            // the newest WAL. Accept the generation only if its WAL framing confines the damage to that tail.
-            var verdict = WalFraming.check(directory);
-            if (!(verdict instanceof WalFraming.Verdict.TailOnly tail)) {
+            // ADR 0006 decision 3, amended by ADR 0010 decision 4: the strict read also refuses the unsynced tail that a
+            // crash or a power loss leaves, in any WAL file not yet synced. Accept the generation only if every WAL
+            // file is intact up to the synced size its MANIFEST records.
+            WalFraming.Verdict verdict;
+            try {
+                verdict = WalFraming.check(directory);
+            } catch (IOException unreadable) {
+                unreadable.addSuppressed(failure);
+                throw new IOException("Could not read prior point generation: " + directory.getFileName(), unreadable);
+            }
+            if (!(verdict instanceof WalFraming.Verdict.Prefix tail)) {
                 throw new IOException("Could not read prior point generation: " + directory.getFileName()
                         + " (WAL framing: " + verdict + ")", failure);
             }
@@ -175,7 +181,7 @@ final class PointRecoveryWitness {
             }
             String accepted = positions.size() > before ? positions.getLast().term() + ":" + positions.getLast().index()
                     : "none";
-            LOG.log(System.Logger.Level.WARNING, "Point generation " + directory.getFileName() + " has a damaged WAL tail"
+            LOG.log(System.Logger.Level.WARNING, "Point generation " + directory.getFileName() + " has an unsynced WAL tail"
                     + " in " + tail.file().getFileName() + " from offset " + tail.offset() + " of " + tail.length()
                     + " bytes; its witness is the last intact position, " + accepted + " (" + failure.getMessage() + ")");
         }
@@ -185,7 +191,9 @@ final class PointRecoveryWitness {
             boolean checkBinding, CheckpointManifest.Identity expectedBinding, java.util.Map<String, byte[]> checksums)
             throws IOException, RocksDBException {
         var handles = new ArrayList<ColumnFamilyHandle>();
-        try (var logger = new SilentLogger(); var options = new DBOptions();
+        // The store's options: a read-only open of a MANIFEST that tracks WALs crashes RocksDB 9.10.0 when tracking is
+        // off (DBImpl::Recover clears the tracked WALs through a null recovery context).
+        try (var logger = new SilentLogger(); var options = RocksPointStore.writableOptions();
                 var familyOptions = new ColumnFamilyOptions(); var reads = new ReadOptions().setVerifyChecksums(true)) {
             options.setLogger(logger).setParanoidChecks(true).setWalRecoveryMode(mode);
             var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),

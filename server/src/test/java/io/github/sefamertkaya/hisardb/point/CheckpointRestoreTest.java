@@ -447,7 +447,7 @@ class CheckpointRestoreTest {
 
     private static void flushAndCompact(Path generation) throws Exception {
         var handles = new ArrayList<ColumnFamilyHandle>();
-        try (var options = new DBOptions().setCreateIfMissing(false);
+        try (var options = RocksPointStore.writableOptions().setCreateIfMissing(false);
                 var familyOptions = new ColumnFamilyOptions();
                 var flush = new org.rocksdb.FlushOptions().setWaitForFlush(true)) {
             var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),

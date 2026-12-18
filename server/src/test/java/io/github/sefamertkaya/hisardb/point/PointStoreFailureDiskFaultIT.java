@@ -12,10 +12,11 @@ import org.junit.jupiter.params.provider.EnumSource;
 /**
  * A real write failure of a voter's RocksDB store (M1-04c). Everything of the voter except its Raft log lives on a
  * dm-flakey device ({@link DiskFaultDevice}), so the restart builds its RocksDB generation there, while the log stays
- * on the normal disk. The device then fails every write while the cluster takes writes: RocksDB's synchronous WAL
- * write fails with EIO. After a failed sync the page cache cannot be trusted (the PostgreSQL "fsyncgate" lesson), so
- * the node must fail stop with status 70 at the first failure instead of retrying (maintainer decision, December 8,
- * 2026). After an operator repairs the device, the voter rebuilds a fresh generation and equals the others.
+ * on the normal disk. The device then fails every write while the cluster takes writes. The store writes without a
+ * sync (ADR 0010), so those writes succeed in the page cache and the victim keeps acknowledging; the error surfaces at
+ * the next store sync, here the one before a requested checkpoint's capture, whose WAL sync fails with EIO. After a
+ * failed sync the page cache cannot be trusted (the PostgreSQL "fsyncgate" lesson), so the node must fail stop with
+ * status 70 at the first failure instead of retrying (maintainer decision, December 8, 2026). After an operator repairs the device, the voter rebuilds a fresh generation and equals the others.
  *
  * <p>Runs only on Linux with passwordless sudo, through {@code .github/workflows/disk-faults.yml}; the default build
  * excludes {@code *DiskFaultIT}.
@@ -36,7 +37,8 @@ class PointStoreFailureDiskFaultIT {
             cluster.moveStoreOntoDevice(victim);
             cluster.writeAvoiding(victim, 10);
             cluster.awaitCaughtUp(-1);
-            String console = cluster.failWritesAndRecover(victim, role, "Point storage failed");
+            String console = cluster.failWritesAndRecover(victim, role,
+                    RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED, true);
             assertTrue(console.contains("org.rocksdb.RocksDBException"), "the failure came from RocksDB:\n" + console);
             console.lines().filter(line -> line.contains("org.rocksdb.RocksDBException")).findFirst()
                     .ifPresent(line -> System.out.println("Store failure as " + role + ": " + line.strip()));

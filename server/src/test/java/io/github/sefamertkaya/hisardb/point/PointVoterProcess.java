@@ -267,6 +267,21 @@ final class PointVoterProcess implements AutoCloseable {
         return new RestartCheck(Long.parseLong(parts[0]), Long.parseLong(parts[1]));
     }
 
+    /**
+     * Asks the child to stop its store's background flushes and compactions and to switch the memtable of its values
+     * family, so that the closed WAL file stays unsynced until the process ends (ADR 0010 acceptance test 2). Returns
+     * the number of WAL files after the switch. The child takes no checkpoint afterwards: its flush would wait forever.
+     */
+    int switchStoreMemtableWithoutFlush() throws IOException, InterruptedException {
+        Files.deleteIfExists(control.resolve("store-switch"));
+        Files.writeString(control.resolve("store-switch-requested"), "");
+        String result = awaitFile("store-switch");
+        if (!result.startsWith("OK ")) {
+            throw new IOException("The child could not switch its memtable: " + result);
+        }
+        return Integer.parseInt(result.substring(3).strip());
+    }
+
     /** Asks the child to take a local checkpoint on its own thread. */
     void requestCheckpoint() throws IOException {
         Files.deleteIfExists(control.resolve("checkpoint-result"));
@@ -649,6 +664,30 @@ final class PointVoterProcess implements AutoCloseable {
             return address.isEmpty() ? null : address;
         }
 
+        /** See {@link PointVoterProcess#switchStoreMemtableWithoutFlush()}. Reaches the store through reflection. */
+        private static String switchStoreMemtable(RatisPointNode node) {
+            try {
+                Object machine = field(node, "stateMachine");
+                var store = (RocksPointStore) field(machine, "store");
+                var db = (org.rocksdb.RocksDB) field(store, "db");
+                @SuppressWarnings("unchecked")
+                var families = (java.util.List<org.rocksdb.ColumnFamilyHandle>) field(store, "families");
+                db.pauseBackgroundWork();
+                try (var flush = new org.rocksdb.FlushOptions().setWaitForFlush(false).setAllowWriteStall(true)) {
+                    db.flush(flush, families.get(1));
+                }
+                return "OK " + WalFraming.walFiles(store.directory()).size();
+            } catch (ReflectiveOperationException | org.rocksdb.RocksDBException | IOException | RuntimeException e) {
+                return "FAILED " + e;
+            }
+        }
+
+        private static Object field(Object owner, String name) throws ReflectiveOperationException {
+            var field = owner.getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            return field.get(owner);
+        }
+
         private static void checkpoint(RatisPointNode node, Path control) {
             String result;
             try {
@@ -690,6 +729,9 @@ final class PointVoterProcess implements AutoCloseable {
             while (System.nanoTime() < deadline) {
                 if (Files.exists(control.resolve("stop"))) {
                     return;
+                }
+                if (Files.deleteIfExists(control.resolve("store-switch-requested"))) {
+                    publish(control, "store-switch", switchStoreMemtable(node));
                 }
                 if (checkpoint == null && Files.deleteIfExists(control.resolve("checkpoint-requested"))) {
                     checkpoint = CompletableFuture.runAsync(() -> checkpoint(node, control));

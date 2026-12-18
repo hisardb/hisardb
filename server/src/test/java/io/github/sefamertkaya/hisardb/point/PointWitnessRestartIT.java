@@ -28,7 +28,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * ADR 0006 decisions 1 to 3 on a single voter: the witness ledger replaces the old generations, a restart retires
- * them, and a damaged tail of an old generation's WAL no longer blocks the restart, while damage before it does.
+ * them, and a damaged tail of an old generation's WAL no longer blocks the restart, while damage below a synced size
+ * that the MANIFEST records does (ADR 0010 decision 4).
  */
 class PointWitnessRestartIT {
     private static final long NOW = 1_800_000_000_000L;
@@ -118,7 +119,42 @@ class PointWitnessRestartIT {
 
     @Test
     @Timeout(60)
-    void damageBeforeTheWalTailRefusesAndChangesNothing() throws Exception {
+    void damageBelowTheSyncedSizeOfAClosedWalRefusesAndChangesNothing() throws Exception {
+        Path voter = directory.resolve("voter");
+        Path genesis = voter.resolve(StoreGenerations.GENESIS);
+        try (var node = RatisPointNode.start(voter, local.getId(), group, incarnation)) {
+            PointFaultCluster.awaitBootstrap(List.of(node), incarnation, -1);
+            for (int key = 0; key < 10; key++) {
+                put(node, key);
+            }
+            // A flush of one family closes the WAL file, syncs it and records its size in the MANIFEST; the other
+            // families keep it alive (ADR 0010 decision 4).
+            flushValuesFamily(node);
+            for (int key = 10; key < 20; key++) {
+                put(node, key);
+            }
+        }
+        List<Path> wals = WalFraming.walFiles(genesis);
+        assertEquals(2, wals.size(), wals::toString);
+        Path closed = wals.getFirst();
+        long synced = ManifestWals.syncedSizes(genesis).getOrDefault(WalFraming.number(closed), -1L);
+        assertEquals(Files.size(closed), synced, "the MANIFEST records the closed file's whole size");
+        flip(closed, synced / 2);
+        var refused = assertThrows(IOException.class, () -> RatisPointNode.recover(voter, local.getId(), group,
+                incarnation));
+        assertTrue(String.valueOf(refused.getMessage()).contains("below its synced size"), refused::toString);
+        assertEquals(List.of(genesis), generations(voter), "nothing was retired");
+        assertFalse(Files.exists(voter.resolve(WitnessLedger.FILE)), "no ledger was written");
+    }
+
+    /**
+     * ADR 0010 decision 4: RocksDB 9.10.0 never records the synced size of the active WAL file, so damage in its
+     * middle is treated as the end of an unsynced tail. The witness drops to the prefix before it, and the log
+     * restores the rest.
+     */
+    @Test
+    @Timeout(60)
+    void damageInTheActiveWalGivesThePrefixBeforeIt() throws Exception {
         Path voter = directory.resolve("voter");
         try (var node = RatisPointNode.start(voter, local.getId(), group, incarnation)) {
             PointFaultCluster.awaitBootstrap(List.of(node), incarnation, -1);
@@ -128,11 +164,29 @@ class PointWitnessRestartIT {
         }
         Path wal = WalFraming.walFiles(voter.resolve(StoreGenerations.GENESIS)).getLast();
         flip(wal, Files.size(wal) / 2);
-        var refused = assertThrows(IOException.class, () -> RatisPointNode.recover(voter, local.getId(), group,
-                incarnation));
-        assertTrue(String.valueOf(refused.getMessage()).contains("WAL framing"), refused::toString);
-        assertEquals(List.of(voter.resolve(StoreGenerations.GENESIS)), generations(voter), "nothing was retired");
-        assertFalse(Files.exists(voter.resolve(WitnessLedger.FILE)), "no ledger was written");
+        try (var node = RatisPointNode.recover(voter, local.getId(), group, incarnation)) {
+            for (int key = 0; key < 20; key++) {
+                assertEquals(value(key), awaitRead(node, key), "the log restores what the dropped batches held");
+            }
+        }
+        assertFalse(Files.exists(voter.resolve(StoreGenerations.GENESIS)), "the damaged genesis was retired");
+    }
+
+    private static void flushValuesFamily(RatisPointNode node) throws Exception {
+        Object machine = field(node, "stateMachine");
+        var store = (RocksPointStore) field(machine, "store");
+        var db = (org.rocksdb.RocksDB) field(store, "db");
+        @SuppressWarnings("unchecked")
+        var families = (List<org.rocksdb.ColumnFamilyHandle>) field(store, "families");
+        try (var flush = new org.rocksdb.FlushOptions().setWaitForFlush(true)) {
+            db.flush(flush, families.get(1));
+        }
+    }
+
+    private static Object field(Object owner, String name) throws ReflectiveOperationException {
+        var field = owner.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(owner);
     }
 
     @Test

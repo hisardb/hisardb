@@ -994,6 +994,132 @@ final class RatisPointStateMachineTest {
     }
 
 
+    /** ADR 0010 acceptance test 4: the store syncs once when the replay reaches its fence, and a failure fails stop. */
+    @Test
+    void theStoreSyncsOnceAtTheEndOfTheReplayAndAFailureThereFailsStop() throws IOException {
+        var syncs = new java.util.ArrayList<RocksPointStore.SyncPoint>();
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION, recording(syncs, null));
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, 2)) {
+            genesis(machine);
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap())).join();
+            assertEquals(java.util.List.of(RocksPointStore.SyncPoint.OPENED), syncs, "no sync below the fence");
+            machine.applyTransaction(transaction(machine, 1, 2, put(2))).join();
+            machine.applyTransaction(transaction(machine, 1, 3, put(3))).join();
+            assertEquals(java.util.List.of(RocksPointStore.SyncPoint.OPENED, RocksPointStore.SyncPoint.REPLAY_END),
+                    syncs, "one sync at the fence, none after it");
+            assertEquals(RatisPointNode.Health.SERVING, machine.health());
+        }
+
+        var stops = new java.util.ArrayList<String>();
+        var failing = RocksPointStore.create(directory.resolve("failing"), INCARNATION,
+                recording(new java.util.ArrayList<>(), RocksPointStore.SyncPoint.REPLAY_END));
+        try (var machine = new RatisPointStateMachine(failing, GROUP, INCARNATION, index -> {}, 1)) {
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            genesis(machine);
+            assertThrows(CompletionException.class,
+                    () -> machine.applyTransaction(transaction(machine, 1, 1, bootstrap())).join());
+            assertEquals(java.util.List.of("Point storage failed"), stops);
+            assertEquals(0, machine.getLastAppliedTermIndex().getIndex(), "the fence did not lift");
+            assertTrue(machine.health().stopped());
+        }
+    }
+
+    /**
+     * ADR 0010 acceptance test 4: a failed store sync before a checkpoint capture fails stop, whatever the failure: an
+     * I/O error, out of space (which a capture otherwise retries after a backoff), corruption or a runtime failure.
+     */
+    @Test
+    void aFailedStoreSyncBeforeACheckpointCaptureFailsStop() throws IOException {
+        var failures = java.util.List.<java.util.function.Supplier<Exception>>of(
+                () -> rocksFailure(org.rocksdb.Status.Code.IOError, org.rocksdb.Status.SubCode.None),
+                () -> rocksFailure(org.rocksdb.Status.Code.IOError, org.rocksdb.Status.SubCode.NoSpace),
+                () -> rocksFailure(org.rocksdb.Status.Code.Corruption, org.rocksdb.Status.SubCode.None),
+                () -> new IllegalStateException("injected"));
+        for (int i = 0; i < failures.size(); i++) {
+            var store = RocksPointStore.create(directory.resolve("points-" + i), INCARNATION,
+                    recording(new java.util.ArrayList<>(), RocksPointStore.SyncPoint.CAPTURE, failures.get(i)));
+            var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints-" + i), store, GROUP,
+                    INCARNATION);
+            try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+                var stops = new java.util.concurrent.CopyOnWriteArrayList<String>();
+                machine.useFailStop((reason, cause) -> stops.add(reason));
+                genesis(machine);
+                machine.applyTransaction(transaction(machine, 1, 1, bootstrap())).join();
+                machine.useCheckpointTrigger(1);
+                machine.takeSnapshot();
+                awaitStops(stops, 1);
+                assertEquals(java.util.List.of(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED), stops,
+                        "failure " + i);
+                assertTrue(checkpoints.current().isEmpty(), "nothing was published");
+            }
+        }
+    }
+
+    /** ADR 0010 acceptance test 4: an orderly close syncs the store, and a failure there fails stop. */
+    @Test
+    void anOrderlyCloseSyncsTheStoreAndAFailureThereFailsStop() throws IOException {
+        var syncs = new java.util.ArrayList<RocksPointStore.SyncPoint>();
+        var stops = new java.util.ArrayList<String>();
+        var machine = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("points"), INCARNATION,
+                recording(syncs, null)), GROUP, INCARNATION);
+        machine.useFailStop((reason, cause) -> stops.add(reason));
+        genesis(machine);
+        machine.beginOrderlyClose();
+        machine.close();
+        assertEquals(RocksPointStore.SyncPoint.CLOSE, syncs.getLast());
+        assertEquals(java.util.List.of(), stops);
+
+        var failing = new RatisPointStateMachine(RocksPointStore.create(directory.resolve("failing"), INCARNATION,
+                recording(new java.util.ArrayList<>(), RocksPointStore.SyncPoint.CLOSE)), GROUP, INCARNATION);
+        failing.useFailStop((reason, cause) -> stops.add(reason));
+        genesis(failing);
+        failing.beginOrderlyClose();
+        failing.close();
+        assertEquals(java.util.List.of(RatisPointStateMachine.CLOSE_SYNC_FAILED), stops);
+    }
+
+    /** Records each store sync and fails the one at {@code failAt}, as an I/O error would. */
+    private static RocksPointStore.BeforeWrite recording(java.util.List<RocksPointStore.SyncPoint> syncs,
+            RocksPointStore.SyncPoint failAt) {
+        return recording(syncs, failAt, () -> rocksFailure(org.rocksdb.Status.Code.IOError,
+                org.rocksdb.Status.SubCode.None));
+    }
+
+    private static RocksPointStore.BeforeWrite recording(java.util.List<RocksPointStore.SyncPoint> syncs,
+            RocksPointStore.SyncPoint failAt, java.util.function.Supplier<Exception> failure) {
+        return new RocksPointStore.BeforeWrite() {
+            @Override
+            public void beforeWrite(long term, long index, PointCommand command) {}
+
+            @Override
+            public void beforeSync(RocksPointStore.SyncPoint point) throws org.rocksdb.RocksDBException {
+                syncs.add(point);
+                if (point == failAt) {
+                    switch (failure.get()) {
+                        case org.rocksdb.RocksDBException rocks -> throw rocks;
+                        case RuntimeException runtime -> throw runtime;
+                        case Exception other -> throw new IllegalStateException(other);
+                    }
+                }
+            }
+        };
+    }
+
+    private static org.rocksdb.RocksDBException rocksFailure(org.rocksdb.Status.Code code,
+            org.rocksdb.Status.SubCode subCode) {
+        return new org.rocksdb.RocksDBException("injected " + code + "/" + subCode,
+                new org.rocksdb.Status(code, subCode, "injected"));
+    }
+
+    private static ByteString bootstrap() {
+        return PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
+    }
+
+    private static ByteString put(int sequence) {
+        return PointCommandCodec.encode(new PointCommand.Put(ByteString.copyFromUtf8("k" + sequence),
+                ByteString.copyFromUtf8("v"), INCARNATION, mutationId(100, sequence), 100));
+    }
+
     private static void genesis(RatisPointStateMachine machine) {
         machine.notifyConfigurationChanged(1, 0, RaftConfigurationProto.newBuilder()
                 .addPeers(VOTER.getRaftPeerProto()).build());

@@ -388,6 +388,17 @@ final class DiskFaultCluster implements AutoCloseable {
      * device and checks the restart with {@link #recoverAndConverge(int)}. Returns the victim's console.
      */
     String failWritesAndRecover(int victim, Role role, String reason) throws Exception {
+        return failWritesAndRecover(victim, role, reason, false);
+    }
+
+    /**
+     * Like {@link #failWritesAndRecover(int, Role, String)}. With {@code atNextSync}, the device holds only a store that
+     * writes without a sync (ADR 0010): its writes keep succeeding in the page cache, so the victim acknowledges 20 more
+     * as either role, and a requested checkpoint then meets the error at the store sync that precedes its capture. If an
+     * ext4 journal commit meets the error first, the aborted journal fails the next WAL write instead, and the reason is
+     * {@code Point storage failed}.
+     */
+    String failWritesAndRecover(int victim, Role role, String reason, boolean atNextSync) throws Exception {
         if (role == Role.LEADER) {
             lead(victim);
         }
@@ -399,6 +410,8 @@ final class DiskFaultCluster implements AutoCloseable {
         int unknown = 0;
         if (role == Role.FOLLOWER) {
             writeAvoiding(victim, 20);
+        } else if (atNextSync) {
+            write(victim, 20);
         } else {
             var stub = failing.stub();
             for (int i = 0; i < 200 && unknown == 0; i++) {
@@ -415,6 +428,9 @@ final class DiskFaultCluster implements AutoCloseable {
             }
             org.junit.jupiter.api.Assertions.assertTrue(unknown != 0, "a failing leader stops answering writes");
         }
+        if (atNextSync) {
+            failing.requestCheckpoint();
+        }
         var exit = failing.awaitExit(Duration.ofSeconds(60));
         System.out.printf("The %s with the failing device exited with status %d after applying %d%n", role,
                 exit.status(), appliedBeforeFault);
@@ -422,8 +438,11 @@ final class DiskFaultCluster implements AutoCloseable {
         assertEquals(FailStop.EXIT_STATUS, exit.status(), exit.console());
         assertEquals(1, exit.console().lines().filter(line -> line.startsWith("HisarDB fail stop:")).count(),
                 "one fail stop");
-        org.junit.jupiter.api.Assertions.assertTrue(exit.console().contains("HisarDB fail stop: " + reason),
-                exit.console());
+        // At the next sync, an ext4 journal commit may meet the failing device first: the aborted journal then fails the
+        // store's next WAL write, which is the same store failure reached through committed application.
+        boolean expected = exit.console().contains("HisarDB fail stop: " + reason) || atNextSync
+                && exit.console().contains("HisarDB fail stop: Point storage failed");
+        org.junit.jupiter.api.Assertions.assertTrue(expected, exit.console());
         if (unknown != 0) {
             // A retry with the same mutation ID settles the unknown outcome without applying it twice.
             SetupWrites.put(this::voter, awaitLeader(victim), () -> awaitLeader(victim), put(unknown));

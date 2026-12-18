@@ -30,6 +30,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private final com.google.protobuf.ByteString incarnation;
     private final LongConsumer beforeLogFlush;
     private volatile long replayThroughIndex;
+    /** Whether the store synced its WAL once the restart replay reached {@link #replayThroughIndex} (ADR 0010). */
+    private boolean replaySynced;
     private final LocalCheckpoints checkpoints;
     private final TermIndex restoredBase;
     /** The durable base: restored, installed or published by this process (ADR 0009 decision A4). */
@@ -71,6 +73,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String CHECKPOINT_STORAGE_FAILED = "Point storage failed while checkpointing";
     static final String SCAN_STORAGE_FAILED = "Point storage failed while reading a scan page";
     static final String TRANSFER_STORAGE_FAILED = "Point storage failed while serving a checkpoint";
+    static final String CLOSE_SYNC_FAILED = "Point storage failed to sync at an orderly close";
     static final String INSTALL_STORAGE_FAILED = "Point storage failed during an install";
     static final String SPACE_PROBE_FAILED = "Point storage failed while reading its free space";
     static final String DEBT_SAMPLE_FAILED = "Raft log storage failed while sampling the replay debt";
@@ -467,11 +470,22 @@ final class RatisPointStateMachine extends BaseStateMachine {
         return publication;
     }
 
+    private static boolean hasStorageFailure(Throwable failure) {
+        var seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<Throwable, Boolean>());
+        for (Throwable link = failure; link != null && seen.add(link); link = link.getCause()) {
+            if (link instanceof RocksPointStore.StorageFailure) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void captureFailed(Throwable failure, boolean forced) {
         LOG.log(System.Logger.Level.WARNING, "Capturing a checkpoint failed", failure);
         failedPublications.incrementAndGet();
-        if (StorageErrors.isIoError(failure)) {
-            // ADR 0007: not retried. The lock order allows the monitor here.
+        if (StorageErrors.isIoError(failure) || hasStorageFailure(failure)) {
+            // ADR 0007: not retried. A failed WAL sync before the capture fenced the store whatever its status, out of
+            // space included (ADR 0010 decision 2). The lock order allows the monitor here.
             failStop(CHECKPOINT_STORAGE_FAILED, failure);
         } else if (failure instanceof Error) {
             failStop(CHECKPOINT_UNRECOVERABLE, failure);
@@ -695,6 +709,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             PointResult result = applying.apply(entry.getTerm(), entry.getIndex(), command, registry == null ? null
                     : (term, marker) -> registry.capture(marker.scanId(), term, leader, applying.generation(),
                             applying.pins()));
+            syncAtReplayEnd(applying, entry.getIndex());
             updateLastAppliedTermIndex(entry.getTerm(), entry.getIndex());
             retireInstallRecord(entry.getIndex());
             if (command instanceof PointCommand.Bootstrap && result == PointResult.Ack.OK) {
@@ -707,6 +722,18 @@ final class RatisPointStateMachine extends BaseStateMachine {
             return CompletableFuture.completedFuture(new LocalResult(result));
         } catch (IOException | RuntimeException e) {
             return CompletableFuture.failedFuture(applyFailed("Committed point application failed", e));
+        }
+    }
+
+    /**
+     * Syncs the store's WAL once, when the restart replay reaches its serving fence, before the applied index moves
+     * there and reads are served (ADR 0010 decision 2). The replay itself writes without a sync. A failure fences the
+     * store, and the caller's failure path fails stop. Callers hold the monitor.
+     */
+    private void syncAtReplayEnd(RocksPointStore applying, long index) throws IOException {
+        if (!replaySynced && index >= replayThroughIndex) {
+            applying.syncWal(RocksPointStore.SyncPoint.REPLAY_END);
+            replaySynced = true;
         }
     }
 
@@ -734,6 +761,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             }
             ensureActive();
             store.advance(term, index);
+            syncAtReplayEnd(store, index);
             updateLastAppliedTermIndex(term, index);
             retireInstallRecord(index);
         } catch (IOException | RuntimeException e) {
@@ -1433,6 +1461,15 @@ final class RatisPointStateMachine extends BaseStateMachine {
         if (!closed) {
             closed = true;
             try {
+                if (orderlyClose && failure == null) {
+                    // ADR 0010 decision 2: an orderly close leaves the store's WAL synced. A failure fails stop, so the
+                    // process ends with the fail-stop status instead of a clean exit.
+                    try {
+                        store.syncWal(RocksPointStore.SyncPoint.CLOSE);
+                    } catch (IOException syncFailed) {
+                        failStop(CLOSE_SYNC_FAILED, syncFailed);
+                    }
+                }
                 store.close();
             } finally {
                 if (checkpoints != null) {

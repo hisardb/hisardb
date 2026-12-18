@@ -229,6 +229,44 @@ class RocksPointStoreTest {
                 .array());
     }
 
+    /**
+     * ADR 0010 acceptance test 4: a failed sync of a newly created or restored generation fails the open, which fails
+     * the start or, for an install reload, stops the node; a restore leaves nothing behind.
+     */
+    @Test
+    void aFailedSyncOfANewGenerationFailsItsOpen() throws IOException {
+        RocksPointStore.BeforeWrite failing = new RocksPointStore.BeforeWrite() {
+            @Override
+            public void beforeWrite(long term, long index, PointCommand command) {}
+
+            @Override
+            public void beforeSync(RocksPointStore.SyncPoint point) throws org.rocksdb.RocksDBException {
+                if (point == RocksPointStore.SyncPoint.OPENED) {
+                    throw new org.rocksdb.RocksDBException("Input/output error", new org.rocksdb.Status(
+                            org.rocksdb.Status.Code.IOError, org.rocksdb.Status.SubCode.None, "Input/output error"));
+                }
+            }
+        };
+        var created = assertThrows(IOException.class,
+                () -> RocksPointStore.create(temp.resolve("created"), INCARNATION, failing));
+        assertTrue(StorageErrors.isIoError(created), created::toString);
+
+        Path data = temp.resolve("checkpoint");
+        try (var live = RocksPointStore.create(temp.resolve("live"), INCARNATION)) {
+            live.advance(1, 0);
+            live.checkpointTo(data);
+        }
+        Path target = temp.resolve("restored");
+        var restored = assertThrows(IOException.class,
+                () -> RocksPointStore.restore(target, data, INCARNATION, 1, 0, failing));
+        assertTrue(StorageErrors.isIoError(restored), restored::toString);
+        assertFalse(java.nio.file.Files.exists(target), "the failed restore removed its generation");
+        try (var store = RocksPointStore.restore(temp.resolve("healthy"), data, INCARNATION, 1, 0,
+                (term, index, command) -> {})) {
+            store.ensureHealthy();
+        }
+    }
+
     private static ByteString hex(String encoded) {
         return ByteString.copyFrom(HexFormat.of().parseHex(encoded));
     }
