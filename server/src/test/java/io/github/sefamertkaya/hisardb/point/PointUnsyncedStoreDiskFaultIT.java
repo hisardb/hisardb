@@ -30,6 +30,11 @@ import org.junit.jupiter.params.provider.MethodSource;
  * memtable switch leaves before the next flush syncs the closed file (RocksDB {@code SyncClosedWals}). Just before the
  * kill the test syncs the newer file alone, as writeback may legally do first, so the cut keeps the newer file's
  * batches and drops the closed file's unsynced ones. The rule before ADR 0010 required every closed file to be intact.
+ * RocksDB 9.10.0's strict read accepts that state when the closed file ends inside a whole record or at a batch
+ * boundary: its log reader treats a record cut short at the end of a file as the end of that file, and it does not check
+ * the sequence gap to the newer file. The witness check then does not run, and the test shows only that the state does
+ * not refuse and that the restart converges; the witness is still a position the voter applied. The test prints the
+ * witness line when the check ran.
  *
  * <p>The cases without a switch check that a cut under sustained writes never refuses; where ext4 cuts the WAL at a
  * batch boundary, the strict read succeeds and the witness check does not run, so these cases would also pass with a
