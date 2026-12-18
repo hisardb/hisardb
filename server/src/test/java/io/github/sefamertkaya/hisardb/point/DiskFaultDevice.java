@@ -69,6 +69,14 @@ final class DiskFaultDevice implements AutoCloseable {
     }
 
     /**
+     * Makes writes succeed again after {@link #failWrites()} without unmounting, so the page cache, and the pages a
+     * failed writeback left clean, stay as they are: a container restarted on the same node sees that state (M1-20).
+     */
+    void healWrites() throws IOException, InterruptedException {
+        swap(table(""));
+    }
+
+    /**
      * Makes every later read from the device fail with EIO while writes still succeed, without syncing the filesystem
      * first. A read served from the page cache does not reach the device: see {@link #dropCaches()}.
      */
