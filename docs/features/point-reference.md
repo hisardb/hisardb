@@ -25,6 +25,25 @@ The M1-01b clean reactor build passed 18 unit tests and one integration test on 
 
 Fresh genesis requires a new directory. An existing voter opens through the [retained-log recovery path](#restart-from-the-retained-log). Snapshot installation and membership changes are disabled. A voter publishes [local checkpoints](#local-checkpoints-in-the-node) and can [restart from one](#restart-from-the-published-base). The unit and integration tests pass on Linux x86-64 in [CI](../development/java-build.md#continuous-integration). Kubernetes/OpenShift runtime validation remains pending. The initial integration test runs all three voters in one JVM and exercises orderly peer shutdown.
 
+## State machine sync policy
+
+M1-18 implements [ADR 0010](../adr/0010-state-machine-sync-policy.md). The store writes each applied entry as one WAL-enabled RocksDB batch without a sync. A Put is acknowledged after its entry is durable in a quorum of Raft logs and applied in the leader's store. The store syncs its WAL at four points, and a failure at any of them fails stop, whatever its status:
+
+| Sync point | When | A failure |
+| --- | --- | --- |
+| `OPENED` | A new genesis generation, or a generation restored from a checkpoint, before it is used; an install reload retires the generation it replaces only after this sync | Fails the start, or stops the node with `Reopening from the installed base failed` |
+| `REPLAY_END` | Once, when the restart replay reaches its serving fence, before the applied index moves there and reads are served | `Point storage failed` |
+| `CAPTURE` | Before each checkpoint capture, under the store monitor | `Point storage failed while checkpointing` |
+| `CLOSE` | At an orderly close, before the store closes | `Point storage failed to sync at an orderly close` |
+
+Sections below that describe a "synchronous RocksDB batch" record evidence taken before M1-18.
+
+A write error of the store's device now surfaces at the next sync point, a memtable flush or the restart, not at the write itself: the write succeeds in the page cache. After a power loss, the old generation's WAL may lose any number of batches written after its last sync. Every store generation enables RocksDB's `track_and_verify_wals_in_manifest`, so its MANIFEST records a WAL file's synced size once a sync covers the file after a memtable switch closed it: a flush's sync of closed files, or a store sync point. The restart's witness check ([ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md) rule 3, amended) refuses damage below such a size and accepts the complete batches before the first damaged record. RocksDB 9.10.0 never records the size of the active WAL file, nor of a closed file before such a sync, so damage there drops the witness instead of refusing. Every open of a generation, read-only ones included, sets the same option: a read-only open without it crashes RocksDB 9.10.0 on a MANIFEST that tracks WAL files.
+
+Tests: `RatisPointStateMachineTest` and `RocksPointStoreTest` fail each sync point; `ManifestWalsTest` reads the MANIFEST that RocksDB 9.10.0 writes and synthetic edge cases; `PointRecoveryWitnessTest`, `PointWitnessRestartIT` and `PointRestartIT` cover the amended witness rule; `PointUnsyncedStoreDiskFaultIT` cuts power under sustained writes on the disk fault runner.
+
+Evidence at `297fa7f`: CI [run 50243930754](https://github.com/sefamertkaya/hisardb/actions/runs/50243930754) passed 382 tests on Linux x86-64; the full disk fault suite, [run 50243938532](https://github.com/sefamertkaya/hisardb/actions/runs/50243938532), passed 58 tests in 11 classes on Linux 7.0.0-1020-azure; `mvn -o clean verify` passed the same 382 on macOS ARM64. In `PointUnsyncedStoreDiskFaultIT` each cut dropped 496 to 608 sectors, and after a memtable switch the closed WAL file shrank from about 39 KB to 4,096 B while the newer file kept its synced batches; every victim restarted and converged. In those cases RocksDB's strict read accepted the old generation on its own, so the witness check did not run there: a whole record cut short at the end of a file reads as its end, and RocksDB 9.10.0 does not check the sequence gap to the next file. The witness check on RocksDB's own files is covered by `PointRecoveryWitnessTest` and `ManifestWalsTest`. In `PointStoreFailureDiskFaultIT` both roles failed stop at the capture sync (`While fdatasync: ... 000004.log: Input/output error`). The restart replay at the debt bound applied 71,684 small entries in 1.7 s, 41,269 entries per second, against 64,760 in 25.8 s with a sync per entry in M1-16; reads were ready after 2.9 s. [Probe run 50243942249](https://github.com/sefamertkaya/hisardb/actions/runs/50243942249) on the implementation: 1,461 to 1,927 Puts per second without the store sync and 601 to 746 with it restored by reflection, no rejected Put.
+
 ## Acknowledgement boundaries
 
 On December 6, 2026, the M1-02a clean reactor build passed 18 unit tests and two integration tests on Java 25.0.2 and macOS ARM64. The acknowledgement test bootstrapped a fresh three-voter group, stopped one follower and verified that the remaining majority could serve Get. It then followed one Put, identified by its full persisted command and log index, across two controlled pauses.
@@ -796,6 +815,8 @@ M1-04c fails the writes of a voter's RocksDB store with a real kernel I/O error 
 
 - The voter exits with status 70, and its console holds exactly one `HisarDB fail stop: Point storage failed` line, so the write was not retried and no second failure followed. The cause was a `RocksDBException` from the WAL sync: `While fdatasync: .../points-replay-<uuid>/000004.log: Input/output error`.
 - After the device is restored, `e2fsck -fy` repairs it (status 1, only for the removed `lost+found`). The voter then restarts through the verified path, builds a fresh generation from its retained log, and holds the same values, retry outcomes and expiry entries as the other voters.
+
+Since M1-18 the store writes without a sync ([State machine sync policy](#state-machine-sync-policy)), so the device's error no longer reaches the first write: the victim keeps acknowledging from the page cache, and the test requests a checkpoint, whose capture sync meets the EIO. The reason is then `Point storage failed while checkpointing`, or `Point storage failed` if an ext4 journal commit meets the failing device first. Both roles passed this way in [run 50243938532](https://github.com/sefamertkaya/hisardb/actions/runs/50243938532). The runs below are from before M1-18.
 
 Evidence: both cases passed in [run 48110602480](https://github.com/sefamertkaya/hisardb/actions/runs/48110602480) and [run 48111460560](https://github.com/sefamertkaya/hisardb/actions/runs/48111460560), on kernel 7.0.0-1020-azure. The unit test in `RatisPointStateMachineTest` checks three cases with an injected exception:
 

@@ -104,6 +104,9 @@ On macOS a sync is `F_FULLFSYNC`, and the Raft log's own sync bounds both modes.
 
 ## Verification the implementation needs
 
+Done in M1-18: see [ADR 0010 acceptance results](../adr/0010-state-machine-sync-policy.md#acceptance-results-m1-18-december-18-2026). The repeated probe and the replay at the bound are there; the retry-outcome bound was not reached at 20,000 Puts per run.
+
+
 - Re-run `PointRecoveryWitnessTest` and the witness probe for the amended rule 3, with an unsynced tail of many batches.
 - Power-loss cuts under sustained writes on the disk fault runner. Every cut must restart and converge with the committed history. None may refuse a legal unsynced tail. Corruption before the newest file must still refuse.
 - The full M1 crash matrix: the publication, install and restart cuts, the store and log failure tests, and the M1-02 histories.
