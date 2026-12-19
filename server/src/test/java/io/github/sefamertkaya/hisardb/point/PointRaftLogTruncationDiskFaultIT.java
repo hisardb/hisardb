@@ -60,14 +60,12 @@ class PointRaftLogTruncationDiskFaultIT {
             for (int i = 0; i < 3; i++) {
                 leading.futureStub().withDeadlineAfter(30, TimeUnit.SECONDS).put(cluster.put(cluster.nextValue()));
             }
-            var stranded = awaitState(leading, s -> s.last() >= before + 3 && s.flushed() >= s.last(),
+            awaitState(leading, s -> s.last() >= before + 3 && s.flushed() >= s.last(),
                     "the stranded leader writes its Puts");
             leading.kill();
             Path victimLog = current(cluster, victim);
+            // The Raft state file lags, so the log files say what each voter holds.
             var old = terms(victimLog);
-            long conflictFrom = before + 1;
-            System.out.printf("Stranded leader in term %d wrote through %d; first uncommitted index %d%n",
-                    stranded.term(), stranded.last(), conflictFrom);
             System.out.println("Victim's log before the restart:\n" + DiskFaultCluster.listing(victimLog));
 
             // The others elect a leader of a newer term and commit other entries at the stranded indexes.
@@ -78,9 +76,16 @@ class PointRaftLogTruncationDiskFaultIT {
             }
             int leader = cluster.awaitLeader(victim);
             cluster.writeAvoiding(victim, 5);
-            var target = state(cluster.voter(leader));
-            assertTrue(target.lastTerm() > stranded.term(), "the new leader's entries are of a newer term");
-            assertTrue(target.last() >= stranded.last(), "the new leader's log covers the stranded indexes");
+            long strandedLast = old.lastKey();
+            var target = awaitState(cluster.voter(leader), s -> s.last() > strandedLast,
+                    "the new leader's log passes the stranded indexes");
+            var current = terms(current(cluster, leader));
+            long conflictFrom = old.keySet().stream().filter(i -> !old.get(i).equals(current.get(i))).findFirst()
+                    .orElseThrow(() -> new AssertionError("the stranded leader wrote nothing the others lack"));
+            long strandedTerm = old.get(conflictFrom);
+            assertTrue(target.lastTerm() > strandedTerm, "the new leader's entries are of a newer term");
+            System.out.printf("Stranded entries %d..%d of term %d; the new leader's log ends at %d in term %d%n",
+                    conflictFrom, strandedLast, strandedTerm, target.last(), target.lastTerm());
 
             var device = cluster.device(victim);
             Truncated truncated;
@@ -98,10 +103,11 @@ class PointRaftLogTruncationDiskFaultIT {
             }
             System.out.println("Victim's log after the cut:\n" + DiskFaultCluster.listing(victimLog));
 
-            for (long index = conflictFrom; index <= stranded.last(); index++) {
+            for (long index = conflictFrom; index <= strandedLast; index++) {
                 Long term = truncated.terms().get(index);
-                assertTrue(term != null && term > stranded.term(), "index " + index + " holds the new leader's entry, "
-                        + "not the stranded term " + old.get(index) + ": " + term);
+                assertTrue(term != null && term.equals(current.get(index)), "index " + index + " holds the new "
+                        + "leader's entry of term " + current.get(index) + ", not the stranded term " + strandedTerm
+                        + ": " + term);
             }
             for (long index = conflictFrom; index <= truncated.flushed(); index++) {
                 assertTrue(truncated.terms().containsKey(index),

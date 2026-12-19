@@ -53,10 +53,13 @@ final class DiskFaultDevice implements AutoCloseable {
         return create(image, mountPoint, megabytes, "ext4");
     }
 
-    /** Whether this host can make the filesystem: ext4 always, xfs only if xfsprogs is installed (M1-21). */
+    /**
+     * Whether this host can make the filesystem: ext4 (and {@code ext4-fast_commit}, ext4 with fast commits) always,
+     * xfs only if xfsprogs is installed (M1-21).
+     */
     static boolean canMake(String filesystem) throws IOException, InterruptedException {
         String tool = "mkfs." + filesystem;
-        return filesystem.equals("ext4") || run(List.of("sh", "-c", "if test -x /usr/sbin/" + tool + " || test -x /sbin/"
+        return filesystem.startsWith("ext4") || run(List.of("sh", "-c", "if test -x /usr/sbin/" + tool + " || test -x /sbin/"
                 + tool + " || command -v " + tool + " >/dev/null; then echo found; fi"), true).contains("found");
     }
 
@@ -66,7 +69,7 @@ final class DiskFaultDevice implements AutoCloseable {
      */
     static DiskFaultDevice create(Path image, Path mountPoint, int megabytes, String filesystem)
             throws IOException, InterruptedException {
-        if (!filesystem.equals("ext4") && !filesystem.equals("xfs")) {
+        if (!List.of("ext4", "ext4-fast_commit", "xfs").contains(filesystem)) {
             throw new IllegalArgumentException("Unsupported filesystem " + filesystem);
         }
         run(List.of("truncate", "-s", megabytes + "M", image.toString()));
@@ -77,6 +80,8 @@ final class DiskFaultDevice implements AutoCloseable {
             sudo("dmsetup", "create", device.name, "--table", device.table(""));
             if (filesystem.equals("ext4")) {
                 sudo("mkfs.ext4", "-q", "-F", device.path());
+            } else if (filesystem.equals("ext4-fast_commit")) {
+                sudo("mkfs.ext4", "-q", "-F", "-O", "fast_commit", device.path());
             } else {
                 sudo("mkfs.xfs", "-q", "-f", device.path());
             }
@@ -216,7 +221,7 @@ final class DiskFaultDevice implements AutoCloseable {
         try {
             sudo("sysctl", "-q", "-w", "vm.dirty_writeback_centisecs=0");
             sudo("sysctl", "-q", "-w", "vm.dirty_expire_centisecs=360000");
-            if (filesystem.equals("ext4")) {
+            if (filesystem.startsWith("ext4")) {
                 sudo("mount", "-o", "remount,commit=3600", mountPoint.toString());
             }
         } catch (IOException | InterruptedException | RuntimeException failure) {

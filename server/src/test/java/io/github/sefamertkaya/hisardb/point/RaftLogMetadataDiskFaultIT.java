@@ -32,7 +32,7 @@ class RaftLogMetadataDiskFaultIT {
     Path directory;
 
     @ParameterizedTest
-    @ValueSource(strings = {"ext4", "xfs"})
+    @ValueSource(strings = {"ext4", "ext4-fast_commit", "xfs"})
     @Timeout(600)
     void observeSegmentFileChangesAcrossAPowerLoss(String filesystem) throws Exception {
         DiskFaultDevice.requireAvailable();
