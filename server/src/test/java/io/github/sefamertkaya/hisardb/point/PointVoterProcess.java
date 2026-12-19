@@ -387,6 +387,11 @@ final class PointVoterProcess implements AutoCloseable {
         Files.writeString(control.resolve(senderFile(sender)), "");
     }
 
+    /** Refuses AppendEntries from every peer and keeps answering vote requests, until {@link #healInbound}. */
+    void blockAppends() throws IOException {
+        Files.writeString(control.resolve(BLOCK_APPENDS), "");
+    }
+
     void healInbound() throws IOException {
         Files.deleteIfExists(control.resolve("isolate"));
         try (var entries = Files.newDirectoryStream(control, "block-*")) {
@@ -550,6 +555,9 @@ final class PointVoterProcess implements AutoCloseable {
         throw new IOException("Child voter did not publish " + name + ". Console: " + console);
     }
 
+    /** Named like the sender blocks, so that {@link #healInbound} removes it; a peer id's hex never spells it. */
+    private static final String BLOCK_APPENDS = "block-appends";
+
     private static String senderFile(RaftPeerId id) {
         return "block-" + HEX.formatHex(id.toByteString().toByteArray());
     }
@@ -578,8 +586,17 @@ final class PointVoterProcess implements AutoCloseable {
             boolean purging = Boolean.parseBoolean(args[9]);
             boolean installing = Boolean.parseBoolean(args[10]);
             var publication = new PublicationGate(publisherCut, control);
-            java.util.function.BiPredicate<RaftPeerId, RaftPeerId> allowed = (sender, receiver) ->
-                    !Files.exists(control.resolve("isolate")) && !Files.exists(control.resolve(senderFile(sender)));
+            var allowed = new RatisPointNode.PeerMessageFilter() {
+                @Override
+                public boolean test(RaftPeerId sender, RaftPeerId receiver) {
+                    return !Files.exists(control.resolve("isolate")) && !Files.exists(control.resolve(senderFile(sender)));
+                }
+
+                @Override
+                public boolean allowAppend(RaftPeerId sender, RaftPeerId receiver) {
+                    return test(sender, receiver) && !Files.exists(control.resolve(BLOCK_APPENDS));
+                }
+            };
             java.util.function.Consumer<RaftProperties> extra = properties -> {
                 // The disk fault devices hold 256 to 1,024 MiB, less than the production R + H of 2 GiB. A test that
                 // studies the levels sets its own sizes below.
