@@ -1,6 +1,6 @@
 # Current state
 
-**December 18, 2026 · M1-09 done (ADR 0011 implemented); next: M1-20.** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 19, 2026 · M1-20 done; next: M1-21.** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -151,7 +151,13 @@
 - The CI job timeout is now 45 minutes; the suite takes about 30.
 - Limits: a missing pointer over an empty log still refuses; no rebuild test uses a peer of another group; no test drives the install path's term refusal.
 
-**Resume:** M1-20, Ready: decide how a restart after a log I/O fail stop learns what the device holds when a failed sync left pages marked clean. First action: read the M1-20 backlog entry and the startup sync paragraph of the point reference ("Witness ledger and torn store WAL tails"), then write a disk fault probe that fails a log sync (`failWrites`), restarts on the same kernel and shows what the voter reads back. M1-13 (Ready) is the other open M1 task. Material unknowns: the M1-17 exit hang; whether the second WAL block of `F` occurs (read from the RocksDB source, not observed); fill Puts on a cold runner came within 0.4 s of the 5 s timeout.
+**M1-20 done** (December 19, 2026; [research note](research/2026-12-19-failed-log-sync.md)):
+- A probe on the runner (Linux 7.0, ext4) showed that after a failed log sync the page cache keeps the new data while the device does not, and later syncs succeed. A voter restarted on the same kernel, as after a container restart, counted those entries as flushed: the new disk fault test failed 3 of 3.
+- The verified restart now rewrites each open Raft segment through the page cache and syncs it before M1-19's sync. The Raft properties refuse a tuning that weakens the log sync. ADR 0006 rule 2 amended.
+- Evidence at `8af872e`: the startup sync tests 5 of 5 (one where the voter's own sync fails, with an `O_DIRECT` check that the failure state existed), the full disk fault suite (66 tests), CI (409 tests) and local `mvn clean verify`.
+- An independent review found no blocker; its findings are fixed or tracked in M1-21. Limits: one kernel and ext4 only.
+
+**Resume:** M1-21, Ready (research): Ratis 3.2.1 truncates and renames log segments without a sync, and can close a segment over a failed sync that a checkpoint install covered. First action: trace `SegmentedRaftLogWorker.TruncateLog` and the load path in `SegmentedRaftLog`/`LogSegment` for what a reverted truncation or rename looks like after a power loss, and whether a voter can then vote or acknowledge with entries it lost. M1-13 (Ready) is the other open M1 task. Material unknowns: the M1-17 exit hang; whether the second WAL block of `F` occurs (read from the RocksDB source, not observed); fill Puts on a cold runner came within 0.4 s of the 5 s timeout.
 
 
 
