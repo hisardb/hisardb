@@ -269,6 +269,14 @@ final class RatisLogRecovery {
      * entries the previous process wrote but did not sync, for example while its sync was in progress. Ratis would
      * count them as flushed: the voter would acknowledge them, and the leader could commit them, while a power loss
      * could still drop them. A sync error fails the start.
+     *
+     * <p>A sync alone is not enough after a sync that failed (M1-20). Linux marks the pages of a failed writeback clean
+     * and keeps their content in the page cache, so a later sync on a new descriptor succeeds without writing them: a
+     * voter restarted on the same kernel would read entries the device never received and count them as flushed. Only
+     * an open segment can hold such pages: Ratis closes a segment only after a sync of it that succeeded. So each open
+     * segment is first rewritten through the page cache, which marks every page dirty again, and synced chunk by chunk
+     * in file order. What the device then holds is what the voter reads, and a power loss during the rewrite leaves a
+     * synced prefix of it.
      */
     static void syncRetained(Path raft, RaftGroup group) throws IOException {
         requireDirectory(raft);
@@ -279,6 +287,10 @@ final class RatisLogRecovery {
         try (var entries = Files.newDirectoryStream(current)) {
             for (Path file : entries) {
                 if (Files.isRegularFile(file, NOFOLLOW_LINKS)) {
+                    var matcher = SEGMENT.matcher(file.getFileName().toString());
+                    if (matcher.matches() && matcher.group(1) != null) {
+                        rewrite(file);
+                    }
                     force(file);
                 }
             }
@@ -286,6 +298,29 @@ final class RatisLogRecovery {
         force(current);
         force(groupDir);
         force(raft);
+    }
+
+    private static final int REWRITE_CHUNK = 1 << 20;
+
+    /** Writes every byte of {@code file} back where it is, through the page cache, and syncs after each chunk. */
+    private static void rewrite(Path file) throws IOException {
+        try (var channel = FileChannel.open(file, READ, java.nio.file.StandardOpenOption.WRITE)) {
+            var buffer = java.nio.ByteBuffer.allocate(REWRITE_CHUNK);
+            long size = channel.size();
+            for (long position = 0; position < size; position += buffer.limit()) {
+                buffer.clear().limit((int) Math.min(REWRITE_CHUNK, size - position));
+                while (buffer.hasRemaining()) {
+                    if (channel.read(buffer, position + buffer.position()) < 0) {
+                        throw new java.io.EOFException("Raft segment " + file.getFileName() + " shrank while rewritten");
+                    }
+                }
+                buffer.flip();
+                while (buffer.hasRemaining()) {
+                    channel.write(buffer, position + buffer.position());
+                }
+                channel.force(false);
+            }
+        }
     }
 
     private static void force(Path path) throws IOException {
