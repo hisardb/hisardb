@@ -17,7 +17,7 @@
   - Every other state a power loss can leave between these steps is one the voter durably held before, or one the restart's log check refuses.
 - **The install race** costs availability only.
 
-**Decision needed from the maintainer:** an amendment to [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md) that adds directory syncs to the patched Ratis server. See [Options](#options).
+**Decision (December 19, 2026):** the maintainer approved option A with `raft-meta.conf` added; M1-22 implemented it as an amendment to [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-directory-syncs-in-raft-storage-m1-22-accepted-maintainer-approval-december-19-2026), which records the evidence. See [Options](#options).
 
 ## Sources
 
@@ -128,4 +128,4 @@ Decision: record this as a limit; no change.
 
 - One kernel (7.0) and one runner type. ext4 with default options and with `fast_commit`; XFS with default options.
 - The cut model counts what reached the device mapper as durable. A device that ignores cache flushes is outside it.
-- The voter-level truncation test runs on ext4 only. No voter-level test of the vote hazard exists yet: it is the acceptance test for the fix.
+- The voter-level truncation test runs on ext4 only. M1-22 added the voter-level test of the vote hazard, `PointRaftMetadataDiskFaultIT`: it lost the vote 5 of 5 times without the patch. It needs the follower to refuse AppendEntries, because the new leader's first entry otherwise commits the journal within milliseconds of the vote.

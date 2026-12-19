@@ -1,6 +1,6 @@
 # hisardb-ratis-server
 
-Apache Ratis server `${ratis.version}` (3.2.1) with two classes replaced. Both are accepted in [ADR 0005](../docs/adr/0005-ratis-append-acknowledgement-patch.md), the second (M1-12) by its amendment.
+Apache Ratis server `${ratis.version}` (3.2.1) with five classes replaced. All are accepted in [ADR 0005](../docs/adr/0005-ratis-append-acknowledgement-patch.md): `RaftServerImpl` by the decision, `SegmentedRaftLog` (M1-12) and the three Raft storage classes (M1-22) by its amendments.
 
 ## What changes
 
@@ -10,13 +10,15 @@ Upstream replies with the index of the request's last entry, even when it skippe
 
 `org.apache.ratis.server.raftlog.segmented.SegmentedRaftLog` is the upstream 3.2.1 source with the change in [SegmentedRaftLog.patch](SegmentedRaftLog.patch). At a restart, `openImpl` starts the log worker with the cache's safe eviction index at the last index in a closed segment, instead of the lower of that index and the snapshot index. The segments closed on disk are complete, so their cache can be evicted and reloaded from the file. The snapshot index is left out because it may cover the open segment, which a roll closes in the cache before the worker renames its file (the window RATIS-923 closed). Upstream takes the lower index, so the replay after a restart could evict no segment above the last snapshot until the worker rolled a new segment, and a voter whose retained log exceeded its heap ran out of memory at every restart. The field comment of `safeCacheEvictIndex` (RATIS-923) describes the maximum of the two; upstream `master` still takes the minimum ([research](../docs/research/2026-12-10-checkpoint-image-limit.md#results), `PointRestartHeapIT`). Reported upstream as [RATIS-2879](https://issues.apache.org/jira/browse/RATIS-2879).
 
-Every other class and resource is the unmodified content of the upstream `ratis-server-3.2.1.jar`: the build unpacks it without the `RaftServerImpl` and `SegmentedRaftLog` classes and compiles the patched sources in their place. The server module excludes `org.apache.ratis:ratis-server` and bans it with the enforcer, so the unpatched class cannot reach the classpath through `ratis-grpc` or `ratis-metrics-default`.
+`org.apache.ratis.server.storage.RaftStorageMetadataFileImpl`, `org.apache.ratis.server.storage.RaftStorageImpl` and `org.apache.ratis.server.raftlog.segmented.SegmentedRaftLogWorker` are the upstream 3.2.1 sources with the changes in [RaftStorageMetadataFileImpl.patch](RaftStorageMetadataFileImpl.patch), [RaftStorageImpl.patch](RaftStorageImpl.patch) and [SegmentedRaftLogWorker.patch](SegmentedRaftLogWorker.patch). Upstream never syncs a directory, so a rename or creation in Raft storage is durable only once a later journal commit happens to carry it. The patched classes sync the directory after the rename of `raft-meta` (term and vote, before Ratis replies to a vote or acts on a new term) and of `raft-meta.conf`, after `StartLogSegment` creates a segment, after `FinalizeLogSegment` renames or deletes one, and after `TruncateLog` deletes and renames segments. They also force the open segment after its padding is truncated at a roll, and the file `TruncateLog` truncates. Without the `raft-meta` sync a power loss brought back the old term and vote on ext4, ext4 with fast commits and XFS, so a voter could vote twice in a term ([M1-21 note](../docs/research/2026-12-19-raft-log-metadata-syncs.md), `PointRaftMetadataDiskFaultIT`, `RaftStorageSyncDiskFaultIT`). A failed `TruncateLog` is reported as a log failure instead of being ignored, and a failed `raft-meta` write halts the process with HisarDB's fail-stop status 70 ([ADR 0007](../docs/adr/0007-local-storage-io-errors-fail-stop.md)). Purge deletions stay unsynced. The directory sync opens the directory as a `FileChannel`, which works on Linux and macOS; on Windows, which HisarDB does not target, the open is expected to fail, and every vote would then stop the process. Not yet reported upstream: [issue draft](../docs/research/2026-12-19-ratis-directory-sync-jira-draft.md).
+
+Every other class and resource is the unmodified content of the upstream `ratis-server-3.2.1.jar`: the build unpacks it without the replaced classes, inner classes included, and compiles the patched sources in their place. The server module excludes `org.apache.ratis:ratis-server` and bans it with the enforcer, so the unpatched class cannot reach the classpath through `ratis-grpc` or `ratis-metrics-default`.
 
 ## Maintenance
 
-* The patches are tied to `ratis.version`. Changing that version requires new patched sources from the new tag and a rerun of `RatisAppendAcknowledgementTest` and `PointRestartHeapIT`, which fail on the unpatched classes.
+* The patches are tied to `ratis.version`. Changing that version requires new patched sources from the new tag and a rerun of `RatisAppendAcknowledgementTest`, `PointRestartHeapIT`, `PointRaftMetadataDiskFaultIT` and `RaftStorageSyncDiskFaultIT`, which fail on the unpatched classes (the last two need the Linux disk fault workflow).
 * The runtime dependencies listed in [pom.xml](pom.xml), `ratis.thirdparty.version` and `ratis.slf4j.version` repeat the upstream `ratis-server` POM of the same version and must follow it.
-* To check that the source is the upstream file plus the patch:
+* To check that each source is the upstream file plus its patch:
 
 ```
 curl -sfL -o /tmp/RaftServerImpl.java \
@@ -27,8 +29,15 @@ curl -sfL -o /tmp/SegmentedRaftLog.java \
   https://raw.githubusercontent.com/apache/ratis/ratis-3.2.1/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java
 patch -o /tmp/SegmentedRaftLog.patched /tmp/SegmentedRaftLog.java ratis-patch/SegmentedRaftLog.patch
 diff /tmp/SegmentedRaftLog.patched ratis-patch/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java
+for c in raftlog/segmented/SegmentedRaftLogWorker storage/RaftStorageImpl storage/RaftStorageMetadataFileImpl; do
+  n=$(basename $c)
+  curl -sfL -o /tmp/$n.java \
+    https://raw.githubusercontent.com/apache/ratis/ratis-3.2.1/ratis-server/src/main/java/org/apache/ratis/server/$c.java
+  patch -o /tmp/$n.patched /tmp/$n.java ratis-patch/$n.patch
+  diff /tmp/$n.patched ratis-patch/src/main/java/org/apache/ratis/server/$c.java
+done
 ```
 
-* Remove each patch once an upstream release fixes its defect and HisarDB moves to it: `RaftServerImpl` with RATIS-2877 and RATIS-2878, `SegmentedRaftLog` with RATIS-2879.
+* Remove each patch once an upstream release fixes its defect and HisarDB moves to it: `RaftServerImpl` with RATIS-2877 and RATIS-2878, `SegmentedRaftLog` with RATIS-2879, and the three Raft storage classes with the directory sync issue once it is filed and fixed.
 
 The source is under the Apache License 2.0, like the rest of Ratis; the unpacked jar keeps its `META-INF/LICENSE` and `META-INF/NOTICE`.

@@ -1,6 +1,6 @@
 # Current state
 
-**December 19, 2026 · M1-21 done (research); M1-22 waits for the maintainer's decision.** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 19, 2026 · M1-22 done; M1-23 waits for the maintainer's decision.** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -162,7 +162,23 @@
 - Log truncation and segment files showed no hazard on those filesystems: the next new segment's sync, which precedes any later acknowledgement, made the earlier steps durable, and a real follower truncation survived a power cut 5 of 5. That rests on journal order, not POSIX.
 - The install race from the M1-20 review costs availability only.
 
-**Resume:** M1-22, Waiting for the maintainer to choose between option A (directory syncs for `raft-meta` and the segment steps) and B (`raft-meta` only) in the M1-21 note, which amends ADR 0005. First action after approval: copy `RaftStorageMetadataFileImpl` (and for A `SegmentedRaftLogWorker`) from the 3.2.1 tag into `ratis-patch`, add the directory syncs, and write the voter-level vote test that must fail without the patch. M1-13 (Ready) is the independent M1 task meanwhile.
+**M1-22 done** (December 19, 2026; [ADR 0005 amendment](adr/0005-ratis-append-acknowledgement-patch.md#amendment-directory-syncs-in-raft-storage-m1-22-accepted-maintainer-approval-december-19-2026)):
+- The patched Ratis server now has five classes: `RaftStorageMetadataFileImpl`, `RaftStorageImpl` and `SegmentedRaftLogWorker` sync the directory after the `raft-meta` and `raft-meta.conf` renames and after segment creation, roll and truncation. They also force the files a roll or truncation shortens.
+- Measured with a power cut (Linux runner, ext4, ext4 with fast commits, XFS):
+  - A follower that granted a vote lost it 5 of 5 times without the patch and kept it 5 of 5 times with it (`PointRaftMetadataDiskFaultIT`; the follower refuses AppendEntries, otherwise the new leader's first entry commits the journal).
+  - The storage-level test lost the written file in 30 of 30 cases without the patch and kept it in 30 of 30 with it.
+- From the independent review: a failed `TruncateLog` is now reported instead of ignored, and a failed `raft-meta` write halts with status 70. `persist` is serialized, because in 3.2.1 the election thread persists under the wrong lock.
+- Evidence at `cd87f73`: CI (409 tests), local `mvn clean verify` and the full disk fault suite.
+  - The suite passed except `PointImageSpaceDiskFaultIT`, which also fails on `main` without M1-22 (2 of 5); that is M1-24.
+  - An upstream [issue draft](research/2026-12-19-ratis-directory-sync-jira-draft.md) waits for the maintainer to file it.
+- Found: Ratis 3.2.1 runs `initElection` under a lock other than the server's (RATIS-2761, fixed upstream after every release). By the source, a server could grant a vote and vote for itself in the same term. Backporting it is M1-23, which needs an ADR 0005 amendment.
+
+**Resume:** M1-23 is Waiting for the maintainer to approve backporting RATIS-2761 (patch `LeaderElection` to lock the server for `initElection` and the outcome checks). First action after approval:
+1. Copy `LeaderElection.java` from the 3.2.1 tag into `ratis-patch`.
+2. Apply the [upstream change](https://github.com/apache/ratis/commit/99e135afba).
+3. Write a test that fails on the 3.2.1 class.
+
+Meanwhile, M1-24 (Ready, stabilize the space test) and M1-13 (Ready) are independent.
 
 
 
