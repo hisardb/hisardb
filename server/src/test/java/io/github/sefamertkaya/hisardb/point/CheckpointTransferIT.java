@@ -74,7 +74,11 @@ class CheckpointTransferIT {
             // The boundary and a newer request. ADR 0011 decision 8: above what the voter applied, the request is
             // refused; at or below it, the voter captures a newer base and tells the requester to retry.
             CheckpointFetcher.fetch(target, identity, member, index, stage(), LIMIT, DEADLINE);
+            // One more Put, so that what the voter applied is above the published base; otherwise that base already
+            // satisfies a request at the applied index and nothing is captured.
+            write(cluster, leader, 21, 1);
             long applied = cluster.nodes().get(leader).logProgress().applied();
+            assertTrue(applied > index, "the voter applied past the published base");
             refused("FAILED_PRECONDITION", target, identity, member, applied + 1_000);
             refused("being captured", target, identity, member, applied);
             CheckpointStage.Staged newer = null;

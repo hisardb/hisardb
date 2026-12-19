@@ -98,7 +98,9 @@ final class DiskFaultDevice implements AutoCloseable {
                 }
                 // O_DIRECT reads whole blocks: round up, then compare only the file's bytes.
                 direct.clear().limit(Math.min(direct.capacity(), (length + block - 1) / block * block));
-                while (direct.hasRemaining() && viaDevice.read(direct, position + direct.position()) > 0) {
+                // A short read ends at the end of the file, at a position O_DIRECT cannot read from again.
+                while (direct.hasRemaining() && direct.position() % block == 0
+                        && viaDevice.read(direct, position + direct.position()) > 0) {
                     // Read up to the end of the file.
                 }
                 for (int i = 0; i < length; i++) {
