@@ -1,6 +1,6 @@
 # Current state
 
-**December 19, 2026 · M1-20 done; next: M1-21.** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 19, 2026 · M1-21 done (research); M1-22 waits for the maintainer's decision.** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -157,7 +157,12 @@
 - Evidence at `8af872e`: the startup sync tests 5 of 5 (one where the voter's own sync fails, with an `O_DIRECT` check that the failure state existed), the full disk fault suite (66 tests), CI (409 tests) and local `mvn clean verify`.
 - An independent review found no blocker; its findings are fixed or tracked in M1-21. Limits: one kernel and ext4 only.
 
-**Resume:** M1-21, Ready (research): Ratis 3.2.1 truncates and renames log segments without a sync, and can close a segment over a failed sync that a checkpoint install covered. First action: trace `SegmentedRaftLogWorker.TruncateLog` and the load path in `SegmentedRaftLog`/`LogSegment` for what a reverted truncation or rename looks like after a power loss, and whether a voter can then vote or acknowledge with entries it lost. M1-13 (Ready) is the other open M1 task. Material unknowns: the M1-17 exit hang; whether the second WAL block of `F` occurs (read from the RocksDB source, not observed); fill Puts on a cold runner came within 0.4 s of the 5 s timeout.
+**M1-21 done** (December 19, 2026; [research note](research/2026-12-19-raft-log-metadata-syncs.md)):
+- Ratis 3.2.1 writes the term and vote (`raft-meta`) by syncing a temporary file and renaming it, with no directory sync, and replies to a vote request right after. On ext4, ext4 with fast commits and XFS, a power cut then brought back the old term and vote in 15 of 15 runs: a voter can vote twice in a term. Ratis `master` is the same.
+- Log truncation and segment files showed no hazard on those filesystems: the next new segment's sync, which precedes any later acknowledgement, made the earlier steps durable, and a real follower truncation survived a power cut 5 of 5. That rests on journal order, not POSIX.
+- The install race from the M1-20 review costs availability only.
+
+**Resume:** M1-22, Waiting for the maintainer to choose between option A (directory syncs for `raft-meta` and the segment steps) and B (`raft-meta` only) in the M1-21 note, which amends ADR 0005. First action after approval: copy `RaftStorageMetadataFileImpl` (and for A `SegmentedRaftLogWorker`) from the 3.2.1 tag into `ratis-patch`, add the directory syncs, and write the voter-level vote test that must fail without the patch. M1-13 (Ready) is the independent M1 task meanwhile.
 
 
 
