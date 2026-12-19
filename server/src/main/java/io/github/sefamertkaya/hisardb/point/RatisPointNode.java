@@ -1429,6 +1429,14 @@ final class RatisPointNode implements AutoCloseable {
         }
     }
 
+    /**
+     * A test filter of inbound peer messages that can also refuse AppendEntries alone, so that a voter still answers
+     * vote requests while it receives no log entries. A plain {@link BiPredicate} applies to every peer message.
+     */
+    interface PeerMessageFilter extends BiPredicate<RaftPeerId, RaftPeerId> {
+        boolean allowAppend(RaftPeerId sender, RaftPeerId receiver);
+    }
+
     private static final class PeerProtocolOnly implements ServerInterceptor {
         private static final Set<String> METHODS = Set.of(
                 RaftServerProtocolServiceGrpc.getRequestVoteMethod().getFullMethodName(),
@@ -1474,7 +1482,7 @@ final class RatisPointNode implements AutoCloseable {
                     String sender = senderOf(message);
                     if (sender.isEmpty()) {
                         reject(Status.INVALID_ARGUMENT.withDescription("Missing Raft sender"));
-                    } else if (!allowPeerMessage.test(RaftPeerId.valueOf(sender), localId)) {
+                    } else if (!allowed(message, RaftPeerId.valueOf(sender))) {
                         reject(Status.UNAVAILABLE.withDescription("Raft peer path is unavailable"));
                     } else {
                         super.onMessage(message);
@@ -1493,6 +1501,13 @@ final class RatisPointNode implements AutoCloseable {
                     call.close(status, new Metadata());
                 }
             };
+        }
+
+        private boolean allowed(Object message, RaftPeerId sender) {
+            if (message instanceof AppendEntriesRequestProto && allowPeerMessage instanceof PeerMessageFilter filter) {
+                return filter.allowAppend(sender, localId);
+            }
+            return allowPeerMessage.test(sender, localId);
         }
 
         private static String senderOf(Object message) {

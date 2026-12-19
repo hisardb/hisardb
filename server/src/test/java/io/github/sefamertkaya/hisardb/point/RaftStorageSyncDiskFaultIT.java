@@ -21,7 +21,7 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * M1-22: the term and vote, and the configuration file, that Ratis writes survive a power loss right after the write.
@@ -29,7 +29,8 @@ import org.junit.jupiter.params.provider.ValueSource;
  * on the new term and vote right after (it replies to the vote request, or follows the new leader). Upstream never
  * syncs the directory, so a power loss before the next journal commit brings back the old files (M1-21); the patched
  * server syncs it. This drives the patched classes themselves through Ratis's storage API, on a device whose writeback
- * is held, so that only a sync makes anything durable, and then cuts power.
+ * is held, so that only a sync makes anything durable, and then cuts power. Each file gets its own cut: a later write
+ * whose sync commits the journal would carry an earlier rename with it.
  *
  * <p>A voter-level test cannot place the cut in that window: right after an election the new leader's first entry
  * is a configuration, and its write commits the journal, which carries the earlier rename with it.
@@ -39,9 +40,10 @@ class RaftStorageSyncDiskFaultIT {
     Path directory;
 
     @ParameterizedTest
-    @ValueSource(strings = {"ext4", "ext4-fast_commit", "xfs"})
+    @CsvSource({"ext4, raft-meta", "ext4, raft-meta.conf", "ext4-fast_commit, raft-meta",
+            "ext4-fast_commit, raft-meta.conf", "xfs, raft-meta", "xfs, raft-meta.conf"})
     @Timeout(300)
-    void theTermVoteAndConfigurationSurviveAPowerLossRightAfterTheWrite(String filesystem) throws Exception {
+    void aRaftStorageFileSurvivesAPowerLossRightAfterItsWrite(String filesystem, String file) throws Exception {
         DiskFaultDevice.requireAvailable();
         Assumptions.assumeTrue(DiskFaultDevice.canMake(filesystem), "mkfs." + filesystem + " is not installed");
         Path mount = Files.createDirectory(directory.resolve("disk"));
@@ -61,11 +63,14 @@ class RaftStorageSyncDiskFaultIT {
                             .setId(ByteString.copyFromUtf8("point-1")).setAddress("127.0.0.1:1")))
                     .build();
             try (var hold = device.holdWriteback()) {
-                storage.getMetadataFile().persist(RaftStorageMetadata.valueOf(7, RaftPeerId.valueOf("point-1")));
-                ((RaftStorageImpl) storage).writeRaftConfiguration(configuration);
+                if (file.equals("raft-meta")) {
+                    storage.getMetadataFile().persist(RaftStorageMetadata.valueOf(7, RaftPeerId.valueOf("point-1")));
+                } else {
+                    ((RaftStorageImpl) storage).writeRaftConfiguration(configuration);
+                }
                 storage.close();
                 var cut = device.cut();
-                System.out.printf("M1-22 %s | cut right after the writes: %d sectors dropped%n", filesystem,
+                System.out.printf("M1-22 %s | cut right after writing %s: %d sectors dropped%n", filesystem, file,
                         cut.droppedSectors());
             }
             var meta = metadata(current.resolve("raft-meta"));
@@ -75,10 +80,13 @@ class RaftStorageSyncDiskFaultIT {
             System.out.println("M1-22 " + filesystem + " | raft-meta.conf after the cut | "
                     + (confAfter == null ? "absent" : "term " + confAfter.getTerm() + " index " + confAfter.getIndex()));
 
-            assertEquals("7", meta.getProperty("term"), "the term written before the cut survives it");
-            assertEquals("point-1", meta.getProperty("votedFor"), "the vote written before the cut survives it");
-            assertTrue(confAfter != null && confAfter.equals(configuration),
-                    "the configuration written before the cut survives it");
+            if (file.equals("raft-meta")) {
+                assertEquals("7", meta.getProperty("term"), "the term written before the cut survives it");
+                assertEquals("point-1", meta.getProperty("votedFor"), "the vote written before the cut survives it");
+            } else {
+                assertTrue(confAfter != null && confAfter.equals(configuration),
+                        "the configuration written before the cut survives it");
+            }
         }
     }
 
