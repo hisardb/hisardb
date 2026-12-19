@@ -19,7 +19,8 @@
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java at tag
  * ratis-3.2.1): StartLogSegment, FinalizeLogSegment and TruncateLog sync the files they truncate and the directory
- * after they create, rename or delete a segment file.
+ * after they create, rename or delete a segment file, and a failed StartLogSegment or TruncateLog reports the log
+ * failure instead of being ignored.
  * The complete change is ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.raftlog.segmented;
@@ -325,7 +326,10 @@ class SegmentedRaftLogWorker {
               }
             }
           } catch (IOException e) {
-            if (task.getEndIndex() < lastWrittenIndex) {
+            // HisarDB patch (M1-22): a truncation ends below lastWrittenIndex until it lowers it, so upstream ignored any
+            // failure of its truncate, delete, rename or sync as if an installed snapshot covered it. The files are then
+            // in an unknown state; the failure is reported like any other log failure.
+            if (!(task instanceof TruncateLog) && task.getEndIndex() < lastWrittenIndex) {
               LOG.info("Ignore IOException when handling task " + task
                   + " which is smaller than the lastWrittenIndex."
                   + " There should be a snapshot installed.", e);
@@ -607,8 +611,9 @@ class SegmentedRaftLogWorker {
         final File dstFile = getFile(LogSegmentStartEnd.valueOf(startIndex, endIndex));
         Preconditions.assertTrue(!dstFile.exists());
 
-        // HisarDB patch (M1-22): closing the stream truncated the preallocated padding without a sync. A closed segment
-        // must have exactly its entries, so the truncation is synced before the rename.
+        // HisarDB patch (M1-22): closing the stream truncated the preallocated padding without a sync, so the truncation
+        // is synced before the rename. (A failed truncation at close is only logged upstream; the restart's log check
+        // then refuses the padded closed segment.)
         force(openFile);
         FileUtils.move(openFile, dstFile);
         LOG.info("{}: Rolled log segment from {} to {}", name, openFile, dstFile);
@@ -674,6 +679,16 @@ class SegmentedRaftLogWorker {
     @Override
     long getEndIndex() {
       return newStartIndex;
+    }
+
+    // HisarDB patch (M1-22): the new segment, or its directory entry, may not be durable; report it at once rather than
+    // at the next write.
+    @Override
+    void failed(IOException e) {
+      if (stateMachine != null) {
+        stateMachine.event().notifyLogFailed(e, null);
+      }
+      super.failed(e);
     }
   }
 
@@ -755,6 +770,15 @@ class SegmentedRaftLogWorker {
         return segments.getToDelete()[segments.getToDelete().length - 1].getEndIndex();
       }
       return RaftLog.INVALID_LOG_INDEX;
+    }
+
+    // HisarDB patch (M1-22): a failed truncation leaves the segment files in an unknown state.
+    @Override
+    void failed(IOException e) {
+      if (stateMachine != null) {
+        stateMachine.event().notifyLogFailed(e, null);
+      }
+      super.failed(e);
     }
 
     @Override

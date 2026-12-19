@@ -1,19 +1,48 @@
 --- a/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageMetadataFileImpl.java
 +++ b/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageMetadataFileImpl.java
-@@ -15,6 +15,12 @@
+@@ -15,6 +15,13 @@
   *  See the License for the specific language governing permissions and
   *  limitations under the License.
   */
 +/*
 + * Modified by the HisarDB project from Apache Ratis 3.2.1
 + * (ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageMetadataFileImpl.java at tag ratis-3.2.1):
-+ * atomicWrite syncs the directory after the rename, so the term and vote are durable before Ratis acts on them.
++ * atomicWrite syncs the directory after the rename, so the term and vote are durable before Ratis acts on them, and a
++ * failed write of the term and vote stops the process. persist is serialized.
 + * The complete change is ratis-patch/RaftStorageMetadataFileImpl.patch; see ratis-patch/README.md.
 + */
  package org.apache.ratis.server.storage;
  
  import org.apache.ratis.protocol.RaftPeerId;
-@@ -81,9 +87,23 @@
+@@ -55,10 +62,24 @@
+     return ConcurrentUtils.updateAndGet(metadata, value -> value != null? value: load(file));
+   }
+ 
++  // HisarDB patch (M1-22): synchronized. In 3.2.1 the election thread persists the candidate's term and vote while
++  // holding a lock other than the server's (RATIS-2761), so a vote request can persist at the same time. Both writers
++  // then used the same temporary file: one rename failed, and the file could hold the other's bytes.
+   @Override
+-  public void persist(RaftStorageMetadata newMetadata) throws IOException {
+-    ConcurrentUtils.updateAndGet(metadata,
+-        old -> Objects.equals(old, newMetadata)? old: atomicWrite(newMetadata, file));
++  public synchronized void persist(RaftStorageMetadata newMetadata) throws IOException {
++    try {
++      ConcurrentUtils.updateAndGet(metadata,
++          old -> Objects.equals(old, newMetadata)? old: atomicWrite(newMetadata, file));
++    } catch (IOException e) {
++      // HisarDB patch (M1-22): Ratis changes the term and vote in memory before it persists them, and persists again only
++      // when they change, so after a failed write it would go on acting on a term and vote the disk may not hold.
++      // HisarDB stops the process on a local storage I/O error (ADR 0007), with the status and line of its FailStop.
++      System.err.println("HisarDB fail stop: the Raft term and vote could not be persisted to " + file);
++      e.printStackTrace(System.err);
++      System.err.flush();
++      Runtime.getRuntime().halt(70);
++      throw e;
++    }
+   }
+ 
+   @Override
+@@ -81,9 +102,23 @@
          new OutputStreamWriter(new AtomicFileOutputStream(file), StandardCharsets.UTF_8))) {
        properties.store(out, "");
      }

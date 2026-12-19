@@ -32,8 +32,8 @@ import org.junit.jupiter.params.provider.CsvSource;
  * is held, so that only a sync makes anything durable, and then cuts power. Each file gets its own cut: a later write
  * whose sync commits the journal would carry an earlier rename with it.
  *
- * <p>A voter-level test cannot place the cut in that window: right after an election the new leader's first entry
- * is a configuration, and its write commits the journal, which carries the earlier rename with it.
+ * <p>{@link PointRaftMetadataDiskFaultIT} covers the vote on a running voter; this test covers both files on three
+ * filesystems, and {@code raft-meta.conf}, which no voter-level test writes in that window.
  */
 class RaftStorageSyncDiskFaultIT {
     @TempDir
