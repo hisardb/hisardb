@@ -149,12 +149,18 @@ final class DiskFaultCluster implements AutoCloseable {
      * onto the device mounted in its place, a sync, and a restart through the verified path.
      */
     PointVoterProcess moveRaftOntoDevice(int slot) throws Exception {
+        return moveRaftOntoDevice(slot, "ext4");
+    }
+
+    /** Like {@link #moveRaftOntoDevice(int)}, on a device with {@code filesystem} ({@link DiskFaultDevice#create}). */
+    PointVoterProcess moveRaftOntoDevice(int slot, String filesystem) throws Exception {
         voter(slot).stopGracefully();
         Path raft = voterPath(slot).resolve("raft");
         Path before = voterPath(slot).resolve("raft-before-disk");
         Files.move(raft, before);
         Files.createDirectory(raft);
-        var device = DiskFaultDevice.create(directory.resolve("raft-" + slot + ".img"), raft, 256);
+        var device = DiskFaultDevice.create(directory.resolve("raft-" + slot + ".img"), raft,
+                filesystem.equals("xfs") ? 512 : 256, filesystem);
         devices.put(slot, device);
         copyTree(before, raft);
         device.sync();

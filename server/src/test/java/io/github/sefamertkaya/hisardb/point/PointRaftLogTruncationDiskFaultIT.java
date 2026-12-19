@@ -19,9 +19,10 @@ import org.apache.ratis.server.raftlog.segmented.LogSegment;
 import org.apache.ratis.server.raftlog.segmented.LogSegmentPath;
 import org.apache.ratis.server.storage.RaftStorageDirectory;
 import org.apache.ratis.util.SizeInBytes;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * M1-21: a follower truncates a conflicting suffix of its Raft log and appends the leader's entries, then loses power.
@@ -34,17 +35,23 @@ import org.junit.jupiter.api.io.TempDir;
  * which commits other entries at those indexes. The victim restarts on a device that writes nothing back on its own,
  * truncates, appends and reports the new entries flushed, and its device loses power at once. Its log must then hold
  * the new leader's entries, and none of the old ones, and the victim must restart and converge.
+ *
+ * <p>On ext4 the journal commits metadata changes in order, so the sync of the next new segment also makes the
+ * truncation durable. Without a journal nothing orders them: only the directory and file syncs of the patched log
+ * worker (M1-22) keep the truncation.
  */
 class PointRaftLogTruncationDiskFaultIT {
     private static final SizeInBytes MAX_ENTRY = SizeInBytes.valueOf("4MB");
     private static final Pattern LAST = Pattern.compile("term=(\\d+) .*last=\\(t:(\\d+), i:(-?\\d+)\\) flushed=(-?\\d+)");
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(strings = {"ext4", "ext4-nojournal"})
     @Timeout(600)
-    void aFollowerThatTruncatedItsLogKeepsTheTruncationAcrossAPowerLoss(@TempDir Path directory) throws Exception {
+    void aFollowerThatTruncatedItsLogKeepsTheTruncationAcrossAPowerLoss(String filesystem, @TempDir Path directory)
+            throws Exception {
         try (var cluster = DiskFaultCluster.start(directory, Set.of(), slot -> PointVoterProcess.Options.NONE)) {
             int victim = (cluster.awaitLeader(-1) + 1) % cluster.size();
-            cluster.moveRaftOntoDevice(victim);
+            cluster.moveRaftOntoDevice(victim, filesystem);
             cluster.lead(victim);
             cluster.write(victim, 5);
             cluster.awaitCaughtUp(-1);

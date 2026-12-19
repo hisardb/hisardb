@@ -54,8 +54,9 @@ final class DiskFaultDevice implements AutoCloseable {
     }
 
     /**
-     * Whether this host can make the filesystem: ext4 (and {@code ext4-fast_commit}, ext4 with fast commits) always,
-     * xfs only if xfsprogs is installed (M1-21).
+     * Whether this host can make the filesystem: ext4 always, also as {@code ext4-fast_commit} (with fast commits,
+     * M1-21) and {@code ext4-nojournal} (without a journal, so nothing orders metadata changes, M1-22); xfs only if
+     * xfsprogs is installed (M1-21).
      */
     static boolean canMake(String filesystem) throws IOException, InterruptedException {
         String tool = "mkfs." + filesystem;
@@ -69,7 +70,7 @@ final class DiskFaultDevice implements AutoCloseable {
      */
     static DiskFaultDevice create(Path image, Path mountPoint, int megabytes, String filesystem)
             throws IOException, InterruptedException {
-        if (!List.of("ext4", "ext4-fast_commit", "xfs").contains(filesystem)) {
+        if (!List.of("ext4", "ext4-fast_commit", "ext4-nojournal", "xfs").contains(filesystem)) {
             throw new IllegalArgumentException("Unsupported filesystem " + filesystem);
         }
         run(List.of("truncate", "-s", megabytes + "M", image.toString()));
@@ -82,6 +83,8 @@ final class DiskFaultDevice implements AutoCloseable {
                 sudo("mkfs.ext4", "-q", "-F", device.path());
             } else if (filesystem.equals("ext4-fast_commit")) {
                 sudo("mkfs.ext4", "-q", "-F", "-O", "fast_commit", device.path());
+            } else if (filesystem.equals("ext4-nojournal")) {
+                sudo("mkfs.ext4", "-q", "-F", "-O", "^has_journal", device.path());
             } else {
                 sudo("mkfs.xfs", "-q", "-f", device.path());
             }
@@ -221,7 +224,7 @@ final class DiskFaultDevice implements AutoCloseable {
         try {
             sudo("sysctl", "-q", "-w", "vm.dirty_writeback_centisecs=0");
             sudo("sysctl", "-q", "-w", "vm.dirty_expire_centisecs=360000");
-            if (filesystem.startsWith("ext4")) {
+            if (filesystem.equals("ext4") || filesystem.equals("ext4-fast_commit")) {
                 sudo("mount", "-o", "remount,commit=3600", mountPoint.toString());
             }
         } catch (IOException | InterruptedException | RuntimeException failure) {
