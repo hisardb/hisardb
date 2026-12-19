@@ -23,11 +23,13 @@ final class DiskFaultDevice implements AutoCloseable {
     private final String loop;
     private final long sectors;
     private final Path mountPoint;
+    private final String filesystem;
     private final List<Path[]> binds = new ArrayList<>();
     private boolean mounted;
 
-    private DiskFaultDevice(String name, String loop, long sectors, Path mountPoint) {
+    private DiskFaultDevice(String name, String loop, long sectors, Path mountPoint, String filesystem) {
         this.name = name;
+        this.filesystem = filesystem;
         this.loop = loop;
         this.sectors = sectors;
         this.mountPoint = mountPoint;
@@ -48,13 +50,36 @@ final class DiskFaultDevice implements AutoCloseable {
      * on it and mounts it, empty and owned by this user, at {@code mountPoint}, which must be an empty directory.
      */
     static DiskFaultDevice create(Path image, Path mountPoint, int megabytes) throws IOException, InterruptedException {
+        return create(image, mountPoint, megabytes, "ext4");
+    }
+
+    /** Whether this host can make the filesystem: ext4 always, xfs only if xfsprogs is installed (M1-21). */
+    static boolean canMake(String filesystem) throws IOException, InterruptedException {
+        String tool = "mkfs." + filesystem;
+        return filesystem.equals("ext4") || run(List.of("sh", "-c", "if test -x /usr/sbin/" + tool + " || test -x /sbin/"
+                + tool + " || command -v " + tool + " >/dev/null; then echo found; fi"), true).contains("found");
+    }
+
+    /**
+     * Like {@link #create(Path, Path, int)} with {@code ext4} or {@code xfs} (M1-21). Only ext4 supports
+     * {@link #repair()} and {@link #remountReadOnly()}.
+     */
+    static DiskFaultDevice create(Path image, Path mountPoint, int megabytes, String filesystem)
+            throws IOException, InterruptedException {
+        if (!filesystem.equals("ext4") && !filesystem.equals("xfs")) {
+            throw new IllegalArgumentException("Unsupported filesystem " + filesystem);
+        }
         run(List.of("truncate", "-s", megabytes + "M", image.toString()));
         String loop = sudo("losetup", "-f", "--show", image.toString()).strip();
         long sectors = Long.parseLong(sudo("blockdev", "--getsz", loop).strip());
-        var device = new DiskFaultDevice("hisardb-" + UUID.randomUUID(), loop, sectors, mountPoint);
+        var device = new DiskFaultDevice("hisardb-" + UUID.randomUUID(), loop, sectors, mountPoint, filesystem);
         try {
             sudo("dmsetup", "create", device.name, "--table", device.table(""));
-            sudo("mkfs.ext4", "-q", "-F", device.path());
+            if (filesystem.equals("ext4")) {
+                sudo("mkfs.ext4", "-q", "-F", device.path());
+            } else {
+                sudo("mkfs.xfs", "-q", "-f", device.path());
+            }
             device.mount();
         } catch (IOException | InterruptedException | RuntimeException failure) {
             device.closeAfter(failure);
@@ -191,7 +216,9 @@ final class DiskFaultDevice implements AutoCloseable {
         try {
             sudo("sysctl", "-q", "-w", "vm.dirty_writeback_centisecs=0");
             sudo("sysctl", "-q", "-w", "vm.dirty_expire_centisecs=360000");
-            sudo("mount", "-o", "remount,commit=3600", mountPoint.toString());
+            if (filesystem.equals("ext4")) {
+                sudo("mount", "-o", "remount,commit=3600", mountPoint.toString());
+            }
         } catch (IOException | InterruptedException | RuntimeException failure) {
             try {
                 restore.close();
