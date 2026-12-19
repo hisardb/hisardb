@@ -113,7 +113,9 @@ class PointRaftLogTruncationDiskFaultIT {
                 assertTrue(truncated.terms().containsKey(index),
                         "entry " + index + ", which the victim reported flushed, survives the cut");
             }
-            cluster.recoverAndConverge(victim);
+            cluster.recover(victim);
+            cluster.writeAvoiding(-1, 5);
+            cluster.awaitCaughtUp(-1);
         }
     }
 

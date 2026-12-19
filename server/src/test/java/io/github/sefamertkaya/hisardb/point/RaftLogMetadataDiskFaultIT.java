@@ -111,6 +111,63 @@ class RaftLogMetadataDiskFaultIT {
                 cut(device, filesystem, "deleted open segment: delete, then the same name created and synced");
             }
             report(filesystem, "same name recreated", h);
+
+            // RaftStorageMetadataFileImpl.persist (term and vote) through AtomicFileOutputStream: write a temporary
+            // file, sync it at close, rename it over the old file; the directory is never synced. Ratis replies to a
+            // vote request right after it.
+            Path meta = mount.resolve("raft-meta");
+            write(meta, 4 * KIB, (byte) 'O', true);
+            device.sync();
+            try (var hold = device.holdWriteback()) {
+                replace(meta, (byte) 'V', false);
+                cut(device, filesystem, "vote: temporary file synced, renamed over the old one");
+            }
+            report(filesystem, "vote persisted without a directory sync", meta);
+            report(filesystem, "vote's temporary file", mount.resolve("raft-meta.tmp"));
+
+            // The same, then an append into preallocated space of another file, synced with fdatasync, as the next
+            // WriteLog does: whether that sync commits the rename.
+            Path segment = mount.resolve("segment");
+            write(segment, 1024 * KIB, (byte) 0, true);
+            device.sync();
+            try (var hold = device.holdWriteback()) {
+                replace(meta, (byte) 'W', false);
+                try (var channel = FileChannel.open(segment, StandardOpenOption.WRITE)) {
+                    byte[] entry = new byte[4 * KIB];
+                    Arrays.fill(entry, (byte) 'S');
+                    channel.write(ByteBuffer.wrap(entry), 0);
+                    channel.force(false);
+                }
+                cut(device, filesystem, "vote, then a log append into preallocated space synced");
+            }
+            report(filesystem, "vote followed by a preallocated append", meta);
+
+            // With the directory synced after the rename (the proposed patch).
+            try (var hold = device.holdWriteback()) {
+                replace(meta, (byte) 'X', true);
+                cut(device, filesystem, "vote: renamed, then the directory synced");
+            }
+            report(filesystem, "vote persisted with a directory sync", meta);
+        }
+    }
+
+    /** What AtomicFileOutputStream does: write and sync a temporary file, rename it over {@code file}. */
+    private static void replace(Path file, byte value, boolean syncDirectory) throws IOException {
+        Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
+        // A temporary file an earlier cut left behind is replaced, as Ratis's stream truncates it.
+        Files.deleteIfExists(temporary);
+        byte[] bytes = new byte[4 * KIB];
+        Arrays.fill(bytes, value);
+        try (var channel = FileChannel.open(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            channel.write(ByteBuffer.wrap(bytes));
+            channel.force(true);
+        }
+        Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        if (syncDirectory) {
+            try (var directory = FileChannel.open(file.getParent(), StandardOpenOption.READ)) {
+                directory.force(true);
+            }
         }
     }
 
