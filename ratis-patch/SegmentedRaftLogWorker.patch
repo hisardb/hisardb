@@ -1,0 +1,83 @@
+--- a/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java
++++ b/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java
+@@ -14,6 +14,13 @@
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
++ */
++/*
++ * Modified by the HisarDB project from Apache Ratis 3.2.1
++ * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java at tag
++ * ratis-3.2.1): StartLogSegment, FinalizeLogSegment and TruncateLog sync the files they truncate and the directory
++ * after they create, rename or delete a segment file.
++ * The complete change is ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
+  */
+ package org.apache.ratis.server.raftlog.segmented;
+ 
+@@ -600,12 +607,17 @@
+         final File dstFile = getFile(LogSegmentStartEnd.valueOf(startIndex, endIndex));
+         Preconditions.assertTrue(!dstFile.exists());
+ 
++        // HisarDB patch (M1-22): closing the stream truncated the preallocated padding without a sync. A closed segment
++        // must have exactly its entries, so the truncation is synced before the rename.
++        force(openFile);
+         FileUtils.move(openFile, dstFile);
+         LOG.info("{}: Rolled log segment from {} to {}", name, openFile, dstFile);
+       } else { // delete the file of the empty segment
+         final Path deleted = FileUtils.deleteFile(openFile);
+         LOG.info("{}: Deleted empty RaftLog segment: startEnd={}, path={}", name, openStartEnd, deleted);
+       }
++      // HisarDB patch (M1-22): the rename or deletion is durable only once the directory is synced.
++      force(openFile.getAbsoluteFile().getParentFile());
+       updateFlushedIndexIncreasingly();
+       safeCacheEvictIndex.updateToMax(endIndex, traceIndexChange);
+     }
+@@ -628,6 +640,15 @@
+     }
+   }
+ 
++  // HisarDB patch (M1-22): forces a file or a directory. A rename, creation or deletion is durable only once the
++  // directory that names it is synced; fsync(2) on the file alone does not promise it.
++  private static void force(File path) throws IOException {
++    try (java.nio.channels.FileChannel channel =
++        java.nio.channels.FileChannel.open(path.toPath(), java.nio.file.StandardOpenOption.READ)) {
++      channel.force(true);
++    }
++  }
++
+   private class StartLogSegment extends Task {
+     private final long newStartIndex;
+ 
+@@ -644,6 +665,9 @@
+       allocateSegmentedRaftLogOutputStream(openFile, false);
+       Preconditions.assertTrue(openFile.exists(), "Failed to create file %s for %s",
+           openFile.getAbsolutePath(), name);
++      // HisarDB patch (M1-22): the new segment's name must be durable before its first entry is acknowledged. The
++      // WriteLog that follows syncs the entries, not the directory entry.
++      force(openFile.getAbsoluteFile().getParentFile());
+       LOG.info("{}: created new log segment {}", name, openFile);
+     }
+ 
+@@ -693,6 +717,8 @@
+         Preconditions.assertTrue(fileToTruncate.exists(),
+             "File %s to be truncated does not exist", fileToTruncate);
+         FileUtils.truncateFile(fileToTruncate, segments.getToTruncate().getTargetLength());
++        // HisarDB patch (M1-22): the truncation must be durable before any entry appended after it is acknowledged.
++        force(fileToTruncate);
+ 
+         // rename the file
+         final File dstFile = segments.getToTruncate().getNewFile(storage);
+@@ -705,6 +731,13 @@
+         // update lastWrittenIndex
+         lastWrittenIndex = segments.getToTruncate().getNewEndIndex();
+       }
++      // HisarDB patch (M1-22): the deletions and the rename are durable only once the directory is synced. Without it a
++      // power loss could undo them next to a durable later segment, and the restart would refuse the overlapping log.
++      if (segments.getToTruncate() != null || (segments.getToDelete() != null && segments.getToDelete().length > 0)) {
++        final SegmentFileInfo changed = segments.getToTruncate() != null
++            ? segments.getToTruncate() : segments.getToDelete()[0];
++        force(changed.getFile(storage).getAbsoluteFile().getParentFile());
++      }
+ 
+       if (stateMachineFuture != null) {
+         IOUtils.getFromFuture(stateMachineFuture, () -> this + "-truncateStateMachineData");

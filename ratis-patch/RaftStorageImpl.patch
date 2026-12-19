@@ -1,0 +1,45 @@
+--- a/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java
++++ b/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java
+@@ -15,6 +15,12 @@
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
+  */
++/*
++ * Modified by the HisarDB project from Apache Ratis 3.2.1
++ * (ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java at tag ratis-3.2.1):
++ * writeRaftConfiguration syncs the directory after the rename of raft-meta.conf.
++ * The complete change is ratis-patch/RaftStorageImpl.patch; see ratis-patch/README.md.
++ */
+ package org.apache.ratis.server.storage;
+ 
+ import java.io.InputStream;
+@@ -143,13 +149,27 @@
+ 
+   public void writeRaftConfiguration(LogEntryProto conf) {
+     File confFile = storageDir.getMetaConfFile();
+-    try (OutputStream fio = new AtomicFileOutputStream(confFile)) {
+-      conf.writeTo(fio);
++    try {
++      try (OutputStream fio = new AtomicFileOutputStream(confFile)) {
++        conf.writeTo(fio);
++      }
++      // HisarDB patch (M1-22): the rename of raft-meta.conf is durable only once the directory is synced. Errors stay
++      // logged and ignored, as upstream does for this file.
++      force(confFile.getAbsoluteFile().getParentFile());
+     } catch (Exception e) {
+       LOG.error("Failed writing configuration to file:" + confFile, e);
+     }
+   }
+ 
++  // HisarDB patch (M1-22): forces a file or a directory. A rename, creation or deletion is durable only once the
++  // directory that names it is synced; fsync(2) on the file alone does not promise it.
++  private static void force(File path) throws IOException {
++    try (java.nio.channels.FileChannel channel =
++        java.nio.channels.FileChannel.open(path.toPath(), java.nio.file.StandardOpenOption.READ)) {
++      channel.force(true);
++    }
++  }
++
+   public RaftConfiguration readRaftConfiguration() {
+     File confFile = storageDir.getMetaConfFile();
+     if (!confFile.exists()) {
