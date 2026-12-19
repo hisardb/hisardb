@@ -170,6 +170,10 @@ class PointRaftLogStartupSyncDiskFaultIT {
             }
             System.out.printf("Copied entry %d (%d bytes) to %s at offset %d; its sync failed%n", target.getIndex(),
                     found.bytes().length, victimEnd.file().getFileName(), victimEnd.offset());
+            long missing = DiskFaultDevice.bytesNotOnDevice(victimEnd.file());
+            System.out.printf("Bytes of %s the cache holds and the device does not: %d%n", victimEnd.file().getFileName(),
+                    missing);
+            assertTrue(missing > 0, "The device lacks the entry the page cache still shows");
             var restarted = cluster.recover(victim);
             awaitFlushed(restarted, target.getIndex());
             restarted.kill();
@@ -182,6 +186,77 @@ class PointRaftLogStartupSyncDiskFaultIT {
             cluster.recover(leader);
             cluster.recover(other);
             cluster.recover(victim);
+            cluster.awaitCaughtUp(-1);
+        }
+    }
+
+    /**
+     * M1-20 end to end: the victim's own Raft log sync fails, in the segment layout Ratis writes (entries over
+     * preallocated zeros), and the victim fails stop. The device becomes healthy again without a remount and the victim
+     * restarts alone on the same kernel. Every entry it then counts as flushed must survive a power loss.
+     */
+    @Test
+    @Timeout(600)
+    void aVoterWhoseOwnLogSyncFailedRestartsWithItsFlushedEntriesOnTheDevice(@TempDir Path directory)
+            throws Exception {
+        try (var cluster = DiskFaultCluster.start(directory, Set.of(), slot -> PointVoterProcess.Options.NONE)) {
+            int leader = cluster.awaitLeader(-1);
+            int victim = (leader + 1) % cluster.size();
+            cluster.moveRaftOntoDevice(victim);
+            leader = cluster.awaitLeader(-1);
+            if (leader == victim) {
+                int other = (victim + 1) % cluster.size();
+                cluster.lead(other);
+                leader = other;
+            }
+            cluster.write(leader, 5);
+            cluster.awaitCaughtUp(-1);
+            awaitSameLastIndex(cluster.voter(victim), cluster.voter(leader));
+
+            var device = cluster.device(victim);
+            var failing = cluster.voter(victim);
+            device.failWrites();
+            PointVoterProcess.Exit exit;
+            try {
+                cluster.writeAvoiding(victim, 20);
+                exit = failing.awaitExit(java.time.Duration.ofSeconds(60));
+            } finally {
+                device.healWrites();
+            }
+            System.out.println(DiskFaultCluster.stopReport(exit.console()));
+            assertEquals(FailStop.EXIT_STATUS, exit.status(), exit.console());
+            assertTrue(exit.console().contains("HisarDB fail stop: Persistent Raft log failed"), exit.console());
+            for (int slot = 0; slot < cluster.size(); slot++) {
+                if (slot != victim) {
+                    cluster.voter(slot).kill();
+                }
+            }
+
+            Path victimLog = current(cluster, victim);
+            Path open = openSegment(victimLog);
+            var cachedEntries = read(open);
+            long cachedLast = cachedEntries.isEmpty() ? -1 : cachedEntries.getLast().getIndex();
+            long missing = DiskFaultDevice.bytesNotOnDevice(open);
+            System.out.printf("Open segment %s through the cache ends at entry %d; %d of its bytes are not on the device%n",
+                    open.getFileName(), cachedLast, missing);
+            assertTrue(missing > 0, "The device lacks entries the page cache still shows");
+            var cachedTerms = new java.util.HashMap<Long, Long>();
+            cachedEntries.forEach(entry -> cachedTerms.put(entry.getIndex(), entry.getTerm()));
+
+            var restarted = cluster.recover(victim);
+            awaitFlushed(restarted, cachedLast);
+            restarted.kill();
+            var cut = device.cut();
+            System.out.printf("Power-loss cut of the victim's Raft log: %d sectors dropped%n", cut.droppedSectors());
+            for (var expected : cachedTerms.entrySet()) {
+                var survived = entry(victimLog, expected.getKey());
+                assertTrue(survived.filter(entry -> entry.getTerm() == expected.getValue()).isPresent(),
+                        "Entry " + expected.getKey() + ", counted as flushed by the restarted victim, survives its power loss");
+            }
+
+            for (int slot = 0; slot < cluster.size(); slot++) {
+                cluster.recover(slot);
+            }
             cluster.awaitCaughtUp(-1);
         }
     }

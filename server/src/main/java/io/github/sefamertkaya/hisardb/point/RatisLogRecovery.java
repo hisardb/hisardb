@@ -272,11 +272,18 @@ final class RatisLogRecovery {
      *
      * <p>A sync alone is not enough after a sync that failed (M1-20). Linux marks the pages of a failed writeback clean
      * and keeps their content in the page cache, so a later sync on a new descriptor succeeds without writing them: a
-     * voter restarted on the same kernel would read entries the device never received and count them as flushed. Only
-     * an open segment can hold such pages: Ratis closes a segment only after a sync of it that succeeded. So each open
-     * segment is first rewritten through the page cache, which marks every page dirty again, and synced chunk by chunk
-     * in file order. What the device then holds is what the voter reads, and a power loss during the rewrite leaves a
-     * synced prefix of it.
+     * voter restarted on the same kernel would read entries the device never received and count them as flushed. With
+     * every write synced before the next task (pinned in {@link RatisPointNode#properties}), a failed sync fails stop
+     * before Ratis closes the segment, so only an open segment can hold such pages. One exception closes a segment over
+     * them: Ratis ignores a failed sync of entries that a checkpoint install covered meanwhile. The published base holds
+     * those entries, so the device losing them costs the voter its start (the log check refuses the segment), not an
+     * acknowledged write (M1-21).
+     *
+     * <p>So each open segment is first rewritten through the page cache, which marks every page dirty again, and synced
+     * chunk by chunk in file order. What the device then holds is what the voter reads. A power loss during the rewrite,
+     * or failed pages the kernel evicted before the restart, can leave zeros inside or before entries: the log check
+     * refuses such a segment, as after a power loss during an append. The rewrite's first sync may also report an error
+     * an earlier writeback met and no one has seen yet; that start fails, and the next one does not see it again.
      */
     static void syncRetained(Path raft, RaftGroup group) throws IOException {
         requireDirectory(raft);

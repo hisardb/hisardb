@@ -77,6 +77,41 @@ final class DiskFaultDevice implements AutoCloseable {
     }
 
     /**
+     * Counts the bytes of {@code file} that differ between a read through the page cache and an {@code O_DIRECT} read,
+     * which bypasses the cache: what the process sees but the device does not hold (M1-20).
+     */
+    static long bytesNotOnDevice(Path file) throws IOException {
+        int block = Math.toIntExact(Files.getFileStore(file).getBlockSize());
+        int chunk = 1 << 20;
+        var direct = java.nio.ByteBuffer.allocateDirect(chunk + block).alignedSlice(block);
+        var cached = java.nio.ByteBuffer.allocate(chunk);
+        long differing = 0;
+        try (var viaCache = java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.READ);
+                var viaDevice = java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.READ,
+                        com.sun.nio.file.ExtendedOpenOption.DIRECT)) {
+            long size = viaCache.size();
+            for (long position = 0; position < size; position += chunk) {
+                int length = (int) Math.min(chunk, size - position);
+                cached.clear().limit(length);
+                while (cached.hasRemaining() && viaCache.read(cached, position + cached.position()) > 0) {
+                    // Read the whole chunk.
+                }
+                // O_DIRECT reads whole blocks: round up, then compare only the file's bytes.
+                direct.clear().limit(Math.min(direct.capacity(), (length + block - 1) / block * block));
+                while (direct.hasRemaining() && viaDevice.read(direct, position + direct.position()) > 0) {
+                    // Read up to the end of the file.
+                }
+                for (int i = 0; i < length; i++) {
+                    if (i >= direct.position() || cached.get(i) != direct.get(i)) {
+                        differing++;
+                    }
+                }
+            }
+        }
+        return differing;
+    }
+
+    /**
      * Makes every later read from the device fail with EIO while writes still succeed, without syncing the filesystem
      * first. A read served from the page cache does not reach the device: see {@link #dropCaches()}.
      */

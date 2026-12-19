@@ -1329,6 +1329,12 @@ final class RatisPointNode implements AutoCloseable {
             // Ratis refuses chunks: notification mode is not tunable.
             throw new IllegalArgumentException("Chunked snapshot installation is not supported");
         }
+        if (RaftServerConfigKeys.Log.unsafeFlushEnabled(properties) || RaftServerConfigKeys.Log.asyncFlushEnabled(properties)
+                || RaftServerConfigKeys.Log.forceSyncNum(properties) != 1) {
+            // Every log write is synced before the next task runs, so a failed sync fails stop before a segment is
+            // closed, and only an open segment can hold pages whose sync failed (M1-20). Not tunable.
+            throw new IllegalArgumentException("The Raft log must sync every write before the next one");
+        }
         if (properties.get(RaftServerConfigKeys.Log.PURGE_UPTO_SNAPSHOT_INDEX_KEY) == null) {
             // Purging past a follower is safe only when the follower can install a checkpoint instead (ADR 0003
             // decision 7, M1-02e7). Without install a lagging follower would stall for good, so the purge stays

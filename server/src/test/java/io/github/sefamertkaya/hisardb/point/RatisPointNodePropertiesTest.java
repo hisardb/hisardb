@@ -104,6 +104,18 @@ class RatisPointNodePropertiesTest {
         assertEquals("Chunked snapshot installation is not supported", refused.getMessage());
     }
 
+    /** M1-20: only an open segment can hold pages whose sync failed while every write is synced before the next. */
+    @Test
+    void aWeakerLogSyncCannotBeTuned() {
+        for (Consumer<RaftProperties> tuning : java.util.List.<Consumer<RaftProperties>>of(
+                p -> RaftServerConfigKeys.Log.setUnsafeFlushEnabled(p, true),
+                p -> RaftServerConfigKeys.Log.setAsyncFlushEnabled(p, true),
+                p -> RaftServerConfigKeys.Log.setForceSyncNum(p, 128))) {
+            var refused = assertThrows(IllegalArgumentException.class, () -> derive(tuning));
+            assertEquals("The Raft log must sync every write before the next one", refused.getMessage());
+        }
+    }
+
     @Test
     void anExplicitTestSettingIsKept() {
         assertTrue(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(
