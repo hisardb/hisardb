@@ -1,6 +1,7 @@
 package io.github.sefamertkaya.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -103,6 +104,79 @@ class PointRaftLogStartupSyncDiskFaultIT {
                 durable = entry(victimLog, target.getIndex())
                         .filter(entry -> entry.getTerm() == target.getTerm()).isPresent();
             }
+            assertTrue(durable, "An entry the restarted victim counted as flushed survives its power loss");
+
+            cluster.recover(leader);
+            cluster.recover(other);
+            cluster.recover(victim);
+            cluster.awaitCaughtUp(-1);
+        }
+    }
+
+    /**
+     * M1-20: the same entry, but its sync failed with EIO instead of being cut short. The kernel marks the pages a
+     * failed writeback leaves clean and keeps their content in the page cache, and the device becomes healthy again
+     * without a remount, as for a container restarted on the same node. A sync on a new descriptor then succeeds
+     * without writing anything ({@link FailedSyncPageCacheDiskFaultIT}), so the restart's sync alone cannot make the
+     * entry durable. The restarted victim must still not count it as flushed unless it is on the device.
+     */
+    @Test
+    @Timeout(600)
+    void aRestartedVoterDoesNotCountLogEntriesWhoseSyncFailedAsFlushed(@TempDir Path directory) throws Exception {
+        try (var cluster = DiskFaultCluster.start(directory, Set.of(), slot -> PointVoterProcess.Options.NONE)) {
+            int leader = cluster.awaitLeader(-1);
+            int victim = (leader + 1) % cluster.size();
+            cluster.moveRaftOntoDevice(victim);
+            leader = cluster.awaitLeader(-1);
+            if (leader == victim) {
+                int other = (victim + 1) % cluster.size();
+                cluster.lead(other);
+                leader = other;
+            }
+            cluster.write(leader, 5);
+            cluster.awaitCaughtUp(-1);
+            awaitSameLastIndex(cluster.voter(victim), cluster.voter(leader));
+
+            cluster.voter(victim).kill();
+            Path victimLog = current(cluster, victim);
+            var victimEnd = end(victimLog);
+            int value = cluster.nextValue();
+            var request = cluster.put(value);
+            assertEquals(PutResponse.getDefaultInstance(), deadline(cluster.voter(leader).stub()).put(request),
+                    "The leader and the other follower commit the Put");
+            cluster.acknowledged(value);
+            var found = awaitEntry(current(cluster, leader), request.getMutationId());
+            int other = 3 - leader - victim;
+            cluster.voter(leader).kill();
+            cluster.voter(other).kill();
+            LogEntryProto target = found.entry();
+            assertEquals(victimEnd.lastIndex() + 1, target.getIndex(),
+                    "The victim's log ends right before the Put");
+
+            var device = cluster.device(victim);
+            try (var file = FileChannel.open(victimEnd.file(), StandardOpenOption.WRITE)) {
+                // As in the M1-19 case: no padding left for Ratis to truncate at load, which would dirty the block.
+                file.truncate(victimEnd.offset());
+                file.force(true);
+                device.failWrites();
+                try {
+                    file.write(ByteBuffer.wrap(found.bytes()), victimEnd.offset());
+                    var failed = assertThrows(IOException.class, () -> file.force(true),
+                            "The entry's sync fails while the device fails writes");
+                    System.out.println("Sync of the copied entry failed: " + failed);
+                } finally {
+                    device.healWrites();
+                }
+            }
+            System.out.printf("Copied entry %d (%d bytes) to %s at offset %d; its sync failed%n", target.getIndex(),
+                    found.bytes().length, victimEnd.file().getFileName(), victimEnd.offset());
+            var restarted = cluster.recover(victim);
+            awaitFlushed(restarted, target.getIndex());
+            restarted.kill();
+            var cut = device.cut();
+            System.out.printf("Power-loss cut of the victim's Raft log: %d sectors dropped%n", cut.droppedSectors());
+            boolean durable = entry(victimLog, target.getIndex())
+                    .filter(entry -> entry.getTerm() == target.getTerm()).isPresent();
             assertTrue(durable, "An entry the restarted victim counted as flushed survives its power loss");
 
             cluster.recover(leader);
