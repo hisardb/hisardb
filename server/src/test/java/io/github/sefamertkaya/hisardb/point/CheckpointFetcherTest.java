@@ -213,9 +213,18 @@ class CheckpointFetcherTest {
     void anImageThatWouldLeaveLessThanTheStorageReserveIsRejectedBeforeAnyFileIsWritten() throws Exception {
         // ADR 0006 decision 8: free space minus the image must stay at least the reserve.
         Path stage = temp.resolve("reserve");
-        long usable = Files.getFileStore(temp).getUsableSpace();
-        var failure = assertThrows(IOException.class,
-                () -> CheckpointFetcher.receive(stream(), IDENTITY, 0, stage, LIMIT, usable));
+        IOException failure = null;
+        for (int round = 0; failure == null; round++) {
+            long usable = Files.getFileStore(temp).getUsableSpace();
+            try {
+                CheckpointFetcher.receive(stream(), IDENTITY, 0, stage, LIMIT, usable);
+                // Another process may have freed space on this disk after the measurement.
+                assertTrue(round < 20 && Files.getFileStore(temp).getUsableSpace() > usable, "the offer was accepted");
+                CheckpointStage.deleteTree(stage);
+            } catch (IOException refused) {
+                failure = refused;
+            }
+        }
         assertTrue(failure.getMessage().contains("storage reserve"), failure.getMessage());
         assertFalse(Files.exists(stage.resolve(CheckpointStage.DATA)), "no file was received");
         var staged = CheckpointFetcher.receive(stream(), IDENTITY, 0, temp.resolve("fits"), LIMIT, 1L << 20);

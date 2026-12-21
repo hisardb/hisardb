@@ -42,6 +42,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile Publication pending;
     /** Set while a follower install attempt runs: only its own capture may start. Under the snapshot lock. */
     private boolean installAttempt;
+    /** Set from an install's first try until its last, the waits between them included. Written under the snapshot lock. */
+    private volatile boolean installUnanswered;
     private final java.util.concurrent.atomic.AtomicBoolean requested = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile long triggerEntries = 400_000;
     private final java.util.concurrent.ExecutorService publications;
@@ -300,7 +302,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * the reported one. The node's report thread then asks Ratis for a snapshot (ADR 0009 decision A4).
      */
     boolean reportLagging() {
-        if (checkpoints == null) {
+        // Ratis refuses the request while an install is unanswered. The next try takes a finished publication itself.
+        if (checkpoints == null || installUnanswered) {
             return false;
         }
         var publication = pending;
@@ -369,8 +372,19 @@ final class RatisPointStateMachine extends BaseStateMachine {
     void beginInstallAttempt() throws IOException {
         synchronized (snapshotLock) {
             installAttempt = true;
+            installUnanswered = true;
         }
         awaitNoPublication(false);
+    }
+
+    /**
+     * Lets captures run between two tries of an install. Ratis still counts the install as in progress and refuses its
+     * own snapshot requests, so only the node's report thread can start one ({@link #captureBetweenInstallTries}).
+     */
+    void pauseInstallAttempt() {
+        synchronized (snapshotLock) {
+            installAttempt = false;
+        }
     }
 
     /** Whether a try of an install keeps captures off. */
@@ -383,6 +397,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     void endInstallAttempt() {
         synchronized (snapshotLock) {
             installAttempt = false;
+            installUnanswered = false;
         }
     }
 
@@ -514,6 +529,32 @@ final class RatisPointStateMachine extends BaseStateMachine {
         } catch (IOException | RuntimeException | Error failure) {
             // A failed capture was handled where it was met (captureFailed).
             LOG.log(System.Logger.Level.DEBUG, "No checkpoint image was replaced", failure);
+            return false;
+        }
+    }
+
+    /**
+     * Starts the ordinary checkpoint that is due while an install waits for its next try (ADR 0009 decision E). Ratis
+     * asks for none then, although the image it would replace may hold the very space the install is refused for. The
+     * node's report thread calls this when the space sampler asks for a checkpoint. Returns whether a capture started.
+     * It never throws: failures are handled as for an automatic checkpoint.
+     */
+    boolean captureBetweenInstallTries() {
+        if (checkpoints == null || !installUnanswered) {
+            return false;
+        }
+        try {
+            synchronized (snapshotLock) {
+                takeOutcomeLocked();
+                if (!installUnanswered || isInstalling() || !captureDueLocked()) {
+                    return false;
+                }
+                startLocked(false, false);
+                return true;
+            }
+        } catch (IOException | RuntimeException | Error failure) {
+            // A failed capture was handled where it was met (captureFailed).
+            LOG.log(System.Logger.Level.DEBUG, "No checkpoint started between two install tries", failure);
             return false;
         }
     }

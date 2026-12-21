@@ -731,7 +731,9 @@ final class RatisPointNode implements AutoCloseable {
                 recaptureRequested.set(false);
                 var space = storage;
                 if (space != null && space.level() != StorageSpace.Level.NORMAL) {
-                    stateMachine.recaptureSuperseded();
+                    if (!stateMachine.recaptureSuperseded()) {
+                        stateMachine.captureBetweenInstallTries();
+                    }
                 }
             }
             stateMachine.takeFinishedRecapture();

@@ -253,9 +253,9 @@ final class FollowerInstall implements AutoCloseable {
                     return;
                 }
                 // Captures may run between two tries (ADR 0009 decision A6): once() turns them off again and waits for
-                // one that started. Below Normal this lets the voter replace an image that alone holds compacted
-                // tables (decision E), which may be the space the fetch is refused for.
-                machine.endInstallAttempt();
+                // one that started. Below Normal this lets the voter drop an image that alone holds compacted tables
+                // (decision E), which may be the space the fetch is refused for.
+                machine.pauseInstallAttempt();
                 try {
                     TimeUnit.MILLISECONDS.sleep(backoff);
                 } catch (InterruptedException interrupted) {

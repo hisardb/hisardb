@@ -170,6 +170,43 @@ class PointFollowerInstallIT {
         }
     }
 
+    /**
+     * The same with entries applied after the follower's base: then the ordinary checkpoint is due, but Ratis refuses
+     * to ask for one while the install is unanswered. Every transfer fails until the follower has a newer base.
+     */
+    @Test
+    @Timeout(300)
+    void aFollowerBelowNormalPublishesItsNewerPrefixBetweenTheTriesOfAnInstall() throws Exception {
+        try (var cluster = start()) {
+            int leader = cluster.awaitLeader();
+            int lagging = (leader + 1) % PointFaultCluster.VOTERS;
+            int other = (leader + 2) % PointFaultCluster.VOTERS;
+            var follower = cluster.nodes().get(lagging);
+            var transfer = new java.util.concurrent.atomic.AtomicBoolean();
+            for (var node : cluster.nodes()) {
+                node.onTransferChunk((file, offset) -> {
+                    if (!transfer.get()) {
+                        throw new StorageErrors.TransferFailed("injected until the follower published a newer base");
+                    }
+                });
+            }
+            write(cluster, leader, 1, 5);
+            awaitApplied(follower, cluster.nodes().get(leader).logProgress().committed());
+            long base = follower.takeCheckpoint(30).orElseThrow().getIndex();
+            lagPastAPurge(cluster, leader, lagging, other, 6, () -> PointStoreInspection.compact(follower));
+            await(() -> follower.installFailure().isPresent(), "a transfer failed");
+            assertEquals(base, follower.publishedBase().orElseThrow().getIndex());
+            long applied = follower.logProgress().applied();
+            assertTrue(applied > base, "entries were applied after the base");
+            follower.storage().useProbe(() -> follower.storage().reserveBytes());
+            await(() -> follower.publishedBase().orElseThrow().getIndex() == applied,
+                    "the applied prefix is published between two tries");
+            transfer.set(true);
+            long target = cluster.nodes().get(leader).logProgress().committed();
+            await(() -> follower.logProgress().applied() >= target, "and the install then finishes");
+        }
+    }
+
     @Test
     @Timeout(300)
     void aCorruptOfferedImageIsRefusedUntilTheLeaderPublishesAGoodOne() throws Exception {

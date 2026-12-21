@@ -129,7 +129,7 @@ The new tests fail without the change. With the sampler's request removed, the v
 
 On Linux, 10 of 10 copies of the space test passed at `af9ff60` ([run 50911192083](https://github.com/hisardb/hisardb/actions/runs/50911192083)), after 1 to 4 failures in 10 before. The victim's console shows that the fix was at work: in 5 copies (2, 3, 5, 8 and 9) the leader replaced an image that alone held 80 to 340 MB of tables, twice in three of them. Two copies replaced one for 121 and 6 KB, and three needed none. No copy met an `UNAVAILABLE`, so that run did not exercise the test's retry.
 
-The independent review of `af9ff60` found no way to mix two images. It reproduced one gap, since closed: an install that kept failing held captures off through its backoff too, so a follower short of space could not replace its image (`PointFollowerInstallIT.aFollowerBelowNormalReplacesItsImageBetweenTheTriesOfAnInstall`).
+The independent review of `af9ff60` found no way to mix two images. It reproduced one gap: an install that kept failing held captures off through its backoff too, so a follower short of space could not drop its image. A second review found the first fix incomplete: with entries applied after the base, only Ratis starts a checkpoint, and it refuses while an install is unanswered. Both cases now have a test in `PointFollowerInstallIT` (`aFollowerBelowNormal…BetweenTheTriesOfAnInstall`).
 
 ## The `UNAVAILABLE`
 
