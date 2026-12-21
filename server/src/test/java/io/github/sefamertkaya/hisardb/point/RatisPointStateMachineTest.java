@@ -816,6 +816,7 @@ final class RatisPointStateMachineTest {
             PointStoreInspection.compact(store);
             failing.set(true);
             assertTrue(machine.recaptureSuperseded());
+            assertFalse(machine.requestCheckpoint(), "a request during a replacement leaves nothing behind");
             awaitRecapture(machine);
             assertEquals(base, checkpoints.current().orElseThrow(), "the published image stays");
             assertFalse(machine.recaptureSuperseded(), "within the backoff nothing is captured");

@@ -67,9 +67,11 @@ class PointImageSpaceDiskFaultIT {
     private DiskFaultCluster cluster;
     private int mutation = 1;
     private int unknownOutcomes;
-    /** The voter every request goes to, and how often it answered UNAVAILABLE and had to lead again (M1-24). */
+    /** The voter every request goes to, the term it last led in, since when, and how often it had to lead again. */
     private int leading;
-    private int unavailable;
+    private long leadingTerm = -1;
+    private long leadingSince;
+    private int leaderChanges;
     // The usable space the watch had seen when the leader first rejected a Put for space: Low, not Critical, if it
     // is at least R. A read cannot tell them apart, since Critical serves reads too.
     private SpaceWatch rejectionWatch;
@@ -151,6 +153,7 @@ class PointImageSpaceDiskFaultIT {
             incarnation = cluster.incarnation;
             cluster.lead(victim);
             leading = victim;
+            noteTerm();
             Path root = cluster.voterPath(victim);
             System.out.println("Usable on the leader's device: " + usable(root));
             try (var watch = SpaceWatch.start(root)) {
@@ -233,22 +236,30 @@ class PointImageSpaceDiskFaultIT {
                 }
                 System.out.printf("Deletes: %d rejections, %s%n", deleteRejections, watch.report());
                 assertTrue(cluster.voter(victim).isAlive(), "the Deletes did not fill the device");
+                // A leader change appends an entry, so the ordinary checkpoint is due and replaces a stale image: then this
+                // copy does not show that an idle leader gets the space back by itself (ADR 0009 decision E).
+                noteTerm();
+                long idleTerm = leadingTerm;
+                var probe = put(key("hot-", 0), value(1));
                 long until = System.nanoTime() + Duration.ofSeconds(180).toNanos();
                 while (true) {
                     try {
-                        var probe = put(key("hot-", 0), value(1));
                         assertEquals(PutResponse.getDefaultInstance(), led(stub -> stub.put(probe)));
                         break;
                     } catch (StatusRuntimeException rejected) {
-                        assertSpaceLow(rejected);
+                        if (rejected.getStatus().getCode() != Status.Code.CANCELLED
+                                && rejected.getStatus().getCode() != Status.Code.DEADLINE_EXCEEDED) {
+                            assertSpaceLow(rejected);
+                        }
                         if (System.nanoTime() > until) {
                             fail("The leader never returned to Normal after the Deletes: " + watch.report());
                         }
                         TimeUnit.MILLISECONDS.sleep(500);
                     }
                 }
-                System.out.printf("Normal after the Deletes: %s, %d UNAVAILABLE answers%n", watch.report(),
-                        unavailable);
+                noteTerm();
+                System.out.printf("Normal after the Deletes: %s, %d leader changes, %s%n", watch.report(), leaderChanges,
+                        leadingTerm == idleTerm ? "the leader stayed" : "the leader changed during the wait");
                 assertTrue(cluster.voter(victim).isAlive(), "the leader stayed up");
                 assertEquals(value(1), get(key("hot-", 0)), "the leader serves the value it acknowledged last");
             }
@@ -273,6 +284,7 @@ class PointImageSpaceDiskFaultIT {
             int other = 2;
             cluster.lead(leader);
             leading = leader;
+            noteTerm();
             for (int i = 0; i < 128; i++) {
                 putAdmitted(key("base-", i), value(i));
             }
@@ -376,8 +388,10 @@ class PointImageSpaceDiskFaultIT {
     /**
      * Sends one request to the voter under test. This test is about that voter's space levels, not about leader
      * stability: on the CI runner a single Raft log flush can take longer than the election timeout (M1-24, M1-07). So
-     * when the voter answers {@code UNAVAILABLE}, it wins the leadership back and gets the same request again. The same
-     * mutation ID makes that safe, whatever became of the first attempt.
+     * when the voter answers {@code UNAVAILABLE} because it lost the leadership, it wins the leadership back and gets
+     * the same request again. The same mutation ID makes that safe, whatever became of the first attempt. A voter that
+     * still leads in the same term has no such excuse: its {@code UNAVAILABLE} fails the test, except shortly after an
+     * election.
      */
     private <T> T led(Call<T> call) throws Exception {
         long until = System.nanoTime() + ADMISSION_WAIT.toNanos();
@@ -389,13 +403,30 @@ class PointImageSpaceDiskFaultIT {
                         || !cluster.voter(leading).isAlive()) {
                     throw rejected;
                 }
-                unavailable++;
-                System.out.println(java.time.LocalTime.now() + " Voter " + leading + " is unavailable: "
-                        + rejected.getStatus());
                 cluster.leadByRole(leading);
+                boolean changed = noteTerm();
+                System.out.println(java.time.LocalTime.now() + " Voter " + leading + " answered " + rejected.getStatus()
+                        + " and leads term " + leadingTerm + (changed ? " after a leader change" : ""));
+                if (!changed && System.nanoTime() - leadingSince > Duration.ofSeconds(10).toNanos()) {
+                    throw new AssertionError("The voter was unavailable while it led term " + leadingTerm, rejected);
+                }
                 TimeUnit.MILLISECONDS.sleep(100);
             }
         }
+    }
+
+    /** Records the term the voter under test leads in. Returns whether it is another one than before. */
+    private boolean noteTerm() throws Exception {
+        long term = cluster.voter(leading).sampleProgress().term();
+        if (term == leadingTerm) {
+            return false;
+        }
+        if (leadingTerm >= 0) {
+            leaderChanges++;
+        }
+        leadingTerm = term;
+        leadingSince = System.nanoTime();
+        return true;
     }
 
     private ByteString get(ByteString key) throws Exception {

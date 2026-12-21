@@ -68,10 +68,11 @@ These are Ratis's own per-entry flushes, which M1-22 did not add.
 | whole roll, median | 5 ms | below 1 ms |
 | whole roll, p99 | 672 ms | 233 ms |
 | whole roll, maximum | 2744 ms | 970 ms |
-| sync after the truncation, p99 / maximum | 558 / 1789 ms | – |
-| directory sync, maximum | 1445 ms | – |
+| of which waiting in the log worker's queue, p99 / maximum | 112 / 647 ms | 229 / 970 ms |
+| sync after the truncation, p99 / maximum | 558 / 1789 ms | 1 / 7 ms |
+| directory sync, p99 / maximum | 147 / 1445 ms | 0 / 5 ms |
 
-A third run with the syncs measured 647 ms at p99 and 2207 ms at most. In both builds the p99 roll is longer than the 150 ms minimum timeout, so a roll could by itself cost the leadership. That was not observed: the one traced change had no slow M1-22 step in its window.
+A third run with the syncs measured 647 ms at p99 and 2207 ms at most. Without the syncs a slow roll only waited in the queue behind earlier flushes; its own steps took a few milliseconds, apart from one rename of 116 ms. With them the roll's own syncs exceed the 150 to 300 ms timeout at p99, so a roll could by itself cost the leadership. That was not observed: the one traced change had no slow M1-22 step in its window.
 
 **What this does not show.** Ten copies per build cannot compare how often leaders change: one in 10 with the syncs, none in 10 without. A loop device on a shared runner is not a production volume. No other timeout was tried under this load.
 

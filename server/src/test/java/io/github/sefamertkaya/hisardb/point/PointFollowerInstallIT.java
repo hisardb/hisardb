@@ -138,6 +138,38 @@ class PointFollowerInstallIT {
         }
     }
 
+    /**
+     * ADR 0009 decision E: an install that keeps failing must not stop a voter below Normal from replacing its image,
+     * because that may free the space the install needs. Here every transfer fails until the follower has done so.
+     */
+    @Test
+    @Timeout(300)
+    void aFollowerBelowNormalReplacesItsImageBetweenTheTriesOfAnInstall() throws Exception {
+        try (var cluster = start()) {
+            int leader = cluster.awaitLeader();
+            int lagging = (leader + 1) % PointFaultCluster.VOTERS;
+            int other = (leader + 2) % PointFaultCluster.VOTERS;
+            var follower = cluster.nodes().get(lagging);
+            for (var node : cluster.nodes()) {
+                node.onTransferChunk((file, offset) -> {
+                    if (follower.recaptures() == 0) {
+                        throw new StorageErrors.TransferFailed("injected until the follower replaced its image");
+                    }
+                });
+            }
+            lagPastAPurge(cluster, leader, lagging, other, 1, () -> {
+                follower.takeCheckpoint(30).orElseThrow();
+                PointStoreInspection.compact(follower);
+            });
+            await(() -> follower.installFailure().isPresent(), "a transfer failed");
+            assertEquals(0, follower.recaptures());
+            follower.storage().useProbe(() -> follower.storage().reserveBytes());
+            await(() -> follower.recaptures() > 0, "the image is replaced between two tries");
+            long target = cluster.nodes().get(leader).logProgress().committed();
+            await(() -> follower.logProgress().applied() >= target, "and the install then finishes");
+        }
+    }
+
     @Test
     @Timeout(300)
     void aCorruptOfferedImageIsRefusedUntilTheLeaderPublishesAGoodOne() throws Exception {
@@ -413,6 +445,8 @@ class PointFollowerInstallIT {
         // Several voters share this JVM: a fail stop fences instead of ending the test run.
         properties.set(RatisPointNode.FAIL_STOP_KEY, "fence");
         properties.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true);
+        properties.setLong(RatisPointNode.STORAGE_CHECKPOINT_SPACING_KEY, 100);
+        properties.setLong(RatisPointNode.STORAGE_SAMPLE_KEY, 100);
         RaftServerConfigKeys.Log.setSegmentSizeMax(properties, SizeInBytes.valueOf("16KB"));
         RaftServerConfigKeys.Log.setWriteBufferSize(properties, SizeInBytes.valueOf("8KB"));
         RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, SizeInBytes.valueOf("4KB"));

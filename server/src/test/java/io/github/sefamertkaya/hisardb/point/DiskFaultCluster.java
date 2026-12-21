@@ -234,9 +234,9 @@ final class DiskFaultCluster implements AutoCloseable {
      */
     void leadByRole(int slot) throws Exception {
         long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
-        long term = 0;
         while (System.nanoTime() < deadline) {
             int leader = -1;
+            long term = -1;
             for (int candidate = 0; candidate < size(); candidate++) {
                 var progress = voter(candidate).sampleProgress();
                 if (progress.leader() && progress.term() > term) {
@@ -253,7 +253,7 @@ final class DiskFaultCluster implements AutoCloseable {
                         voter(other).blockSender(peers.get(leader).getId());
                     }
                 }
-                // The next round accepts only a leader of a later term; give an election time to end.
+                // Give an election time to end. A round that caused none is repeated.
                 TimeUnit.MILLISECONDS.sleep(700);
                 for (int other = 0; other < size(); other++) {
                     voter(other).healInbound();

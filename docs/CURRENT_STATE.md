@@ -180,10 +180,10 @@
 
 **M1-24 in progress** ([research note](research/2026-12-21-space-test-failures.md); branch `m1-24`). The maintainer approved replacing an image at its own position ([ADR 0009 decision E](adr/0009-checkpoint-off-the-apply-path.md#e-replacing-an-image-at-its-own-position)):
 - Below Normal, with nothing applied after the published base, the report thread replaces an image that alone holds tables a compaction replaced. Each replacement needs another compaction, so it does not loop. Ratis never calls `takeSnapshot` at an equal index, so the node starts it.
-- It is not enough when no compaction runs after the Deletes: RocksDB's defaults left 40 and 80 MiB of deleted values in a 400 MiB store. The proposal is M1-27, which waits for the maintainer.
+- It is not enough when no compaction runs after the Deletes: RocksDB's defaults left 40 and 80 MiB of deleted values in a 400 MiB store. The maintainer approved M1-27 for it: compaction in bounded steps that never go below `R`.
 - The space test repeats a request after a leader change. The Linux timing findings, with M1-22's effect on segment rolls, are in the [M1-07 note](research/2026-12-09-raft-timing-profile.md#linux-findings-from-m1-24-december-22-2026); M1-28 follows them up.
 
-**Resume:** finish M1-24: the independent review and its fixes, the full local suite, CI, then 10 copies of the space test on Linux. Then the public-repository preparation (package and groupId `io.github.hisardb`, root README, Apache notices for `ratis-patch`, links to `github.com/hisardb/hisardb`).
+**Resume:** finish M1-24: the independent review and its fixes, the full local suite, CI, then 10 copies of the space test on Linux. Then, in the maintainer's order: the public-repository preparation (package and groupId `io.github.hisardb`, root README, Apache notices for `ratis-patch`, links to `github.com/hisardb/hisardb`), M1-25, M1-27, M1-26.
 
 Meanwhile M1-25, M1-26 and M1-13 are Ready; M1-25 needs a maintainer decision if its fix patches a Ratis class.
 

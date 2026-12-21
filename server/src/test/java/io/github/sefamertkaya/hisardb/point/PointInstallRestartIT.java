@@ -89,6 +89,7 @@ class PointInstallRestartIT {
         try (var cluster = start()) {
             var stopped = stopDuringInstall(cluster, FollowerInstall.Step.PUBLISHED);
             isolated.set(stopped.lagging());
+            assertTrue(stopped.logEnd() < stopped.base(), "the published base lies beyond the retained log");
             String installedImage = image(stopped.root());
             try (var alone = RatisPointNode.recover(stopped.root(), stopped.id(), cluster.group(),
                     cluster.incarnation(), (t, i, c) -> {}, this::allowed, PointInstallRestartIT::installing)) {

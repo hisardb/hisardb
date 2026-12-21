@@ -50,8 +50,8 @@ Copy 4 of run 50892556278 (the run with the file listing):
 2. At 20:39:16.857, RocksDB finishes a compaction (job 288) and deletes the table files it replaced. Most of them are
    now linked only from the image.
 3. Until the test gives up at 20:42:16, the leader stays at index 6040. Every second, below Normal, it asks for a
-   checkpoint. `takeSnapshot` starts none, since nothing was applied after the published base. Ratis logs "Successfully take
-   snapshot at index -1", or the same base again every 10 s.
+   checkpoint. Ratis answers at once without calling `takeSnapshot`, since nothing was applied after the reported base, so no
+   checkpoint starts.
 4. At the end the device has 375 MB usable. Normal needs `R + H` = 384 MiB, so the leader stays Low and rejects every
    Put. The image `image-…6040-…` holds 15 files of 502.6 MiB with a link count of 1, which nothing else uses. The
    live store holds about 36 MiB, the Raft log 8 MiB.
@@ -117,15 +117,19 @@ java -cp ~/.m2/repository/org/rocksdb/rocksdbjni/9.10.0/rocksdbjni-9.10.0.jar \
 - **The new image alone is not always enough.** The defaults compacted when everything was deleted: RocksDB adds the estimated deleted bytes to a level's score. The two smaller Deletes stayed below that score, so nothing ran, and the deleted 40 and 80 MiB stayed in the live store. `PointImageRecaptureIT.withoutACompactionTheDeletedValuesStayInTheLiveStoreAndNothingIsRecaptured` shows the same on three voters: they stay Low, capture nothing in vain, and return to Normal once a compaction runs.
 - **A compaction first takes space.** Until the new image replaces the old one, the old tables stay. Scattered Deletes needed 320 MiB more for a while to give back 80.
 
-**Proposal (M1-27, needs the maintainer's approval).** Below Normal, when the image has nothing to give back, the voter compacts the key ranges of tables that hold deletions, in bounded steps, and replaces the image after each step.
-- *Bound:* a step's input must fit into the usable bytes above a floor, so that the compaction itself does not fill the volume. How low that floor may lie, below `R` or not, is part of the decision.
+**Proposal (M1-27), approved by the maintainer on December 22, 2026, with the floor at `R`.** Below Normal, when the image has nothing to give back, the voter compacts the key ranges of tables that hold deletions, in bounded steps, and replaces the image after each step.
+- *Bound:* a step's input must fit into the usable bytes above `R`, so that the compaction itself never takes the volume below `R`. At Critical there is no such room, so no step starts there.
 - *Why not the collector:* it also rewrites data at Normal, where space is no concern, and it counts deletions, so a few Deletes of large values do not reach its trigger. It is the simpler option: one RocksDB setting and no code that chooses ranges.
 - *Why not everything:* a full `compactRange` wrote 359 MiB where 23 were enough, and needs that much free space.
 - *Still to be measured:* overwritten values, which leave no deletion to look for, and the cost next to running writes.
 
 ### Result
 
-The new tests fail without the change. With the sampler's request removed, the voters of `PointImageRecaptureIT` stay Low for the whole 30 s wait. With the publisher's old rule for an equal position, the same test, the publisher test and the state machine test fail. Linux results: see [Verification](#verification).
+The new tests fail without the change. With the sampler's request removed, the voters of `PointImageRecaptureIT` stay Low for the whole 30 s wait. With the publisher's old rule for an equal position, the same test, the publisher test and the state machine test fail.
+
+On Linux, 10 of 10 copies of the space test passed at `af9ff60` ([run 50911192083](https://github.com/hisardb/hisardb/actions/runs/50911192083)), after 1 to 4 failures in 10 before. The victim's console shows that the fix was at work: in 5 copies (2, 3, 5, 8 and 9) the leader replaced an image that alone held 80 to 340 MB of tables, twice in three of them. Two copies replaced one for 121 and 6 KB, and three needed none. No copy met an `UNAVAILABLE`, so that run did not exercise the test's retry.
+
+The independent review of `af9ff60` found no way to mix two images. It reproduced one gap, since closed: an install that kept failing held captures off through its backoff too, so a follower short of space could not replace its image (`PointFollowerInstallIT.aFollowerBelowNormalReplacesItsImageBetweenTheTriesOfAnInstall`).
 
 ## The `UNAVAILABLE`
 

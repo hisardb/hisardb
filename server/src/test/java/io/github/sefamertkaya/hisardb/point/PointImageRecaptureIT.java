@@ -101,8 +101,9 @@ class PointImageRecaptureIT {
 
     /**
      * The limit of the replacement: when no compaction runs after the Deletes, the live store itself keeps the deleted
-     * values and a new image would hold the same tables. Nothing is captured in vain, and the voters stay Low. A
-     * compaction is what is missing: once one runs, the space returns.
+     * values and a new image would hold the same tables. Nothing is captured in vain, and the voters stay Low. (The
+     * flushes of the captures can cause a compaction of a few KiB, which allows one replacement.) A compaction of the
+     * values is what is missing: once one runs, the space returns.
      */
     @Test
     @Timeout(180)
@@ -115,11 +116,15 @@ class PointImageRecaptureIT {
             for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
                 normalOnceTablesTakeAtMost(cluster, slot, limit);
             }
-            // Eighty samples, each of which asks for a checkpoint.
-            TimeUnit.SECONDS.sleep(8);
+            TimeUnit.SECONDS.sleep(3);
+            var before = cluster.nodes().stream().map(RatisPointNode::recaptures).toList();
+            // Sixty samples, each of which asks for a checkpoint.
+            TimeUnit.SECONDS.sleep(6);
+            assertEquals(before, cluster.nodes().stream().map(RatisPointNode::recaptures).toList(),
+                    "nothing is captured in vain");
             for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
                 var node = cluster.nodes().get(slot);
-                assertEquals(0, node.recaptures(), "no table was replaced, so no image is");
+                assertTrue(node.recaptures() <= 1, "at most one replacement, for a small compaction");
                 assertEquals(StorageSpace.Level.LOW, node.storage().level());
                 assertTrue(PointStoreInspection.tableBytes(PointStoreInspection.liveStore(node))
                         > (VALUES - 2L) * VALUE_BYTES, "the live store still holds every deleted value");

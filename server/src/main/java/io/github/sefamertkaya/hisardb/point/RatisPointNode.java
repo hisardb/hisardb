@@ -542,7 +542,7 @@ final class RatisPointNode implements AutoCloseable {
         java.util.concurrent.locks.LockSupport.unpark(reporter);
     }
 
-    /** How many times this voter replaced its image at the same position. Exported as a metric. */
+    /** How many captures were started to replace the image at its own position. Exported as a metric. */
     long recaptures() {
         return stateMachine.recaptures();
     }
@@ -726,8 +726,13 @@ final class RatisPointNode implements AutoCloseable {
         long spacing = REPORT_SPACING_MIN_NANOS;
         while (reporting) {
             checkDebtMark();
-            if (recaptureRequested.getAndSet(false)) {
-                stateMachine.recaptureSuperseded();
+            // The request waits while a try of an install keeps captures off, and lapses at Normal.
+            if (recaptureRequested.get() && !stateMachine.installTryRunning()) {
+                recaptureRequested.set(false);
+                var space = storage;
+                if (space != null && space.level() != StorageSpace.Level.NORMAL) {
+                    stateMachine.recaptureSuperseded();
+                }
             }
             stateMachine.takeFinishedRecapture();
             if (stateMachine.reportLagging()) {
@@ -1114,8 +1119,24 @@ final class RatisPointNode implements AutoCloseable {
         stateMachine.beginOrderlyClose();
         // Views end before Ratis closes the state machine, which then waits for any open iterator outside its monitor.
         scans.close();
-        try (voterOwner; stateMachine; server) {
+        try (voterOwner; java.io.Closeable reports = this::awaitReporter; stateMachine; server) {
             // Drain Ratis callbacks and close the point store before releasing directory ownership.
+        }
+    }
+
+    /**
+     * Waits, for a bounded time, until the report thread ends. It may still be removing the stage of a capture, which a
+     * successor on the same directory would clean up too.
+     */
+    private void awaitReporter() {
+        try {
+            if (reporter.isAlive() && Thread.currentThread() != reporter
+                    && !reporter.join(java.time.Duration.ofSeconds(10))) {
+                System.getLogger(RatisPointNode.class.getName()).log(System.Logger.Level.WARNING,
+                        "The checkpoint report thread still runs after the close");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 

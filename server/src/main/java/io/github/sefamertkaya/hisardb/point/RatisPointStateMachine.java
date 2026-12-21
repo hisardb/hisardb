@@ -335,7 +335,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 return false;
             }
             var base = published;
-            if (pending == null && base != null && getLastAppliedTermIndex().getIndex() <= base.getIndex()) {
+            var publication = pending;
+            // A pending replacement covers the same position as the base.
+            if ((publication == null || publication.replaceEqual()) && base != null
+                    && getLastAppliedTermIndex().getIndex() <= base.getIndex()) {
                 return false;
             }
             requested.set(true);
@@ -368,6 +371,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
             installAttempt = true;
         }
         awaitNoPublication(false);
+    }
+
+    /** Whether a try of an install keeps captures off. */
+    boolean installTryRunning() {
+        synchronized (snapshotLock) {
+            return installAttempt;
+        }
     }
 
     void endInstallAttempt() {
@@ -455,7 +465,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * whether a capture started. It never throws: failures are handled as for an automatic checkpoint.
      *
      * <p>It cannot loop. A new image holds exactly the live tables, so the next one is due only after another compaction
-     * finished, and an idle store runs out of compactions.
+     * finished, and an idle store runs out of compactions. The compaction may be a small one that the flushes of
+     * earlier captures caused.
      */
     boolean recaptureSuperseded() {
         if (checkpoints == null) {
@@ -463,15 +474,17 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
         try {
             TermIndex position;
+            com.google.protobuf.ByteString generation;
             synchronized (snapshotLock) {
                 takeOutcomeLocked();
                 if (!recaptureAllowedLocked()) {
                     return false;
                 }
                 position = published.getTermIndex();
+                generation = store.generation();
             }
             // Without the snapshot lock, on which the updater waits: this waits for the publisher monitor, which a
-            // publication or a transfer's verification can hold for long (ADR 0009 decision A3).
+            // publication can hold for long (ADR 0009 decision A3).
             long superseded;
             try {
                 superseded = checkpoints.supersededTableBytes();
@@ -487,7 +500,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
             }
             synchronized (snapshotLock) {
                 takeOutcomeLocked();
-                if (!recaptureAllowedLocked() || !published.getTermIndex().equals(position)) {
+                // A reload meanwhile retires the directory that was compared.
+                if (!recaptureAllowedLocked() || !published.getTermIndex().equals(position)
+                        || !store.generation().equals(generation)) {
                     return false;
                 }
                 LOG.log(System.Logger.Level.INFO, "Replacing the checkpoint image at " + position
