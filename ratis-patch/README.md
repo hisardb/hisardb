@@ -1,6 +1,6 @@
 # hisardb-ratis-server
 
-Apache Ratis server `${ratis.version}` (3.2.1) with five classes replaced. All are accepted in [ADR 0005](../docs/adr/0005-ratis-append-acknowledgement-patch.md): `RaftServerImpl` by the decision, `SegmentedRaftLog` (M1-12) and the three Raft storage classes (M1-22) by its amendments.
+Apache Ratis server `${ratis.version}` (3.2.1) with six classes replaced. All are accepted in [ADR 0005](../docs/adr/0005-ratis-append-acknowledgement-patch.md): `RaftServerImpl` by the decision, `SegmentedRaftLog` (M1-12), the three Raft storage classes (M1-22) and `LeaderElection` (M1-23) by its amendments.
 
 ## What changes
 
@@ -12,11 +12,13 @@ Upstream replies with the index of the request's last entry, even when it skippe
 
 `org.apache.ratis.server.storage.RaftStorageMetadataFileImpl`, `org.apache.ratis.server.storage.RaftStorageImpl` and `org.apache.ratis.server.raftlog.segmented.SegmentedRaftLogWorker` are the upstream 3.2.1 sources with the changes in [RaftStorageMetadataFileImpl.patch](RaftStorageMetadataFileImpl.patch), [RaftStorageImpl.patch](RaftStorageImpl.patch) and [SegmentedRaftLogWorker.patch](SegmentedRaftLogWorker.patch). Upstream never syncs a directory, so a rename or creation in Raft storage is durable only once a later journal commit happens to carry it. The patched classes sync the directory after the rename of `raft-meta` (term and vote, before Ratis replies to a vote or acts on a new term) and of `raft-meta.conf`, after `StartLogSegment` creates a segment, after `FinalizeLogSegment` renames or deletes one, and after `TruncateLog` deletes and renames segments. They also force the open segment after its padding is truncated at a roll, and the file `TruncateLog` truncates. Without the `raft-meta` sync a power loss brought back the old term and vote on ext4, ext4 with fast commits and XFS, so a voter could vote twice in a term ([M1-21 note](../docs/research/2026-12-19-raft-log-metadata-syncs.md), `PointRaftMetadataDiskFaultIT`, `RaftStorageSyncDiskFaultIT`). A failed `TruncateLog` is reported as a log failure instead of being ignored, and a failed `raft-meta` write halts the process with HisarDB's fail-stop status 70 ([ADR 0007](../docs/adr/0007-local-storage-io-errors-fail-stop.md)). Purge deletions stay unsynced. The directory sync opens the directory as a `FileChannel`, which works on Linux and macOS; on Windows, which HisarDB does not target, the open is expected to fail, and every vote would then stop the process. Not yet reported upstream: [issue draft](../docs/research/2026-12-19-ratis-directory-sync-jira-draft.md).
 
+`org.apache.ratis.server.impl.LeaderElection` is the upstream 3.2.1 source with the change in [LeaderElection.patch](LeaderElection.patch), a backport of [RATIS-2761](https://issues.apache.org/jira/browse/RATIS-2761) (apache/ratis commit 99e135afba). Upstream 3.2.1 increments the candidate's term, votes for itself and persists both, and checks the election's outcome, under the monitor of a per-election adapter instead of the server's, so a vote request could interleave with them. The patched class takes the server's monitor there, as `requestVote` and the role changes do, and a won election becomes leader in the same hold of the monitor that checked its term; upstream, `master` included, releases the monitor first, so a newer term, a vote in it and a new candidacy could come in between, and the old election would make the server leader of a term it did not win. Unlike upstream `master`, the shutdown on a `NOT_IN_CONF` or `SHUTDOWN` result stays outside the monitor, as in 3.2.1, because `close` waits for threads that take it (`LeaderElectionServerLockTest`).
+
 Every other class and resource is the unmodified content of the upstream `ratis-server-3.2.1.jar`: the build unpacks it without the replaced classes, inner classes included, and compiles the patched sources in their place. The server module excludes `org.apache.ratis:ratis-server` and bans it with the enforcer, so the unpatched class cannot reach the classpath through `ratis-grpc` or `ratis-metrics-default`.
 
 ## Maintenance
 
-* The patches are tied to `ratis.version`. Changing that version requires new patched sources from the new tag and a rerun of `RatisAppendAcknowledgementTest`, `PointRestartHeapIT`, `PointRaftMetadataDiskFaultIT` and `RaftStorageSyncDiskFaultIT`, which fail on the unpatched classes (the last two need the Linux disk fault workflow).
+* The patches are tied to `ratis.version`. Changing that version requires new patched sources from the new tag and a rerun of `RatisAppendAcknowledgementTest`, `LeaderElectionServerLockTest`, `PointRestartHeapIT`, `PointRaftMetadataDiskFaultIT` and `RaftStorageSyncDiskFaultIT`, which fail on the unpatched classes (the last two need the Linux disk fault workflow).
 * The runtime dependencies listed in [pom.xml](pom.xml), `ratis.thirdparty.version` and `ratis.slf4j.version` repeat the upstream `ratis-server` POM of the same version and must follow it.
 * To check that each source is the upstream file plus its patch:
 
@@ -29,7 +31,7 @@ curl -sfL -o /tmp/SegmentedRaftLog.java \
   https://raw.githubusercontent.com/apache/ratis/ratis-3.2.1/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java
 patch -o /tmp/SegmentedRaftLog.patched /tmp/SegmentedRaftLog.java ratis-patch/SegmentedRaftLog.patch
 diff /tmp/SegmentedRaftLog.patched ratis-patch/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java
-for c in raftlog/segmented/SegmentedRaftLogWorker storage/RaftStorageImpl storage/RaftStorageMetadataFileImpl; do
+for c in impl/LeaderElection raftlog/segmented/SegmentedRaftLogWorker storage/RaftStorageImpl storage/RaftStorageMetadataFileImpl; do
   n=$(basename $c)
   curl -sfL -o /tmp/$n.java \
     https://raw.githubusercontent.com/apache/ratis/ratis-3.2.1/ratis-server/src/main/java/org/apache/ratis/server/$c.java
@@ -38,6 +40,6 @@ for c in raftlog/segmented/SegmentedRaftLogWorker storage/RaftStorageImpl storag
 done
 ```
 
-* Remove each patch once an upstream release fixes its defect and HisarDB moves to it: `RaftServerImpl` with RATIS-2877 and RATIS-2878, `SegmentedRaftLog` with RATIS-2879, and the three Raft storage classes with the directory sync issue once it is filed and fixed.
+* Remove each patch once an upstream release fixes its defect and HisarDB moves to it: `RaftServerImpl` with RATIS-2877 and RATIS-2878, `SegmentedRaftLog` with RATIS-2879, `LeaderElection` with RATIS-2761 and a fix of the leader change above, and the three Raft storage classes with the directory sync issue once it is filed and fixed.
 
 The source is under the Apache License 2.0, like the rest of Ratis; the unpacked jar keeps its `META-INF/LICENSE` and `META-INF/NOTICE`.

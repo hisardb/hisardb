@@ -1,6 +1,6 @@
 # Current state
 
-**December 19, 2026 · M1-22 done; M1-23 waits for the maintainer's decision.** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 21, 2026 · M1-23 implemented on branch `m1-23`, waiting for a passing CI run (GitHub Actions blocked by account billing).** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -173,12 +173,15 @@
   - An upstream [issue draft](research/2026-12-19-ratis-directory-sync-jira-draft.md) waits for the maintainer to file it.
 - Found: Ratis 3.2.1 runs `initElection` under a lock other than the server's (RATIS-2761, fixed upstream after every release). By the source, a server could grant a vote and vote for itself in the same term. Backporting it is M1-23, which needs an ADR 0005 amendment.
 
-**Resume:** M1-23 is Waiting for the maintainer to approve backporting RATIS-2761 (patch `LeaderElection` to lock the server for `initElection` and the outcome checks). First action after approval:
-1. Copy `LeaderElection.java` from the 3.2.1 tag into `ratis-patch`.
-2. Apply the [upstream change](https://github.com/apache/ratis/commit/99e135afba).
-3. Write a test that fails on the 3.2.1 class.
+**M1-23 implemented** (December 21, 2026; [ADR 0005 amendment](adr/0005-ratis-append-acknowledgement-patch.md#amendment-the-election-lock-m1-23-accepted-maintainer-approval-december-21-2026); branch `m1-23` at `d0b37e6`, not merged):
+- The patched server has six classes: `LeaderElection` initializes the term and vote and checks the outcome under the server's monitor (RATIS-2761), and a won election becomes leader in that same hold. Upstream `master` releases the monitor before `changeToLeader`, so a stale election could lead a term it did not win ([issue draft](research/2026-12-21-ratis-stale-election-leader-jira-draft.md)).
+- Evidence: `LeaderElectionServerLockTest` fails 4 of 4 on 3.2.1 and on two broken variants and passes patched; two independent reviews found no blocker; local `mvn clean verify` and the Linux disk fault suite (run 50847493197) pass.
+- CI run 50847478956 failed once in `PointRebuildCrashIT` on a 3.2.1 append-chain race (M1-25), and CI on `main` at `06f10d7` failed in `PointInstallRestartIT`'s setup (M1-26). Reruns did not start: GitHub Actions refuses jobs until the account's billing is fixed.
+- M1-24 lead: in the one UNAVAILABLE of the space test the leader lost its followers while its log worker stalled about 400 ms finishing a segment, in the step that holds M1-22's forced write. Console tails cannot settle whether M1-22 caused it.
 
-Meanwhile, M1-24 (Ready, stabilize the space test) and M1-13 (Ready) are independent.
+**Resume:** M1-23 is Waiting for CI. First action once GitHub Actions runs again: `gh run rerun 50847478956` (or push), then on success mark M1-23 Done with the run, fast-forward `main` to `m1-23`. Then M1-24: time each patched sync (log the slow ones), keep the leader's console when the test fails, and run `PointImageSpaceDiskFaultIT` repeatedly on `main` and on the branch; both need the Linux runner.
+
+Meanwhile M1-25, M1-26 and M1-13 are Ready; M1-25 needs a maintainer decision if its fix patches a Ratis class.
 
 
 
