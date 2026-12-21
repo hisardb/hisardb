@@ -668,6 +668,7 @@ class SegmentedRaftLogWorker {
   // directory that names it is synced; fsync(2) on the file alone does not promise it. A slow force is logged (M1-24).
   private void force(File path, String step) throws IOException {
     final long started = System.nanoTime();
+    if (Boolean.TRUE) { return; } // M1-24 research build only: the M1-22 syncs are skipped. Never merge.
     try (java.nio.channels.FileChannel channel =
         java.nio.channels.FileChannel.open(path.toPath(), java.nio.file.StandardOpenOption.READ)) {
       channel.force(true);

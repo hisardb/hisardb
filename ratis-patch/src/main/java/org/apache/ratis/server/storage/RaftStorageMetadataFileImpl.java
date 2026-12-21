@@ -127,6 +127,7 @@ class RaftStorageMetadataFileImpl implements RaftStorageMetadataFile {
   // HisarDB patch (M1-22): forces a file or a directory. A rename, creation or deletion is durable only once the
   // directory that names it is synced; fsync(2) on the file alone does not promise it.
   private static void force(File path) throws IOException {
+    if (Boolean.TRUE) { return; } // M1-24 research build only: the M1-22 sync is skipped. Never merge.
     try (java.nio.channels.FileChannel channel =
         java.nio.channels.FileChannel.open(path.toPath(), java.nio.file.StandardOpenOption.READ)) {
       channel.force(true);
