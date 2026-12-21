@@ -88,6 +88,36 @@ class PointImageSpaceDiskFaultIT {
         }
     }
 
+    /**
+     * Keeps what holds the small device's space for CI (M1-24): every file with its size and hard-link count, and
+     * RocksDB's own logs, which record its flushes, compactions and background errors. It runs before the cluster
+     * closes and takes the device away.
+     */
+    private static void keepStorage(String label, Path root) {
+        Path kept = Path.of(System.getProperty("basedir", ".")).resolve("target").resolve("child-consoles");
+        var listing = new StringBuilder();
+        try (Stream<Path> files = Files.walk(root)) {
+            Files.createDirectories(kept);
+            listing.append("usable ").append(usable(root)).append('\n');
+            for (Path file : (Iterable<Path>) files.filter(Files::isRegularFile).sorted()::iterator) {
+                try {
+                    listing.append(Files.size(file)).append(' ').append(Files.getAttribute(file, "unix:nlink"))
+                            .append(' ').append(root.relativize(file)).append('\n');
+                    if (file.getFileName().toString().startsWith("LOG")) {
+                        Files.copy(file, kept.resolve(label + "-rocksdb-"
+                                + root.relativize(file).toString().replaceAll("[^A-Za-z0-9._-]", "_") + ".log"),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } catch (IOException | UnsupportedOperationException gone) {
+                    listing.append("? ").append(root.relativize(file)).append(": ").append(gone).append('\n');
+                }
+            }
+            Files.writeString(kept.resolve(label + "-files.txt"), listing);
+        } catch (IOException | UncheckedIOException failed) {
+            System.out.println("Could not keep the storage of " + root + ": " + failed);
+        }
+    }
+
     private static PointVoterProcess.Options options() {
         // Segments that hold several 1 MiB entries, as outside tests; the purging profile's 16 KB segments would not.
         return PointVoterProcess.Options.INSTALLING
@@ -112,7 +142,8 @@ class PointImageSpaceDiskFaultIT {
     void aLeaderKeepsItsLogBoundedAndReachesLowBeforeCritical() throws Throwable {
         int victim = 0;
         try (var cluster = DiskFaultCluster.start(directory, Set.of(victim), slot -> options(), DEVICE_MEGABYTES,
-                LONG_LIVED)) {
+                LONG_LIVED);
+                AutoCloseable kept = () -> keepStorage("victim" + victim, cluster.voterPath(victim))) {
             this.cluster = cluster;
             incarnation = cluster.incarnation;
             cluster.lead(victim);
@@ -230,7 +261,8 @@ class PointImageSpaceDiskFaultIT {
     void aFollowerWithoutRoomForTheImageWaitsAndInstallsOnceSpaceReturns() throws Throwable {
         int victim = 1;
         try (var cluster = DiskFaultCluster.start(directory, Set.of(victim), slot -> options(), DEVICE_MEGABYTES,
-                LONG_LIVED)) {
+                LONG_LIVED);
+                AutoCloseable kept = () -> keepStorage("victim" + victim, cluster.voterPath(victim))) {
             this.cluster = cluster;
             incarnation = cluster.incarnation;
             int leader = 0;
