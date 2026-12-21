@@ -1,0 +1,156 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeer;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class VoterGenesisTest {
+    private static final ByteString INCARNATION = ByteString.copyFromUtf8("incarnation12345");
+    private static final ByteString OTHER_INCARNATION = ByteString.copyFromUtf8("incarnation12346");
+    private static final RaftPeerId LOCAL = RaftPeerId.valueOf("local");
+    private static final RaftPeerId OTHER = RaftPeerId.valueOf("other");
+    private static final RaftPeer LOCAL_PEER = peer(LOCAL, "127.0.0.1:11101");
+    private static final RaftPeer OTHER_PEER = peer(OTHER, "127.0.0.1:11102");
+
+    @Test
+    void requiresExactIdentityAndFixedConfiguration(@TempDir Path directory) throws Exception {
+        Path voter = directory.resolve("voter");
+        var groupId = RaftGroupId.randomId();
+        RaftGroup group = RaftGroup.valueOf(groupId, LOCAL_PEER, OTHER_PEER);
+        try (var owner = VoterGenesis.create(voter, LOCAL, group, INCARNATION)) {
+            assertThrows(FileAlreadyExistsException.class,
+                    () -> VoterGenesis.create(voter, LOCAL, group, INCARNATION));
+        }
+
+        assertThrows(IOException.class, () -> VoterGenesis.open(voter, OTHER, group, INCARNATION));
+        assertThrows(IOException.class, () -> VoterGenesis.open(voter, LOCAL, group, OTHER_INCARNATION));
+        RaftGroup differentGroup = RaftGroup.valueOf(RaftGroupId.randomId(), LOCAL_PEER, OTHER_PEER);
+        assertThrows(IOException.class, () -> VoterGenesis.open(voter, LOCAL, differentGroup, INCARNATION));
+        RaftGroup changedAddress = RaftGroup.valueOf(groupId, LOCAL_PEER, peer(OTHER, "127.0.0.1:11103"));
+        assertThrows(IOException.class, () -> VoterGenesis.open(voter, LOCAL, changedAddress, INCARNATION));
+        RaftGroup removedPeer = RaftGroup.valueOf(groupId, LOCAL_PEER);
+        assertThrows(IOException.class, () -> VoterGenesis.open(voter, LOCAL, removedPeer, INCARNATION));
+
+        try (var owner = VoterGenesis.open(voter, LOCAL,
+                RaftGroup.valueOf(groupId, List.of(OTHER_PEER, LOCAL_PEER)), INCARNATION)) {
+            assertTrue(Files.isRegularFile(voter.resolve("voter-genesis")));
+        }
+    }
+
+    @Test
+    void rejectsCorruptedOrMissingGenesisWithoutReplacingIt(@TempDir Path directory) throws Exception {
+        Path voter = directory.resolve("voter");
+        var group = RaftGroup.valueOf(RaftGroupId.randomId(), LOCAL_PEER);
+        try (var owner = VoterGenesis.create(voter, LOCAL, group, INCARNATION)) {
+            assertTrue(Files.isRegularFile(voter.resolve("voter.lock")));
+        }
+
+        Path manifest = voter.resolve("voter-genesis");
+        byte[] corrupted = Files.readAllBytes(manifest);
+        corrupted[Integer.BYTES + Integer.BYTES - 1] ^= 1;
+        Files.write(manifest, corrupted);
+        assertThrows(IOException.class, () -> VoterGenesis.open(voter, LOCAL, group, INCARNATION));
+        Files.delete(manifest);
+        assertThrows(IOException.class, () -> VoterGenesis.open(voter, LOCAL, group, INCARNATION));
+    }
+
+    @Test
+    void rejectsAbsentLockInsteadOfCreatingItOnRestart(@TempDir Path directory) throws Exception {
+        Path voter = directory.resolve("voter");
+        var group = RaftGroup.valueOf(RaftGroupId.randomId(), LOCAL_PEER);
+        try (var owner = VoterGenesis.create(voter, LOCAL, group, INCARNATION)) {
+            assertTrue(Files.isRegularFile(voter.resolve("voter-genesis")));
+        }
+        Path lock = voter.resolve("voter.lock");
+        Files.delete(lock);
+        assertThrows(IOException.class, () -> VoterGenesis.open(voter, LOCAL, group, INCARNATION));
+        assertTrue(Files.notExists(lock));
+    }
+
+    @Test
+    void rejectsSymlinkManifestAndLock(@TempDir Path directory) throws Exception {
+        Path voter = directory.resolve("voter");
+        var group = RaftGroup.valueOf(RaftGroupId.randomId(), LOCAL_PEER);
+        try (var owner = VoterGenesis.create(voter, LOCAL, group, INCARNATION)) {
+            assertTrue(Files.isRegularFile(voter.resolve("voter-genesis")));
+        }
+        Path manifest = voter.resolve("voter-genesis");
+        Path original = Files.move(manifest, directory.resolve("original-manifest"));
+        Files.createSymbolicLink(manifest, original);
+        assertThrows(IOException.class, () -> VoterGenesis.open(voter, LOCAL, group, INCARNATION));
+        Files.delete(manifest);
+        Files.move(original, manifest);
+
+        Path lock = voter.resolve("voter.lock");
+        Path originalLock = Files.move(lock, directory.resolve("original-lock"));
+        Files.createSymbolicLink(lock, originalLock);
+        assertThrows(IOException.class, () -> VoterGenesis.open(voter, LOCAL, group, INCARNATION));
+    }
+
+    @Test
+    void excludesOtherChannelsInThisProcessAndOtherProcesses(@TempDir Path directory) throws Exception {
+        Path voter = directory.resolve("voter");
+        var group = RaftGroup.valueOf(RaftGroupId.randomId(), LOCAL_PEER);
+        Path lock = voter.resolve("voter.lock");
+        try (var owner = VoterGenesis.create(voter, LOCAL, group, INCARNATION)) {
+            assertThrows(IOException.class, () -> VoterGenesis.open(voter, LOCAL, group, INCARNATION));
+
+            Path alias = Files.createDirectory(directory.resolve("alias"));
+            Files.createLink(alias.resolve("voter.lock"), lock);
+            Files.createLink(alias.resolve("voter-genesis"), voter.resolve("voter-genesis"));
+            assertThrows(IOException.class, () -> VoterGenesis.open(alias, LOCAL, group, INCARNATION));
+            assertEquals(2, probeOtherProcess(lock), "failed same-process opens must not release the OS lock");
+        }
+
+        assertEquals(0, probeOtherProcess(lock));
+        try (var owner = VoterGenesis.open(voter, LOCAL, group, INCARNATION)) {
+            assertEquals(2, probeOtherProcess(lock));
+        }
+    }
+
+    private static int probeOtherProcess(Path lock) throws Exception {
+        var java = Path.of(System.getProperty("java.home"), "bin", "java");
+        var process = new ProcessBuilder(java.toString(), "-cp", System.getProperty("java.class.path"),
+                LockProbe.class.getName(), lock.toString()).redirectErrorStream(true).start();
+        try {
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS), "file lock probe did not exit");
+            return process.exitValue();
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+                process.waitFor(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    public static final class LockProbe {
+        public static void main(String[] args) throws Exception {
+            int result;
+            try (var channel = FileChannel.open(Path.of(args[0]), StandardOpenOption.WRITE);
+                    var acquired = channel.tryLock()) {
+                result = acquired == null ? 2 : 0;
+            }
+            System.exit(result);
+        }
+    }
+
+    private static RaftPeer peer(RaftPeerId id, String address) {
+        return RaftPeer.newBuilder().setId(id).setAddress(address).build();
+    }
+}

@@ -65,7 +65,7 @@ Truncation never leaves an acknowledged gap. `SegmentedRaftLogCache.truncate` al
 
 ## Probe
 
-[`RaftLogMetadataDiskFaultIT`](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/RaftLogMetadataDiskFaultIT.java) runs in the disk fault workflow:
+[`RaftLogMetadataDiskFaultIT`](../../server/src/test/java/io/github/hisardb/point/RaftLogMetadataDiskFaultIT.java) runs in the disk fault workflow:
 - It repeats each Ratis step with the device's writeback held: `vm.dirty_*` raised, and on ext4 `commit=3600`. Nothing reaches the device unless something syncs it.
 - After each scenario it cuts power.
 - It runs on ext4, ext4 with `fast_commit`, and XFS.
@@ -75,7 +75,7 @@ Truncation never leaves an acknowledged gap. `SegmentedRaftLogCache.truncate` al
 gh workflow run disk-faults.yml --ref <branch> -f tests=RaftLogMetadataDiskFaultIT -f copies='[1,2,3,4,5]'
 ```
 
-[Run 50493496239](https://github.com/sefamertkaya/hisardb/actions/runs/50493496239) at `3dfee09` (kernel 7.0, x86-64) gave the same result in all 15 cases: 5 copies on each of the three filesystems. Runs [50492837700](https://github.com/sefamertkaya/hisardb/actions/runs/50492837700) (ext4, XFS) and [50493152288](https://github.com/sefamertkaya/hisardb/actions/runs/50493152288) (all three) agree on the segment steps.
+[Run 50493496239](https://github.com/hisardb/hisardb/actions/runs/50493496239) at `3dfee09` (kernel 7.0, x86-64) gave the same result in all 15 cases: 5 copies on each of the three filesystems. Runs [50492837700](https://github.com/hisardb/hisardb/actions/runs/50492837700) (ext4, XFS) and [50493152288](https://github.com/hisardb/hisardb/actions/runs/50493152288) (all three) agree on the segment steps.
 
 | Scenario (Ratis step) | After the cut |
 | --- | --- |
@@ -93,13 +93,13 @@ A rename that replaces a file waits for the next journal commit. On ext4 that co
 
 ## Voter-level test
 
-[`PointRaftLogTruncationDiskFaultIT`](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/PointRaftLogTruncationDiskFaultIT.java) drives a real truncation:
+[`PointRaftLogTruncationDiskFaultIT`](../../server/src/test/java/io/github/hisardb/point/PointRaftLogTruncationDiskFaultIT.java) drives a real truncation:
 1. A leader alone appends Puts that never commit.
 2. The other two voters elect a leader of a newer term, which commits other entries at those indexes.
 3. The old leader restarts with its writeback held. It truncates, appends and reports the new entries flushed.
 4. Its device then loses power at once.
 
-The log must hold the new leader's entries at every stranded index and every entry the victim reported flushed, and the victim must restart and catch up. [Run 50493496239](https://github.com/sefamertkaya/hisardb/actions/runs/50493496239): 5 of 5 passed on ext4. The runs covered both Ratis paths:
+The log must hold the new leader's entries at every stranded index and every entry the victim reported flushed, and the victim must restart and catch up. [Run 50493496239](https://github.com/hisardb/hisardb/actions/runs/50493496239): 5 of 5 passed on ext4. The runs covered both Ratis paths:
 - truncating inside the open segment, for example `log_inprogress_18` (entries 18–38) became `log_18-35` and `log_inprogress_36`;
 - deleting the open segment and creating it again under the same name.
 

@@ -179,7 +179,7 @@ Not fixed, and recorded as limits:
 - A peer of another group or incarnation at a group member's address is refused by the transfer's identity checks (`CheckpointTransferIT`, `CheckpointFetcherTest`), and the voter moves on. This goes through the same skip path that the damaged-image test exercises, but no rebuild test runs it.
 - Cuts land after each step completes, not inside one.
 
-**Acceptance results.** Local `mvn clean verify` on macOS ARM64 with Java 25.0.2 (9 protocol, 249 server unit and 150 integration tests). Linux CI [run 50301890936](https://github.com/sefamertkaya/hisardb/actions/runs/50301890936) at `1cf2816` passed the same tests. The Linux disk fault suite [run 50296184815](https://github.com/sefamertkaya/hisardb/actions/runs/50296184815) at `548fe9f` passed 63 tests, including `PointRebuildDiskFaultIT`.
+**Acceptance results.** Local `mvn clean verify` on macOS ARM64 with Java 25.0.2 (9 protocol, 249 server unit and 150 integration tests). Linux CI [run 50301890936](https://github.com/hisardb/hisardb/actions/runs/50301890936) at `1cf2816` passed the same tests. The Linux disk fault suite [run 50296184815](https://github.com/hisardb/hisardb/actions/runs/50296184815) at `548fe9f` passed 63 tests, including `PointRebuildDiskFaultIT`.
 
 | Test | Evidence |
 | --- | --- |

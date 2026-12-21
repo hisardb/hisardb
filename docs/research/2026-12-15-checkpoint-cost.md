@@ -32,7 +32,7 @@ macOS (M2), store loaded through `apply`, page cache not dropped. Times in secon
 | 4 GiB | 4.51–4.89 | 15.9, 19.9, 17.7 | 0.04 | 2.8–3.0 | 1.5 GiB/s | 0.01 |
 | 16 GiB | 17.99–19.12 | 62.4, 57.4, 59.7 | 0.10–0.11 | 11.2–11.5 | 1.5 GiB/s | 0.03 |
 
-Linux runner (GitHub Actions ubuntu-24.04: 2 vCPUs, 7.9 GiB RAM, 12 GB free on an ext4 root mounted `nobarrier,data=writeback`, Temurin 25.0.5), [run 49401764298](https://github.com/sefamertkaya/hisardb/actions/runs/49401764298), page cache dropped before each checkpoint:
+Linux runner (GitHub Actions ubuntu-24.04: 2 vCPUs, 7.9 GiB RAM, 12 GB free on an ext4 root mounted `nobarrier,data=writeback`, Temurin 25.0.5), [run 49401764298](https://github.com/hisardb/hisardb/actions/runs/49401764298), page cache dropped before each checkpoint:
 
 | Store | Image | Checkpoint, cold start | RocksDB checkpoint | One warm SHA-256 pass | Two passes, first cold | Two sync passes |
 | --- | --- | --- | --- | --- | --- | --- |

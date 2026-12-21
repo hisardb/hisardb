@@ -1,0 +1,814 @@
+package io.github.hisardb.point;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.channels.FileChannel;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+import org.rocksdb.Checkpoint;
+import org.rocksdb.ColumnFamilyDescriptor;
+import org.rocksdb.ColumnFamilyHandle;
+import org.rocksdb.ColumnFamilyOptions;
+import org.rocksdb.DBOptions;
+import org.rocksdb.RocksDB;
+import org.rocksdb.RocksDBException;
+import org.rocksdb.WALRecoveryMode;
+import org.rocksdb.WriteBatch;
+import org.rocksdb.WriteOptions;
+
+/**
+ * Owns one live RocksDB generation. Only the ordered Raft application path may advance it.
+ */
+final class RocksPointStore implements AutoCloseable {
+    static final int FORMAT_VERSION = 1;
+    private static final int ID_BYTES = PointCommand.IDENTITY_BYTES;
+    private static final int FINGERPRINT_BYTES = 32;
+    private static final int MAX_OUTCOMES = 65_536;
+    private static final int MAX_PRUNED_PER_ATTEMPT = 256;
+    private static final long RETENTION_MILLIS = 60_000;
+    private static final long FUTURE_TOLERANCE_MILLIS = 5_000;
+    private static final long UNINITIALIZED_WATERMARK = -1;
+    private static final byte[] EMPTY = new byte[0];
+    private static final byte[] STATE_KEY = "point-state".getBytes(StandardCharsets.US_ASCII);
+    /** The cluster profile of the first committed bootstrap (ADR 0003 decision 8), one byte, written once. */
+    private static final byte[] PROFILE_KEY = "cluster-profile".getBytes(StandardCharsets.US_ASCII);
+    private static final BeforeWrite NO_GATE = (term, index, command) -> {};
+
+    private final Path directory;
+    private final ByteString incarnation;
+    private final int outcomeBudget;
+    private final RocksDB db;
+    private final List<ColumnFamilyHandle> families;
+    private final ColumnFamilyHandle metadata;
+    private final ColumnFamilyHandle values;
+    private final ColumnFamilyHandle outcomes;
+    private final ColumnFamilyHandle expiry;
+    private final WriteOptions writes;
+    private final BeforeWrite beforeWrite;
+    private final ByteString generation;
+    private final PinnedSnapshots pins;
+    private State state = new State(-1, -1, UNINITIALIZED_WATERMARK, 0);
+    /** The profile the store holds, or null if no bootstrap wrote one. */
+    private ClusterProfile storedProfile;
+    private ClusterProfile pendingProfile;
+    private CheckpointManifest.Identity checkpointIdentity;
+    private byte[] pendingCheckpointBinding;
+    private IOException failure;
+    private boolean closed;
+
+    private record State(long term, long index, long watermark, int outcomeCount) {}
+
+    private record Applied(PointResult result, long watermark, int outcomeCount) {}
+
+    @FunctionalInterface
+    interface BeforeWrite {
+        /**
+         * A test hook may throw a {@link RocksDBException} to stand for a RocksDB failure at the write. The command is
+         * null for a configuration or metadata entry, which only advances the progress.
+         */
+        void beforeWrite(long term, long index, PointCommand command) throws IOException, RocksDBException;
+
+        /** A test hook may throw a {@link RocksDBException} to stand for a failed WAL sync at {@code point}. */
+        default void beforeSync(SyncPoint point) throws RocksDBException {}
+    }
+
+    /**
+     * Where the store syncs its WAL (ADR 0010 decision 2). Every batch is written with the WAL on and without a sync:
+     * the durability of an applied entry comes from the Raft log. A failed sync fences the store, and the caller fails
+     * stop (ADR 0007).
+     */
+    enum SyncPoint {
+        /** A new generation was created or restored, at a start or an install reload, before anything relies on it. */
+        OPENED,
+        /** Before a checkpoint capture, so that a writeback error of the WAL surfaces before RocksDB copies it. */
+        CAPTURE,
+        /** The restart replay reached its serving fence, before reads are served. */
+        REPLAY_END,
+        /** The node closes itself in order. */
+        CLOSE
+    }
+
+    /**
+     * A RocksDB failure while committed state was applied, such as a WAL sync that failed with EIO. After a failed
+     * sync neither the files nor the page cache can be trusted, so the state machine fails stop instead of retrying
+     * (maintainer decision, December 8, 2026), and the restart rebuilds a fresh generation.
+     */
+    static final class StorageFailure extends IOException {
+        StorageFailure(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /**
+     * Runs after a scan marker's progress is persisted, still under the store monitor, so a snapshot taken here holds
+     * exactly the committed state through the marker. It must not throw: a failed capture fails only its scan.
+     */
+    @FunctionalInterface
+    interface AfterMarker {
+        void applied(long term, PointCommand.ScanMarker marker);
+    }
+
+    private RocksPointStore(Path directory, ByteString incarnation, int outcomeBudget, RocksDB db,
+            List<ColumnFamilyHandle> families, BeforeWrite beforeWrite) {
+        this.directory = directory;
+        this.incarnation = incarnation;
+        this.outcomeBudget = outcomeBudget;
+        this.db = db;
+        this.families = List.copyOf(families);
+        this.beforeWrite = beforeWrite;
+        metadata = families.get(0);
+        values = families.get(1);
+        outcomes = families.get(2);
+        expiry = families.get(3);
+        // ADR 0010 decision 1: the WAL on, no sync per batch. The store syncs at its SyncPoints.
+        writes = new WriteOptions().setSync(false).setDisableWAL(false);
+        byte[] id = new byte[ID_BYTES];
+        new java.security.SecureRandom().nextBytes(id);
+        generation = ByteString.copyFrom(id);
+        pins = new PinnedSnapshots(db, values);
+    }
+
+    /** The directory of this store generation. */
+    Path directory() {
+        return directory;
+    }
+
+    /** A random identifier of this opened instance: new after every restart and every install reopen. */
+    ByteString generation() {
+        return generation;
+    }
+
+    /** The snapshots that scan views pin on this generation. */
+    PinnedSnapshots pins() {
+        return pins;
+    }
+
+    /**
+     * Ends every scan view of this generation: refuses new pins, waits for open iterators and releases every
+     * snapshot. Callers run it before they take the state-machine monitor to close or replace the store; {@link #close()}
+     * runs it again as a backstop.
+     */
+    void closeViews() {
+        pins.close();
+    }
+
+    /** RocksDB's own count of the snapshots it holds for this generation. */
+    synchronized long liveSnapshots() throws IOException {
+        if (closed) {
+            throw new StorageErrors.Inactive("Point store is closed");
+        }
+        try {
+            return db.getLongProperty("rocksdb.num-snapshots");
+        } catch (RocksDBException e) {
+            throw new IOException("Could not read the snapshot count", e);
+        }
+    }
+
+    /** Creates a new, exclusively owned directory for a verified fresh genesis. */
+    static RocksPointStore create(Path directory, ByteString incarnation) throws IOException {
+        return create(directory, incarnation, MAX_OUTCOMES);
+    }
+
+    static RocksPointStore create(Path directory, ByteString incarnation, int outcomeBudget) throws IOException {
+        return create(directory, incarnation, outcomeBudget, NO_GATE);
+    }
+
+    static RocksPointStore create(Path directory, ByteString incarnation, BeforeWrite beforeWrite) throws IOException {
+        return create(directory, incarnation, MAX_OUTCOMES, beforeWrite);
+    }
+
+    /**
+     * The bytes a new writable generation takes before it holds any data, which a restart needs on top of what it replays
+     * (M1-14). RocksDB preallocates the WAL in blocks of {@code 1.1 × write_buffer_size}, capped by
+     * {@code max_total_wal_size} and {@code db_write_buffer_size} when they are set ({@code
+     * DBImpl::GetWalPreallocateBlockSize}), and the MANIFEST by {@code manifest_preallocation_size}. Two WAL blocks count:
+     * a memtable switch preallocates a new WAL while the old one keeps its unused block until it is closed
+     * ({@code DBImpl::SwitchMemtable}), and the four column families share one WAL. With the defaults this is
+     * 2 × 70.4 + 4 MiB; the restart test on the disk fault runner measured one block and the MANIFEST.
+     */
+    static long fixedGenerationBytes() {
+        RocksDB.loadLibrary();
+        try (var options = writableOptions(); var family = familyOptions()) {
+            long wal = family.writeBufferSize() + family.writeBufferSize() / 10;
+            if (options.maxTotalWalSize() > 0) {
+                wal = Math.min(wal, options.maxTotalWalSize());
+            }
+            if (options.dbWriteBufferSize() > 0) {
+                wal = Math.min(wal, options.dbWriteBufferSize());
+            }
+            return Math.addExact(Math.multiplyExact(2, wal), options.manifestPreallocationSize());
+        }
+    }
+
+    /** Options for every column family of a writable generation, which {@link #fixedGenerationBytes} reads too. */
+    static ColumnFamilyOptions familyOptions() {
+        return new ColumnFamilyOptions();
+    }
+
+    /**
+     * Options for every writable generation. Each new table then carries RocksDB's whole-file CRC32C, which a
+     * checkpoint compares with its own read (ADR 0009 decision B4), and the MANIFEST records each closed WAL file's
+     * synced size, which the witness check reads (ADR 0010 decision 4). RocksJava 9.10.0 has no setter for either, so
+     * both are set through an options string. Tables written before this option have no checksum value.
+     */
+    static DBOptions writableOptions() {
+        var properties = new java.util.Properties();
+        properties.setProperty("file_checksum_gen_factory", "FileChecksumGenCrc32cFactory");
+        properties.setProperty("track_and_verify_wals_in_manifest", "true");
+        try (var config = new org.rocksdb.ConfigOptions()) {
+            DBOptions options = DBOptions.getDBOptionsFromProps(config, properties);
+            if (options == null) {
+                throw new IllegalStateException("RocksDB rejected the file checksum generator option");
+            }
+            return options;
+        }
+    }
+
+    private static RocksPointStore create(Path directory, ByteString incarnation, int outcomeBudget,
+            BeforeWrite beforeWrite) throws IOException {
+        Objects.requireNonNull(beforeWrite, "beforeWrite");
+        if (incarnation == null || incarnation.size() != ID_BYTES
+                || outcomeBudget < 1 || outcomeBudget > MAX_OUTCOMES) {
+            throw new IllegalArgumentException("Invalid point store genesis configuration");
+        }
+        Files.createDirectory(directory);
+        RocksDB.loadLibrary();
+        var handles = new ArrayList<ColumnFamilyHandle>();
+        RocksDB opened = null;
+        try (var options = writableOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true);
+                var familyOptions = familyOptions()) {
+            var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
+                    new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), familyOptions),
+                    new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),
+                    new ColumnFamilyDescriptor("expiry".getBytes(StandardCharsets.US_ASCII), familyOptions));
+            opened = RocksDB.open(options, directory.toString(), descriptors, handles);
+            var store = new RocksPointStore(directory, incarnation, outcomeBudget, opened, handles, beforeWrite);
+            try {
+                store.syncWal(SyncPoint.OPENED);
+            } catch (IOException failure) {
+                store.close();
+                throw failure;
+            }
+            return store;
+        } catch (RocksDBException | RuntimeException e) {
+            handles.forEach(ColumnFamilyHandle::close);
+            if (opened != null) {
+                opened.close();
+            }
+            throw new IOException("Could not create point store", e);
+        }
+    }
+
+    /**
+     * Builds a fresh writable generation in {@code directory} from the files of a verified checkpoint and opens it. The
+     * checkpoint is never opened in place. Immutable SST files are hard-linked, and copied only on a filesystem without
+     * hard links: a link that fails with an I/O error stops the restore (ADR 0007). Every other file is copied, because
+     * RocksDB rewrites them on open. The persisted state must carry the
+     * expected position and incarnation and an occupancy counter that matches the stored retry outcomes. On any failure
+     * the partial generation is removed. The caller applies the committed suffix from {@code expectedIndex + 1}.
+     */
+    static RocksPointStore restore(Path directory, Path checkpointData, ByteString incarnation, long expectedTerm,
+            long expectedIndex, BeforeWrite beforeWrite) throws IOException {
+        return restore(directory, checkpointData, incarnation, expectedTerm, expectedIndex, beforeWrite,
+                Files::createLink);
+    }
+
+    /** Creates a hard link for a table file. A failure makes the restore copy that file instead. */
+    @FunctionalInterface
+    interface FileLinker {
+        void link(Path link, Path existing) throws IOException;
+    }
+
+    static RocksPointStore restore(Path directory, Path checkpointData, ByteString incarnation, long expectedTerm,
+            long expectedIndex, BeforeWrite beforeWrite, FileLinker linker) throws IOException {
+        return restore(directory, checkpointData, incarnation, expectedTerm, expectedIndex, beforeWrite, linker, null);
+    }
+
+    /**
+     * Like the other overloads, but with a non-null {@code staging} the generation is built there and renamed to
+     * {@code directory} only when it is complete and durable. A crash then leaves either no generation under its final
+     * name or a complete one, and a leftover staging directory is never read as a generation.
+     */
+    static RocksPointStore restore(Path directory, Path checkpointData, ByteString incarnation, long expectedTerm,
+            long expectedIndex, BeforeWrite beforeWrite, FileLinker linker, Path staging) throws IOException {
+        return restore(directory, checkpointData, incarnation, expectedTerm, expectedIndex, beforeWrite, linker,
+                staging, null, false);
+    }
+
+    static RocksPointStore restore(Path directory, Path checkpointData, ByteString incarnation, long expectedTerm,
+            long expectedIndex, BeforeWrite beforeWrite, FileLinker linker, Path staging,
+            CheckpointManifest.Identity expectedIdentity, boolean legacy) throws IOException {
+        Objects.requireNonNull(beforeWrite, "beforeWrite");
+        Objects.requireNonNull(linker, "linker");
+        if (incarnation == null || incarnation.size() != ID_BYTES || expectedTerm < 0 || expectedIndex < 0
+                || (expectedIdentity != null && !incarnation.equals(expectedIdentity.incarnation()))) {
+            throw new IllegalArgumentException("Invalid point store restore configuration");
+        }
+        RocksDB.loadLibrary();
+        Path build = staging == null ? directory : staging;
+        if (staging != null && Files.exists(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new java.nio.file.FileAlreadyExistsException(directory.toString());
+        }
+        Files.createDirectory(build);
+        var handles = new ArrayList<ColumnFamilyHandle>();
+        RocksDB opened = null;
+        try {
+            materialize(checkpointData, build, linker);
+            if (staging != null) {
+                Files.move(staging, directory, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                force(directory.getParent());
+                force(staging.getParent());
+            }
+            try (var options = writableOptions().setCreateIfMissing(false).setCreateMissingColumnFamilies(false)
+                    .setParanoidChecks(true).setWalRecoveryMode(WALRecoveryMode.AbsoluteConsistency);
+                    var familyOptions = familyOptions()) {
+                var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
+                        new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), familyOptions),
+                        new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),
+                        new ColumnFamilyDescriptor("expiry".getBytes(StandardCharsets.US_ASCII), familyOptions));
+                opened = RocksDB.open(options, directory.toString(), descriptors, handles);
+            }
+            State restored = readState(opened, handles.get(0), incarnation);
+            if (restored.term() != expectedTerm || restored.index() != expectedIndex) {
+                throw new StorageErrors.CheckFailed("The restored state is at term " + restored.term() + ", index "
+                        + restored.index() + " instead of the checkpoint position");
+            }
+            requireOccupancy(opened, handles, restored);
+            byte[] pending = expectedIdentity == null ? null
+                    : prepareCheckpointBinding(opened, handles.getFirst(), expectedIdentity, restored.index());
+            if (expectedIdentity != null && (pending != null) != legacy) {
+                throw new StorageErrors.CheckFailed(
+                        "The restored checkpoint binding does not match the manifest version");
+            }
+            var store = new RocksPointStore(directory, incarnation, MAX_OUTCOMES, opened, handles, beforeWrite);
+            store.state = restored;
+            store.storedProfile = readProfile(opened, handles.get(0));
+            store.checkpointIdentity = expectedIdentity;
+            store.pendingCheckpointBinding = pending;
+            // An install reload retires the generation this one replaces only after this sync (ADR 0006 rule 2).
+            try {
+                store.syncWal(SyncPoint.OPENED);
+            } catch (IOException | RuntimeException failure) {
+                store.writes.close(); // the handles and the database close below
+                throw failure;
+            }
+            return store;
+        } catch (RocksDBException failure) {
+            abandonRestore(handles, opened, failure, directory, staging);
+            throw new IOException("Could not restore the point store", failure);
+        } catch (IOException | RuntimeException | Error failure) {
+            abandonRestore(handles, opened, failure, directory, staging);
+            throw failure;
+        }
+    }
+
+    private static void abandonRestore(List<ColumnFamilyHandle> handles, RocksDB opened, Throwable failure,
+            Path... directories) {
+        for (ColumnFamilyHandle handle : handles) {
+            try {
+                handle.close();
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+        }
+        if (opened != null) {
+            try {
+                opened.close();
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+        }
+        for (Path directory : directories) {
+            if (directory == null) {
+                continue;
+            }
+            try {
+                CheckpointStage.deleteTree(directory);
+            } catch (IOException | RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+        }
+    }
+
+    private static void materialize(Path source, Path target, FileLinker linker) throws IOException {
+        if (!Files.isDirectory(source, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new StorageErrors.CheckFailed("The checkpoint data directory is missing");
+        }
+        var copied = new ArrayList<Path>();
+        try (var entries = Files.newDirectoryStream(source)) {
+            for (Path file : entries) {
+                if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    throw new StorageErrors.CheckFailed("Unexpected entry in the checkpoint: " + file.getFileName());
+                }
+                Path destination = target.resolve(file.getFileName().toString());
+                if (file.getFileName().toString().endsWith(".sst")) {
+                    try {
+                        linker.link(destination, file);
+                    } catch (IOException | UnsupportedOperationException linkFailure) {
+                        if (StorageErrors.isIoError(linkFailure)) {
+                            // ADR 0007: an I/O failure of the link is a storage failure, and a copy would hide it.
+                            // Only a filesystem without hard links falls back to a copy.
+                            throw linkFailure instanceof IOException io ? io
+                                    : new IOException("Linking a table file failed", linkFailure);
+                        }
+                        Files.copy(file, destination);
+                    }
+                } else {
+                    Files.copy(file, destination);
+                }
+                copied.add(destination);
+            }
+        }
+        for (Path file : copied) {
+            force(file);
+        }
+        force(target);
+        force(target.getParent());
+    }
+
+    private static void force(Path path) throws IOException {
+        try (var channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            channel.force(true);
+        }
+    }
+
+    private static State readState(RocksDB db, ColumnFamilyHandle metadataFamily, ByteString incarnation)
+            throws RocksDBException, IOException {
+        byte[] marker = db.get(metadataFamily, STATE_KEY);
+        if (marker == null || marker.length != 2 * Integer.BYTES + 3 * Long.BYTES + ID_BYTES) {
+            throw new StorageErrors.CheckFailed("The checkpoint has no valid point-state marker");
+        }
+        ByteBuffer in = ByteBuffer.wrap(marker);
+        if (in.getInt() != FORMAT_VERSION) {
+            throw new StorageErrors.CheckFailed("Unsupported point-state format");
+        }
+        byte[] stored = new byte[ID_BYTES];
+        in.get(stored);
+        if (!incarnation.equals(ByteString.copyFrom(stored))) {
+            throw new StorageErrors.CheckFailed("The checkpoint belongs to a different incarnation");
+        }
+        long term = in.getLong();
+        long index = in.getLong();
+        long watermark = in.getLong();
+        int count = in.getInt();
+        if (term <= 0 || index < 0 || watermark < UNINITIALIZED_WATERMARK
+                || watermark > PointCommand.MAX_TIMESTAMP_MILLIS || count < 0 || count > MAX_OUTCOMES
+                || (watermark == UNINITIALIZED_WATERMARK && count != 0)) {
+            throw new StorageErrors.CheckFailed("Invalid fields in the point-state marker");
+        }
+        return new State(term, index, watermark, count);
+    }
+
+    private static void requireOccupancy(RocksDB db, List<ColumnFamilyHandle> families, State restored)
+            throws RocksDBException, IOException {
+        for (ColumnFamilyHandle family : List.of(families.get(2), families.get(3))) {
+            int entries = 0;
+            try (var iterator = db.newIterator(family)) {
+                for (iterator.seekToFirst(); iterator.isValid(); iterator.next()) {
+                    if (++entries > MAX_OUTCOMES) {
+                        break;
+                    }
+                }
+                iterator.status();
+            }
+            if (entries != restored.outcomeCount()) {
+                throw new StorageErrors.CheckFailed("The retry occupancy counter disagrees with the stored outcomes");
+            }
+        }
+    }
+
+    /**
+     * The cluster profile that the committed bootstrap fixed, if the store holds a bootstrap: the stored one, or the
+     * legacy profile for a store that an earlier build bootstrapped without one.
+     */
+    synchronized java.util.Optional<ClusterProfile> committedProfile() {
+        if (storedProfile != null) {
+            return java.util.Optional.of(storedProfile);
+        }
+        return isBootstrapped() ? java.util.Optional.of(ClusterProfile.LEGACY) : java.util.Optional.empty();
+    }
+
+    private static ClusterProfile readProfile(RocksDB db, ColumnFamilyHandle metadataFamily)
+            throws RocksDBException, IOException {
+        byte[] stored = db.get(metadataFamily, PROFILE_KEY);
+        if (stored == null) {
+            return null;
+        }
+        if (stored.length != 1) {
+            throw new StorageErrors.CheckFailed("Invalid cluster profile marker");
+        }
+        try {
+            return ClusterProfile.decode(stored[0]);
+        } catch (IllegalArgumentException invalid) {
+            throw new StorageErrors.CheckFailed("Invalid cluster profile marker", invalid);
+        }
+    }
+
+    /** True once the committed bootstrap is part of the applied state, as in a store restored from a later base. */
+    synchronized boolean isBootstrapped() {
+        return state.watermark() != UNINITIALIZED_WATERMARK;
+    }
+
+    /**
+     * Sets the verified fixed group for this generation. A new binding is persisted when the next committed entry
+     * advances the applied state. Checkpoint capture never writes identity into an image.
+     */
+    synchronized void bindCheckpointIdentity(CheckpointManifest.Identity identity) throws IOException {
+        ensureHealthy();
+        if (!incarnation.equals(identity.incarnation()) || (checkpointIdentity != null
+                && !checkpointIdentity.equals(identity))) {
+            throw new StorageErrors.CheckFailed("Cannot change the point store's checkpoint identity");
+        }
+        if (checkpointIdentity != null) {
+            return;
+        }
+        try {
+            pendingCheckpointBinding = prepareCheckpointBinding(db, metadata, identity, state.index());
+        } catch (RocksDBException e) {
+            throw new IOException("Could not read the point store's checkpoint binding", e);
+        }
+        checkpointIdentity = identity;
+    }
+
+    private static byte[] prepareCheckpointBinding(RocksDB db, ColumnFamilyHandle metadata,
+            CheckpointManifest.Identity identity, long appliedIndex) throws RocksDBException, IOException {
+        byte[] value = new byte[CheckpointBinding.ENCODED_BYTES];
+        int length = db.get(metadata, CheckpointBinding.KEY, value);
+        if (length == RocksDB.NOT_FOUND) {
+            return CheckpointBinding.encode(identity);
+        }
+        CheckpointBinding.requireMatches(value, length, identity, appliedIndex);
+        return null;
+    }
+
+    synchronized PointResult apply(long term, long index, PointCommand command) throws IOException {
+        return apply(term, index, command, null);
+    }
+
+    /** Applies a committed command. For a scan marker, {@code afterMarker} runs once the progress is durable. */
+    synchronized PointResult apply(long term, long index, PointCommand command, AfterMarker afterMarker)
+            throws IOException {
+        PointResult result = applyDurably(term, index, command);
+        if (afterMarker != null && command instanceof PointCommand.ScanMarker marker) {
+            try {
+                afterMarker.applied(term, marker);
+            } catch (RuntimeException | LinkageError captureFailure) {
+                // Only the scan fails. The marker is applied and durable, so the store stays healthy.
+            }
+        }
+        return result;
+    }
+
+    private PointResult applyDurably(long term, long index, PointCommand command) throws IOException {
+        ensureNext(term, index);
+        pendingProfile = null;
+        try (var batch = new WriteBatch()) {
+            var application = switch (command) {
+                case PointCommand.Bootstrap bootstrap -> bootstrap(batch, bootstrap);
+                case PointCommand.Get get -> {
+                    requireBootstrap();
+                    byte[] value = db.get(values, get.key().toByteArray());
+                    PointResult result = value == null
+                            ? PointResult.Missing.KEY
+                            : new PointResult.Found(ByteString.copyFrom(value));
+                    yield new Applied(result, state.watermark(), state.outcomeCount());
+                }
+                case PointCommand.ScanMarker ignored -> {
+                    // Advances the applied position only. The reserving process captures its view afterwards.
+                    requireBootstrap();
+                    yield new Applied(PointResult.Ack.OK, state.watermark(), state.outcomeCount());
+                }
+                case PointCommand.Mutation mutation -> applyMutation(batch, mutation);
+            };
+            var next = new State(term, index, application.watermark(), application.outcomeCount());
+            stageProgress(batch, next);
+            beforeWrite.beforeWrite(term, index, command);
+            persist(batch, next);
+            return application.result();
+        } catch (RocksDBException | IOException | RuntimeException e) {
+            throw fence("Point application failed at index " + index, e);
+        }
+    }
+
+    /**
+     * Creates an immutable RocksDB checkpoint of the contiguous applied prefix. The store monitor excludes ordered
+     * application while the checkpoint is created, so its embedded marker equals the returned position. A failed attempt
+     * leaves the live store unchanged and serving, except a failed WAL sync before the capture, which fences it (see
+     * {@link #syncWal}).
+     */
+    synchronized PointRecoveryWitness.Position checkpointTo(Path checkpointDirectory) throws IOException {
+        ensureHealthy();
+        if (state.index() < 0) {
+            throw new StorageErrors.CheckFailed("No applied prefix is available to checkpoint");
+        }
+        // RocksDB hard-links immutable files only within one filesystem. Otherwise it copies the whole database while
+        // the monitor blocks ordered application, and the caller's size limit could apply only after that copy.
+        Path target = checkpointDirectory.toAbsolutePath().getParent();
+        if (target == null || !Files.getFileStore(directory).equals(Files.getFileStore(target))) {
+            throw new StorageErrors.CheckFailed("A checkpoint must be staged on the live store's filesystem");
+        }
+        syncWal(SyncPoint.CAPTURE);
+        try (var checkpoint = Checkpoint.create(db)) {
+            checkpoint.createCheckpoint(checkpointDirectory.toString());
+        } catch (RocksDBException | RuntimeException e) {
+            throw new IOException("Could not create a point checkpoint", e);
+        }
+        return new PointRecoveryWitness.Position(state.term(), state.index());
+    }
+
+    /**
+     * Syncs the WAL files of this generation (ADR 0010 decision 2). Any failure, whatever its status (out of space
+     * included), fences the store with a {@link StorageFailure}: every later write and sync is refused, and the caller
+     * fails stop (ADR 0007), because the page cache can no longer be trusted.
+     */
+    synchronized void syncWal(SyncPoint point) throws IOException {
+        ensureHealthy();
+        try {
+            beforeWrite.beforeSync(point);
+            db.syncWal();
+        } catch (RocksDBException | RuntimeException e) {
+            failure = new StorageFailure("Point store WAL sync failed at " + point, e);
+            throw failure;
+        }
+    }
+
+    /** Records a committed Raft configuration or metadata entry. */
+    synchronized void advance(long term, long index) throws IOException {
+        ensureNext(term, index);
+        try (var batch = new WriteBatch()) {
+            var next = new State(term, index, state.watermark(), state.outcomeCount());
+            stageProgress(batch, next);
+            beforeWrite.beforeWrite(term, index, null);
+            persist(batch, next);
+        } catch (RocksDBException | IOException | RuntimeException e) {
+            throw fence("Point progress failed at index " + index, e);
+        }
+    }
+
+    synchronized void ensureHealthy() throws IOException {
+        if (closed) {
+            throw new StorageErrors.Inactive("Point store is closed");
+        }
+        if (failure != null) {
+            throw new StorageErrors.Inactive("Point store is fenced", failure);
+        }
+    }
+
+    private void ensureNext(long term, long index) throws IOException {
+        ensureHealthy();
+        if (index < 0 || index != state.index() + 1 || term < 0 || term < state.term()) {
+            throw fence("Noncontiguous point application at term " + term + ", index " + index, null);
+        }
+    }
+
+    private IOException fence(String message, Exception cause) {
+        failure = cause instanceof RocksDBException ? new StorageFailure(message, cause)
+                : new StorageErrors.CheckFailed(message, cause);
+        return failure;
+    }
+
+    private Applied bootstrap(WriteBatch batch, PointCommand.Bootstrap bootstrap)
+            throws IOException, RocksDBException {
+        if (!incarnation.equals(bootstrap.incarnation())) {
+            throw new StorageErrors.CheckFailed("Committed bootstrap has a different cluster incarnation");
+        }
+        if (state.watermark() == UNINITIALIZED_WATERMARK && storedProfile == null) {
+            // Only the first bootstrap fixes the profile; a later one keeps it, as it keeps the watermark.
+            batch.put(metadata, PROFILE_KEY, new byte[] {bootstrap.profile().encode()});
+            pendingProfile = bootstrap.profile();
+        }
+        long watermark = state.watermark() == UNINITIALIZED_WATERMARK
+                ? bootstrap.sampleMillis()
+                : state.watermark();
+        return new Applied(PointResult.Ack.OK, watermark, state.outcomeCount());
+    }
+
+    private void requireBootstrap() throws IOException {
+        if (state.watermark() == UNINITIALIZED_WATERMARK) {
+            throw new StorageErrors.CheckFailed("Point application requires a committed bootstrap");
+        }
+    }
+
+    private Applied applyMutation(WriteBatch batch, PointCommand.Mutation mutation)
+            throws RocksDBException, IOException {
+        requireBootstrap();
+        if (!incarnation.equals(mutation.incarnation())) {
+            return new Applied(PointResult.Rejected.MUTATION_INCARNATION_MISMATCH,
+                    state.watermark(), state.outcomeCount());
+        }
+        long watermark = Math.max(state.watermark(), mutation.sampleMillis());
+        int outcomeCount = pruneExpired(batch, watermark);
+        long expiration = mutation.timestampMillis() + RETENTION_MILLIS;
+        if (expiration <= watermark) {
+            return new Applied(PointResult.Rejected.MUTATION_EXPIRED, watermark, outcomeCount);
+        }
+        if (mutation.timestampMillis() > watermark + FUTURE_TOLERANCE_MILLIS) {
+            return new Applied(PointResult.Rejected.MUTATION_TIMESTAMP_AHEAD, watermark, outcomeCount);
+        }
+
+        // The incarnation is fixed for this store. The final 16 bytes unambiguously delimit the ID.
+        byte[] identity = mutation.key().concat(mutation.mutationId()).toByteArray();
+        byte[] retained = db.get(outcomes, identity);
+        if (retained != null) {
+            validateFingerprint(retained);
+            PointResult result = Arrays.equals(retained, mutation.fingerprint().toByteArray())
+                    ? PointResult.Ack.OK
+                    : PointResult.Rejected.MUTATION_ID_CONFLICT;
+            return new Applied(result, watermark, outcomeCount);
+        }
+        if (outcomeCount == outcomeBudget) {
+            return new Applied(PointResult.Rejected.RETRY_CAPACITY_EXHAUSTED, watermark, outcomeCount);
+        }
+
+        byte[] key = mutation.key().toByteArray();
+        switch (mutation) {
+            case PointCommand.Put put -> batch.put(values, key, put.value().toByteArray());
+            case PointCommand.Delete ignored -> batch.delete(values, key);
+        }
+        batch.put(outcomes, identity, mutation.fingerprint().toByteArray());
+        byte[] expiryKey = ByteBuffer.allocate(Long.BYTES + identity.length)
+                .putLong(expiration).put(identity).array();
+        batch.put(expiry, expiryKey, EMPTY);
+        return new Applied(PointResult.Ack.OK, watermark, outcomeCount + 1);
+    }
+
+    private int pruneExpired(WriteBatch batch, long watermark) throws RocksDBException, IOException {
+        int remaining = state.outcomeCount();
+        // RocksDB's default unsigned byte ordering gives (expiry, identity) order for these keys.
+        try (var iterator = db.newIterator(expiry)) {
+            iterator.seekToFirst();
+            for (int pruned = 0; pruned < MAX_PRUNED_PER_ATTEMPT && iterator.isValid(); pruned++) {
+                byte[] entry = iterator.key();
+                if (entry.length <= Long.BYTES + ID_BYTES
+                        || entry.length > Long.BYTES + ID_BYTES + PointCommand.MAX_KEY_BYTES) {
+                    throw new StorageErrors.CheckFailed("Malformed point expiry entry");
+                }
+                var encoded = ByteBuffer.wrap(entry);
+                long expiration = encoded.getLong();
+                long timestamp = encoded.getLong(entry.length - ID_BYTES) >>> 16;
+                if (expiration != timestamp + RETENTION_MILLIS || remaining == 0) {
+                    throw new StorageErrors.CheckFailed("Inconsistent point expiry entry");
+                }
+                if (expiration > watermark) {
+                    break;
+                }
+                byte[] identity = Arrays.copyOfRange(entry, Long.BYTES, entry.length);
+                validateFingerprint(db.get(outcomes, identity));
+                batch.delete(outcomes, identity);
+                batch.delete(expiry, entry);
+                remaining--;
+                iterator.next();
+            }
+            iterator.status();
+        }
+        return remaining;
+    }
+
+    private static void validateFingerprint(byte[] fingerprint) throws IOException {
+        if (fingerprint == null || fingerprint.length != FINGERPRINT_BYTES) {
+            throw new StorageErrors.CheckFailed("Invalid point outcome fingerprint");
+        }
+    }
+
+    private void stageProgress(WriteBatch batch, State next) throws RocksDBException {
+        byte[] encoded = ByteBuffer.allocate(2 * Integer.BYTES + 3 * Long.BYTES + ID_BYTES)
+                .putInt(FORMAT_VERSION).put(incarnation.toByteArray())
+                .putLong(next.term()).putLong(next.index()).putLong(next.watermark())
+                .putInt(next.outcomeCount()).array();
+        batch.put(metadata, STATE_KEY, encoded);
+        if (pendingCheckpointBinding != null) {
+            batch.put(metadata, CheckpointBinding.KEY, pendingCheckpointBinding);
+        }
+    }
+
+    private void persist(WriteBatch batch, State next) throws RocksDBException {
+        db.write(writes, batch);
+        state = next;
+        if (pendingProfile != null) {
+            storedProfile = pendingProfile;
+            pendingProfile = null;
+        }
+        pendingCheckpointBinding = null;
+    }
+
+    @Override
+    public synchronized void close() {
+        if (!closed) {
+            // Before the database: RocksDB.close frees it even under open snapshots and iterators. The state machine
+            // has already ended this generation's views outside its monitor (closeViews), so this backstop finds no
+            // borrower to wait for on those paths.
+            pins.close();
+            closed = true;
+            writes.close();
+            families.forEach(ColumnFamilyHandle::close);
+            db.close();
+        }
+    }
+}

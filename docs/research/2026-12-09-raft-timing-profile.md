@@ -6,9 +6,9 @@
 
 ## Method
 
-- [RaftTimingProbe](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/RaftTimingProbe.java) starts three child voters, each a separate JVM. Their data is on one disk, in the probe directory. They run the reference profile, with only the election and request timeouts under test changed.
+- [RaftTimingProbe](../../server/src/test/java/io/github/hisardb/point/RaftTimingProbe.java) starts three child voters, each a separate JVM. Their data is on one disk, in the probe directory. They run the reference profile, with only the election and request timeouts under test changed.
 - For 60 s the probe writes sequential 512-byte Puts. At the same time, [load.py](../../scripts/research/load.py) runs 0, 4, 8 or 16 fsync loops in the same directory.
-- It counts elections as increases of the highest term that any voter reports, sampled every 20 ms. A Put that meets a leader change is retried on the new leader ([SetupWrites](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/SetupWrites.java)), so its latency includes the unavailability.
+- It counts elections as increases of the highest term that any voter reports, sampled every 20 ms. A Put that meets a leader change is retried on the new leader ([SetupWrites](../../server/src/test/java/io/github/hisardb/point/SetupWrites.java)), so its latency includes the unavailability.
 - After the write phase, with no load, the probe kills the leader with SIGKILL. It measures two times: until another voter reports leadership, and until a Put commits there.
 - [raft_timing_matrix.sh](../../scripts/research/raft_timing_matrix.sh) ran three profiles × four loads × two repeats:
 

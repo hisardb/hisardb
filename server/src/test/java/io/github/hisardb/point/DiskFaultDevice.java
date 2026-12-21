@@ -1,0 +1,384 @@
+package io.github.hisardb.point;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * An ext4 filesystem on a dm-flakey device over a loop device of its own, for the Linux disk fault suites (M1-04;
+ * see docs/research/2026-12-08-disk-fault-layer.md). It needs
+ * Linux and passwordless {@code sudo}; {@link #requireAvailable()} fails, rather than skips, without them, because the
+ * suites run only when a workflow asks for them. Faults touch only this device: the backing image is a file under the
+ * test's temporary directory.
+ */
+final class DiskFaultDevice implements AutoCloseable {
+    private static final long COMMAND_TIMEOUT_SECONDS = 60;
+
+    private final String name;
+    private final String loop;
+    private final long sectors;
+    private final Path mountPoint;
+    private final String filesystem;
+    private final List<Path[]> binds = new ArrayList<>();
+    private boolean mounted;
+
+    private DiskFaultDevice(String name, String loop, long sectors, Path mountPoint, String filesystem) {
+        this.name = name;
+        this.filesystem = filesystem;
+        this.loop = loop;
+        this.sectors = sectors;
+        this.mountPoint = mountPoint;
+    }
+
+    /** Fails unless this host can create the device: Linux, passwordless sudo and the dm-flakey module. */
+    static void requireAvailable() throws IOException, InterruptedException {
+        if (!System.getProperty("os.name").equals("Linux")) {
+            throw new IOException("The disk fault suites need Linux, not " + System.getProperty("os.name"));
+        }
+        sudo("true");
+        sudo("modprobe", "dm_flakey");
+        System.out.println("Disk fault host: " + run(List.of("uname", "-srm")).strip());
+    }
+
+    /**
+     * Creates an image of {@code megabytes}, attaches it, puts a healthy dm-flakey device and a fresh ext4 filesystem
+     * on it and mounts it, empty and owned by this user, at {@code mountPoint}, which must be an empty directory.
+     */
+    static DiskFaultDevice create(Path image, Path mountPoint, int megabytes) throws IOException, InterruptedException {
+        return create(image, mountPoint, megabytes, "ext4");
+    }
+
+    /**
+     * Whether this host can make the filesystem: ext4 always, also as {@code ext4-fast_commit} (with fast commits,
+     * M1-21) and {@code ext4-nojournal} (without a journal, so nothing orders metadata changes, M1-22); xfs only if
+     * xfsprogs is installed (M1-21).
+     */
+    static boolean canMake(String filesystem) throws IOException, InterruptedException {
+        String tool = "mkfs." + filesystem;
+        return filesystem.startsWith("ext4") || run(List.of("sh", "-c", "if test -x /usr/sbin/" + tool + " || test -x /sbin/"
+                + tool + " || command -v " + tool + " >/dev/null; then echo found; fi"), true).contains("found");
+    }
+
+    /**
+     * Like {@link #create(Path, Path, int)} with {@code ext4} or {@code xfs} (M1-21). Only ext4 supports
+     * {@link #repair()} and {@link #remountReadOnly()}.
+     */
+    static DiskFaultDevice create(Path image, Path mountPoint, int megabytes, String filesystem)
+            throws IOException, InterruptedException {
+        if (!List.of("ext4", "ext4-fast_commit", "ext4-nojournal", "xfs").contains(filesystem)) {
+            throw new IllegalArgumentException("Unsupported filesystem " + filesystem);
+        }
+        run(List.of("truncate", "-s", megabytes + "M", image.toString()));
+        String loop = sudo("losetup", "-f", "--show", image.toString()).strip();
+        long sectors = Long.parseLong(sudo("blockdev", "--getsz", loop).strip());
+        var device = new DiskFaultDevice("hisardb-" + UUID.randomUUID(), loop, sectors, mountPoint, filesystem);
+        try {
+            sudo("dmsetup", "create", device.name, "--table", device.table(""));
+            if (filesystem.equals("ext4")) {
+                sudo("mkfs.ext4", "-q", "-F", device.path());
+            } else if (filesystem.equals("ext4-fast_commit")) {
+                sudo("mkfs.ext4", "-q", "-F", "-O", "fast_commit", device.path());
+            } else if (filesystem.equals("ext4-nojournal")) {
+                sudo("mkfs.ext4", "-q", "-F", "-O", "^has_journal", device.path());
+            } else {
+                sudo("mkfs.xfs", "-q", "-f", device.path());
+            }
+            device.mount();
+        } catch (IOException | InterruptedException | RuntimeException failure) {
+            device.closeAfter(failure);
+            throw failure;
+        }
+        return device;
+    }
+
+    /** Makes every later write to the device fail with EIO, without syncing the filesystem first. */
+    void failWrites() throws IOException, InterruptedException {
+        swap(table("1 error_writes"));
+    }
+
+    /**
+     * Makes writes succeed again after {@link #failWrites()} without unmounting, so the page cache, and the pages a
+     * failed writeback left clean, stay as they are: a container restarted on the same node sees that state (M1-20).
+     */
+    void healWrites() throws IOException, InterruptedException {
+        swap(table(""));
+    }
+
+    /**
+     * Counts the bytes of {@code file} that differ between a read through the page cache and an {@code O_DIRECT} read,
+     * which bypasses the cache: what the process sees but the device does not hold (M1-20).
+     */
+    static long bytesNotOnDevice(Path file) throws IOException {
+        int block = Math.toIntExact(Files.getFileStore(file).getBlockSize());
+        int chunk = 1 << 20;
+        var direct = java.nio.ByteBuffer.allocateDirect(chunk + block).alignedSlice(block);
+        var cached = java.nio.ByteBuffer.allocate(chunk);
+        long differing = 0;
+        try (var viaCache = java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.READ);
+                var viaDevice = java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.READ,
+                        com.sun.nio.file.ExtendedOpenOption.DIRECT)) {
+            long size = viaCache.size();
+            for (long position = 0; position < size; position += chunk) {
+                int length = (int) Math.min(chunk, size - position);
+                cached.clear().limit(length);
+                while (cached.hasRemaining() && viaCache.read(cached, position + cached.position()) > 0) {
+                    // Read the whole chunk.
+                }
+                // O_DIRECT reads whole blocks: round up, then compare only the file's bytes.
+                direct.clear().limit(Math.min(direct.capacity(), (length + block - 1) / block * block));
+                // A short read ends at the end of the file, at a position O_DIRECT cannot read from again.
+                while (direct.hasRemaining() && direct.position() % block == 0
+                        && viaDevice.read(direct, position + direct.position()) > 0) {
+                    // Read up to the end of the file.
+                }
+                for (int i = 0; i < length; i++) {
+                    if (i >= direct.position() || cached.get(i) != direct.get(i)) {
+                        differing++;
+                    }
+                }
+            }
+        }
+        return differing;
+    }
+
+    /**
+     * Makes every later read from the device fail with EIO while writes still succeed, without syncing the filesystem
+     * first. A read served from the page cache does not reach the device: see {@link #dropCaches()}.
+     */
+    void failReads() throws IOException, InterruptedException {
+        swap(table("1 error_reads"));
+    }
+
+    /**
+     * Makes ext4 remount this filesystem read-only, as it does after it detects an error: every later write fails
+     * with EROFS while reads still succeed and the device stays healthy. Sets the error behavior to remount-ro and
+     * raises a filesystem error through ext4's {@code trigger_fs_error} attribute. {@link #repair()} undoes it.
+     */
+    void remountReadOnly() throws IOException, InterruptedException {
+        sudo("mount", "-o", "remount,errors=remount-ro", mountPoint.toString());
+        String dm = "dm-" + sudo("dmsetup", "info", "-c", "--noheadings", "-o", "minor", name).strip();
+        sudo("sh", "-c", "echo hisardb-test > /sys/fs/ext4/" + dm + "/trigger_fs_error");
+    }
+
+    /**
+     * Writes back the dirty pages of every filesystem and drops the clean ones from the page cache, so that the next
+     * read of a file on this device reaches it. The kernel offers this only for the whole cache.
+     */
+    static void dropCaches() throws IOException, InterruptedException {
+        sudo("sh", "-c", "sync && echo 3 > /proc/sys/vm/drop_caches");
+    }
+
+    /**
+     * Makes the device healthy again after {@link #failWrites()}, {@link #failReads()} or {@link #remountReadOnly()}:
+     * unmounts, checks and repairs the filesystem as an operator would after the error, and mounts it again. Returns
+     * the repair's report.
+     */
+    String repair() throws IOException, InterruptedException {
+        swap(table(""));
+        unmount();
+        var check = new ProcessBuilder(List.of("sudo", "-n", "e2fsck", "-fy", path())).redirectErrorStream(true).start();
+        String report = new String(check.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        if (!check.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            check.destroyForcibly();
+            throw new IOException("e2fsck did not finish");
+        }
+        // 0: clean, 1: errors corrected. Anything else leaves the filesystem unusable.
+        if (check.exitValue() > 1) {
+            throw new IOException("e2fsck failed with status " + check.exitValue() + ":\n" + report);
+        }
+        mount();
+        return "e2fsck status " + check.exitValue() + "\n" + report;
+    }
+
+    /**
+     * Bind-mounts {@code source}, a directory outside this device, at {@code target}, a directory on it, so that a
+     * subtree of the voter stays on the normal disk. The bind is undone before every unmount and redone after every
+     * mount.
+     */
+    void bind(Path source, Path target) throws IOException, InterruptedException {
+        sudo("mount", "--bind", source.toString(), target.toString());
+        binds.add(new Path[] {source, target});
+    }
+
+    /**
+     * Keeps the kernel from writing back this filesystem's dirty pages on its own until the hold is closed: periodic
+     * writeback off and the dirty expiry at an hour (both host-wide), and the ext4 journal commit at an hour on this
+     * filesystem. Only a sync, memory pressure or a {@link #cut()} ends a dirty page then. A cut mounts with the default
+     * commit interval again; closing the hold restores the host-wide values.
+     */
+    AutoCloseable holdWriteback() throws IOException, InterruptedException {
+        String writeback = sudo("sysctl", "-n", "vm.dirty_writeback_centisecs").strip();
+        String expire = sudo("sysctl", "-n", "vm.dirty_expire_centisecs").strip();
+        AutoCloseable restore = () -> {
+            try {
+                sudo("sysctl", "-q", "-w", "vm.dirty_writeback_centisecs=" + writeback);
+            } finally {
+                sudo("sysctl", "-q", "-w", "vm.dirty_expire_centisecs=" + expire);
+            }
+        };
+        try {
+            sudo("sysctl", "-q", "-w", "vm.dirty_writeback_centisecs=0");
+            sudo("sysctl", "-q", "-w", "vm.dirty_expire_centisecs=360000");
+            if (filesystem.equals("ext4") || filesystem.equals("ext4-fast_commit")) {
+                sudo("mount", "-o", "remount,commit=3600", mountPoint.toString());
+            }
+        } catch (IOException | InterruptedException | RuntimeException failure) {
+            try {
+                restore.close();
+            } catch (Exception restoreFailed) {
+                failure.addSuppressed(restoreFailed);
+            }
+            throw failure;
+        }
+        return restore;
+    }
+
+    /** What a power-loss cut dropped. */
+    record Cut(long droppedSectors, long millis) {}
+
+    /**
+     * Simulates a power loss of this device after its writer was killed: suspends the device without syncing the
+     * filesystem, makes it drop every later write, unmounts (the unmount's flush is dropped), restores the normal
+     * table and mounts again. Fails if any sector reached the backing loop device between the cut and the remount,
+     * which would mean unsynced data was written after all.
+     */
+    Cut cut() throws IOException, InterruptedException {
+        long started = System.nanoTime();
+        sudo("dmsetup", "suspend", "--nolockfs", name);
+        String dm = "dm-" + sudo("dmsetup", "info", "-c", "--noheadings", "-o", "minor", name).strip();
+        String loopName = Path.of(loop).getFileName().toString();
+        long loopBefore = sectorsWritten(loopName);
+        long dmBefore = sectorsWritten(dm);
+        sudo("dmsetup", "load", name, "--table", table("1 drop_writes"));
+        sudo("dmsetup", "resume", name);
+        unmount();
+        long loopAfter = sectorsWritten(loopName);
+        long dmAfter = sectorsWritten(dm);
+        if (loopAfter != loopBefore) {
+            throw new IOException((loopAfter - loopBefore) + " sectors reached the loop device after the cut");
+        }
+        swap(table(""));
+        mount();
+        return new Cut(dmAfter - dmBefore, (System.nanoTime() - started) / 1_000_000);
+    }
+
+    private static long sectorsWritten(String device) throws IOException {
+        // Field 7 of /sys/block/<device>/stat counts the sectors written.
+        return Long.parseLong(Files.readString(Path.of("/sys/block", device, "stat")).strip().split("\\s+")[6]);
+    }
+
+    /** Syncs this filesystem, so that what was written so far survives a later fault. */
+    void sync() throws IOException, InterruptedException {
+        run(List.of("sync", "-f", mountPoint.toString()));
+    }
+
+    @Override
+    public void close() throws IOException {
+        closeAfter(null);
+    }
+
+    private void closeAfter(Throwable primary) throws IOException {
+        var failures = new ArrayList<String>();
+        try {
+            if (mounted) {
+                try {
+                    unmount();
+                } catch (IOException busy) {
+                    for (var bind : binds.reversed()) {
+                        run(List.of("sudo", "-n", "umount", "-l", bind[1].toString()), true);
+                    }
+                    sudo("umount", "-l", mountPoint.toString());
+                }
+            }
+            try {
+                sudo("dmsetup", "remove", name);
+            } catch (IOException missing) {
+                failures.add(missing.getMessage());
+            }
+            sudo("losetup", "-d", loop);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            failures.add("interrupted");
+        } catch (IOException failed) {
+            failures.add(failed.getMessage());
+        }
+        if (!failures.isEmpty()) {
+            var failure = new IOException("The disk fault device was not fully removed: " + failures);
+            if (primary != null) {
+                primary.addSuppressed(failure);
+            } else {
+                throw failure;
+            }
+        }
+    }
+
+    private void mount() throws IOException, InterruptedException {
+        sudo("mount", path(), mountPoint.toString());
+        mounted = true;
+        // The voter directory must look like any other: no lost+found next to the Raft storage.
+        Path lostAndFound = mountPoint.resolve("lost+found");
+        if (Files.exists(lostAndFound)) {
+            sudo("rmdir", lostAndFound.toString());
+        }
+        sudo("chown", run(List.of("id", "-u")).strip() + ":" + run(List.of("id", "-g")).strip(),
+                mountPoint.toString());
+        for (var bind : binds) {
+            sudo("mount", "--bind", bind[0].toString(), bind[1].toString());
+        }
+    }
+
+    private void unmount() throws IOException, InterruptedException {
+        for (var bind : binds.reversed()) {
+            sudo("umount", bind[1].toString());
+        }
+        sudo("umount", mountPoint.toString());
+        mounted = false;
+    }
+
+    /** Swaps the live table without syncing the filesystem first (dmsetup suspend --nolockfs). */
+    private void swap(String table) throws IOException, InterruptedException {
+        sudo("dmsetup", "suspend", "--nolockfs", name);
+        sudo("dmsetup", "load", name, "--table", table);
+        sudo("dmsetup", "resume", name);
+    }
+
+    private String table(String features) {
+        // Up for a long interval and never down: the features apply only while the device is down, so a table with
+        // features is written down-only instead.
+        return features.isEmpty() ? "0 " + sectors + " flakey " + loop + " 0 180 0"
+                : "0 " + sectors + " flakey " + loop + " 0 0 180 " + features;
+    }
+
+    private String path() {
+        return "/dev/mapper/" + name;
+    }
+
+    private static String sudo(String... command) throws IOException, InterruptedException {
+        var full = new ArrayList<String>(List.of("sudo", "-n"));
+        full.addAll(List.of(command));
+        return run(full);
+    }
+
+    private static String run(List<String> command) throws IOException, InterruptedException {
+        return run(command, false);
+    }
+
+    private static String run(List<String> command, boolean tolerateFailure)
+            throws IOException, InterruptedException {
+        var process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        if (!process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            throw new IOException("Timed out: " + command);
+        }
+        if (process.exitValue() != 0 && !tolerateFailure) {
+            throw new IOException(command + " failed with status " + process.exitValue() + ": " + output.strip());
+        }
+        return output;
+    }
+}

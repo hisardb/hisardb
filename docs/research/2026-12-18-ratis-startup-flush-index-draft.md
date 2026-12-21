@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: the log worker counts unsynced entries as flushed at startup
 
-Status: **filed** by the maintainer on December 21, 2026 as [RATIS-2889](https://issues.apache.org/jira/browse/RATIS-2889); the filed issue is authoritative. Evidence: backlog task M1-19, the [startup sync test](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/PointRaftLogStartupSyncDiskFaultIT.java) and its runs listed below. HisarDB works around the issue by syncing the retained log before the server starts ([ADR 0006 rule 2 amendment](../adr/0006-storage-failure-restart-and-disk-full.md)); it does not patch Ratis for it.
+Status: **filed** by the maintainer on December 21, 2026 as [RATIS-2889](https://issues.apache.org/jira/browse/RATIS-2889); the filed issue is authoritative. Evidence: backlog task M1-19, the [startup sync test](../../server/src/test/java/io/github/hisardb/point/PointRaftLogStartupSyncDiskFaultIT.java) and its runs listed below. HisarDB works around the issue by syncing the retained log before the server starts ([ADR 0006 rule 2 amendment](../adr/0006-storage-failure-restart-and-disk-full.md)); it does not patch Ratis for it.
 
 Searched before drafting (December 18, 2026, JIRA text search for `flushIndex`, `fsync`, `startup`, `page cache` and `flush index` in project RATIS): no matching report. Related but different: RATIS-1879 (log corruption with unsafe flush enabled), RATIS-797 (segment corruption after restart), RATIS-663 (watch requests and the follower flush index).
 
@@ -37,8 +37,8 @@ Actual: F reported flush index i, and entry i is not in its log.
 
 HisarDB's test does these steps with a HisarDB voter on Linux x86-64 (GitHub Actions `ubuntu-latest`, JDK 25):
 
-* Without the workaround, run [50185720781](https://github.com/sefamertkaya/hisardb/actions/runs/50185720781) (`cfa484e`, the test with the workaround reverted): three of three copies failed. Each restarted follower, alone, reported `flushed=19`; after the cut, entry 19 was not in its log.
-* With the workaround (forcing the files and directories before the server starts), run [50185725076](https://github.com/sefamertkaya/hisardb/actions/runs/50185725076) at `bc5b867`: five of five copies passed.
+* Without the workaround, run [50185720781](https://github.com/hisardb/hisardb/actions/runs/50185720781) (`cfa484e`, the test with the workaround reverted): three of three copies failed. Each restarted follower, alone, reported `flushed=19`; after the cut, entry 19 was not in its log.
+* With the workaround (forcing the files and directories before the server starts), run [50185725076](https://github.com/hisardb/hisardb/actions/runs/50185725076) at `bc5b867`: five of five copies passed.
 
 ### Suggested fix
 

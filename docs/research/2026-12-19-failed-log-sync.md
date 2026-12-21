@@ -39,7 +39,7 @@ Read on December 19, 2026.
 
 ## Probe
 
-[`FailedSyncPageCacheDiskFaultIT`](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/FailedSyncPageCacheDiskFaultIT.java) runs in the disk fault workflow:
+[`FailedSyncPageCacheDiskFaultIT`](../../server/src/test/java/io/github/hisardb/point/FailedSyncPageCacheDiskFaultIT.java) runs in the disk fault workflow:
 
 ```bash
 gh workflow run disk-faults.yml --ref <branch> -f tests=FailedSyncPageCacheDiskFaultIT
@@ -52,7 +52,7 @@ Setup:
 - The device is then made healthy again without a remount (`healWrites`).
 - One file is not preallocated: there, `B` extends the file.
 
-Result of [run 50414553173](https://github.com/sefamertkaya/hisardb/actions/runs/50414553173) (kernel `7.0.0-1020-azure`, x86-64, ext4 with default options):
+Result of [run 50414553173](https://github.com/hisardb/hisardb/actions/runs/50414553173) (kernel `7.0.0-1020-azure`, x86-64, ext4 with default options):
 
 | Observation | Preallocated file | Extended file |
 | --- | --- | --- |
@@ -111,10 +111,10 @@ The `cut()` model counts what reached the device mapper as durable, so it cannot
 
 ## Evidence
 
-- Without the fix: `PointRaftLogStartupSyncDiskFaultIT#aRestartedVoterDoesNotCountLogEntriesWhoseSyncFailedAsFlushed` failed 3 of 3 times in [run 50414877923](https://github.com/sefamertkaya/hisardb/actions/runs/50414877923) at `b915be3`. The restarted victim reported `flushed=19`, and after the power cut entry 19 was missing.
-- With the fix: run [50415253646](https://github.com/sefamertkaya/hisardb/actions/runs/50415253646) at `113fd16` passed 5 of 5.
-- After the review: both startup sync tests, the second letting the voter's own sync fail in Ratis's preallocated layout, passed 5 of 5 in [run 50424784945](https://github.com/sefamertkaya/hisardb/actions/runs/50424784945) at `8af872e`. Before each restart an `O_DIRECT` read showed the failure state: 590 bytes (the copied entry) and 45 bytes (the voter's own failed write) in the cache but not on the device.
-- At `8af872e`: the full disk fault suite, [run 50420956138](https://github.com/sefamertkaya/hisardb/actions/runs/50420956138) (66 tests), CI [run 50420957410](https://github.com/sefamertkaya/hisardb/actions/runs/50420957410) (409 tests) and local `mvn clean verify` passed.
+- Without the fix: `PointRaftLogStartupSyncDiskFaultIT#aRestartedVoterDoesNotCountLogEntriesWhoseSyncFailedAsFlushed` failed 3 of 3 times in [run 50414877923](https://github.com/hisardb/hisardb/actions/runs/50414877923) at `b915be3`. The restarted victim reported `flushed=19`, and after the power cut entry 19 was missing.
+- With the fix: run [50415253646](https://github.com/hisardb/hisardb/actions/runs/50415253646) at `113fd16` passed 5 of 5.
+- After the review: both startup sync tests, the second letting the voter's own sync fail in Ratis's preallocated layout, passed 5 of 5 in [run 50424784945](https://github.com/hisardb/hisardb/actions/runs/50424784945) at `8af872e`. Before each restart an `O_DIRECT` read showed the failure state: 590 bytes (the copied entry) and 45 bytes (the voter's own failed write) in the cache but not on the device.
+- At `8af872e`: the full disk fault suite, [run 50420956138](https://github.com/hisardb/hisardb/actions/runs/50420956138) (66 tests), CI [run 50420957410](https://github.com/hisardb/hisardb/actions/runs/50420957410) (409 tests) and local `mvn clean verify` passed.
 - One local full build before that failed in `CheckpointTransferIT`: a race in the test since M1-09, fixed in `8af872e` (the base already covered the applied index, so no capture was refused).
 
 ## Limits

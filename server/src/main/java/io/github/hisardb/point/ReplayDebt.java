@@ -1,0 +1,188 @@
+package io.github.hisardb.point;
+
+import java.io.IOException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+import java.util.regex.Pattern;
+
+/**
+ * The replay debt of a voter and the leader's admission against its bound (ADR 0009 decision C).
+ *
+ * <p>The debt {@code D} is the size of the Raft log after the voter's published base: what a restart replays. It is
+ * sampled from the segment files. A closed segment counts if it ends after the base, and the open segment always
+ * counts, so the sample overestimates by at most the segment holding the base and the preallocated tail of the open
+ * one, two segment sizes in all. Between samples, the leader adds what it admits: the command size plus a fixed
+ * per-entry overhead.
+ *
+ * <p>Before proposing, the leader reserves the entry's bytes atomically. A Put is rejected when the estimate would pass
+ * {@code D_max}; every other proposing request, Deletes and read markers included, when it would pass {@code D_max + G}.
+ * A rejection has no effect. A new sample replaces the estimate at each new term, when the published base moves, and
+ * at least once a second. Entries admitted but not yet written are then missing from the sample; Ratis's pending limit
+ * bounds them, which is why it is part of the bound.
+ */
+final class ReplayDebt {
+    /**
+     * A provisional per-entry overhead in bytes: the log entry header, the client and call ids and the segment framing.
+     * Deliberately high until it is measured; it only raises the estimate between samples.
+     */
+    static final long DEFAULT_ENTRY_OVERHEAD_BYTES = 256;
+    static final long DEFAULT_READ_ALLOWANCE_BYTES = 16L << 20;
+    /** The startup check's factor: M1-11a measured a restart at 1.2 to 2.2 times the replayed log. */
+    static final double RESTART_FACTOR = 2.5;
+    private static final long SAMPLE_INTERVAL_NANOS = 1_000_000_000L;
+    private static final Pattern CLOSED = Pattern.compile("log_(\\d+)-(\\d+)");
+    private static final Pattern OPEN = Pattern.compile("log_inprogress_(\\d+)");
+
+    /** Rejected because the replay debt is at its bound, before anything was proposed (reason CHECKPOINT_BACKLOG). */
+    static final class Backlog extends IOException implements StorageErrors.Classified {
+        Backlog(String message) {
+            super(message);
+        }
+
+        @Override
+        public StorageErrors.Kind kind() {
+            return StorageErrors.Kind.OUT_OF_SPACE;
+        }
+    }
+
+    record Limits(long maxBytes, long readAllowanceBytes, long entryOverheadBytes) {
+        Limits {
+            if (maxBytes <= 0 || readAllowanceBytes < 0 || entryOverheadBytes < 0
+                    || maxBytes > Long.MAX_VALUE / 4 || readAllowanceBytes > Long.MAX_VALUE / 4) {
+                throw new IllegalArgumentException("Invalid replay debt limits");
+            }
+        }
+
+        long markBytes() {
+            return maxBytes / 2;
+        }
+    }
+
+    private final Supplier<Path> logDirectory;
+    private final LongSupplier baseIndex;
+    private final LongSupplier nanoTime;
+    private final Limits limits;
+    private long sampleTerm = Long.MIN_VALUE;
+    private long sampleBase = Long.MIN_VALUE;
+    private long sampledAt;
+    private boolean sampled;
+    private long estimate;
+    private volatile long lastEstimate;
+
+    /**
+     * @param logDirectory the Raft log's current directory of this division, or null while it is not available
+     * @param baseIndex the published base's index, or -1 before the first one
+     */
+    ReplayDebt(Supplier<Path> logDirectory, LongSupplier baseIndex, LongSupplier nanoTime, Limits limits) {
+        this.logDirectory = logDirectory;
+        this.baseIndex = baseIndex;
+        this.nanoTime = nanoTime;
+        this.limits = limits;
+    }
+
+    Limits limits() {
+        return limits;
+    }
+
+    /** The last estimate, for the metric and the request mark. */
+    long estimate() {
+        return lastEstimate;
+    }
+
+    /**
+     * Reserves {@code commandBytes} plus the overhead for a proposal of the leader in {@code term}, or rejects it. A
+     * {@code put} is held at {@code D_max}, everything else at {@code D_max + G}. The check and the reservation are one
+     * step, so concurrent admissions never pass the limit together.
+     */
+    synchronized void admit(long term, boolean put, long commandBytes) throws IOException {
+        refreshLocked(term, false);
+        long size = Math.addExact(commandBytes, limits.entryOverheadBytes());
+        long limit = put ? limits.maxBytes() : limits.maxBytes() + limits.readAllowanceBytes();
+        if (estimate + size > limit) {
+            throw new Backlog("The replay debt " + estimate + " bytes is at its bound of " + limit
+                    + " bytes; nothing was proposed until a checkpoint publishes");
+        }
+        estimate += size;
+        lastEstimate = estimate;
+    }
+
+    /** Gives back a reservation whose proposal was not submitted. */
+    synchronized void release(long commandBytes) {
+        estimate = Math.max(0, estimate - commandBytes - limits.entryOverheadBytes());
+        lastEstimate = estimate;
+    }
+
+    /** Samples again if the sample is stale. Any role; the node's report thread calls it about once a second. */
+    synchronized long refresh(long term) throws IOException {
+        refreshLocked(term, false);
+        return estimate;
+    }
+
+    private void refreshLocked(long term, boolean force) throws IOException {
+        long base = baseIndex.getAsLong();
+        long now = nanoTime.getAsLong();
+        if (!force && sampled && term == sampleTerm && base == sampleBase && now - sampledAt < SAMPLE_INTERVAL_NANOS) {
+            return;
+        }
+        // A new term samples before it admits anything, so that entries appended as a follower are counted.
+        estimate = sample(logDirectory.get(), base);
+        lastEstimate = estimate;
+        sampleTerm = term;
+        sampleBase = base;
+        sampledAt = now;
+        sampled = true;
+    }
+
+    /** The bytes of the segments in {@code directory} that hold entries after {@code base}. */
+    static long sample(Path directory, long base) throws IOException {
+        if (directory == null) {
+            throw new RatisPointNode.UnavailableException("The Raft log is not available");
+        }
+        long total = 0;
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(directory, "log_*")) {
+            for (Path file : files) {
+                String name = file.getFileName().toString();
+                var closed = CLOSED.matcher(name);
+                boolean counts;
+                if (closed.matches()) {
+                    counts = Long.parseLong(closed.group(2)) > base;
+                } else {
+                    counts = OPEN.matcher(name).matches();
+                }
+                if (counts) {
+                    try {
+                        total = Math.addExact(total, Files.size(file));
+                    } catch (NoSuchFileException purged) {
+                        // Purged or closed under a new name meanwhile: the next sample sees its successor.
+                    }
+                }
+            }
+        }
+        return total;
+    }
+
+    /**
+     * The startup checks of ADR 0009 decision C4 and C3: {@code 2.5 × (D_max + G + P + 4096 × h + S) + F} must fit in the
+     * restart reserve {@code R}, where {@code F} is what a new store generation takes before it holds data, and the
+     * request mark must lie above what the sample alone may hold.
+     */
+    static void requireFits(Limits limits, long reserveBytes, long pendingBytes, long pendingElements,
+            long segmentBytes, long fixedGenerationBytes) {
+        double bound = (double) limits.maxBytes() + limits.readAllowanceBytes() + pendingBytes
+                + (double) pendingElements * limits.entryOverheadBytes() + segmentBytes;
+        if (RESTART_FACTOR * bound + fixedGenerationBytes > reserveBytes) {
+            throw new IllegalArgumentException("Replay debt bound exceeds the restart reserve: 2.5 x (" + limits.maxBytes()
+                    + " + " + limits.readAllowanceBytes() + " + " + pendingBytes + " + " + pendingElements + " x "
+                    + limits.entryOverheadBytes() + " + " + segmentBytes + ") + " + fixedGenerationBytes
+                    + " bytes is above " + reserveBytes);
+        }
+        if (limits.markBytes() <= 2 * segmentBytes + limits.readAllowanceBytes()) {
+            throw new IllegalArgumentException("The replay debt request mark " + limits.markBytes()
+                    + " bytes is not above two segments and the read allowance");
+        }
+    }
+}

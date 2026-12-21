@@ -26,7 +26,7 @@ Sources were read on December 8, 2026. Nothing but the probe below ran.
 
 [`scripts/research/disk_faults/probe.sh`](../../scripts/research/disk_faults/probe.sh) with [`FsProbe.java`](../../scripts/research/disk_faults/FsProbe.java), run by `.github/workflows/disk-fault-probe.yml` on every change to its files (removed after M1-04c, when the disk fault suites covered its checks) (`bash scripts/research/disk_faults/probe.sh <work-directory>` on any Linux host with passwordless sudo). It works only on a 256 MiB image file attached as a loop device, with ext4 on a dm-flakey device over it.
 
-Result of [run 48097692905](https://github.com/sefamertkaya/hisardb/actions/runs/48097692905) (commit a3dc085, December 8, 2026):
+Result of [run 48097692905](https://github.com/hisardb/hisardb/actions/runs/48097692905) (commit a3dc085, December 8, 2026):
 
 * **Host.** Ubuntu 24.04.5, kernel `7.0.0-1018-aws` x86-64, Temurin 25.0.5. `CONFIG_DM_FLAKEY=m` and `CONFIG_DM_LOG_WRITES=m` load with `sudo modprobe`; `dm_dust` is not built. `/dev/fuse` exists. `vm.dirty_expire_centisecs` 3000, `dirty_writeback_centisecs` 500. The runner image lists Azure and AWS kernels, so a later job may run another kernel; the workflow should fail, not skip, if a module is missing.
 * **Cut, with `commit=300` and with default mount options.** The program wrote five cases and exited; the cut and the remount took 85 to 97 ms.

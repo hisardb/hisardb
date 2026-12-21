@@ -1,0 +1,1582 @@
+package io.github.hisardb.point;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiPredicate;
+import java.util.function.Consumer;
+import java.util.function.LongConsumer;
+import org.apache.ratis.RaftConfigKeys;
+import org.apache.ratis.conf.Parameters;
+import org.apache.ratis.conf.RaftProperties;
+import org.apache.ratis.grpc.GrpcConfigKeys;
+import org.apache.ratis.proto.RaftProtos.AppendEntriesRequestProto;
+import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
+import org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto;
+import org.apache.ratis.proto.RaftProtos.ReplicationLevel;
+import org.apache.ratis.proto.RaftProtos.RequestVoteRequestProto;
+import org.apache.ratis.proto.RaftProtos.StartLeaderElectionRequestProto;
+import org.apache.ratis.proto.grpc.RaftServerProtocolServiceGrpc;
+import org.apache.ratis.protocol.ClientId;
+import org.apache.ratis.protocol.RaftClientReply;
+import org.apache.ratis.protocol.RaftClientRequest;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeer;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.protocol.SnapshotManagementRequest;
+import org.apache.ratis.protocol.exceptions.AlreadyClosedException;
+import org.apache.ratis.protocol.exceptions.LeaderNotReadyException;
+import org.apache.ratis.protocol.exceptions.LeaderSteppingDownException;
+import org.apache.ratis.protocol.exceptions.NotLeaderException;
+import org.apache.ratis.protocol.exceptions.NotReplicatedException;
+import org.apache.ratis.protocol.exceptions.ResourceUnavailableException;
+import org.apache.ratis.protocol.exceptions.ServerNotReadyException;
+import org.apache.ratis.protocol.exceptions.TimeoutIOException;
+import org.apache.ratis.rpc.CallId;
+import org.apache.ratis.rpc.SupportedRpcType;
+import org.apache.ratis.server.RaftServer;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.server.protocol.TermIndex;
+import org.apache.ratis.server.storage.RaftStorage.StartupOption;
+import org.apache.ratis.thirdparty.io.grpc.ForwardingServerCallListener.SimpleForwardingServerCallListener;
+import org.apache.ratis.thirdparty.io.grpc.Metadata;
+import org.apache.ratis.thirdparty.io.grpc.ServerCall;
+import org.apache.ratis.thirdparty.io.grpc.ServerCallHandler;
+import org.apache.ratis.thirdparty.io.grpc.ServerInterceptor;
+import org.apache.ratis.thirdparty.io.grpc.Status;
+import org.apache.ratis.util.SizeInBytes;
+
+/**
+ * Fixed-group reference node for a trusted local test environment.
+ * Recovery replays a retained log from genesis into a new point store.
+ */
+final class RatisPointNode implements AutoCloseable {
+    private static final String LOOPBACK = "127.0.0.1";
+    private static final SizeInBytes LOG_BATCH_BYTES = SizeInBytes.valueOf("4MB");
+    private static final SizeInBytes RPC_MESSAGE_BYTES = SizeInBytes.valueOf("8MB");
+    private static final SizeInBytes LOG_WRITE_BUFFER_BYTES = SizeInBytes.valueOf("8MB");
+    private static final SizeInBytes LOG_QUEUE_BYTES = SizeInBytes.valueOf("32MB");
+    private static final long SUBMISSION_TIMEOUT_MILLIS = 5_000;
+    private static final String RESTORE_PREFIX = "restore-";
+
+    private final RaftServer server;
+    private final RaftGroupId groupId;
+    private final ByteString incarnation;
+    private final ClientId clientId = ClientId.randomId();
+    private final RatisPointStateMachine stateMachine;
+    private final VoterGenesis voterOwner;
+    private final ScanRegistry scans;
+    private volatile ScanPages pages;
+    private volatile boolean scanRpc;
+    private volatile int scanPageLimit = DEFAULT_SCAN_PAGE_LIMIT;
+    private volatile long submissionTimeoutMillis = SUBMISSION_TIMEOUT_MILLIS;
+    private boolean closed;
+
+    private RatisPointNode(RaftServer server, RaftGroupId groupId, ByteString incarnation,
+            RatisPointStateMachine stateMachine, VoterGenesis voterOwner, ScanRegistry scans) {
+        this.server = server;
+        this.groupId = groupId;
+        this.incarnation = incarnation;
+        this.stateMachine = stateMachine;
+        this.voterOwner = voterOwner;
+        this.scans = scans;
+        this.pages = new ScanPages(scans, incarnation, stateMachine::scanReadFailed);
+    }
+
+    static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation)
+            throws IOException {
+        return start(directory, localId, group, incarnation, index -> {}, (term, index, command) -> {});
+    }
+
+    static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite)
+            throws IOException {
+        return start(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, (sender, receiver) -> true);
+    }
+
+    static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) throws IOException {
+        return start(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
+                properties -> {});
+    }
+
+    /** {@code tuning} adjusts the Ratis properties last. Tests use it to shrink log segments. */
+    static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning)
+            throws IOException {
+        return start(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage, tuning,
+                cut -> {});
+    }
+
+    /** {@code publisherHook} observes the checkpoint publication cut points. Tests use it to inject failures. */
+    static RatisPointNode start(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning,
+            CheckpointPublisher.Hook publisherHook) throws IOException {
+        return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
+                StartupOption.FORMAT, tuning, publisherHook);
+    }
+
+    static RatisPointNode recover(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation)
+            throws IOException {
+        return recover(directory, localId, group, incarnation, index -> {}, (term, index, command) -> {},
+                (sender, receiver) -> true);
+    }
+
+    static RatisPointNode recover(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) throws IOException {
+        return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
+                StartupOption.RECOVER, properties -> {}, cut -> {});
+    }
+
+    /** Like {@link #recover(Path, RaftPeerId, RaftGroup, ByteString)} with test hooks and Ratis tuning. */
+    static RatisPointNode recover(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            RocksPointStore.BeforeWrite beforeWrite, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage,
+            Consumer<RaftProperties> tuning) throws IOException {
+        return launch(directory, localId, group, incarnation, index -> {}, beforeWrite, allowPeerMessage,
+                StartupOption.RECOVER, tuning, cut -> {});
+    }
+
+    private static RatisPointNode launch(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, StartupOption option,
+            Consumer<RaftProperties> tuning, CheckpointPublisher.Hook publisherHook) throws IOException {
+        Objects.requireNonNull(directory, "directory");
+        Objects.requireNonNull(tuning, "tuning");
+        Objects.requireNonNull(localId, "localId");
+        Objects.requireNonNull(group, "group");
+        Objects.requireNonNull(incarnation, "incarnation");
+        Objects.requireNonNull(beforeLogFlush, "beforeLogFlush");
+        Objects.requireNonNull(beforeWrite, "beforeWrite");
+        Objects.requireNonNull(allowPeerMessage, "allowPeerMessage");
+        if (incarnation.size() != PointCommand.IDENTITY_BYTES || group.getPeer(localId) == null) {
+            throw new IllegalArgumentException("A 16-byte incarnation and a local voter in the group are required");
+        }
+        var ports = new HashSet<Integer>();
+        for (RaftPeer peer : group.getPeers()) {
+            if (peer.getStartupRole() != RaftPeerRole.FOLLOWER || !ports.add(loopbackPort(peer))) {
+                throw new IllegalArgumentException("Every voter must have a distinct local peer port");
+            }
+        }
+        boolean recovering = option == StartupOption.RECOVER;
+        Path log = directory.resolve("raft");
+        var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
+        // Before anything is written, so that a refused new voter leaves nothing behind.
+        StorageSpace.requireVolume(directory, storageReserve(raftProperties), storageHeadroom(raftProperties),
+                !recovering);
+        var debtLimits = replayDebtLimits(raftProperties);
+        VoterGenesis owner = recovering ? VoterGenesis.open(directory, localId, group, incarnation)
+                : VoterGenesis.create(directory, localId, group, incarnation);
+        RaftServer started = null;
+        var nodeReference = new java.util.concurrent.atomic.AtomicReference<RatisPointNode>();
+        RocksPointStore store = null;
+        CheckpointPublisher publisher = null;
+        CheckpointTransferService transfer = null;
+        LocalCheckpoints checkpoints = null;
+        ScanRegistry scans = null;
+        StorageSpace storage = null;
+        try {
+            storage = storageSpace(raftProperties, directory);
+            Duration sampleInterval = storageSampleInterval(raftProperties);
+            Path checkpointRoot = directory.resolve("checkpoints");
+            long replayThroughIndex = -1;
+            RatisLogRecovery.Accepted accepted = null;
+            Optional<CheckpointPublisher.Published> base = Optional.empty();
+            if (recovering) {
+                // First: what the log holds must be on the device before anything reads or counts it (M1-19).
+                RatisLogRecovery.syncRetained(log, group);
+                removeStaleRestores(directory);
+                StoreGenerations.removeLeftovers(directory);
+                var rebuild = rebuildSettings(raftProperties, directory, storage.reserveBytes());
+                String resetToken = raftProperties.get(REBUILD_LIMIT_RESET_KEY);
+                if (resetToken != null) {
+                    // ADR 0011 decision 9: a new token starts a new limit window without any edit of the record.
+                    RebuildRecord.applyReset(directory, resetToken, rebuild.clock().millis(), rebuild.events());
+                }
+                publisher = openOrRebuild(directory, log, localId, group, incarnation, publisherHook, rebuild);
+                base = publisher.current();
+                // Without a pointer the images may belong to a lost base. The specification allows an empty base
+                // only when the full history from genesis can be replayed, and verify below demands exactly that:
+                // a contiguous retained log from the first entry. A purged log must therefore never be accepted
+                // here (M1-02d3b4 keeps that requirement when verify learns to start after a base).
+                var loaded = PointRecoveryWitness.read(directory, incarnation);
+                var witnesses = new ArrayList<>(loaded.positions());
+                // The base is a durably applied position too: the retained log must hold it with the same term.
+                base.ifPresent(b -> witnesses.add(new PointRecoveryWitness.Position(b.term(), b.index())));
+                // A follower install records its base before publishing it, which is the only way a base may lie beyond
+                // the retained log (M1-02e6a).
+                accepted = RatisLogRecovery.verify(log, group, incarnation, LOG_BATCH_BYTES, witnesses,
+                        base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())).orElse(null),
+                        InstallRecord.read(directory), RebuildRecord.readBase(directory).orElse(null));
+                replayThroughIndex = accepted.replayThroughIndex();
+                RebuildRecord.retireBase(directory,
+                        base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())));
+                retireOldGenerations(directory, checkpointRoot, incarnation, loaded, witnesses, accepted, base);
+                // ADR 0006 decision 7: the new generation needs the reserve, now that the old ones are gone.
+                storage.requireRestartReserve();
+            } else {
+                Files.createDirectory(log);
+                publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation, publisherHook);
+            }
+            Path generation = directory.resolve(recovering
+                    ? StoreGenerations.REPLAY_PREFIX + UUID.randomUUID() : StoreGenerations.GENESIS);
+            if (base.isPresent()) {
+                store = CheckpointRestore.restore(publisher, generation,
+                        directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), LocalCheckpoints.identity(group, incarnation),
+                        publisher.maxBytes(), beforeWrite);
+                if (!publisher.current().equals(base)) {
+                    throw new StorageErrors.CheckFailed("The published base changed during restart");
+                }
+            } else {
+                store = RocksPointStore.create(generation, incarnation, beforeWrite);
+                // The new generation is a witness for what it applies from now on: its directory entry must survive a
+                // power loss. The restore path syncs it already.
+                StoreGenerations.syncDirectory(directory);
+            }
+            // Superseded images go only now, after the base has been verified against the log and used.
+            publisher.pruneSuperseded();
+            // An I/O error while pruning fences the publisher (ADR 0007), and this start then stops here.
+            publisher.current();
+            if (accepted != null) {
+                // Only after the installed base is restored: the log below it is then redundant.
+                RatisLogRecovery.retire(accepted);
+            }
+            checkpoints = LocalCheckpoints.over(publisher, store, group, incarnation);
+            TermIndex restoredBase = base.map(b -> TermIndex.valueOf(b.term(), b.index())).orElse(null);
+            var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
+                    checkpoints, restoredBase);
+            boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, true);
+            var profile = new ClusterProfile(followerInstall,
+                    raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, true));
+            var committed = store.committedProfile();
+            if (committed.isPresent() && !committed.get().equals(profile)) {
+                // ADR 0003 decision 8: a voter runs the switches that the cluster's first bootstrap fixed.
+                throw new IOException(RatisPointStateMachine.profileMismatch(committed.get(), profile));
+            }
+            machine.useProfile(profile);
+            machine.useFailStop(failStop(raftProperties));
+            // A prune runs under the publisher monitor: failing stop from another thread adds no lock order edge.
+            publisher.onStorageIoError(error -> machine.failStopLater(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED,
+                    error));
+            machine.useCheckpointBackoff(checkpointBackoff(raftProperties));
+            machine.useCheckpointTrigger(RaftServerConfigKeys.Snapshot.autoTriggerThreshold(raftProperties));
+            long submissionTimeout = submissionTimeout(raftProperties);
+            scans = new ScanRegistry(System::nanoTime, ScanRegistry.MAX_PINS, scanLease(raftProperties),
+                    scanTerminalHold(raftProperties));
+            machine.useScans(scans);
+            var record = recovering ? InstallRecord.read(directory) : List.<PointRecoveryWitness.Position>of();
+            for (var position : record) {
+                machine.keepInstallRecordUntilBeyond(position.index(), directory);
+            }
+            if (followerInstall) {
+                long reloadDeadline = raftProperties.getLong(INSTALL_RELOAD_DEADLINE_KEY,
+                        DEFAULT_INSTALL_RELOAD_DEADLINE_MILLIS);
+                if (reloadDeadline <= 0 || reloadDeadline > Duration.ofDays(1).toMillis()) {
+                    throw new IllegalArgumentException("The install reload deadline must be between 1 ms and one day");
+                }
+                var install = new FollowerInstall(machine, publisher, group, incarnation, localId, directory,
+                        beforeWrite, Duration.ofSeconds(60), Duration.ofMillis(reloadDeadline));
+                install.useReserve(storage.reserveBytes());
+                machine.useInstall(install);
+            }
+            if (raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, true)) {
+                transfer = new CheckpointTransferService(publisher, LocalCheckpoints.identity(group, incarnation),
+                        group.getPeers().stream().map(peer -> peer.getId().toString())
+                                .collect(java.util.stream.Collectors.toSet()), (file, offset) -> {},
+                        error -> machine.failStop(RatisPointStateMachine.TRANSFER_STORAGE_FAILED, error));
+                // ADR 0011 decision 8: a rebuilding peer that needs a newer base than this one gets it captured.
+                transfer.onOlderThanRequested(minimum -> {
+                    if (machine.getLastAppliedTermIndex().getIndex() < minimum) {
+                        return false;
+                    }
+                    // "Being captured" only when a capture was requested; otherwise the requester hears that this
+                    // base is too old and asks again later.
+                    var running = nodeReference.get();
+                    return running != null && running.requestCheckpointQuietly();
+                });
+            }
+            var transferService = transfer;
+            var parameters = new Parameters();
+            GrpcConfigKeys.Server.setServicesCustomizer(parameters, (builder, services) -> {
+                var guarded = builder.intercept(
+                        new PeerProtocolOnly(localId, allowPeerMessage, transferService != null));
+                return transferService == null ? guarded : guarded.addService(transferService.definition());
+            });
+            started = RaftServer.newBuilder()
+                    .setServerId(localId)
+                    .setGroup(group)
+                    .setStateMachineRegistry(id -> group.getGroupId().equals(id) ? machine : null)
+                    .setOption(option)
+                    .setProperties(raftProperties)
+                    .setParameters(parameters)
+                    .build();
+            started.start();
+            started.getDivision(group.getGroupId());
+            scans.startSweeper();
+            var node = new RatisPointNode(started, group.getGroupId(), incarnation, machine, owner, scans);
+            node.storage = storage;
+            node.voterRoot = directory;
+            nodeReference.set(node);
+            if (debtLimits != null) {
+                var division = started.getDivision(group.getGroupId());
+                node.replayDebt = new ReplayDebt(() -> division.getRaftStorage().getStorageDir().getCurrentDir().toPath(),
+                        () -> machine.publishedBase().map(TermIndex::getIndex).orElse(-1L), System::nanoTime,
+                        debtLimits);
+            }
+            machine.useReportRequest(() -> java.util.concurrent.locks.LockSupport.unpark(node.reporter));
+            var registry = scans;
+            storage.useActions(new StorageSpace.Actions() {
+                @Override
+                public void requestCheckpoint() {
+                    node.requestCheckpointQuietly();
+                    node.requestRecapture();
+                }
+
+                @Override
+                public void releaseViews() {
+                    registry.releaseAll();
+                }
+
+                @Override
+                public void probeFailed(Throwable failure) {
+                    machine.spaceProbeFailed(failure);
+                }
+            });
+            storage.start(sampleInterval, localId.toString());
+            node.transferService = transfer;
+            node.scanRpc = raftProperties.getBoolean(SCAN_RPC_KEY, true);
+            node.scanPageLimit = scanPageLimit(raftProperties);
+            node.submissionTimeoutMillis = submissionTimeout;
+            // After everything that can fail: the catch below does not stop this thread.
+            node.reporter.start();
+            // Last: a start that fails before this point throws, and the close of its division is not a fail stop.
+            machine.startedRunning();
+            return node;
+        } catch (IOException | RuntimeException | Error failure) {
+            closeAfterFailure(storage, failure);
+            closeAfterFailure(scans, failure);
+            closeAfterFailure(started, failure);
+            closeAfterFailure(checkpoints, failure);
+            closeAfterFailure(checkpoints == null ? publisher : null, failure);
+            closeAfterFailure(store, failure);
+            closeAfterFailure(owner, failure);
+            if (recovering && failure instanceof CompletionException) {
+                throw new IOException("Ratis could not recover the retained voter log", failure);
+            }
+            throw failure;
+        }
+    }
+
+    /**
+     * ADR 0006 decision 2, after the retained log was verified against every witness: makes the base the restart relies
+     * on durable, records the positions that still need checking in a new witness ledger, and retires every old
+     * generation, the genesis included. From here a stop leaves the ledger, which the next restart reads instead of
+     * the generations. The ledger keeps every position the log matched, the highest witness, which sets the serving
+     * fence, and the base; it leaves out only positions that the base covers below the retained log.
+     */
+    private static void retireOldGenerations(Path voterRoot, Path checkpointRoot, ByteString incarnation,
+            PointRecoveryWitness.Loaded loaded, List<PointRecoveryWitness.Position> witnesses,
+            RatisLogRecovery.Accepted accepted, Optional<CheckpointPublisher.Published> base) throws IOException {
+        // A kill right after a publication's pointer rename can leave a switched pointer that only the page cache
+        // holds (M1-04c). The ledger may name that base, so the switch must be durable first.
+        StoreGenerations.syncDirectory(checkpointRoot);
+        var ledger = new ArrayList<>(accepted.matched());
+        witnesses.stream().max(java.util.Comparator.comparingLong(PointRecoveryWitness.Position::index))
+                .ifPresent(ledger::add);
+        base.ifPresent(b -> ledger.add(new PointRecoveryWitness.Position(b.term(), b.index())));
+        WitnessLedger.write(voterRoot, incarnation, ledger);
+        for (Path generation : loaded.generations()) {
+            StoreGenerations.retire(voterRoot, generation);
+        }
+    }
+
+    /**
+     * Opens the checkpoint root, and first rebuilds it from a peer when its content is damaged, when an interrupted
+     * rebuild left none, or when its pointer is gone while the retained log starts after the first entry, which no
+     * purge allows without a published base (ADR 0011 decision 2). Every other failure is thrown as before.
+     */
+    private static CheckpointPublisher openOrRebuild(Path directory, Path log, RaftPeerId localId, RaftGroup group,
+            ByteString incarnation, CheckpointPublisher.Hook hook, BaseRebuild.Settings settings) throws IOException {
+        Path root = directory.resolve(BaseRebuild.ROOT);
+        if (BaseRebuild.prepare(directory)) {
+            BaseRebuild.rebuild(directory, log, group, incarnation, localId, LOG_BATCH_BYTES,
+                    "An interrupted rebuild left no checkpoint root", settings);
+        }
+        CheckpointPublisher publisher;
+        try {
+            publisher = LocalCheckpoints.openPublisher(root, group, incarnation, hook);
+        } catch (StorageErrors.BaseDamaged damaged) {
+            BaseRebuild.rebuild(directory, log, group, incarnation, localId, LOG_BATCH_BYTES, damaged.getMessage(),
+                    settings);
+            publisher = LocalCheckpoints.openPublisher(root, group, incarnation, hook);
+        }
+        try {
+            long first = RatisLogRecovery.firstRetainedIndex(log, group);
+            if (publisher.current().isEmpty() && first > 0) {
+                publisher.close();
+                publisher = null;
+                BaseRebuild.rebuild(directory, log, group, incarnation, localId, LOG_BATCH_BYTES,
+                        "The checkpoint pointer is missing while the retained Raft log starts at index " + first,
+                        settings);
+                publisher = LocalCheckpoints.openPublisher(root, group, incarnation, hook);
+            }
+            BaseRebuild.finish(directory);
+            return publisher;
+        } catch (IOException | RuntimeException | Error failure) {
+            if (publisher != null) {
+                publisher.close();
+            }
+            throw failure;
+        }
+    }
+
+    /** Test seam: a hook and an event listener for the rebuild of the voter in one directory. */
+    record RebuildSeam(BaseRebuild.Hook hook, Consumer<String> events) {}
+
+    static final java.util.Map<Path, RebuildSeam> REBUILD_SEAMS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static BaseRebuild.Settings rebuildSettings(RaftProperties properties, Path directory, long reserveBytes) {
+        String mode = properties.get(REBUILD_KEY, "automatic");
+        if (!mode.equals("automatic") && !mode.equals("never")) {
+            throw new IllegalArgumentException("The rebuild mode must be automatic or never");
+        }
+        long idle = properties.getLong(REBUILD_IDLE_TIMEOUT_KEY, DEFAULT_REBUILD_IDLE_TIMEOUT_MILLIS);
+        long deadline = properties.getLong(REBUILD_DEADLINE_KEY, DEFAULT_REBUILD_DEADLINE_MILLIS);
+        if (idle <= 0 || idle > Duration.ofHours(1).toMillis() || deadline <= 0
+                || deadline > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException(
+                    "The rebuild idle timeout must be at most one hour and its deadline at most one day");
+        }
+        var seam = REBUILD_SEAMS.get(directory.toAbsolutePath().normalize());
+        Consumer<String> standard = BaseRebuild.Settings.standardError();
+        Consumer<String> events = seam == null ? standard : standard.andThen(seam.events());
+        return new BaseRebuild.Settings(mode.equals("automatic"), Duration.ofMillis(idle), Duration.ofMillis(deadline),
+                reserveBytes, java.time.Clock.systemUTC(), seam == null ? step -> {} : seam.hook(), events);
+    }
+
+    /**
+     * The rebuild of a damaged base from a peer at start (ADR 0011): {@code automatic} (the default) or {@code never},
+     * which refuses the start as before.
+     */
+    static final String REBUILD_KEY = "hisardb.point.rebuild";
+
+    /**
+     * A token that the operator changes to start a new window of the rebuild limit (ADR 0011 decision 9), without any
+     * edit of the voter directory. The same token again resets nothing.
+     */
+    static final String REBUILD_LIMIT_RESET_KEY = "hisardb.point.rebuild.limit-reset";
+
+    /** How long a rebuild fetch may receive nothing before it leaves the peer, in milliseconds (default one minute). */
+    static final String REBUILD_IDLE_TIMEOUT_KEY = "hisardb.point.rebuild.idle-timeout-ms";
+
+    /** How long a rebuild may try the peers before the start is refused, in milliseconds (default 30 minutes). */
+    static final String REBUILD_DEADLINE_KEY = "hisardb.point.rebuild.deadline-ms";
+
+    static final long DEFAULT_REBUILD_IDLE_TIMEOUT_MILLIS = 60_000;
+    static final long DEFAULT_REBUILD_DEADLINE_MILLIS = Duration.ofMinutes(30).toMillis();
+
+    /**
+     * The rebuild counters for metrics (ADR 0011 decision 9): rebuilds ever recorded, in the last day, and the time and
+     * cause of the last one. Read from the durable history, so they survive restarts.
+     */
+    RebuildRecord.Counters rebuildCounters() throws IOException {
+        return RebuildRecord.Counters.of(RebuildRecord.readHistory(voterRoot), System.currentTimeMillis());
+    }
+
+    /** Removes generations that an interrupted restart built under a staging name. They are never authoritative. */
+    private static void removeStaleRestores(Path voterRoot) throws IOException {
+        try (var candidates = Files.newDirectoryStream(voterRoot, RESTORE_PREFIX + "*")) {
+            for (Path stale : candidates) {
+                CheckpointStage.deleteTree(stale);
+            }
+        }
+    }
+
+    private CheckpointTransferService transferService;
+    private volatile Path voterRoot;
+    private volatile StorageSpace storage;
+    private volatile ReplayDebt replayDebt;
+
+    /** The free-space level of this voter (ADR 0006). Package-private for tests, which may replace its probe. */
+    StorageSpace storage() {
+        return storage;
+    }
+
+    /**
+     * Asks for a checkpoint without waiting, so that Ratis can purge the log. Called when space is low and by the replay
+     * debt mark. A one-shot request is deposited only while the backoff is ready (ADR 0009 decision A5, revised).
+     */
+    boolean requestCheckpointQuietly() {
+        if (stateMachine.requestCheckpoint()) {
+            sendSnapshotRequest();
+            return true;
+        }
+        return false;
+    }
+
+    private final java.util.concurrent.atomic.AtomicBoolean recaptureRequested =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * Below Normal, lets the report thread replace the published image if it alone holds tables (ADR 0009 decision E).
+     * The capture runs there, so that the space sampler keeps sampling meanwhile.
+     */
+    private void requestRecapture() {
+        recaptureRequested.set(true);
+        java.util.concurrent.locks.LockSupport.unpark(reporter);
+    }
+
+    /** How many captures were started to replace the image at its own position. Exported as a metric. */
+    long recaptures() {
+        return stateMachine.recaptures();
+    }
+
+    /** Test hook: observe the chunks that the transfer service sends. Needs the transfer switch. */
+    void onTransferChunk(CheckpointTransferService.Hook hook) {
+        transferService.onChunk(hook);
+    }
+
+    /** Test hook: runs at the steps of a follower install. Needs the follower install switch. */
+    void onInstallStep(FollowerInstall.Hook hook) {
+        stateMachine.install().orElseThrow().onStep(hook);
+    }
+
+    /** Test hook for holding a reload until the state machine enters orderly shutdown. */
+    boolean orderlyCloseStarted() {
+        return stateMachine.orderlyCloseStarted();
+    }
+
+    /** Test hook: observe the follower installation callbacks. */
+    void observeInstall(RatisPointStateMachine.InstallObserver observer) {
+        stateMachine.observeInstall(observer);
+    }
+
+    /** How many times Ratis has reloaded this node's state machine from an installed base. */
+    long reloadsStarted() {
+        return stateMachine.reloadsStarted();
+    }
+
+    /** Test hook: runs at the local checkpoint cuts (captured, hashing) of this voter. */
+    void onLocalCheckpointCut(LocalCheckpoints.Hook hook) {
+        stateMachine.onLocalCheckpointCut(hook);
+    }
+
+    /** How many background publications failed, cancellations excluded. */
+    long failedPublications() {
+        return stateMachine.failedPublications();
+    }
+
+    /** The base Ratis last took from the state machine (ADR 0009 decision A4). */
+    Optional<TermIndex> reportedBase() {
+        return stateMachine.reportedBase();
+    }
+
+    /** The snapshot index Ratis itself holds: the last base {@code takeSnapshot} returned, which bounds its purge. */
+    long ratisSnapshotIndex() throws IOException {
+        return server.getDivision(groupId).getRaftLog().getSnapshotIndex();
+    }
+
+    /**
+     * Test hook: the creation gap of the snapshot requests this node sends (normally 1). A gap above the applied index
+     * makes Ratis answer each request from its gap check without calling {@code takeSnapshot}.
+     */
+    void useSnapshotRequestGap(long gap) {
+        snapshotRequestGap = gap;
+    }
+
+    private volatile long snapshotRequestGap = 1;
+
+    /** The first index the Raft log still holds: it rises when Ratis purges. */
+    long logStartIndex() throws IOException {
+        return server.getDivision(groupId).getRaftLog().getStartIndex();
+    }
+
+    /** The newest base this process published or restored, including one installed from the leader. */
+    Optional<TermIndex> publishedBase() {
+        return stateMachine.publishedBase();
+    }
+
+    /** What the last failed step of a follower install attempt was, if installation is enabled and one failed. */
+    Optional<Throwable> installFailure() {
+        return stateMachine.installFailure();
+    }
+
+    /** The base the point store was restored from at start, if restart used one. */
+    Optional<TermIndex> restoredFrom() {
+        return stateMachine.restoredFrom();
+    }
+
+    ByteString incarnation() {
+        return incarnation;
+    }
+
+    long currentTerm() throws IOException {
+        return server.getDivision(groupId).getInfo().getCurrentTerm();
+    }
+
+    /** Whether the state machine is fenced and refuses to serve until a restart. */
+    boolean isFenced() {
+        return stateMachine.isFenced();
+    }
+
+    boolean isLeader() throws IOException {
+        return server.getDivision(groupId).getInfo().isLeader();
+    }
+
+    record LogProgress(long flushed, long committed, long applied) {}
+
+    /** Samples the three indexes independently without waiting for point application. */
+    LogProgress logProgress() throws IOException {
+        var log = server.getDivision(groupId).getRaftLog();
+        return new LogProgress(log.getFlushIndex(), log.getLastCommittedIndex(),
+                stateMachine.getLastAppliedTermIndex().getIndex());
+    }
+
+    /**
+     * A one-line summary of this voter's Raft state for diagnostics: role, term, leader, the last log entry, the flush,
+     * commit, applied, snapshot and start indexes, and on a leader each follower's last RPC age with the next and match
+     * indexes Ratis keeps for it (in the order of its log appenders). Each value is read separately, not atomically.
+     */
+    String raftStateSummary() throws IOException {
+        var division = server.getDivision(groupId);
+        var info = division.getInfo();
+        var log = division.getRaftLog();
+        var summary = new StringBuilder()
+                .append("role=").append(info.getCurrentRole())
+                .append(" term=").append(info.getCurrentTerm())
+                .append(" leader=").append(info.getLeaderId())
+                .append(" last=").append(log.getLastEntryTermIndex())
+                .append(" flushed=").append(log.getFlushIndex())
+                .append(" committed=").append(log.getLastCommittedIndex())
+                .append(" applied=").append(stateMachine.getLastAppliedTermIndex().getIndex())
+                .append(" snapshot=").append(log.getSnapshotIndex())
+                .append(" start=").append(log.getStartIndex());
+        if (info.isLeader()) {
+            summary.append(" followers=").append(info.getRoleInfoProto().getLeaderInfo().getFollowerInfoList().stream()
+                            .map(f -> f.getId().getId().toStringUtf8() + "@" + f.getLastRpcElapsedTimeMs() + "ms")
+                            .toList())
+                    .append(" next=").append(java.util.Arrays.toString(info.getFollowerNextIndices()))
+                    .append(" match=").append(java.util.Arrays.toString(info.getFollowerMatchIndices()));
+        }
+        return summary.toString();
+    }
+
+    /**
+     * Publishes a checkpoint that covers the applied prefix, waits until Ratis has taken it, and returns the base this
+     * process has published (ADR 0009 decisions A4 and A6). The capture runs on this thread and the publication in the
+     * background; this thread waits for both, never under a lock. A capture or publication that this call started and
+     * that failed fails the call, as does a fenced or closed state machine. Without an applied bootstrap the base may
+     * stay empty, so callers compare the returned position with what they need.
+     */
+    Optional<TermIndex> takeCheckpoint(long timeoutSeconds) throws IOException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+        long applied = stateMachine.getLastAppliedTermIndex().getIndex();
+        stateMachine.checkpointCovering(applied, deadline, false);
+        stateMachine.awaitReported(deadline);
+        var base = stateMachine.publishedBase();
+        if (base.isPresent() && base.get().getIndex() >= applied) {
+            // Durable and covering the request: an install or a fail stop that began since does not undo it.
+            return base;
+        }
+        stateMachine.checkActive();
+        return base;
+    }
+
+    /**
+     * Sends Ratis a snapshot request without waiting for it, so that it calls {@code takeSnapshot} on its updater even
+     * when the log is idle. The reply proves nothing: Ratis also answers from its gap check and its request timeout.
+     */
+    private void sendSnapshotRequest() {
+        try {
+            snapshotRequest();
+        } catch (RuntimeException ignored) {
+            // Sent again by the report thread or at a later sample.
+        }
+    }
+
+    /** Sends Ratis one snapshot request and returns its reply. Package-private so that tests can watch replies. */
+    CompletableFuture<RaftClientReply> snapshotRequest() {
+        var request = SnapshotManagementRequest.newCreate(clientId, server.getId(), groupId, CallId.getAndIncrement(),
+                TimeUnit.SECONDS.toMillis(30), snapshotRequestGap);
+        return server.snapshotManagementAsync(request);
+    }
+
+    /**
+     * ADR 0009 decision A4: while a finished publication has not reached Ratis, asks again with growing spacing. Ratis
+     * skips a request while the applied index minus the reported base is below its gap, so the request is repeated
+     * until the reported base catches up. It holds no lock while sending.
+     */
+    private void reportLoop() {
+        long spacing = REPORT_SPACING_MIN_NANOS;
+        while (reporting) {
+            checkDebtMark();
+            // The request waits while a try of an install keeps captures off, and lapses at Normal.
+            if (recaptureRequested.get() && !stateMachine.installTryRunning()) {
+                recaptureRequested.set(false);
+                var space = storage;
+                if (space != null && space.level() != StorageSpace.Level.NORMAL) {
+                    if (!stateMachine.recaptureSuperseded()) {
+                        stateMachine.captureBetweenInstallTries();
+                    }
+                }
+            }
+            stateMachine.takeFinishedRecapture();
+            if (stateMachine.reportLagging()) {
+                sendSnapshotRequest();
+                java.util.concurrent.locks.LockSupport.parkNanos(spacing);
+                spacing = Math.min(spacing * 2, REPORT_SPACING_MAX_NANOS);
+            } else {
+                spacing = REPORT_SPACING_MIN_NANOS;
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.SECONDS.toNanos(1));
+            }
+        }
+    }
+
+    /**
+     * ADR 0009 decision C3: refreshes the debt sample on any role and, while the debt is at or above the request mark
+     * and the applied prefix is ahead of the base, asks for a checkpoint. The request is deposited only while the backoff
+     * is ready, so a failing publication is retried at the backoff's pace, for as long as the mark holds.
+     */
+    private void checkDebtMark() {
+        var debt = replayDebt;
+        if (debt == null) {
+            return;
+        }
+        try {
+            long estimate = debt.refresh(currentTerm());
+            long base = stateMachine.publishedBase().map(TermIndex::getIndex).orElse(-1L);
+            if (estimate >= debt.limits().markBytes() && !stateMachine.publicationPending()
+                    && stateMachine.getLastAppliedTermIndex().getIndex() > base) {
+                requestCheckpointQuietly();
+            }
+        } catch (IOException unavailable) {
+            failStopOnSampling(unavailable);
+        } catch (RuntimeException unavailable) {
+            // Sampled again on the next round.
+        }
+    }
+
+    /** ADR 0007: an I/O error reading the Raft log directory is not retried. Anything else is sampled again. */
+    private void failStopOnSampling(IOException failure) {
+        if (StorageErrors.isIoError(failure)) {
+            stateMachine.failStopLater(RatisPointStateMachine.DEBT_SAMPLE_FAILED, failure);
+        }
+    }
+
+    /** The voter's last replay debt estimate in bytes (ADR 0009 decision C5's metric), or -1 when it is off. */
+    long replayDebt() {
+        var debt = replayDebt;
+        return debt == null ? -1 : debt.estimate();
+    }
+
+    private static final long REPORT_SPACING_MIN_NANOS = TimeUnit.MILLISECONDS.toNanos(20);
+    private static final long REPORT_SPACING_MAX_NANOS = TimeUnit.SECONDS.toNanos(2);
+    private volatile boolean reporting = true;
+    private final Thread reporter = Thread.ofPlatform().daemon().name("hisardb-checkpoint-report")
+            .unstarted(this::reportLoop);
+
+    Optional<PointCommand> commandAt(long index) throws IOException {
+        var entry = server.getDivision(groupId).getRaftLog().get(index);
+        if (entry != null && entry.hasStateMachineLogEntry()) {
+            return Optional.of(RatisPointStateMachine.decodeCommand(entry));
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * The node's availability (ADR 0008 decision 3). {@code stopped} means a fail stop, which ends the process unless
+     * a test replaced the fail-stop action. M3-01 exposes this through the deployment's probes.
+     */
+    record Health(boolean serving, boolean stopped, String reason) {
+        static final Health SERVING = new Health(true, false, "");
+    }
+
+    /** Whether this node serves requests and, if not, why. */
+    Health health() {
+        return stateMachine.health();
+    }
+
+    /** This voter's own switches; its bootstrap proposes them as the cluster profile (ADR 0003 decision 8). */
+    ClusterProfile clusterProfile() {
+        return stateMachine.profile();
+    }
+
+    /** Serialize the point RPC response with changes to the serving fence. */
+    void replyWhileHealthy(Runnable reply) throws IOException {
+        stateMachine.replyWhileReady(reply);
+    }
+
+    /**
+     * Acquires a scan view (ADR 0004 decisions 2 to 5): reserves a pin, submits a fresh marker and returns the view
+     * only after a successful Ratis reply, if the marker's apply captured it in the term and on the store generation
+     * that are still current. Every other outcome, including cancelling the returned future, releases the
+     * reservation. A full budget fails with {@link ScanRegistry.CapacityExhausted} before anything is submitted. No
+     * view is lost or kept without an owner: the caller must release one it no longer needs, and its lease ends it
+     * anyway.
+     */
+    CompletableFuture<ScanRegistry.Captured> openScan(ScanQuery query) {
+        return openScan(query, () -> {});
+    }
+
+    /**
+     * Like {@link #openScan(ScanQuery)}; {@code settled} runs once when the marker's submission has ended, or at once
+     * if nothing was submitted. A cancelled acquisition completes before that, while its marker is still proposed.
+     */
+    CompletableFuture<ScanRegistry.Captured> openScan(ScanQuery query, Runnable settled) {
+        ByteString scanId;
+        long term;
+        try {
+            stateMachine.ensureReady();
+            var info = server.getDivision(groupId).getInfo();
+            term = info.getCurrentTerm();
+            if (!info.isLeader() || info.getCurrentTerm() != term) {
+                throw new UnavailableException("The local node is not the leader");
+            }
+            scanId = scans.reserve(query, term, stateMachine.storeGeneration());
+        } catch (IOException | RuntimeException failure) {
+            settled.run();
+            return CompletableFuture.failedFuture(failure);
+        }
+        var result = new CompletableFuture<ScanRegistry.Captured>();
+        // A cancelled or failed acquisition gives the reservation back, whatever state the marker reached.
+        result.whenComplete((view, failure) -> {
+            if (failure != null) {
+                scans.release(scanId);
+            }
+        });
+        submit(new PointCommand.ScanMarker(scanId)).whenComplete((applied, failure) -> {
+            try {
+                acquired(scanId, result, failure);
+            } finally {
+                settled.run();
+            }
+        });
+        return result;
+    }
+
+    private void acquired(ByteString scanId, CompletableFuture<ScanRegistry.Captured> result, Throwable failure) {
+        if (failure != null) {
+            result.completeExceptionally(failure instanceof CompletionException c && c.getCause() != null
+                    ? c.getCause() : failure);
+            return;
+        }
+        try {
+            beforeScanDelivery.run();
+            var view = scans.captured(scanId).orElseThrow(() -> new ScanRestartRequired(
+                    "The scan marker applied without capturing a view on this leader"));
+            var info = server.getDivision(groupId).getInfo();
+            if (!view.generation().equals(stateMachine.storeGeneration()) || !info.isLeader()
+                    || info.getCurrentTerm() != view.term()) {
+                throw new ScanRestartRequired("The term or store generation changed during the scan acquisition");
+            }
+            if (!result.complete(view)) {
+                scans.release(scanId);
+            }
+        } catch (IOException | RuntimeException rejected) {
+            result.completeExceptionally(rejected);
+        }
+    }
+
+    private volatile Runnable beforeScanDelivery = () -> {};
+
+    /** Test seam: runs after a scan marker's successful reply, before the view is checked and delivered. */
+    void beforeScanDelivery(Runnable hook) {
+        this.beforeScanDelivery = Objects.requireNonNull(hook, "hook");
+    }
+
+    /** The scan views of this process. Package-private for the page reader and tests. */
+    ScanRegistry scans() {
+        return scans;
+    }
+
+    /** Pages and tokens over the scan views of this process (M1-03c). The scan RPC (M1-03d) serves them. */
+    ScanPages pages() {
+        return pages;
+    }
+
+    /** Whether the point service serves Scan and CloseScan ({@link #SCAN_RPC_KEY}, on by default). */
+    boolean scanRpcEnabled() {
+        return scanRpc;
+    }
+
+    /** How many scan requests the point service serves at once, from marker to reply (M1-03e3). */
+    int scanPageLimit() {
+        return scanPageLimit;
+    }
+
+    /**
+     * Test seam: reads the pages of later requests through {@code cursors}, to inject iterator failures or delays. The new reader has a new
+     * token key, so tokens issued before no longer verify.
+     */
+    void useScanCursors(java.util.function.Function<org.rocksdb.RocksIterator, ScanPages.Cursor> cursors) {
+        byte[] secret = new byte[ScanToken.KEY_BYTES];
+        new java.security.SecureRandom().nextBytes(secret);
+        pages = new ScanPages(scans, incarnation, stateMachine::scanReadFailed, secret, cursors);
+    }
+
+    /**
+     * Admits a continuation of a live view (ADR 0004 decision 5): checks that this node still leads in the view's term
+     * on the view's store generation, submits a fresh marker and completes only after a successful Ratis reply, if the
+     * node then still leads in that term, the generation is unchanged and the view is live. Leading in the view's term
+     * at submission and at the reply means the marker entry has that term. A lost view, NotLeader, another term or
+     * generation release the view and fail with {@link ScanRestartRequired}. A marker that does not commit in time
+     * fails with the point path's {@link UnavailableException} or timeout and keeps the view for a retry in its term
+     * and lease.
+     */
+    CompletableFuture<ScanRegistry.Captured> confirmScan(ScanRegistry.Captured view) {
+        try {
+            stateMachine.ensureReady();
+            requireScanTerm(view);
+        } catch (IOException | RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+        var result = new CompletableFuture<ScanRegistry.Captured>();
+        submit(new PointCommand.ScanMarker(view.scanId())).whenComplete((applied, failure) -> {
+            try {
+                if (failure != null) {
+                    Throwable cause = failure instanceof CompletionException c && c.getCause() != null
+                            ? c.getCause() : failure;
+                    if (cause instanceof UnavailableException && cause.getCause() instanceof NotLeaderException) {
+                        scans.release(view.scanId());
+                        throw new ScanRestartRequired("The node stopped leading during the scan continuation");
+                    }
+                    // A transient failure keeps the view only while the node still leads in its term.
+                    requireScanTerm(view);
+                    result.completeExceptionally(cause);
+                    return;
+                }
+                beforeScanDelivery.run();
+                requireScanTerm(view);
+                result.complete(view);
+            } catch (IOException | RuntimeException rejected) {
+                result.completeExceptionally(rejected);
+            }
+        });
+        return result;
+    }
+
+    /**
+     * Checks that the view is live and that this node leads in the view's term on its store generation; otherwise
+     * releases the view and throws {@link ScanRestartRequired}. The scan RPC calls it again after a page is read.
+     */
+    void requireScanTerm(ScanRegistry.Captured view) throws IOException {
+        var info = server.getDivision(groupId).getInfo();
+        if (scans.captured(view.scanId()).isEmpty()) {
+            throw new ScanRestartRequired("The scan view is no longer live");
+        }
+        if (!info.isLeader() || info.getCurrentTerm() != view.term()
+                || !view.generation().equals(stateMachine.storeGeneration())) {
+            scans.release(view.scanId());
+            throw new ScanRestartRequired("The leadership term or store generation of the scan changed");
+        }
+    }
+
+    /** The generation of the store that applies now. */
+    ByteString storeGeneration() {
+        return stateMachine.storeGeneration();
+    }
+
+    /** RocksDB's count of the snapshots the current store generation holds. */
+    long liveSnapshots() throws IOException {
+        return stateMachine.liveSnapshots();
+    }
+
+    CompletableFuture<PointResult> submit(PointCommand command) {
+        try {
+            var space = storage;
+            var debt = replayDebt;
+            boolean leads = (space != null || debt != null) && leadsQuietly();
+            if (space != null && leads) {
+                // ADR 0006 decision 4: rejected before anything is proposed, so the attempt has no effect.
+                // Not atomic with the proposal: a node that becomes the leader in between proposes unchecked.
+                // Checked first, so that a leader both low on space and at its debt bound reports STORAGE_SPACE_LOW.
+                space.requireAdmits(command);
+            }
+            stateMachine.checkAdmission(command);
+            var encoded = PointCommandCodec.encode(command);
+            boolean reserved = false;
+            if (debt != null && leads) {
+                // ADR 0009 decision C2: the same leader-only, before-proposing rule as the space levels. The first
+                // admission of a term samples the log on this thread.
+                try {
+                    debt.admit(currentTerm(), command instanceof PointCommand.Put, encoded.size());
+                } catch (IOException sampling) {
+                    failStopOnSampling(sampling);
+                    throw sampling;
+                }
+                reserved = true;
+            }
+            var request = RaftClientRequest.newBuilder()
+                    .setClientId(clientId)
+                    .setServerId(server.getId())
+                    .setGroupId(groupId)
+                    .setCallId(CallId.getAndIncrement())
+                    .setType(RaftClientRequest.writeRequestType(ReplicationLevel.MAJORITY))
+                    .setMessage(new RatisPointStateMachine.LocalCommand(encoded))
+                    .build();
+            CompletableFuture<RaftClientReply> submitted;
+            try {
+                submitted = server.submitClientRequestAsync(request);
+            } catch (IOException | RuntimeException notSubmitted) {
+                if (reserved) {
+                    debt.release(encoded.size());
+                }
+                throw notSubmitted;
+            }
+            boolean held = reserved;
+            return submitted
+                    .handle((reply, failure) -> {
+                        if (held && notProposed(reply, failure)) {
+                            // Ratis refused it before appending, through the future: nothing entered the log.
+                            debt.release(encoded.size());
+                        }
+                        return complete(reply, failure, command);
+                    })
+                    .orTimeout(submissionTimeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (IOException | RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+    }
+
+    /** Whether Ratis refused a request before appending it to its log (ADR 0009 decision C2 releases its reservation). */
+    private static boolean notProposed(RaftClientReply reply, Throwable failure) {
+        Throwable cause = failure;
+        while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        if (cause == null && reply != null) {
+            cause = reply.getException();
+        }
+        return cause instanceof NotLeaderException || cause instanceof LeaderNotReadyException
+                || cause instanceof ResourceUnavailableException;
+    }
+
+    private boolean leadsQuietly() {
+        try {
+            return server.getDivision(groupId).getInfo().isLeader();
+        } catch (IOException | RuntimeException unknown) {
+            return false;
+        }
+    }
+
+    private PointResult complete(RaftClientReply reply, Throwable failure, PointCommand command) {
+        try {
+            if (failure != null) {
+                Throwable cause = failure instanceof CompletionException completion ? completion.getCause() : failure;
+                throw classify(cause);
+            }
+            if (!reply.isSuccess()) {
+                throw classify(reply.getException());
+            }
+            stateMachine.checkAdmission(command);
+            if (reply.getMessage() instanceof RatisPointStateMachine.LocalResult applied) {
+                return applied.result();
+            }
+            throw new StorageErrors.CheckFailed("Unexpected reply from the local point state machine");
+        } catch (IOException e) {
+            throw new CompletionException(e);
+        }
+    }
+
+    private static IOException classify(Throwable cause) {
+        return switch (cause) {
+            case UnavailableException unavailable -> unavailable;
+            case NotLeaderException _ -> new UnavailableException("The local node is not the leader", cause);
+            case LeaderNotReadyException _, LeaderSteppingDownException _, ServerNotReadyException _,
+                    AlreadyClosedException _, ResourceUnavailableException _, NotReplicatedException _,
+                    TimeoutIOException _ -> new UnavailableException("The local node cannot commit a point request", cause);
+            case null, default -> new IOException("Point consensus or application failed", cause);
+        };
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        var space = storage;
+        if (space != null) {
+            // First, so that no sample asks for a checkpoint or releases views while the node closes.
+            space.close();
+        }
+        reporting = false;
+        java.util.concurrent.locks.LockSupport.unpark(reporter);
+        stateMachine.beginOrderlyClose();
+        // Views end before Ratis closes the state machine, which then waits for any open iterator outside its monitor.
+        scans.close();
+        try (voterOwner; java.io.Closeable reports = this::awaitReporter; stateMachine; server) {
+            // Drain Ratis callbacks and close the point store before releasing directory ownership.
+        }
+    }
+
+    /**
+     * Waits, for a bounded time, until the report thread ends. It may still be removing the stage of a capture, which a
+     * successor on the same directory would clean up too.
+     */
+    private void awaitReporter() {
+        try {
+            if (reporter.isAlive() && Thread.currentThread() != reporter
+                    && !reporter.join(java.time.Duration.ofSeconds(10))) {
+                System.getLogger(RatisPointNode.class.getName()).log(System.Logger.Level.WARNING,
+                        "The checkpoint report thread still runs after the close");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Switch that serves the published checkpoint to peers (ADR 0003). On by default in the reference profile (M1-08);
+     * every voter must run the same value (ADR 0003 decision 8).
+     */
+    static final String CHECKPOINT_TRANSFER_KEY = "hisardb.point.checkpoint.transfer";
+
+    /**
+     * Internal switch, read from the Ratis properties that a test tuning sets. It lets the leader's installation
+     * notification reach the follower and runs the install attempt. On by default in the reference profile (M1-08);
+     * every voter must run the same value (ADR 0003 decision 8).
+     */
+    static final String FOLLOWER_INSTALL_KEY = "hisardb.point.follower.install";
+
+    /**
+     * What a fail stop does: {@code exit} (the default) ends the process with {@link FailStop#EXIT_STATUS};
+     * {@code fence} leaves the node fenced, for tests that run several voters in one JVM.
+     */
+    static final String FAIL_STOP_KEY = "hisardb.point.install.fail-stop";
+
+    /** How long an answered install may wait for Ratis to consume it before the node fails stop, in milliseconds. */
+    static final String INSTALL_RELOAD_DEADLINE_KEY = "hisardb.point.install.reload-deadline-ms";
+
+    static final long DEFAULT_INSTALL_RELOAD_DEADLINE_MILLIS = 30_000;
+
+    /**
+     * The first spacing of automatic checkpoint attempts after a failure, in milliseconds (default 1000). It doubles
+     * up to five minutes, or up to itself if that is longer. Internal, for tests.
+     */
+    static final String CHECKPOINT_BACKOFF_KEY = "hisardb.point.checkpoint.backoff-ms";
+
+    /**
+     * Whether the point service serves Scan and CloseScan (default true since M1-03e4, once the budgets of ADR 0004
+     * decision 9 are enforced). An operator can turn scans off; the service then answers them UNIMPLEMENTED.
+     */
+    static final String SCAN_RPC_KEY = "hisardb.point.scan.rpc";
+
+    /** The absolute lease of a scan view in milliseconds (default 30 seconds). Internal, for tests. */
+    static final String SCAN_LEASE_KEY = "hisardb.point.scan.lease-ms";
+
+    /** How long a view stays after its terminal continuation page, in milliseconds (default 10 s). Internal, for tests. */
+    static final String SCAN_TERMINAL_HOLD_KEY = "hisardb.point.scan.terminal-hold-ms";
+
+    /**
+     * How many scan requests the point service serves at once, from marker to reply (default 16). Each holds up to
+     * 2 MiB of rows and its serialized response; a request beyond the limit is refused before anything is proposed.
+     * Internal, for tests.
+     */
+    static final String SCAN_PAGE_LIMIT_KEY = "hisardb.point.scan.page-limit";
+
+    static final int DEFAULT_SCAN_PAGE_LIMIT = 16;
+
+    /** The storage reserve R in bytes (ADR 0006 decisions 4 and 9; default 1 GiB, M1-03e2). */
+    static final String STORAGE_RESERVE_KEY = "hisardb.point.storage.reserve-bytes";
+
+    /** The storage headroom H in bytes (ADR 0006 decisions 4 and 9; default 1 GiB, M1-03e2). */
+    static final String STORAGE_HEADROOM_KEY = "hisardb.point.storage.headroom-bytes";
+
+    /** How often the free space is sampled, in milliseconds (default 1000). Internal, for tests. */
+    static final String STORAGE_SAMPLE_KEY = "hisardb.point.storage.sample-ms";
+
+    /** The spacing of checkpoints asked for because space is low, in milliseconds (default 30 s). Internal. */
+    static final String STORAGE_CHECKPOINT_SPACING_KEY = "hisardb.point.storage.checkpoint-spacing-ms";
+
+    /**
+     * Whether the leader holds proposals by replay debt (ADR 0009 decision C, default true). Internal: tests whose
+     * reserve is too small for the startup check turn it off. Off, the node neither admits by debt nor requests
+     * checkpoints at the mark, and skips the startup check.
+     */
+    static final String REPLAY_DEBT_ADMISSION_KEY = "hisardb.point.replay-debt.admission";
+
+    /** The bound {@code D_max} in bytes. Default: a fifth of the storage reserve (provisional, ADR 0009). */
+    static final String REPLAY_DEBT_MAX_KEY = "hisardb.point.replay-debt.max-bytes";
+
+    /** The read allowance {@code G} in bytes (default 16 MiB, provisional). */
+    static final String REPLAY_DEBT_READ_ALLOWANCE_KEY = "hisardb.point.replay-debt.read-allowance-bytes";
+
+    /**
+     * The limits of ADR 0009 decision C, checked against the restart reserve, or null when debt admission is off.
+     * Refuses a start whose bound does not fit the reserve.
+     */
+    static ReplayDebt.Limits replayDebtLimits(RaftProperties properties) {
+        if (!properties.getBoolean(REPLAY_DEBT_ADMISSION_KEY, true)) {
+            return null;
+        }
+        long reserve = storageReserve(properties);
+        var limits = new ReplayDebt.Limits(properties.getLong(REPLAY_DEBT_MAX_KEY, reserve / 5),
+                properties.getLong(REPLAY_DEBT_READ_ALLOWANCE_KEY, ReplayDebt.DEFAULT_READ_ALLOWANCE_BYTES),
+                ReplayDebt.DEFAULT_ENTRY_OVERHEAD_BYTES);
+        ReplayDebt.requireFits(limits, reserve, RaftServerConfigKeys.Write.byteLimit(properties).getSize(),
+                RaftServerConfigKeys.Write.elementLimit(properties),
+                RaftServerConfigKeys.Log.segmentSizeMax(properties).getSize(), RocksPointStore.fixedGenerationBytes());
+        return limits;
+    }
+
+    /**
+     * Whether the leader rejects requests by space level (default true). Internal: tests turn it off to show that an
+     * out-of-space write still fails stop and that the restart preflight still applies.
+     */
+    static final String STORAGE_ADMISSION_KEY = "hisardb.point.storage.admission";
+
+    private static long storageReserve(RaftProperties properties) {
+        long reserve = properties.getLong(STORAGE_RESERVE_KEY, StorageSpace.DEFAULT_RESERVE_BYTES);
+        if (reserve < 0) {
+            throw new IllegalArgumentException("The storage reserve must be non-negative");
+        }
+        return reserve;
+    }
+
+    private static long storageHeadroom(RaftProperties properties) {
+        long headroom = properties.getLong(STORAGE_HEADROOM_KEY, StorageSpace.DEFAULT_HEADROOM_BYTES);
+        if (headroom < 0 || headroom > Long.MAX_VALUE - storageReserve(properties)) {
+            throw new IllegalArgumentException("The storage headroom must be non-negative and fit with the reserve");
+        }
+        return headroom;
+    }
+
+    private static StorageSpace storageSpace(RaftProperties properties, Path directory) {
+        long reserve = storageReserve(properties);
+        long headroom = storageHeadroom(properties);
+        long spacing = properties.getLong(STORAGE_CHECKPOINT_SPACING_KEY,
+                StorageSpace.DEFAULT_CHECKPOINT_SPACING.toMillis());
+        if (spacing <= 0 || spacing > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException("The checkpoint spacing must be between 1 ms and one day");
+        }
+        return new StorageSpace(directory, reserve, headroom, properties.getBoolean(STORAGE_ADMISSION_KEY, true),
+                Duration.ofMillis(spacing));
+    }
+
+    private static Duration storageSampleInterval(RaftProperties properties) {
+        long millis = properties.getLong(STORAGE_SAMPLE_KEY, StorageSpace.DEFAULT_SAMPLE_INTERVAL.toMillis());
+        if (millis <= 0 || millis > Duration.ofHours(1).toMillis()) {
+            throw new IllegalArgumentException("The storage sample interval must be between 1 ms and one hour");
+        }
+        return Duration.ofMillis(millis);
+    }
+
+    /** How long a local submission waits for its Ratis reply, in milliseconds (default 5 seconds). Internal, for tests. */
+    static final String SUBMISSION_TIMEOUT_KEY = "hisardb.point.submission-timeout-ms";
+
+    private static long submissionTimeout(RaftProperties properties) {
+        long millis = properties.getLong(SUBMISSION_TIMEOUT_KEY, SUBMISSION_TIMEOUT_MILLIS);
+        if (millis <= 0 || millis > Duration.ofHours(1).toMillis()) {
+            throw new IllegalArgumentException("The submission timeout must be between 1 ms and one hour");
+        }
+        return millis;
+    }
+
+    private static int scanPageLimit(RaftProperties properties) {
+        int limit = properties.getInt(SCAN_PAGE_LIMIT_KEY, DEFAULT_SCAN_PAGE_LIMIT);
+        if (limit < 1 || limit > 1024) {
+            throw new IllegalArgumentException("The scan page limit must be between 1 and 1,024");
+        }
+        return limit;
+    }
+
+    private static Duration scanTerminalHold(RaftProperties properties) {
+        long millis = properties.getLong(SCAN_TERMINAL_HOLD_KEY, ScanRegistry.TERMINAL_HOLD.toMillis());
+        if (millis < 0 || millis > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException("The terminal hold of a scan view must be between 0 and one day");
+        }
+        return Duration.ofMillis(millis);
+    }
+
+    private static Duration scanLease(RaftProperties properties) {
+        long millis = properties.getLong(SCAN_LEASE_KEY, ScanRegistry.LEASE.toMillis());
+        if (millis <= 0 || millis > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException("The scan lease must be between 1 ms and one day");
+        }
+        return Duration.ofMillis(millis);
+    }
+
+    private static CheckpointBackoff checkpointBackoff(RaftProperties properties) {
+        long initial = properties.getLong(CHECKPOINT_BACKOFF_KEY, CheckpointBackoff.INITIAL.toMillis());
+        if (initial <= 0 || initial > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException("The checkpoint backoff must be between 1 ms and one day");
+        }
+        var first = Duration.ofMillis(initial);
+        return new CheckpointBackoff(first, first.compareTo(CheckpointBackoff.MAX) > 0 ? first : CheckpointBackoff.MAX,
+                System::nanoTime);
+    }
+
+    private static FailStop failStop(RaftProperties properties) {
+        String value = properties.get(FAIL_STOP_KEY, "exit");
+        return switch (value) {
+            case "exit" -> FailStop.EXIT;
+            case "fence" -> FailStop.FENCE;
+            default -> throw new IllegalArgumentException("Unknown fail-stop action " + value);
+        };
+    }
+
+    static final org.apache.ratis.util.TimeDuration ELECTION_TIMEOUT_MIN =
+            org.apache.ratis.util.TimeDuration.valueOf(150, TimeUnit.MILLISECONDS);
+    static final org.apache.ratis.util.TimeDuration ELECTION_TIMEOUT_MAX =
+            org.apache.ratis.util.TimeDuration.valueOf(300, TimeUnit.MILLISECONDS);
+    static final org.apache.ratis.util.TimeDuration REQUEST_TIMEOUT =
+            org.apache.ratis.util.TimeDuration.valueOf(3, TimeUnit.SECONDS);
+
+    static RaftProperties properties(Path log, int port, Consumer<RaftProperties> tuning) {
+        var properties = new RaftProperties();
+        RaftConfigKeys.Rpc.setType(properties, SupportedRpcType.GRPC);
+        GrpcConfigKeys.Server.setHost(properties, LOOPBACK);
+        GrpcConfigKeys.Server.setPort(properties, port);
+        GrpcConfigKeys.setMessageSizeMax(properties, RPC_MESSAGE_BYTES);
+        // M1-07: the Ratis 3.2.1 defaults, pinned so that an upgrade cannot change them unnoticed. They gave the fastest
+        // failover and no leader change under the measured fsync load (docs/research/2026-12-09-raft-timing-profile.md).
+        RaftServerConfigKeys.Rpc.setTimeoutMin(properties, ELECTION_TIMEOUT_MIN);
+        RaftServerConfigKeys.Rpc.setTimeoutMax(properties, ELECTION_TIMEOUT_MAX);
+        RaftServerConfigKeys.Rpc.setRequestTimeout(properties, REQUEST_TIMEOUT);
+        RaftServerConfigKeys.setStorageDir(properties, List.of(log.toFile()));
+        RaftServerConfigKeys.Log.setUseMemory(properties, false);
+        RaftServerConfigKeys.Log.setUnsafeFlushEnabled(properties, false);
+        RaftServerConfigKeys.Log.setAsyncFlushEnabled(properties, false);
+        RaftServerConfigKeys.Log.setForceSyncNum(properties, 1);
+        RaftServerConfigKeys.Log.setCorruptionPolicy(properties, RaftServerConfigKeys.Log.CorruptionPolicy.EXCEPTION);
+        RaftServerConfigKeys.Log.setQueueByteLimit(properties, LOG_QUEUE_BYTES);
+        RaftServerConfigKeys.Log.setWriteBufferSize(properties, LOG_WRITE_BUFFER_BYTES);
+        RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, LOG_BATCH_BYTES);
+        RaftServerConfigKeys.Log.Appender.setInstallSnapshotEnabled(properties, false);
+        // Ratis purges only up to an index that takeSnapshot returned, which happens after durable publication.
+        // Its default gap and the whole-segment granularity bound the purge, and so do the commit indexes of known
+        // peers unless the purge may pass them (below). The updater checkpoints the applied prefix once the
+        // configured number of entries (Ratis default 400000) has been applied since the last base; without a
+        // trigger nothing would ever purge the log. A failed automatic attempt is spaced out by CheckpointBackoff.
+        RaftServerConfigKeys.Snapshot.setAutoTriggerEnabled(properties, true);
+        RaftServerConfigKeys.Snapshot.setTriggerWhenStopEnabled(properties, false);
+        RaftServerConfigKeys.Snapshot.setTriggerWhenRemoveEnabled(properties, false);
+        tuning.accept(properties);
+        if (RaftServerConfigKeys.Log.Appender.installSnapshotEnabled(properties)) {
+            // The peer interceptor admits InstallSnapshot on every voter (ADR 0003 decision 8), which is safe only while
+            // Ratis refuses chunks: notification mode is not tunable.
+            throw new IllegalArgumentException("Chunked snapshot installation is not supported");
+        }
+        if (RaftServerConfigKeys.Log.unsafeFlushEnabled(properties) || RaftServerConfigKeys.Log.asyncFlushEnabled(properties)
+                || RaftServerConfigKeys.Log.forceSyncNum(properties) != 1) {
+            // Every log write is synced before the next task runs, so a failed sync fails stop before a segment is
+            // closed, and only an open segment can hold pages whose sync failed (M1-20). Not tunable.
+            throw new IllegalArgumentException("The Raft log must sync every write before the next one");
+        }
+        if (properties.get(RaftServerConfigKeys.Log.PURGE_UPTO_SNAPSHOT_INDEX_KEY) == null) {
+            // Purging past a follower is safe only when the follower can install a checkpoint instead (ADR 0003
+            // decision 7, M1-02e7). Without install a lagging follower would stall for good, so the purge stays
+            // bounded by the commit indexes of known peers. A tuning may still set the key, for tests only.
+            RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, purgePastFollowers(properties));
+        }
+        requireLoopbackBinding(properties, port);
+        return properties;
+    }
+
+    /**
+     * ADR 0003 decision 9: the peer rule covers what Ratis will bind after the tuning, not only the peer addresses. One
+     * gRPC server on 127.0.0.1 at the voter's port, no separate admin or client server (Ratis opens one only for a
+     * positive port other than the server port) and no data stream.
+     */
+    static void requireLoopbackBinding(RaftProperties properties, int port) {
+        int serverPort = GrpcConfigKeys.Server.port(properties, ignored -> {});
+        boolean loopback = RaftConfigKeys.Rpc.type(properties, ignored -> {}) == SupportedRpcType.GRPC
+                && LOOPBACK.equals(GrpcConfigKeys.Server.host(properties, ignored -> {})) && serverPort == port
+                && sharedPort(GrpcConfigKeys.Admin.port(properties), serverPort)
+                && sharedPort(GrpcConfigKeys.Client.port(properties), serverPort)
+                && RaftConfigKeys.DataStream.type(properties, ignored -> {})
+                        == org.apache.ratis.datastream.SupportedDataStreamType.DISABLED;
+        if (!loopback) {
+            throw new IllegalArgumentException("Peer communication outside loopback requires mutual TLS, which this"
+                    + " build does not provide; the Raft server must bind one gRPC server to 127.0.0.1 at the peer port");
+        }
+    }
+
+    private static boolean sharedPort(int port, int serverPort) {
+        return port <= 0 || port == serverPort;
+    }
+
+    /** Whether this node both installs checkpoints as a follower and serves them as a leader. */
+    static boolean purgePastFollowers(RaftProperties properties) {
+        return properties.getBoolean(FOLLOWER_INSTALL_KEY, true)
+                && properties.getBoolean(CHECKPOINT_TRANSFER_KEY, true);
+    }
+
+    private static int loopbackPort(RaftPeer peer) {
+        String address = peer.getAddress();
+        if (address == null || !address.matches("127\\.0\\.0\\.1:[0-9]{1,5}")
+                || peer.getAdminAddress() != null || peer.getClientAddress() != null
+                || peer.getDataStreamAddress() != null) {
+            // ADR 0003 (maintainer decision, December 9, 2026): peer traffic outside loopback requires mutual TLS. This
+            // build has none (an M3 exit criterion), so it refuses to start instead of exposing the Raft and checkpoint
+            // transfer protocols unauthenticated.
+            throw new IllegalArgumentException("Peer communication outside loopback requires mutual TLS, which this"
+                    + " build does not provide; every peer needs a numeric loopback address only (127.0.0.1:port)");
+        }
+        int port = Integer.parseInt(address.substring(LOOPBACK.length() + 1));
+        if (port == 0 || port > 65_535) {
+            throw new IllegalArgumentException("Invalid loopback peer port");
+        }
+        return port;
+    }
+
+    private static void closeAfterFailure(AutoCloseable resource, Throwable failure) {
+        if (resource != null) {
+            try {
+                resource.close();
+            } catch (Exception cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+        }
+    }
+
+    /** The scan must start again: its view is gone or was never captured (reason SCAN_RESTART_REQUIRED). */
+    static final class ScanRestartRequired extends IOException implements StorageErrors.Classified {
+        ScanRestartRequired(String message) {
+            super(message);
+        }
+
+        @Override
+        public StorageErrors.Kind kind() {
+            return StorageErrors.Kind.STATE;
+        }
+    }
+
+    static final class UnavailableException extends IOException implements StorageErrors.Classified {
+        @Override
+        public StorageErrors.Kind kind() {
+            return StorageErrors.Kind.STATE;
+        }
+
+        UnavailableException(String message) {
+            super(message);
+        }
+
+        UnavailableException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /**
+     * A test filter of inbound peer messages that can also refuse AppendEntries alone, so that a voter still answers
+     * vote requests while it receives no log entries. A plain {@link BiPredicate} applies to every peer message.
+     */
+    interface PeerMessageFilter extends BiPredicate<RaftPeerId, RaftPeerId> {
+        boolean allowAppend(RaftPeerId sender, RaftPeerId receiver);
+    }
+
+    private static final class PeerProtocolOnly implements ServerInterceptor {
+        private static final Set<String> METHODS = Set.of(
+                RaftServerProtocolServiceGrpc.getRequestVoteMethod().getFullMethodName(),
+                RaftServerProtocolServiceGrpc.getStartLeaderElectionMethod().getFullMethodName(),
+                RaftServerProtocolServiceGrpc.getAppendEntriesMethod().getFullMethodName());
+
+        private final RaftPeerId localId;
+        private final BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage;
+
+        private final Set<String> methods;
+
+        private PeerProtocolOnly(RaftPeerId localId, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage,
+                boolean checkpointTransfer) {
+            this.localId = localId;
+            this.allowPeerMessage = allowPeerMessage;
+            var all = new java.util.HashSet<>(METHODS);
+            // Also without install: the profile runs Ratis in notification mode, where a chunk request is answered with
+            // a configuration mismatch, and a notification to a voter without install fails stop (ADR 0003 decision 8)
+            // instead of stalling it unseen.
+            all.add(RaftServerProtocolServiceGrpc.getInstallSnapshotMethod().getFullMethodName());
+            if (checkpointTransfer) {
+                all.add(CheckpointTransferService.FETCH);
+            }
+            this.methods = Set.copyOf(all);
+        }
+
+        @Override
+        public <Req, Resp> ServerCall.Listener<Req> interceptCall(ServerCall<Req, Resp> call,
+                Metadata headers, ServerCallHandler<Req, Resp> next) {
+            if (!methods.contains(call.getMethodDescriptor().getFullMethodName())) {
+                call.close(Status.UNIMPLEMENTED.withDescription("Only voting and log replication are enabled"),
+                        new Metadata());
+                return new ServerCall.Listener<>() {};
+            }
+            return new SimpleForwardingServerCallListener<Req>(next.startCall(call, headers)) {
+                private boolean rejected;
+
+                @Override
+                public void onMessage(Req message) {
+                    if (rejected) {
+                        return;
+                    }
+                    String sender = senderOf(message);
+                    if (sender.isEmpty()) {
+                        reject(Status.INVALID_ARGUMENT.withDescription("Missing Raft sender"));
+                    } else if (!allowed(message, RaftPeerId.valueOf(sender))) {
+                        reject(Status.UNAVAILABLE.withDescription("Raft peer path is unavailable"));
+                    } else {
+                        super.onMessage(message);
+                    }
+                }
+
+                @Override
+                public void onHalfClose() {
+                    if (!rejected) {
+                        super.onHalfClose();
+                    }
+                }
+
+                private void reject(Status status) {
+                    rejected = true;
+                    call.close(status, new Metadata());
+                }
+            };
+        }
+
+        private boolean allowed(Object message, RaftPeerId sender) {
+            if (message instanceof AppendEntriesRequestProto && allowPeerMessage instanceof PeerMessageFilter filter) {
+                return filter.allowAppend(sender, localId);
+            }
+            return allowPeerMessage.test(sender, localId);
+        }
+
+        private static String senderOf(Object message) {
+            if (message instanceof byte[] raw) {
+                try {
+                    return io.github.hisardb.v1.CheckpointFetchRequest.parseFrom(raw).getRequesterId();
+                } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                    return "";
+                }
+            }
+            var request = requestHeader(message);
+            return request == null ? "" : request.getRequestorId().toStringUtf8();
+        }
+
+        private static RaftRpcRequestProto requestHeader(Object message) {
+            // The listener sees each message, including appends on a previously opened stream.
+            return switch (message) {
+                case RequestVoteRequestProto vote -> vote.getServerRequest();
+                case StartLeaderElectionRequestProto election -> election.getServerRequest();
+                case AppendEntriesRequestProto append -> append.getServerRequest();
+                case org.apache.ratis.proto.RaftProtos.InstallSnapshotRequestProto install ->
+                        install.getServerRequest();
+                case null, default -> null;
+            };
+        }
+    }
+}

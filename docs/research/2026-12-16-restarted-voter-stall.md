@@ -38,9 +38,9 @@ Before this task, child voters logged through SLF4J's no-op provider, so no fail
 
 | Run | Commit | Selection | Copies | Result |
 | --- | --- | --- | --- | --- |
-| [49749016894](https://github.com/sefamertkaya/hisardb/actions/runs/49749016894) | `9f95a13` | `PointReplayDebtDiskFaultIT`, `PointCheckpointCrashIT` (19 cases), `PointRestartIT` (5 cases) | 20 | 19 copies passed. Copy 14 failed while filling the log: a Put timed out in consensus (below) |
-| [49751708178](https://github.com/sefamertkaya/hisardb/actions/runs/49751708178) | `1849cf2` | `PointReplayDebtDiskFaultIT` | 30 | All passed; replay timelines below |
-| [49753596200](https://github.com/sefamertkaya/hisardb/actions/runs/49753596200) | `1849cf2` | `PointCheckpointCrashIT`, `PointRestartIT` | 40 | 37 copies ran and passed (703 and 185 cases). GitHub did not start three jobs: "recent account payments have failed or your spending limit needs to be increased" |
+| [49749016894](https://github.com/hisardb/hisardb/actions/runs/49749016894) | `9f95a13` | `PointReplayDebtDiskFaultIT`, `PointCheckpointCrashIT` (19 cases), `PointRestartIT` (5 cases) | 20 | 19 copies passed. Copy 14 failed while filling the log: a Put timed out in consensus (below) |
+| [49751708178](https://github.com/hisardb/hisardb/actions/runs/49751708178) | `1849cf2` | `PointReplayDebtDiskFaultIT` | 30 | All passed; replay timelines below |
+| [49753596200](https://github.com/hisardb/hisardb/actions/runs/49753596200) | `1849cf2` | `PointCheckpointCrashIT`, `PointRestartIT` | 40 | 37 copies ran and passed (703 and 185 cases). GitHub did not start three jobs: "recent account payments have failed or your spending limit needs to be increased" |
 
 **Replay after the restart at the bound, 128-byte values, 30 runs.**
 - In every run the voter restored from no base (`base=-1`): the held publication left nothing published, so the whole log replayed from genesis.
@@ -94,7 +94,7 @@ The loop's precondition is a leader `matchIndex` above the follower's real last 
 
 ### `PointRestartIT`: no exit after an orderly stop
 
-[CI run 49447219745](https://github.com/sefamertkaya/hisardb/actions/runs/49447219745) ran at `3541a43`, the commit that started background publications. In it, a follower restarted over a torn store WAL tail and reached the barrier, then did not exit within 20 s of an orderly stop. It has not recurred: not in later CI runs, and not in 57 Linux copies of the class here.
+[CI run 49447219745](https://github.com/hisardb/hisardb/actions/runs/49447219745) ran at `3541a43`, the commit that started background publications. In it, a follower restarted over a torn store WAL tail and reached the barrier, then did not exit within 20 s of an orderly stop. It has not recurred: not in later CI runs, and not in 57 Linux copies of the class here.
 
 The source offers two waits that could hold an exit:
 - The state machine close waits for a publication thread to end. A cancelled publication stops at its next cancellation check.
@@ -110,6 +110,6 @@ Neither is confirmed; backlog task M1-17 waits for a recurrence, which will now 
 
 ## Verification state
 
-- CI passed on `1849cf2` ([run 49751708748](https://github.com/sefamertkaya/hisardb/actions/runs/49751708748)): 9 protocol, 228 unit and 132 integration tests.
-- The full disk fault suite passed on `6a30355`, whose code equals `1849cf2` ([run 50166485416](https://github.com/sefamertkaya/hisardb/actions/runs/50166485416), December 17, 2026): 53 tests in 9 classes. Its 128-byte restart replayed 64,760 entries in 25.8 s, and the 1 MiB case 195 entries in 1.1 s. Two earlier dispatches had been refused by GitHub because of the account's billing state (run 49757447261, and three copies of run 49753596200).
+- CI passed on `1849cf2` ([run 49751708748](https://github.com/hisardb/hisardb/actions/runs/49751708748)): 9 protocol, 228 unit and 132 integration tests.
+- The full disk fault suite passed on `6a30355`, whose code equals `1849cf2` ([run 50166485416](https://github.com/hisardb/hisardb/actions/runs/50166485416), December 17, 2026): 53 tests in 9 classes. Its 128-byte restart replayed 64,760 entries in 25.8 s, and the 1 MiB case 195 entries in 1.1 s. Two earlier dispatches had been refused by GitHub because of the account's billing state (run 49757447261, and three copies of run 49753596200).
 - An independent read-only source review checked the RATIS-2523 analysis and the patch's coverage (December 16, 2026). It found the `overlappingAppendStart` gap above and no path for the loop in M1-16.

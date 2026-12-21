@@ -36,7 +36,7 @@
   - Linux: `gh workflow run research-probe.yml --ref m1-18 -f probe=StoreSyncThroughputProbe -f samples=3 -f puts=20000 -f writers=256 -f value_bytes=128`.
   - macOS: the same class with the arguments `DIR 3 20000 256 128` on the server's compile classpath.
 
-**Linux runner** ([run 50178314456](https://github.com/sefamertkaya/hisardb/actions/runs/50178314456), commit `e27a805`, 2 CPUs, JDK 25.0.5.1). No Put failed.
+**Linux runner** ([run 50178314456](https://github.com/hisardb/hisardb/actions/runs/50178314456), commit `e27a805`, 2 CPUs, JDK 25.0.5.1). No Put failed.
 
 | Round | Mode | One at a time (ms) | Puts/s, 256 in flight | All voters applied (s) |
 | --- | --- | --- | --- | --- |

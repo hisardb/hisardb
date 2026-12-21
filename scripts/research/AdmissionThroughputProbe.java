@@ -1,4 +1,4 @@
-package io.github.sefamertkaya.hisardb.point;
+package io.github.hisardb.point;
 
 import com.google.protobuf.ByteString;
 import java.io.IOException;
@@ -52,9 +52,9 @@ import org.apache.ratis.server.protocol.TermIndex;
  * <pre>
  * mvn -B -o -q -pl server -am compile dependency:build-classpath -Dmdep.outputFile=/tmp/cp.txt
  * javac -d /tmp/probe -cp server/target/classes:$(cat /tmp/cp.txt) scripts/research/AdmissionThroughputProbe.java \
- *     server/src/test/java/io/github/sefamertkaya/hisardb/point/PointFaultCluster.java
+ *     server/src/test/java/io/github/hisardb/point/PointFaultCluster.java
  * java --enable-native-access=ALL-UNNAMED -cp /tmp/probe:server/target/classes:$(cat /tmp/cp.txt) \
- *     io.github.sefamertkaya.hisardb.point.AdmissionThroughputProbe /tmp/adm 1024 R1024,off1024 120 4
+ *     io.github.hisardb.point.AdmissionThroughputProbe /tmp/adm 1024 R1024,off1024 120 4
  * </pre>
  */
 public final class AdmissionThroughputProbe {

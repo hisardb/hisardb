@@ -1,4 +1,4 @@
-package io.github.sefamertkaya.hisardb.point;
+package io.github.hisardb.point;
 
 import com.google.protobuf.ByteString;
 import java.nio.file.Files;

@@ -25,7 +25,7 @@ for ((repeat = 1; repeat <= repeats; repeat++)); do
             run=$((run + 1))
             dir="$out/run-$run"
             if java --enable-native-access=ALL-UNNAMED -cp "$classpath" \
-                io.github.sefamertkaya.hisardb.point.RaftTimingProbe "$dir" "r$repeat" "$min" "$max" "$request" \
+                io.github.hisardb.point.RaftTimingProbe "$dir" "r$repeat" "$min" "$max" "$request" \
                 "$load" "$seconds" > "$dir.log" 2>&1; then
                 grep '^RESULT' "$dir.log" >> "$out/results.txt"
             else

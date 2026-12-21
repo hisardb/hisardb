@@ -13,7 +13,7 @@ set -euo pipefail
 out=$1 rounds=$2 branch_cp=$3 main331=$4 main331_cp=$5
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 upstream="$HOME/.m2/repository/org/apache/ratis/ratis-server/3.2.1/ratis-server-3.2.1.jar"
-probe=io.github.sefamertkaya.hisardb.point.PointWriteThroughputProbe
+probe=io.github.hisardb.point.PointWriteThroughputProbe
 args=(300 1500 64)
 mkdir -p "$out"
 

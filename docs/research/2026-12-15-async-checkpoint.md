@@ -79,12 +79,12 @@ Reusing digests makes `C` follow the table bytes written since the previous base
 
 The old synchronous pipeline is still measured once per sample in the same run (`SAMPLE totalMs`), for comparison. Sample 1 of each size has no reference image, so it hashes everything.
 
-The paced write rate is half the load rate: 42, 29 and 25 MiB/s on macOS. With unpaced writes, the 4 GiB Linux run filled the runner's disk ([run 49447294619](https://github.com/sefamertkaya/hisardb/actions/runs/49447294619)).
+The paced write rate is half the load rate: 42, 29 and 25 MiB/s on macOS. With unpaced writes, the 4 GiB Linux run filled the runner's disk ([run 49447294619](https://github.com/hisardb/hisardb/actions/runs/49447294619)).
 
 **macOS** (Apple M2, 8 cores, 16 GiB RAM, APFS, Java 25.0.2, page cache not dropped). Command:
 
 ```
-java --enable-native-access=ALL-UNNAMED -cp <probe>:server/target/classes:<deps> io.github.sefamertkaya.hisardb.point.CheckpointCostProbe <dir> 1024,4096,16384 3 false
+java --enable-native-access=ALL-UNNAMED -cp <probe>:server/target/classes:<deps> io.github.hisardb.point.CheckpointCostProbe <dir> 1024,4096,16384 3 false
 ```
 
 | Store | Capture (stops apply) | Background publication | Hashed / reused bytes, samples 2–3 | Apply during publication: mean / max | Old synchronous stall |
@@ -101,7 +101,7 @@ Without a publication, a Put took 12, 17 and 20 ms on average while the store lo
 2. **Writes during a publication slow down but do not stall.** The longest Put was 208 ms at 16 GiB. The mean rises at most to about 2.7 times the unloaded mean, because the hashing reads compete for the device.
 3. **Reuse cuts the bytes hashed by 1.5 to 23 times after the first checkpoint.** It covers 34% to 96% of the image bytes. What remains is what changed since the previous base: new tables from flushes and compactions. Under these 5% overwrites, compactions rewrite large tables, so the share varies from sample to sample.
 
-**Linux** (GitHub-hosted `ubuntu-latest`, x86-64, 2 vCPUs, Java 25.0.5, [run 49452175632](https://github.com/sefamertkaya/hisardb/actions/runs/49452175632) on commit `d377ef1`, `research-probe.yml` with sizes `1024,4096`, 3 samples, cold pipeline `true`). The paced write rate is 16.9 and 18.9 MiB/s.
+**Linux** (GitHub-hosted `ubuntu-latest`, x86-64, 2 vCPUs, Java 25.0.5, [run 49452175632](https://github.com/hisardb/hisardb/actions/runs/49452175632) on commit `d377ef1`, `research-probe.yml` with sizes `1024,4096`, 3 samples, cold pipeline `true`). The paced write rate is 16.9 and 18.9 MiB/s.
 
 | Store | Capture (stops apply) | Background publication | Hashed / reused bytes, samples 2–3 | Apply during publication: mean / max | Old synchronous stall |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ The probe samples the leader's debt from its log directory every 250 ms. Each ru
 
 A Put or Get without a reply within the 5 s submission timeout counts as a timeout, whether the server returns `DEADLINE_EXCEEDED` or the client gives up first.
 
-**Linux runner** (2 vCPUs, Java 25.0.5, [run 49686354701](https://github.com/sefamertkaya/hisardb/actions/runs/49686354701), commit `18d2624`, two repeats per mode, shown as first / second):
+**Linux runner** (2 vCPUs, Java 25.0.5, [run 49686354701](https://github.com/hisardb/hisardb/actions/runs/49686354701), commit `18d2624`, two repeats per mode, shown as first / second):
 
 | Store | Mode | Accepted MiB/s | Rejected Puts | Timeouts | Put p99 / max (ms) | Debt max (MiB) | Publications | Gets (rejected, timed out) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -178,7 +178,7 @@ A Put or Get without a reply within the 5 s submission timeout counts as a timeo
 | 4 GiB | R2048 | 9.7 | 0 | 0 | 2052 / 2777 | 255 | 10 | 299 (0, 0) |
 | 4 GiB | off2048 | 9.0 | 0 | 0 | 2380 / 2870 | 160 | 12 | 281 (0, 0) |
 
-A first version of the probe ([run 49677977786](https://github.com/sefamertkaya/hisardb/actions/runs/49677977786), commit `145f159`, and one macOS run) compared admission with an unmatched entry trigger, started each mode from a different state and ran each mode once. The independent review rejected it as a throughput comparison, and the tables above replace it. Its 12 runs also had no timeout and no rejected Get.
+A first version of the probe ([run 49677977786](https://github.com/hisardb/hisardb/actions/runs/49677977786), commit `145f159`, and one macOS run) compared admission with an unmatched entry trigger, started each mode from a different state and ran each mode once. The independent review rejected it as a throughput comparison, and the tables above replace it. Its 12 runs also had no timeout and no rejected Get.
 
 **Findings.**
 
@@ -236,7 +236,7 @@ The provisional `h` of 256 bytes overestimates the measured 44 to 54 bytes by ab
 
 The restart deletes the held stage and retires the old store generations first. It then checks for `R` (ADR 0006 decision 7), builds a new generation from the base and replays the log after it. The restarted voter records the usable space and the time of its `R` check. A watcher samples the volume's usable space every 20 ms. The restart's peak is the usable space at the check minus the lowest sample between the check and the voter's apply of the committed index. The test asserts that the check saw at least the usable space after the kill, and that the peak is at most `R`. It also prints the lowest usable space in the 15 s after the apply, without asserting it.
 
-The sizes are scaled so that the startup check `2.5 × (D_max + G + P + 4096h + S) + F ≤ R` passes, with `F` = 144.8 MiB (finding 2). Linux runner, [run 49708758981](https://github.com/sefamertkaya/hisardb/actions/runs/49708758981), commit `8e5aafc`:
+The sizes are scaled so that the startup check `2.5 × (D_max + G + P + 4096h + S) + F ≤ R` passes, with `F` = 144.8 MiB (finding 2). Linux runner, [run 49708758981](https://github.com/hisardb/hisardb/actions/runs/49708758981), commit `8e5aafc`:
 
 | Values | R | D_max / G / P / S | Check needs | Puts admitted | Retained log at the hold (bound with 2S) | Freed before the check | Peak after the check | Peak / retained log | Lowest in 15 s after the apply |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -245,19 +245,19 @@ The sizes are scaled so that the startup check `2.5 × (D_max + G + P + 4096h + 
 
 The three further runs at the same commit peaked at 212.2 to 214.3 MB with 1 MiB values and at 78.1 to 78.3 MB with 128-byte values.
 
-The same cases at the sizes of the one-block `F` ([run 49692398377](https://github.com/sefamertkaya/hisardb/actions/runs/49692398377), commit `d55030d`: `R` 320 and 128 MiB, `D_max` 64 and 9 MiB) peaked at 154.6 MB over a 69.1 MB log and at 78.1 MB over 9.4 MB, also within `R`.
+The same cases at the sizes of the one-block `F` ([run 49692398377](https://github.com/hisardb/hisardb/actions/runs/49692398377), commit `d55030d`: `R` 320 and 128 MiB, `D_max` 64 and 9 MiB) peaked at 154.6 MB over a 69.1 MB log and at 78.1 MB over 9.4 MB, also within `R`.
 
 **Findings.**
 
 1. **Admission holds the retained log within the bound.** It reached 70% and 64% of the bound with its two-segment sample margin.
-2. **A new store generation costs a fixed `F` before it replays anything.** The first run of this method ([run 49686348575](https://github.com/sefamertkaya/hisardb/actions/runs/49686348575), commit `18d2624`) gave the 128-byte case `R` = 48 MiB, which the check without `F` allowed. It failed: the peak was 78.1 MB over a retained log of 9.4 MB. The same 78.1 MB recurs in every 128-byte run. It is RocksDB's preallocation for the new generation:
+2. **A new store generation costs a fixed `F` before it replays anything.** The first run of this method ([run 49686348575](https://github.com/hisardb/hisardb/actions/runs/49686348575), commit `18d2624`) gave the 128-byte case `R` = 48 MiB, which the check without `F` allowed. It failed: the peak was 78.1 MB over a retained log of 9.4 MB. The same 78.1 MB recurs in every 128-byte run. It is RocksDB's preallocation for the new generation:
    - the WAL in blocks of 1.1 × `write_buffer_size`, 70.4 MiB with the default 64 MiB buffer (`DBImpl::GetWalPreallocateBlockSize`, capped by `max_total_wal_size` and `db_write_buffer_size` when set);
    - the MANIFEST by `manifest_preallocation_size`, 4 MiB by default.
 
    One block and the MANIFEST are 74.4 MiB, or 78.0 MB. The startup check omitted them. The earlier method compared usable space with its level after the kill. It missed them because the retirement before the check freed more than the preallocation took. Commit `d55030d` added one block and the MANIFEST to the check. The independent review of that commit then found, in the RocksDB 9.10 source, that a memtable switch preallocates a new WAL while the old one keeps its unused block until it is closed (`DBImpl::SwitchMemtable`, and the close in `SyncClosedWals`), and that the four column families share one WAL. A restart can therefore hold two blocks at once. Commit `dd95a7d` counts two blocks: `F` = 2 × 70.4 + 4 = 144.8 MiB at the defaults. The second block is the review's reading of the source and is not observed here.
 3. **With `F` counted, the restart stays within `R`.** The 128-byte peak is one block and the MANIFEST plus 0.2 MB. The 1 MiB peak is 78.0 MB plus 136.3 MB, 1.48 times the retained log; with `F` it is 2.32 times the log, below the check's 2.5 times the bound plus `F`. In the first run, the 1 MiB case with a 54.5 MB log peaked at 77.1 MB, about one block alone. A likely explanation, inferred from the sizes and not from file listings: replayed writes fill the preallocated WAL without taking new space, and extra space appears when a memtable flush writes a table file or a switch preallocates a second block before the replay finishes.
 4. **After the apply the store keeps growing for a while.** Within 15 s of the apply, usable space fell to 214.3 MB and 85.8 MB below its level at the check. That includes `F`, the replayed values the store keeps (92 MB in the 1 MiB case), compaction and the first publication. ADR 0006 charges these to the store's data and to `H`, not to `R`, so the test does not assert them.
-5. **One restart did not reach the commit within 60 s.** In the full suite at commit `dd95a7d` ([run 49703590823](https://github.com/sefamertkaya/hisardb/actions/runs/49703590823)), the restarted 128-byte voter applied up to index 69,503 and did not reach the committed 69,993 within 60 s, so the space assertions were not reached. It did not recur in the four runs at commit `8e5aafc` ([49708758981](https://github.com/sefamertkaya/hisardb/actions/runs/49708758981), [49709279688](https://github.com/sefamertkaya/hisardb/actions/runs/49709279688), [49709765832](https://github.com/sefamertkaya/hisardb/actions/runs/49709765832), [49710351008](https://github.com/sefamertkaya/hisardb/actions/runs/49710351008)), nor in the earlier runs of this test. M1-16 found the cause ([note](2026-12-16-restarted-voter-stall.md)): no stall. The restarted voter replays the whole retained log after it reports ready, one synced RocksDB batch per entry, at about 1,100 to 1,200 entries per second for a log of this size. A fixed 60 s wait was too short. In 30 instrumented runs the replay took 11 to 72 s, three runs exceeded 60 s, and the applied index rose in every sample. The test now waits while the replay progresses.
+5. **One restart did not reach the commit within 60 s.** In the full suite at commit `dd95a7d` ([run 49703590823](https://github.com/hisardb/hisardb/actions/runs/49703590823)), the restarted 128-byte voter applied up to index 69,503 and did not reach the committed 69,993 within 60 s, so the space assertions were not reached. It did not recur in the four runs at commit `8e5aafc` ([49708758981](https://github.com/hisardb/hisardb/actions/runs/49708758981), [49709279688](https://github.com/hisardb/hisardb/actions/runs/49709279688), [49709765832](https://github.com/hisardb/hisardb/actions/runs/49709765832), [49710351008](https://github.com/hisardb/hisardb/actions/runs/49710351008)), nor in the earlier runs of this test. M1-16 found the cause ([note](2026-12-16-restarted-voter-stall.md)): no stall. The restarted voter replays the whole retained log after it reports ready, one synced RocksDB batch per entry, at about 1,100 to 1,200 entries per second for a log of this size. A fixed 60 s wait was too short. In 30 instrumented runs the replay took 11 to 72 s, three runs exceeded 60 s, and the applied index rose in every sample. The test now waits while the replay progresses.
 
 **Limitations.** One run per case per size. The split of the peak between WAL and table files is inferred, not observed. `F` follows the store's own options; an operator who raises `write_buffer_size` raises `F` with it, and the check follows.
 

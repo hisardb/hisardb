@@ -6,7 +6,7 @@
 
 ## Method
 
-[`PointScanApplyDelayProbe`](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/PointScanApplyDelayProbe.java) starts three voters in one JVM with the scan RPC on and loads 4,096 rows of 8 KiB. For each condition it measures 500 or 1,000 sequential 1 KiB Puts through the leader's gRPC service. The conditions alternate in every round:
+[`PointScanApplyDelayProbe`](../../server/src/test/java/io/github/hisardb/point/PointScanApplyDelayProbe.java) starts three voters in one JVM with the scan RPC on and loads 4,096 rows of 8 KiB. For each condition it measures 500 or 1,000 sequential 1 KiB Puts through the leader's gRPC service. The conditions alternate in every round:
 
 - `none`: no scans.
 - `small`: four clients scan the loaded range in pages of 8 rows (64 KiB).
@@ -22,7 +22,7 @@ Command, from the repository root after `mvn -B -o -q -pl server test-compile de
 
 ```
 java --enable-native-access=ALL-UNNAMED -cp server/target/test-classes:server/target/classes:$(cat cp.txt) \
-  io.github.sefamertkaya.hisardb.point.PointScanApplyDelayProbe DIR 4096 8192 500 4 2
+  io.github.hisardb.point.PointScanApplyDelayProbe DIR 4096 8192 500 4 2
 ```
 
 Environment: macOS, 8 CPUs, APFS, Java 25.0.2, December 9, 2026. Three runs: 3 rounds of 1,000 Puts, then twice 2 rounds of 500 Puts. Each sync write on this machine takes milliseconds, so absolute latencies are high and vary between runs. Only the comparisons within a run carry weight.

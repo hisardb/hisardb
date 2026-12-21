@@ -8,11 +8,11 @@
 
 ## Measurement
 
-[`PointPinnedStorageProbe`](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/PointPinnedStorageProbe.java) starts a one-voter group for each condition. It loads 2,048 keys of 16 KiB of random (incompressible) bytes, 32 MB of live data. For 60 seconds it then overwrites random keys with new random values, 64 Puts in flight, and takes a checkpoint every 10 seconds, which flushes the memtable as the automatic checkpoints of a busy node would. Disk use counts each inode once, so a table file linked into a checkpoint counts once.
+[`PointPinnedStorageProbe`](../../server/src/test/java/io/github/hisardb/point/PointPinnedStorageProbe.java) starts a one-voter group for each condition. It loads 2,048 keys of 16 KiB of random (incompressible) bytes, 32 MB of live data. For 60 seconds it then overwrites random keys with new random values, 64 Puts in flight, and takes a checkpoint every 10 seconds, which flushes the memtable as the automatic checkpoints of a busy node would. Disk use counts each inode once, so a table file linked into a checkpoint counts once.
 
 ```
 java --enable-native-access=ALL-UNNAMED -cp server/target/test-classes:server/target/classes:$(cat cp.txt) \
-  io.github.sefamertkaya.hisardb.point.PointPinnedStorageProbe DIR 2048 16384 64 60
+  io.github.hisardb.point.PointPinnedStorageProbe DIR 2048 16384 64 60
 ```
 
 The classpath is built as in the [page delivery note](2026-12-09-scan-page-apply-delay.md). Environment: macOS, 8 CPUs, APFS, Java 25.0.2, December 9, 2026. On this machine a synchronous write takes milliseconds, so the write rate was only 1.4 to 1.5 MB/s.

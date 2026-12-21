@@ -1,0 +1,296 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.google.protobuf.ByteString;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.HexFormat;
+import org.apache.ratis.proto.RaftProtos.FollowerInfoProto;
+import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
+import org.apache.ratis.proto.RaftProtos.RoleInfoProto;
+import org.apache.ratis.proto.RaftProtos.ServerRpcProto;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.protocol.TermIndex;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** The attempt bookkeeping of a follower install that has no reachable leader. */
+class FollowerInstallTest {
+    private static final ByteString INCARNATION = ByteString.copyFrom(HexFormat.of().parseHex(
+            "ff009b6fa72149c3a2057812b978887a"));
+
+    @TempDir
+    Path temp;
+
+    private RaftGroup group;
+    private RatisPointStateMachine machine;
+    private CheckpointPublisher publisher;
+    private FollowerInstall install;
+
+    @BeforeEach
+    void open() throws Exception {
+        group = RaftGroup.valueOf(RaftGroupId.randomId(), PointFaultCluster.newPeers());
+        var store = RocksPointStore.create(temp.resolve("points"), INCARNATION);
+        machine = new RatisPointStateMachine(store, group, INCARNATION);
+        publisher = LocalCheckpoints.createPublisher(temp.resolve("checkpoints"), group, INCARNATION, cut -> {});
+        install = new FollowerInstall(machine, publisher, group, INCARNATION, RaftPeerId.valueOf("point-1"), temp,
+                (term, index, command) -> {}, Duration.ofSeconds(2));
+        // No Ratis division here: the follower's log is empty.
+        install.useLogEnd(() -> -1);
+    }
+
+    @AfterEach
+    void close() throws Exception {
+        install.close();
+        machine.close();
+        publisher.close();
+    }
+
+    @Test
+    void notificationsDuringAnAttemptAttachToItAndAFailingFetchNeverFailsTheFuture() throws Exception {
+        var first = install.notified(role("point-0"), TermIndex.valueOf(2, 100));
+        var again = install.notified(role("point-0"), TermIndex.valueOf(2, 100));
+        var later = install.notified(role("point-2"), TermIndex.valueOf(3, 150));
+        assertSame(first, again);
+        assertSame(first, later, "a newer offer attaches to the running attempt");
+        // Nothing listens on the peer port, so every try fails and the attempt keeps trying.
+        long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (install.lastFailure() == null && System.nanoTime() < until) {
+            Thread.sleep(20);
+        }
+        assertNotNull(install.lastFailure(), "the attempt recorded why it is retrying");
+        Thread.sleep(600);
+        assertFalse(first.isDone(), "a failing attempt leaves the Ratis future pending instead of failing it");
+        assertTrue(machine.appliedTermIndex().getIndex() < 100, "nothing was applied or installed");
+    }
+
+    @Test
+    void aLeaderOutsideTheGroupIsNeverFetchedFrom() throws Exception {
+        var future = install.notified(role("point-9"), TermIndex.valueOf(2, 100));
+        long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (install.lastFailure() == null && System.nanoTime() < until) {
+            Thread.sleep(20);
+        }
+        assertNotNull(install.lastFailure());
+        assertTrue(install.lastFailure().getMessage().contains("not a peer of the group"),
+                install.lastFailure().getMessage());
+        assertFalse(future.isDone());
+    }
+
+    @Test
+    void aFollowerThatAlreadyAppliedWhatTheLeaderNeedsAnswersWithItsOwnCheckpoint() throws Exception {
+        Path root = temp.resolve("own");
+        java.nio.file.Files.createDirectories(root);
+        var store = RocksPointStore.create(root.resolve("points"), INCARNATION);
+        var ownPublisher = LocalCheckpoints.createPublisher(root.resolve("checkpoints"), group, INCARNATION,
+                cut -> {});
+        var checkpoints = LocalCheckpoints.over(ownPublisher, store, group, INCARNATION);
+        try (var own = new RatisPointStateMachine(store, group, INCARNATION, index -> {}, -1, checkpoints);
+                var attempt = new FollowerInstall(own, ownPublisher, group, INCARNATION,
+                        RaftPeerId.valueOf("point-1"), root, (term, index, command) -> {}, Duration.ofSeconds(2))) {
+            own.notifyTermIndexUpdated(1, 0);
+            own.applyTransaction(transaction(own, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            own.notifyTermIndexUpdated(1, 2);
+            // An unapplied entry at the end of the log: the own prefix does not reach it, so no answer from it.
+            var logEnd = new java.util.concurrent.atomic.AtomicLong(3);
+            attempt.useLogEnd(logEnd::get);
+            var pending = attempt.notified(role("point-9"), TermIndex.valueOf(1, 3));
+            long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (attempt.lastFailure() == null && System.nanoTime() < until) {
+                Thread.sleep(20);
+            }
+            assertTrue(attempt.lastFailure().getMessage().contains("not a peer of the group"),
+                    "it went on to fetch, from a leader outside the group: " + attempt.lastFailure());
+            assertFalse(pending.isDone());
+            assertTrue(ownPublisher.current().isEmpty(), "and published nothing");
+
+            // Once the log ends at the applied prefix the attempt answers with a checkpoint of it. The leader is
+            // outside the group, so any fetch would fail: the answer must come from the own prefix.
+            logEnd.set(2);
+            var answer = pending
+                    .get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(TermIndex.valueOf(1, 2), answer);
+            assertEquals(2, ownPublisher.current().orElseThrow().index(), "the answer is a published base");
+            assertEquals(java.util.List.of(new PointRecoveryWitness.Position(1, 2)), InstallRecord.read(root));
+            assertThrows(RatisPointNode.UnavailableException.class, own::ensureReady,
+                    "the node waits for the reload like after any install");
+        } finally {
+            ownPublisher.close();
+        }
+    }
+
+    @Test
+    void aTermChangeEndsAnAttemptThatPublishedNothing() throws Exception {
+        var term = new java.util.concurrent.atomic.AtomicLong(2);
+        install.useTerm(term::get);
+        var first = install.notified(role("point-0"), TermIndex.valueOf(2, 100));
+        long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (install.lastFailure() == null && System.nanoTime() < until) {
+            Thread.sleep(20);
+        }
+        assertNotNull(install.lastFailure(), "the fetch from the unreachable leader failed");
+        assertFalse(first.isDone(), "without a term change the attempt keeps trying");
+        term.set(3);
+        var ended = assertThrows(java.util.concurrent.ExecutionException.class,
+                () -> first.get(10, java.util.concurrent.TimeUnit.SECONDS));
+        assertTrue(ended.getCause().getMessage().contains("term moved from 2 to 3"), ended.getCause().getMessage());
+        var next = install.notified(role("point-2"), TermIndex.valueOf(3, 100));
+        assertFalse(next == first, "the next notification starts a new attempt");
+        assertFalse(machine.isFenced(), "nothing was published, so the node is not fenced");
+    }
+
+    @Test
+    void anAnswerThatRatisNeverConsumesFailsStop() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofMillis(500), (reason, cause) -> stops.add(reason))) {
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            String reason = stops.poll(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertNotNull(reason, "the node failed stop");
+            assertTrue(reason.contains("did not consume the install answer"), reason);
+            assertTrue(own.machine.isFenced());
+        }
+    }
+
+    @Test
+    void anAnswerThatRatisConsumesDoesNotFailStop() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofMillis(500), (reason, cause) -> stops.add(reason))) {
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            // What the updater does once a later notification consumed the answer.
+            own.machine.reinitialize();
+            assertEquals(null, stops.poll(1500, java.util.concurrent.TimeUnit.MILLISECONDS),
+                    "a consumed answer does not stop the node");
+            assertFalse(own.machine.isFenced());
+            own.machine.ensureReady();
+        }
+    }
+
+    @Test
+    void aReloadThatFailsAfterTheAnswerFailsStop() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason))) {
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            // The base disappears between the answer and the reload.
+            own.publisher.close();
+            assertThrows(java.io.IOException.class, own.machine::reinitialize);
+            String reason = stops.poll(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals("Reopening from the installed base failed", reason);
+        }
+    }
+
+    @Test
+    void aFenceWhileTheAnswerWaitsFailsStop() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason))) {
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            // A failed Raft log fences the node and fails stop by itself (ADR 0005); the waiting answer then stops too.
+            own.machine.notifyLogFailed(new java.io.IOException("disk"), null);
+            assertEquals("Persistent Raft log failed", stops.poll(10, java.util.concurrent.TimeUnit.SECONDS));
+            String reason = stops.poll(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertNotNull(reason);
+            assertTrue(reason.contains("fenced or closed before Ratis consumed"), reason);
+            // A reload that Ratis starts anyway on the fenced node stops it too.
+            assertThrows(java.io.IOException.class, own.machine::reinitialize);
+            assertEquals("A reload started on a fenced node", stops.poll(10, java.util.concurrent.TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void aCloseByRatisWhileTheAnswerWaitsFailsStopButAnOrderlyCloseDoesNot() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason))) {
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            own.machine.beginOrderlyClose();
+            assertEquals(null, stops.poll(1500, java.util.concurrent.TimeUnit.MILLISECONDS),
+                    "the node closing itself is not a fail stop");
+        }
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason))) {
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            // What Ratis does when it closes a failed division: it closes the state machine.
+            own.machine.close();
+            String reason = stops.poll(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertNotNull(reason, "a division closed under a pending answer fails stop");
+            assertTrue(reason.contains("fenced or closed before Ratis consumed"), reason);
+        }
+    }
+
+    @Test
+    void anAbortedAdoptionThatSkippedEntriesFailsStop() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason))) {
+            own.machine.beginInstall(TermIndex.valueOf(1, 5));
+            // The offered base covers this entry, so the store skips it.
+            own.machine.notifyTermIndexUpdated(1, 3);
+            own.machine.abortInstall();
+            assertEquals("Entries were skipped for an install that did not complete",
+                    stops.poll(10, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(own.machine.isFenced());
+        }
+    }
+
+    /** A follower that applied its whole log and answers a notification from a checkpoint of its own prefix. */
+    private final class OwnPrefix implements AutoCloseable {
+        final RatisPointStateMachine machine;
+        final CheckpointPublisher publisher;
+        final FollowerInstall attempt;
+
+        OwnPrefix(Duration reloadDeadline, FailStop failStop) throws Exception {
+            Path root = temp.resolve("own-" + java.util.UUID.randomUUID());
+            java.nio.file.Files.createDirectories(root);
+            var store = RocksPointStore.create(root.resolve("points"), INCARNATION);
+            publisher = LocalCheckpoints.createPublisher(root.resolve("checkpoints"), group, INCARNATION, cut -> {});
+            var checkpoints = LocalCheckpoints.over(publisher, store, group, INCARNATION);
+            machine = new RatisPointStateMachine(store, group, INCARNATION, index -> {}, -1, checkpoints);
+            machine.useFailStop(failStop);
+            attempt = new FollowerInstall(machine, publisher, group, INCARNATION, RaftPeerId.valueOf("point-1"), root,
+                    (term, index, command) -> {}, Duration.ofSeconds(2), reloadDeadline);
+            machine.useInstall(attempt);
+            attempt.useLogEnd(() -> 2);
+            machine.notifyTermIndexUpdated(1, 0);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            machine.notifyTermIndexUpdated(1, 2);
+        }
+
+        TermIndex answer() throws Exception {
+            return attempt.notified(role("point-9"), TermIndex.valueOf(1, 3)).get(10, java.util.concurrent.TimeUnit.SECONDS);
+        }
+
+        @Override
+        public void close() throws Exception {
+            try (machine) {
+                publisher.close();
+            }
+        }
+    }
+
+    private static org.apache.ratis.statemachine.TransactionContext transaction(RatisPointStateMachine machine,
+            long term, long index, ByteString command) {
+        var data = org.apache.ratis.thirdparty.com.google.protobuf.ByteString.copyFrom(command.asReadOnlyByteBuffer());
+        var entry = org.apache.ratis.proto.RaftProtos.LogEntryProto.newBuilder().setTerm(term).setIndex(index)
+                .setStateMachineLogEntry(org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto.newBuilder()
+                        .setLogData(data)).build();
+        return org.apache.ratis.statemachine.TransactionContext.newBuilder().setStateMachine(machine)
+                .setServerRole(RaftPeerRole.FOLLOWER).setLogEntry(entry).build();
+    }
+
+    private RoleInfoProto role(String leader) {
+        var peer = group.getPeers().iterator().next().getRaftPeerProto();
+        return RoleInfoProto.newBuilder().setSelf(peer).setRole(RaftPeerRole.FOLLOWER)
+                .setFollowerInfo(FollowerInfoProto.newBuilder().setLeaderInfo(ServerRpcProto.newBuilder()
+                        .setId(org.apache.ratis.proto.RaftProtos.RaftPeerProto.newBuilder()
+                                .setId(org.apache.ratis.thirdparty.com.google.protobuf.ByteString.copyFromUtf8(leader)))))
+                .build();
+    }
+}

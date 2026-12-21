@@ -4,7 +4,7 @@ package hisardb.v1;
 
 option java_multiple_files = true;
 option java_outer_classname = "CheckpointTransferProto";
-option java_package = "io.github.sefamertkaya.hisardb.v1";
+option java_package = "io.github.hisardb.v1";
 
 // Internal peer protocol: a follower fetches the leader's published checkpoint (ADR 0003).
 // It is framed by hand on the Ratis peer endpoint as the server-streaming method

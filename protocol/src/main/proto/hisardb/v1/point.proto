@@ -4,7 +4,7 @@ package hisardb.v1;
 
 option java_multiple_files = true;
 option java_outer_classname = "PointProto";
-option java_package = "io.github.sefamertkaya.hisardb.v1";
+option java_package = "io.github.hisardb.v1";
 
 // Point operations over a binary keyspace.
 service PointService {

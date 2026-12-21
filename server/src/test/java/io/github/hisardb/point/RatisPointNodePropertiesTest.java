@@ -1,0 +1,129 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Path;
+import java.util.function.Consumer;
+import org.apache.ratis.conf.RaftProperties;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** The purge and checkpoint profile that the node derives from its switches (M1-02e7). */
+class RatisPointNodePropertiesTest {
+    @TempDir
+    Path directory;
+
+    private RaftProperties derive(Consumer<RaftProperties> tuning) {
+        return RatisPointNode.properties(directory, 0, tuning);
+    }
+
+    @Test
+    void theReferenceProfilePurgesUpToTheBaseAndCheckpointsAreTriggered() {
+        // M1-08: follower install and checkpoint transfer are on by default.
+        var properties = derive(p -> {});
+        assertTrue(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(properties));
+        assertTrue(RaftServerConfigKeys.Snapshot.autoTriggerEnabled(properties));
+        assertEquals(RaftServerConfigKeys.Snapshot.AUTO_TRIGGER_THRESHOLD_DEFAULT,
+                RaftServerConfigKeys.Snapshot.autoTriggerThreshold(properties));
+        assertEquals(RaftServerConfigKeys.Log.PURGE_GAP_DEFAULT, RaftServerConfigKeys.Log.purgeGap(properties));
+        assertFalse(RaftServerConfigKeys.Log.Appender.installSnapshotEnabled(properties), "notification mode");
+    }
+
+    @Test
+    void installAndTransferTogetherPurgeUpToTheBase() {
+        assertTrue(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(derive(p -> {
+            p.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, true);
+            p.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true);
+        })));
+    }
+
+    @Test
+    void eitherSwitchOffKeepsThePeerBound() {
+        assertFalse(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(
+                derive(p -> p.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, false))));
+        assertFalse(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(
+                derive(p -> p.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, false))));
+    }
+
+    /** M1-07: the reference profile pins the Ratis 3.2.1 timing defaults; a tuning may still change them. */
+    @Test
+    void theRaftTimingIsPinnedToTheMeasuredDefaults() {
+        var properties = derive(p -> {});
+        assertEquals(RaftServerConfigKeys.Rpc.TIMEOUT_MIN_DEFAULT, RaftServerConfigKeys.Rpc.timeoutMin(properties));
+        assertEquals(RaftServerConfigKeys.Rpc.TIMEOUT_MAX_DEFAULT, RaftServerConfigKeys.Rpc.timeoutMax(properties));
+        assertEquals(RaftServerConfigKeys.Rpc.REQUEST_TIMEOUT_DEFAULT,
+                RaftServerConfigKeys.Rpc.requestTimeout(properties));
+        assertEquals(150, RaftServerConfigKeys.Rpc.timeoutMin(properties).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
+        assertEquals(300, RaftServerConfigKeys.Rpc.timeoutMax(properties).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
+        assertEquals(3000,
+                RaftServerConfigKeys.Rpc.requestTimeout(properties).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
+        var tuned = derive(p -> p.set(RaftServerConfigKeys.Rpc.TIMEOUT_MIN_KEY, "1000ms"));
+        assertEquals(1000, RaftServerConfigKeys.Rpc.timeoutMin(tuned).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
+    }
+
+    /** ADR 0003 decision 9: a tuning cannot bind peer traffic outside loopback or open another server. */
+    @Test
+    void theLoopbackRuleCoversTheBindingAfterTheTuning() {
+        java.util.List<java.util.function.Consumer<RaftProperties>> outside = java.util.List.of(
+                p -> org.apache.ratis.grpc.GrpcConfigKeys.Server.setHost(p, "0.0.0.0"),
+                p -> org.apache.ratis.grpc.GrpcConfigKeys.Server.setHost(p, "localhost"),
+                p -> org.apache.ratis.grpc.GrpcConfigKeys.Server.setPort(p, 9999),
+                p -> org.apache.ratis.grpc.GrpcConfigKeys.Admin.setPort(p, 9998),
+                p -> org.apache.ratis.grpc.GrpcConfigKeys.Client.setPort(p, 9997),
+                p -> org.apache.ratis.RaftConfigKeys.DataStream.setType(p,
+                        org.apache.ratis.datastream.SupportedDataStreamType.NETTY),
+                p -> org.apache.ratis.RaftConfigKeys.Rpc.setType(p, org.apache.ratis.rpc.SupportedRpcType.NETTY));
+        for (var tuning : outside) {
+            var refused = assertThrows(IllegalArgumentException.class, () -> derive(tuning));
+            assertTrue(refused.getMessage().startsWith("Peer communication outside loopback requires mutual TLS"),
+                    refused.getMessage());
+        }
+        // A shared admin or client port opens no separate server: the port of the server itself, 0 or -1.
+        RatisPointNode.properties(directory, 5000, p -> {
+            org.apache.ratis.grpc.GrpcConfigKeys.Admin.setPort(p, 5000);
+            org.apache.ratis.grpc.GrpcConfigKeys.Client.setPort(p, 5000);
+        });
+        assertThrows(IllegalArgumentException.class, () -> RatisPointNode.properties(directory, 5000,
+                p -> org.apache.ratis.grpc.GrpcConfigKeys.Admin.setPort(p, 5001)));
+        derive(p -> {
+            org.apache.ratis.grpc.GrpcConfigKeys.Admin.setPort(p, 0);
+            org.apache.ratis.grpc.GrpcConfigKeys.Client.setPort(p, -1);
+            org.apache.ratis.grpc.GrpcConfigKeys.Admin.setHost(p, "0.0.0.0");
+        });
+    }
+
+    /** M1-08: the peer interceptor admits InstallSnapshot on every voter, so a tuning cannot turn on chunk mode. */
+    @Test
+    void chunkedSnapshotInstallationCannotBeTuned() {
+        var refused = assertThrows(IllegalArgumentException.class,
+                () -> derive(p -> RaftServerConfigKeys.Log.Appender.setInstallSnapshotEnabled(p, true)));
+        assertEquals("Chunked snapshot installation is not supported", refused.getMessage());
+    }
+
+    /** M1-20: only an open segment can hold pages whose sync failed while every write is synced before the next. */
+    @Test
+    void aWeakerLogSyncCannotBeTuned() {
+        for (Consumer<RaftProperties> tuning : java.util.List.<Consumer<RaftProperties>>of(
+                p -> RaftServerConfigKeys.Log.setUnsafeFlushEnabled(p, true),
+                p -> RaftServerConfigKeys.Log.setAsyncFlushEnabled(p, true),
+                p -> RaftServerConfigKeys.Log.setForceSyncNum(p, 128))) {
+            var refused = assertThrows(IllegalArgumentException.class, () -> derive(tuning));
+            assertEquals("The Raft log must sync every write before the next one", refused.getMessage());
+        }
+    }
+
+    @Test
+    void anExplicitTestSettingIsKept() {
+        assertTrue(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(
+                derive(p -> RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(p, true))));
+        assertFalse(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(derive(p -> {
+            p.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, true);
+            p.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true);
+            RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(p, false);
+        })));
+    }
+}

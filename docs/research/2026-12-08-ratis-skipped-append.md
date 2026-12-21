@@ -132,7 +132,7 @@ The maintainer filed the [issue drafts](2026-12-08-ratis-jira-draft.md) on Decem
 | 3.2.1, at most one append in flight per follower (`raft.grpc.server.leader.outstanding.appends.max=1`) | **Insufficient by construction**: NEWER involves one request from each leader, and a leader drops pending requests on a timeout, INCONSISTENCY or stream reset while the follower keeps processing them (`GrpcLogAppender`), so a resend can still collide. The probe cannot apply a leader setting | 6.31 s; 24.01 s (+4%). Estimate, not measured: on a real network each follower would get one request per round trip, a much larger loss | a setting |
 | **3.2.1 with the patch** | **Safe** in all five cases, with restart from disk (probe, `RatisAppendAcknowledgementTest`). The full suite passes locally | 6.54 s; 23.76 s (+2%), measured with the first patch version | a patch of about 70 lines in the `hisardb-ratis-server` module, re-applied for every Ratis version until upstream fixes the defect |
 
-The measurement ([PointWriteThroughputProbe](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/PointWriteThroughputProbe.java), [ratis_variant_throughput.sh](../../scripts/research/ratis_variant_throughput.sh)) has these conditions:
+The measurement ([PointWriteThroughputProbe](../../server/src/test/java/io/github/hisardb/point/PointWriteThroughputProbe.java), [ratis_variant_throughput.sh](../../scripts/research/ratis_variant_throughput.sh)) has these conditions:
 
 * one three-voter in-process group on one laptop disk, over loopback, with 1 KiB values;
 * three rounds with the variants interleaved, after 200 warmup puts;
@@ -143,7 +143,7 @@ It is fsync-bound (about 46 sequential puts per second) and cannot resolve small
 
 ## Restart compatibility
 
-[PointRestartCompatibilityProbe](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/PointRestartCompatibilityProbe.java) is a main program in the test sources, not a test. Its `create` phase:
+[PointRestartCompatibilityProbe](../../server/src/test/java/io/github/hisardb/point/PointRestartCompatibilityProbe.java) is a main program in the test sources, not a test. Its `create` phase:
 
 * runs three child voters with the purging and install profile;
 * writes 200 keys and publishes a checkpoint on every voter, after which Ratis took a snapshot and purged the log below 367;

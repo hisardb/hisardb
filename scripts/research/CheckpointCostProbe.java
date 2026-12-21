@@ -1,4 +1,4 @@
-package io.github.sefamertkaya.hisardb.point;
+package io.github.hisardb.point;
 
 import com.google.protobuf.ByteString;
 import java.io.IOException;
@@ -36,7 +36,7 @@ import java.util.stream.Stream;
  * mvn -B -o -q -pl server -am compile dependency:build-classpath -Dmdep.outputFile=/tmp/cp.txt
  * javac -d /tmp/probe -cp server/target/classes:$(cat /tmp/cp.txt) scripts/research/CheckpointCostProbe.java
  * java --enable-native-access=ALL-UNNAMED -cp /tmp/probe:server/target/classes:$(cat /tmp/cp.txt) \
- *     io.github.sefamertkaya.hisardb.point.CheckpointCostProbe /tmp/cost 1024 3 false
+ *     io.github.hisardb.point.CheckpointCostProbe /tmp/cost 1024 3 false
  * </pre>
  * The class is compiled into the server's package because the checkpoint classes are package-private; it must run on
  * the application class path, not through the single-file source launcher.

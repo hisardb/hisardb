@@ -305,6 +305,6 @@ The maintainer approved the proposed final values: `R` = 1 GiB, `D_max = R / 5`,
 - the log stays within `D_max + G` plus that margin;
 - Gets pass again once a publication succeeds.
 
-On macOS, 100 Gets at 20 per second over 5 s reserved 27,100 of 65,536 bytes and all passed. Past `G`, 937 more passed before the hold, and the log grew by 69,520 bytes at 67 bytes per read. On Linux, in [CI run 49751708748](https://github.com/sefamertkaya/hisardb/actions/runs/49751708748) at commit `1849cf2`, 922 more passed past `G`, and the log grew by 69,585 bytes at 68.1 bytes per read.
+On macOS, 100 Gets at 20 per second over 5 s reserved 27,100 of 65,536 bytes and all passed. Past `G`, 937 more passed before the hold, and the log grew by 69,520 bytes at 67 bytes per read. On Linux, in [CI run 49751708748](https://github.com/hisardb/hisardb/actions/runs/49751708748) at commit `1849cf2`, 922 more passed past `G`, and the log grew by 69,585 bytes at 68.1 bytes per read.
 
 The stalled restart found by test 7 was followed up separately as M1-16. It was a harness timeout: the replay after the restart was still progressing when the test stopped waiting at 60 s ([M1-16 note](../research/2026-12-16-restarted-voter-stall.md)).
