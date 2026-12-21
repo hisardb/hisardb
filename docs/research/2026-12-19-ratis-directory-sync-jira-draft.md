@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: Raft storage renames and creations without a directory sync
 
-Status: **draft**, not filed. The maintainer files it; the filed issue is then authoritative. Evidence: [M1-21 research note](2026-12-19-raft-log-metadata-syncs.md) and the M1-22 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-directory-syncs-in-raft-storage-m1-22-accepted-maintainer-approval-december-19-2026).
+Status: **filed** by the maintainer on December 21, 2026 as [RATIS-2890](https://issues.apache.org/jira/browse/RATIS-2890); the filed issue is authoritative. Evidence: [M1-21 research note](2026-12-19-raft-log-metadata-syncs.md) and the M1-22 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-directory-syncs-in-raft-storage-m1-22-accepted-maintainer-approval-december-19-2026).
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Critical (a server can vote twice in one term after a power loss)
 
@@ -57,4 +57,4 @@ We run this change on 3.2.1. The cost is one directory sync per term or vote cha
 
 - RATIS-2761 (fixed on master after 3.3.1): `LeaderElection` persisted the candidate's term and vote under a lock other than the server's. In 3.2.1 a vote request can therefore persist `raft-meta` at the same time, and both writers use the same temporary file; we also serialize `RaftStorageMetadataFileImpl.persist`.
 
-- HisarDB also found that the restart starts the flush index at the last loaded entry without a sync ([draft](2026-12-18-ratis-startup-flush-index-draft.md)); not filed yet.
+- HisarDB also found that the restart starts the flush index at the last loaded entry without a sync ([draft](2026-12-18-ratis-startup-flush-index-draft.md)), filed as [RATIS-2889](https://issues.apache.org/jira/browse/RATIS-2889).

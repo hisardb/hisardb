@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: a stale election can make the server leader of a term it did not win
 
-Status: **draft**, not filed. The maintainer files it; the filed issue is then authoritative. Evidence: the M1-23 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-the-election-lock-m1-23-accepted-maintainer-approval-december-21-2026). Found by source inspection during the HisarDB backport of RATIS-2761; not reproduced in a running cluster.
+Status: **filed** by the maintainer on December 21, 2026 as [RATIS-2891](https://issues.apache.org/jira/browse/RATIS-2891); the filed issue is authoritative. Evidence: the M1-23 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-the-election-lock-m1-23-accepted-maintainer-approval-december-21-2026). Found by source inspection during the HisarDB backport of RATIS-2761; not reproduced in a running cluster.
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Major (two leaders in one term are possible, but only after an election thread stalls for an election timeout between two statements)
 

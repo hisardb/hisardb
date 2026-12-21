@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: the log worker counts unsynced entries as flushed at startup
 
-Status: **draft, not filed.** The maintainer files it. Evidence: backlog task M1-19, the [startup sync test](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/PointRaftLogStartupSyncDiskFaultIT.java) and its runs listed below. HisarDB works around the issue by syncing the retained log before the server starts ([ADR 0006 rule 2 amendment](../adr/0006-storage-failure-restart-and-disk-full.md)); it does not patch Ratis for it.
+Status: **filed** by the maintainer on December 21, 2026 as [RATIS-2889](https://issues.apache.org/jira/browse/RATIS-2889); the filed issue is authoritative. Evidence: backlog task M1-19, the [startup sync test](../../server/src/test/java/io/github/sefamertkaya/hisardb/point/PointRaftLogStartupSyncDiskFaultIT.java) and its runs listed below. HisarDB works around the issue by syncing the retained log before the server starts ([ADR 0006 rule 2 amendment](../adr/0006-storage-failure-restart-and-disk-full.md)); it does not patch Ratis for it.
 
 Searched before drafting (December 18, 2026, JIRA text search for `flushIndex`, `fsync`, `startup`, `page cache` and `flush index` in project RATIS): no matching report. Related but different: RATIS-1879 (log corruption with unsafe flush enabled), RATIS-797 (segment corruption after restart), RATIS-663 (watch requests and the follower flush index).
 
