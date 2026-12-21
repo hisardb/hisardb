@@ -71,6 +71,56 @@ final class PointStoreInspection {
         }
     }
 
+    /** Compacts a running voter's whole store, which replaces its tables, and returns once that is done. */
+    static void compact(RatisPointNode node) throws Exception {
+        compact((RocksPointStore) field(field(node, "stateMachine"), "store"));
+    }
+
+    static void compact(RocksPointStore store) throws Exception {
+        var db = (RocksDB) field(store, "db");
+        @SuppressWarnings("unchecked")
+        var families = (List<ColumnFamilyHandle>) field(store, "families");
+        try (var options = new org.rocksdb.CompactRangeOptions().setBottommostLevelCompaction(
+                org.rocksdb.CompactRangeOptions.BottommostLevelCompaction.kForce)) {
+            for (var family : families) {
+                db.compactRange(family, null, null, options);
+            }
+        }
+    }
+
+    /** The directory of a running voter's live generation. */
+    static Path liveStore(RatisPointNode node) throws Exception {
+        return ((RocksPointStore) field(field(node, "stateMachine"), "store")).directory();
+    }
+
+    private static Object field(Object owner, String name) throws ReflectiveOperationException {
+        var field = owner.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(owner);
+    }
+
+    /** The table bytes under {@code root}, a file with several hard links counted once: what tables take on disk. */
+    static long tableBytes(Path root) throws java.io.IOException {
+        var seen = new java.util.HashSet<Object>();
+        long bytes = 0;
+        try (var files = java.nio.file.Files.walk(root)) {
+            for (Path file : (Iterable<Path>) files.filter(path -> path.toString().endsWith(".sst"))::iterator) {
+                try {
+                    var attributes = java.nio.file.Files.readAttributes(file,
+                            java.nio.file.attribute.BasicFileAttributes.class);
+                    if (seen.add(attributes.fileKey())) {
+                        bytes += attributes.size();
+                    }
+                } catch (java.nio.file.NoSuchFileException deletedMeanwhile) {
+                    // A compaction or a prune removed it.
+                }
+            }
+        } catch (java.io.UncheckedIOException deletedMeanwhile) {
+            return tableBytes(root);
+        }
+        return bytes;
+    }
+
     static String hex(String ascii) {
         return java.util.HexFormat.of().formatHex(ascii(ascii));
     }

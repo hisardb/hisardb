@@ -79,6 +79,12 @@ class CheckpointPublisherTest {
             return this;
         }
 
+        CheckpointStage.Sealed seal(CheckpointPublisher publisher, String name) throws IOException {
+            return CheckpointStage.seal(CheckpointStage.capture(store, publisher.stagingDirectory(), name),
+                    publisher.stagingDirectory(), IDENTITY, LIMIT, null, () -> false,
+                    CheckpointStage.ReadObserver.NONE);
+        }
+
         Path stage(CheckpointPublisher publisher, String name) throws IOException {
             return CheckpointStage.stage(store, publisher.stagingDirectory(), name, IDENTITY, LIMIT).directory();
         }
@@ -303,6 +309,93 @@ class CheckpointPublisherTest {
                 assertEquals(0, staged.count(), "unpublished stages are removed on open");
             }
         }
+    }
+
+    /**
+     * ADR 0009 decision E: a sealed stage may replace the image at its own position. The pointer names the new image,
+     * a pin keeps the old one whole, and a restart at every cut opens exactly one of the two, complete.
+     */
+    @Test
+    void aReplacementAtTheSamePositionSwitchesTheImageAndEveryCutRestartsFromOneWholeImage() throws Exception {
+        var chain = new Chain("live", 1).through(6);
+        Path root = temp.resolve("root");
+        var snapshots = new java.util.EnumMap<Cut, Path>(Cut.class);
+        var holder = new AtomicReference<Path>();
+        String oldImage;
+        String newImage;
+        try (var publisher = CheckpointPublisher.create(root, IDENTITY, LIMIT, cut -> {
+            if (holder.get() != null) {
+                snapshot(root, holder.get().resolve(cut.name()));
+                snapshots.put(cut, holder.get().resolve(cut.name()));
+            }
+        })) {
+            var first = publisher.publish(publisher.begin(), chain.seal(publisher, "a"), true);
+            var discarded = publisher.publish(publisher.begin(), chain.seal(publisher, "b"));
+            assertEquals(first, discarded, "without the flag an equal position keeps the published image");
+
+            try (var pin = publisher.pin()) {
+                PointStoreInspection.compact(chain.store);
+                var sealed = chain.seal(publisher, "c");
+                holder.set(Files.createDirectory(temp.resolve("snapshots")));
+                var second = publisher.publish(publisher.begin(), sealed, true);
+                holder.set(null);
+                assertEquals(first.index(), second.index());
+                assertEquals(first.term(), second.term());
+                assertFalse(first.imageName().equals(second.imageName()), "another image at the same position");
+                assertEquals(second, publisher.current().orElseThrow());
+                assertEquals(2, publisher.imageNames().size(), "a pinned image outlives its replacement");
+                assertEquals(first, pin.verify(IDENTITY, LIMIT), "the pin still names and verifies the old image");
+                oldImage = first.imageName();
+                newImage = second.imageName();
+            }
+            assertEquals(List.of(newImage), publisher.imageNames(), "the replaced image goes with its last pin");
+
+            var otherHistory = new Chain("other", 2).through(6);
+            assertThrows(PublicationRejectedException.class,
+                    () -> publisher.publish(publisher.begin(), otherHistory.seal(publisher, "conflict"), true),
+                    "another term at the same index is never a replacement");
+            var older = new Chain("older", 1).through(5);
+            assertThrows(PublicationRejectedException.class,
+                    () -> publisher.publish(publisher.begin(), older.seal(publisher, "older"), true));
+            assertEquals(newImage, publisher.current().orElseThrow().imageName());
+        }
+        assertEquals(Cut.values().length, snapshots.size());
+        for (Cut cut : Cut.values()) {
+            try (var restarted = CheckpointPublisher.open(snapshots.get(cut), IDENTITY, LIMIT)) {
+                boolean switched = cut == Cut.POINTER_SWITCHED || cut == Cut.DIRECTORY_SYNCED;
+                var base = restarted.current().orElseThrow();
+                assertEquals(switched ? newImage : oldImage, base.imageName(), cut.name());
+                assertEquals(6, base.index(), cut.name());
+                assertEquals(List.of(base.imageName()), restarted.imageNames(), "only one image remains after " + cut);
+            }
+        }
+    }
+
+    /** A pointer that names the other image at the same position is refused: the manifest digest tells them apart. */
+    @Test
+    void aPointerToTheOtherImageAtTheSamePositionIsRefused() throws Exception {
+        var chain = new Chain("live", 1).through(6);
+        Path root = temp.resolve("root");
+        Path oldImage;
+        Path newImage;
+        try (var publisher = CheckpointPublisher.create(root, IDENTITY, LIMIT)) {
+            var first = publisher.publish(publisher.begin(), chain.seal(publisher, "a"));
+            var pin = publisher.pin();
+            // A compaction gives the second image other files for the same prefix.
+            PointStoreInspection.compact(chain.store);
+            var second = publisher.publish(publisher.begin(), chain.seal(publisher, "b"), true);
+            assertEquals(first.index(), second.index());
+            assertFalse(first.manifest().equals(second.manifest()), "the two images have different manifests");
+            oldImage = first.directory();
+            newImage = second.directory();
+            assertEquals(first, pin.published());
+        }
+        // Swap the directories under the pointer's back: same name, same position, other content.
+        Path aside = temp.resolve("aside");
+        Files.move(newImage, aside);
+        Files.move(oldImage, newImage);
+        var failure = assertThrows(IOException.class, () -> CheckpointPublisher.open(root, IDENTITY, LIMIT));
+        assertTrue(failure.getMessage().contains("does not match its checkpoint image"), failure.getMessage());
     }
 
     @Test

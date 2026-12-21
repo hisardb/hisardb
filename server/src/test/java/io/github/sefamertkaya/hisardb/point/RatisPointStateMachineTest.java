@@ -726,6 +726,117 @@ final class RatisPointStateMachineTest {
         return machine.takeSnapshot();
     }
 
+    /**
+     * ADR 0009 decision E: at the published position, an image is replaced once for each compaction that left it the
+     * only holder of tables, never otherwise, and what Ratis was told does not change.
+     */
+    @Test
+    void anImageIsReplacedAtItsPositionOnceForEachCompactionThatOutlivedIt() throws Exception {
+        var checkpointRoot = directory.resolve("checkpoints");
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var checkpoints = LocalCheckpoints.create(checkpointRoot, store, GROUP, INCARNATION);
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            assertFalse(machine.recaptureSuperseded(), "no base yet");
+            machine.notifyConfigurationChanged(1, 0, RaftConfigurationProto.newBuilder()
+                    .addPeers(VOTER.getRaftPeerProto()).build());
+            machine.notifyTermIndexUpdated(1, 0);
+            var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            var put = PointCommandCodec.encode(new PointCommand.Put(ByteString.copyFromUtf8("k"),
+                    ByteString.copyFromUtf8("v"), INCARNATION, mutationId(100, 1), 100));
+            machine.applyTransaction(transaction(machine, 1, 2, put)).join();
+            assertEquals(2, snapshot(machine));
+            var base = checkpoints.current().orElseThrow();
+
+            assertEquals(0, checkpoints.supersededTableBytes());
+            assertFalse(machine.recaptureSuperseded(), "every table of the image is live");
+            assertFalse(machine.requestCheckpoint(), "a request at the published position leaves nothing behind");
+
+            for (int round = 1; round <= 2; round++) {
+                PointStoreInspection.compact(store);
+                assertTrue(checkpoints.supersededTableBytes() > 0, "the image alone holds the replaced tables");
+                machine.beginInstallAttempt();
+                assertFalse(machine.recaptureSuperseded(), "not during an install attempt");
+                machine.endInstallAttempt();
+
+                assertTrue(machine.recaptureSuperseded());
+                awaitRecapture(machine);
+                var replaced = checkpoints.current().orElseThrow();
+                assertEquals(base.index(), replaced.index());
+                assertEquals(base.term(), replaced.term());
+                assertFalse(base.imageName().equals(replaced.imageName()), "another image at the same position");
+                try (var images = java.nio.file.Files.list(checkpointRoot.resolve(CheckpointPublisher.IMAGES))) {
+                    assertEquals(java.util.List.of(replaced.imageName()),
+                            images.map(path -> path.getFileName().toString()).toList(), "the old image is gone");
+                }
+                CheckpointStage.verify(replaced.directory(), LocalCheckpoints.identity(GROUP, INCARNATION),
+                        LocalCheckpoints.MAX_BYTES);
+                assertEquals(2, machine.getLatestSnapshot().getIndex(), "Ratis keeps the base it knows");
+                assertFalse(machine.reportLagging(), "nothing is left to report");
+                for (int again = 0; again < 20; again++) {
+                    assertFalse(machine.recaptureSuperseded(), "no further image without another compaction");
+                }
+                assertEquals(round, machine.recaptures());
+                base = replaced;
+            }
+
+            // With something applied after the base, the ordinary checkpoint covers it and replaces the image.
+            PointStoreInspection.compact(store);
+            var later = PointCommandCodec.encode(new PointCommand.Put(ByteString.copyFromUtf8("k"),
+                    ByteString.copyFromUtf8("w"), INCARNATION, mutationId(100, 2), 100));
+            machine.applyTransaction(transaction(machine, 1, 3, later)).join();
+            assertFalse(machine.recaptureSuperseded(), "the ordinary checkpoint is due");
+            assertTrue(machine.requestCheckpoint());
+            assertEquals(3, snapshot(machine));
+            assertEquals(2, machine.recaptures());
+        }
+    }
+
+    /** A replacement that fails keeps the published image and obeys the backoff like an automatic checkpoint. */
+    @Test
+    void aFailedReplacementKeepsTheImageAndBacksOff() throws Exception {
+        var failing = new java.util.concurrent.atomic.AtomicBoolean();
+        var now = new java.util.concurrent.atomic.AtomicLong();
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION, cut -> {
+            if (cut == CheckpointPublisher.Cut.IMAGE_SYNCED && failing.get()) {
+                throw new StorageErrors.CheckFailed("injected");
+            }
+        });
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            machine.useCheckpointBackoff(new CheckpointBackoff(java.time.Duration.ofSeconds(1),
+                    java.time.Duration.ofSeconds(10), now::get));
+            machine.notifyConfigurationChanged(1, 0, RaftConfigurationProto.newBuilder()
+                    .addPeers(VOTER.getRaftPeerProto()).build());
+            machine.notifyTermIndexUpdated(1, 0);
+            var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100));
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            assertEquals(1, snapshot(machine));
+            var base = checkpoints.current().orElseThrow();
+            PointStoreInspection.compact(store);
+            failing.set(true);
+            assertTrue(machine.recaptureSuperseded());
+            awaitRecapture(machine);
+            assertEquals(base, checkpoints.current().orElseThrow(), "the published image stays");
+            assertFalse(machine.recaptureSuperseded(), "within the backoff nothing is captured");
+            failing.set(false);
+            now.addAndGet(java.time.Duration.ofSeconds(1).toNanos());
+            assertTrue(machine.recaptureSuperseded(), "after the backoff it is tried again");
+            awaitRecapture(machine);
+            assertFalse(base.imageName().equals(checkpoints.current().orElseThrow().imageName()));
+        }
+    }
+
+    /** What the node's report thread does: takes the outcome without any call from Ratis. */
+    private static void awaitRecapture(RatisPointStateMachine machine) throws InterruptedException {
+        long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(20);
+        while (machine.publicationPending()) {
+            assertTrue(System.nanoTime() < until, "the replacement finishes");
+            machine.takeFinishedRecapture();
+            Thread.sleep(5);
+        }
+    }
+
     /** A fail stop from the publication thread arrives on a thread of its own. */
     private static void awaitStops(java.util.List<String> stops, int count) {
         long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);

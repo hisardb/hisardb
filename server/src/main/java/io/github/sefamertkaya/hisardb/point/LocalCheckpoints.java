@@ -112,15 +112,16 @@ final class LocalCheckpoints implements AutoCloseable {
      * as the Ratis updater thread does while it runs a snapshot.
      */
     CheckpointPublisher.Published checkpoint() throws IOException {
-        return publishCaptured(capture(), () -> false);
+        return publishCaptured(capture(), () -> false, false);
     }
 
     /**
      * Takes a ticket and publishes a captured stage. The publication thread calls this, so that the caller of the
-     * capture never waits for the publisher monitor (ADR 0009 decision A3). The stage is removed on any failure.
+     * capture never waits for the publisher monitor (ADR 0009 decision A3). The stage is removed on any failure. With
+     * {@code replaceEqual}, it may replace a published image at the same position (ADR 0009 decision E).
      */
     CheckpointPublisher.Published publishCaptured(CheckpointStage.Captured captured,
-            java.util.function.BooleanSupplier cancelled) throws IOException {
+            java.util.function.BooleanSupplier cancelled, boolean replaceEqual) throws IOException {
         CheckpointPublisher.Ticket ticket;
         try {
             ticket = publisher.begin();
@@ -132,7 +133,35 @@ final class LocalCheckpoints implements AutoCloseable {
             }
             throw failure;
         }
-        return seal(ticket, captured, cancelled);
+        return seal(ticket, captured, cancelled, replaceEqual);
+    }
+
+    /**
+     * The bytes of the published image's tables that the live store no longer has, because a compaction replaced them:
+     * space that a new image at the same position would give back (ADR 0009 decision E). RocksDB never reuses a table's
+     * file number within a store, and a restored store starts from its image's tables, so a table is compared by name.
+     * It reads directory entries only, but waits for the publisher monitor, so no caller may hold the snapshot lock.
+     */
+    long supersededTableBytes() throws IOException {
+        var base = publisher.current();
+        if (base.isEmpty()) {
+            return 0;
+        }
+        var live = store.directory();
+        long bytes = 0;
+        for (var file : base.get().manifest().files()) {
+            if (file.name().endsWith(".sst")) {
+                try {
+                    // Not Files.exists, which reads an I/O error as a missing file (ADR 0007).
+                    java.nio.file.Files.readAttributes(live.resolve(file.name()),
+                            java.nio.file.attribute.BasicFileAttributes.class,
+                            java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                } catch (java.nio.file.NoSuchFileException replaced) {
+                    bytes += file.length();
+                }
+            }
+        }
+        return bytes;
     }
 
     /** Creates the RocksDB checkpoint of the applied prefix in a new stage. Application waits only for this call. */
@@ -158,7 +187,7 @@ final class LocalCheckpoints implements AutoCloseable {
      * is removed: it keeps hard links to live table files, so it must not wait for the next start.
      */
     CheckpointPublisher.Published seal(CheckpointPublisher.Ticket ticket, CheckpointStage.Captured captured,
-            java.util.function.BooleanSupplier cancelled) throws IOException {
+            java.util.function.BooleanSupplier cancelled, boolean replaceEqual) throws IOException {
         var hook = cutHook;
         var observer = readObserver;
         var first = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -177,7 +206,7 @@ final class LocalCheckpoints implements AutoCloseable {
             if (cancelled.getAsBoolean()) {
                 throw new CheckpointStage.Cancelled();
             }
-            return publisher.publish(ticket, sealed);
+            return publisher.publish(ticket, sealed, replaceEqual);
         } catch (IOException | RuntimeException | Error failure) {
             try {
                 CheckpointStage.deleteTree(captured.directory());

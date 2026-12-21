@@ -46,6 +46,37 @@ In all 24 runs no write phase had an interval without a leader. The probe sample
 - **Failover time grows with the timeout.** In these runs a new leader took 1.2 to 3 times the minimum election timeout. The first write followed 0.1 to 0.3 s later. A profile that absorbs a host pause of about 0.9 s needs a minimum timeout above it, so a failover of about 1.2 to 2.7 s, as the 1000 to 2000 ms profile measured. That is about three to five times the default. In return, a leader change would be avoided only during the rare host pause.
 - **A leader change costs little.** The point API answers UNAVAILABLE for a role change and tells the client to retry on the new leader ([point API](../specifications/point-api.md)). Raft safety does not depend on the timeouts. M1-06 made the test setup writes retry, so a leader change no longer fails a test that is not about leadership.
 
+## Linux findings from M1-24 (December 22, 2026)
+
+The note's own condition to revisit the choice, "a Linux run shows leader changes under storage load", is met. The numbers come from the [M1-24 runs](2026-12-21-space-test-failures.md): three voters on one GitHub runner (x86-64), 1 MiB values, 10 copies per build, the leader's whole directory on a small loop device and the followers on the runner's disk. The profile is unchanged (150 to 300 ms).
+
+**One leader change was traced to log flushes.** The leader stepped down with `LOST_MAJORITY_HEARTBEATS`. It had sent nothing to either follower for 317 to 319 ms, against a timeout of 300 ms. In the 1.2 s before, single flushes of the Raft log took 277 to 395 ms on the leader and 198 to 326 ms on the followers. So on this disk a flush can hold back the append traffic for longer than the timeout. That contradicts the first point of the analysis above for 1 MiB entries; that point was inferred from 512-byte Puts on macOS.
+
+**Flushes of 50 ms or more are common** (leader's voter, 10 copies each):
+
+| Build | Flushes of 50 ms or more | Median | p99 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| with M1-22's syncs | 3885 | 125 ms | 894 ms | 2.2 s |
+| without them | 6471 | 121 ms | 836 ms | 3.3 s |
+
+These are Ratis's own per-entry flushes, which M1-22 did not add.
+
+**M1-22's syncs make closing a segment slower.** A roll closes the full segment, forces the truncated file, renames it and syncs the directory, and later entries wait behind it on the log worker:
+
+| Step on the leader's voter | With M1-22's syncs | Without |
+| --- | ---: | ---: |
+| whole roll, median | 5 ms | below 1 ms |
+| whole roll, p99 | 672 ms | 233 ms |
+| whole roll, maximum | 2744 ms | 970 ms |
+| sync after the truncation, p99 / maximum | 558 / 1789 ms | – |
+| directory sync, maximum | 1445 ms | – |
+
+A third run with the syncs measured 647 ms at p99 and 2207 ms at most. In both builds the p99 roll is longer than the 150 ms minimum timeout, so a roll could by itself cost the leadership. That was not observed: the one traced change had no slow M1-22 step in its window.
+
+**What this does not show.** Ten copies per build cannot compare how often leaders change: one in 10 with the syncs, none in 10 without. A loop device on a shared runner is not a production volume. No other timeout was tried under this load.
+
+**Consequence.** The pinned values stay for now. M1-28 repeats the measurement on Linux with 1 MiB entries and decides between a longer timeout, whose cost in failover time is measured above, and keeping the flush from delaying heartbeats. A changed availability behavior needs the maintainer's approval.
+
 ## Decision and what stays open
 
 - The reference profile keeps 150 to 300 ms and 3 s, set explicitly by `RatisPointNode.properties`. A tuning may still override them, which the probe and the tests rely on. `RatisPointNodePropertiesTest.theRaftTimingIsPinnedToTheMeasuredDefaults` checks the values. The documented availability behavior does not change.

@@ -2,6 +2,7 @@ package io.github.sefamertkaya.hisardb.point;
 
 import static io.github.sefamertkaya.hisardb.point.PointStoreInspection.readStore;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -72,6 +73,58 @@ class PointInstallRestartIT {
             // missing from it, whichever check comes first.
             assertTrue(failure.getMessage().contains("missing a durably applied point position")
                     || failure.getMessage().contains("configuration is missing"), failure.getMessage());
+        }
+    }
+
+    /**
+     * ADR 0009 decision E: a voter whose installed base lies beyond its log replaces that base's image at the same
+     * position. The install record names the position, so a restart accepts the other image too, and the voter ends with
+     * what the others hold.
+     */
+    @Test
+    @Timeout(300)
+    void anInstalledBaseReplacedAtItsPositionBeforeTheLogPassesItStillRestarts() throws Exception {
+        int lagged;
+        int healthy;
+        try (var cluster = start()) {
+            var stopped = stopDuringInstall(cluster, FollowerInstall.Step.PUBLISHED);
+            isolated.set(stopped.lagging());
+            String installedImage = image(stopped.root());
+            try (var alone = RatisPointNode.recover(stopped.root(), stopped.id(), cluster.group(),
+                    cluster.incarnation(), (t, i, c) -> {}, this::allowed, PointInstallRestartIT::installing)) {
+                assertEquals(stopped.base(), alone.restoredFrom().orElseThrow().getIndex());
+                PointStoreInspection.compact(alone);
+                alone.storage().useProbe(() -> alone.storage().reserveBytes());
+                await(() -> alone.recaptures() == 1 && !image(stopped.root()).equals(installedImage),
+                        "the isolated voter replaces the installed image");
+                assertEquals(stopped.base(), alone.publishedBase().orElseThrow().getIndex(), "at the same position");
+                assertFalse(InstallRecord.read(stopped.root()).isEmpty(), "the log has not passed the base");
+            }
+            isolated.set(-1);
+            try (var restarted = RatisPointNode.recover(stopped.root(), stopped.id(), cluster.group(),
+                    cluster.incarnation(), (t, i, c) -> {}, this::allowed, PointInstallRestartIT::installing)) {
+                assertEquals(stopped.base(), restarted.restoredFrom().orElseThrow().getIndex(),
+                        "restart accepts the replaced image at the recorded position");
+                write(cluster, stopped.leader(), 400, 20);
+                long later = cluster.nodes().get(stopped.leader()).logProgress().committed();
+                awaitApplied(restarted, later);
+                awaitApplied(cluster.nodes().get(stopped.other()), later);
+            }
+            lagged = stopped.lagging();
+            healthy = stopped.other();
+        }
+        var expected = dump(newestGeneration(directory.resolve("point-" + healthy)));
+        var actual = dump(newestGeneration(directory.resolve("point-" + lagged)));
+        for (String family : List.of("values", "outcomes", "expiry")) {
+            assertEquals(expected.get(family), actual.get(family), "column family " + family);
+        }
+    }
+
+    /** The one image under a voter's checkpoint root, or nothing while it is being replaced. */
+    private static String image(Path voterRoot) throws IOException {
+        try (Stream<Path> images = Files.list(voterRoot.resolve("checkpoints").resolve(CheckpointPublisher.IMAGES))) {
+            var names = images.map(path -> path.getFileName().toString()).toList();
+            return names.size() == 1 ? names.getFirst() : "";
         }
     }
 

@@ -269,6 +269,8 @@ A checkpoint is due only if no publication is pending and the applied index is a
 - a one-shot request from the space levels or the replay debt mark, which is deposited only while the backoff is ready;
 - the Ratis entry trigger (400,000 entries), counted from the durable base.
 
+One more case needs no applied entry (M1-24, [ADR 0009 decision E](../adr/0009-checkpoint-off-the-apply-path.md#e-replacing-an-image-at-its-own-position)). Below Normal, with nothing applied after the published base, the report thread replaces the published image at its own position if a compaction has left it the only holder of tables. Each replacement needs another finished compaction, so an idle voter does not repeat it. `PointImageRecaptureIT` checks the return to Normal without a new entry, that a level alone captures nothing, and a transfer that runs across a replacement.
+
 `takeCheckpoint` and an install's own checkpoint capture on their own thread, outside the backoff. They wait without holding a lock, and fail with the failure of the publication they started.
 
 **What Ratis is told.** The machine keeps two positions:
@@ -975,7 +977,7 @@ M1-04f implements decisions 4 to 8 of [ADR 0006](../adr/0006-storage-failure-res
 | Critical | below `R` | nothing that needs consensus; pinned scan views are released |
 
 - **Admission** reads the last sample and never touches the filesystem. Only the leader rejects, before it proposes anything, so a rejected request has no effect. Ratis entries of its own, such as the leader's first entry and configuration changes, are never rejected. The bootstrap request goes through admission like any other. The rejection is `RESOURCE_EXHAUSTED` with reason `STORAGE_SPACE_LOW` ([point API](../specifications/point-api.md)). A scan continuation after Critical released its view gets `SCAN_RESTART_REQUIRED`. When space returns, the next sample restores service without an operator.
-- **Checkpoints.** Below Normal, the node asks Ratis for a checkpoint, at most once per 30 seconds, so that a purge can free log space. A follower's level only does this: a follower cannot refuse appends.
+- **Checkpoints.** Below Normal, the node asks Ratis for a checkpoint, at most once per 30 seconds, so that a purge can free log space, and replaces a published image that alone holds tables a compaction replaced (M1-24). A follower's level only does this: a follower cannot refuse appends.
 - **Restart preflight.** After a restart has retired the old generations and before it builds a new one, it refuses with `Storage space below the restart reserve` unless `R` bytes are usable. The witness ledger keeps the retired witnesses, so a later restart with space still checks them.
 - **Install fetch.** A follower fetches an offered checkpoint only if the usable bytes minus the image size leave at least `max(64 MiB, R)`; otherwise the fetch fails with `Not enough free space for the offered checkpoint and the storage reserve` and the attempt retries after a backoff, before it has staged anything.
 - **Configuration.** `hisardb.point.storage.reserve-bytes` (`R`) and `hisardb.point.storage.headroom-bytes` (`H`) are Ratis properties of the node. Both default to 1 GiB (M1-03e2): with the RocksDB and Ratis defaults the node uses, WAL preallocation, memtable flushes, an L0 to L1 compaction and a log segment can take about 800 MiB between two samples ([pinned view note](../research/2026-12-09-pinned-view-storage.md)). The sizes are derived from those settings, not measured on Linux. A voter volume therefore needs about 2 GiB beyond its data to stay at Normal.
@@ -987,6 +989,7 @@ Limits:
 
 - A node samples only its own voter directory. In the disk fault test the Raft log lives on another filesystem through a bind mount, and no level covers it. A deployment gives each voter one volume (M3).
 - The leader check before admission is not atomic with the proposal: a request that reaches a node just before it becomes the leader is proposed without a level check. The window lasts from the leader check to the proposal.
+- **Deleted values return only through a compaction.** RocksDB's default triggers start one after large Deletes, but not always after smaller ones: Deletes of 40 or 80 MiB in a 400 MiB store freed nothing ([measurements](../research/2026-12-21-space-test-failures.md#when-no-compaction-runs)). A leader short of such an amount stays Low until later applied entries lead to a compaction. A server-started compaction is proposed in M1-27.
 - A RocksDB WAL reserves about 1.1 times the write buffer (about 70 MiB with the defaults) with `fallocate` when it is created, and a checkpoint asked for below Normal flushes and starts a new WAL. One such reservation can move a node from Low to Critical at once. The 1 GiB defaults count two of them; the disk fault test, whose sizes are smaller, shows the jump.
 - The leader's levels protect the followers only when their volumes are the same size and their use is close; a follower that still runs out fails stop. Follower levels reported to the leader are a follow-up.
 

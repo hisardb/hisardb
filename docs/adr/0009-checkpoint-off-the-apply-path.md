@@ -1,6 +1,6 @@
 # ADR 0009 | Checkpoints off the apply path, one hashing pass and a replay debt bound
 
-**Status** Accepted with conditions (maintainer decision, December 15, 2026); conditions met and final values approved (maintainer decision, December 16, 2026); implemented (M1-14). Proposed and revised after an independent adversarial review the same day. See "Maintainer decision" below. On acceptance it amends [ADR 0003](0003-follower-checkpoint-install.md) decision 7 (the checkpoint no longer stalls apply) and [ADR 0006](0006-storage-failure-restart-and-disk-full.md) (a new admission level, and the replay part of rule 9). Evidence: [M1-14 note](../research/2026-12-15-async-checkpoint.md) and [M1-11b measurements](../research/2026-12-15-checkpoint-cost.md).
+**Status** Accepted with conditions (maintainer decision, December 15, 2026); conditions met and final values approved (maintainer decision, December 16, 2026); implemented (M1-14). Amended by decision E (maintainer approval, December 22, 2026; M1-24). Proposed and revised after an independent adversarial review the same day. See "Maintainer decision" below. On acceptance it amends [ADR 0003](0003-follower-checkpoint-install.md) decision 7 (the checkpoint no longer stalls apply) and [ADR 0006](0006-storage-failure-restart-and-disk-full.md) (a new admission level, and the replay part of rule 9). Evidence: [M1-14 note](../research/2026-12-15-async-checkpoint.md) and [M1-11b measurements](../research/2026-12-15-checkpoint-cost.md).
 
 ## Context
 
@@ -12,7 +12,7 @@ Only RocksDB's own checkpoint needs a frozen store, and the store monitor alread
 
 ### A. The publication runs beside apply
 
-1. **Capture on the caller, under the store monitor.** When a checkpoint is due, `takeSnapshot` creates the RocksDB checkpoint in a new stage directory through `RocksPointStore.checkpointTo`, as today. It runs on the updater, under the snapshot lock. Apply pauses only for that call. A capture is due only if the applied index is above the published base, so an idle log never captures again and `publish` never meets an equal position.
+1. **Capture on the caller, under the store monitor.** When a checkpoint is due, `takeSnapshot` creates the RocksDB checkpoint in a new stage directory through `RocksPointStore.checkpointTo`, as today. It runs on the updater, under the snapshot lock. Apply pauses only for that call. A capture is due only if the applied index is above the published base, so an idle log never captures again and `publish` never meets an equal position. *Decision E adds one exception (M1-24).*
 2. **One background publication at a time.** A single platform thread owned by the state machine (`hisardb-checkpoint`) takes the captured stage. It pins the current published image, hashes (decision B), syncs, writes the manifest and calls the publisher. It takes neither the store monitor, nor the snapshot lock, nor the state machine monitor, nor any Ratis lock. No new capture starts while a publication runs. Each publication carries the store generation it was captured from.
 3. **Ratis sees only durable bases, and `takeSnapshot` never throws.** Every call returns the index of the latest base whose pointer switch and directory sync have completed, or `-1` before the first one. It never returns a captured or staged position. The contract permits this: an equal index is accepted, a repeated purge at the same index deletes nothing, and nothing past the returned index can be purged ([note §2](../research/2026-12-15-async-checkpoint.md#2-the-ratis-contract-for-a-lagging-snapshot-index)). Durable publication therefore still precedes purge by construction.
    - **Why it must not throw:** Ratis completes pending snapshot requests only on a normal return. Today a failed checkpoint throws, which leaves the one-shot request pending until it times out (5 minutes), and swallows later requests meanwhile.
@@ -96,6 +96,34 @@ Only RocksDB's own checkpoint needs a frozen store, and the store monitor alread
 ### D. Unchanged
 
 The 400,000-entry trigger stays. The manifest format, SHA-256 per file and the publisher's pointer protocol, fencing and pruning stay. So do use-time verification, ADR 0003's install and its fail-stop rules, the space levels and rules 7 and 8 of ADR 0006, and the structural limits (M1-13). M1-11 re-measures the checkpoint cost after M1-14 and updates the threshold proposal.
+
+### E. Replacing an image at its own position
+
+*Amendment, M1-24, approved by the maintainer on December 22, 2026.*
+
+**Why.** A1 made an equal position impossible, so an idle voter keeps its last image. If a compaction finishes after that capture, the image becomes the only holder of the tables the compaction replaced. Below Normal the leader rejects Puts, nothing new is applied, and the space never returns ([M1-24 note](../research/2026-12-21-space-test-failures.md)). That breaks ADR 0006's promise that a voter returns to service by itself.
+
+1. **When.** The space sampler asks, as before at most once per checkpoint spacing and only below Normal. A replacement starts only if all of these hold:
+   - nothing was applied after the published base, no publication is pending, no install attempt or reload runs, and the backoff is ready;
+   - the published image lists at least one `*.sst` file that the live store's directory no longer has.
+
+   With something applied after the base, the ordinary checkpoint is due and replaces the image anyway.
+2. **Why it cannot loop.** A new image holds exactly the live tables, so the condition is false right after it. RocksDB does not reuse a table's file number, so the condition becomes true again only after another compaction has finished. Each replacement therefore needs its own compaction, and a store to which nothing is applied runs out of compactions. The level alone never starts one.
+3. **Who starts it.** The node's report thread, not `takeSnapshot`. Ratis answers a snapshot request at once, without calling the state machine, while the applied index equals the reported snapshot index. The report thread also takes the outcome, for the same reason. It looks at the live directory without the snapshot lock, because that step waits for the publisher monitor (A3), and checks the conditions again under the lock.
+4. **How it is published.** As any other image: the same capture, hashing, fences, ticket, pointer switch and directory syncs, and the same handling of failures. Only the publisher's rule for an equal position differs. By default it still discards the stage and keeps the published image; a replacement asks for the switch explicitly. An equal index with another term is still rejected, and so is a lower index. A crash at any cut leaves the old or the new pointer, each with its whole image.
+5. **What Ratis sees.** Nothing. The position does not change, so no purge bound moves.
+6. **Two images at one position never mix.** They hold the same committed prefix in different files, so `(term, index)` names a state, not an image. Wherever bytes matter, the image is named by more than its position:
+
+   | Path | What ties the bytes to one image |
+   | --- | --- |
+   | Pointer | the image directory's unique name and the SHA-256 of its manifest |
+   | Transfer | one pin for the whole stream; the header carries that image's manifest, and the receiver checks every file against it. A retry starts a new stage from nothing |
+   | Install and rebuild | the fetched stage with its own manifest, published under a new name. The install and rebuild records name a position on purpose: they explain why a base may lie beyond the log, which holds for either image |
+   | Reload and restart | the image that the pointer names, pinned and verified as a whole |
+   | Digest reuse (B1) | the same inode as the pinned image's file, not the same name |
+
+   A pinned image stays until its pin closes, so its space returns only when the transfer ends.
+7. **What it does not do.** It gives back only what a compaction already replaced. If no compaction runs after the Deletes, the live store itself keeps the deleted values, and a new image would hold them too ([measurements](../research/2026-12-21-space-test-failures.md#when-no-compaction-runs)). Starting a compaction below Normal is a separate decision (M1-27). On a volume with no free byte at all the capture fails too and is retried after the backoff.
 
 ## Alternatives considered
 

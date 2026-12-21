@@ -86,6 +86,47 @@ for. The voter stayed up.
 Recommendation: option 1, with a test that holds a compaction behind a capture and checks that the level returns
 to Normal without new writes.
 
+**Decision (December 22, 2026).** The maintainer approved option 1, with these conditions: images at one position must not mix during transfer, install and rebuild; no needless checkpoint loop; a test of the case where no compaction runs, with a proposal if the fix is not enough there; and a space test that survives a leader change. It is implemented as [ADR 0009 decision E](../adr/0009-checkpoint-off-the-apply-path.md#e-replacing-an-image-at-its-own-position).
+
+One detail changed from the option above: the node starts the replacement itself. `takeSnapshot` would never be called for it, because Ratis answers a snapshot request at once while the applied index equals the reported snapshot index (`RaftServerImpl.takeSnapshotAsync`, 3.2.1).
+
+### When no compaction runs
+
+The replacement gives back what a compaction already replaced. Does the space return if none runs after the Deletes? The server starts no compaction itself, and it uses RocksDB's default options.
+
+[DeletedSpaceProbe](../../scripts/research/DeletedSpaceProbe.java) fills a store with 1 MiB random values, checkpoints, deletes some, checkpoints again (the last capture), waits, and then takes a new image and drops the old one. Sizes are the table files of the store and its images in MiB, each inode once. RocksDB JNI 9.10.0, macOS ARM64, December 22, 2026, one run:
+
+```
+java -cp ~/.m2/repository/org/rocksdb/rocksdbjni/9.10.0/rocksdbjni-9.10.0.jar \
+  scripts/research/DeletedSpaceProbe.java <empty directory>
+```
+
+| Deleted | What starts a compaction | After the Deletes | Before the new image | With the new image | Written by compaction |
+| --- | --- | ---: | ---: | ---: | ---: |
+| all of 100 | defaults | 99 | 99 | 0 | 0 |
+| all of 400 | defaults | 399 | 399 | 0 | 0 |
+| every 5th of 400 | defaults | 399 | 399 | **399** | 0 |
+| first 40 of 400 | defaults | 399 | 399 | **399** | 0 |
+| every 5th of 400 | `CompactOnDeletionCollector` (16 of 128, ratio 0.25) | 407 | 719 | 319 | 383 |
+| first 40 of 400 | the same | 403 | 423 | 359 | 23 |
+| every 5th of 400 | `compactRange` over each table with deletions | 399 | 719 | 319 | 383 |
+| first 40 of 400 | the same | 399 | 423 | 359 | 23 |
+| every 5th of 400 | `compactRange` over everything | 399 | 719 | 319 | 383 |
+| first 40 of 400 | the same | 399 | 759 | 359 | 359 |
+
+- **The new image alone is not always enough.** The defaults compacted when everything was deleted: RocksDB adds the estimated deleted bytes to a level's score. The two smaller Deletes stayed below that score, so nothing ran, and the deleted 40 and 80 MiB stayed in the live store. `PointImageRecaptureIT.withoutACompactionTheDeletedValuesStayInTheLiveStoreAndNothingIsRecaptured` shows the same on three voters: they stay Low, capture nothing in vain, and return to Normal once a compaction runs.
+- **A compaction first takes space.** Until the new image replaces the old one, the old tables stay. Scattered Deletes needed 320 MiB more for a while to give back 80.
+
+**Proposal (M1-27, needs the maintainer's approval).** Below Normal, when the image has nothing to give back, the voter compacts the key ranges of tables that hold deletions, in bounded steps, and replaces the image after each step.
+- *Bound:* a step's input must fit into the usable bytes above a floor, so that the compaction itself does not fill the volume. How low that floor may lie, below `R` or not, is part of the decision.
+- *Why not the collector:* it also rewrites data at Normal, where space is no concern, and it counts deletions, so a few Deletes of large values do not reach its trigger. It is the simpler option: one RocksDB setting and no code that chooses ranges.
+- *Why not everything:* a full `compactRange` wrote 359 MiB where 23 were enough, and needs that much free space.
+- *Still to be measured:* overwritten values, which leave no deletion to look for, and the cost next to running writes.
+
+### Result
+
+The new tests fail without the change. With the sampler's request removed, the voters of `PointImageRecaptureIT` stay Low for the whole 30 s wait. With the publisher's old rule for an equal position, the same test, the publisher test and the state machine test fail. Linux results: see [Verification](#verification).
+
 ## The `UNAVAILABLE`
 
 Copy 1 of run 50885275041. The leader (voter 0, on the small device) stepped down at 19:57:16.058 with
@@ -121,7 +162,12 @@ One leader change in 10 copies with the syncs, against none without, does not se
   and retry with the same mutation ID. Its subject is the space levels of the voter on the small device, not leader
   stability under this disk.
 - The leader change itself is a timing question for M1-07: with 1 MiB entries on this disk, a Raft log sync exceeds
-  the election timeout. M1-07 measured no leader change under its fsync load, which used smaller entries.
+  the election timeout. M1-07 measured no leader change under its fsync load, which used smaller entries. The
+  findings are recorded in the [M1-07 note](2026-12-09-raft-timing-profile.md#linux-findings-from-m1-24-december-22-2026).
+
+The test now does the first: `led` sends the same request again after `DiskFaultCluster.leadByRole` has given the
+voter the leadership back. `lead` could not be used, because it recognizes a leader by a committed read, which a leader
+at Critical rejects.
 
 ## Limits
 

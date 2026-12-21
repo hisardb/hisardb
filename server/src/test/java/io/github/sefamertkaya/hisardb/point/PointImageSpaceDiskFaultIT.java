@@ -67,6 +67,9 @@ class PointImageSpaceDiskFaultIT {
     private DiskFaultCluster cluster;
     private int mutation = 1;
     private int unknownOutcomes;
+    /** The voter every request goes to, and how often it answered UNAVAILABLE and had to lead again (M1-24). */
+    private int leading;
+    private int unavailable;
     // The usable space the watch had seen when the leader first rejected a Put for space: Low, not Critical, if it
     // is at least R. A read cannot tell them apart, since Critical serves reads too.
     private SpaceWatch rejectionWatch;
@@ -147,15 +150,15 @@ class PointImageSpaceDiskFaultIT {
             this.cluster = cluster;
             incarnation = cluster.incarnation;
             cluster.lead(victim);
+            leading = victim;
             Path root = cluster.voterPath(victim);
-            var stub = cluster.voter(victim).stub();
             System.out.println("Usable on the leader's device: " + usable(root));
             try (var watch = SpaceWatch.start(root)) {
                 // Overwrites: the store stays small, the log is what grows.
                 rejectionWatch = watch;
                 int rejections = 0;
                 for (int i = 0; i < OVERWRITES; i++) {
-                    rejections += putAdmitted(stub, key("hot-", i % HOT_KEYS), value(i));
+                    rejections += putAdmitted(key("hot-", i % HOT_KEYS), value(i));
                 }
                 System.out.printf("Overwrites: %d MiB written, %d Put rejections, %d unknown outcomes, %s%n",
                         OVERWRITES, rejections, unknownOutcomes, watch.report());
@@ -177,7 +180,7 @@ class PointImageSpaceDiskFaultIT {
                 while (true) {
                     while (true) {
                         try {
-                            putAdmitted(stub, key("fresh-", fresh), value(OVERWRITES + fresh));
+                            putAdmitted(key("fresh-", fresh), value(OVERWRITES + fresh));
                             fresh++;
                         } catch (StatusRuntimeException stillLow) {
                             if (stillLow.getStatus().getCode() == Status.Code.CANCELLED
@@ -197,14 +200,15 @@ class PointImageSpaceDiskFaultIT {
                     // Low serves reads. It may pass into Critical while the voter keeps taking checkpoints (new WALs,
                     // compactions behind a held image); Critical rejects every request and keeps the voter up, which
                     // is all ADR 0006 promises below Low.
-                    assertEquals(value(OVERWRITES + fresh - 1), deadline(stub).get(PointFaultCluster.get(
-                            key("fresh-", fresh - 1))).getValue(), "Low serves reads");
+                    assertEquals(value(OVERWRITES + fresh - 1), get(key("fresh-", fresh - 1)),
+                            "Low serves reads");
                     TimeUnit.SECONDS.sleep(10);
                     // Low is a level, not a latch (ADR 0006). A background publication that finishes while the leader
                     // is Low lets it purge the log that publication covers (ADR 0009), which can lift it back to
                     // Normal. The store has then not outgrown the volume yet, so the fill goes on.
                     try {
-                        deadline(stub).put(put(key("fresh-", fresh), value(OVERWRITES + fresh)));
+                        var probe = put(key("fresh-", fresh), value(OVERWRITES + fresh));
+                        led(stub -> stub.put(probe));
                     } catch (StatusRuntimeException held) {
                         assertSpaceLow(held);
                         break;
@@ -225,15 +229,15 @@ class PointImageSpaceDiskFaultIT {
                 // rejects Deletes too; they are retried until served. The voter must stay up throughout.
                 int deleteRejections = 0;
                 for (int i = 0; i < fresh; i++) {
-                    deleteRejections += deleteAdmitted(stub, key("fresh-", i));
+                    deleteRejections += deleteAdmitted(key("fresh-", i));
                 }
                 System.out.printf("Deletes: %d rejections, %s%n", deleteRejections, watch.report());
                 assertTrue(cluster.voter(victim).isAlive(), "the Deletes did not fill the device");
                 long until = System.nanoTime() + Duration.ofSeconds(180).toNanos();
                 while (true) {
                     try {
-                        assertEquals(PutResponse.getDefaultInstance(), deadline(stub).put(put(key("hot-", 0),
-                                value(1))));
+                        var probe = put(key("hot-", 0), value(1));
+                        assertEquals(PutResponse.getDefaultInstance(), led(stub -> stub.put(probe)));
                         break;
                     } catch (StatusRuntimeException rejected) {
                         assertSpaceLow(rejected);
@@ -243,10 +247,10 @@ class PointImageSpaceDiskFaultIT {
                         TimeUnit.MILLISECONDS.sleep(500);
                     }
                 }
-                System.out.printf("Normal after the Deletes: %s%n", watch.report());
+                System.out.printf("Normal after the Deletes: %s, %d UNAVAILABLE answers%n", watch.report(),
+                        unavailable);
                 assertTrue(cluster.voter(victim).isAlive(), "the leader stayed up");
-                assertEquals(value(1), deadline(stub).get(PointFaultCluster.get(key("hot-", 0))).getValue(),
-                        "the leader serves the value it acknowledged last");
+                assertEquals(value(1), get(key("hot-", 0)), "the leader serves the value it acknowledged last");
             }
         }
     }
@@ -268,9 +272,9 @@ class PointImageSpaceDiskFaultIT {
             int leader = 0;
             int other = 2;
             cluster.lead(leader);
-            var stub = cluster.voter(leader).stub();
+            leading = leader;
             for (int i = 0; i < 128; i++) {
-                putAdmitted(stub, key("base-", i), value(i));
+                putAdmitted(key("base-", i), value(i));
             }
             cluster.awaitCaughtUp(-1);
             long victimFlushed = cluster.voter(victim).sampleProgress().flushed();
@@ -280,7 +284,7 @@ class PointImageSpaceDiskFaultIT {
             cluster.voter(leader).blockSender(cluster.peers.get(victim).getId());
             cluster.voter(other).blockSender(cluster.peers.get(victim).getId());
             for (int i = 0; i < 64; i++) {
-                putAdmitted(stub, key("later-", i), value(1000 + i));
+                putAdmitted(key("later-", i), value(1000 + i));
             }
             long committed = cluster.voter(leader).sampleProgress().committed();
             DiskFaultCluster.awaitApplied(cluster.voter(other), committed);
@@ -337,7 +341,7 @@ class PointImageSpaceDiskFaultIT {
             // takes about twice the retained log. Nothing bounds the retained log in bytes yet (M1-11b), so the
             // test checks that cost, not R.
             for (int i = 0; i < 64; i++) {
-                putAdmitted(stub, key("after-", i), value(2000 + i));
+                putAdmitted(key("after-", i), value(2000 + i));
             }
             cluster.awaitCaughtUp(-1);
             cluster.voter(victim).stopGracefully();
@@ -364,15 +368,48 @@ class PointImageSpaceDiskFaultIT {
         }
     }
 
+    @FunctionalInterface
+    private interface Call<T> {
+        T on(PointServiceGrpc.PointServiceBlockingStub stub);
+    }
+
+    /**
+     * Sends one request to the voter under test. This test is about that voter's space levels, not about leader
+     * stability: on the CI runner a single Raft log flush can take longer than the election timeout (M1-24, M1-07). So
+     * when the voter answers {@code UNAVAILABLE}, it wins the leadership back and gets the same request again. The same
+     * mutation ID makes that safe, whatever became of the first attempt.
+     */
+    private <T> T led(Call<T> call) throws Exception {
+        long until = System.nanoTime() + ADMISSION_WAIT.toNanos();
+        while (true) {
+            try {
+                return call.on(deadline(cluster.voter(leading).stub()));
+            } catch (StatusRuntimeException rejected) {
+                if (rejected.getStatus().getCode() != Status.Code.UNAVAILABLE || System.nanoTime() > until
+                        || !cluster.voter(leading).isAlive()) {
+                    throw rejected;
+                }
+                unavailable++;
+                System.out.println(java.time.LocalTime.now() + " Voter " + leading + " is unavailable: "
+                        + rejected.getStatus());
+                cluster.leadByRole(leading);
+                TimeUnit.MILLISECONDS.sleep(100);
+            }
+        }
+    }
+
+    private ByteString get(ByteString key) throws Exception {
+        return led(stub -> stub.get(PointFaultCluster.get(key))).getValue();
+    }
+
     /** Puts through the leader, waiting while it rejects for space. Returns the number of rejections. */
-    private int putAdmitted(PointServiceGrpc.PointServiceBlockingStub stub, ByteString key, ByteString value)
-            throws InterruptedException {
+    private int putAdmitted(ByteString key, ByteString value) throws Exception {
         var request = put(key, value);
         long until = System.nanoTime() + ADMISSION_WAIT.toNanos();
         int rejections = 0;
         while (true) {
             try {
-                assertEquals(PutResponse.getDefaultInstance(), deadline(stub).put(request));
+                assertEquals(PutResponse.getDefaultInstance(), led(stub -> stub.put(request)));
                 return rejections;
             } catch (StatusRuntimeException rejected) {
                 if (rejected.getStatus().getCode() == Status.Code.CANCELLED
@@ -396,14 +433,13 @@ class PointImageSpaceDiskFaultIT {
     }
 
     /** Deletes through the leader, retrying while it rejects for space. Returns the number of rejections. */
-    private int deleteAdmitted(PointServiceGrpc.PointServiceBlockingStub stub, ByteString key)
-            throws InterruptedException {
+    private int deleteAdmitted(ByteString key) throws Exception {
         var request = delete(key);
         long until = System.nanoTime() + Duration.ofSeconds(180).toNanos();
         int rejections = 0;
         while (true) {
             try {
-                deadline(stub).delete(request);
+                led(stub -> stub.delete(request));
                 return rejections;
             } catch (StatusRuntimeException rejected) {
                 if (rejected.getStatus().getCode() == Status.Code.CANCELLED

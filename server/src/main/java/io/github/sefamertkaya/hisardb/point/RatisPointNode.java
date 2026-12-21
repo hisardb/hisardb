@@ -345,6 +345,7 @@ final class RatisPointNode implements AutoCloseable {
                 @Override
                 public void requestCheckpoint() {
                     node.requestCheckpointQuietly();
+                    node.requestRecapture();
                 }
 
                 @Override
@@ -529,6 +530,23 @@ final class RatisPointNode implements AutoCloseable {
         return false;
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean recaptureRequested =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * Below Normal, lets the report thread replace the published image if it alone holds tables (ADR 0009 decision E).
+     * The capture runs there, so that the space sampler keeps sampling meanwhile.
+     */
+    private void requestRecapture() {
+        recaptureRequested.set(true);
+        java.util.concurrent.locks.LockSupport.unpark(reporter);
+    }
+
+    /** How many times this voter replaced its image at the same position. Exported as a metric. */
+    long recaptures() {
+        return stateMachine.recaptures();
+    }
+
     /** Test hook: observe the chunks that the transfer service sends. Needs the transfer switch. */
     void onTransferChunk(CheckpointTransferService.Hook hook) {
         transferService.onChunk(hook);
@@ -708,6 +726,10 @@ final class RatisPointNode implements AutoCloseable {
         long spacing = REPORT_SPACING_MIN_NANOS;
         while (reporting) {
             checkDebtMark();
+            if (recaptureRequested.getAndSet(false)) {
+                stateMachine.recaptureSuperseded();
+            }
+            stateMachine.takeFinishedRecapture();
             if (stateMachine.reportLagging()) {
                 sendSnapshotRequest();
                 java.util.concurrent.locks.LockSupport.parkNanos(spacing);

@@ -1,6 +1,6 @@
 # Current state
 
-**December 22, 2026 · M1-23 done and on `main`; M1-24 waits for the maintainer's choice of fix (branch `m1-24`).** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 22, 2026 · M1-23 done and on `main`; M1-24 in progress (branch `m1-24`).** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -178,12 +178,12 @@
 - Evidence: `LeaderElectionServerLockTest` fails 4 of 4 on 3.2.1 and on two broken variants and passes patched; two independent reviews found no blocker; local `mvn clean verify` and the Linux disk fault suite (run 50847493197) pass.
 - CI run 50847478956 failed its first attempt in `PointRebuildCrashIT` on a 3.2.1 append-chain race (M1-25) and passed its fourth, in the `hisardb/hisardb` repository. CI on `main` at `06f10d7` failed in `PointInstallRestartIT`'s setup (M1-26).
 
-**M1-24 diagnosed** ([research note](research/2026-12-21-space-test-failures.md); branch `m1-24`):
-- Stuck below Normal: after the Deletes a compaction finishes just after the last capture, the image becomes the only owner of about 500 MiB, and with nothing new applied no checkpoint replaces it. A liveness defect of ADR 0006/0009, not a short bound. Proposed: recapture at the same index while below Normal if the image diverged (needs an ADR 0009 amendment).
-- `UNAVAILABLE`: a leader change after Ratis's own per-entry flushes of about 300 ms on every voter; no slow M1-22 step in that window, though M1-22's syncs lengthen roll stalls. The test must survive a leader change; 1 MiB entries on this disk exceed the M1-07 election timeout.
-- The patched log worker logs slow steps and each roll's timing; the test keeps consoles, the victim's file listing and RocksDB's log.
+**M1-24 in progress** ([research note](research/2026-12-21-space-test-failures.md); branch `m1-24`). The maintainer approved replacing an image at its own position ([ADR 0009 decision E](adr/0009-checkpoint-off-the-apply-path.md#e-replacing-an-image-at-its-own-position)):
+- Below Normal, with nothing applied after the published base, the report thread replaces an image that alone holds tables a compaction replaced. Each replacement needs another compaction, so it does not loop. Ratis never calls `takeSnapshot` at an equal index, so the node starts it.
+- It is not enough when no compaction runs after the Deletes: RocksDB's defaults left 40 and 80 MiB of deleted values in a 400 MiB store. The proposal is M1-27, which waits for the maintainer.
+- The space test repeats a request after a leader change. The Linux timing findings, with M1-22's effect on segment rolls, are in the [M1-07 note](research/2026-12-09-raft-timing-profile.md#linux-findings-from-m1-24-december-22-2026); M1-28 follows them up.
 
-**Resume:** M1-24 is Waiting for the maintainer's choice of fix. On approval: implement it on `m1-24` with a test that holds a compaction behind a capture, make the space test survive a leader change, then run 10 copies on Linux. Then the public-repository preparation (package and groupId `io.github.hisardb`, root README, Apache notices for `ratis-patch`, links to `github.com/hisardb/hisardb`).
+**Resume:** finish M1-24: the independent review and its fixes, the full local suite, CI, then 10 copies of the space test on Linux. Then the public-repository preparation (package and groupId `io.github.hisardb`, root README, Apache notices for `ratis-patch`, links to `github.com/hisardb/hisardb`).
 
 Meanwhile M1-25, M1-26 and M1-13 are Ready; M1-25 needs a maintainer decision if its fix patches a Ratis class.
 

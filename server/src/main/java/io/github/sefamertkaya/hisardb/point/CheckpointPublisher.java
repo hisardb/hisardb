@@ -299,7 +299,7 @@ final class CheckpointPublisher implements AutoCloseable {
         Path realStage = requireStage(stage);
         // Cheap checks first. Nothing is hashed until the stage sits in the owner's private directory.
         CheckpointManifest manifest = CheckpointStage.readManifest(realStage, identity);
-        return publishChecked(ticket, realStage, manifest, image -> {
+        return publishChecked(ticket, realStage, manifest, false, image -> {
             // Only this owner can reach the image now, so what is verified is what the pointer will name.
             var verified = CheckpointStage.verify(image, identity, maxBytes);
             if (!verified.manifest().equals(manifest)) {
@@ -314,11 +314,22 @@ final class CheckpointPublisher implements AutoCloseable {
      * Everything else is as in {@link #publish(Ticket, Path)}. The full verification remains at open and for pins.
      */
     synchronized Published publish(Ticket ticket, CheckpointStage.Sealed sealed) throws IOException {
+        return publish(ticket, sealed, false);
+    }
+
+    /**
+     * Like {@link #publish(Ticket, CheckpointStage.Sealed)}. With {@code replaceEqual}, a stage at the published
+     * position with the same term replaces the published image instead of being discarded (ADR 0009 decision E). Both
+     * images hold the same committed prefix in different files, so an image is named by its pointer's image name and
+     * manifest digest, never by its position alone. The replaced image stays while it is pinned.
+     */
+    synchronized Published publish(Ticket ticket, CheckpointStage.Sealed sealed, boolean replaceEqual)
+            throws IOException {
         ensureUsable();
         requireCurrent(ticket);
         Path realStage = requireStage(sealed.directory());
         CheckpointStage.checkSealed(realStage, identity, sealed);
-        return publishChecked(ticket, realStage, sealed.manifest(),
+        return publishChecked(ticket, realStage, sealed.manifest(), replaceEqual,
                 image -> CheckpointStage.checkSealed(image, identity, sealed));
     }
 
@@ -335,8 +346,8 @@ final class CheckpointPublisher implements AutoCloseable {
         return realStage;
     }
 
-    private Published publishChecked(Ticket ticket, Path realStage, CheckpointManifest manifest, ImageCheck afterMove)
-            throws IOException {
+    private Published publishChecked(Ticket ticket, Path realStage, CheckpointManifest manifest, boolean replaceEqual,
+            ImageCheck afterMove) throws IOException {
         if (manifest.totalBytes() > maxBytes) {
             throw new StorageErrors.CheckFailed("Checkpoint manifest exceeds the size limit");
         }
@@ -353,7 +364,7 @@ final class CheckpointPublisher implements AutoCloseable {
                 throw new PublicationRejectedException("Stage term " + manifest.term()
                         + " is below the published term " + current.term() + " at a higher index");
             }
-            if (manifest.index() == current.index()) {
+            if (manifest.index() == current.index() && !replaceEqual) {
                 verifyPublished(current, maxBytes);
                 CheckpointStage.deleteTree(realStage);
                 return current;

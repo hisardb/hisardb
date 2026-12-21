@@ -171,7 +171,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             try {
                 takeOutcomeLocked();
                 if (captureDueLocked()) {
-                    startLocked(false);
+                    startLocked(false, false);
                 }
             } catch (IOException | RuntimeException | Error failure) {
                 // Handled where it was met (captureFailed). Nothing reaches Ratis.
@@ -242,7 +242,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 }
                 publication = pending;
                 if (publication == null) {
-                    publication = startLocked(true);
+                    publication = startLocked(true, false);
                     mine = true;
                 }
             }
@@ -324,12 +324,18 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /**
      * Deposits a one-shot checkpoint request if the backoff is ready (ADR 0009 decision A5, revised). The space sampler
-     * and the replay debt mark call this. Returns whether a request was deposited, so the caller then asks Ratis.
+     * and the replay debt mark call this. Returns whether a request was deposited, so the caller then asks Ratis. With
+     * nothing applied after the published base, none is: Ratis would answer without calling {@link #takeSnapshot}, and
+     * the request would stay behind and start a needless capture after the next applied entry.
      */
     boolean requestCheckpoint() {
         synchronized (snapshotLock) {
             var backoff = checkpointBackoff;
             if (checkpoints == null || (backoff != null && !backoff.ready())) {
+                return false;
+            }
+            var base = published;
+            if (pending == null && base != null && getLastAppliedTermIndex().getIndex() <= base.getIndex()) {
                 return false;
             }
             requested.set(true);
@@ -429,7 +435,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         long baseIndex = base == null ? 0 : base.getIndex();
         long applied = getLastAppliedTermIndex().getIndex();
         if (applied <= baseIndex) {
-            // An idle log never captures again, and a publication never meets an equal position. A request deposited
+            // An idle log never captures again here; recaptureSuperseded is the one exception. A request deposited
             // meanwhile has no reason left: the base already covers what was applied.
             requested.set(false);
             return false;
@@ -442,10 +448,102 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
-     * Captures the applied prefix on the calling thread and hands it to the publication thread. The store monitor makes
-     * the capture atomic with application. Callers hold the snapshot lock.
+     * Replaces the published image with a new one at the same position, if nothing was applied after it and a compaction
+     * left it the only holder of tables (ADR 0009 decision E). Otherwise an idle voter below Normal would keep that space
+     * for good: Ratis answers a snapshot request at the reported index without calling {@link #takeSnapshot}, so nothing
+     * else captures again. The node's report thread calls this when the space sampler asks for a checkpoint. Returns
+     * whether a capture started. It never throws: failures are handled as for an automatic checkpoint.
+     *
+     * <p>It cannot loop. A new image holds exactly the live tables, so the next one is due only after another compaction
+     * finished, and an idle store runs out of compactions.
      */
-    private Publication startLocked(boolean forced) throws IOException {
+    boolean recaptureSuperseded() {
+        if (checkpoints == null) {
+            return false;
+        }
+        try {
+            TermIndex position;
+            synchronized (snapshotLock) {
+                takeOutcomeLocked();
+                if (!recaptureAllowedLocked()) {
+                    return false;
+                }
+                position = published.getTermIndex();
+            }
+            // Without the snapshot lock, on which the updater waits: this waits for the publisher monitor, which a
+            // publication or a transfer's verification can hold for long (ADR 0009 decision A3).
+            long superseded;
+            try {
+                superseded = checkpoints.supersededTableBytes();
+            } catch (IOException failure) {
+                // A closed or fenced publisher leaves nothing to replace.
+                if (StorageErrors.isIoError(failure)) {
+                    failStopLater(CHECKPOINT_STORAGE_FAILED, failure);
+                }
+                return false;
+            }
+            if (superseded == 0) {
+                return false;
+            }
+            synchronized (snapshotLock) {
+                takeOutcomeLocked();
+                if (!recaptureAllowedLocked() || !published.getTermIndex().equals(position)) {
+                    return false;
+                }
+                LOG.log(System.Logger.Level.INFO, "Replacing the checkpoint image at " + position
+                        + ": it alone holds " + superseded + " table bytes");
+                startLocked(false, true);
+                recaptures.incrementAndGet();
+                return true;
+            }
+        } catch (IOException | RuntimeException | Error failure) {
+            // A failed capture was handled where it was met (captureFailed).
+            LOG.log(System.Logger.Level.DEBUG, "No checkpoint image was replaced", failure);
+            return false;
+        }
+    }
+
+    /**
+     * Takes the outcome of a finished replacement. Ratis does not call {@link #takeSnapshot} for it, because the
+     * position it knows did not change, and an outcome left behind would keep the report thread asking Ratis. The
+     * report thread calls this.
+     */
+    void takeFinishedRecapture() {
+        var publication = pending;
+        if (publication == null || !publication.replaceEqual() || !publication.done().isDone()) {
+            return;
+        }
+        synchronized (snapshotLock) {
+            takeOutcomeLocked();
+        }
+    }
+
+    /** Whether nothing was applied after the published base and a capture may start. Callers hold the snapshot lock. */
+    private boolean recaptureAllowedLocked() {
+        var base = published;
+        var backoff = checkpointBackoff;
+        if (pending != null || installAttempt || base == null || !bootstrapApplied()
+                || getLastAppliedTermIndex().getIndex() > base.getIndex() || (backoff != null && !backoff.ready())) {
+            return false;
+        }
+        synchronized (this) {
+            return !closing && !installing && failure == null;
+        }
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong recaptures = new java.util.concurrent.atomic.AtomicLong();
+
+    /** How many captures were started to replace an image at its own position. */
+    long recaptures() {
+        return recaptures.get();
+    }
+
+    /**
+     * Captures the applied prefix on the calling thread and hands it to the publication thread. The store monitor makes
+     * the capture atomic with application. With {@code replaceEqual}, the image may replace the published one at the same
+     * position. Callers hold the snapshot lock.
+     */
+    private Publication startLocked(boolean forced, boolean replaceEqual) throws IOException {
         var generation = store.generation();
         CheckpointStage.Captured captured;
         try {
@@ -454,8 +552,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
             captureFailed(failure, forced);
             throw failure;
         }
-        var publication = new Publication(captured, generation, forced, new java.util.concurrent.atomic.AtomicBoolean(),
-                new CompletableFuture<>());
+        var publication = new Publication(captured, generation, forced, replaceEqual,
+                new java.util.concurrent.atomic.AtomicBoolean(), new CompletableFuture<>());
         try {
             publications.execute(() -> publish(publication));
         } catch (java.util.concurrent.RejectedExecutionException closingDown) {
@@ -503,8 +601,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private void publish(Publication publication) {
         Outcome outcome = null;
         try {
-            outcome = new Outcome(checkpoints.publishCaptured(publication.captured(), publication.cancelled()::get),
-                    null);
+            outcome = new Outcome(checkpoints.publishCaptured(publication.captured(), publication.cancelled()::get,
+                    publication.replaceEqual()), null);
         } catch (IOException | RuntimeException | Error failure) {
             outcome = new Outcome(null, failure);
             boolean cancelled = publication.cancelled().get() && failure instanceof CheckpointStage.Cancelled;
@@ -573,7 +671,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     private record Publication(CheckpointStage.Captured captured, com.google.protobuf.ByteString generation,
-            boolean forced, java.util.concurrent.atomic.AtomicBoolean cancelled, CompletableFuture<Outcome> done) {}
+            boolean forced, boolean replaceEqual, java.util.concurrent.atomic.AtomicBoolean cancelled,
+            CompletableFuture<Outcome> done) {}
 
     private record Outcome(CheckpointPublisher.Published base, Throwable failure) {}
 
