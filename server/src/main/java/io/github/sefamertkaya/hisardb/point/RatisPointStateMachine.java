@@ -1417,10 +1417,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 published = new PublishedSnapshot(base);
                 // Ratis reads the reported base right after this returns and resets its snapshot index to it.
                 reported = published;
-                setLastAppliedTermIndex(base);
                 getLifeCycle().startAndTransition(() -> {});
+                // The same holds for the store: a reader that sees the new position must not find the old generation.
                 var old = store;
                 store = replacement;
+                setLastAppliedTermIndex(base);
                 bootstrapped = replacement.isBootstrapped();
                 replayThroughIndex = Math.max(replayThroughIndex, base.getIndex());
                 pendingInstall = null;
