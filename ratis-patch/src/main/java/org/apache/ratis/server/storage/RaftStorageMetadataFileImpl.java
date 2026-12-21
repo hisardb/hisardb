@@ -19,7 +19,7 @@
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageMetadataFileImpl.java at tag ratis-3.2.1):
  * atomicWrite syncs the directory after the rename, so the term and vote are durable before Ratis acts on them, and a
- * failed write of the term and vote stops the process. persist is serialized.
+ * failed write of the term and vote stops the process. persist is serialized. A slow write is logged (M1-24).
  * The complete change is ratis-patch/RaftStorageMetadataFileImpl.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.storage;
@@ -40,6 +40,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -49,6 +50,10 @@ import java.util.concurrent.atomic.AtomicReference;
 class RaftStorageMetadataFileImpl implements RaftStorageMetadataFile {
   private static final String TERM_KEY = "term";
   private static final String VOTED_FOR_KEY = "votedFor";
+  // HisarDB patch (M1-24): Ratis writes the term and vote under the server's monitor, so a slow write delays votes and
+  // role changes; one that takes at least a third of the shortest election timeout is logged.
+  private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(RaftStorageMetadataFileImpl.class);
+  private static final long SLOW_WRITE_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
 
   private final File file;
   private final AtomicReference<RaftStorageMetadata> metadata = new AtomicReference<>();
@@ -100,6 +105,7 @@ class RaftStorageMetadataFileImpl implements RaftStorageMetadataFile {
     properties.setProperty(TERM_KEY, Long.toString(metadata.getTerm()));
     properties.setProperty(VOTED_FOR_KEY, metadata.getVotedFor().toString());
 
+    final long started = System.nanoTime(); // HisarDB patch (M1-24)
     try(BufferedWriter out = new BufferedWriter(
         new OutputStreamWriter(new AtomicFileOutputStream(file), StandardCharsets.UTF_8))) {
       properties.store(out, "");
@@ -108,7 +114,13 @@ class RaftStorageMetadataFileImpl implements RaftStorageMetadataFile {
     // durable only once the directory is synced. Ratis replies to a vote request, and follows a new leader, right after
     // this write; without the sync a power loss could bring back the old term and vote, and the voter could vote again
     // in a term it already voted in.
+    final long written = System.nanoTime();
     force(file.getAbsoluteFile().getParentFile());
+    final long done = System.nanoTime();
+    if (done - started >= SLOW_WRITE_NANOS) {
+      LOG.warn("Slow write of {} to {}: {} ms, of which the directory sync took {} ms", metadata, file,
+          TimeUnit.NANOSECONDS.toMillis(done - started), TimeUnit.NANOSECONDS.toMillis(done - written));
+    }
     return metadata;
   }
 

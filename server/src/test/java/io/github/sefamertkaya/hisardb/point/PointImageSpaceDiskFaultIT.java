@@ -72,14 +72,19 @@ class PointImageSpaceDiskFaultIT {
     private SpaceWatch rejectionWatch;
     private long minAtFirstRejection = -1;
 
-    /** The voters' console tails, which the CI log keeps: their processes write nothing else that survives the run. */
+    /**
+     * The voters' console tails, which the CI log keeps, and their whole consoles under {@code target/child-consoles},
+     * which CI uploads (M1-24): their processes write nothing else that survives the run.
+     */
     @AfterEach
-    void printConsoles() {
+    void printConsoles(org.junit.jupiter.api.TestInfo test) {
         if (cluster == null) {
             return;
         }
+        String name = test.getTestMethod().map(java.lang.reflect.Method::getName).orElse("space");
         for (int slot = 0; slot < cluster.size(); slot++) {
-            System.out.println("Voter " + slot + ": " + cluster.voter(slot).describe());
+            System.out.println("Voter " + slot + ": kept=" + cluster.voter(slot).keepConsole(name + "-voter" + slot)
+                    + " " + cluster.voter(slot).describe());
         }
     }
 

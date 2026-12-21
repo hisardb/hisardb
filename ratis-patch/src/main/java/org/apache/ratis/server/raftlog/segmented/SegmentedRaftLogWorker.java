@@ -20,7 +20,7 @@
  * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java at tag
  * ratis-3.2.1): StartLogSegment, FinalizeLogSegment and TruncateLog sync the files they truncate and the directory
  * after they create, rename or delete a segment file, and a failed StartLogSegment or TruncateLog reports the log
- * failure instead of being ignored.
+ * failure instead of being ignored. The worker logs its slow steps and the time of each segment roll (M1-24).
  * The complete change is ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.raftlog.segmented;
@@ -73,6 +73,9 @@ class SegmentedRaftLogWorker {
   static final Logger LOG = LoggerFactory.getLogger(SegmentedRaftLogWorker.class);
 
   static final TimeDuration ONE_SECOND = TimeDuration.valueOf(1, TimeUnit.SECONDS);
+  // HisarDB patch (M1-24): a step of the log worker, or a wait to queue a task for it, that takes at least this long is
+  // logged, so that a stall can be traced to the step that caused it: a third of the shortest election timeout.
+  private static final long SLOW_STEP_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
 
   private static final String CLASS_NAME = JavaUtils.getClassSimpleName(SegmentedRaftLogWorker.class);
   static final String RUN_WORKER = CLASS_NAME + ".runWorker";
@@ -284,6 +287,7 @@ class SegmentedRaftLogWorker {
    */
   private Task addIOTask(Task task) {
     LOG.debug("{} adds IO task {}", name, task);
+    final long offered = System.nanoTime(); // HisarDB patch (M1-24)
     try(UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
       for(; !queue.offer(task, ONE_SECOND); ) {
         Preconditions.assertTrue(isAlive(),
@@ -299,6 +303,8 @@ class SegmentedRaftLogWorker {
         Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
       }
     }
+    // HisarDB patch (M1-24): the caller holds the server's monitor and the log's write lock while the queue is full.
+    logIfSlow("wait to queue", task, offered);
     task.startTimerOnEnqueue(raftLogMetrics.getEnqueuedTimer());
     return task;
   }
@@ -421,9 +427,11 @@ class SegmentedRaftLogWorker {
   }
 
   private void flushOutStream() throws IOException {
+    final long started = System.nanoTime(); // HisarDB patch (M1-24)
     try(UncheckedAutoCloseable ignored = Timekeeper.start(raftLogMetrics.getSyncTimer())) {
       out.flush();
     }
+    logIfSlow("flush", out, started);
   }
 
   private void updateFlushedIndexIncreasingly() {
@@ -591,6 +599,7 @@ class SegmentedRaftLogWorker {
   private class FinalizeLogSegment extends Task {
     private final long startIndex;
     private final long endIndex;
+    private final long queued = System.nanoTime(); // HisarDB patch (M1-24)
 
     FinalizeLogSegment(LogSegment segmentToClose) {
       Preconditions.assertTrue(segmentToClose != null, "Log segment to be rolled is null");
@@ -600,7 +609,11 @@ class SegmentedRaftLogWorker {
 
     @Override
     public void execute() throws IOException {
+      // HisarDB patch (M1-24): the roll is logged with the time of each step, from the request to roll on.
+      final long started = System.nanoTime();
       freeSegmentedRaftLogOutputStream();
+      final long closed = System.nanoTime();
+      long synced = closed;
 
       final LogSegmentStartEnd openStartEnd = LogSegmentStartEnd.valueOf(startIndex);
       final File openFile = getFile(openStartEnd);
@@ -614,7 +627,8 @@ class SegmentedRaftLogWorker {
         // HisarDB patch (M1-22): closing the stream truncated the preallocated padding without a sync, so the truncation
         // is synced before the rename. (A failed truncation at close is only logged upstream; the restart's log check
         // then refuses the padded closed segment.)
-        force(openFile);
+        force(openFile, "sync after the truncation");
+        synced = System.nanoTime();
         FileUtils.move(openFile, dstFile);
         LOG.info("{}: Rolled log segment from {} to {}", name, openFile, dstFile);
       } else { // delete the file of the empty segment
@@ -622,7 +636,12 @@ class SegmentedRaftLogWorker {
         LOG.info("{}: Deleted empty RaftLog segment: startEnd={}, path={}", name, openStartEnd, deleted);
       }
       // HisarDB patch (M1-22): the rename or deletion is durable only once the directory is synced.
-      force(openFile.getAbsoluteFile().getParentFile());
+      final long moved = System.nanoTime();
+      force(openFile.getAbsoluteFile().getParentFile(), "directory sync after the roll");
+      final long done = System.nanoTime();
+      LOG.info("{}: Roll of segment {}-{} took {} ms: queued {} ms, close {} ms, sync {} ms, rename {} ms,"
+          + " directory sync {} ms", name, startIndex, endIndex, millis(done - queued), millis(started - queued),
+          millis(closed - started), millis(synced - closed), millis(moved - synced), millis(done - moved));
       updateFlushedIndexIncreasingly();
       safeCacheEvictIndex.updateToMax(endIndex, traceIndexChange);
     }
@@ -646,12 +665,27 @@ class SegmentedRaftLogWorker {
   }
 
   // HisarDB patch (M1-22): forces a file or a directory. A rename, creation or deletion is durable only once the
-  // directory that names it is synced; fsync(2) on the file alone does not promise it.
-  private static void force(File path) throws IOException {
+  // directory that names it is synced; fsync(2) on the file alone does not promise it. A slow force is logged (M1-24).
+  private void force(File path, String step) throws IOException {
+    final long started = System.nanoTime();
     try (java.nio.channels.FileChannel channel =
         java.nio.channels.FileChannel.open(path.toPath(), java.nio.file.StandardOpenOption.READ)) {
       channel.force(true);
     }
+    logIfSlow(step, path, started);
+  }
+
+  // HisarDB patch (M1-24)
+  private void logIfSlow(String step, Object target, long startNanos) {
+    final long nanos = System.nanoTime() - startNanos;
+    if (nanos >= SLOW_STEP_NANOS) {
+      LOG.warn("{}: slow {} of {}: {} ms ({} tasks queued)", name, step, target, millis(nanos), queue.getNumElements());
+    }
+  }
+
+  // HisarDB patch (M1-24)
+  private static long millis(long nanos) {
+    return TimeUnit.NANOSECONDS.toMillis(nanos);
   }
 
   private class StartLogSegment extends Task {
@@ -667,12 +701,14 @@ class SegmentedRaftLogWorker {
       Preconditions.assertTrue(!openFile.exists(), "open file %s exists for %s",
           openFile, name);
       Preconditions.assertTrue(pendingFlushNum == 0);
+      final long started = System.nanoTime(); // HisarDB patch (M1-24)
       allocateSegmentedRaftLogOutputStream(openFile, false);
+      logIfSlow("creation", openFile, started);
       Preconditions.assertTrue(openFile.exists(), "Failed to create file %s for %s",
           openFile.getAbsolutePath(), name);
       // HisarDB patch (M1-22): the new segment's name must be durable before its first entry is acknowledged. The
       // WriteLog that follows syncs the entries, not the directory entry.
-      force(openFile.getAbsoluteFile().getParentFile());
+      force(openFile.getAbsoluteFile().getParentFile(), "directory sync after the creation");
       LOG.info("{}: created new log segment {}", name, openFile);
     }
 
@@ -733,7 +769,7 @@ class SegmentedRaftLogWorker {
             "File %s to be truncated does not exist", fileToTruncate);
         FileUtils.truncateFile(fileToTruncate, segments.getToTruncate().getTargetLength());
         // HisarDB patch (M1-22): the truncation must be durable before any entry appended after it is acknowledged.
-        force(fileToTruncate);
+        force(fileToTruncate, "sync after the truncation");
 
         // rename the file
         final File dstFile = segments.getToTruncate().getNewFile(storage);
@@ -751,7 +787,7 @@ class SegmentedRaftLogWorker {
       if (segments.getToTruncate() != null || (segments.getToDelete() != null && segments.getToDelete().length > 0)) {
         final SegmentFileInfo changed = segments.getToTruncate() != null
             ? segments.getToTruncate() : segments.getToDelete()[0];
-        force(changed.getFile(storage).getAbsoluteFile().getParentFile());
+        force(changed.getFile(storage).getAbsoluteFile().getParentFile(), "directory sync after the truncation");
       }
 
       if (stateMachineFuture != null) {
