@@ -11,8 +11,9 @@
     </parent>
     <artifactId>hisardb-ratis-server</artifactId>
     <description>
-        Apache Ratis server ${ratis.version} with five classes replaced by patched copies: RaftServerImpl acknowledges and
-        commits only the durable, term-matching prefix of an AppendEntries request, SegmentedRaftLog lets a restart
+        Apache Ratis server ${ratis.version} with six classes replaced by patched copies: RaftServerImpl acknowledges and
+        commits only the durable, term-matching prefix of an AppendEntries request, LeaderElection initializes and acts on
+        an election under the server's monitor (RATIS-2761), SegmentedRaftLog lets a restart
         evict the cache of the segments closed on disk, and SegmentedRaftLogWorker, RaftStorageMetadataFileImpl and
         RaftStorageImpl sync the directory after they create, rename or delete a Raft storage file. Every other class is the unmodified upstream class. See
         README.md.
@@ -82,7 +83,7 @@
                                     <artifactId>ratis-server</artifactId>
                                     <version>${ratis.version}</version>
                                     <outputDirectory>${project.build.outputDirectory}</outputDirectory>
-                                    <excludes>org/apache/ratis/server/impl/RaftServerImpl.class,org/apache/ratis/server/impl/RaftServerImpl$*.class,org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.class,org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog$*.class,org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.class,org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker$*.class,org/apache/ratis/server/storage/RaftStorageImpl.class,org/apache/ratis/server/storage/RaftStorageImpl$*.class,org/apache/ratis/server/storage/RaftStorageMetadataFileImpl.class,org/apache/ratis/server/storage/RaftStorageMetadataFileImpl$*.class</excludes>
+                                    <excludes>org/apache/ratis/server/impl/RaftServerImpl.class,org/apache/ratis/server/impl/RaftServerImpl$*.class,org/apache/ratis/server/impl/LeaderElection.class,org/apache/ratis/server/impl/LeaderElection$*.class,org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.class,org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog$*.class,org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.class,org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker$*.class,org/apache/ratis/server/storage/RaftStorageImpl.class,org/apache/ratis/server/storage/RaftStorageImpl$*.class,org/apache/ratis/server/storage/RaftStorageMetadataFileImpl.class,org/apache/ratis/server/storage/RaftStorageMetadataFileImpl$*.class</excludes>
                                 </artifactItem>
                             </artifactItems>
                             <overWriteReleases>true</overWriteReleases>

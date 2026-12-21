@@ -1,0 +1,114 @@
+--- a/ratis-server/src/main/java/org/apache/ratis/server/impl/LeaderElection.java
++++ b/ratis-server/src/main/java/org/apache/ratis/server/impl/LeaderElection.java
+@@ -15,6 +15,14 @@
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
+  */
++/*
++ * Modified by the HisarDB project from Apache Ratis 3.2.1
++ * (ratis-server/src/main/java/org/apache/ratis/server/impl/LeaderElection.java at tag ratis-3.2.1):
++ * the election initializes and acts on its outcome under the server's monitor, a backport of RATIS-2761
++ * (apache/ratis commit 99e135afba), except that a shutdown on the outcome runs after the monitor is released; and a
++ * won election becomes leader in the same hold of that monitor that checked its term, which upstream does not do.
++ * The complete change is ratis-patch/LeaderElection.patch; see ratis-patch/README.md.
++ */
+ package org.apache.ratis.server.impl;
+ 
+ import org.apache.ratis.metrics.Timekeeper;
+@@ -81,6 +89,10 @@
+   public static final Logger LOG = LoggerFactory.getLogger(LeaderElection.class);
+ 
+   interface ServerInterface {
++    // HisarDB patch (M1-23, RATIS-2761): the monitor that requestVote and the role changes hold. Locking the adapter
++    // itself let election initialization and vote handling change and persist the term and vote concurrently.
++    Object getLock();
++
+     default RaftPeerId getId() {
+       return getMemberId().getPeerId();
+     }
+@@ -112,6 +124,11 @@
+ 
+       return new ServerInterface() {
+         @Override
++        public Object getLock() {
++          return server;
++        }
++
++        @Override
+         public RaftGroupMemberId getMemberId() {
+           return server.getMemberId();
+         }
+@@ -319,7 +336,11 @@
+     this.skipPreVote = force || !server.isPreVoteEnabled();
+     try {
+       // increase term of the candidate in advance if it's forced to election
+-      this.round0 = force ? server.initElection(Phase.ELECTION) : null;
++      // HisarDB patch (M1-23, RATIS-2761): a forced election persists its first term here, under the server's monitor
++      // like the initialization in askForVotes. RaftServerImpl creates the election while holding it already.
++      synchronized (server.getLock()) {
++        this.round0 = force ? server.initElection(Phase.ELECTION) : null;
++      }
+     } catch (IOException e) {
+       throw new IllegalStateException(name + ": Failed to initialize election", e);
+     }
+@@ -372,9 +393,8 @@
+     try (AutoCloseable ignored = Timekeeper.start(server.getLeaderElectionTimer())) {
+       for (int round = 0; shouldRun(); round++) {
+         if (skipPreVote || askForVotes(Phase.PRE_VOTE, round)) {
+-          if (askForVotes(Phase.ELECTION, round)) {
+-            server.changeToLeader();
+-          }
++          // HisarDB patch (M1-23): a won election becomes leader inside askForVotes, under the server's monitor.
++          askForVotes(Phase.ELECTION, round);
+         }
+       }
+     } catch(Exception e) {
+@@ -434,7 +454,7 @@
+   private boolean askForVotes(Phase phase, int round) throws InterruptedException, IOException {
+     final long electionTerm;
+     final RaftConfigurationImpl conf;
+-    synchronized (server) {
++    synchronized (server.getLock()) { // HisarDB patch (M1-23, RATIS-2761)
+       if (!shouldRun()) {
+         return false;
+       }
+@@ -449,7 +469,7 @@
+     final ResultAndTerm r = submitRequestAndWaitResult(phase, conf, electionTerm);
+     LOG.info("{} {} round {}: result {}", this, phase, round, r);
+ 
+-    synchronized (server) {
++    synchronized (server.getLock()) { // HisarDB patch (M1-23, RATIS-2761)
+       if (!shouldRun(electionTerm)) {
+         return false; // term already passed or this should not run anymore.
+       }
+@@ -457,11 +477,16 @@
+       switch (r.getResult()) {
+         case PASSED:
+         case SINGLE_MODE_PASSED:
++          if (phase == Phase.ELECTION) {
++            // HisarDB patch (M1-23): become leader in the hold of the monitor that checked the term. Upstream releases
++            // the monitor first; a newer term, a vote in it and a new candidacy could then come in between, and
++            // changeToLeader, which checks only that the server is a candidate, would make it leader of that term.
++            server.changeToLeader();
++          }
+           return true;
+         case NOT_IN_CONF:
+         case SHUTDOWN:
+-          server.shutdown();
+-          return false;
++          break; // HisarDB patch (M1-23): shut down below, after the monitor is released
+         case TIMEOUT:
+           return false; // should retry
+         case REJECTED:
+@@ -472,6 +497,11 @@
+         default: throw new IllegalArgumentException("Unable to process result " + r.result);
+       }
+     }
++    // HisarDB patch (M1-23): RATIS-2761 also moved this shutdown under the server's monitor. It closes the server, which
++    // shuts down the leader state and the log and may wait for threads that take that monitor, so it stays outside, as it
++    // effectively was in 3.2.1. A shutdown changes no term or vote.
++    server.shutdown();
++    return false;
+   }
+ 
+   private int submitRequests(Phase phase, long electionTerm, TermIndex lastEntry,

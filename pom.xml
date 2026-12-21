@@ -21,6 +21,7 @@
         <protobuf.version>4.36.2</protobuf.version>
         <grpc.version>1.86.0</grpc.version>
         <junit.version>6.0.3</junit.version>
+        <mockito.version>5.20.0</mockito.version>
         <ratis.version>3.2.1</ratis.version>
         <!-- The versions ratis-server ${ratis.version} itself depends on; see ratis-patch/README.md. -->
         <ratis.thirdparty.version>1.0.10</ratis.thirdparty.version>

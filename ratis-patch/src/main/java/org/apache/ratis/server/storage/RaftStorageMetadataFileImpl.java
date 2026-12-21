@@ -62,9 +62,11 @@ class RaftStorageMetadataFileImpl implements RaftStorageMetadataFile {
     return ConcurrentUtils.updateAndGet(metadata, value -> value != null? value: load(file));
   }
 
-  // HisarDB patch (M1-22): synchronized. In 3.2.1 the election thread persists the candidate's term and vote while
-  // holding a lock other than the server's (RATIS-2761), so a vote request can persist at the same time. Both writers
-  // then used the same temporary file: one rename failed, and the file could hold the other's bytes.
+  // HisarDB patch (M1-22): synchronized. Upstream 3.2.1 let the election thread persist the candidate's term and vote
+  // while holding a lock other than the server's (RATIS-2761), so a vote request could persist at the same time, and
+  // both writers used the same temporary file: one rename failed, and the file could hold the other's bytes. The
+  // patched LeaderElection (M1-23) persists under the server's monitor like every other caller while the server runs
+  // (formatting at startup is single-threaded); this guard stays for any caller that does not.
   @Override
   public synchronized void persist(RaftStorageMetadata newMetadata) throws IOException {
     try {
