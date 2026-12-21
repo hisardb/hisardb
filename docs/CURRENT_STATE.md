@@ -1,6 +1,6 @@
 # Current state
 
-**December 21, 2026 · M1-23 done and on `main`; M1-24 active on branch `m1-24`.** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 22, 2026 · M1-23 done and on `main`; M1-24 waits for the maintainer's choice of fix (branch `m1-24`).** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -177,9 +177,13 @@
 - The patched server has six classes: `LeaderElection` initializes the term and vote and checks the outcome under the server's monitor (RATIS-2761), and a won election becomes leader in that same hold. Upstream `master` releases the monitor before `changeToLeader`, so a stale election could lead a term it did not win (filed as RATIS-2891, [draft](research/2026-12-21-ratis-stale-election-leader-jira-draft.md)).
 - Evidence: `LeaderElectionServerLockTest` fails 4 of 4 on 3.2.1 and on two broken variants and passes patched; two independent reviews found no blocker; local `mvn clean verify` and the Linux disk fault suite (run 50847493197) pass.
 - CI run 50847478956 failed its first attempt in `PointRebuildCrashIT` on a 3.2.1 append-chain race (M1-25) and passed its fourth, in the `hisardb/hisardb` repository. CI on `main` at `06f10d7` failed in `PointInstallRestartIT`'s setup (M1-26).
-- M1-24 lead: in the one UNAVAILABLE of the space test the leader lost its followers while its log worker stalled about 400 ms finishing a segment, in the step that holds M1-22's forced write. Console tails cannot settle whether M1-22 caused it.
 
-**Resume:** M1-24 is Active on branch `m1-24`: time each patched sync (log the slow ones), keep the leader's console when the test fails, and run `PointImageSpaceDiskFaultIT` repeatedly on `main` and on the branch; both need the Linux runner.
+**M1-24 diagnosed** ([research note](research/2026-12-21-space-test-failures.md); branch `m1-24`):
+- Stuck below Normal: after the Deletes a compaction finishes just after the last capture, the image becomes the only owner of about 500 MiB, and with nothing new applied no checkpoint replaces it. A liveness defect of ADR 0006/0009, not a short bound. Proposed: recapture at the same index while below Normal if the image diverged (needs an ADR 0009 amendment).
+- `UNAVAILABLE`: a leader change after Ratis's own per-entry flushes of about 300 ms on every voter; no slow M1-22 step in that window, though M1-22's syncs lengthen roll stalls. The test must survive a leader change; 1 MiB entries on this disk exceed the M1-07 election timeout.
+- The patched log worker logs slow steps and each roll's timing; the test keeps consoles, the victim's file listing and RocksDB's log.
+
+**Resume:** M1-24 is Waiting for the maintainer's choice of fix. On approval: implement it on `m1-24` with a test that holds a compaction behind a capture, make the space test survive a leader change, then run 10 copies on Linux. Then the public-repository preparation (package and groupId `io.github.hisardb`, root README, Apache notices for `ratis-patch`, links to `github.com/hisardb/hisardb`).
 
 Meanwhile M1-25, M1-26 and M1-13 are Ready; M1-25 needs a maintainer decision if its fix patches a Ratis class.
 

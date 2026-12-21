@@ -57,7 +57,7 @@ def main():
         slow = {}  # (voter, step) -> values
         for copy in sorted(p for p in run.iterdir() if p.is_dir()):
             events = []
-            for console in sorted(copy.glob("**/child-consoles/*.log")):
+            for console in sorted(copy.glob("**/child-consoles/*-voter*.log")):
                 voter = re.search(r"-voter(\d)", console.name)[1]
                 for line in console.read_text(errors="replace").splitlines():
                     if m := ROLL.match(line):
