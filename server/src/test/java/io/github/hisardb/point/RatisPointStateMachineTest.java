@@ -710,9 +710,13 @@ final class RatisPointStateMachineTest {
                     throw new StorageErrors.Damaged("Injected CRC32C mismatch");
                 }
             });
-            assertEquals(-1, snapshot(machine));
+            machine.useCheckpointTrigger(1);
+            machine.takeSnapshot();
+            machine.awaitPublication();
+            // The fail stop runs on a thread of its own; until it does, another snapshot call may capture again.
             awaitStops(stops, 1);
             assertEquals(java.util.List.of(RatisPointStateMachine.CHECKPOINT_TABLE_DAMAGED), stops);
+            assertEquals(-1, machine.takeSnapshot());
             assertTrue(checkpoints.current().isEmpty(), "nothing was published");
             assertEquals(1, machine.failedPublications());
         }
