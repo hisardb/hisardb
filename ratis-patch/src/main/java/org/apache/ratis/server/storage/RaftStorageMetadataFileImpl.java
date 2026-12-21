@@ -20,7 +20,8 @@
  * (ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageMetadataFileImpl.java at tag ratis-3.2.1):
  * atomicWrite syncs the directory after the rename, so the term and vote are durable before Ratis acts on them, and a
  * failed write of the term and vote stops the process. persist is serialized. A slow write is logged (M1-24).
- * The complete change is ratis-patch/RaftStorageMetadataFileImpl.patch; see ratis-patch/README.md.
+ * Upstream report: RATIS-2890. The complete change is
+ * ratis-patch/RaftStorageMetadataFileImpl.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.storage;
 

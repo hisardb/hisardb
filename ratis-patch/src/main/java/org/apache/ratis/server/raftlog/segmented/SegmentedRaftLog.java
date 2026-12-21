@@ -15,6 +15,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+/*
+ * Modified by the HisarDB project from Apache Ratis 3.2.1
+ * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java at tag ratis-3.2.1):
+ * openImpl lets the cache of every segment that is closed on disk at a restart be evicted.
+ * Upstream report: RATIS-2879. The complete change is ratis-patch/SegmentedRaftLog.patch; see ratis-patch/README.md.
+ */
 package org.apache.ratis.server.raftlog.segmented;
 
 import org.apache.ratis.conf.RaftProperties;

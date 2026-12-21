@@ -19,7 +19,8 @@
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java at tag ratis-3.2.1):
  * writeRaftConfiguration syncs the directory after the rename of raft-meta.conf.
- * The complete change is ratis-patch/RaftStorageImpl.patch; see ratis-patch/README.md.
+ * Upstream report: RATIS-2890. The complete change is
+ * ratis-patch/RaftStorageImpl.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.storage;
 

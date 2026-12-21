@@ -1,6 +1,6 @@
 --- a/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java
 +++ b/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java
-@@ -15,6 +15,12 @@
+@@ -15,6 +15,13 @@
   * See the License for the specific language governing permissions and
   * limitations under the License.
   */
@@ -8,12 +8,13 @@
 + * Modified by the HisarDB project from Apache Ratis 3.2.1
 + * (ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java at tag ratis-3.2.1):
 + * writeRaftConfiguration syncs the directory after the rename of raft-meta.conf.
-+ * The complete change is ratis-patch/RaftStorageImpl.patch; see ratis-patch/README.md.
++ * Upstream report: RATIS-2890. The complete change is
++ * ratis-patch/RaftStorageImpl.patch; see ratis-patch/README.md.
 + */
  package org.apache.ratis.server.storage;
  
  import java.io.InputStream;
-@@ -143,13 +149,27 @@
+@@ -143,13 +150,27 @@
  
    public void writeRaftConfiguration(LogEntryProto conf) {
      File confFile = storageDir.getMetaConfFile();

@@ -1,0 +1,16 @@
+HisarDB
+Copyright 2026 The HisarDB Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+------------------------------------------------------------------------------
+ratis-patch/ contains modified source files of Apache Ratis 3.2.1, and the
+hisardb-ratis-server artifact that it builds repackages the ratis-server 3.2.1
+library with those files. Each modified file says that it was changed, and the
+patch files next to them hold the complete changes. The NOTICE of Apache Ratis:
+
+Apache Ratis
+Copyright 2017-2023 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).

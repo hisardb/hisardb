@@ -20,7 +20,8 @@
  * (ratis-server/src/main/java/org/apache/ratis/server/impl/LeaderElection.java at tag ratis-3.2.1):
  * the election initializes and acts on its outcome under the server's monitor, a backport of RATIS-2761
  * (apache/ratis commit 99e135afba), except that a shutdown on the outcome runs after the monitor is released; and a
- * won election becomes leader in the same hold of that monitor that checked its term, which upstream does not do.
+ * won election becomes leader in the same hold of that monitor that checked its term, which upstream does not do
+ * (reported as RATIS-2891).
  * The complete change is ratis-patch/LeaderElection.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.impl;

@@ -21,7 +21,8 @@
  * ratis-3.2.1): StartLogSegment, FinalizeLogSegment and TruncateLog sync the files they truncate and the directory
  * after they create, rename or delete a segment file, and a failed StartLogSegment or TruncateLog reports the log
  * failure instead of being ignored. The worker logs its slow steps and the time of each segment roll (M1-24).
- * The complete change is ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
+ * Upstream report: RATIS-2890. The complete change is
+ * ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.raftlog.segmented;
 
