@@ -36,7 +36,7 @@
 | Low space rejects writes before the volume is full, and space returns after deletes | `PointStorageSpaceIT`, `PointStorageSpaceDiskFaultIT`, `PointImageRecaptureIT`, `ValueCompactorTest` | — |
 | A leader that cannot publish a checkpoint does not hold the group for good | `LeaderHandoverTest`, `SyncProbeTest`, `PointLeaderHandoverIT`, `PointLeaderHandoverCrashIT` (a process for each voter, with kills) | If no voter can publish, or a majority syncs too slowly to elect, the leader stays and refuses writes |
 | A request is answered within the submission timeout | `PointScanViewIT`, `PointLeaderHandoverIT` (a late apply) | **Not while an apply stalls: a request that arrives then waits for its end (M1-39)** |
-| The group elects a new leader when one voter fails | `PointLeadershipIT`, `PointCheckpointCrashIT` | A new group whose third voter has no entry yet elects none (M1-33). Slow log flushes can cause leader changes (M1-28) |
+| The group elects a new leader when one voter fails | `PointLeadershipIT`, `PointCheckpointCrashIT` | **A leader whose apply never returns keeps leading and answers nothing (M1-40).** A new group whose third voter has no entry yet elects none (M1-33). Slow log flushes can cause leader changes (M1-28) |
 
 ## Does the randomized install test find the earlier faults?
 

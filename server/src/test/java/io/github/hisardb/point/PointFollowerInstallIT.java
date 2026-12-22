@@ -1005,7 +1005,9 @@ class PointFollowerInstallIT {
             assertTrue(follower.logProgress().applied() < needed - 1, "the follower has not applied what the leader needs");
             follower.machine().repeatInstallNotification(
                     org.apache.ratis.server.protocol.TermIndex.valueOf(1, needed));
-            assertTrue(adopted.await(90, TimeUnit.SECONDS), "the voter adopts the offer");
+            boolean offerAdopted = adopted.await(90, TimeUnit.SECONDS);
+            adopted.countDown(); // Lets the updater go in any case, so that a failure can close the cluster.
+            assertTrue(offerAdopted, "the voter adopts the offer");
             await(() -> follower.reloadsStarted() > 0 || follower.health().stopped(), "the voter reloads");
             assertTrue(skippedPast.get(), "an entry beyond the offer was skipped");
             assertTrue(base < committed);
