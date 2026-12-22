@@ -947,6 +947,122 @@ class PointFollowerInstallIT {
                 PointFollowerInstallIT::installing);
     }
 
+    /**
+     * M1-35: the voter knows entries after the offered base to be committed and still applies them. It installs the
+     * base, replays the rest from its own log and equals a healthy voter. A leader with a stale view of the voter sends
+     * such a notification; here the test sends it in the leader's name.
+     */
+    @Test
+    @Timeout(300)
+    void aFollowerWhoseLogIsCommittedPastTheOfferReplaysTheRestAfterTheInstall() throws Exception {
+        var slow = new AtomicInteger(-1);
+        var hooks = new java.util.ArrayList<RocksPointStore.BeforeWrite>();
+        for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
+            int voter = slot;
+            hooks.add((term, index, command) -> {
+                if (slow.get() == voter) {
+                    try {
+                        Thread.sleep(400);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+        }
+        int behind;
+        int healthy;
+        try (var cluster = PointFaultCluster.start(directory, hooks, java.util.List.of(i -> {}, i -> {}, i -> {}),
+                (from, to) -> true, PointFollowerInstallIT::installing, cut -> {})) {
+            int leader = cluster.awaitLeader();
+            behind = (leader + 1) % PointFaultCluster.VOTERS;
+            healthy = (leader + 2) % PointFaultCluster.VOTERS;
+            var node = cluster.nodes().get(leader);
+            var follower = cluster.nodes().get(behind);
+            write(cluster, leader, 1, 5);
+            awaitApplied(follower, node.logProgress().committed());
+            slow.set(behind);
+            write(cluster, leader, 100, 12, 3_500);
+            long base = node.takeCheckpoint(30).orElseThrow().getIndex();
+            write(cluster, leader, 200, 40, 10);
+            long committed = node.logProgress().committed();
+            await(() -> follower.logProgress().committed() >= committed, "the follower knows the commit index");
+            long needed = lowestSegmentStart(cluster.voterRoot(leader));
+            var skippedPast = new java.util.concurrent.atomic.AtomicBoolean();
+            follower.onInstallStep(step -> {
+                if (step == FollowerInstall.Step.PUBLISHED) {
+                    // The updater runs past the offer before the answer.
+                    long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    long offered = follower.machine().installTarget().getIndex();
+                    while (follower.machine().lastSkipped() <= offered && System.nanoTime() < until) {
+                        Thread.sleep(20);
+                    }
+                    skippedPast.set(follower.machine().lastSkipped() > offered);
+                }
+            });
+            assertTrue(follower.logProgress().applied() < needed - 1, "the follower has not applied what the leader needs");
+            follower.machine().repeatInstallNotification(
+                    org.apache.ratis.server.protocol.TermIndex.valueOf(1, needed));
+            Thread.sleep(300);
+            slow.set(-1);
+            await(() -> follower.reloadsStarted() > 0 || follower.health().stopped(), "the voter reloads");
+            assertTrue(skippedPast.get(), "an entry beyond the offer was skipped");
+            assertTrue(base < committed);
+            write(cluster, leader, 300, 20, 10);
+            long target = node.logProgress().committed();
+            for (var voter : cluster.nodes()) {
+                awaitApplied(voter, target);
+            }
+            assertTrue(follower.health().serving(), () -> follower.health().toString());
+        }
+        assertEquals(dump(newestGeneration(directory.resolve("point-" + healthy))),
+                dump(newestGeneration(directory.resolve("point-" + behind))));
+    }
+
+    /** M1-35: the second look at the log, when Ratis consumes the answer, stops the voter before its log moves. */
+    @Test
+    @Timeout(300)
+    void aVoterWhoseLogContradictsTheBaseOnlyWhenRatisConsumesTheAnswerStopsAndRestarts() throws Exception {
+        try (var cluster = start()) {
+            int leader = cluster.awaitLeader();
+            int behind = (leader + 1) % PointFaultCluster.VOTERS;
+            write(cluster, leader, 1, 5);
+            var follower = cluster.nodes().get(behind);
+            awaitApplied(follower, cluster.nodes().get(leader).logProgress().committed());
+            isolated.set(behind);
+            write(cluster, leader, 100, 12, 3_500);
+            cluster.nodes().get(leader).takeCheckpoint(30).orElseThrow();
+            await(() -> lowestSegmentStart(cluster.voterRoot(leader)) > follower.logProgress().flushed() + 1,
+                    "the leader purges what the follower needs");
+            // The follower's own looks pass. The one from pause() finds another term.
+            follower.machine().useDivisionLog(new RatisPointStateMachine.DivisionLog() {
+                @Override
+                public org.apache.ratis.server.protocol.TermIndex at(long index) {
+                    boolean consuming = java.util.Arrays.stream(Thread.currentThread().getStackTrace())
+                            .anyMatch(frame -> frame.getMethodName().equals("pause"));
+                    return consuming ? org.apache.ratis.server.protocol.TermIndex.valueOf(9, index) : null;
+                }
+
+                @Override
+                public long committed() {
+                    return 0;
+                }
+            });
+            isolated.set(-1);
+            await(() -> follower.health().stopped(), "the voter stops");
+            assertEquals(RatisPointStateMachine.INSTALL_DROPS_LOG_TAIL, follower.health().reason());
+            var stopped = follower.logProgress();
+            write(cluster, leader, 200, 10);
+            Thread.sleep(2_000);
+            assertEquals(stopped, follower.logProgress(), "nothing moves its log");
+            assertEquals(0, follower.reloadsStarted());
+            follower.close();
+            try (var again = restart(cluster, behind)) {
+                long target = cluster.nodes().get(leader).logProgress().committed();
+                await(() -> again.logProgress().applied() >= target, "the restarted voter follows");
+            }
+        }
+    }
+
     private static void installing(RaftProperties properties) {
         properties.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, true);
         // Several voters share this JVM: a fail stop fences instead of ending the test run.

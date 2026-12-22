@@ -1775,6 +1775,19 @@ class RaftServerImpl implements RaftServer.Division,
       return JavaUtils.completeExceptionally(new IOException(getMemberId() + ": The previous entry " + previous
           + " is not in the log: the append that carried it failed"));
     }
+    // HisarDB patch (M1-36): the request was checked against the committed index and the snapshot when it arrived. An
+    // install or a commit may have passed its entries since, and a conflicting one would then truncate them.
+    final long settled = Math.max(state.getSnapshotIndex(), state.getLog().getLastCommittedIndex());
+    for (LogEntryProto entry : entries) {
+      if (entry.getIndex() > settled) {
+        break;
+      }
+      final TermIndex ti = TermIndex.valueOf(entry);
+      if (!state.containsTermIndex(ti)) {
+        return JavaUtils.completeExceptionally(new IOException(getMemberId() + ": The entry " + ti
+            + " contradicts the log or the snapshot, which are committed up to " + settled));
+      }
+    }
     final CompletableFuture<Void> written = appendToLog(entries);
     // A configuration takes effect when its entry enters the log. Upstream sets it when it checks the request, which
     // would leave the configuration of a dropped write in effect.
