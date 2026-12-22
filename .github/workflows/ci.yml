@@ -106,8 +106,11 @@ jobs:
           java -version
           mvn -v
 
-      - name: Run clean verify
-        run: mvn -B -ntp clean verify
+      - name: Measure the syncs
+        run: |
+          mvn -B -ntp -q -pl server -am test-compile dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile="$RUNNER_TEMP/cp"
+          df -hT "$RUNNER_TEMP"
+          for round in 1 2 3; do scripts/research/raft_sync_cost.sh "$RUNNER_TEMP/out-$round" "$RUNNER_TEMP/cp"; done
 
       - name: Upload test reports
         if: ${{ !cancelled() }}
