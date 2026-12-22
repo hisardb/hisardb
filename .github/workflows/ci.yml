@@ -38,7 +38,7 @@ jobs:
               -Dit.test='PointInstallCrashIT#aFollowerFinishes*' -Dfailsafe.failIfNoSpecifiedTests=false > out.log 2>&1
             then echo "ROUND $k passed"
             else echo "ROUND $k failed"; grep -E -A6 'No eligible' out.log | cut -c1-900 | head -20
-              for f in server/target/child-consoles/*; do echo "CONSOLE $(basename "$f")"; tail -n 420 "$f" | cut -c1-600; done
+              for f in server/target/child-consoles/*; do echo "CONSOLE $(basename "$f")"; grep -vE 'sun.misc|RoleInfo' "$f" | sed 's/org.apache.ratis.//g; s/@group-[0-9A-F]*//g' | cut -c1-420 | tail -n 6000; done
               break
             fi
           done
