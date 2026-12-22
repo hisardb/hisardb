@@ -315,12 +315,7 @@ class PointInstallCrashIT {
             cluster.voter(victim).armInstallStep(FollowerInstall.Step.PUBLISHED);
             healAll(cluster);
             assertEquals(FollowerInstall.Step.PUBLISHED, cluster.voter(victim).awaitInstallStep());
-            cluster.voter(leader).kill();
-            cluster.disks.afterKill(leader);
-            awaitLeadership(cluster.voter(other));
-            // The follower refuses appends until its answer is consumed: the old leader's return restores a quorum.
-            cluster.recover(leader);
-            assertEquals(other, awaitLeader(cluster, victim), "the next leader keeps leading");
+            replaceLeader(cluster, leader, other, victim);
             // Ratis 3.2.1 accepts a notification during an install only if its first entry is not below the one of
             // the notification that started the install. The old leader purged up to its base, so its first entry
             // was at most base + 1. A first segment on disk at or beyond that bounds the next leader's first entry,
@@ -455,6 +450,26 @@ class PointInstallCrashIT {
             checkpointIndex(cluster.voter(other).awaitCheckpointResult());
             await(() -> lowestSegmentStart(cluster.voterPath(other)) > victimFlushed + 1,
                     "the other voter purges past the isolated follower");
+        }
+    }
+
+    /**
+     * Kills the leader and restarts it under the lead of the next one. The follower in the install refuses appends until
+     * its answer is consumed, so only the old leader's return restores a quorum. Until then the next leader depends on
+     * the replies of that one follower and steps down when they are late for 300 ms, which a loaded machine does; the
+     * old leader may then win. It is killed again in that case.
+     */
+    private static void replaceLeader(Processes cluster, int leader, int next, int installing) throws Exception {
+        for (int attempt = 1;; attempt++) {
+            cluster.voter(leader).kill();
+            cluster.disks.afterKill(leader);
+            awaitLeadership(cluster.voter(next));
+            cluster.recover(leader);
+            if (awaitLeader(cluster, installing) == next) {
+                return;
+            }
+            assertTrue(attempt < 5, "the old leader won " + attempt + " elections after its restart");
+            System.out.println("The old leader led again after its restart; killed again");
         }
     }
 
