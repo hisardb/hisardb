@@ -377,8 +377,8 @@ class SegmentedRaftLogWorker {
           } catch (IOException e) {
             // HisarDB patch (M1-22): a truncation ends below lastWrittenIndex until it lowers it, so upstream ignored any
             // failure of its truncate, delete, rename or sync as if an installed snapshot covered it. The files are then
-            // in an unknown state; the failure is reported like any other log failure.
-            if (!(task instanceof TruncateLog) && task.getEndIndex() < lastWrittenIndex) {
+            // in an unknown state. M1-30: a prior failure also applies to the install marker below the log end.
+            if (logIOException == null && !(task instanceof TruncateLog) && task.getEndIndex() < lastWrittenIndex) {
               LOG.info("Ignore IOException when handling task " + task
                   + " which is smaller than the lastWrittenIndex."
                   + " There should be a snapshot installed.", e);

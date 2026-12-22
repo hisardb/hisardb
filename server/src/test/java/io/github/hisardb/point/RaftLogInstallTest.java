@@ -4,9 +4,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.apache.ratis.conf.RaftProperties;
@@ -14,6 +17,7 @@ import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftGroupMemberId;
 import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLog;
 import org.apache.ratis.server.storage.RaftStorage;
@@ -93,6 +97,49 @@ class RaftLogInstallTest {
         }
     }
 
+    /** A failed sync at 1 must reach the install marker at 0 even though the worker already wrote entry 1. */
+    @Test
+    void anOlderInstallCannotHideAFailedWrite() throws Exception {
+        var failure = new IOException("injected flush failure");
+        var data = new StateMachine.DataApi() {
+            @Override
+            public CompletableFuture<Void> flush(long index) {
+                return index == 0 ? CompletableFuture.completedFuture(null) : CompletableFuture.failedFuture(failure);
+            }
+        };
+        var machine = new BaseStateMachine() {
+            @Override
+            public DataApi data() {
+                return data;
+            }
+        };
+        var closed = new CompletableFuture<Thread>();
+        var division = (RaftServer.Division) Proxy.newProxyInstance(RaftServer.Division.class.getClassLoader(),
+                new Class<?>[] {RaftServer.Division.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getStateMachine" -> machine;
+                    case "getId" -> RaftPeerId.valueOf("test");
+                    case "close" -> {
+                        closed.complete(Thread.currentThread());
+                        yield null;
+                    }
+                    default -> throw new AssertionError(method);
+                });
+        try (var storage = storage(RaftStorage.StartupOption.FORMAT); var log = log(storage, -1, machine, division)) {
+            append(log, 0);
+            var write = log.appendEntry(entry(1));
+            assertThrows(ExecutionException.class, () -> write.get(10, TimeUnit.SECONDS));
+            assertEquals(0, log.getFlushIndex());
+            var error = assertThrows(IllegalStateException.class, () -> log.onSnapshotInstalled(0));
+            Throwable root = error;
+            while (root.getCause() != null) {
+                root = root.getCause();
+            }
+            assertEquals(failure, root);
+            assertEquals(0, log.getFlushIndex());
+            assertFalse(Thread.currentThread() == closed.get(10, TimeUnit.SECONDS));
+        }
+    }
+
     private static void append(SegmentedRaftLog log, long index) throws Exception {
         log.appendEntry(entry(index)).get(10, TimeUnit.SECONDS);
     }
@@ -115,13 +162,22 @@ class RaftLogInstallTest {
     }
 
     private static SegmentedRaftLog log(RaftStorage storage, long snapshot, StateMachine machine) throws Exception {
+        return log(storage, snapshot, machine, null);
+    }
+
+    private static SegmentedRaftLog log(RaftStorage storage, long snapshot, StateMachine machine,
+            RaftServer.Division division) throws Exception {
         var properties = new RaftProperties();
         RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
-        var log = SegmentedRaftLog.newBuilder()
+        var builder = SegmentedRaftLog.newBuilder()
                 .setMemberId(RaftGroupMemberId.valueOf(RaftPeerId.valueOf("test"), RaftGroupId.randomId()))
                 .setNotifyTruncatedLogEntry(entry -> {}).setGetTransactionContext((entry, create) -> null)
                 .setSubmitUpdateCommitEvent(() -> {}).setStateMachine(machine).setStorage(storage).setSnapshotIndexSupplier(() -> snapshot)
-                .setProperties(properties).build();
+                .setProperties(properties);
+        if (division != null) {
+            builder.setServer(division);
+        }
+        var log = builder.build();
         log.open(snapshot, null);
         return log;
     }
