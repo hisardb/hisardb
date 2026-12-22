@@ -1,6 +1,6 @@
 # M1 guarantees and their evidence
 
-**Purpose.** The list that the M1 closing review needs ([M1-EXIT](../BACKLOG.md)): each guarantee of the one-group reference path, the tests that check it and what they leave open. **Status:** draft of December 22, 2026. It covers everything up to M1-40.
+**Purpose.** The list that the M1 closing review needs ([M1-EXIT](../BACKLOG.md)): each guarantee of the one-group reference path, the tests that check it and what they leave open. **Status:** draft of December 23, 2026. It covers everything up to M1-41.
 
 **How to read it.** All tests run three voters on one host unless a row says otherwise. *Kill* means that a child process is killed. *Power loss* means that a dm-flakey device under the filesystem drops every write that was not synced (ext4 in every such test, XFS only in some); those tests (`*DiskFaultIT`) run only in the Linux disk fault workflow. "By source" means that no test shows it.
 
@@ -31,7 +31,7 @@
 
 | Guarantee | Tests | Gaps |
 | --- | --- | --- |
-| A voter that returns catches up without help from later writes | `PointFollowerInstallIT`, `FollowerInstallTest`, `PointLaggingFollowerIT` | — |
+| A voter that returns catches up without help from later writes, also when it restarts during an install | `PointFollowerInstallIT`, `FollowerInstallTest`, `PointLaggingFollowerIT`, `PointInstallTailIT` (M1-41), `RatisAppendAcknowledgementTest` | A voter with the unpatched Ratis class next to patched ones (a mixed version): not covered |
 | The log and disk stay bounded with a dead follower | `PointDeadFollowerSpaceIT`, `PointImageSpaceDiskFaultIT`, `PointReplayDebtDiskFaultIT` | — |
 | Low space rejects writes before the volume is full, and space returns after deletes | `PointStorageSpaceIT`, `PointStorageSpaceDiskFaultIT`, `PointImageRecaptureIT`, `ValueCompactorTest` | — |
 | A leader that cannot publish a checkpoint does not hold the group for good | `LeaderHandoverTest`, `SyncProbeTest`, `PointLeaderHandoverIT`, `PointLeaderHandoverCrashIT` (a process for each voter, with kills) | If no voter can publish, or a majority syncs too slowly to elect, the leader stays and refuses writes |
@@ -51,6 +51,8 @@
 | M1-37 | 0 of 36 | 0 of 18 | 8 of 27 |
 
 **Gap: the test does not find M1-36.** That fault needs several leader changes during one stalled flush and a leader that loses an unflushed entry. Only a test that drives one follower directly shows it (`RatisAppendAcknowledgementTest`). The other faults are found by some seeds, not by each, so one CI run with three seeds can miss them; the ten closing runs give thirty.
+
+**It found M1-41,** which no other test had shown: once in ten runs of the disk fault variant (seed 556253249, [note](2026-12-23-install-answer-past-the-leaders-log.md)). That a fault this rare was still open says that others may be.
 
 ## The cost of M1-22's syncs
 
