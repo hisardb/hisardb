@@ -330,9 +330,9 @@ On macOS, 100 Gets at 20 per second over 5 s reserved 27,100 of 65,536 bytes and
 
 The stalled restart found by test 7 was followed up separately as M1-16. It was a harness timeout: the replay after the restart was still progressing when the test stopped waiting at 60 s ([M1-16 note](../research/2026-12-16-restarted-voter-stall.md)).
 
-## Proposed amendment: hand over the leadership at the bound (M1-15, December 22, 2026)
+## Amendment: hand over the leadership at the bound (M1-15, December 22, 2026)
 
-**Status: proposed, not implemented.** It changes the follow-up named in the maintainer's decision of December 15, 2026: a handover takes the place of a timed fail stop. Evidence: [research note](../research/2026-12-22-leader-at-the-debt-bound.md).
+**Status: approved by the maintainer on December 22, 2026; not implemented yet.** The maintainer also asked to verify the handover on Linux with separate processes and to explain the one measured handover that timed out without a known cause. It changes the follow-up named in the maintainer's decision of December 15, 2026: a handover takes the place of a timed fail stop. Evidence: [research note](../research/2026-12-22-leader-at-the-debt-bound.md).
 
 1. **When.** A leader has rejected a proposal with `CHECKPOINT_BACKLOG` and no base has been published for 60 seconds since the first such rejection. Failing and hanging checkpoints both count. A setting changes the time.
 2. **To whom.** The leader asks each other voter for its replay debt, applied index and space level, over the peer endpoint that serves checkpoints. A voter qualifies if its debt is below `D_max / 2`, its space level is Normal and it has applied what the leader had committed when it asked. The one with the lowest debt is chosen.

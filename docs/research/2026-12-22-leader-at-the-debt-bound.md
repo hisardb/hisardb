@@ -2,7 +2,7 @@
 
 **Question.** A leader whose checkpoints keep failing, or hang, for a reason other than an I/O error rejects Puts at `D_max` and every other proposal at `D_max + G` ([ADR 0009](../adr/0009-checkpoint-off-the-apply-path.md) decision C). It keeps its role, so the group accepts no write although another voter could. How can the group go on, and when?
 
-**Answer.** Hand the leadership to a voter whose own debt is low, instead of failing the leader stop. Ratis 3.2.1 has the call. It keeps three voters, and it does nothing when no voter is better off, which also answers how to tell a leader's own trouble from the group's. The leader must first hold every proposal for a moment: otherwise a late entry can cost the target the election. Whether HisarDB adopts this is a maintainer decision ([proposal](../adr/0009-checkpoint-off-the-apply-path.md#proposed-amendment-hand-over-the-leadership-at-the-bound-m1-15-december-22-2026)).
+**Answer.** Hand the leadership to a voter whose own debt is low, instead of failing the leader stop. Ratis 3.2.1 has the call. It keeps three voters, and it does nothing when no voter is better off, which also answers how to tell a leader's own trouble from the group's. The leader must first hold every proposal for a moment: otherwise a late entry can cost the target the election. Whether HisarDB adopts this is a maintainer decision ([proposal](../adr/0009-checkpoint-off-the-apply-path.md#amendment-hand-over-the-leadership-at-the-bound-m1-15-december-22-2026)).
 
 ## What ends the hold today
 

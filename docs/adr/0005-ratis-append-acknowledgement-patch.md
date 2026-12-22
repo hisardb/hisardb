@@ -110,7 +110,7 @@ The wait holds the server's monitor, so a follower whose log device hangs answer
 
 Upstream `master` (`040eeeed5a`, source only) clears the queue in the same way.
 
-### Amendment: a queued write below the committed prefix (M1-36; proposed December 22, 2026, awaits the maintainer)
+### Amendment: a queued write below the committed prefix (M1-36; approved by the maintainer on December 22, 2026)
 
 `RaftServerImpl` refuses a request whose first entry lies at or below the commit index or the snapshot, but only when the request arrives. Its write can wait behind an earlier flush. If an install passes its entries meanwhile and one of them has another term, the write truncates committed entries of the follower's log. The snapshot and the state machine keep the right history, so the voter's own log contradicts its base. A restart can then refuse to start.
 

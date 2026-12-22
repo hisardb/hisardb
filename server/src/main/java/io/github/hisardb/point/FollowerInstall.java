@@ -197,16 +197,33 @@ final class FollowerInstall implements AutoCloseable {
 
     private void run(Attempt attempt) {
         try {
-            runAttempt(attempt);
+            // The leader may have purged past the last base while this follower still reloads from it (M1-37). This
+            // attempt has published nothing, so it ends if the term moves, as in runAttempt.
+            if (machine.awaitReloaded(() -> termMoved(attempt))) {
+                runAttempt(attempt);
+            } else {
+                endForNewTerm(attempt, null);
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         } finally {
             // ADR 0009 decision A6: captures resume. An adoption, if any, keeps them off through its install flag.
             machine.endInstallAttempt();
         }
     }
 
+    private boolean termMoved(Attempt attempt) {
+        long now = termOrUnknown();
+        return now != Long.MAX_VALUE && now > attempt.term;
+    }
+
+    private void endForNewTerm(Attempt attempt, Throwable cause) {
+        attempt.future.completeExceptionally(new IOException("The term moved from " + attempt.term + " to "
+                + termOrUnknown() + " before the install published anything", cause));
+    }
+
     private void runAttempt(Attempt attempt) {
         long backoff = 100;
-        long startTerm = attempt.term;
         while (!closed && !machine.isFenced() && !attempt.future.isDone()) {
             try {
                 var base = once();
@@ -244,10 +261,8 @@ final class FollowerInstall implements AutoCloseable {
                 // machine, so a new leader could never redirect it, and a dead leader would hold it for good. After a
                 // term change, end it: Ratis then accepts appends from the new leader or notifies again, which
                 // starts a new attempt. A failed answer is retried at once only by a leader that still needs it.
-                long now = termOrUnknown();
-                if (now != Long.MAX_VALUE && now > startTerm) {
-                    attempt.future.completeExceptionally(new IOException("The term moved from " + startTerm + " to "
-                            + now + " before the install published anything", failure));
+                if (termMoved(attempt)) {
+                    endForNewTerm(attempt, failure);
                     return;
                 }
                 // Captures may run between two tries (ADR 0009 decision A6): once() turns them off again and waits for

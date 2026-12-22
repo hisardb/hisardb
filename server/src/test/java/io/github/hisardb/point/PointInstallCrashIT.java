@@ -554,7 +554,8 @@ class PointInstallCrashIT {
     }
 
     private static int awaitLeader(Processes cluster, int excluded) throws Exception {
-        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        // Longer than an install answer may wait, so that a voter that fails stop then has printed why.
+        long deadline = System.nanoTime() + Duration.ofSeconds(45).toNanos();
         while (System.nanoTime() < deadline) {
             for (int slot = 0; slot < cluster.size(); slot++) {
                 if (slot == excluded) {

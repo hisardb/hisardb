@@ -11,6 +11,7 @@ import com.google.protobuf.ByteString;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HexFormat;
+import java.util.List;
 import org.apache.ratis.proto.RaftProtos.FollowerInfoProto;
 import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
 import org.apache.ratis.proto.RaftProtos.RoleInfoProto;
@@ -245,6 +246,95 @@ class FollowerInstallTest {
                 waiting.interrupt();
                 waiting.join();
             }
+        }
+    }
+
+    /**
+     * The leader purged past the installed base while this follower still reloads from it, and notifies again (M1-37).
+     * The first install is fine, so the next attempt waits instead of failing stop. It waits until the reload has
+     * returned to Ratis, also after the new store serves: Ratis would forget a second reload that starts before.
+     */
+    @Test
+    void aNotificationDuringTheReloadWaitsForItsEnd() throws Exception {
+        for (var held : List.of(FollowerInstall.Step.RELOADING, FollowerInstall.Step.REOPENED)) {
+            try (var reload = new HeldReload(held)) {
+                var next = reload.own.attempt.notified(role("point-9"), TermIndex.valueOf(1, 50));
+                assertEquals(null, reload.stops.poll(700, java.util.concurrent.TimeUnit.MILLISECONDS),
+                        "the unfinished reload belongs to the first install, held at " + held);
+                assertFalse(triedAgain(reload.own), "no try before the reload ends, held at " + held);
+                reload.finish();
+                // The notifying leader is not a peer here, so the second attempt starts, fails and goes on trying.
+                for (int waited = 0; !triedAgain(reload.own) && waited < 1_000; waited++) {
+                    Thread.sleep(10);
+                }
+                assertTrue(triedAgain(reload.own), "the second attempt starts once the reload ended");
+                assertFalse(next.isDone());
+                assertFalse(reload.own.machine.isFenced());
+                assertEquals(TermIndex.valueOf(1, 2), reload.own.machine.getLastAppliedTermIndex());
+            }
+        }
+    }
+
+    private static boolean triedAgain(OwnPrefix own) {
+        var failure = own.attempt.lastFailure();
+        return failure != null && "The notifying leader is not a peer of the group".equals(failure.getMessage());
+    }
+
+    /** Ratis refuses the appends of a new leader while an attempt is open, so the waiting attempt ends for it (M1-37). */
+    @Test
+    void anAttemptThatWaitsForAReloadEndsWhenTheTermMoves() throws Exception {
+        try (var reload = new HeldReload(FollowerInstall.Step.RELOADING)) {
+            var term = new java.util.concurrent.atomic.AtomicLong(1);
+            reload.own.attempt.useTerm(term::get);
+            var next = reload.own.attempt.notified(role("point-9"), TermIndex.valueOf(1, 50));
+            assertThrows(java.util.concurrent.TimeoutException.class,
+                    () -> next.get(300, java.util.concurrent.TimeUnit.MILLISECONDS));
+            term.set(2);
+            var ended = assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> next.get(10, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(ended.getMessage().contains("The term moved from 1 to 2"), ended::getMessage);
+            assertTrue(reload.own.machine.isInstalling(), "the reload still runs");
+            reload.finish();
+            assertFalse(reload.own.machine.isFenced(), "the first install completes");
+        }
+    }
+
+    /** An answered install whose reload runs on a thread of its own, as in Ratis, and is held at a step. */
+    private final class HeldReload implements AutoCloseable {
+        final java.util.concurrent.BlockingQueue<String> stops = new java.util.concurrent.LinkedBlockingQueue<>();
+        final OwnPrefix own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason));
+        private final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        private final java.util.concurrent.CompletableFuture<Void> reload;
+
+        HeldReload(FollowerInstall.Step held) throws Exception {
+            var reached = new java.util.concurrent.CountDownLatch(1);
+            own.attempt.onStep(step -> {
+                if (step == held) {
+                    reached.countDown();
+                    release.await();
+                }
+            });
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            own.machine.pause();
+            reload = java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    own.machine.reinitialize();
+                } catch (java.io.IOException failed) {
+                    throw new java.io.UncheckedIOException(failed);
+                }
+            });
+            assertTrue(reached.await(10, java.util.concurrent.TimeUnit.SECONDS), "the reload reaches " + held);
+        }
+
+        void finish() throws Exception {
+            release.countDown();
+            reload.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        }
+
+        @Override
+        public void close() throws Exception {
+            release.countDown();
+            own.close();
         }
     }
 

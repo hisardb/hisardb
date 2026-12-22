@@ -100,6 +100,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private long reloadsStarted;
     /** Ratis paused this machine and has not started the reload yet. */
     private volatile boolean reloadDue;
+    /** {@link #reinitialize} has not returned yet. */
+    private boolean reloadRuns;
     private boolean stopped;
     private volatile ScanRegistry scans;
 
@@ -1573,9 +1575,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * holds the follower's next entry: after a leader change, or when the follower's log grew past the leader's first
      * entry while the install ran (M1-32). {@code remind} then runs at once, at every {@code interval} without a
      * reload, and as soon as Ratis names a new leader. A leader that needs this voter for its majority loses the
-     * leadership within a few election timeouts, because its appender waits up to a second between requests once ten
-     * in a row were refused. After Ratis paused this machine it has consumed the answer, and a further reminder would
-     * only look like a heartbeat of a leader that may be dead, so there is none. If the
+     * leadership within a few election timeouts, because its appender waits about a second between requests after ten
+     * refusals in a row, and about five after thirty, unless a reply arrives. After Ratis paused this machine it has
+     * consumed the answer, and a further reminder would only look like a heartbeat of a leader that may be dead, so no
+     * further one starts. If the
      * deadline passes, or the node was fenced or Ratis closed the division while it waited, the install is ambiguous
      * after publication: fail stop. Returns early only when the node itself closes.
      */
@@ -1613,6 +1616,29 @@ final class RatisPointStateMachine extends BaseStateMachine {
                     failStop("The node was fenced or closed before Ratis consumed the install answer " + answered,
                             failure);
                 }
+            }
+        }
+    }
+
+    /**
+     * Waits until no install is unfinished and no reload runs. The install thread calls it before a new attempt, when
+     * only the reload of an earlier answer can be unfinished: every other end of an attempt aborts its install or fences
+     * the node, or the node is closing. The new store serves before the reload ends, but Ratis would then forget a
+     * second reload: its updater marks itself as running when {@link #reinitialize} returns. Returns false if
+     * {@code obsolete} holds before the reload ends. Returns early if the node is fenced, which a failed reload does,
+     * or closes.
+     */
+    boolean awaitReloaded(java.util.function.BooleanSupplier obsolete) throws InterruptedException {
+        while (true) {
+            synchronized (this) {
+                if (!installing && !reloadRuns || closing || failure != null) {
+                    return true;
+                }
+                wait(20);
+            }
+            // Asks Ratis, so without this monitor.
+            if (obsolete.getAsBoolean()) {
+                return false;
             }
         }
     }
@@ -1707,11 +1733,23 @@ final class RatisPointStateMachine extends BaseStateMachine {
      */
     @Override
     public void reinitialize() throws IOException {
+        try {
+            reload();
+        } finally {
+            synchronized (this) {
+                reloadRuns = false;
+                notifyAll();
+            }
+        }
+    }
+
+    private void reload() throws IOException {
         TermIndex base;
         FollowerInstall attempt;
         synchronized (this) {
             reloadsStarted++;
             reloadDue = false;
+            reloadRuns = true;
             notifyAll();
             var observer = installObserver;
             if (observer != null) {
