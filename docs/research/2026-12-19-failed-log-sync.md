@@ -14,6 +14,8 @@ Measured on the disk fault runner:
 
 So M1-19's startup sync does not help, and a restarted voter counts entries the device never received as flushed.
 
+**Corrected on December 22, 2026 (M1-31):** the rewrite in place, described below as option D, does not help if the failed sync had to allocate blocks. The restart now replaces the segment with a synced copy: see [the correction](#correction-new-blocks-m1-31).
+
 **The fix.** At start, before the sync, each open Raft segment is rewritten in place through the page cache, which marks its pages dirty again, and synced chunk by chunk.
 - Without the fix, the new disk fault test failed 3 of 3 times: the restarted voter reported the entry flushed, and a power cut lost it.
 - With the fix, see the evidence below.
@@ -116,6 +118,24 @@ The `cut()` model counts what reached the device mapper as durable, so it cannot
 - After the review: both startup sync tests, the second letting the voter's own sync fail in Ratis's preallocated layout, passed 5 of 5 in [run 50424784945](https://github.com/hisardb/hisardb/actions/runs/50424784945) at `8af872e`. Before each restart an `O_DIRECT` read showed the failure state: 590 bytes (the copied entry) and 45 bytes (the voter's own failed write) in the cache but not on the device.
 - At `8af872e`: the full disk fault suite, [run 50420956138](https://github.com/hisardb/hisardb/actions/runs/50420956138) (66 tests), CI [run 50420957410](https://github.com/hisardb/hisardb/actions/runs/50420957410) (409 tests) and local `mvn clean verify` passed.
 - One local full build before that failed in `CheckpointTransferIT`: a race in the test since M1-09, fixed in `8af872e` (the base already covered the applied index, so no capture was refused).
+
+## Correction: new blocks (M1-31)
+
+A full disk fault run ([50972819051](https://github.com/hisardb/hisardb/actions/runs/50972819051)) failed in `PointRaftLogStartupSyncDiskFaultIT`: the restarted voter counted an entry as flushed, and the power cut lost it. The entry ended 39 bytes past a 4 KiB block boundary. In the earlier runs that were compared it had always fit into the last block. The table above had left this case, a rewrite of a file that the failed write extended, as "not tried".
+
+[Run 50978835855](https://github.com/hisardb/hisardb/actions/runs/50978835855) (`6735c9f`, ext4, kernel 7.0) tried it, with the same result in 3 of 3 copies:
+
+| After a failed sync that extended the file by 256 KiB, and healing | `O_DIRECT` read | After a power cut |
+| --- | --- | --- |
+| Synced again | zeros | zeros |
+| **Rewritten in place and synced, both without an error** | zeros | zeros: the data is lost |
+| **Copied to a new file, synced, renamed over the old one** | the data | the data survives |
+
+The voter test with an entry of 10 KB, which always needs new blocks, failed in the same 3 copies, and the case without new blocks passed. A likely mechanism, not checked in the kernel source: the failed writeback allocates blocks but never marks them written, while the cached pages count as mapped. A later writeback then writes the data and leaves that mark out, so reads from the device return zeros.
+
+**Who is affected.** Ratis writes entries over zeros that it has written ahead, so most entries need no new block. A sync that fails while it also covers a newly preallocated range does. An acknowledged write is at risk only if such a sync fails, the device heals, the voter restarts on the same kernel, and its machine then loses power.
+
+**Fix.** `RatisLogRecovery.syncRetained` copies each open segment to `log_inprogress_<n>.copy`, syncs the copy, renames it over the segment and syncs the directory, before anything reads the log. The new file shares no page or block with the old one, so nothing depends on how a filesystem treats failed pages. A crash leaves the old segment, perhaps with a copy, which the next start removes. It needs room for the copy, at most 32 MiB; without it the start fails. A writeback error on the old file that no one has seen no longer fails the start, because the copy holds all that the voter reads.
 
 ## Limits
 

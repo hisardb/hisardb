@@ -266,9 +266,9 @@ final class RatisLogRecovery {
      * Syncs every file of the retained Raft log and the directories that name them, before {@link #verify} reads them
      * and before Ratis opens the log (M1-19). Ratis 3.2.1 starts its log worker with the flush index at the last entry
      * it finds, without a sync ({@code SegmentedRaftLogWorker.start}, reported as RATIS-2889). After a kill, the page
-     * cache may still hold entries the previous process wrote but did not sync, for example while its sync was in progress. Ratis would
-     * count them as flushed: the voter would acknowledge them, and the leader could commit them, while a power loss
-     * could still drop them. A sync error fails the start.
+     * cache may still hold entries the previous process wrote but did not sync, for example while its sync was in
+     * progress. Ratis would count them as flushed: the voter would acknowledge them, and the leader could commit them,
+     * while a power loss could still drop them. A sync error fails the start.
      *
      * <p>A sync alone is not enough after a sync that failed (M1-20). Linux marks the pages of a failed writeback clean
      * and keeps their content in the page cache, so a later sync on a new descriptor succeeds without writing them: a
@@ -279,11 +279,12 @@ final class RatisLogRecovery {
      * those entries, so the device losing them costs the voter its start (the log check refuses the segment), not an
      * acknowledged write (M1-21).
      *
-     * <p>So each open segment is first rewritten through the page cache, which marks every page dirty again, and synced
-     * chunk by chunk in file order. What the device then holds is what the voter reads. A power loss during the rewrite,
-     * or failed pages the kernel evicted before the restart, can leave zeros inside or before entries: the log check
-     * refuses such a segment, as after a power loss during an append. The rewrite's first sync may also report an error
-     * an earlier writeback met and no one has seen yet; that start fails, and the next one does not see it again.
+     * <p>So each open segment is first copied to a new file, which is synced and then renamed over it. What the device
+     * then holds is what the voter reads. Rewriting the segment in place is not enough (M1-31): after a failed sync that
+     * had to allocate blocks, the kernel can write such a page again, sync it successfully, and still not return it
+     * after a power loss. A new file shares no page or block with the old one. A crash leaves the old segment, or both
+     * files, and the next start removes the copy. Failed pages that the kernel evicted before the restart can leave zeros
+     * inside or before entries: the log check refuses such a segment, as after a power loss during an append.
      */
     static void syncRetained(Path raft, RaftGroup group) throws IOException {
         requireDirectory(raft);
@@ -291,15 +292,23 @@ final class RatisLogRecovery {
         requireDirectory(groupDir);
         Path current = groupDir.resolve(RaftStorageDirectory.CURRENT_DIR_NAME);
         requireDirectory(current);
+        var files = new ArrayList<Path>();
         try (var entries = Files.newDirectoryStream(current)) {
             for (Path file : entries) {
                 if (Files.isRegularFile(file, NOFOLLOW_LINKS)) {
-                    var matcher = SEGMENT.matcher(file.getFileName().toString());
-                    if (matcher.matches() && matcher.group(1) != null) {
-                        rewrite(file);
-                    }
-                    force(file);
+                    files.add(file);
                 }
+            }
+        }
+        for (Path file : files) {
+            String name = file.getFileName().toString();
+            if (name.endsWith(COPY_SUFFIX)
+                    && isOpenSegment(name.substring(0, name.length() - COPY_SUFFIX.length()))) {
+                Files.deleteIfExists(file);
+            } else if (isOpenSegment(name)) {
+                replaceWithCopy(file);
+            } else {
+                force(file);
             }
         }
         force(current);
@@ -307,27 +316,40 @@ final class RatisLogRecovery {
         force(raft);
     }
 
-    private static final int REWRITE_CHUNK = 1 << 20;
+    /** What an interrupted start can leave of an open segment's copy. Ratis and the log check know no such name. */
+    static final String COPY_SUFFIX = ".copy";
+    private static final int COPY_CHUNK = 1 << 20;
 
-    /** Writes every byte of {@code file} back where it is, through the page cache, and syncs after each chunk. */
-    private static void rewrite(Path file) throws IOException {
-        try (var channel = FileChannel.open(file, READ, java.nio.file.StandardOpenOption.WRITE)) {
-            var buffer = java.nio.ByteBuffer.allocate(REWRITE_CHUNK);
-            long size = channel.size();
+    private static boolean isOpenSegment(String name) {
+        var matcher = SEGMENT.matcher(name);
+        return matcher.matches() && matcher.group(1) != null;
+    }
+
+    /** Replaces {@code file} by a synced copy of what the page cache shows. The caller syncs the directory. */
+    private static void replaceWithCopy(Path file) throws IOException {
+        Path copy = file.resolveSibling(file.getFileName() + COPY_SUFFIX);
+        // A leftover may be listed after its segment.
+        Files.deleteIfExists(copy);
+        try (var source = FileChannel.open(file, READ);
+                var target = FileChannel.open(copy, java.nio.file.StandardOpenOption.CREATE_NEW,
+                        java.nio.file.StandardOpenOption.WRITE)) {
+            var buffer = java.nio.ByteBuffer.allocate(COPY_CHUNK);
+            long size = source.size();
             for (long position = 0; position < size; position += buffer.limit()) {
-                buffer.clear().limit((int) Math.min(REWRITE_CHUNK, size - position));
+                buffer.clear().limit((int) Math.min(COPY_CHUNK, size - position));
                 while (buffer.hasRemaining()) {
-                    if (channel.read(buffer, position + buffer.position()) < 0) {
-                        throw new java.io.EOFException("Raft segment " + file.getFileName() + " shrank while rewritten");
+                    if (source.read(buffer, position + buffer.position()) < 0) {
+                        throw new java.io.EOFException("Raft segment " + file.getFileName() + " shrank while copied");
                     }
                 }
                 buffer.flip();
                 while (buffer.hasRemaining()) {
-                    channel.write(buffer, position + buffer.position());
+                    target.write(buffer, position + buffer.position());
                 }
-                channel.force(false);
             }
+            target.force(true);
         }
+        Files.move(copy, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
     private static void force(Path path) throws IOException {
