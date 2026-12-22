@@ -87,6 +87,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up JDK 25 and the Maven dependency cache
+        id: java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -98,6 +99,17 @@ jobs:
             **/pom.xml
             .github/workflows/ci.yml
             .github/workflows/disk-faults.yml
+
+      # Without the cache, Maven Central can answer 429 for a few minutes. That says nothing about the code, so wait.
+      - name: Download the dependencies when the cache is empty
+        if: ${{ steps.java.outputs.cache-hit != 'true' }}
+        run: |
+          for try in 1 2 3 4 5 6; do
+            mvn -B -ntp -q clean test-compile dependency:go-offline -DexcludeGroupIds=io.github.hisardb && exit 0
+            echo "Attempt $try failed"
+            sleep 60
+          done
+          echo "::warning::Not every dependency could be downloaded; the build tries again"
 
       - name: Record the toolchain
         run: |
