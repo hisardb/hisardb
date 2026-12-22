@@ -189,7 +189,7 @@
 
 Explained: two tests of `PointScanViewIT` each failed once in full local runs because no voter became leader within 15 s of isolating the leader. The third voter's log was still empty, and Ratis counts no vote of an empty log for a candidate with committed entries ([the rule](features/point-reference.md#a-voter-whose-log-is-empty)). Isolating the leader in that state on purpose left the group without a leader in 19 of 20 runs. The tests now wait until every voter holds an entry.
 
-**Resume:** M1-30 on branch `m1-30`: a follower whose log sync outlasts an install never appended again. The fix is implemented and reviewed; its [ADR 0005 amendment](adr/0005-ratis-append-acknowledgement-patch.md) waits for the maintainer's approval. First action: ask for it, then merge. M1-32, M1-33, M1-28 and M1-13 are Ready afterwards.
+**Resume:** M1-30 is approved and fixed on branch `m1-30-clean`: a follower whose log sync outlasts an install never appended again ([ADR 0005 amendment](adr/0005-ratis-append-acknowledgement-patch.md)). First action: read its CI and disk fault runs, then bring it to `main`. Then M1-32, then M1-15, then the [M1-EXIT](BACKLOG.md) review. **No M2 work before the maintainer approves that review.** Do not merge the remote branch `m1-30`: its last commit `e20eaf8` carries a personal address and an incomplete fix.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

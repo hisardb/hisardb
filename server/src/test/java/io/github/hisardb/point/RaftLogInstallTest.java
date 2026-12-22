@@ -2,18 +2,30 @@ package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Stream;
 import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftGroupMemberId;
 import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLog;
 import org.apache.ratis.server.storage.RaftStorage;
@@ -93,6 +105,75 @@ class RaftLogInstallTest {
         }
     }
 
+    /**
+     * A write that failed before the install must fail the install too, also when the log ends above the installed index
+     * and whether or not the worker recorded the failure: it records only an {@link IOException}. Otherwise the flush
+     * index would move over an entry that was never synced.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void anInstallBelowAFailedWriteFailsAndClosesTheServer(boolean recorded) throws Exception {
+        var failure = recorded ? new IOException("injected") : new IllegalStateException("injected");
+        var reached = new CountDownLatch(1);
+        var data = new StateMachine.DataApi() {
+            @Override
+            public CompletableFuture<Void> flush(long index) {
+                if (index < 2) {
+                    return CompletableFuture.completedFuture(null);
+                }
+                reached.countDown();
+                if (failure instanceof RuntimeException unchecked) {
+                    throw unchecked;
+                }
+                return CompletableFuture.failedFuture(failure);
+            }
+        };
+        var machine = new BaseStateMachine() {
+            @Override
+            public DataApi data() {
+                return data;
+            }
+        };
+        var closers = new LinkedBlockingQueue<Thread>();
+        try (var storage = storage(RaftStorage.StartupOption.FORMAT);
+                var log = log(storage, -1, machine, division(machine, closers))) {
+            append(log, 0);
+            append(log, 1);
+            var write = log.appendEntry(entry(2));
+            assertTrue(reached.await(10, TimeUnit.SECONDS));
+            var refused = assertThrows(IllegalStateException.class, () -> log.onSnapshotInstalled(1));
+            assertEquals(1, log.getFlushIndex(), "the entry that was not synced does not count as flushed");
+            assertFalse(write.isDone() && !write.isCompletedExceptionally(), "the failed write is not acknowledged");
+            if (recorded) {
+                assertTrue(causes(refused).contains(failure), "the first failure is the reported cause: " + refused);
+            }
+            Thread closer;
+            do {
+                closer = closers.poll(10, TimeUnit.SECONDS);
+                assertNotNull(closer, "the install closes the server");
+            } while (!closer.getName().endsWith("-close"));
+            assertNotSame(Thread.currentThread(), closer, "the caller holds the server's monitor");
+        }
+    }
+
+    private static List<Throwable> causes(Throwable failure) {
+        return Stream.iterate(failure, Objects::nonNull, Throwable::getCause).toList();
+    }
+
+    /** A server that only notes which threads close it. */
+    private static RaftServer.Division division(StateMachine machine, Queue<Thread> closers) {
+        return (RaftServer.Division) Proxy.newProxyInstance(RaftLogInstallTest.class.getClassLoader(),
+                new Class<?>[] {RaftServer.Division.class}, (proxy, method, arguments) -> switch (method.getName()) {
+                    case "getStateMachine" -> machine;
+                    case "getId" -> RaftPeerId.valueOf("test");
+                    case "close" -> {
+                        closers.add(Thread.currentThread());
+                        yield null;
+                    }
+                    default -> throw new UnsupportedOperationException(method.toString());
+                });
+    }
+
     private static void append(SegmentedRaftLog log, long index) throws Exception {
         log.appendEntry(entry(index)).get(10, TimeUnit.SECONDS);
     }
@@ -111,17 +192,26 @@ class RaftLogInstallTest {
     }
 
     private static SegmentedRaftLog log(RaftStorage storage, long snapshot) throws Exception {
-        return log(storage, snapshot, null);
+        return log(storage, snapshot, null, null);
     }
 
     private static SegmentedRaftLog log(RaftStorage storage, long snapshot, StateMachine machine) throws Exception {
+        return log(storage, snapshot, machine, null);
+    }
+
+    private static SegmentedRaftLog log(RaftStorage storage, long snapshot, StateMachine machine,
+            RaftServer.Division server) throws Exception {
         var properties = new RaftProperties();
         RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
-        var log = SegmentedRaftLog.newBuilder()
+        var builder = SegmentedRaftLog.newBuilder()
                 .setMemberId(RaftGroupMemberId.valueOf(RaftPeerId.valueOf("test"), RaftGroupId.randomId()))
                 .setNotifyTruncatedLogEntry(entry -> {}).setGetTransactionContext((entry, create) -> null)
                 .setSubmitUpdateCommitEvent(() -> {}).setStateMachine(machine).setStorage(storage).setSnapshotIndexSupplier(() -> snapshot)
-                .setProperties(properties).build();
+                .setProperties(properties);
+        if (server != null) {
+            builder.setServer(server);
+        }
+        var log = builder.build();
         log.open(snapshot, null);
         return log;
     }

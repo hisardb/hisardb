@@ -38,7 +38,7 @@
  
    private static final String CLASS_NAME = JavaUtils.getClassSimpleName(SegmentedRaftLogWorker.class);
    static final String RUN_WORKER = CLASS_NAME + ".runWorker";
-@@ -259,11 +274,50 @@
+@@ -259,13 +274,69 @@
     * worker's state accordingly.
     */
    void syncWithSnapshot(long lastSnapshotIndex) {
@@ -57,20 +57,37 @@
      pendingFlushNum = 0;
 +  }
 +
++  /**
++   * HisarDB patch (M1-30): marks a position in the queue. It fails if an entry written before it is not flushed. A task
++   * that failed with an IOException fails every later one, but run() does not record any other exception. Only for
++   * synchronous flushes, which leave no entry unflushed when the next task is no write.
++   */
++  private final class InstallMarker extends Task {
++    private final long snapshotIndex;
++
++    private InstallMarker(long snapshotIndex) {
++      this.snapshotIndex = snapshotIndex;
++    }
++
++    @Override
++    void execute() throws IOException {
++      final long flushed = flushIndex.get();
++      if (!asyncFlush && !unsafeFlush && flushed < lastWrittenIndex) {
++        throw new IOException("Entries up to " + lastWrittenIndex + " are written but only those up to " + flushed
++            + " are flushed");
++      }
++    }
++
++    @Override
++    long getEndIndex() {
++      return snapshotIndex;
++    }
+   }
+ 
 +  /** HisarDB patch (M1-30): waits until the worker has run every task queued so far. Fails if it cannot. */
 +  private void awaitQueuedTasks(long lastSnapshotIndex) {
 +    final long started = System.nanoTime();
-+    final CompletableFuture<Long> reached = addIOTask(new Task() {
-+      @Override
-+      void execute() {
-+        // Only marks a position in the queue.
-+      }
-+
-+      @Override
-+      long getEndIndex() {
-+        return lastSnapshotIndex;
-+      }
-+    }).getFuture();
++    final CompletableFuture<Long> reached = addIOTask(new InstallMarker(lastSnapshotIndex)).getFuture();
 +    for (;;) {
 +      try {
 +        reached.get(1, TimeUnit.SECONDS);
@@ -89,10 +106,12 @@
 +      }
 +    }
 +    logIfSlow("run the queued tasks before the installed snapshot", lastSnapshotIndex, started);
-   }
- 
++  }
++
    @Override
-@@ -276,6 +330,7 @@
+   public String toString() {
+     return name;
+@@ -276,6 +347,7 @@
     */
    private Task addIOTask(Task task) {
      LOG.debug("{} adds IO task {}", name, task);
@@ -100,7 +119,7 @@
      try(UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
        for(; !queue.offer(task, ONE_SECOND); ) {
          Preconditions.assertTrue(isAlive(),
-@@ -291,6 +346,8 @@
+@@ -291,6 +363,8 @@
          Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
        }
      }
@@ -109,19 +128,22 @@
      task.startTimerOnEnqueue(raftLogMetrics.getEnqueuedTimer());
      return task;
    }
-@@ -318,7 +375,10 @@
+@@ -318,7 +392,13 @@
                }
              }
            } catch (IOException e) {
 -            if (task.getEndIndex() < lastWrittenIndex) {
 +            // HisarDB patch (M1-22): a truncation ends below lastWrittenIndex until it lowers it, so upstream ignored any
 +            // failure of its truncate, delete, rename or sync as if an installed snapshot covered it. The files are then
-+            // in an unknown state; the failure is reported like any other log failure.
-+            if (!(task instanceof TruncateLog) && task.getEndIndex() < lastWrittenIndex) {
++            // in an unknown state; the failure is reported like any other log failure. M1-30: nothing is ignored after
++            // a recorded failure, and never the marker of an install, which may lie below lastWrittenIndex. Otherwise the
++            // install would move the flush index over entries that were not flushed.
++            if (logIOException == null && !(task instanceof TruncateLog) && !(task instanceof InstallMarker)
++                && task.getEndIndex() < lastWrittenIndex) {
                LOG.info("Ignore IOException when handling task " + task
                    + " which is smaller than the lastWrittenIndex."
                    + " There should be a snapshot installed.", e);
-@@ -410,9 +470,11 @@
+@@ -410,9 +490,11 @@
    }
  
    private void flushOutStream() throws IOException {
@@ -133,7 +155,7 @@
    }
  
    private void updateFlushedIndexIncreasingly() {
-@@ -580,6 +642,7 @@
+@@ -580,6 +662,7 @@
    private class FinalizeLogSegment extends Task {
      private final long startIndex;
      private final long endIndex;
@@ -141,7 +163,7 @@
  
      FinalizeLogSegment(LogSegment segmentToClose) {
        Preconditions.assertTrue(segmentToClose != null, "Log segment to be rolled is null");
-@@ -589,7 +652,11 @@
+@@ -589,7 +672,11 @@
  
      @Override
      public void execute() throws IOException {
@@ -153,7 +175,7 @@
  
        final LogSegmentStartEnd openStartEnd = LogSegmentStartEnd.valueOf(startIndex);
        final File openFile = getFile(openStartEnd);
-@@ -600,12 +667,24 @@
+@@ -600,12 +687,24 @@
          final File dstFile = getFile(LogSegmentStartEnd.valueOf(startIndex, endIndex));
          Preconditions.assertTrue(!dstFile.exists());
  
@@ -178,7 +200,7 @@
        updateFlushedIndexIncreasingly();
        safeCacheEvictIndex.updateToMax(endIndex, traceIndexChange);
      }
-@@ -628,6 +707,30 @@
+@@ -628,6 +727,30 @@
      }
    }
  
@@ -209,7 +231,7 @@
    private class StartLogSegment extends Task {
      private final long newStartIndex;
  
-@@ -641,9 +744,14 @@
+@@ -641,9 +764,14 @@
        Preconditions.assertTrue(!openFile.exists(), "open file %s exists for %s",
            openFile, name);
        Preconditions.assertTrue(pendingFlushNum == 0);
@@ -224,7 +246,7 @@
        LOG.info("{}: created new log segment {}", name, openFile);
      }
  
-@@ -651,6 +759,16 @@
+@@ -651,6 +779,16 @@
      long getEndIndex() {
        return newStartIndex;
      }
@@ -241,7 +263,7 @@
    }
  
    private class TruncateLog extends Task {
-@@ -693,6 +811,8 @@
+@@ -693,6 +831,8 @@
          Preconditions.assertTrue(fileToTruncate.exists(),
              "File %s to be truncated does not exist", fileToTruncate);
          FileUtils.truncateFile(fileToTruncate, segments.getToTruncate().getTargetLength());
@@ -250,7 +272,7 @@
  
          // rename the file
          final File dstFile = segments.getToTruncate().getNewFile(storage);
-@@ -705,6 +825,13 @@
+@@ -705,6 +845,13 @@
          // update lastWrittenIndex
          lastWrittenIndex = segments.getToTruncate().getNewEndIndex();
        }
@@ -264,7 +286,7 @@
  
        if (stateMachineFuture != null) {
          IOUtils.getFromFuture(stateMachineFuture, () -> this + "-truncateStateMachineData");
-@@ -724,7 +851,16 @@
+@@ -724,7 +871,16 @@
        return RaftLog.INVALID_LOG_INDEX;
      }
  

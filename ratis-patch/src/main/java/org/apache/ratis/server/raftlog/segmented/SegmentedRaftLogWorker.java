@@ -286,20 +286,37 @@ class SegmentedRaftLogWorker {
     pendingFlushNum = 0;
   }
 
+  /**
+   * HisarDB patch (M1-30): marks a position in the queue. It fails if an entry written before it is not flushed. A task
+   * that failed with an IOException fails every later one, but run() does not record any other exception. Only for
+   * synchronous flushes, which leave no entry unflushed when the next task is no write.
+   */
+  private final class InstallMarker extends Task {
+    private final long snapshotIndex;
+
+    private InstallMarker(long snapshotIndex) {
+      this.snapshotIndex = snapshotIndex;
+    }
+
+    @Override
+    void execute() throws IOException {
+      final long flushed = flushIndex.get();
+      if (!asyncFlush && !unsafeFlush && flushed < lastWrittenIndex) {
+        throw new IOException("Entries up to " + lastWrittenIndex + " are written but only those up to " + flushed
+            + " are flushed");
+      }
+    }
+
+    @Override
+    long getEndIndex() {
+      return snapshotIndex;
+    }
+  }
+
   /** HisarDB patch (M1-30): waits until the worker has run every task queued so far. Fails if it cannot. */
   private void awaitQueuedTasks(long lastSnapshotIndex) {
     final long started = System.nanoTime();
-    final CompletableFuture<Long> reached = addIOTask(new Task() {
-      @Override
-      void execute() {
-        // Only marks a position in the queue.
-      }
-
-      @Override
-      long getEndIndex() {
-        return lastSnapshotIndex;
-      }
-    }).getFuture();
+    final CompletableFuture<Long> reached = addIOTask(new InstallMarker(lastSnapshotIndex)).getFuture();
     for (;;) {
       try {
         reached.get(1, TimeUnit.SECONDS);
@@ -377,8 +394,11 @@ class SegmentedRaftLogWorker {
           } catch (IOException e) {
             // HisarDB patch (M1-22): a truncation ends below lastWrittenIndex until it lowers it, so upstream ignored any
             // failure of its truncate, delete, rename or sync as if an installed snapshot covered it. The files are then
-            // in an unknown state; the failure is reported like any other log failure.
-            if (!(task instanceof TruncateLog) && task.getEndIndex() < lastWrittenIndex) {
+            // in an unknown state; the failure is reported like any other log failure. M1-30: nothing is ignored after
+            // a recorded failure, and never the marker of an install, which may lie below lastWrittenIndex. Otherwise the
+            // install would move the flush index over entries that were not flushed.
+            if (logIOException == null && !(task instanceof TruncateLog) && !(task instanceof InstallMarker)
+                && task.getEndIndex() < lastWrittenIndex) {
               LOG.info("Ignore IOException when handling task " + task
                   + " which is smaller than the lastWrittenIndex."
                   + " There should be a snapshot installed.", e);
