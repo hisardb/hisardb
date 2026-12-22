@@ -318,7 +318,7 @@ class PointLeaderHandoverIT {
                 IntStream.range(0, 3).<RocksPointStore.BeforeWrite>mapToObj(slot -> (term, index, command) -> {
                     if (applyLateOn.get() >= 0 || System.nanoTime() - diagUntil < 0) {
                         System.out.println("DIAG apply slot=" + slot + " index=" + index + " term=" + term + " "
-                                + command.getClass().getSimpleName() + " at " + System.nanoTime() / 1_000_000);
+                                + (command == null ? "metadata" : command.getClass().getSimpleName()) + " at " + System.nanoTime() / 1_000_000);
                     }
                     if (applyLateOn.compareAndSet(slot, -1)) {
                         System.out.println("DIAG late begins slot=" + slot + " index=" + index + " by " + 2 * submissionTimeoutMillis);
@@ -327,7 +327,9 @@ class PointLeaderHandoverIT {
                             Thread.sleep(2 * submissionTimeoutMillis);
                         } catch (InterruptedException closing) {
                             Thread.currentThread().interrupt();
+                            System.out.println("DIAG late interrupted");
                         }
+                        System.out.println("DIAG late ends at " + System.nanoTime() / 1_000_000);
                     }
                 }).toList(), (a, b) -> true,
                 tuning, hook);
