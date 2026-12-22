@@ -48,7 +48,10 @@ import org.rocksdb.RocksDBException;
 final class ValueCompactor {
     /** {@code max_compaction_bytes} of the values. RocksDB's default is 25 tables, 1.6 GiB. */
     static final long REACH_BYTES = 128L << 20;
-    /** On top of a pass: a WAL block that a flush preallocates and the preallocated end of a table, 70.4 MiB each. */
+    /**
+     * On top of a pass: a WAL block that a flush preallocates and the preallocated end of a table, 70.4 MiB each. A table
+     * above the last level can be twice the target size, so a pass that may cause another compaction there adds half.
+     */
     static final long MARGIN_BYTES = 144L << 20;
     private static final byte[] VALUES = "values".getBytes(StandardCharsets.US_ASCII);
     private static final Duration BACKOFF = Duration.ofSeconds(30);
@@ -149,7 +152,8 @@ final class ValueCompactor {
                 step.other = !table;
                 step.overrun = bytes > step.planned;
             } catch (IOException | RuntimeException unknown) {
-                // Without its size the pass is not known to fit. An I/O error of the files surfaces in the compaction.
+                // Without its size the pass is not known to fit. The step reports the failure.
+                step.failure = unknown;
                 step.overrun = true;
             }
             if (step.overrun) {
@@ -184,6 +188,8 @@ final class ValueCompactor {
         private volatile boolean other;
         /** Its pass would have read more than planned. */
         private volatile boolean overrun;
+        /** The input of its pass could not be read. */
+        private volatile Exception failure;
         /** Its pass is installed. */
         private volatile boolean passed;
         private volatile boolean canceled;
@@ -244,11 +250,13 @@ final class ValueCompactor {
             if (tables.stream().anyMatch(Table::busy)) {
                 return new Result(Outcome.BUSY, 0);
             }
-            var steps = steps(tables, Math.toIntExact(db.getLongProperty(values, "rocksdb.base-level")), last,
-                    limits.reach()).stream().filter(candidate -> !done.contains(candidate.table().attempt())
-                            && !deferred.contains(candidate.table().attempt())).toList();
+            var all = steps(tables, Math.toIntExact(db.getLongProperty(values, "rocksdb.base-level")), last,
+                    limits).stream().filter(candidate -> !done.contains(candidate.table().attempt())).toList();
+            var steps = all.stream().filter(candidate -> !deferred.contains(candidate.table().attempt())).toList();
             if (steps.isEmpty()) {
-                return new Result(Outcome.NOTHING_LEFT, 0);
+                // Deferred tables get another try at the next request.
+                deferred.clear();
+                return new Result(all.isEmpty() ? Outcome.NOTHING_LEFT : Outcome.BUSY, 0);
             }
             // A flush of the memtable, and what is applied until the step starts is within the margin.
             long fixed = Math.addExact(limits.margin(), db.getLongProperty(values, "rocksdb.cur-size-all-mem-tables"));
@@ -264,11 +272,25 @@ final class ValueCompactor {
             passes.watch(current);
             hook.beforeStep(step);
             db.compactRange(values, step.key(), step.key(), current.options);
+            if (current.failure != null) {
+                throw unreadable(current.failure);
+            }
+            if (!current.passed) {
+                // RocksDB found nothing to compact at the key: the tables changed after the plan.
+                deferred.add(step.table().attempt());
+                return new Result(Outcome.BUSY, 0);
+            }
             return completed(step, current, needed);
         } catch (RocksDBException failure) {
+            if (current.failure != null) {
+                throw unreadable(current.failure);
+            }
             if (step != null && !isStorageFailure(failure)) {
                 if (current.passed) {
                     return completed(step, current, needed);
+                }
+                if (current.canceled || current.overrun) {
+                    deleteLeftovers();
                 }
                 if (current.canceled) {
                     return canceled(needed);
@@ -303,6 +325,24 @@ final class ValueCompactor {
         notBefore = clock.getAsLong() + (BACKOFF.toNanos() << Math.min(cancels, MAX_BACKOFF_DOUBLINGS));
         cancels++;
         return new Result(Outcome.CANCELED, needed);
+    }
+
+    /**
+     * Removes the tables that a canceled pass had finished. RocksDB leaves them until it next scans its directory, which
+     * after a failed compaction it does at once, but not after a canceled one. Turning file deletions off and on again
+     * makes it scan. The calls nest, so a capture that holds deletions off meanwhile only delays the scan to its end.
+     */
+    private void deleteLeftovers() throws IOException {
+        try {
+            db.disableFileDeletions();
+            db.enableFileDeletions();
+        } catch (RocksDBException failure) {
+            throw new IOException("Removing the files of a canceled compaction failed", failure);
+        }
+    }
+
+    private static IOException unreadable(Exception failure) {
+        return new IOException("Reading the sizes of a compaction's tables failed", failure);
     }
 
     private static boolean isStorageFailure(RocksDBException failure) {
@@ -346,9 +386,9 @@ final class ValueCompactor {
      * of, first those of tables with deletions, then by the space they may free per byte written.
      *
      * @param base the level that RocksDB compacts level 0 into
-     * @param reach {@code max_compaction_bytes}
      */
-    static List<Step> steps(List<Table> tables, int base, int last, long reach) {
+    static List<Step> steps(List<Table> tables, int base, int last, Limits limits) {
+        long reach = limits.reach();
         var levels = new HashMap<Integer, List<Table>>();
         for (var table : tables) {
             levels.computeIfAbsent(table.level(), level -> new ArrayList<>()).add(table);
@@ -373,7 +413,7 @@ final class ValueCompactor {
             int output = table.level() == 0 ? base : table.level() + 1;
             long bytes = pass(key, levels, table.level(), output, reach);
             // What the output level gains can raise its score so far that RocksDB compacts one of its tables.
-            long follow = output < last ? 2 * reach : 0;
+            long follow = output < last ? 2 * reach + limits.margin() / 2 : 0;
             steps.add(new Step(table, key, covered, bytes, follow, freed / Math.max(1, bytes)));
         }
         steps.sort(Comparator.comparing(Step::covered).thenComparing(step -> step.table().deletions() == 0)

@@ -25,6 +25,8 @@ The first version of this ADR counted only EIO, recognized by the C library's te
 ## Decision
 
 1. **Rule.** An I/O error of a local storage operation fails stop, unless an exception in decision 3 applies. The node fences, prints `HisarDB fail stop: <reason>`, and exits with status 70 (`FailStop`). It never retries the operation and never serves again from that process. The orchestrator restarts it through the verified path of ADR 0006.
+
+   *Amendment (M1-27, December 22, 2026).* The process ends through the C library's `_exit`, not through `Runtime.halt`, whose exit handlers wait for a running RocksDB compaction and can hang ([measurements](../research/2026-12-22-bounded-compaction.md#ending-the-process)). This needs `--enable-native-access` as RocksDB's JNI library does. Any other way of ending the JVM must close the store first.
 2. **Classification without text.** `StorageErrors.classify` gives every failure one kind.
 
    It looks at each cause chain:

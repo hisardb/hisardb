@@ -376,6 +376,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
             installAttempt = true;
             installUnanswered = true;
         }
+        // The install checks the free space, which a step must not take meanwhile. No further step starts.
+        store.cancelCompaction();
         awaitNoPublication(false);
     }
 

@@ -59,17 +59,23 @@ class ValueCompactorTest {
         private final ValueCompactor compactor;
         private final ValueCompactor.Passes passes;
         private final AtomicLong clock = new AtomicLong();
+        /** Unlimited until a test slows compactions down. */
+        private final org.rocksdb.RateLimiter limiter = new org.rocksdb.RateLimiter(1L << 40);
         private final WriteOptions writes = new WriteOptions();
         private final TreeMap<String, byte[]> model = new TreeMap<>();
         private final Random random;
         private int images;
 
         Store(Path root, long seed) throws RocksDBException {
+            this(root, seed, root.resolve("live"));
+        }
+
+        Store(Path root, long seed, Path tables) throws RocksDBException {
             this.root = root;
             random = new Random(seed);
-            passes = new ValueCompactor.Passes(root.resolve("live"));
+            passes = new ValueCompactor.Passes(tables);
             try (var options = new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)
-                    .setListeners(List.of(passes));
+                    .setListeners(List.of(passes)).setRateLimiter(limiter);
                     var family = RocksPointStore.valuesOptions().setTargetFileSizeBase(TABLE)
                             .setMaxCompactionBytes(REACH).setWriteBufferSize(TABLE).setMaxBytesForLevelBase(4 * TABLE)) {
                 db = RocksDB.open(options, root.resolve("live").toString(),
@@ -152,6 +158,7 @@ class ValueCompactorTest {
             writes.close();
             db.close();
             passes.close();
+            limiter.close();
         }
 
         long memtable() throws RocksDBException {
@@ -453,6 +460,51 @@ class ValueCompactorTest {
         }
     }
 
+    /**
+     * A pass that is canceled while it writes, as below the reserve or by a close, gives back the tables that it had
+     * already finished. RocksDB alone would keep them until something else makes it scan its directory.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aStepCanceledWhileItWritesLeavesNothingBehind(boolean close) throws Exception {
+        try (var store = deletedStore()) {
+            store.automatic(false);
+            store.settle();
+            long before = PointStoreInspection.tableBytes(directory);
+            store.limiter.setBytesPerSecond(2 * KIB * KIB);
+            var step = new FutureTask<>(() -> store.compactor.step(Long.MAX_VALUE, planned -> {}));
+            Thread.ofPlatform().daemon().start(step);
+            while (PointStoreInspection.tableBytes(directory) < before + TABLE + 64 * KIB) {
+                assertTrue(!step.isDone(), "the step still writes");
+                TimeUnit.MILLISECONDS.sleep(1);
+            }
+            if (close) {
+                store.compactor.close();
+            } else {
+                store.compactor.cancel();
+            }
+            assertEquals(Outcome.CANCELED, step.get(30, TimeUnit.SECONDS).outcome());
+            assertEquals(before, PointStoreInspection.tableBytes(directory), "the finished tables are gone");
+            store.verify();
+            if (!close) {
+                store.limiter.setBytesPerSecond(1L << 40);
+                store.clock.addAndGet(TimeUnit.SECONDS.toNanos(30));
+                assertEquals(Outcome.COMPACTED, store.compactor.step(Long.MAX_VALUE, planned -> {}).outcome());
+                store.verify();
+            }
+        }
+    }
+
+    /** If the size of a pass cannot be read, it does not run, and the failure reaches the voter. */
+    @Test
+    void aStepWhoseTablesCannotBeReadFails() throws Exception {
+        try (var store = deletedStore(new Store(directory, 1, directory.resolve("elsewhere")))) {
+            var failure = assertThrows(IOException.class, () -> store.compactor.step(Long.MAX_VALUE, step -> {}));
+            assertEquals(StorageErrors.Kind.IO_ERROR, StorageErrors.classify(failure));
+            store.verify();
+        }
+    }
+
     @Test
     void aFailedStepIsAnErrorEvenIfItWasCanceled() throws Exception {
         try (var store = deletedStore()) {
@@ -472,22 +524,22 @@ class ValueCompactorTest {
         var next = table("next", 6, 64, "n", "z", 1000, 0);
         var top = table("top", 4, 10, "b", "c", 100, 0);
         // Level 5 is empty, so the table only moves there. RocksDB may then compact something on level 5.
-        var step = ValueCompactor.steps(List.of(bottom, next, top), 4, 6, 16).getFirst();
+        var step = ValueCompactor.steps(List.of(bottom, next, top), 4, 6, new ValueCompactor.Limits(16, 0)).getFirst();
         assertEquals(10, step.bytes());
         assertEquals(32, step.follow());
         // From level 5 the pass reaches one table of the last level, after which nothing follows.
         var low = table("low", 5, 10, "b", "c", 100, 0);
-        step = ValueCompactor.steps(List.of(bottom, next, low), 5, 6, 16).getFirst();
+        step = ValueCompactor.steps(List.of(bottom, next, low), 5, 6, new ValueCompactor.Limits(16, 0)).getFirst();
         assertEquals(74, step.bytes());
         assertEquals(0, step.follow());
         // With a larger bound RocksDB may add neighbors, but no more than there are.
-        assertEquals(100, ValueCompactor.steps(List.of(bottom, next, low), 5, 6, 50).getFirst().bytes());
-        assertEquals(138, ValueCompactor.steps(List.of(bottom, next, low), 5, 6, 500).getFirst().bytes());
+        assertEquals(100, ValueCompactor.steps(List.of(bottom, next, low), 5, 6, new ValueCompactor.Limits(50, 0)).getFirst().bytes());
+        assertEquals(138, ValueCompactor.steps(List.of(bottom, next, low), 5, 6, new ValueCompactor.Limits(500, 0)).getFirst().bytes());
         // Level 0 tables that overlap, also through one another, go together with all they span on the base level.
         var zero = table("zero", 0, 3, "b", "e", 10, 0);
         var chained = table("chained", 0, 4, "d", "p", 10, 0);
         var apart = table("apart", 0, 5, "x", "y", 10, 0);
-        assertEquals(3 + 4 + 64 + 64, ValueCompactor.steps(List.of(bottom, next, zero, chained, apart), 6, 6, 16)
+        assertEquals(3 + 4 + 64 + 64, ValueCompactor.steps(List.of(bottom, next, zero, chained, apart), 6, 6, new ValueCompactor.Limits(16, 0))
                 .stream().filter(each -> each.table() == zero).findFirst().orElseThrow().bytes());
     }
 
@@ -501,13 +553,13 @@ class ValueCompactorTest {
         var covered = table("covered", 5, 1, "q", "r", 100, 100);
         var above = table("above", 4, 1, "pz", "s", 1, 0);
         var fresh = table("fresh", 5, 32, "zz", "zzz", 500, 0);
-        var steps = ValueCompactor.steps(List.of(bottom, other, overwrites, deletions, covered, above, fresh), 4, 6, 16);
+        var steps = ValueCompactor.steps(List.of(bottom, other, overwrites, deletions, covered, above, fresh), 4, 6, new ValueCompactor.Limits(16, 0));
         assertEquals(List.of("deletions", "overwrites", "above", "covered"),
                 steps.stream().map(step -> step.table().name()).toList());
         assertEquals(List.of(false, false, false, true), steps.stream().map(ValueCompactor.Step::covered).toList());
         // A table that is covered at one end only starts at the other.
         var half = table("half", 4, 1, "pz", "q", 1, 0);
-        var step = ValueCompactor.steps(List.of(other, covered, half), 4, 6, 16).stream()
+        var step = ValueCompactor.steps(List.of(other, covered, half), 4, 6, new ValueCompactor.Limits(16, 0)).stream()
                 .filter(each -> each.table() == covered).findFirst().orElseThrow();
         assertEquals("r", new String(step.key(), StandardCharsets.US_ASCII));
         assertEquals(false, step.covered());
@@ -547,7 +599,10 @@ class ValueCompactorTest {
     }
 
     private Store deletedStore() throws Exception {
-        var store = new Store(directory, 1);
+        return deletedStore(new Store(directory, 1));
+    }
+
+    private static Store deletedStore(Store store) throws Exception {
         for (int key = 0; key < 256; key++) {
             store.put(key, 64 * KIB);
         }

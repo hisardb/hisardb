@@ -1,6 +1,6 @@
 --- a/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageMetadataFileImpl.java
 +++ b/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageMetadataFileImpl.java
-@@ -15,6 +15,14 @@
+@@ -15,6 +15,15 @@
   *  See the License for the specific language governing permissions and
   *  limitations under the License.
   */
@@ -8,14 +8,15 @@
 + * Modified by the HisarDB project from Apache Ratis 3.2.1
 + * (ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageMetadataFileImpl.java at tag ratis-3.2.1):
 + * atomicWrite syncs the directory after the rename, so the term and vote are durable before Ratis acts on them, and a
-+ * failed write of the term and vote stops the process. persist is serialized. A slow write is logged (M1-24).
++ * failed write of the term and vote stops the process, without C exit handlers (M1-27). persist is serialized. A slow
++ * write is logged (M1-24).
 + * Upstream report: RATIS-2890. The complete change is
 + * ratis-patch/RaftStorageMetadataFileImpl.patch; see ratis-patch/README.md.
 + */
  package org.apache.ratis.server.storage;
  
  import org.apache.ratis.protocol.RaftPeerId;
-@@ -33,6 +41,7 @@
+@@ -33,6 +42,7 @@
  import java.util.Objects;
  import java.util.Optional;
  import java.util.Properties;
@@ -23,7 +24,7 @@
  import java.util.concurrent.atomic.AtomicReference;
  
  /**
-@@ -42,6 +51,10 @@
+@@ -42,11 +52,16 @@
  class RaftStorageMetadataFileImpl implements RaftStorageMetadataFile {
    private static final String TERM_KEY = "term";
    private static final String VOTED_FOR_KEY = "votedFor";
@@ -34,7 +35,13 @@
  
    private final File file;
    private final AtomicReference<RaftStorageMetadata> metadata = new AtomicReference<>();
-@@ -55,10 +68,26 @@
+ 
+   RaftStorageMetadataFileImpl(File file) {
++    io.github.hisardb.ratis.ProcessExit.prepare(); // HisarDB patch (M1-27)
+     this.file = file;
+   }
+ 
+@@ -55,10 +70,27 @@
      return ConcurrentUtils.updateAndGet(metadata, value -> value != null? value: load(file));
    }
  
@@ -58,13 +65,14 @@
 +      System.err.println("HisarDB fail stop: the Raft term and vote could not be persisted to " + file);
 +      e.printStackTrace(System.err);
 +      System.err.flush();
-+      Runtime.getRuntime().halt(70);
++      // HisarDB patch (M1-27): not halt, which waits for RocksDB's threads and can hang.
++      io.github.hisardb.ratis.ProcessExit.now(70);
 +      throw e;
 +    }
    }
  
    @Override
-@@ -77,13 +106,34 @@
+@@ -77,13 +109,34 @@
      properties.setProperty(TERM_KEY, Long.toString(metadata.getTerm()));
      properties.setProperty(VOTED_FOR_KEY, metadata.getVotedFor().toString());
  

@@ -557,8 +557,8 @@ final class RatisPointNode implements AutoCloseable {
     /**
      * Below Normal, starts a round of compaction steps if the published image has no space to give back (ADR 0009
      * decision F). It runs on a thread of its own, because it can take seconds while the report thread watches the
-     * replay debt. Each request starts at most one round, and the image is replaced after it, so rounds follow the
-     * checkpoint spacing.
+     * replay debt. The image is replaced after a round, and then the next round starts, until one finds no step to run
+     * or the voter is Normal. Then only the sampler's next request looks again.
      */
     private void startCompactionStep(StorageSpace space) {
         if (compacting.get() || !stateMachine.compactionAllowed() || !compacting.compareAndSet(false, true)) {
@@ -574,6 +574,8 @@ final class RatisPointNode implements AutoCloseable {
                     // The image still holds the tables the step replaced.
                     requestCheckpointQuietly();
                     recaptureRequested.set(true);
+                    // Handled after the replacement above, once its publication has ended.
+                    compactionRequested.set(true);
                     java.util.concurrent.locks.LockSupport.unpark(reporter);
                 }
             }
@@ -1386,7 +1388,10 @@ final class RatisPointNode implements AutoCloseable {
     private static FailStop failStop(RaftProperties properties) {
         String value = properties.get(FAIL_STOP_KEY, "exit");
         return switch (value) {
-            case "exit" -> FailStop.EXIT;
+            case "exit" -> {
+                io.github.hisardb.ratis.ProcessExit.prepare();
+                yield FailStop.EXIT;
+            }
             case "fence" -> FailStop.FENCE;
             default -> throw new IllegalArgumentException("Unknown fail-stop action " + value);
         };

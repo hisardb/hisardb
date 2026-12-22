@@ -106,7 +106,7 @@ A full disk:
 
 *Amendment (M1-24, December 22, 2026).* An idle voter below Normal stayed there for good when a compaction finished after its last checkpoint: the image kept the replaced tables, and nothing new was applied that could start another checkpoint. [ADR 0009 decision E](0009-checkpoint-off-the-apply-path.md#e-replacing-an-image-at-its-own-position) replaces such an image at its own position. "The node returns to service by itself when space returns" then still depended on RocksDB compacting the deleted values, which its default triggers do not always do.
 
-*Amendment (M1-27, December 22, 2026).* Below Normal the voter compacts deleted and overwritten values itself, in steps that fit above `R` ([ADR 0009 decision F](0009-checkpoint-off-the-apply-path.md#f-compacting-deleted-and-overwritten-values-below-normal)). With the default sizes a step of a lower level needs about 400 to 656 MiB and one of level 0 up to about 850 MiB, so `H` should not be set much below its default of 1 GiB.
+*Amendment (M1-27, December 22, 2026).* Below Normal the voter compacts deleted and overwritten values itself, in steps that fit above `R` ([ADR 0009 decision F](0009-checkpoint-off-the-apply-path.md#f-compacting-deleted-and-overwritten-values-below-normal)). With the default sizes a step of a lower level needs about 400 to 730 MiB and one of level 0 up to about 920 MiB, so `H` should not be set much below its default of 1 GiB.
 
 ## Acceptance tests
 

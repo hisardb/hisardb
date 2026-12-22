@@ -1,5 +1,7 @@
 package io.github.hisardb.point;
 
+import io.github.hisardb.ratis.ProcessExit;
+
 /**
  * What the node does once it must stop: a follower install became ambiguous after its base was published (ADR 0003),
  * its persistent Raft log failed, a RocksDB failure met committed application (ADR 0006), the local storage reported an
@@ -16,7 +18,8 @@ interface FailStop {
 
     /**
      * Ends the process at once, like the SIGKILL the crash tests use: no shutdown hook runs, so nothing closes the
-     * division or the store in a state that the restart could not validate. The orchestrator restarts the process.
+     * division or the store in a state that the restart could not validate. No C exit handler runs either, because
+     * RocksDB's would wait for a running compaction. The orchestrator restarts the process.
      */
     FailStop EXIT = (reason, cause) -> {
         System.err.println("HisarDB fail stop: " + reason);
@@ -24,7 +27,7 @@ interface FailStop {
             cause.printStackTrace(System.err);
         }
         System.err.flush();
-        Runtime.getRuntime().halt(EXIT_STATUS);
+        ProcessExit.now(EXIT_STATUS);
     };
 
     /** Leaves the node fenced in a running process, for tests that run voters in one JVM. */

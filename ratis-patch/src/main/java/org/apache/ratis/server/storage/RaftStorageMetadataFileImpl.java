@@ -19,7 +19,8 @@
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageMetadataFileImpl.java at tag ratis-3.2.1):
  * atomicWrite syncs the directory after the rename, so the term and vote are durable before Ratis acts on them, and a
- * failed write of the term and vote stops the process. persist is serialized. A slow write is logged (M1-24).
+ * failed write of the term and vote stops the process, without C exit handlers (M1-27). persist is serialized. A slow
+ * write is logged (M1-24).
  * Upstream report: RATIS-2890. The complete change is
  * ratis-patch/RaftStorageMetadataFileImpl.patch; see ratis-patch/README.md.
  */
@@ -60,6 +61,7 @@ class RaftStorageMetadataFileImpl implements RaftStorageMetadataFile {
   private final AtomicReference<RaftStorageMetadata> metadata = new AtomicReference<>();
 
   RaftStorageMetadataFileImpl(File file) {
+    io.github.hisardb.ratis.ProcessExit.prepare(); // HisarDB patch (M1-27)
     this.file = file;
   }
 
@@ -85,7 +87,8 @@ class RaftStorageMetadataFileImpl implements RaftStorageMetadataFile {
       System.err.println("HisarDB fail stop: the Raft term and vote could not be persisted to " + file);
       e.printStackTrace(System.err);
       System.err.flush();
-      Runtime.getRuntime().halt(70);
+      // HisarDB patch (M1-27): not halt, which waits for RocksDB's threads and can hang.
+      io.github.hisardb.ratis.ProcessExit.now(70);
       throw e;
     }
   }
