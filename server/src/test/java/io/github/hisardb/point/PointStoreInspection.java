@@ -88,6 +88,25 @@ final class PointStoreInspection {
         }
     }
 
+    /**
+     * Gives the values {@code tables} tables at level 0 and keeps RocksDB from compacting or flushing until the returned
+     * handle is closed. The tables hold a key below every key the tests use.
+     */
+    static AutoCloseable holdLevel0Tables(RocksPointStore store, int tables) throws Exception {
+        var db = (RocksDB) field(store, "db");
+        var values = (ColumnFamilyHandle) ((List<?>) field(store, "families")).get(1);
+        db.setOptions(values, org.rocksdb.MutableColumnFamilyOptions.builder().setDisableAutoCompactions(true).build());
+        try (var flush = new org.rocksdb.FlushOptions().setWaitForFlush(true).setAllowWriteStall(true)) {
+            while (Integer.parseInt(db.getProperty(values, "rocksdb.num-files-at-level0")) < tables) {
+                db.put(values, new byte[] {0}, new byte[] {1});
+                db.flush(flush, values);
+            }
+        }
+        db.pauseBackgroundWork();
+        db.setOptions(values, org.rocksdb.MutableColumnFamilyOptions.builder().setDisableAutoCompactions(false).build());
+        return db::continueBackgroundWork;
+    }
+
     /** The directory of a running voter's live generation. */
     static Path liveStore(RatisPointNode node) throws Exception {
         return ((RocksPointStore) field(field(node, "stateMachine"), "store")).directory();

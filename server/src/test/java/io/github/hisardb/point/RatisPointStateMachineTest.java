@@ -832,6 +832,50 @@ final class RatisPointStateMachineTest {
     }
 
     /**
+     * ADR 0009 decision A7 (M1-40): a capture that would wait for a compaction, with the store held meanwhile, is put
+     * off. Entries are applied and read on, and the capture follows once the compaction is done.
+     */
+    @Test
+    @org.junit.jupiter.api.Timeout(60)
+    void aCaptureThatWouldWaitForACompactionIsPutOff() throws Exception {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION);
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            genesis(machine);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            machine.useCheckpointTrigger(1);
+            assertFalse(store.captureWouldWait());
+            var forced = new java.util.concurrent.CompletableFuture<Void>();
+            try (var held = PointStoreInspection.holdLevel0Tables(store, 18)) {
+                assertTrue(store.captureWouldWait(), "the next table would slow writes down");
+                assertTrue(machine.requestCheckpoint());
+                // Without the check, this call does not return while the compaction is held.
+                assertEquals(-1, machine.takeSnapshot());
+                assertFalse(machine.publicationPending());
+                assertEquals(1, machine.deferredCaptures());
+
+                assertThrows(RatisPointNode.UnavailableException.class, () -> machine.checkpointCovering(1,
+                        System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(200), false));
+                Thread.ofVirtual().start(() -> {
+                    try {
+                        machine.checkpointCovering(1, Long.MAX_VALUE, false);
+                        forced.complete(null);
+                    } catch (Throwable failure) {
+                        forced.completeExceptionally(failure);
+                    }
+                });
+                var put = PointCommandCodec.encode(new PointCommand.Put(ByteString.copyFromUtf8("k"),
+                        ByteString.copyFromUtf8("v"), INCARNATION, mutationId(100, 1), 100));
+                machine.applyTransaction(transaction(machine, 1, 2, put)).join();
+                assertFalse(forced.isDone(), "it waits, but without the locks");
+            }
+            forced.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(2, checkpoints.current().orElseThrow().index());
+        }
+    }
+
+    /**
      * ADR 0009 decision F: a try of an install waits for a running compaction step without canceling it, and keeps
      * further ones off. A voter whose install waits for free space could otherwise never compact.
      */

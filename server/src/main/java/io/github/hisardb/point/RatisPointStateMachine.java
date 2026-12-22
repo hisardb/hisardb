@@ -239,6 +239,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         while (true) {
             Publication publication;
             boolean mine = false;
+            boolean later = false;
             synchronized (snapshotLock) {
                 takeOutcomeLocked();
                 if (checkpoints == null) {
@@ -257,15 +258,35 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 }
                 publication = pending;
                 if (publication == null) {
-                    publication = startLocked(true, false);
-                    mine = true;
+                    later = store.captureWouldWait();
+                    if (!later) {
+                        publication = startLocked(true, false);
+                        mine = true;
+                    }
                 }
+            }
+            if (later) {
+                awaitCompaction(deadlineNanos);
+                continue;
             }
             var outcome = await(publication, deadlineNanos);
             if (mine && outcome.failure() != null) {
                 throw outcome.failure() instanceof IOException io ? io
                         : new IOException("The checkpoint publication failed", outcome.failure());
             }
+        }
+    }
+
+    /** Waits a little, without a lock, for the compaction that a capture would otherwise wait for under them. */
+    private static void awaitCompaction(long deadlineNanos) throws IOException {
+        if (deadlineNanos != Long.MAX_VALUE && deadlineNanos - System.nanoTime() <= 0) {
+            throw new RatisPointNode.UnavailableException("The store is still compacting, so no checkpoint was captured");
+        }
+        try {
+            java.util.concurrent.TimeUnit.MILLISECONDS.sleep(20);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while waiting for a compaction before a checkpoint", interrupted);
         }
     }
 
@@ -500,7 +521,25 @@ final class RatisPointStateMachine extends BaseStateMachine {
         if (backoff != null && !backoff.ready()) {
             return false;
         }
-        return requested.getAndSet(false) || applied - baseIndex >= triggerEntries;
+        if (!requested.get() && applied - baseIndex < triggerEntries) {
+            return false;
+        }
+        if (store.captureWouldWait()) {
+            // Entries are applied on, and the request stays. If the replay debt reaches its limit first, the leader
+            // refuses writes, which also ends what the compaction has to catch up with.
+            deferredCaptures.incrementAndGet();
+            return false;
+        }
+        requested.set(false);
+        return true;
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong deferredCaptures =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    /** How often a due capture was put off because it would have waited for a compaction (ADR 0009 decision A7). */
+    long deferredCaptures() {
+        return deferredCaptures.get();
     }
 
     /**
@@ -548,7 +587,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 takeOutcomeLocked();
                 // A reload meanwhile retires the directory that was compared.
                 if (!recaptureAllowedLocked() || !published.getTermIndex().equals(position)
-                        || !store.generation().equals(generation)) {
+                        || !store.generation().equals(generation) || store.captureWouldWait()) {
                     return false;
                 }
                 LOG.log(System.Logger.Level.INFO, "Replacing the checkpoint image at " + position

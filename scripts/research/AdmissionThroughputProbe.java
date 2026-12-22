@@ -254,7 +254,7 @@ public final class AdmissionThroughputProbe {
                     + " accepted=%d"
                     + " MiBps=%.1f rejected=%d timeouts=%d errors=%d p50Ms=%.0f p99Ms=%.0f p999Ms=%.0f maxMs=%.0f"
                     + " meanDebtMiB=%.0f maxDebtMiB=%.0f bases=%d failedPublications=%d gets=%d getRejected=%d"
-                    + " getTimeouts=%d getP99Ms=%.0f getMaxMs=%.0f stallMs=%s leads=%s noise=%d slowestNoiseSyncMs=%d%n",
+                    + " getTimeouts=%d getP99Ms=%.0f getMaxMs=%.0f stallMs=%s leads=%s noise=%d slowestNoiseSyncMs=%d deferredCaptures=%d%n",
                     sizeMib, mode, repeat, mark / (double) MIB, limit / (double) MIB, runSeconds, writers, accepted.get(),
                     accepted.get() * (VALUE_BYTES / (double) MIB) / runSeconds, rejected.get(), timeouts.get(),
                     errors.size(), percentile(sorted, 0.5), percentile(sorted, 0.99), percentile(sorted, 0.999),
@@ -262,7 +262,7 @@ public final class AdmissionThroughputProbe {
                     maxDebt / (double) MIB, bases, node.failedPublications(), gets.get(), getRejected.get(),
                     getTimeouts.get(), percentile(getSorted, 0.99), percentile(getSorted, 1.0),
                     node.longestStalls(), node.isLeader(), noiseThreads,
-                    noise.slowestMillis());
+                    noise.slowestMillis(), node.machine().deferredCaptures());
             noise.close();
             stalls.interrupt();
             errors.stream().distinct().limit(5).forEach(error -> System.out.println("ERROR " + error));

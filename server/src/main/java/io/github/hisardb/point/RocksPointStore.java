@@ -661,6 +661,43 @@ final class RocksPointStore implements AutoCloseable {
     }
 
     /**
+     * Whether a capture now would wait for a compaction. Before it links the tables, RocksDB flushes the memtables, and
+     * it holds that flush back until one more level 0 table would not slow writes down
+     * ({@code DBImpl::WaitUntilFlushWouldNotStallWrites}; RocksJava has no option for a checkpoint without that wait).
+     * The capture holds this monitor meanwhile, so nothing is applied or read for as long as the compaction takes: 202 s
+     * were measured with a store of 4 GiB on a busy disk (M1-40).
+     */
+    synchronized boolean captureWouldWait() throws IOException {
+        ensureHealthy();
+        try {
+            for (var family : families) {
+                // Every memtable becomes a table at level 0 first, the active one included.
+                long tables = Long.parseLong(db.getProperty(family, "rocksdb.num-files-at-level0"))
+                        + db.getLongProperty(family, "rocksdb.num-immutable-mem-table") + 1;
+                if (tables + 1 >= SLOWDOWN_TABLES
+                        || db.getLongProperty(family, "rocksdb.estimate-pending-compaction-bytes") >= SLOWDOWN_BYTES) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (RocksDBException e) {
+            throw new IOException("Could not read the state of the point store's tables", e);
+        }
+    }
+
+    /** Where RocksDB starts to slow writes down: its level 0 tables and the bytes that wait for a compaction. */
+    private static final int SLOWDOWN_TABLES;
+    private static final long SLOWDOWN_BYTES;
+
+    static {
+        RocksDB.loadLibrary();
+        try (var options = valuesOptions()) {
+            SLOWDOWN_TABLES = options.level0SlowdownWritesTrigger();
+            SLOWDOWN_BYTES = options.softPendingCompactionBytesLimit();
+        }
+    }
+
+    /**
      * Syncs the WAL files of this generation (ADR 0010 decision 2). Any failure, whatever its status (out of space
      * included), fences the store with a {@link StorageFailure}: every later write and sync is refused, and the caller
      * fails stop (ADR 0007), because the page cache can no longer be trusted.
