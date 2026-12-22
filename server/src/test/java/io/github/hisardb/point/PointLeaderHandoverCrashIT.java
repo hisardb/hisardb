@@ -76,8 +76,8 @@ class PointLeaderHandoverCrashIT {
                     } else if (kill == Kill.NEW) {
                         cluster.kill(awaitOtherLeader(cluster, old));
                     }
-                    // Only the old leader may lead after the new one was killed, and it is still held at its bound:
-                    // the third voter has to win.
+                    // After the new leader was killed, the third voter wins, or the old one, which may admit a few
+                    // more or hand over once more.
                     cluster.put(request, LIMIT);
                     // An estimate between two samples counts too much, so the old leader may admit a few more.
                     while (kill == Kill.NONE && cluster.lastLeader() == old) {
@@ -105,8 +105,9 @@ class PointLeaderHandoverCrashIT {
                     cluster.recover(slot);
                 }
             }
+            // Other keys, so that they do not hide a lost write from before.
             for (int i = 0; i < 50; i++) {
-                cluster.put(cluster.nextPut("key-" + i, VALUE_BYTES), LIMIT);
+                cluster.put(cluster.nextPut("closing-" + i, VALUE_BYTES), LIMIT);
             }
             cluster.awaitCaughtUp(LIMIT);
             cluster.stopAndCompare();

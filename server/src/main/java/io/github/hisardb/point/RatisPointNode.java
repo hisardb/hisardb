@@ -357,7 +357,7 @@ final class RatisPointNode implements AutoCloseable {
                     node.handover = new LeaderHandover(localId.toString(), group.getPeers().size(),
                             node.new HandoverNode(group, localId, LocalCheckpoints.identity(group, incarnation)),
                             handoverAfter(raftProperties), debtLimits.markBytes(),
-                            Duration.ofMillis(ELECTION_TIMEOUT_MIN.toLong(TimeUnit.MILLISECONDS)), System::nanoTime);
+                            Duration.ofMillis(ELECTION_TIMEOUT_MAX.toLong(TimeUnit.MILLISECONDS)), System::nanoTime);
                 }
             }
             machine.useReportRequest(() -> java.util.concurrent.locks.LockSupport.unpark(node.reporter));
@@ -908,7 +908,6 @@ final class RatisPointNode implements AutoCloseable {
     /** The handover of a leadership held at the debt bound (ADR 0009, M1-15), or null when it is off. */
     private volatile LeaderHandover handover;
     private volatile SyncProbe syncProbe;
-    private volatile java.util.function.LongUnaryOperator syncSeam = measured -> measured;
 
     Optional<LeaderHandover> handover() {
         return Optional.ofNullable(handover);
@@ -916,21 +915,19 @@ final class RatisPointNode implements AutoCloseable {
 
     /** Test seam: replaces what the sync probe of this voter measured. */
     void onSyncProbe(java.util.function.LongUnaryOperator seam) {
-        this.syncSeam = seam;
-    }
-
-    private long probeSync() throws IOException {
-        return syncSeam.applyAsLong(syncProbe.longestNanos());
+        syncProbe.onMeasured(seam);
     }
 
     /** How long a voter waits to apply what the asking leader had committed. */
     private static final long STATUS_APPLY_WAIT_NANOS = TimeUnit.SECONDS.toNanos(1);
-    /** Longer than that wait and three slow syncs. */
+    /** A voter whose few small writes take longer than this in total counts as too slow to vote. */
+    private static final Duration SYNC_PROBE_LIMIT = Duration.ofMillis(1_500);
+    /** Longer than the two together. */
     private static final Duration STATUS_DEADLINE = Duration.ofSeconds(3);
 
     private io.github.hisardb.v1.VoterStatusResponse voterStatus(long committed)
             throws IOException, InterruptedException {
-        long sync = probeSync();
+        long sync = syncProbe.longestNanos(SYNC_PROBE_LIMIT);
         long until = System.nanoTime() + STATUS_APPLY_WAIT_NANOS;
         long applied = stateMachine.getLastAppliedTermIndex().getIndex();
         while (applied < committed && System.nanoTime() - until < 0) {
@@ -975,14 +972,18 @@ final class RatisPointNode implements AutoCloseable {
         }
 
         @Override
-        public long syncNanos() throws IOException {
+        public long syncNanos() throws IOException, InterruptedException {
             try {
-                return probeSync();
+                return syncProbe.longestNanos(SYNC_PROBE_LIMIT);
             } catch (IOException failure) {
                 if (StorageErrors.isIoError(failure)) {
                     stateMachine.failStopLater(RatisPointStateMachine.SYNC_PROBE_FAILED, failure);
+                    throw failure;
                 }
-                throw failure;
+                // A full volume, for example. This leader's vote is then not counted on; the others may still suffice.
+                System.getLogger(RatisPointNode.class.getName()).log(System.Logger.Level.WARNING,
+                        server.getId() + ": could not measure a sync", failure);
+                return SyncProbe.TOO_SLOW;
             }
         }
 
@@ -1289,18 +1290,17 @@ final class RatisPointNode implements AutoCloseable {
                 }
                 throw notSubmitted;
             }
-            boolean held = reserved;
-            return submitted
-                    .handle((reply, failure) -> {
-                        if (held && notProposed(reply, failure)) {
-                            // Ratis refused it before appending, through the future: nothing entered the log.
-                            debt.release(encoded.size());
-                        }
-                        if (held) {
-                            debt.settle();
-                        }
-                        return complete(reply, failure, command);
-                    })
+            // Kept apart from the future with the time limit below: once that one has timed out, its function never
+            // runs, and an admission that is never settled would keep the log from ever counting as at rest.
+            var settled = !reserved ? submitted : submitted.whenComplete((reply, failure) -> {
+                if (notProposed(reply, failure)) {
+                    // Ratis refused it before appending, through the future: nothing entered the log.
+                    debt.release(encoded.size());
+                }
+                debt.settle();
+            });
+            return settled
+                    .handle((reply, failure) -> complete(reply, failure, command))
                     .orTimeout(submissionTimeoutMillis, TimeUnit.MILLISECONDS);
         } catch (IOException | RuntimeException failure) {
             return CompletableFuture.failedFuture(failure);
@@ -1374,6 +1374,7 @@ final class RatisPointNode implements AutoCloseable {
         if (handover != null) {
             handover.close();
         }
+        syncProbe.close();
         stateMachine.beginOrderlyClose();
         // Views end before Ratis closes the state machine, which then waits for any open iterator outside its monitor.
         scans.close();
