@@ -1,5 +1,5 @@
 name: Research probe
-run-name: "Research probe: ${{ inputs.probe }} ${{ inputs.sizes }} x${{ inputs.samples }} ${{ inputs.probe == 'AdmissionThroughputProbe' && inputs.modes || '' }} ${{ inputs.probe == 'AdmissionThroughputProbe' && format('writers {0} noise {1}', inputs.writers, inputs.noise) || '' }}"
+run-name: "Research probe: ${{ inputs.probe }} ${{ inputs.sizes }} x${{ inputs.samples }} ${{ inputs.probe == 'AdmissionThroughputProbe' && inputs.modes || '' }} ${{ inputs.probe == 'AdmissionThroughputProbe' && format('writers {0}', inputs.writers) || '' }} noise ${{ inputs.noise }}"
 
 # Manual measurement runs of a probe from scripts/research on the Linux runner (M1-11b). It never runs on a push or
 # a pull request, and it is not a test: it prints measurements for a research note. Start it with
@@ -20,6 +20,7 @@ on:
         options:
           - CheckpointCostProbe
           - AdmissionThroughputProbe
+          - ApplyPauseProbe
           - StoreSyncThroughputProbe
           - UncheckedMountProbe
       sizes:
@@ -51,7 +52,7 @@ on:
         default: '128'
         type: string
       noise:
-        description: 'Processes that sync to the same disk during the measurement (AdmissionThroughputProbe)'
+        description: 'Threads that sync to the same disk during the measurement (AdmissionThroughputProbe, ApplyPauseProbe)'
         default: '0'
         type: string
 
@@ -98,7 +99,7 @@ jobs:
             -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
           javac -d "$RUNNER_TEMP/probe" -cp "server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
             scripts/research/CheckpointCostProbe.java scripts/research/AdmissionThroughputProbe.java \
-            scripts/research/StoreSyncThroughputProbe.java \
+            scripts/research/StoreSyncThroughputProbe.java scripts/research/ApplyPauseProbe.java \
             server/src/test/java/io/github/hisardb/point/PointFaultCluster.java
 
       - name: Measure
@@ -126,13 +127,14 @@ jobs:
           elif [[ "$PROBE" == AdmissionThroughputProbe ]]; then
             [[ "$MODES" =~ ^(R[0-9]+|off[0-9]*)(,(R[0-9]+|off[0-9]*))*$ && "$SECONDS_PER_MODE" =~ ^[0-9]+$ \
               && "$WRITERS" =~ ^[0-9]+$ && "$NOISE" =~ ^[0-9]+$ ]] || { echo "Invalid inputs"; exit 1; }
-            if (( NOISE > 0 )); then
-              # It ends with the job.
-              python3 scripts/research/load.py fsync "$NOISE" 7200 --directory "$RUNNER_TEMP" &
-            fi
             java --enable-native-access=ALL-UNNAMED -cp "$classpath" \
               io.github.hisardb.point.AdmissionThroughputProbe "$RUNNER_TEMP/adm" "$SIZES" "$MODES" \
-              "$SECONDS_PER_MODE" "$WRITERS" "$SAMPLES" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/cost.txt"
+              "$SECONDS_PER_MODE" "$WRITERS" "$SAMPLES" "$NOISE" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/cost.txt"
+          elif [[ "$PROBE" == ApplyPauseProbe ]]; then
+            [[ "$SECONDS_PER_MODE" =~ ^[0-9]+$ && "$NOISE" =~ ^[0-9]+$ ]] || { echo "Invalid inputs"; exit 1; }
+            java --enable-native-access=ALL-UNNAMED -cp "$classpath" \
+              io.github.hisardb.point.ApplyPauseProbe "$RUNNER_TEMP/pause" "$SIZES" "$SECONDS_PER_MODE" "$NOISE" \
+              2>&1 | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/cost.txt"
           else
             java --enable-native-access=ALL-UNNAMED -cp "$classpath" \
               io.github.hisardb.point.CheckpointCostProbe "$RUNNER_TEMP/cost" "$SIZES" "$SAMPLES" true \
@@ -140,7 +142,7 @@ jobs:
           fi
           {
             echo '```'
-            grep -e '^ENV' -e '^LOAD' -e '^SEALED' -e '^SAMPLE' -e '^RUN' -e '^ERROR' -e '^RESULT' "$RUNNER_TEMP/cost.txt"
+            grep -e '^ENV' -e '^LOAD' -e '^SEALED' -e '^SAMPLE' -e '^RUN' -e '^PAUSE' -e '^ERROR' -e '^RESULT' "$RUNNER_TEMP/cost.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

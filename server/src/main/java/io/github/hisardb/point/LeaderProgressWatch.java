@@ -83,15 +83,15 @@ final class LeaderProgressWatch implements AutoCloseable {
         synchronized Stall observe(Sample now, long nanos) {
             var before = last;
             last = now;
-            boolean same = before != null && before.leads() && now.leads() && before.term() == now.term();
-            boolean applying = same && now.applied() == before.applied();
-            boolean flushing = same && now.flushed() == before.flushed();
+            boolean leading = before != null && before.leads() && now.leads();
+            boolean applyStands = leading && now.applied() == before.applied();
+            boolean logStands = leading && now.flushed() == before.flushed();
             Stall reached = null;
             for (var stall : Stall.values()) {
                 boolean stands = switch (stall) {
-                    case APPLY -> applying && before.committed() > before.applied();
-                    case ADMISSION -> applying && now.waitsSince(before, Waiting.ADMISSION);
-                    case LOG -> flushing
+                    case APPLY -> applyStands && before.committed() > before.applied();
+                    case ADMISSION -> applyStands && now.waitsSince(before, Waiting.ADMISSION);
+                    case LOG -> logStands
                             && (before.appended() > before.flushed() || now.waitsSince(before, Waiting.LOG));
                 };
                 long time = stands ? running.getOrDefault(stall, 0L) + nanos : 0;
@@ -111,6 +111,8 @@ final class LeaderProgressWatch implements AutoCloseable {
             return millis;
         }
     }
+
+    private static final System.Logger LOG = System.getLogger(LeaderProgressWatch.class.getName());
 
     static final long TICK_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
 
@@ -145,22 +147,44 @@ final class LeaderProgressWatch implements AutoCloseable {
     }
 
     private void watch() {
+        // Built once now: the first use of code may read it from a disk that hangs by the time it is needed.
+        reason(Stall.APPLY, sample());
         long at = System.nanoTime();
         while (!closed) {
             LockSupport.parkNanos(TICK_NANOS);
-            long now = System.nanoTime();
-            // A longer tick means that this process did not run, and then nothing else in it could make progress.
-            var sample = new Sample(voter.leads(), voter.term(), voter.committed(), voter.applied(), voter.flushed(),
-                    appended, probe, waiting);
-            var stall = clocks.observe(sample, Math.min(now - at, 2 * TICK_NANOS));
-            at = now;
-            if (stall != null && !closed) {
-                stop.accept("A leader made no progress for " + TimeUnit.NANOSECONDS.toMillis(limitNanos) + " ms: "
-                        + stall.description + " (term " + sample.term() + ", applied " + sample.applied()
-                        + ", committed " + sample.committed() + ", flushed " + sample.flushed() + ", appended "
-                        + sample.appended() + ")");
-                return;
+            try {
+                long now = System.nanoTime();
+                var sample = sample();
+                // A longer tick means that this process did not run, and then nothing else in it could make progress.
+                var stall = clocks.observe(sample, Math.min(now - at, 2 * TICK_NANOS));
+                at = now;
+                if (stall != null && !closed) {
+                    stop.accept(reason(stall, sample));
+                    return;
+                }
+            } catch (Throwable failure) {
+                // A watch that ends unseen protects nobody: out of memory, for example, may pass.
+                failed(failure);
             }
+        }
+    }
+
+    private Sample sample() {
+        return new Sample(voter.leads(), voter.term(), voter.committed(), voter.applied(), voter.flushed(), appended,
+                probe, waiting);
+    }
+
+    private String reason(Stall stall, Sample sample) {
+        return "A leader made no progress for " + TimeUnit.NANOSECONDS.toMillis(limitNanos) + " ms: "
+                + stall.description + " (term " + sample.term() + ", applied " + sample.applied() + ", committed "
+                + sample.committed() + ", flushed " + sample.flushed() + ", appended " + sample.appended() + ")";
+    }
+
+    private static void failed(Throwable failure) {
+        try {
+            LOG.log(System.Logger.Level.WARNING, "The leader progress watch goes on after a failure", failure);
+        } catch (Throwable unreported) {
+            // Going on matters more than the message.
         }
     }
 
@@ -175,6 +199,8 @@ final class LeaderProgressWatch implements AutoCloseable {
             } catch (RuntimeException closing) {
                 // The log refuses reads once it closes. The next round, if any, tries again.
                 appended = -1;
+            } catch (Error failure) {
+                failed(failure);
             } finally {
                 waiting = Waiting.NOTHING;
             }

@@ -31,13 +31,8 @@ interface FailStop {
     private static void report(String reason, Throwable cause) {
         long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
         try {
-            var printer = Thread.ofPlatform().daemon().name("hisardb-fail-stop-report").start(() -> {
-                System.err.println("HisarDB fail stop: " + reason);
-                if (cause != null) {
-                    cause.printStackTrace(System.err);
-                }
-                System.err.flush();
-            });
+            var printer = Thread.ofPlatform().daemon().name("hisardb-fail-stop-report")
+                    .start(new Report("HisarDB fail stop: " + reason + System.lineSeparator(), cause));
             while (printer.isAlive() && System.nanoTime() < until) {
                 try {
                     printer.join(java.time.Duration.ofMillis(100));
@@ -49,6 +44,17 @@ interface FailStop {
         } catch (Throwable noThread) {
             // Out of threads or memory: the exit matters more than its reason.
             System.err.println("HisarDB fail stop: " + reason);
+        }
+    }
+
+    record Report(String text, Throwable cause) implements Runnable {
+        @Override
+        public void run() {
+            System.err.print(text);
+            if (cause != null) {
+                cause.printStackTrace(System.err);
+            }
+            System.err.flush();
         }
     }
 

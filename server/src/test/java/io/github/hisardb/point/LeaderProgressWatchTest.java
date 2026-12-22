@@ -83,13 +83,90 @@ class LeaderProgressWatchTest {
     }
 
     @Test
-    void aFollowerAndANewTermStartAgain() {
+    void onlyALeaderCountsAndANewTermAloneIsNoProgress() {
         for (int i = 0; i < 100; i++) {
             assertNull(clocks.observe(new Sample(false, 1, 9, 5, 9, 9, 0, Waiting.NOTHING), 5));
         }
-        for (int term = 2; term < 100; term++) {
-            assertNull(clocks.observe(new Sample(true, term, 9, 5, 9, 9, 0, Waiting.NOTHING), 9));
+        assertNull(clocks.observe(new Sample(true, 2, 9, 5, 9, 9, 0, Waiting.NOTHING), 9), "it leads only now");
+        assertNull(clocks.observe(new Sample(true, 3, 9, 5, 9, 9, 0, Waiting.NOTHING), 9));
+        assertEquals(Stall.APPLY, clocks.observe(new Sample(true, 4, 9, 5, 9, 9, 0, Waiting.NOTHING), 9));
+    }
+
+    /** A failure in either thread, such as one for lack of memory, does not end the watch. */
+    @Test
+    void theWatchOutlivesAFailure() throws Exception {
+        var stops = new LinkedBlockingQueue<String>();
+        var samples = new java.util.concurrent.atomic.AtomicInteger();
+        var probes = new java.util.concurrent.atomic.AtomicInteger();
+        var voter = new Fixed(5, 5, 6, 7) {
+            @Override
+            public long applied() {
+                if (samples.incrementAndGet() == 3) {
+                    throw new OutOfMemoryError("test");
+                }
+                return super.applied();
+            }
+
+            @Override
+            public long appended() {
+                if (probes.incrementAndGet() == 1) {
+                    throw new OutOfMemoryError("test");
+                }
+                return super.appended();
+            }
+        };
+        try (var watch = new LeaderProgressWatch("test", voter, TimeUnit.MILLISECONDS.toNanos(500), stops::add)) {
+            watch.start();
+            String reason = stops.poll(30, TimeUnit.SECONDS);
+            assertTrue(reason != null && reason.contains("appended entries wait"), reason);
         }
+    }
+
+    private static class Fixed implements LeaderProgressWatch.Voter {
+        private final long committed;
+        private final long applied;
+        private final long flushed;
+        private final long appended;
+
+        Fixed(long committed, long applied, long flushed, long appended) {
+            this.committed = committed;
+            this.applied = applied;
+            this.flushed = flushed;
+            this.appended = appended;
+        }
+
+        @Override
+        public boolean leads() {
+            return true;
+        }
+
+        @Override
+        public long term() {
+            return 1;
+        }
+
+        @Override
+        public long committed() {
+            return committed;
+        }
+
+        @Override
+        public long applied() {
+            return applied;
+        }
+
+        @Override
+        public long flushed() {
+            return flushed;
+        }
+
+        @Override
+        public long appended() {
+            return appended;
+        }
+
+        @Override
+        public void passAdmission() {}
     }
 
     /** The threads: each kind stops the voter once, whatever lock the stalled work holds. */
@@ -98,32 +175,7 @@ class LeaderProgressWatchTest {
     void theWatchStopsAStalledLeaderOnceWithoutWaitingForIt(Stall stall) throws Exception {
         var blocked = new CountDownLatch(1);
         var stops = new LinkedBlockingQueue<String>();
-        var voter = new LeaderProgressWatch.Voter() {
-            @Override
-            public boolean leads() {
-                return true;
-            }
-
-            @Override
-            public long term() {
-                return 1;
-            }
-
-            @Override
-            public long committed() {
-                return stall == Stall.APPLY ? 6 : 5;
-            }
-
-            @Override
-            public long applied() {
-                return 5;
-            }
-
-            @Override
-            public long flushed() {
-                return 6;
-            }
-
+        var voter = new Fixed(stall == Stall.APPLY ? 6 : 5, 5, 6, 6) {
             @Override
             public long appended() {
                 if (stall == Stall.LOG) {

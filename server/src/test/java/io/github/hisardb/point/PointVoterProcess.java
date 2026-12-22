@@ -367,6 +367,8 @@ final class PointVoterProcess implements AutoCloseable {
         APPLY,
         /** The next flush of the Raft log. */
         LOG,
+        /** The next checkpoint capture, at its WAL sync under the store's monitor. */
+        CAPTURE,
         /** The state machine's monitor, taken at once by a thread that does nothing else. */
         ADMISSION
     }
@@ -734,10 +736,21 @@ final class PointVoterProcess implements AutoCloseable {
                         slowDown(control);
                         hangWhileAsked(control, Hang.LOG);
                     },
-                            (term, index, command) -> {
-                                gate.beforeWrite(term, index, command);
-                                if (command instanceof PointCommand.Put) {
-                                    hangWhileAsked(control, Hang.APPLY);
+                            new RocksPointStore.BeforeWrite() {
+                                @Override
+                                public void beforeWrite(long term, long index, PointCommand command)
+                                        throws IOException {
+                                    gate.beforeWrite(term, index, command);
+                                    if (command instanceof PointCommand.Put) {
+                                        hangWhileAsked(control, Hang.APPLY);
+                                    }
+                                }
+
+                                @Override
+                                public void beforeSync(RocksPointStore.SyncPoint point) {
+                                    if (point == RocksPointStore.SyncPoint.CAPTURE) {
+                                        hangWhileAsked(control, Hang.CAPTURE);
+                                    }
                                 }
                             }, allowed, tuning, publication::at)) {
                 gate.node = node;

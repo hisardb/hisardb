@@ -28,7 +28,7 @@ import org.apache.ratis.server.protocol.TermIndex;
  * M1-14 research probe for ADR 0009 acceptance tests 2 and 7: sustained Puts on a three-voter in-process group, with
  * the replay debt admission at several restart reserves and without it. See docs/research/2026-12-15-async-checkpoint.md.
  *
- * <p>Arguments: {@code DIR SIZES_MIB MODES SECONDS WRITERS [REPEATS]}, for example
+ * <p>Arguments: {@code DIR SIZES_MIB MODES SECONDS WRITERS [REPEATS [NOISE]]}, for example
  * {@code /tmp/adm 1024,4096 R1024,off1024,R2048,off2048 120 4 2}.
  * For each size and mode it starts a fresh group under {@code DIR}, loads that many distinct keys with random 1 MiB
  * values through the leader (retrying a {@code CHECKPOINT_BACKLOG} rejection), and prints a {@code LOAD} line. Every voter
@@ -72,6 +72,7 @@ public final class AdmissionThroughputProbe {
         int seconds = Integer.parseInt(args[3]);
         int writers = Integer.parseInt(args[4]);
         int repeats = args.length > 5 ? Integer.parseInt(args[5]) : 1;
+        int noise = args.length > 6 ? Integer.parseInt(args[6]) : 0;
         System.out.printf("ENV java=%s os=%s %s cpus=%d maxHeapMiB=%d%n", System.getProperty("java.version"),
                 System.getProperty("os.name"), System.getProperty("os.arch"),
                 Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory() / MIB);
@@ -82,7 +83,7 @@ public final class AdmissionThroughputProbe {
                     deleteTree(directory);
                     Files.createDirectories(directory);
                     try {
-                        run(directory, size, mode, seconds, writers, repeat);
+                        run(directory, size, mode, seconds, writers, repeat, noise);
                     } finally {
                         deleteTree(directory);
                     }
@@ -91,7 +92,8 @@ public final class AdmissionThroughputProbe {
         }
     }
 
-    private static void run(Path directory, int sizeMib, String mode, int seconds, int writers, int repeat)
+    private static void run(Path directory, int sizeMib, String mode, int seconds, int writers, int repeat,
+            int noiseThreads)
             throws Exception {
         boolean admission = !mode.startsWith("off");
         String reserveMib = admission ? mode.substring(1) : mode.substring(3);
@@ -147,6 +149,8 @@ public final class AdmissionThroughputProbe {
                 voter.takeCheckpoint(1_800);
             }
 
+            // Only now: with much noise, loading would run into the submission timeout.
+            var noise = new ApplyPauseProbe.SyncNoise(directory, noiseThreads);
             var stop = new AtomicBoolean();
             var latencies = new ConcurrentLinkedQueue<Long>();
             var getLatencies = new ConcurrentLinkedQueue<Long>();
@@ -249,14 +253,16 @@ public final class AdmissionThroughputProbe {
                     + " accepted=%d"
                     + " MiBps=%.1f rejected=%d timeouts=%d errors=%d p50Ms=%.0f p99Ms=%.0f p999Ms=%.0f maxMs=%.0f"
                     + " meanDebtMiB=%.0f maxDebtMiB=%.0f bases=%d failedPublications=%d gets=%d getRejected=%d"
-                    + " getTimeouts=%d getP99Ms=%.0f getMaxMs=%.0f stallMs=%s leads=%s%n",
+                    + " getTimeouts=%d getP99Ms=%.0f getMaxMs=%.0f stallMs=%s leads=%s noise=%d slowestNoiseSyncMs=%d%n",
                     sizeMib, mode, repeat, mark / (double) MIB, limit / (double) MIB, runSeconds, writers, accepted.get(),
                     accepted.get() * (VALUE_BYTES / (double) MIB) / runSeconds, rejected.get(), timeouts.get(),
                     errors.size(), percentile(sorted, 0.5), percentile(sorted, 0.99), percentile(sorted, 0.999),
                     percentile(sorted, 1.0), samples == 0 ? 0 : sumDebt / (double) samples / MIB,
                     maxDebt / (double) MIB, bases, node.failedPublications(), gets.get(), getRejected.get(),
                     getTimeouts.get(), percentile(getSorted, 0.99), percentile(getSorted, 1.0),
-                    node.longestStalls(), node.isLeader());
+                    node.longestStalls(), node.isLeader(), noiseThreads,
+                    noise.slowestMillis());
+            noise.close();
             errors.stream().distinct().limit(5).forEach(error -> System.out.println("ERROR " + error));
         }
     }
@@ -314,7 +320,7 @@ public final class AdmissionThroughputProbe {
         }
     }
 
-    private static void deleteTree(Path directory) throws IOException {
+    static void deleteTree(Path directory) throws IOException {
         if (!Files.exists(directory)) {
             return;
         }

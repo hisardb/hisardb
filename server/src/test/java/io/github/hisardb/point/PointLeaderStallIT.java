@@ -61,12 +61,20 @@ class PointLeaderStallIT {
         }
     }
 
+    private static void hang(PointVoterProcess voter, PointVoterProcess.Hang hang) throws Exception {
+        voter.hang(hang);
+        if (hang == PointVoterProcess.Hang.CAPTURE) {
+            voter.requestCheckpoint();
+            TimeUnit.MILLISECONDS.sleep(500);
+        }
+    }
+
     private static String phrase(PointVoterProcess.Hang hang) {
         return switch (hang) {
             case APPLY -> "committed entries wait";
             case LOG -> "appended entries wait";
-            // No entry waits: the requests cannot even be proposed.
-            case ADMISSION -> "no request could be admitted";
+            // No entry waits: the requests cannot even be proposed. A capture holds the same lock.
+            case CAPTURE, ADMISSION -> "no request could be admitted";
         };
     }
 
@@ -85,7 +93,7 @@ class PointLeaderStallIT {
         try (var cluster = start()) {
             int old = cluster.lastLeader();
             awaitRest(cluster.voter(old));
-            cluster.voter(old).hang(hang);
+            hang(cluster.voter(old), hang);
             long began = System.nanoTime();
             // The write that meets the stall is sent again to the next leader and must be applied once.
             cluster.put(cluster.nextPut("during", VALUE_BYTES), LIMIT);
@@ -129,7 +137,8 @@ class PointLeaderStallIT {
             int leader = cluster.lastLeader();
             for (int round = 0; round < 3; round++) {
                 for (var hang : PointVoterProcess.Hang.values()) {
-                    cluster.voter(leader).hang(hang);
+                    awaitRest(cluster.voter(leader));
+                    hang(cluster.voter(leader), hang);
                     var release = Thread.ofVirtual().start(() -> {
                         try {
                             TimeUnit.MILLISECONDS.sleep(STALL_LIMIT_MILLIS / 3);
@@ -138,7 +147,10 @@ class PointLeaderStallIT {
                             throw new IllegalStateException(failed);
                         }
                     });
+                    long began = System.nanoTime();
                     cluster.put(cluster.nextPut("round-" + round + hang, VALUE_BYTES), LIMIT);
+                    assertTrue(System.nanoTime() - began > TimeUnit.MILLISECONDS.toNanos(STALL_LIMIT_MILLIS / 6),
+                            "the write waited for the stall: " + hang);
                     release.join();
                     assertEquals(leader, cluster.lastLeader(), cluster::describe);
                 }

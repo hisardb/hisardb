@@ -53,6 +53,12 @@ class PointLeaderStallDiskFaultIT {
             var device = cluster.device(victim);
             device.suspend();
             try {
+                if (hung == Hung.STORE) {
+                    // The page cache takes the store's unsynced writes, so entries are applied on until something needs the
+                    // device: here the WAL sync of a checkpoint capture, which holds the store meanwhile.
+                    stalled.requestCheckpoint();
+                    TimeUnit.MILLISECONDS.sleep(500);
+                }
                 long began = System.nanoTime();
                 int unknown = cluster.nextValue();
                 var answer = stalled.futureStub().withDeadlineAfter(3, TimeUnit.SECONDS).put(cluster.put(unknown));
@@ -67,13 +73,33 @@ class PointLeaderStallDiskFaultIT {
                 SetupWrites.put(cluster::voter, next, () -> cluster.awaitLeader(victim), cluster.put(unknown));
                 cluster.acknowledged(unknown);
                 cluster.writeAvoiding(victim, 20);
-                assertTrue(stalled.console().lines().anyMatch(line -> line.startsWith(
-                        "HisarDB fail stop: A leader made no progress for " + limit + " ms")), stalled::describe);
+                String stop = stalled.console().lines().filter(line -> line.startsWith("HisarDB fail stop:"))
+                        .findFirst().orElse("none");
+                System.out.println(stop);
+                assertTrue(stop.startsWith("HisarDB fail stop: A leader made no progress for " + limit + " ms: "), stop);
+                // The capture also keeps requests from being proposed, so either clock may be first.
+                assertEquals(hung != Hung.STORE, stop.contains("appended entries wait"), stop);
+                if (stalled.isAlive()) {
+                    // Its lock keeps a second process off the directory until the kernel lets it go.
+                    System.out.println("A restart meanwhile: " + restartMeanwhile(cluster, victim));
+                    assertTrue(stalled.isAlive(), "still waiting");
+                }
             } finally {
                 device.resume();
             }
             assertEquals(FailStop.EXIT_STATUS, stalled.awaitExit(Duration.ofSeconds(30)).status());
             cluster.recoverAndConverge(victim);
+        }
+    }
+
+    /** Starts the voter again while the device hangs. It must not get ready; whether it ends is up to the kernel. */
+    private static String restartMeanwhile(DiskFaultCluster cluster, int victim) throws Exception {
+        try {
+            var lines = cluster.refusedRecover(victim, PointVoterProcess.Options.NONE).lines().toList();
+            return "refused: " + lines.stream().filter(line -> line.startsWith("Exception")).findFirst().orElse("?");
+        } catch (java.io.IOException waiting) {
+            assertTrue(waiting.getMessage().contains("kept running"), waiting::toString);
+            return "waits for the device too";
         }
     }
 
