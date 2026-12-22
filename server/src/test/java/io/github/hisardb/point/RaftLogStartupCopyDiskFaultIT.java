@@ -55,8 +55,6 @@ class RaftLogStartupCopyDiskFaultIT {
             } finally {
                 device.healWrites();
             }
-            Assumptions.assumeTrue(Files.isWritable(log.segment) && Files.size(log.segment) == content.length,
-                    "the filesystem went on after the failed sync");
             assertArrayEquals(content, Files.readAllBytes(log.segment), "the page cache shows the data");
             assertTrue(DiskFaultDevice.bytesNotOnDevice(log.segment) > 0, "the device lacks it");
 
@@ -65,8 +63,8 @@ class RaftLogStartupCopyDiskFaultIT {
             assertEquals(StorageErrors.Kind.OUT_OF_SPACE, StorageErrors.classify(refused));
             assertEquals(List.of("log_inprogress_0"), log.files(), "the partial copy is gone");
 
-            Files.delete(ballast);
-            device.sync();
+            // Not a sync of the filesystem: that would report the failed write once more.
+            resize(ballast, 0);
             RatisLogRecovery.syncRetained(log.raft, log.group);
             assertEquals(0, DiskFaultDevice.bytesNotOnDevice(log.segment));
             device.cut();
@@ -114,18 +112,32 @@ class RaftLogStartupCopyDiskFaultIT {
         }
     }
 
-    /** Fills the volume until less than {@code left} bytes are usable, and syncs. */
+    /**
+     * Fills the volume and then frees {@code left} bytes. Stopping at a usable size is not enough: XFS preallocates
+     * space for growing files, does not count it as usable, and gives it back when a write would otherwise fail.
+     */
     private static Path fill(Path mount, long left) throws IOException {
         Path ballast = mount.resolve("ballast");
         byte[] chunk = random(MIB);
         try (var channel = FileChannel.open(ballast, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-            while (Files.getFileStore(mount).getUsableSpace() > left) {
-                writeFully(channel, chunk, channel.size());
-                channel.force(true);
-            }
+            var full = assertThrows(IOException.class, () -> {
+                while (true) {
+                    writeFully(channel, chunk, channel.size());
+                    channel.force(true);
+                }
+            });
+            assertEquals(StorageErrors.Kind.OUT_OF_SPACE, StorageErrors.classify(full));
         }
+        resize(ballast, Files.size(ballast) - left);
         System.out.printf("M1-31 %d bytes usable after the ballast%n", Files.getFileStore(mount).getUsableSpace());
         return ballast;
+    }
+
+    private static void resize(Path file, long size) throws IOException {
+        try (var channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            channel.truncate(size);
+            channel.force(true);
+        }
     }
 
     private static void write(Path file, byte[] bytes, long position, boolean sync) throws IOException {
