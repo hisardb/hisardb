@@ -93,6 +93,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile FailStop failStopAction = FailStop.FENCE;
     /** How many times Ratis has started a reload, which is when it consumed an install answer. */
     private long reloadsStarted;
+    /** Ratis paused this machine and has not started the reload yet. */
+    private volatile boolean reloadDue;
     private boolean stopped;
     private volatile ScanRegistry scans;
 
@@ -1523,18 +1525,25 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * Waits until Ratis consumes an answered install, which it shows by starting a reload. Ratis 3.2.1 consumes an
      * answer only on the next notification from a leader and refuses appends until then. A leader sends none once it
      * holds the follower's next entry: after a leader change, or when the follower's log grew past the leader's first
-     * entry while the install ran (M1-32). {@code remind} then runs at every {@code interval} without a reload, and at
-     * once when Ratis names a new leader. A leader that needs this voter for its majority loses the leadership within
-     * a few election timeouts, because refused appends make its appender pause for a second. If the
+     * entry while the install ran (M1-32). {@code remind} then runs at once, at every {@code interval} without a
+     * reload, and as soon as Ratis names a new leader. A leader that needs this voter for its majority loses the
+     * leadership within a few election timeouts, because its appender waits up to a second between requests once ten
+     * in a row were refused. After Ratis paused this machine it has consumed the answer, and a further reminder would
+     * only look like a heartbeat of a leader that may be dead, so there is none. If the
      * deadline passes, or the node was fenced or Ratis closed the division while it waited, the install is ambiguous
      * after publication: fail stop. Returns early only when the node itself closes.
      */
     void awaitReload(long startedBefore, TermIndex answered, java.time.Duration deadline, java.time.Duration interval,
             Runnable remind) throws InterruptedException {
         long until = System.nanoTime() + deadline.toNanos();
-        long leadersSeen = leaderChanges.get();
+        long leadersSeen;
         try {
             while (true) {
+                // Read before the reminder, so that a leader named while it runs is not missed.
+                leadersSeen = leaderChanges.get();
+                if (!reloadDue) {
+                    remind.run();
+                }
                 long next = Math.min(until - System.nanoTime(), interval.toNanos()) + System.nanoTime();
                 synchronized (this) {
                     while (reloadsStarted <= startedBefore && !closing && failure == null
@@ -1550,9 +1559,6 @@ final class RatisPointStateMachine extends BaseStateMachine {
                         return;
                     }
                 }
-                // Read before the reminder, so that a leader named while it runs is not missed.
-                leadersSeen = leaderChanges.get();
-                remind.run();
             }
         } finally {
             // Also when the wait is interrupted: a close by Ratis interrupts the install thread.
@@ -1608,6 +1614,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             observer.paused();
         }
         if (pendingInstall != null && observer == null) {
+            reloadDue = true;
             // Ratis may call this again for the same answer. Pausing is idempotent.
             if (getLifeCycleState() == org.apache.ratis.util.LifeCycle.State.RUNNING) {
                 getLifeCycle().transition(org.apache.ratis.util.LifeCycle.State.PAUSING);
@@ -1629,6 +1636,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         FollowerInstall attempt;
         synchronized (this) {
             reloadsStarted++;
+            reloadDue = false;
             notifyAll();
             var observer = installObserver;
             if (observer != null) {

@@ -274,9 +274,8 @@ final class FollowerInstall implements AutoCloseable {
     }
 
     /**
-     * A third of the shortest election timeout. A leader that still notifies does so every few milliseconds and mostly
-     * comes first. One that does not can lose its leadership in a few election timeouts, because this follower refuses
-     * its appends, and then nobody is there to name.
+     * A third of the shortest election timeout. A leader that no longer notifies can lose its leadership in a few
+     * election timeouts, because this follower refuses its appends, and then nobody is there to name.
      */
     private Duration reminderInterval() {
         var quarter = reloadDeadline.dividedBy(4);
