@@ -414,8 +414,9 @@ class ValueCompactorTest {
     void aStepThatStartsHigherThanPlannedNeedsTheRoomForWhatMayFollow() throws Exception {
         try (var store = twoLevels()) {
             store.ingest(5_100, 100, 9, 12 * KIB);
-            // The level 0 table spans the ingested one and holds its last key.
+            // The level 0 table spans the ingested one and holds both of its ends.
             store.delete(-1);
+            store.delete(5_100);
             store.delete(5_900);
             store.delete(2_000_000);
             store.image();
@@ -427,6 +428,10 @@ class ValueCompactorTest {
             var result = store.compactor.step(lower, planned::add);
             assertEquals(5, planned.getFirst().table().level());
             assertEquals(Outcome.CANCELED, result.outcome());
+            assertTrue(result.bytes() > lower, "the need that did not fit is reported: " + result);
+            assertEquals(Outcome.CANCELED, store.compactor.step(lower, planned::add).outcome());
+            assertEquals(planned.get(0).table().name(), planned.get(1).table().name());
+            assertTrue(!java.util.Arrays.equals(planned.get(0).key(), planned.get(1).key()), "the other end is tried");
             assertEquals(before, PointStoreInspection.tableBytes(directory), "nothing was written");
             assertEquals(1, store.tables(0));
             var none = store.compactor.step(lower, step -> {
@@ -436,6 +441,32 @@ class ValueCompactorTest {
             assertTrue(none.bytes() > lower);
             assertEquals(Outcome.COMPACTED, store.compactor.step(none.bytes(), step -> {}).outcome());
             assertEquals(0, store.tables(0));
+            store.verify();
+        }
+    }
+
+    /** The other end of that table may start as planned, whether the first end's key is in level 0 or the memtable. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aTableThatIsBlockedFromOneEndIsCompactedFromTheOther(boolean memtable) throws Exception {
+        try (var store = twoLevels()) {
+            store.ingest(5_100, 100, 9, 12 * KIB);
+            if (memtable) {
+                store.delete(5_100);
+            } else {
+                store.delete(-1);
+                store.delete(5_900);
+                store.delete(2_000_000);
+                store.image();
+            }
+            var planned = new ArrayList<ValueCompactor.Step>();
+            long lower = 2 * REACH + LIMITS.margin() + 128 * KIB;
+            assertEquals(Outcome.CANCELED, store.compactor.step(lower, planned::add).outcome());
+            assertEquals(1, store.tables(5));
+            assertEquals(Outcome.COMPACTED, store.compactor.step(lower, planned::add).outcome());
+            assertEquals(planned.get(0).table().name(), planned.get(1).table().name());
+            assertEquals(0, store.tables(5));
+            assertEquals(1, store.tables(0), "level 0 was left alone");
             store.verify();
         }
     }

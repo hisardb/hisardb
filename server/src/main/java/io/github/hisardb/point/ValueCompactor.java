@@ -70,7 +70,10 @@ final class ValueCompactor {
         CANCELED
     }
 
-    /** {@code bytes} is the room needed by the step that ran, was canceled or is the smallest that does not fit. */
+    /**
+     * {@code bytes} is the room needed by the step that ran, was canceled or is the smallest that does not fit. For a
+     * step that started higher than planned and did not fit, it is what that start needs.
+     */
     record Result(Outcome outcome, long bytes) {}
 
     /** What the planner reads of a table. */
@@ -79,6 +82,11 @@ final class ValueCompactor {
         static Table of(LiveFileMetaData file) {
             return new Table(file.fileName(), file.level(), file.size(), file.smallestKey(), file.largestKey(),
                     file.numEntries(), file.numDeletions(), file.beingCompacted());
+        }
+
+        /** RocksDB lists a table with a leading slash. */
+        private String file() {
+            return name.substring(name.lastIndexOf('/') + 1);
         }
 
         private Attempt attempt() {
@@ -153,7 +161,7 @@ final class ValueCompactor {
                     // Paths are as RocksDB joins them, so only the name counts.
                     String name = Path.of(input).getFileName().toString();
                     bytes += Files.size(directory.resolve(name));
-                    table |= step.table.name().endsWith(name);
+                    table |= step.table.file().equals(name);
                     names.add(name);
                 }
                 step.other = !table;
@@ -190,10 +198,17 @@ final class ValueCompactor {
         }
     }
 
+    /** A step of a table from one of its ends. */
+    record Start(Attempt attempt, java.nio.ByteBuffer key) {
+        private static Start of(Table table, byte[] key) {
+            return new Start(table.attempt(), java.nio.ByteBuffer.wrap(key));
+        }
+    }
+
     /** While the tables {@code inputs} exist, a step starts with them and it and what may follow take {@code bytes}. */
     private record Blocked(List<String> inputs, long bytes) {
         private boolean holds(List<Table> tables) {
-            return inputs.stream().allMatch(input -> tables.stream().anyMatch(table -> table.name().endsWith(input)));
+            return inputs.stream().allMatch(input -> tables.stream().anyMatch(table -> table.file().equals(input)));
         }
     }
 
@@ -241,8 +256,8 @@ final class ValueCompactor {
     private final Set<Attempt> done = new HashSet<>();
     /** Tables whose pass would have read more than planned. Another step changes what they meet. */
     private final Set<Attempt> deferred = new HashSet<>();
-    /** Tables whose step starts at a higher level and did not fit. */
-    private final HashMap<Attempt, Blocked> blocked = new HashMap<>();
+    /** Steps that start at a higher level and did not fit. The same table may still be compacted from its other end. */
+    private final HashMap<Start, Blocked> blocked = new HashMap<>();
     private Running running;
     private boolean closed;
     private int cancels;
@@ -284,8 +299,9 @@ final class ValueCompactor {
             if (tables.stream().anyMatch(Table::busy)) {
                 return new Result(Outcome.BUSY, 0);
             }
+            blocked.values().removeIf(each -> !each.holds(tables));
             var all = steps(tables, Math.toIntExact(db.getLongProperty(values, "rocksdb.base-level")), last,
-                    limits).stream().filter(candidate -> !done.contains(candidate.table().attempt())).toList();
+                    limits, blocked::containsKey).stream().filter(candidate -> !done.contains(candidate.table().attempt())).toList();
             var steps = all.stream().filter(candidate -> !deferred.contains(candidate.table().attempt())).toList();
             if (steps.isEmpty()) {
                 // Deferred tables get another try at the next request.
@@ -294,9 +310,9 @@ final class ValueCompactor {
             }
             // A flush of the memtable, and what is applied until the step starts is within the margin.
             long fixed = Math.addExact(limits.margin(), db.getLongProperty(values, "rocksdb.cur-size-all-mem-tables"));
-            blocked.values().removeIf(each -> !each.holds(tables));
             var fitting = steps.stream().filter(candidate -> needed(candidate, fixed) <= room).findFirst();
             if (fitting.isEmpty()) {
+                deferred.clear();
                 return new Result(Outcome.NO_ROOM,
                         steps.stream().mapToLong(candidate -> needed(candidate, fixed)).min().orElseThrow());
             }
@@ -333,10 +349,11 @@ final class ValueCompactor {
                 }
                 if (current.overrun) {
                     if (current.blocked != null) {
-                        blocked.put(step.table().attempt(), current.blocked);
-                    } else {
-                        deferred.add(step.table().attempt());
+                        blocked.put(Start.of(step.table(), step.key()), current.blocked);
+                        // The memtable and the margin, which the room of the pass leaves out, belong to the need.
+                        return new Result(Outcome.CANCELED, room - current.room + current.blocked.bytes());
                     }
+                    deferred.add(step.table().attempt());
                     return new Result(Outcome.CANCELED, needed);
                 }
             }
@@ -396,7 +413,7 @@ final class ValueCompactor {
 
     /** The room above the reserve that a step needs. */
     private long needed(Step step, long fixed) {
-        var known = blocked.get(step.table().attempt());
+        var known = blocked.get(Start.of(step.table(), step.key()));
         long bytes = Math.addExact(step.bytes(), step.follow());
         return Math.addExact(known == null ? bytes : Math.max(bytes, known.bytes()), fixed);
     }
@@ -432,6 +449,12 @@ final class ValueCompactor {
      * @param base the level that RocksDB compacts level 0 into
      */
     static List<Step> steps(List<Table> tables, int base, int last, Limits limits) {
+        return steps(tables, base, last, limits, start -> false);
+    }
+
+    /** As above, but a step that is blocked from one end of its table starts at the other, unless that is blocked too. */
+    private static List<Step> steps(List<Table> tables, int base, int last, Limits limits,
+            java.util.function.Predicate<Start> blocked) {
         long reach = limits.reach();
         var levels = new HashMap<Integer, List<Table>>();
         for (var table : tables) {
@@ -452,6 +475,13 @@ final class ValueCompactor {
             boolean covered = covered(table.smallest(), table, tables);
             byte[] key = covered ? table.largest() : table.smallest();
             covered = covered && covered(key, table, tables);
+            if (blocked.test(Start.of(table, key))) {
+                byte[] other = key == table.smallest() ? table.largest() : table.smallest();
+                if (!blocked.test(Start.of(table, other))) {
+                    key = other;
+                    covered = covered(key, table, tables);
+                }
+            }
             long olderEntries = older.stream().mapToLong(Table::entries).sum();
             double freed = bytes(older) * Math.min(1, (double) table.entries() / Math.max(1, olderEntries));
             int output = table.level() == 0 ? base : table.level() + 1;
