@@ -341,7 +341,8 @@ final class RatisPointNode implements AutoCloseable {
                         () -> machine.publishedBase().map(TermIndex::getIndex).orElse(-1L), System::nanoTime,
                         debtLimits);
             }
-            node.syncProbe = new SyncProbe(directory);
+            node.syncProbe = new SyncProbe(directory,
+                    failure -> machine.failStopLater(RatisPointStateMachine.SYNC_PROBE_FAILED, failure));
             if (transfer != null) {
                 transfer.onStatus(node::voterStatus);
                 if (debtLimits != null) {
@@ -969,7 +970,7 @@ final class RatisPointNode implements AutoCloseable {
                 return syncProbe.longestNanos(SYNC_PROBE_LIMIT);
             } catch (IOException failure) {
                 if (StorageErrors.isIoError(failure)) {
-                    stateMachine.failStopLater(RatisPointStateMachine.SYNC_PROBE_FAILED, failure);
+                    // The probe has reported it.
                     throw failure;
                 }
                 // A full volume, for example. This leader's vote is then not counted on; the others may still suffice.

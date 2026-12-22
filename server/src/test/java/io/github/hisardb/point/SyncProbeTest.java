@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -8,6 +9,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -18,10 +21,12 @@ class SyncProbeTest {
     @TempDir
     Path directory;
 
+    private final Queue<Throwable> ioErrors = new ConcurrentLinkedQueue<>();
+
     @Test
     @Timeout(30)
     void measuresAndRemovesItsFile() throws Exception {
-        try (var probe = new SyncProbe(directory)) {
+        try (var probe = new SyncProbe(directory, ioErrors::add)) {
             long nanos = probe.longestNanos(Duration.ofSeconds(20));
             assertTrue(nanos > 0 && nanos < SyncProbe.TOO_SLOW);
         }
@@ -36,7 +41,7 @@ class SyncProbeTest {
     void aStalledProbeHoldsNoCallerAndIsShared() throws Exception {
         var release = new CountDownLatch(1);
         var started = new AtomicInteger();
-        try (var probe = new SyncProbe(directory)) {
+        try (var probe = new SyncProbe(directory, ioErrors::add)) {
             probe.onMeasured(measured -> {
                 started.incrementAndGet();
                 try {
@@ -58,9 +63,35 @@ class SyncProbeTest {
     @Test
     @Timeout(30)
     void reportsAFailureAndRefusesAfterTheClose() throws Exception {
-        var probe = new SyncProbe(directory.resolve("missing"));
+        var probe = new SyncProbe(directory.resolve("missing"), ioErrors::add);
         assertThrows(IOException.class, () -> probe.longestNanos(Duration.ofSeconds(20)));
         probe.close();
-        assertThrows(IOException.class, () -> probe.longestNanos(Duration.ofSeconds(20)));
+        var closed = assertThrows(IOException.class, () -> probe.longestNanos(Duration.ofSeconds(20)));
+        assertFalse(StorageErrors.isIoError(closed), "a question during the close is no fault of the volume");
+    }
+
+    /** A stalled disk that fails in the end, when nobody waits any more. */
+    @Test
+    @Timeout(30)
+    void reportsAnIoErrorThatComesAfterTheLimit() throws Exception {
+        var release = new CountDownLatch(1);
+        try (var probe = new SyncProbe(directory, ioErrors::add)) {
+            probe.onMeasured(measured -> {
+                try {
+                    release.await();
+                } catch (InterruptedException closing) {
+                    throw new IllegalStateException(closing);
+                }
+                throw new java.io.UncheckedIOException(new IOException("Input/output error"));
+            });
+            assertEquals(SyncProbe.TOO_SLOW, probe.longestNanos(Duration.ofMillis(500)));
+            assertTrue(ioErrors.isEmpty());
+            release.countDown();
+            long until = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+            while (ioErrors.isEmpty() && System.nanoTime() < until) {
+                Thread.sleep(5);
+            }
+            assertEquals(1, ioErrors.size());
+        }
     }
 }
