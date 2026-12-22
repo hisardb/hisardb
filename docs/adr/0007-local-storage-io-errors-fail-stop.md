@@ -1,6 +1,6 @@
 # ADR 0007 | Local storage I/O errors fail stop
 
-**Status** Accepted. Maintainer decision of December 9, 2026, implemented in M1-04g. Revised by a second maintainer decision on the same day, implemented in M1-04h. The revision makes fail stop the default for every I/O error of a local storage operation, `EROFS` included, unless an exception below applies. It also replaces the classification by the C library's text with RocksDB status codes and JDK exception types. [ADR 0006](0006-storage-failure-restart-and-disk-full.md) keeps its full-disk behavior. Corruption of local data and the fence are proposed separately in [ADR 0008](0008-fenced-voter-by-role-and-evidence.md).
+**Status** Accepted. Maintainer decision of December 9, 2026, implemented in M1-04g. Revised by a second maintainer decision on the same day, implemented in M1-04h. The revision makes fail stop the default for every I/O error of a local storage operation, `EROFS` included, unless an exception below applies. It also replaces the classification by the C library's text with RocksDB status codes and JDK exception types. [ADR 0006](0006-storage-failure-restart-and-disk-full.md) keeps its full-disk behavior. Corruption of local data and the fence are proposed separately in [ADR 0008](0008-fenced-voter-by-role-and-evidence.md). Amended on December 22, 2026 (M1-40, maintainer decision): a leader without progress fails stop too, [below](#amendment-a-leader-without-progress-fails-stop-m1-40-december-22-2026).
 
 ## Context
 
@@ -90,6 +90,37 @@ The first version of this ADR counted only EIO, recognized by the C library's te
 
    Every other path calls the fail stop directly.
 
+## Amendment: a leader without progress fails stop (M1-40, December 22, 2026)
+
+**Problem.** The rule above needs an error. A volume that stops answering gives none. Ratis's leader steps down when it loses contact with a majority, not when it stands still, so it leads on, answers nothing, and two healthy voters follow it for good ([measurements](../research/2026-12-22-apply-that-never-returns.md)).
+
+**Decision.** A leader that has work and makes no progress on it for a limit fails stop, with status 70 as for an I/O error. What counts is progress, not how long one operation takes. `LeaderProgressWatch` keeps a clock for each kind:
+
+| Clock | Work | Progress |
+| --- | --- | --- |
+| Apply | An entry is committed and not applied | The applied index moves |
+| Admission | A lock that every request takes before it is proposed stays taken by the same holder's work, for example a checkpoint capture. Then nothing is committed, and the apply clock alone would see nothing | The lock is passed, or the applied index moves |
+| Log | An entry is appended to the Raft log and not flushed | The flushed index moves |
+
+The log has a clock because Ratis never commits past the leader's own flushed index (`RaftLogBase.updateCommitIndex`). A log write that hangs on the leader therefore holds the group even while both followers have the entry.
+
+- **Leaders only.** A follower that stands still holds up nobody, and it catches up when its volume answers. Its clocks start when it leads.
+- **The limit** is 30 s (`hisardb.point.leader.stall-limit-ms`). The longest standstill of a healthy leader measured under load was 7.7 s, so the margin is about four times ([measurements](../research/2026-12-22-apply-that-never-returns.md#the-longest-pause-under-load)). That holds only because a checkpoint capture no longer waits for a compaction ([ADR 0009 decision A7](0009-checkpoint-off-the-apply-path.md#a-the-publication-runs-beside-apply)): before, a healthy leader stood still for up to 455 s, and no useful limit was safe.
+- **Time.** The clocks count the watch's own ticks, at most 200 ms each. A process that was suspended or starved is not taken for a stalled one, but a stall on a starved machine is seen later.
+- **No lock.** The watching thread reads atomic values only, and a second thread tries what may block. The stop takes no lock before the process ends, and it waits at most 5 seconds for the console.
+- **The node's own close.** Decision 3 lets a close pass without a fail stop. A close that hangs while the node still leads is an exception: the watch runs until Ratis has ended the leadership.
+
+**Safety.** The stop is a SIGKILL to the other voters and to the restart. An entry that was committed is in the logs of a majority, and an entry that was not flushed was never acknowledged.
+
+**Consequences.**
+
+- A healthy leader on a volume that is too slow is stopped as well. If every volume stands still for the limit, the leadership moves on, at most once per limit and voter, and each stopped voter pays for a restart.
+- On Linux, a process with a thread that waits inside the kernel cannot finish ending. Its other threads are gone, so it sends no heartbeat, but its connections are not reset, and its ports and the lock on the voter's directory stay taken until the volume answers. Clients need deadlines. The lock keeps a second process off the directory. An orchestrator must expect that it can neither kill nor replace the voter on that volume before.
+- A voter that is elected while it still verifies an installed base applies nothing meanwhile and is held to the same limit. At about 5 seconds per GiB on a cold cache ([checkpoint cost](../research/2026-12-15-checkpoint-cost.md)), that takes a base of several GiB.
+- A device that completes one operation within each limit is never stopped, however slow it is. A scan page that hangs on a read outside the locks holds only its own request.
+
+**Alternatives.** A limit on one apply misses a lock held by other work and the log. Handing the leadership over needs the locks that are stuck. A liveness probe leaves the fault to the deployment.
+
 ## Alternatives considered
 
 - **Retry after a backoff,** as the checkpoint did. Rejected: a retry after a failed sync can succeed against pages whose write was lost, and it hides a failing device.
@@ -128,4 +159,5 @@ The first version of this ADR counted only EIO, recognized by the C library's te
   - A follower's filesystem is remounted read-only by ext4 (`trigger_fs_error` with `errors=remount-ro`), and a requested checkpoint fails stop with status 70 on `EROFS`.
   - A leader meets a read error while it reads a scan continuation page, after the page cache was dropped, and fails stop with status 70.
   - Each repaired voter rebuilds and equals the others.
+- A leader without progress (M1-40): `LeaderProgressWatchTest` (the clocks and the threads), `PointLeaderStallIT` (a process for each voter: an apply, a log flush, a checkpoint capture and a lock that never return, on a leader and on a follower, stalls below the limit, and a close during a stall) and, on Linux, `PointLeaderStallDiskFaultIT` (a suspended device under the log and the store together, and under each alone).
 - Earlier suites still pass: `PointStoreFailureDiskFaultIT`, `PointLogFailureDiskFaultIT`, `PointStorageSpaceDiskFaultIT` and `PointInstallDiskFaultIT`.
