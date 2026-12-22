@@ -349,6 +349,11 @@ final class RatisPointNode implements AutoCloseable {
                 }
 
                 @Override
+                public void cancelCompaction() {
+                    machine.cancelCompaction();
+                }
+
+                @Override
                 public void releaseViews() {
                     registry.releaseAll();
                 }
@@ -538,8 +543,55 @@ final class RatisPointNode implements AutoCloseable {
      * The capture runs there, so that the space sampler keeps sampling meanwhile.
      */
     private void requestRecapture() {
+        compactionRequested.set(true);
         recaptureRequested.set(true);
         java.util.concurrent.locks.LockSupport.unpark(reporter);
+    }
+
+    /** Set with {@link #recaptureRequested}, but it outlasts a pending publication, which must end before a step. */
+    private final java.util.concurrent.atomic.AtomicBoolean compactionRequested =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean compacting =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * Below Normal, starts one compaction step if the published image has no space to give back (ADR 0009 decision F).
+     * It runs on a thread of its own, because it can take seconds while the report thread watches the replay debt. Each
+     * request starts at most one step, and the image is replaced after it, so steps follow the checkpoint spacing.
+     */
+    private void startCompactionStep(StorageSpace space) {
+        if (compacting.get() || !stateMachine.compactionAllowed() || !compacting.compareAndSet(false, true)) {
+            return;
+        }
+        Thread.ofPlatform().daemon().name("hisardb-value-compaction").start(() -> {
+            boolean compacted = false;
+            try {
+                compacted = stateMachine.compactDeletedValues(space.roomAboveReserve());
+            } finally {
+                compacting.set(false);
+                if (compacted) {
+                    // The image still holds the tables the step replaced.
+                    requestCheckpointQuietly();
+                    recaptureRequested.set(true);
+                    java.util.concurrent.locks.LockSupport.unpark(reporter);
+                }
+            }
+        });
+    }
+
+    /** How many compaction steps ran to give back deleted values. Exported as a metric. */
+    long compactions() {
+        return stateMachine.compactions();
+    }
+
+    /** How many compaction steps were canceled. Exported as a metric. */
+    long canceledCompactions() {
+        return stateMachine.canceledCompactions();
+    }
+
+    /** What the last look for a compaction step came to, if there was one. Exported as a metric. */
+    Optional<ValueCompactor.Result> lastCompaction() {
+        return stateMachine.lastCompaction();
     }
 
     /** How many captures were started to replace the image at its own position. Exported as a metric. */
@@ -737,6 +789,13 @@ final class RatisPointNode implements AutoCloseable {
                 }
             }
             stateMachine.takeFinishedRecapture();
+            if (compactionRequested.get() && !stateMachine.publicationPending()) {
+                compactionRequested.set(false);
+                var space = storage;
+                if (space != null && space.level() != StorageSpace.Level.NORMAL) {
+                    startCompactionStep(space);
+                }
+            }
             if (stateMachine.reportLagging()) {
                 sendSnapshotRequest();
                 java.util.concurrent.locks.LockSupport.parkNanos(spacing);

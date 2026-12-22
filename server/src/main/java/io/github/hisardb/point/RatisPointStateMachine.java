@@ -78,6 +78,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String CLOSE_SYNC_FAILED = "Point storage failed to sync at an orderly close";
     static final String INSTALL_STORAGE_FAILED = "Point storage failed during an install";
     static final String SPACE_PROBE_FAILED = "Point storage failed while reading its free space";
+    /** A failed compaction step left RocksDB with a background error, or met damaged tables. */
+    static final String COMPACTION_FAILED = "Point storage failed while compacting deleted values";
     static final String DEBT_SAMPLE_FAILED = "Raft log storage failed while sampling the replay debt";
     static final String CHECKPOINT_UNCERTAIN = "Point checkpoint publication is uncertain";
     /** ADR 0009 decision B4: a table differs from the checksum RocksDB recorded when it wrote it (ADR 0008 class A). */
@@ -572,6 +574,117 @@ final class RatisPointStateMachine extends BaseStateMachine {
         synchronized (snapshotLock) {
             takeOutcomeLocked();
         }
+    }
+
+    private volatile ValueCompactor.Result lastCompaction;
+    private final java.util.concurrent.atomic.AtomicLong compactions = new java.util.concurrent.atomic.AtomicLong();
+
+    /** How many compaction steps ran to their end. */
+    long compactions() {
+        return compactions.get();
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong canceledCompactions =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    /** How many compaction steps were canceled, by a close, a reload or free space below the reserve. */
+    long canceledCompactions() {
+        return canceledCompactions.get();
+    }
+
+    /** What the last look for a compaction step came to, if there was one. */
+    java.util.Optional<ValueCompactor.Result> lastCompaction() {
+        return java.util.Optional.ofNullable(lastCompaction);
+    }
+
+    /**
+     * Whether a compaction step may start now (ADR 0009 decision F): no publication is pending, no install or reload
+     * runs, and the published image holds no table that the live store lacks. While it does, replacing the image frees
+     * space for nothing, and the output of a further step would only add to what the image holds back.
+     */
+    boolean compactionAllowed() {
+        if (checkpoints == null) {
+            return false;
+        }
+        synchronized (snapshotLock) {
+            takeOutcomeLocked();
+            if (pending != null || installAttempt || published == null || !bootstrapApplied()) {
+                return false;
+            }
+            synchronized (this) {
+                if (closing || installing || failure != null) {
+                    return false;
+                }
+            }
+        }
+        try {
+            return checkpoints.supersededTableBytes() == 0;
+        } catch (IOException unavailable) {
+            if (StorageErrors.isIoError(unavailable)) {
+                failStopLater(CHECKPOINT_STORAGE_FAILED, unavailable);
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Runs one compaction step that writes at most {@code room} bytes, on the calling thread and without a lock. A close
+     * or a reload cancels it. Returns whether it ran to its end. It never throws.
+     */
+    boolean compactDeletedValues(long room) {
+        ValueCompactor.Result result;
+        try {
+            result = store.compactStep(room);
+        } catch (IOException | RuntimeException | Error stepFailure) {
+            var kind = StorageErrors.classify(stepFailure);
+            if (kind == StorageErrors.Kind.STATE) {
+                // The generation was closed, or RocksDB was busy.
+                LOG.log(System.Logger.Level.DEBUG, "No compaction step ran", stepFailure);
+            } else {
+                // RocksDB refuses writes after a failed compaction, out of space included, so a retry cannot help
+                // (ADR 0006 decision 6, ADR 0007). Any other failure is a defect that would repeat.
+                LOG.log(System.Logger.Level.WARNING, "Compacting deleted values failed", stepFailure);
+                failStopLater(COMPACTION_FAILED, stepFailure);
+            }
+            return false;
+        }
+        var before = lastCompaction;
+        lastCompaction = result;
+        boolean changed = before == null || before.outcome() != result.outcome();
+        switch (result.outcome()) {
+            case COMPACTED -> {
+                compactions.incrementAndGet();
+                LOG.log(System.Logger.Level.INFO, "Compacted deleted or overwritten values in a step of at most "
+                        + result.bytes() + " bytes");
+            }
+            case NO_ROOM -> {
+                if (changed) {
+                    LOG.log(System.Logger.Level.WARNING, "Storage space is low and the store still holds deleted or "
+                            + "overwritten values, but compacting them needs " + result.bytes()
+                            + " bytes above the storage reserve and only " + room + " are free. Free space on the "
+                            + "volume or enlarge it.");
+                }
+            }
+            case NOTHING_LEFT -> {
+                if (changed) {
+                    LOG.log(System.Logger.Level.WARNING, "Storage space is low and compacting the values frees no more: "
+                            + "delete data or enlarge the volume.");
+                }
+            }
+            case CANCELED -> {
+                canceledCompactions.incrementAndGet();
+                LOG.log(System.Logger.Level.INFO, "A compaction step was canceled");
+            }
+            case BUSY -> {
+                // RocksDB compacts by itself; the next request looks again.
+            }
+        }
+        return result.outcome() == ValueCompactor.Outcome.COMPACTED;
+    }
+
+    /** Asks a running compaction step to stop. Called from the space sampler below the reserve. */
+    void cancelCompaction() {
+        store.cancelCompaction();
     }
 
     /** Whether nothing was applied after the published base and a capture may start. Callers hold the snapshot lock. */

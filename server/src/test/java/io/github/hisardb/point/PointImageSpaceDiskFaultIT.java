@@ -267,6 +267,75 @@ class PointImageSpaceDiskFaultIT {
     }
 
     /**
+     * ADR 0009 decision F (M1-27): a leader at Low whose user deletes a quarter of the values, spread over all of them,
+     * returns to Normal without another write. RocksDB starts no compaction for so few deletions, so the voter compacts
+     * in steps, none of which takes the usable bytes below R. H is the default here: near its top every step fits.
+     */
+    @Test
+    @Timeout(900)
+    void anIdleLeaderCompactsThinlySpreadDeletesAndReturnsToNormal() throws Throwable {
+        int victim = 0;
+        long reserve = 256 * MIB;
+        long headroom = StorageSpace.DEFAULT_HEADROOM_BYTES;
+        var options = options().with(RatisPointNode.STORAGE_RESERVE_KEY, reserve)
+                .with(RatisPointNode.STORAGE_HEADROOM_KEY, headroom);
+        try (var cluster = DiskFaultCluster.start(directory, Set.of(victim), slot -> options, 2 * DEVICE_MEGABYTES,
+                LONG_LIVED);
+                AutoCloseable kept = () -> keepStorage("compaction-victim" + victim, cluster.voterPath(victim))) {
+            this.cluster = cluster;
+            incarnation = cluster.incarnation;
+            cluster.lead(victim);
+            leading = victim;
+            noteTerm();
+            Path root = cluster.voterPath(victim);
+            int filled = 0;
+            try (var watch = SpaceWatch.start(root)) {
+                while (true) {
+                    try {
+                        putAdmitted(key("fresh-", filled), value(filled));
+                        filled++;
+                    } catch (StatusRuntimeException held) {
+                        if (held.getStatus().getCode() == Status.Code.CANCELLED
+                                || held.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED) {
+                            continue;
+                        }
+                        assertSpaceLow(held);
+                        break;
+                    }
+                    assertTrue(filled <= 2 * DEVICE_MEGABYTES, "the leader reaches Low: " + watch.report());
+                }
+                System.out.printf("Held at Low after %d MiB: %s%n", filled, watch.report());
+            }
+            assertTrue(cluster.voter(victim).isAlive());
+            try (var watch = SpaceWatch.start(root)) {
+                int deleted = 0;
+                for (int i = 0; i < filled; i += 4) {
+                    deleteAdmitted(key("fresh-", i));
+                    deleted++;
+                }
+                long started = System.nanoTime();
+                System.out.printf("%d of %d values deleted, %d MiB usable%n", deleted, filled, usable(root) / MIB);
+                long until = started + Duration.ofSeconds(240).toNanos();
+                while (usable(root) < reserve + headroom + 32 * MIB) {
+                    assertTrue(System.nanoTime() < until, "the deleted values give their space back: " + watch.report());
+                    TimeUnit.MILLISECONDS.sleep(200);
+                }
+                System.out.printf("Normal %d s after the Deletes, %d MiB usable: %s%n",
+                        TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started), usable(root) / MIB, watch.report());
+                assertTrue(watch.minUsable() >= reserve, "no step went below the reserve: " + watch.report());
+            }
+            String console = cluster.voter(victim).console();
+            assertTrue(console.contains("Compacted deleted or overwritten values"), "the voter compacted by itself");
+            putAdmitted(key("fresh-", 0), value(1));
+            for (int i = 0; i < filled; i += 37) {
+                if (i % 4 != 0) {
+                    assertEquals(value(i), get(key("fresh-", i)), "value " + i);
+                }
+            }
+        }
+    }
+
+    /**
      * Rule 8 of ADR 0006: a follower fetches an image only if its free space minus the image stays at least R. A
      * follower without that room refuses the leader's image, keeps running, and installs once space returns; the
      * install takes about the image, and a later restart over its retained log less than R (rule 7).

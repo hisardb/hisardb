@@ -29,6 +29,7 @@ class StorageSpaceTest {
     private final AtomicLong now = new AtomicLong();
     private final AtomicInteger checkpoints = new AtomicInteger();
     private final AtomicInteger releases = new AtomicInteger();
+    private final AtomicInteger cancels = new AtomicInteger();
 
     private StorageSpace space(boolean admission) {
         var space = new StorageSpace(usable::get, R, H, admission, Duration.ofSeconds(30), now::get);
@@ -42,8 +43,31 @@ class StorageSpaceTest {
             public void releaseViews() {
                 releases.incrementAndGet();
             }
+
+            @Override
+            public void cancelCompaction() {
+                cancels.incrementAndGet();
+            }
         });
         return space;
+    }
+
+    /** ADR 0009 decision F: compaction uses only what lies above the reserve, and stops below it. */
+    @Test
+    void aCompactionGetsTheRoomAboveTheReserveAndIsCanceledBelowIt() {
+        var space = space(true);
+        usable.set(R + 5);
+        assertEquals(5, space.roomAboveReserve(), "read now, not at the last sample");
+        space.sample();
+        assertEquals(0, cancels.get(), "Low lets a step run");
+        usable.set(R - 1);
+        assertEquals(0, space.roomAboveReserve());
+        space.sample();
+        assertEquals(1, cancels.get());
+        space.useProbe(() -> {
+            throw new java.io.UncheckedIOException(new java.io.IOException("injected"));
+        });
+        assertEquals(0, space.roomAboveReserve(), "no room is known");
     }
 
     @Test

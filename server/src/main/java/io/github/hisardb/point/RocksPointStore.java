@@ -54,6 +54,7 @@ final class RocksPointStore implements AutoCloseable {
     private final BeforeWrite beforeWrite;
     private final ByteString generation;
     private final PinnedSnapshots pins;
+    private final ValueCompactor compactor;
     private State state = new State(-1, -1, UNINITIALIZED_WATERMARK, 0);
     /** The profile the store holds, or null if no bootstrap wrote one. */
     private ClusterProfile storedProfile;
@@ -77,6 +78,9 @@ final class RocksPointStore implements AutoCloseable {
 
         /** A test hook may throw a {@link RocksDBException} to stand for a failed WAL sync at {@code point}. */
         default void beforeSync(SyncPoint point) throws RocksDBException {}
+
+        /** A test hook may throw a {@link RocksDBException} to stand for a failed compaction, or cancel the step. */
+        default void beforeCompaction(ValueCompactor.Step step) throws RocksDBException {}
     }
 
     /**
@@ -133,6 +137,7 @@ final class RocksPointStore implements AutoCloseable {
         new java.security.SecureRandom().nextBytes(id);
         generation = ByteString.copyFrom(id);
         pins = new PinnedSnapshots(db, values);
+        compactor = new ValueCompactor(db, values);
     }
 
     /** The directory of this store generation. */
@@ -151,12 +156,26 @@ final class RocksPointStore implements AutoCloseable {
     }
 
     /**
-     * Ends every scan view of this generation: refuses new pins, waits for open iterators and releases every
-     * snapshot. Callers run it before they take the state-machine monitor to close or replace the store; {@link #close()}
+     * Ends every scan view and compaction step of this generation: refuses new ones, cancels a running step and waits
+     * for it, waits for open iterators and releases every snapshot. Callers run it before they take the state-machine monitor to close or replace the store; {@link #close()}
      * runs it again as a backstop.
      */
     void closeViews() {
+        compactor.close();
         pins.close();
+    }
+
+    /**
+     * Runs one compaction step over the values that writes at most {@code room} bytes (ADR 0009 decision F). It takes
+     * no store monitor, so entries are applied and checkpoints captured meanwhile.
+     */
+    ValueCompactor.Result compactStep(long room) throws IOException {
+        return compactor.step(room, beforeWrite::beforeCompaction);
+    }
+
+    /** Asks a running compaction step to stop, without waiting for it. */
+    void cancelCompaction() {
+        compactor.cancel();
     }
 
     /** RocksDB's own count of the snapshots it holds for this generation. */
@@ -207,9 +226,13 @@ final class RocksPointStore implements AutoCloseable {
         }
     }
 
-    /** Options for every column family of a writable generation, which {@link #fixedGenerationBytes} reads too. */
+    /**
+     * Options for every column family of a writable generation, which {@link #fixedGenerationBytes} reads too. The bound
+     * on a compaction's bytes also bounds how much of the next level a table reaches, which keeps the steps of
+     * {@link ValueCompactor} small.
+     */
     static ColumnFamilyOptions familyOptions() {
-        return new ColumnFamilyOptions();
+        return new ColumnFamilyOptions().setMaxCompactionBytes(ValueCompactor.REACH_BYTES);
     }
 
     /**
@@ -804,6 +827,7 @@ final class RocksPointStore implements AutoCloseable {
             // Before the database: RocksDB.close frees it even under open snapshots and iterators. The state machine
             // has already ended this generation's views outside its monitor (closeViews), so this backstop finds no
             // borrower to wait for on those paths.
+            compactor.close();
             pins.close();
             closed = true;
             writes.close();

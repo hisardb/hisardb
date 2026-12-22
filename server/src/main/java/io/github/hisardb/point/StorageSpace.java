@@ -58,6 +58,9 @@ final class StorageSpace implements AutoCloseable {
 
         /** Reading the free space failed with an I/O error of the local storage, which fails stop (ADR 0007). */
         default void probeFailed(Throwable failure) {}
+
+        /** Space is below the reserve: a compaction that this node started must stop. */
+        default void cancelCompaction() {}
     }
 
     private final long reserveBytes;
@@ -110,6 +113,18 @@ final class StorageSpace implements AutoCloseable {
         return lastUsable;
     }
 
+    /**
+     * The usable bytes above the reserve, read now, or 0 if there are none or the probe fails. The next sample handles
+     * a failure.
+     */
+    long roomAboveReserve() {
+        try {
+            return Math.max(0, usable.getAsLong() - reserveBytes);
+        } catch (RuntimeException unavailable) {
+            return 0;
+        }
+    }
+
     void useActions(Actions actions) {
         this.actions = Objects.requireNonNull(actions, "actions");
     }
@@ -156,6 +171,7 @@ final class StorageSpace implements AutoCloseable {
                 runQuietly(() -> actions.requestCheckpoint());
             }
             if (now == Level.CRITICAL) {
+                runQuietly(() -> actions.cancelCompaction());
                 runQuietly(() -> actions.releaseViews());
             }
         }

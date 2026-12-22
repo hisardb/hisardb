@@ -100,43 +100,227 @@ class PointImageRecaptureIT {
     }
 
     /**
-     * The limit of the replacement: when no compaction runs after the Deletes, the live store itself keeps the deleted
-     * values and a new image would hold the same tables. Nothing is captured in vain, and the voters stay Low. (The
-     * flushes of the captures can cause a compaction of a few KiB, which allows one replacement.) A compaction of the
-     * values is what is missing: once one runs, the space returns.
+     * Decision F (M1-27): when RocksDB starts no compaction after the Deletes, the live store itself keeps the deleted
+     * values and a new image would hold the same tables. Every voter compacts them in a step of its own, replaces its
+     * image and returns to Normal without a new entry, and the leader admits a Put again.
      */
     @Test
     @Timeout(180)
-    void withoutACompactionTheDeletedValuesStayInTheLiveStoreAndNothingIsRecaptured() throws Exception {
+    void deletedValuesThatNoCompactionDropsAreCompactedBelowNormal() throws Exception {
+        returnsToNormalByCompacting(true);
+    }
+
+    /** As above for overwritten values, which leave no deletion behind. */
+    @Test
+    @Timeout(180)
+    void overwrittenValuesThatNoCompactionDropsAreCompactedBelowNormal() throws Exception {
+        returnsToNormalByCompacting(false);
+    }
+
+    private void returnsToNormalByCompacting(boolean delete) throws Exception {
+        try (var cluster = start()) {
+            int leader = cluster.awaitLeader();
+            if (delete) {
+                fillAndDelete(cluster, leader, VALUES / 2);
+            } else {
+                fillAndDelete(cluster, leader, 0);
+                try (var rpc = cluster.rpc(leader)) {
+                    for (int i = 0; i < VALUES / 2; i++) {
+                        rpc.stub().withDeadlineAfter(20, TimeUnit.SECONDS)
+                                .put(cluster.put(key(i), value(1_000 + i), 2_000 + i));
+                    }
+                }
+                awaitApplied(cluster, leader);
+            }
+            var bases = settledBases(cluster);
+            long live = delete ? VALUES / 2 : VALUES;
+            for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
+                assertTrue(PointStoreInspection.tableBytes(PointStoreInspection.liveStore(cluster.nodes().get(slot)))
+                        > (live + VALUES / 2 - 2L) * VALUE_BYTES, "the live store holds every old value");
+                assertEquals(0, cluster.nodes().get(slot).compactions(), "no step runs at Normal");
+                normalOnceTablesTakeAtMost(cluster, slot, (live + 4) * VALUE_BYTES);
+            }
+            for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
+                var node = cluster.nodes().get(slot);
+                await(() -> node.storage().level() == StorageSpace.Level.NORMAL && node.compactions() > 0,
+                        "the voter returns to Normal without a new entry");
+                assertEquals(bases.get(slot), node.logProgress().applied(), "nothing was applied");
+            }
+            try (var rpc = cluster.rpc(leader)) {
+                for (int i = VALUES / 2; i < VALUES; i++) {
+                    assertEquals(value(i), rpc.stub().withDeadlineAfter(20, TimeUnit.SECONDS)
+                            .get(io.github.hisardb.v1.GetRequest.newBuilder().setKey(key(i)).build())
+                            .getValue());
+                }
+                assertEquals(PutResponse.getDefaultInstance(), rpc.stub().withDeadlineAfter(20, TimeUnit.SECONDS)
+                        .put(cluster.put(key(0), value(1), 5_000)));
+            }
+        }
+    }
+
+    /**
+     * A step never takes the usable bytes below the reserve: with too little above it none runs, however often the
+     * sampler asks, and the voter says how much a step needs. With that much room the space returns.
+     */
+    @Test
+    @Timeout(180)
+    void aStepWithoutRoomAboveTheReserveIsReportedAndNotRun() throws Exception {
         try (var cluster = start()) {
             int leader = cluster.awaitLeader();
             fillAndDelete(cluster, leader, VALUES / 2);
             settledBases(cluster);
-            long limit = (VALUES / 2 + 4L) * VALUE_BYTES;
-            for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
-                normalOnceTablesTakeAtMost(cluster, slot, limit);
+            for (var node : cluster.nodes()) {
+                node.storage().useProbe(() -> R + VALUE_BYTES);
+            }
+            for (var node : cluster.nodes()) {
+                await(() -> node.lastCompaction().filter(last -> last.outcome() == ValueCompactor.Outcome.NO_ROOM)
+                        .isPresent(), "the voter reports that no step fits");
             }
             TimeUnit.SECONDS.sleep(3);
-            var before = cluster.nodes().stream().map(RatisPointNode::recaptures).toList();
-            // Sixty samples, each of which asks for a checkpoint.
-            TimeUnit.SECONDS.sleep(6);
-            assertEquals(before, cluster.nodes().stream().map(RatisPointNode::recaptures).toList(),
+            var recaptures = cluster.nodes().stream().map(RatisPointNode::recaptures).toList();
+            TimeUnit.SECONDS.sleep(3);
+            assertEquals(recaptures, cluster.nodes().stream().map(RatisPointNode::recaptures).toList(),
                     "nothing is captured in vain");
             for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
                 var node = cluster.nodes().get(slot);
-                assertTrue(node.recaptures() <= 1, "at most one replacement, for a small compaction");
-                assertEquals(StorageSpace.Level.LOW, node.storage().level());
+                assertEquals(0, node.compactions());
                 assertTrue(PointStoreInspection.tableBytes(PointStoreInspection.liveStore(node))
                         > (VALUES - 2L) * VALUE_BYTES, "the live store still holds every deleted value");
+                long needed = node.lastCompaction().orElseThrow().bytes();
+                assertTrue(needed > (VALUES - 2L) * VALUE_BYTES, "the step rewrites every table: " + needed);
+                node.storage().useProbe(() -> R + 2 * needed);
+                await(() -> node.compactions() > 0, "a step runs once it fits");
             }
+        }
+    }
+
+    /** Holds the first compaction step of the cluster until it is released. */
+    private static final class Hold implements CompactionGate {
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final AtomicBoolean first = new AtomicBoolean(true);
+
+        @Override
+        public void enter(ValueCompactor.Step step) {
+            if (first.getAndSet(false)) {
+                entered.countDown();
+                try {
+                    release.await(60, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    /**
+     * Something else takes the room while a step runs: below the reserve the voter cancels it, and entries are applied
+     * meanwhile. It runs again only with more room than it had, and then gives the space back.
+     */
+    @Test
+    @Timeout(180)
+    void aStepIsCanceledWhenTheUsableBytesFallBelowTheReserve() throws Exception {
+        var hold = new Hold();
+        try (var cluster = start(hold)) {
+            int leader = cluster.awaitLeader();
+            fillAndDelete(cluster, leader, VALUES / 2);
+            settledBases(cluster);
+            var node = cluster.nodes().get((leader + 1) % PointFaultCluster.VOTERS);
+            node.storage().useProbe(() -> R + H - 1);
+            assertTrue(hold.entered.await(60, TimeUnit.SECONDS), "a step starts");
             try (var rpc = cluster.rpc(leader)) {
-                assertThrows(StatusRuntimeException.class, () -> rpc.stub().withDeadlineAfter(20, TimeUnit.SECONDS)
-                        .put(cluster.put(key(0), value(1), 5_000)), "the leader keeps rejecting Puts");
+                rpc.stub().withDeadlineAfter(20, TimeUnit.SECONDS).put(cluster.put(key(VALUES), value(1), 5_000));
+            }
+            awaitApplied(cluster, leader);
+            node.storage().useProbe(() -> R - 1);
+            await(() -> node.storage().level() == StorageSpace.Level.CRITICAL, "the space is gone");
+            // The sample that sets the level cancels right after it.
+            TimeUnit.MILLISECONDS.sleep(300);
+            hold.release.countDown();
+            await(() -> node.canceledCompactions() == 1, "the step is canceled");
+            assertEquals(0, node.compactions());
+            assertFalse(node.health().stopped(), node.health().toString());
+            node.storage().useProbe(() -> R + H - 1);
+            await(() -> node.compactions() > 0, "a step runs again");
+            assertFalse(node.health().stopped(), node.health().toString());
+        }
+    }
+
+    /** RocksDB frees the database on close even under a compaction, so a close cancels the step and waits for it. */
+    @Test
+    @Timeout(180)
+    void aNodeThatClosesDuringAStepWaitsForIt() throws Exception {
+        var hold = new Hold();
+        try (var cluster = start(hold)) {
+            int leader = cluster.awaitLeader();
+            fillAndDelete(cluster, leader, VALUES / 2);
+            settledBases(cluster);
+            var node = cluster.nodes().get((leader + 1) % PointFaultCluster.VOTERS);
+            node.storage().useProbe(() -> R + H - 1);
+            assertTrue(hold.entered.await(60, TimeUnit.SECONDS), "a step starts");
+            var close = CompletableFuture.runAsync(() -> {
+                try {
+                    node.close();
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+            TimeUnit.SECONDS.sleep(2);
+            assertFalse(close.isDone(), "the close waits for the step");
+            hold.release.countDown();
+            close.get(60, TimeUnit.SECONDS);
+            assertEquals(0, node.compactions());
+            assertEquals(1, node.canceledCompactions(), "the step was canceled");
+        }
+    }
+
+    /** RocksDB refuses writes after a failed compaction: the voter fails stop (ADR 0007), and the others serve. */
+    @Test
+    @Timeout(180)
+    void aStepThatFailsOnTheDeviceFailsStop() throws Exception {
+        var failed = new AtomicBoolean();
+        try (var cluster = start(step -> {
+            failed.set(true);
+            throw new org.rocksdb.RocksDBException("injected", new org.rocksdb.Status(
+                    org.rocksdb.Status.Code.IOError, org.rocksdb.Status.SubCode.None, "injected"));
+        })) {
+            int leader = cluster.awaitLeader();
+            fillAndDelete(cluster, leader, VALUES / 2);
+            settledBases(cluster);
+            var node = cluster.nodes().get((leader + 1) % PointFaultCluster.VOTERS);
+            node.storage().useProbe(() -> R + H - 1);
+            await(() -> node.health().stopped(), "the voter fails stop");
+            assertTrue(node.health().toString().contains(RatisPointStateMachine.COMPACTION_FAILED),
+                    node.health().toString());
+            assertTrue(failed.get());
+            try (var rpc = cluster.rpc(leader)) {
+                assertEquals(PutResponse.getDefaultInstance(), rpc.stub().withDeadlineAfter(20, TimeUnit.SECONDS)
+                        .put(cluster.put(key(0), value(1), 5_000)));
+            }
+        }
+    }
+
+    /** Without deleted or overwritten values, a voter held below Normal neither compacts nor captures over and over. */
+    @Test
+    @Timeout(180)
+    void aBelowNormalVoterWithNothingToCompactStaysQuiet() throws Exception {
+        try (var cluster = start()) {
+            int leader = cluster.awaitLeader();
+            fillAndDelete(cluster, leader, 0);
+            settledBases(cluster);
+            for (var node : cluster.nodes()) {
+                node.storage().useProbe(() -> R + H - 1);
             }
             for (var node : cluster.nodes()) {
-                PointStoreInspection.compact(node);
-                await(() -> node.storage().level() == StorageSpace.Level.NORMAL, "a compaction gives the space back");
+                await(() -> node.lastCompaction().filter(last -> last.outcome() == ValueCompactor.Outcome.NOTHING_LEFT)
+                        .isPresent(), "the voter reports that nothing is left");
             }
+            TimeUnit.SECONDS.sleep(2);
+            var recaptures = cluster.nodes().stream().map(RatisPointNode::recaptures).toList();
+            var compactions = cluster.nodes().stream().map(RatisPointNode::compactions).toList();
+            TimeUnit.SECONDS.sleep(3);
+            assertEquals(recaptures, cluster.nodes().stream().map(RatisPointNode::recaptures).toList());
+            assertEquals(compactions, cluster.nodes().stream().map(RatisPointNode::compactions).toList());
         }
     }
 
@@ -214,8 +398,24 @@ class PointImageRecaptureIT {
         }
     }
 
+    @FunctionalInterface
+    private interface CompactionGate extends RocksPointStore.BeforeWrite {
+        void enter(ValueCompactor.Step step) throws org.rocksdb.RocksDBException;
+
+        @Override
+        default void beforeCompaction(ValueCompactor.Step step) throws org.rocksdb.RocksDBException {
+            enter(step);
+        }
+
+        @Override
+        default void beforeWrite(long term, long index, PointCommand command) {}
+    }
+
     private PointFaultCluster start() throws IOException {
-        RocksPointStore.BeforeWrite noGate = (term, index, command) -> {};
+        return start(step -> {});
+    }
+
+    private PointFaultCluster start(CompactionGate noGate) throws IOException {
         var cluster = PointFaultCluster.start(directory, List.of(noGate, noGate, noGate), (s, r) -> true, properties -> {
             properties.setLong(RatisPointNode.STORAGE_CHECKPOINT_SPACING_KEY, 100);
             properties.setLong(RatisPointNode.STORAGE_SAMPLE_KEY, 100);
