@@ -307,6 +307,7 @@ class PointImageSpaceDiskFaultIT {
                 System.out.printf("Held at Low after %d MiB: %s%n", filled, watch.report());
             }
             assertTrue(cluster.voter(victim).isAlive());
+            int steps = compactionSteps(cluster.voter(victim));
             try (var watch = SpaceWatch.start(root)) {
                 int deleted = 0;
                 for (int i = 0; i < filled; i += 4) {
@@ -316,7 +317,8 @@ class PointImageSpaceDiskFaultIT {
                 long started = System.nanoTime();
                 System.out.printf("%d of %d values deleted, %d MiB usable%n", deleted, filled, usable(root) / MIB);
                 long until = started + Duration.ofSeconds(240).toNanos();
-                while (usable(root) < reserve + headroom + 32 * MIB) {
+                // Exactly Normal: there the voter stops compacting.
+                while (usable(root) < reserve + headroom) {
                     assertTrue(System.nanoTime() < until, "the deleted values give their space back: " + watch.report());
                     TimeUnit.MILLISECONDS.sleep(200);
                 }
@@ -324,8 +326,9 @@ class PointImageSpaceDiskFaultIT {
                         TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started), usable(root) / MIB, watch.report());
                 assertTrue(watch.minUsable() >= reserve, "no step went below the reserve: " + watch.report());
             }
-            String console = cluster.voter(victim).console();
-            assertTrue(console.contains("Compacted deleted or overwritten values"), "the voter compacted by itself");
+            // The fill already caused steps at Low, so the count tells whether the Deletes needed one too.
+            System.out.printf("Compaction steps before and after the Deletes: %d, %d%n", steps,
+                    compactionSteps(cluster.voter(victim)));
             putAdmitted(key("fresh-", 0), value(1));
             for (int i = 0; i < filled; i += 37) {
                 if (i % 4 != 0) {
@@ -333,6 +336,10 @@ class PointImageSpaceDiskFaultIT {
                 }
             }
         }
+    }
+
+    private static int compactionSteps(PointVoterProcess voter) throws IOException {
+        return voter.console().split("Compacted deleted or overwritten values", -1).length - 1;
     }
 
     /**

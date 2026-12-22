@@ -2,7 +2,6 @@ package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -15,8 +14,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.TreeMap;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -263,7 +262,8 @@ class ValueCompactorTest {
         try (var store = deletedStore()) {
             var entered = new CountDownLatch(1);
             var release = new CountDownLatch(1);
-            var step = CompletableFuture.supplyAsync(() -> {
+            // Threads of their own: on two cores the common pool has one, and the step would keep the close from starting.
+            var step = new FutureTask<>(() -> {
                 try {
                     return store.compactor.step(Long.MAX_VALUE, planned -> {
                         entered.countDown();
@@ -277,13 +277,17 @@ class ValueCompactorTest {
                     throw new java.io.UncheckedIOException(failure);
                 }
             });
+            Thread.ofPlatform().daemon().start(step);
             assertTrue(entered.await(30, TimeUnit.SECONDS));
             assertEquals(Outcome.BUSY, store.compactor.step(Long.MAX_VALUE, planned -> {}).outcome());
-            var close = CompletableFuture.runAsync(store.compactor::close);
-            TimeUnit.MILLISECONDS.sleep(200);
-            assertFalse(close.isDone(), "the close waits");
+            var close = Thread.ofPlatform().daemon().start(store.compactor::close);
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (close.getState() != Thread.State.WAITING) {
+                assertTrue(close.isAlive() && System.nanoTime() < until, "the close waits");
+                TimeUnit.MILLISECONDS.sleep(5);
+            }
             release.countDown();
-            close.get(30, TimeUnit.SECONDS);
+            assertTrue(close.join(java.time.Duration.ofSeconds(30)), "the close ends after the step");
             assertEquals(Outcome.CANCELED, step.get(30, TimeUnit.SECONDS).outcome());
             assertThrows(StorageErrors.Inactive.class, () -> store.compactor.step(Long.MAX_VALUE, planned -> {}));
         }
