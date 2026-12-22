@@ -858,14 +858,14 @@ final class PointVoterProcess implements AutoCloseable {
 
     /**
      * The purging profile with both follower install switches on. A fail stop ends the child process, as in
-     * production; an answer has ten seconds to be consumed.
+     * production. An answer has the default time to be consumed. Ten seconds were too few: a leader that lost its majority
+     * stands for no election for ten seconds, and until then there may be no leader to consume it (M1-32).
      */
     static void installingTuning(RaftProperties properties) {
         purgingTuning(properties);
         properties.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, true);
         properties.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true);
         properties.set(RatisPointNode.FAIL_STOP_KEY, "exit");
-        properties.setLong(RatisPointNode.INSTALL_RELOAD_DEADLINE_KEY, 10_000);
     }
 
     /** Holds the checkpoint publication at one cut point, once armed, until the parent kills the process. */

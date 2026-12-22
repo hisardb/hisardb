@@ -265,10 +265,14 @@ final class FollowerInstall implements AutoCloseable {
         }
     }
 
-    /** A leader that still notifies does so with every heartbeat, well within a second. */
+    /**
+     * A third of the shortest election timeout. A leader that no longer notifies can lose its leadership in a few
+     * election timeouts, because this follower refuses its appends, and then nobody is there to name.
+     */
     private Duration reminderInterval() {
         var quarter = reloadDeadline.dividedBy(4);
-        return quarter.compareTo(Duration.ofSeconds(1)) < 0 ? quarter : Duration.ofSeconds(1);
+        var third = Duration.ofNanos(RatisPointNode.ELECTION_TIMEOUT_MIN.toLong(TimeUnit.NANOSECONDS) / 3);
+        return quarter.compareTo(third) < 0 ? quarter : third;
     }
 
     /**
