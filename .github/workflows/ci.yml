@@ -37,7 +37,7 @@ jobs:
             if mvn -B -ntp -q verify -pl server -am -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
               -Dit.test='PointInstallCrashIT#aFollowerFinishes*' -Dfailsafe.failIfNoSpecifiedTests=false > out.log 2>&1
             then echo "ROUND $k passed"; grep -h 'Time elapsed' server/target/failsafe-reports/*.txt | head -1
-            else echo "ROUND $k failed"; grep -E -A6 'No eligible' out.log | cut -c1-900 | head -20
+            else echo "ROUND $k failed"; grep -vE 'sun.misc|^Progress' out.log | cut -c1-500 | head -60; grep -E -A6 'No eligible' out.log | cut -c1-900 | head -20
               for f in server/target/child-consoles/*; do echo "CONSOLE $(basename "$f")"; grep -vE 'sun.misc|RoleInfo' "$f" | sed 's/org.apache.ratis.//g; s/@group-[0-9A-F]*//g' | cut -c1-420 | tail -n 6000; done
               break
             fi
