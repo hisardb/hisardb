@@ -149,7 +149,15 @@ final class RatisPointNode implements AutoCloseable {
     static RatisPointNode recover(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             RocksPointStore.BeforeWrite beforeWrite, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage,
             Consumer<RaftProperties> tuning) throws IOException {
-        return launch(directory, localId, group, incarnation, index -> {}, beforeWrite, allowPeerMessage,
+        return recover(directory, localId, group, incarnation, index -> {}, beforeWrite, allowPeerMessage, tuning);
+    }
+
+    /** Like the variant above, with the hook that runs on the log worker before it flushes an entry. */
+    static RatisPointNode recover(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning)
+            throws IOException {
+        return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
                 StartupOption.RECOVER, tuning, cut -> {});
     }
 

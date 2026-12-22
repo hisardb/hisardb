@@ -321,6 +321,20 @@ final class PointVoterProcess implements AutoCloseable {
         publish(control, "install-step", step.name());
     }
 
+    /** Like {@link #armInstallStep} for a child whose earlier hold was released; a null step holds nothing. */
+    void rearmInstallStep(FollowerInstall.Step step) throws IOException {
+        Files.deleteIfExists(control.resolve("install-step"));
+        Files.deleteIfExists(control.resolve("install-step-reached"));
+        Files.deleteIfExists(control.resolve("install-release"));
+        if (step != null) {
+            armInstallStep(step);
+        }
+    }
+
+    boolean heldAtInstallStep() {
+        return Files.exists(control.resolve("install-step-reached")) && !Files.exists(control.resolve("install-release"));
+    }
+
     FollowerInstall.Step awaitInstallStep() throws IOException, InterruptedException {
         return FollowerInstall.Step.valueOf(awaitFile("install-step-reached", INSTALL_TIMEOUT));
     }
@@ -328,6 +342,30 @@ final class PointVoterProcess implements AutoCloseable {
     /** Lets an install held at its armed step continue. */
     void releaseInstallStep() throws IOException {
         Files.writeString(control.resolve("install-release"), "");
+    }
+
+    /**
+     * Makes every sync of the Raft log and every vote of this child take {@code extra} longer, until
+     * {@link #endSlowSyncs} (M1-38).
+     */
+    void slowSyncs(Duration extra) throws IOException {
+        publish(control, "slow-sync", Long.toString(extra.toMillis()));
+    }
+
+    void endSlowSyncs() throws IOException {
+        Files.deleteIfExists(control.resolve("slow-sync"));
+    }
+
+    /** How many syncs and votes this child slowed down. */
+    long slowedSyncs() throws IOException {
+        Path log = control.resolve("slowed-syncs");
+        return Files.exists(log) ? Files.size(log) : 0;
+    }
+
+    /** The install steps this child passed, in order (children started with {@code installing}). */
+    List<String> installSteps() throws IOException {
+        Path log = control.resolve("install-steps");
+        return Files.exists(log) ? Files.readAllLines(log) : List.of();
     }
 
     /** Holds the child's next leader handover at {@code step} (ADR 0009, M1-15). */
@@ -643,12 +681,22 @@ final class PointVoterProcess implements AutoCloseable {
             java.util.function.Consumer<RaftProperties> profile = installing ? PointVoterProcess::installingTuning
                     : purging ? PointVoterProcess::purgingTuning : properties -> {};
             java.util.function.Consumer<RaftProperties> tuning = profile.andThen(extra);
+            // A voter syncs its term and vote before it answers a vote request.
+            org.apache.ratis.util.CodeInjectionForTesting.put("RaftServerImpl.requestVote",
+                    (local, remote, arguments) -> {
+                        slowDown(control);
+                        return true;
+                    });
             try (var node = recover && installing
-                    ? RatisPointNode.recover(directory, id, group, incarnation, (t, i, c) -> {}, allowed, tuning)
+                    ? RatisPointNode.recover(directory, id, group, incarnation, index -> slowDown(control),
+                            (t, i, c) -> {}, allowed, tuning)
                     // A plain restart keeps the Ratis defaults but honors the parent's isolation files.
                     : recover ? RatisPointNode.recover(directory, id, group, incarnation, (t, i, c) -> {}, allowed,
                             extra)
-                    : RatisPointNode.start(directory, id, group, incarnation, gate::beforeLogFlush,
+                    : RatisPointNode.start(directory, id, group, incarnation, index -> {
+                        gate.beforeLogFlush(index);
+                        slowDown(control);
+                    },
                             gate::beforeWrite, allowed, tuning, publication::at)) {
                 gate.node = node;
                 // ADR 0009 acceptance test 3: the cuts of a local checkpoint before the publisher's own.
@@ -668,6 +716,8 @@ final class PointVoterProcess implements AutoCloseable {
                 }));
                 if (installing) {
                     node.onInstallStep(step -> {
+                        Files.writeString(control.resolve("install-steps"), step.name() + "\n",
+                                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
                         Path armed = control.resolve("install-step");
                         if (Files.exists(armed) && Files.readString(armed).equals(step.name())) {
                             publish(control, "install-step-reached", step.name());
@@ -702,6 +752,22 @@ final class PointVoterProcess implements AutoCloseable {
                     server.shutdownNow();
                     server.awaitTermination(5, TimeUnit.SECONDS);
                 }
+            }
+        }
+
+        /** See {@link PointVoterProcess#slowSyncs}. */
+        private static void slowDown(Path control) {
+            try {
+                String extra = Files.readString(control.resolve("slow-sync"));
+                Files.writeString(control.resolve("slowed-syncs"), ".", java.nio.file.StandardOpenOption.CREATE,
+                        java.nio.file.StandardOpenOption.APPEND);
+                Thread.sleep(Long.parseLong(extra));
+            } catch (java.nio.file.NoSuchFileException normal) {
+                // Not slowed down.
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
             }
         }
 
