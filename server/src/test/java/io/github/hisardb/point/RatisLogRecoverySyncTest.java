@@ -32,14 +32,16 @@ class RatisLogRecoverySyncTest {
         new Random(1).nextBytes(open);
         Path segment = Files.write(current.resolve("log_inprogress_7"), open);
         Path closed = Files.write(current.resolve("log_0-6"), new byte[] {1, 2, 3});
-        Object openFile = key(segment);
         Object closedFile = key(closed);
         // An interrupted start leaves its copy, also of a segment that Ratis has closed since.
         Files.write(current.resolve("log_inprogress_7" + RatisLogRecovery.COPY_SUFFIX), new byte[] {9});
         Files.write(current.resolve("log_inprogress_0" + RatisLogRecovery.COPY_SUFFIX), new byte[] {9});
 
         for (int start = 0; start < 2; start++) {
+            Object openFile = key(segment);
             RatisLogRecovery.syncRetained(raft, group);
+            // Compared after each start: the number of a deleted file can be used again.
+            assertNotEquals(openFile, key(segment), "another file, so that no failed page of the old one remains");
             try (var files = Files.list(current)) {
                 assertEquals(List.of("log_0-6", "log_inprogress_7"),
                         files.map(file -> file.getFileName().toString()).sorted().toList());
@@ -48,7 +50,6 @@ class RatisLogRecoverySyncTest {
             assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(closed));
             assertEquals(closedFile, key(closed));
         }
-        assertNotEquals(openFile, key(segment), "another file, so that no failed page of the old one remains");
     }
 
     private static Object key(Path file) throws Exception {
