@@ -51,7 +51,7 @@ round() {
   if [ "$mode" != "e2fsck first" ]; then
     mount -o "$mode" "/dev/mapper/$name" "$at"
     before=$(intact "$at")
-    sleep 2
+    sleep 8
     umount "$at"
   fi
   status=0
