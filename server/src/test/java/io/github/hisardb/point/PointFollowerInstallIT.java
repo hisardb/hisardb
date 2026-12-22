@@ -269,6 +269,88 @@ class PointFollowerInstallIT {
         }
     }
 
+    /**
+     * M1-32: requests accepted before the install extend the follower's log past the leader's first entry while the
+     * install runs. The leader then sends entries instead of notifications, and Ratis refuses them until a notification
+     * consumes the answer. The follower must finish the install by itself and go on without a restart.
+     */
+    @Test
+    @Timeout(300)
+    void aFollowerThatCatchesUpWithTheLeadersLogDuringAnInstallGoesOn() throws Exception {
+        var gated = new AtomicInteger(-1);
+        var gateFrom = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        try (var cluster = start(cut -> {}, gates(gated, gateFrom, entered, release))) {
+            try {
+                int leader = cluster.awaitLeader();
+                int lagging = (leader + 1) % PointFaultCluster.VOTERS;
+                int other = (leader + 2) % PointFaultCluster.VOTERS;
+                var follower = cluster.nodes().get(lagging);
+                write(cluster, leader, 1, 5);
+                awaitApplied(follower, cluster.nodes().get(leader).logProgress().committed());
+                var reached = new java.util.concurrent.atomic.AtomicBoolean();
+                follower.onInstallStep(step -> {
+                    if (step == FollowerInstall.Step.PUBLISHED && !reached.get()) {
+                        // The held requests enter the log now, and the leader learns of it before the answer.
+                        release.countDown();
+                        long first = lowestSegmentStart(cluster.voterRoot(leader));
+                        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                        while (System.nanoTime() < until && (lastLogIndex(follower) < first
+                                || !nextIndexesReach(cluster.nodes().get(leader), first))) {
+                            Thread.sleep(20);
+                        }
+                        System.out.println("Published, leader's first entry " + first + ": " + follower.raftStateSummary()
+                                + " | " + cluster.nodes().get(leader).raftStateSummary());
+                        reached.set(lastLogIndex(follower) >= first
+                                && nextIndexesReach(cluster.nodes().get(leader), first));
+                    }
+                });
+
+                // Fill the segment, so that the leader starts a new one a few entries after the held one. The leader has
+                // only about eight requests under way to a follower, and the log can grow by no more than those.
+                write(cluster, leader, 6, 3, 3500);
+                awaitApplied(follower, cluster.nodes().get(leader).logProgress().committed());
+                // The first entry is held in its sync, and the requests after it wait for it outside the log.
+                long before = follower.logProgress().flushed();
+                gateFrom.set(before + 1);
+                gated.set(lagging);
+                int next = 9;
+                while (segmentStarts(cluster.voterRoot(leader)).getLast() <= before + 1) {
+                    write(cluster, leader, next++, 1, 3500);
+                }
+                assertTrue(entered.await(30, TimeUnit.SECONDS), "the follower's log sync is held");
+                write(cluster, leader, next, 12, 100);
+                next += 12;
+                var base = cluster.nodes().get(leader).takeCheckpoint(30).orElseThrow();
+                await(() -> lowestSegmentStart(cluster.voterRoot(leader)) > before + 1,
+                        "the leader purges the held entry");
+                awaitApplied(cluster.nodes().get(other), base.getIndex());
+                System.out.println("Held at " + (before + 1) + ": " + cluster.nodes().get(leader).raftStateSummary());
+                // A new connection makes the leader fall back to what the follower acknowledged.
+                isolated.set(lagging);
+                Thread.sleep(1000);
+                isolated.set(-1);
+
+                await(reached::get, "the log passes the leader's first entry before the answer");
+                write(cluster, leader, next, 20);
+                long target = cluster.nodes().get(leader).logProgress().committed();
+                await(() -> follower.logProgress().applied() >= target, "the follower goes on after the install");
+                System.out.println("After the install: " + follower.raftStateSummary());
+                assertTrue(follower.reloadsStarted() > 0, "Ratis consumed the answer");
+                assertTrue(follower.health().serving(), follower.health().toString());
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    /** Whether every follower's next entry, as the leader sees it, is one the leader still holds. */
+    private static boolean nextIndexesReach(RatisPointNode leader, long first) throws IOException {
+        var next = Pattern.compile("next=\\[([^]]*)]").matcher(leader.raftStateSummary());
+        return next.find() && Stream.of(next.group(1).split(", ")).allMatch(index -> Long.parseLong(index) >= first);
+    }
+
     /** Holds the log syncs of the gated voter from the given entry on. */
     private static List<java.util.function.LongConsumer> gates(AtomicInteger gated,
             java.util.concurrent.atomic.AtomicLong from, java.util.concurrent.CountDownLatch entered,
@@ -637,9 +719,14 @@ class PointFollowerInstallIT {
     }
 
     private static void write(PointFaultCluster cluster, int leader, int first, int count) throws Exception {
+        write(cluster, leader, first, count, 100);
+    }
+
+    private static void write(PointFaultCluster cluster, int leader, int first, int count, int valueBytes)
+            throws Exception {
         try (var rpc = cluster.rpc(leader)) {
             for (int i = first; i < first + count; i++) {
-                byte[] value = new byte[100];
+                byte[] value = new byte[valueBytes];
                 java.util.Arrays.fill(value, (byte) i);
                 var request = PutRequest.newBuilder().setKey(ByteString.copyFromUtf8("key-" + i % 6))
                         .setValue(ByteString.copyFrom(value)).setClusterIncarnation(cluster.incarnation())
@@ -655,13 +742,20 @@ class PointFollowerInstallIT {
     }
 
     private static long lowestSegmentStart(Path voterRoot) throws IOException {
+        return segmentStarts(voterRoot).getFirst();
+    }
+
+    /** The first index of each log segment, in order. */
+    private static List<Long> segmentStarts(Path voterRoot) throws IOException {
         Path current;
         try (Stream<Path> groups = Files.list(voterRoot.resolve("raft"))) {
             current = groups.filter(Files::isDirectory).findFirst().orElseThrow().resolve("current");
         }
         try (Stream<Path> files = Files.list(current)) {
-            return files.map(path -> SEGMENT.matcher(path.getFileName().toString())).filter(Matcher::matches)
-                    .mapToLong(m -> Long.parseLong(m.group(1) != null ? m.group(1) : m.group(2))).min().orElseThrow();
+            var starts = files.map(path -> SEGMENT.matcher(path.getFileName().toString())).filter(Matcher::matches)
+                    .map(m -> Long.valueOf(m.group(1) != null ? m.group(1) : m.group(2))).sorted().toList();
+            assertFalse(starts.isEmpty(), "the log has a segment");
+            return starts;
         }
     }
 

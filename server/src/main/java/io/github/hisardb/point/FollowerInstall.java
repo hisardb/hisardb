@@ -38,6 +38,8 @@ final class FollowerInstall implements AutoCloseable {
     private final Duration reloadDeadline;
     private final ExecutorService executor;
     private Attempt current;
+    /** Used by the install thread only. */
+    private Thread reminder;
     private volatile String leader;
     private volatile long needIndex;
     private volatile Throwable lastFailure;
@@ -110,9 +112,12 @@ final class FollowerInstall implements AutoCloseable {
         final CompletableFuture<TermIndex> future = new CompletableFuture<>();
         /** The term when Ratis handed over the notification, which it persists before the call. */
         final long term;
+        /** The leader's first entry in the notification that started the attempt. Ratis takes no lower one until its end. */
+        final TermIndex first;
 
-        Attempt(long term) {
+        Attempt(long term, TermIndex first) {
             this.term = term;
+            this.first = first;
         }
     }
 
@@ -125,7 +130,7 @@ final class FollowerInstall implements AutoCloseable {
 
     /**
      * {@code reloadDeadline} bounds the wait for Ratis to consume an answer: after it the node fails stop, because
-     * Ratis refuses appends until it consumes the answer and may never do so after a leader change.
+     * Ratis refuses appends until it consumes the answer.
      */
     FollowerInstall(RatisPointStateMachine machine, CheckpointPublisher publisher, RaftGroup group,
             com.google.protobuf.ByteString incarnation, RaftPeerId localId, Path voterRoot,
@@ -189,7 +194,7 @@ final class FollowerInstall implements AutoCloseable {
             return current.future;
         }
         needIndex = need;
-        var attempt = current = new Attempt(termOrUnknown());
+        var attempt = current = new Attempt(termOrUnknown(), first);
         try {
             executor.execute(() -> run(attempt));
         } catch (java.util.concurrent.RejectedExecutionException closing) {
@@ -215,8 +220,9 @@ final class FollowerInstall implements AutoCloseable {
                 var base = once();
                 long reloads = machine.reloadsStarted();
                 attempt.future.complete(base);
-                // The answer is the point of no return. Ratis consumes it on a later notification, or never.
-                machine.awaitReload(reloads, base, reloadDeadline);
+                // The answer is the point of no return. Ratis consumes it on a later notification. A leader that holds
+                // this follower's next entry sends none, so the follower then repeats the one it had.
+                machine.awaitReload(reloads, base, reloadDeadline, reminderInterval(), () -> remind(attempt));
                 return;
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -265,6 +271,32 @@ final class FollowerInstall implements AutoCloseable {
                 backoff = Math.min(MAX_BACKOFF_MILLIS, backoff * 2);
             }
         }
+    }
+
+    /** A leader that still notifies does so with every heartbeat, well within a second. */
+    private Duration reminderInterval() {
+        var quarter = reloadDeadline.dividedBy(4);
+        return quarter.compareTo(Duration.ofSeconds(1)) < 0 ? quarter : Duration.ofSeconds(1);
+    }
+
+    /**
+     * Repeats the notification of an answered attempt. On a thread of its own, because the call waits for the server's
+     * monitor and for the log's queue, and the reload deadline must hold meanwhile. One at a time.
+     */
+    private void remind(Attempt attempt) {
+        if (reminder != null && reminder.isAlive()) {
+            return;
+        }
+        reminder = new Thread(() -> {
+            try {
+                machine.repeatInstallNotification(attempt.first);
+            } catch (IOException | RuntimeException failure) {
+                // Tried again until the deadline, which then fails stop.
+                lastFailure = failure;
+            }
+        }, "point-install-reminder-" + localId);
+        reminder.setDaemon(true);
+        reminder.start();
     }
 
     /** One try: fetch, verify, fence, publish. Returns the position that is now this follower's published base. */

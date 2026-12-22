@@ -251,11 +251,12 @@ class PointInstallCrashIT {
     /**
      * The follower publishes the old leader's base, the leader dies before the answer, and the next leader still holds
      * the follower's next entry. Ratis 3.2.1 then refuses its appends until a notification consumes the answer, and
-     * the next leader never sends one. The follower fails stop and the restart recovers it from the published base.
+     * the next leader never sends one. The follower repeats the notification to itself (M1-32): it reloads the base
+     * without a restart, and the two voters that are left commit again.
      */
     @org.junit.jupiter.api.Test
     @Timeout(400)
-    void anAnswerThatTheNextLeaderNeverConsumesFailsStopAndTheRestartRecovers() throws Exception {
+    void aFollowerFinishesItsInstallWhenTheNextLeaderStillHoldsItsNextEntry() throws Exception {
         try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters();
             int leader = awaitLeader(cluster, -1);
@@ -276,18 +277,13 @@ class PointInstallCrashIT {
             awaitLeadership(cluster.voter(other));
             cluster.voter(victim).releaseInstallStep();
 
-            var exit = cluster.voter(victim).awaitExit(Duration.ofSeconds(90));
-            assertEquals(FailStop.EXIT_STATUS, exit.status(), exit.console());
-            assertTrue(exit.console().contains("did not consume the install answer"), exit.console());
+            write(cluster, awaitLeader(cluster, -1), 10);
+            long barrier = cluster.voter(other).sampleProgress().committed();
+            awaitApplied(cluster.voter(victim), barrier);
+            assertTrue(cluster.voter(victim).isAlive(), "no fail stop: the follower consumed its own answer");
             assertEquals(base, pointerOf(cluster, victim).orElseThrow().index(), "the answered base is published");
 
             cluster.recover(leader);
-            assertEquals(other, awaitLeader(cluster, victim), "the voter with the full log still leads");
-            write(cluster, other, 10);
-            long barrier = cluster.voter(other).sampleProgress().committed();
-            var restarted = cluster.recover(victim);
-            assertEquals(base, restarted.restoredFrom().orElseThrow(), "the restart uses the installed base");
-            awaitApplied(restarted, barrier);
             write(cluster, awaitLeader(cluster, -1), 5);
             awaitCaughtUp(cluster, -1);
             stopAndCompare(cluster, victim, base);

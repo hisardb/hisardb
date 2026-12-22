@@ -94,6 +94,12 @@ jobs:
           distribution: temurin
           java-version: '25'
           cache: maven
+          # Whichever workflow finishes first saves the cache for both, so both must resolve the same plugins ("clean"
+          # included): one that is missing is fetched from Maven Central in every run, which fails at its rate limit.
+          cache-dependency-path: |
+            **/pom.xml
+            .github/workflows/ci.yml
+            .github/workflows/disk-faults.yml
 
       - name: Record the toolchain and the fault layer
         run: |
@@ -107,7 +113,7 @@ jobs:
         env:
           TESTS: ${{ inputs.tests || '*DiskFaultIT' }}
         run: >-
-          mvn -B -ntp -pl server -am verify
+          mvn -B -ntp -pl server -am clean verify
           -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
           -Dit.test="$TESTS" -Dfailsafe.failIfNoSpecifiedTests=true
 

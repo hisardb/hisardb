@@ -1515,31 +1515,76 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /**
      * Waits until Ratis consumes an answered install, which it shows by starting a reload. Ratis 3.2.1 consumes an
-     * answer only on the next notification from a leader and refuses appends until then. After a leader change, a new
-     * leader that still holds the follower's next entry sends appends instead, so the answer can stay unconsumed for
-     * good, and so can a leader whose first entry is below the one that started the install (Ratis then fails a
-     * precondition on its notification). Then, and if the node was fenced or Ratis closed the division while it waited,
-     * the install is ambiguous after publication: fail stop. Returns early only when the node itself closes.
+     * answer only on the next notification from a leader and refuses appends until then. A leader sends none once it
+     * holds the follower's next entry: after a leader change, or when the follower's log grew past the leader's first
+     * entry while the install ran (M1-32). {@code remind} then runs at every {@code interval} without a reload. If the
+     * deadline passes, or the node was fenced or Ratis closed the division while it waited, the install is ambiguous
+     * after publication: fail stop. Returns early only when the node itself closes.
      */
-    synchronized void awaitReload(long startedBefore, TermIndex answered, java.time.Duration deadline)
-            throws InterruptedException {
+    void awaitReload(long startedBefore, TermIndex answered, java.time.Duration deadline, java.time.Duration interval,
+            Runnable remind) throws InterruptedException {
         long until = System.nanoTime() + deadline.toNanos();
         try {
-            while (reloadsStarted <= startedBefore && !closing && failure == null) {
-                long left = until - System.nanoTime();
-                if (left <= 0) {
-                    failStop("Ratis did not consume the install answer " + answered + " within " + deadline, null);
-                    return;
+            while (true) {
+                long next = Math.min(until - System.nanoTime(), interval.toNanos()) + System.nanoTime();
+                synchronized (this) {
+                    while (reloadsStarted <= startedBefore && !closing && failure == null
+                            && next - System.nanoTime() > 0) {
+                        java.util.concurrent.TimeUnit.NANOSECONDS.timedWait(this, next - System.nanoTime());
+                    }
+                    if (reloadsStarted > startedBefore || closing || failure != null) {
+                        return;
+                    }
+                    if (until - System.nanoTime() <= 0) {
+                        failStop("Ratis did not consume the install answer " + answered + " within " + deadline, null);
+                        return;
+                    }
                 }
-                java.util.concurrent.TimeUnit.NANOSECONDS.timedWait(this, left);
+                remind.run();
             }
         } finally {
             // Also when the wait is interrupted: a close by Ratis interrupts the install thread.
-            if (reloadsStarted <= startedBefore && (closing || failure != null) && !orderlyClose) {
-                failStop("The node was fenced or closed before Ratis consumed the install answer " + answered,
-                        failure);
+            synchronized (this) {
+                if (reloadsStarted <= startedBefore && (closing || failure != null) && !orderlyClose) {
+                    failStop("The node was fenced or closed before Ratis consumed the install answer " + answered,
+                            failure);
+                }
             }
         }
+    }
+
+    /**
+     * Gives this voter's own Ratis division the install notification for {@code first} again, in the name of the leader
+     * the division follows now (M1-32). To Ratis it is a repeated message of that leader, which Raft allows at any time:
+     * it is refused if the term has moved on, consumes a waiting answer, and otherwise changes nothing. The caller must
+     * not hold this monitor, because Ratis takes the server's monitor first. Does nothing while no leader is known.
+     */
+    void repeatInstallNotification(TermIndex first) throws IOException {
+        var server = getServer().getNow(null);
+        if (server == null) {
+            throw new StorageErrors.Inactive("The Raft server is not available", null);
+        }
+        var division = server.getDivision(getGroupId());
+        long term;
+        org.apache.ratis.protocol.RaftPeerId leader;
+        // Ratis changes the term and the leader in one hold of this monitor. Read apart, the old leader could be paired
+        // with the new term, and the division would then refuse the real leader of that term.
+        synchronized (division) {
+            term = division.getInfo().getCurrentTerm();
+            leader = division.getInfo().getLeaderId();
+        }
+        if (leader == null || leader.equals(division.getId())) {
+            return;
+        }
+        server.installSnapshot(org.apache.ratis.proto.RaftProtos.InstallSnapshotRequestProto.newBuilder()
+                .setServerRequest(org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto.newBuilder()
+                        .setRequestorId(leader.toByteString())
+                        .setReplyId(division.getId().toByteString())
+                        .setRaftGroupId(org.apache.ratis.util.ProtoUtils.toRaftGroupIdProtoBuilder(getGroupId())))
+                .setLeaderTerm(term)
+                .setNotification(org.apache.ratis.proto.RaftProtos.InstallSnapshotRequestProto.NotificationProto
+                        .newBuilder().setFirstAvailableTermIndex(first.toProto()))
+                .build());
     }
 
     @Override
