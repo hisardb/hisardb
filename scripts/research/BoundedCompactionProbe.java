@@ -33,7 +33,11 @@ import org.rocksdb.WriteOptions;
  *
  * <p>Run: {@code java -cp ~/.m2/repository/org/rocksdb/rocksdbjni/9.10.0/rocksdbjni-9.10.0.jar
  * scripts/research/BoundedCompactionProbe.java <empty directory> steps <room in MiB> <bound in MiB, 0 for the default>}
- * or {@code ... writes <bound in MiB>}. With {@code -Dverbose=true} it prints every step.
+ * or {@code ... writes <bound in MiB>} or {@code ... sustained <bound in MiB> <filled GiB> <overwritten GiB> <threads>}.
+ * With {@code -Dverbose=true} it prints every step.
+ *
+ * <p>The steps here run down to the last level, as the first version of M1-27 did. {@code ValueCompactor} stops after one
+ * level and has its own tests.
  */
 public class BoundedCompactionProbe {
     private static final int MIB = 1 << 20;
@@ -45,7 +49,12 @@ public class BoundedCompactionProbe {
         RocksDB.loadLibrary();
         Path root = Path.of(args[0]);
         if (args[1].equals("writes")) {
-            writes(root, Long.parseLong(args[2]) * MIB);
+            writes(root, Long.parseLong(args[2]) * MIB, 1, 2, 1);
+            return;
+        }
+        if (args[1].equals("sustained")) {
+            writes(root, Long.parseLong(args[2]) * MIB, Integer.parseInt(args[3]), Integer.parseInt(args[4]),
+                    Integer.parseInt(args[5]));
             return;
         }
         long room = Long.parseLong(args[2]);
@@ -184,8 +193,8 @@ public class BoundedCompactionProbe {
                 && Arrays.compareUnsigned(a.largestKey(), b.smallestKey()) >= 0;
     }
 
-    /** Fills 1 GiB of 4 KiB values, then overwrites 2 GiB of random keys. */
-    private static void writes(Path root, long bound) throws Exception {
+    /** Fills a store with 4 KiB values, then overwrites random keys as fast as the threads can. */
+    private static void writes(Path root, long bound, int filledGib, int overwrittenGib, int threads) throws Exception {
         try (var options = new Options().setCreateIfMissing(true); var writes = new WriteOptions();
                 var statistics = new Statistics()) {
             options.setStatistics(statistics);
@@ -193,22 +202,51 @@ public class BoundedCompactionProbe {
                 options.setMaxCompactionBytes(bound);
             }
             try (var db = RocksDB.open(options, root.resolve("live").toString())) {
+                int perGib = 1024 * MIB / 4096;
+                int keys = filledGib * perGib;
+                long started = System.nanoTime();
                 var random = new Random(1);
                 byte[] value = new byte[4096];
-                int keys = 1024 * MIB / 4096;
-                long started = System.nanoTime();
-                for (int i = 0; i < 3 * keys; i++) {
+                for (int i = 0; i < keys; i++) {
                     random.nextBytes(value);
-                    db.put(writes, key(i < keys ? i : random.nextInt(keys)), value);
+                    db.put(writes, key(i), value);
                 }
+                long filled = System.nanoTime();
+                var writers = new Thread[threads];
+                for (int t = 0; t < threads; t++) {
+                    int seed = 2 + t;
+                    writers[t] = Thread.ofPlatform().start(() -> {
+                        var own = new Random(seed);
+                        byte[] bytes = new byte[4096];
+                        for (long i = 0; i < (long) overwrittenGib * perGib / threads; i++) {
+                            own.nextBytes(bytes);
+                            try {
+                                db.put(writes, key(own.nextInt(keys)), bytes);
+                            } catch (org.rocksdb.RocksDBException failure) {
+                                throw new IllegalStateException(failure);
+                            }
+                        }
+                    });
+                }
+                long mostLevel0 = 0;
+                for (var writer : writers) {
+                    while (!writer.join(java.time.Duration.ofMillis(20))) {
+                        mostLevel0 = Math.max(mostLevel0,
+                                Long.parseLong(db.getProperty("rocksdb.num-files-at-level0")));
+                    }
+                }
+                long written = System.nanoTime();
                 settle(db);
                 var tables = db.getLiveFilesMetaData();
+                var levels = new java.util.TreeMap<Integer, Long>();
+                tables.forEach(t -> levels.merge(t.level(), t.size() / MIB, Long::sum));
                 System.out.printf("bound %d MiB: compactions wrote %d MiB, %d tables, %d above the last level, "
-                        + "%d MiB held, %.1f s, stalled %.1f s%n", bound / MIB,
+                        + "%d MiB held, filled in %.1f s, overwrote in %.1f s, all %.1f s, stalled %.1f s, "
+                        + "at most %d level 0 tables, MiB per level %s%n", bound / MIB,
                         statistics.getTickerCount(TickerType.COMPACT_WRITE_BYTES) / MIB, tables.size(),
                         tables.stream().filter(t -> t.level() < LAST_LEVEL).count(), held(root) / MIB,
-                        (System.nanoTime() - started) / 1e9,
-                        statistics.getTickerCount(TickerType.STALL_MICROS) / 1e6);
+                        (filled - started) / 1e9, (written - filled) / 1e9, (System.nanoTime() - started) / 1e9,
+                        statistics.getTickerCount(TickerType.STALL_MICROS) / 1e6, mostLevel0, levels);
             }
         }
         delete(root);

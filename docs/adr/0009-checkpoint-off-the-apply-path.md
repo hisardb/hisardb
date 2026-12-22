@@ -1,6 +1,6 @@
 # ADR 0009 | Checkpoints off the apply path, one hashing pass and a replay debt bound
 
-**Status** Accepted with conditions (maintainer decision, December 15, 2026); conditions met and final values approved (maintainer decision, December 16, 2026); implemented (M1-14). Amended by decision E (maintainer approval, December 22, 2026; M1-24). Proposed and revised after an independent adversarial review the same day. See "Maintainer decision" below. On acceptance it amends [ADR 0003](0003-follower-checkpoint-install.md) decision 7 (the checkpoint no longer stalls apply) and [ADR 0006](0006-storage-failure-restart-and-disk-full.md) (a new admission level, and the replay part of rule 9). Evidence: [M1-14 note](../research/2026-12-15-async-checkpoint.md) and [M1-11b measurements](../research/2026-12-15-checkpoint-cost.md).
+**Status** Accepted with conditions (maintainer decision, December 15, 2026); conditions met and final values approved (maintainer decision, December 16, 2026); implemented (M1-14). Amended by decision E (maintainer approval, December 22, 2026; M1-24) and decision F (approach approved the same day; M1-27). Proposed and revised after an independent adversarial review the same day. See "Maintainer decision" below. On acceptance it amends [ADR 0003](0003-follower-checkpoint-install.md) decision 7 (the checkpoint no longer stalls apply) and [ADR 0006](0006-storage-failure-restart-and-disk-full.md) (a new admission level, and the replay part of rule 9). Evidence: [M1-14 note](../research/2026-12-15-async-checkpoint.md) and [M1-11b measurements](../research/2026-12-15-checkpoint-cost.md).
 
 ## Context
 
@@ -123,7 +123,27 @@ The 400,000-entry trigger stays. The manifest format, SHA-256 per file and the p
    | Digest reuse (B1) | the same inode as the pinned image's file, not the same name |
 
    A pinned image stays until its pin closes, so its space returns only when the transfer ends.
-7. **What it does not do.** It gives back only what a compaction already replaced. If no compaction runs after the Deletes, the live store itself keeps the deleted values, and a new image would hold them too ([measurements](../research/2026-12-21-space-test-failures.md#when-no-compaction-runs)). Starting a compaction below Normal is a separate decision (M1-27). On a volume with no free byte at all the capture fails too and is retried after the backoff.
+7. **What it does not do.** It gives back only what a compaction already replaced. If no compaction runs after the Deletes, the live store itself keeps the deleted values, and a new image would hold them too ([measurements](../research/2026-12-21-space-test-failures.md#when-no-compaction-runs)). Decision F starts one. On a volume with no free byte at all the capture fails too and is retried after the backoff.
+
+### F. Compacting deleted and overwritten values below Normal
+
+*Amendment, M1-27. The maintainer approved the approach on December 22, 2026: bounded steps, none of which takes the usable bytes below `R`.*
+
+**Why.** RocksDB compacts when its levels grow or a large share of a level is deleted. A smaller Delete, or an overwrite, leaves the old values in place once writes stop. Below Normal the leader rejects the Puts that would trigger a compaction, so the space never returns ([M1-27 note](../research/2026-12-22-bounded-compaction.md)).
+
+1. **What a step is.** One pass of RocksDB's `compactRange` from one level into the next, started at a single key of one table. RocksDB would follow the key down to the last level. An event listener cancels the compaction as soon as the first pass is installed, so later passes never start. Candidates are the tables above the last level that overlap older ones: first those that no higher table covers, first those with deletions, then by the space they may free per byte written.
+2. **What bounds it.** `max_compaction_bytes` of the values is 128 MiB, instead of RocksDB's default of 1.6 GiB. RocksDB then cuts the tables it writes above the last level so that each reaches at most about that much of the next level, however thinly the deletions are spread. The other column families keep the default.
+3. **The floor.** The voter plans, from the table list, the most a pass can read: the tables that RocksDB must take together, or the neighbors it may add, up to twice `max_compaction_bytes`. A pass writes no more than it reads. A step starts only if this fits into the usable bytes above `R`, read at that moment, together with the memtable, 144 MiB for preallocated files, and one compaction of up to 256 MiB that RocksDB may start because the next level grew. So none starts at Critical.
+4. **When the plan is wrong.** An entry applied after the plan can make RocksDB start at a higher level with more input. The listener sees the input before RocksDB writes, and cancels a pass that reads more than planned. If something else takes the space and the voter falls below `R`, the sampler cancels the step. RocksDB removes what a canceled pass wrote. After such a cancel the voter waits 30 s, doubled up to 8 minutes while cancels repeat, and then tries in the same room.
+5. **When.** On the sampler's request, as for decision E: only below Normal and at most one round per checkpoint spacing. No publication may be pending, no install or reload may run, and the published image must have nothing to give back. The voter need not be idle, because Gets keep a leader at Low busy. A round runs steps while they fit and leaves half of its first room free, because the image still holds the old tables. Then the voter asks for a checkpoint and for decision E's replacement at once.
+6. **Why it ends.** A pass moves its table toward the last level, and no table is compacted twice at one level. Below Normal no new values arrive from this leader's clients, so the candidates run out.
+7. **When it cannot help.** If no step fits, or if nothing is left to compact, the voter logs that once, with the room a step needs, and keeps the outcome for metrics. It looks again at the next request, which reads only the table list. With the default sizes a pass into the last level needs about 400 MiB, a pass between higher levels about 656 MiB, and one from level 0 up to about 850 MiB. A table that does not fit does not keep the tables under it from being compacted. **With an `H` below about 400 MiB no step may ever fit,** and the operator has to free space or enlarge the volume.
+8. **Where it runs.** On a thread of its own, without any lock, so applying, captures and the replay debt check go on. RocksDB frees the database on close even under a running compaction. Therefore a close or a reload cancels the step and waits for it before it closes the store.
+9. **Failures.** A step that fails on the device, out of space included, or that meets damaged tables fails stop (ADR 0007, ADR 0006 decision 6), also if it was canceled.
+
+**What it does not cover.** RocksDB's own compactions take space as before, and `R` covers them. A step can cause more than the one that its room includes, though each is bounded as in point 2.
+
+**Alternatives.** RocksDB's `CompactOnDeletionCollector` also rewrites data at Normal, does not see overwrites and counts deletions, so a few Deletes of large values do not reach its trigger. A full `compactRange` needs as much free space as the store holds.
 
 ## Alternatives considered
 

@@ -55,6 +55,7 @@ final class RocksPointStore implements AutoCloseable {
     private final ByteString generation;
     private final PinnedSnapshots pins;
     private final ValueCompactor compactor;
+    private final ValueCompactor.Passes passes;
     private State state = new State(-1, -1, UNINITIALIZED_WATERMARK, 0);
     /** The profile the store holds, or null if no bootstrap wrote one. */
     private ClusterProfile storedProfile;
@@ -120,7 +121,7 @@ final class RocksPointStore implements AutoCloseable {
     }
 
     private RocksPointStore(Path directory, ByteString incarnation, int outcomeBudget, RocksDB db,
-            List<ColumnFamilyHandle> families, BeforeWrite beforeWrite) {
+            List<ColumnFamilyHandle> families, BeforeWrite beforeWrite, ValueCompactor.Passes passes) {
         this.directory = directory;
         this.incarnation = incarnation;
         this.outcomeBudget = outcomeBudget;
@@ -137,7 +138,8 @@ final class RocksPointStore implements AutoCloseable {
         new java.security.SecureRandom().nextBytes(id);
         generation = ByteString.copyFrom(id);
         pins = new PinnedSnapshots(db, values);
-        compactor = new ValueCompactor(db, values);
+        this.passes = passes;
+        compactor = new ValueCompactor(db, values, passes);
     }
 
     /** The directory of this store generation. */
@@ -157,8 +159,8 @@ final class RocksPointStore implements AutoCloseable {
 
     /**
      * Ends every scan view and compaction step of this generation: refuses new ones, cancels a running step and waits
-     * for it, waits for open iterators and releases every snapshot. Callers run it before they take the state-machine monitor to close or replace the store; {@link #close()}
-     * runs it again as a backstop.
+     * for it, waits for open iterators and releases every snapshot. Callers run it before they take the state-machine
+     * monitor to close or replace the store; {@link #close()} runs it again as a backstop.
      */
     void closeViews() {
         compactor.close();
@@ -226,13 +228,17 @@ final class RocksPointStore implements AutoCloseable {
         }
     }
 
-    /**
-     * Options for every column family of a writable generation, which {@link #fixedGenerationBytes} reads too. The bound
-     * on a compaction's bytes also bounds how much of the next level a table reaches, which keeps the steps of
-     * {@link ValueCompactor} small.
-     */
+    /** Options for every column family of a writable generation, which {@link #fixedGenerationBytes} reads too. */
     static ColumnFamilyOptions familyOptions() {
-        return new ColumnFamilyOptions().setMaxCompactionBytes(ValueCompactor.REACH_BYTES);
+        return new ColumnFamilyOptions();
+    }
+
+    /**
+     * Options for the values. The bound on a compaction's bytes also bounds how much of the next level a table reaches,
+     * which keeps the steps of {@link ValueCompactor} small.
+     */
+    static ColumnFamilyOptions valuesOptions() {
+        return familyOptions().setMaxCompactionBytes(ValueCompactor.REACH_BYTES);
     }
 
     /**
@@ -265,14 +271,17 @@ final class RocksPointStore implements AutoCloseable {
         RocksDB.loadLibrary();
         var handles = new ArrayList<ColumnFamilyHandle>();
         RocksDB opened = null;
-        try (var options = writableOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true);
-                var familyOptions = familyOptions()) {
+        var passes = new ValueCompactor.Passes(directory);
+        try (var options = writableOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)
+                .setListeners(List.of(passes));
+                var familyOptions = familyOptions(); var valuesOptions = valuesOptions()) {
             var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
-                    new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), familyOptions),
+                    new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), valuesOptions),
                     new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),
                     new ColumnFamilyDescriptor("expiry".getBytes(StandardCharsets.US_ASCII), familyOptions));
             opened = RocksDB.open(options, directory.toString(), descriptors, handles);
-            var store = new RocksPointStore(directory, incarnation, outcomeBudget, opened, handles, beforeWrite);
+            var store = new RocksPointStore(directory, incarnation, outcomeBudget, opened, handles, beforeWrite,
+                    passes);
             try {
                 store.syncWal(SyncPoint.OPENED);
             } catch (IOException failure) {
@@ -285,6 +294,7 @@ final class RocksPointStore implements AutoCloseable {
             if (opened != null) {
                 opened.close();
             }
+            passes.close();
             throw new IOException("Could not create point store", e);
         }
     }
@@ -342,6 +352,7 @@ final class RocksPointStore implements AutoCloseable {
         Files.createDirectory(build);
         var handles = new ArrayList<ColumnFamilyHandle>();
         RocksDB opened = null;
+        var passes = new ValueCompactor.Passes(directory);
         try {
             materialize(checkpointData, build, linker);
             if (staging != null) {
@@ -350,10 +361,11 @@ final class RocksPointStore implements AutoCloseable {
                 force(staging.getParent());
             }
             try (var options = writableOptions().setCreateIfMissing(false).setCreateMissingColumnFamilies(false)
-                    .setParanoidChecks(true).setWalRecoveryMode(WALRecoveryMode.AbsoluteConsistency);
-                    var familyOptions = familyOptions()) {
+                    .setParanoidChecks(true).setWalRecoveryMode(WALRecoveryMode.AbsoluteConsistency)
+                    .setListeners(List.of(passes));
+                    var familyOptions = familyOptions(); var valuesOptions = valuesOptions()) {
                 var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
-                        new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), familyOptions),
+                        new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), valuesOptions),
                         new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),
                         new ColumnFamilyDescriptor("expiry".getBytes(StandardCharsets.US_ASCII), familyOptions));
                 opened = RocksDB.open(options, directory.toString(), descriptors, handles);
@@ -370,7 +382,8 @@ final class RocksPointStore implements AutoCloseable {
                 throw new StorageErrors.CheckFailed(
                         "The restored checkpoint binding does not match the manifest version");
             }
-            var store = new RocksPointStore(directory, incarnation, MAX_OUTCOMES, opened, handles, beforeWrite);
+            var store = new RocksPointStore(directory, incarnation, MAX_OUTCOMES, opened, handles, beforeWrite,
+                    passes);
             store.state = restored;
             store.storedProfile = readProfile(opened, handles.get(0));
             store.checkpointIdentity = expectedIdentity;
@@ -384,16 +397,16 @@ final class RocksPointStore implements AutoCloseable {
             }
             return store;
         } catch (RocksDBException failure) {
-            abandonRestore(handles, opened, failure, directory, staging);
+            abandonRestore(handles, opened, passes, failure, directory, staging);
             throw new IOException("Could not restore the point store", failure);
         } catch (IOException | RuntimeException | Error failure) {
-            abandonRestore(handles, opened, failure, directory, staging);
+            abandonRestore(handles, opened, passes, failure, directory, staging);
             throw failure;
         }
     }
 
-    private static void abandonRestore(List<ColumnFamilyHandle> handles, RocksDB opened, Throwable failure,
-            Path... directories) {
+    private static void abandonRestore(List<ColumnFamilyHandle> handles, RocksDB opened,
+            ValueCompactor.Passes passes, Throwable failure, Path... directories) {
         for (ColumnFamilyHandle handle : handles) {
             try {
                 handle.close();
@@ -408,6 +421,7 @@ final class RocksPointStore implements AutoCloseable {
                 failure.addSuppressed(cleanup);
             }
         }
+        passes.close();
         for (Path directory : directories) {
             if (directory == null) {
                 continue;
@@ -833,6 +847,7 @@ final class RocksPointStore implements AutoCloseable {
             writes.close();
             families.forEach(ColumnFamilyHandle::close);
             db.close();
+            passes.close();
         }
     }
 }

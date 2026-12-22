@@ -31,6 +31,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * M1-11a: the space rules of ADR 0006 once the checkpoint image limit is gone (ADR 0003 decision 10, amended
@@ -269,14 +271,16 @@ class PointImageSpaceDiskFaultIT {
     /**
      * ADR 0009 decision F (M1-27): a leader at Low whose user deletes a quarter of the values, spread over all of them,
      * returns to Normal without another write. RocksDB starts no compaction for so few deletions, so the voter compacts
-     * in steps, none of which takes the usable bytes below R. H is the default here: near its top every step fits.
+     * in steps, none of which takes the usable bytes below R. With the default H every step fits near its top. The
+     * smaller H leaves little more room than one step needs, so a step that took more than planned would show.
      */
-    @Test
+    @ParameterizedTest
+    @ValueSource(ints = {1024, 640})
     @Timeout(900)
-    void anIdleLeaderCompactsThinlySpreadDeletesAndReturnsToNormal() throws Throwable {
+    void anIdleLeaderCompactsThinlySpreadDeletesAndReturnsToNormal(int headroomMib) throws Throwable {
         int victim = 0;
         long reserve = 256 * MIB;
-        long headroom = StorageSpace.DEFAULT_HEADROOM_BYTES;
+        long headroom = headroomMib * MIB;
         var options = options().with(RatisPointNode.STORAGE_RESERVE_KEY, reserve)
                 .with(RatisPointNode.STORAGE_HEADROOM_KEY, headroom);
         try (var cluster = DiskFaultCluster.start(directory, Set.of(victim), slot -> options, 2 * DEVICE_MEGABYTES,

@@ -555,9 +555,10 @@ final class RatisPointNode implements AutoCloseable {
             new java.util.concurrent.atomic.AtomicBoolean();
 
     /**
-     * Below Normal, starts one compaction step if the published image has no space to give back (ADR 0009 decision F).
-     * It runs on a thread of its own, because it can take seconds while the report thread watches the replay debt. Each
-     * request starts at most one step, and the image is replaced after it, so steps follow the checkpoint spacing.
+     * Below Normal, starts a round of compaction steps if the published image has no space to give back (ADR 0009
+     * decision F). It runs on a thread of its own, because it can take seconds while the report thread watches the
+     * replay debt. Each request starts at most one round, and the image is replaced after it, so rounds follow the
+     * checkpoint spacing.
      */
     private void startCompactionStep(StorageSpace space) {
         if (compacting.get() || !stateMachine.compactionAllowed() || !compacting.compareAndSet(false, true)) {
@@ -566,7 +567,7 @@ final class RatisPointNode implements AutoCloseable {
         Thread.ofPlatform().daemon().name("hisardb-value-compaction").start(() -> {
             boolean compacted = false;
             try {
-                compacted = stateMachine.compactDeletedValues(space.roomAboveReserve());
+                compacted = stateMachine.compactDeletedValues(space::roomAboveReserve);
             } finally {
                 compacting.set(false);
                 if (compacted) {

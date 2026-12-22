@@ -78,7 +78,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String CLOSE_SYNC_FAILED = "Point storage failed to sync at an orderly close";
     static final String INSTALL_STORAGE_FAILED = "Point storage failed during an install";
     static final String SPACE_PROBE_FAILED = "Point storage failed while reading its free space";
-    /** A failed compaction step left RocksDB with a background error, or met damaged tables. */
+    /** A compaction step failed to read or write its tables. */
     static final String COMPACTION_FAILED = "Point storage failed while compacting deleted values";
     static final String DEBT_SAMPLE_FAILED = "Raft log storage failed while sampling the replay debt";
     static final String CHECKPOINT_UNCERTAIN = "Point checkpoint publication is uncertain";
@@ -600,25 +600,33 @@ final class RatisPointStateMachine extends BaseStateMachine {
     /**
      * Whether a compaction step may start now (ADR 0009 decision F): no publication is pending, no install or reload
      * runs, and the published image holds no table that the live store lacks. While it does, replacing the image frees
-     * space for nothing, and the output of a further step would only add to what the image holds back.
+     * space for nothing, and the output of a further step would only add to what the image holds back. It never throws.
      */
     boolean compactionAllowed() {
-        if (checkpoints == null) {
+        try {
+            return checkpoints != null && compactionAllowedNow();
+        } catch (RuntimeException unavailable) {
+            LOG.log(System.Logger.Level.DEBUG, "Could not look for a compaction step", unavailable);
             return false;
         }
+    }
+
+    /** Whether no publication, install, reload or close keeps compaction steps off. */
+    private boolean compactionUnobstructed() {
         synchronized (snapshotLock) {
             takeOutcomeLocked();
             if (pending != null || installAttempt || published == null || !bootstrapApplied()) {
                 return false;
             }
             synchronized (this) {
-                if (closing || installing || failure != null) {
-                    return false;
-                }
+                return !closing && !installing && failure == null;
             }
         }
+    }
+
+    private boolean compactionAllowedNow() {
         try {
-            return checkpoints.supersededTableBytes() == 0;
+            return compactionUnobstructed() && checkpoints.supersededTableBytes() == 0;
         } catch (IOException unavailable) {
             if (StorageErrors.isIoError(unavailable)) {
                 failStopLater(CHECKPOINT_STORAGE_FAILED, unavailable);
@@ -628,10 +636,27 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
-     * Runs one compaction step that writes at most {@code room} bytes, on the calling thread and without a lock. A close
-     * or a reload cancels it. Returns whether it ran to its end. It never throws.
+     * Runs compaction steps on the calling thread and without a lock, each only if it fits into {@code room} as read
+     * right before it. The published image holds the tables that a step replaced, so each step leaves less room for the
+     * next, and further steps leave half of the first room to everything else. A close or a reload cancels a step.
+     * Returns whether a step ran to its end, so that the image should be replaced. It never throws.
      */
-    boolean compactDeletedValues(long room) {
+    boolean compactDeletedValues(java.util.function.LongSupplier room) {
+        long first = room.getAsLong();
+        if (!compactOnce(first, false)) {
+            return false;
+        }
+        while (compactionUnobstructed() && compactOnce(room.getAsLong() - first / 2, true)) {
+            // The step was counted.
+        }
+        return true;
+    }
+
+    /**
+     * Runs one step and returns whether it ran to its end. After a step of the same round, finding none is no news: the
+     * next round has the room that the new image gives back.
+     */
+    private boolean compactOnce(long room, boolean further) {
         ValueCompactor.Result result;
         try {
             result = store.compactStep(room);
@@ -641,11 +666,15 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 // The generation was closed, or RocksDB was busy.
                 LOG.log(System.Logger.Level.DEBUG, "No compaction step ran", stepFailure);
             } else {
-                // RocksDB refuses writes after a failed compaction, out of space included, so a retry cannot help
-                // (ADR 0006 decision 6, ADR 0007). Any other failure is a defect that would repeat.
+                // A failed write or read of the local storage, out of space included (ADR 0006 decision 6, ADR 0007),
+                // or damaged tables. Any other failure is a defect that would repeat.
                 LOG.log(System.Logger.Level.WARNING, "Compacting deleted values failed", stepFailure);
                 failStopLater(COMPACTION_FAILED, stepFailure);
             }
+            return false;
+        }
+        if (further && (result.outcome() == ValueCompactor.Outcome.NO_ROOM
+                || result.outcome() == ValueCompactor.Outcome.NOTHING_LEFT)) {
             return false;
         }
         var before = lastCompaction;

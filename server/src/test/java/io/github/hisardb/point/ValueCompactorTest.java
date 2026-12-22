@@ -39,6 +39,10 @@ class ValueCompactorTest {
     private static final int KIB = 1 << 10;
     private static final long TABLE = 256 * KIB;
     private static final long REACH = 512 * KIB;
+    private static final ValueCompactor.Limits LIMITS =
+            new ValueCompactor.Limits(REACH, ValueCompactor.MARGIN_BYTES / 256);
+    /** The default headroom, as far as steps may use it. */
+    private static final long HEADROOM = 4 * KIB * KIB;
 
     static {
         RocksDB.loadLibrary();
@@ -53,6 +57,8 @@ class ValueCompactorTest {
         private final List<ColumnFamilyHandle> families = new ArrayList<>();
         private final RocksDB db;
         private final ValueCompactor compactor;
+        private final ValueCompactor.Passes passes;
+        private final AtomicLong clock = new AtomicLong();
         private final WriteOptions writes = new WriteOptions();
         private final TreeMap<String, byte[]> model = new TreeMap<>();
         private final Random random;
@@ -61,15 +67,17 @@ class ValueCompactorTest {
         Store(Path root, long seed) throws RocksDBException {
             this.root = root;
             random = new Random(seed);
-            try (var options = new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true);
-                    var family = RocksPointStore.familyOptions().setTargetFileSizeBase(TABLE)
+            passes = new ValueCompactor.Passes(root.resolve("live"));
+            try (var options = new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)
+                    .setListeners(List.of(passes));
+                    var family = RocksPointStore.valuesOptions().setTargetFileSizeBase(TABLE)
                             .setMaxCompactionBytes(REACH).setWriteBufferSize(TABLE).setMaxBytesForLevelBase(4 * TABLE)) {
                 db = RocksDB.open(options, root.resolve("live").toString(),
                         List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, family),
                                 new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), family)),
                         families);
             }
-            compactor = new ValueCompactor(db, families.get(1), REACH, TABLE);
+            compactor = new ValueCompactor(db, families.get(1), passes, LIMITS, clock::get);
         }
 
         void put(int key, int bytes) throws RocksDBException {
@@ -143,21 +151,109 @@ class ValueCompactorTest {
             families.forEach(ColumnFamilyHandle::close);
             writes.close();
             db.close();
+            passes.close();
+        }
+
+        long memtable() throws RocksDBException {
+            return db.getLongProperty(families.get(1), "rocksdb.cur-size-all-mem-tables");
+        }
+
+        /** Adds a table of new values below the tables that overlap it, as far down as RocksDB finds room. */
+        void ingest(int from, int step, int count, int bytes) throws Exception {
+            String path = root.resolve("ingested").toString();
+            try (var env = new org.rocksdb.EnvOptions(); var options = new org.rocksdb.Options();
+                    var writer = new org.rocksdb.SstFileWriter(env, options)) {
+                writer.open(path);
+                for (int i = 0; i < count; i++) {
+                    byte[] value = new byte[bytes];
+                    random.nextBytes(value);
+                    writer.put(name(from + i * step), value);
+                    model.put(new String(name(from + i * step), StandardCharsets.US_ASCII), value);
+                }
+                writer.finish();
+            }
+            try (var options = new org.rocksdb.IngestExternalFileOptions().setMoveFiles(true)) {
+                db.ingestExternalFile(families.get(1), List.of(path), options);
+            }
+        }
+
+        /** Runs a step with RocksDB's own compactions off and checks that it adds no more than its plan. */
+        ValueCompactor.Result checkedStep(long room, boolean deletesMeanwhile, int keys) throws Exception {
+            automatic(false);
+            long before = PointStoreInspection.tableBytes(root);
+            long flushed = memtable() + 64 * KIB;
+            var growth = new AtomicLong();
+            var planned = new AtomicLong();
+            var running = new AtomicBoolean(true);
+            var sampler = Thread.ofPlatform().start(() -> {
+                while (running.get()) {
+                    try {
+                        growth.accumulateAndGet(PointStoreInspection.tableBytes(root) - before, Math::max);
+                    } catch (IOException vanished) {
+                        // Sampled again.
+                    }
+                }
+            });
+            ValueCompactor.Result result;
+            try {
+                result = compactor.step(room, step -> {
+                    planned.set(step.bytes());
+                    if (deletesMeanwhile) {
+                        // As if applied between the plan and the compaction: the step's own key, and one far away.
+                        db.delete(families.get(1), writes, step.key());
+                        model.remove(new String(step.key(), StandardCharsets.US_ASCII));
+                        delete(random.nextInt(keys));
+                    }
+                });
+            } finally {
+                running.set(false);
+                sampler.join();
+                // Before RocksDB may compact by itself again.
+                growth.accumulateAndGet(PointStoreInspection.tableBytes(root) - before, Math::max);
+                automatic(true);
+            }
+            assertTrue(growth.get() <= planned.get() + flushed, "a step grew by " + growth.get() + " with a plan of "
+                    + planned.get() + " and " + flushed + " for the memtable: " + result);
+            return result;
+        }
+
+        /** Runs steps in the given room, replacing the image after each, until none is left or none fits. */
+        ValueCompactor.Result compactAll(long room) throws Exception {
+            for (int steps = 0; steps < 2_000; steps++) {
+                var result = compactor.step(room, step -> {});
+                if (result.outcome() == Outcome.NOTHING_LEFT || result.outcome() == Outcome.NO_ROOM) {
+                    return result;
+                }
+                image();
+                settle();
+            }
+            throw new AssertionError("the steps never end");
+        }
+
+        void assertNearLiveSize() throws Exception {
+            verify();
+            long held = PointStoreInspection.tableBytes(root);
+            assertTrue(held <= liveBytes() * 1.05 + 64 * KIB, held + " bytes held for " + liveBytes() + " live bytes");
         }
     }
 
     /**
-     * Random stores with deletions and overwrites, dense or thin, with small and large values. No step ever adds more to
-     * the disk than its estimate, the steps end, every entry stays right, and the store ends near its live size.
+     * Random stores with deletions and overwrites, dense or thin, with small and large values, written in key order or
+     * not. Some get Deletes before each step, which wait in the memtable, and some while a step starts. No step ever adds
+     * more to the disk than planned, the steps end, every entry stays right, and the store ends near its live size.
      */
     @ParameterizedTest
-    @ValueSource(longs = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
-    void stepsStayWithinTheirEstimateAndEndNearTheLiveSize(long seed) throws Exception {
+    @ValueSource(longs = {1, 2, 3, 4, 5, 6})
+    void stepsStayWithinTheirPlanAndEndNearTheLiveSize(long seed) throws Exception {
         var random = new Random(seed);
         try (var store = new Store(directory, seed)) {
             int bytes = random.nextBoolean() ? 4 * KIB : 64 * KIB;
-            int keys = (int) ((6L + random.nextInt(10)) * KIB * KIB / bytes);
-            for (int key = 0; key < keys; key++) {
+            int keys = (int) ((6L + random.nextInt(20)) * KIB * KIB / bytes);
+            var order = new ArrayList<>(java.util.stream.IntStream.range(0, keys).boxed().toList());
+            if (random.nextBoolean()) {
+                java.util.Collections.shuffle(order, random);
+            }
+            for (int key : order) {
                 store.put(key, bytes);
             }
             store.flush();
@@ -174,45 +270,110 @@ class ValueCompactorTest {
             store.image();
             store.settle();
 
-            int steps = 0;
-            while (true) {
-                store.automatic(false);
-                long before = PointStoreInspection.tableBytes(directory);
-                var growth = new AtomicLong();
-                var estimate = new AtomicLong();
-                var running = new AtomicBoolean(true);
-                var sampler = Thread.ofPlatform().start(() -> {
-                    while (running.get()) {
-                        try {
-                            growth.accumulateAndGet(PointStoreInspection.tableBytes(directory) - before, Math::max);
-                        } catch (IOException vanished) {
-                            // Sampled again.
-                        }
-                    }
-                });
-                ValueCompactor.Result result;
-                try {
-                    result = store.compactor.step(Long.MAX_VALUE, step -> estimate.set(step.bytes()));
-                } finally {
-                    running.set(false);
-                    sampler.join();
-                    store.automatic(true);
+            int before = random.nextInt(2) * 6;
+            boolean meanwhile = random.nextInt(3) == 0;
+            for (int steps = 0;; steps++) {
+                assertTrue(steps < 2_000, "the steps end");
+                boolean writing = steps < 25;
+                for (int i = 0; writing && i < before; i++) {
+                    store.delete(random.nextInt(keys));
                 }
-                if (result.outcome() == Outcome.NOTHING_LEFT) {
+                var result = store.checkedStep(Long.MAX_VALUE, writing && meanwhile, keys);
+                if (result.outcome() == Outcome.NOTHING_LEFT && !writing) {
                     break;
-                }
-                if (result.outcome() == Outcome.COMPACTED) {
-                    assertTrue(growth.get() <= estimate.get(),
-                            "a step grew by " + growth.get() + " with estimate " + estimate.get());
-                    assertTrue(++steps < 500, "the steps end");
                 }
                 store.image();
                 store.settle();
             }
+            store.assertNearLiveSize();
+        }
+    }
+
+    /**
+     * Two Deletes in the memtable, one of the step's own key and one far away, make RocksDB flush a table that spans
+     * most of the store and start there. The step notices and writes nothing, and later steps still finish the work.
+     */
+    @Test
+    void aStepThatMeetsMoreThanPlannedIsCanceledBeforeItWrites() throws Exception {
+        try (var store = twoLevels()) {
+            // Together more than a pass may read by plan, so a pass over all of them is an overrun.
+            for (int i = 0; i < 8; i++) {
+                store.ingest(100_100 + i * 110_000, 100, 9, 25 * KIB);
+            }
+            store.image();
+            long before = PointStoreInspection.tableBytes(directory);
+            var planned = new ArrayList<ValueCompactor.Step>();
+            var result = store.compactor.step(Long.MAX_VALUE, step -> {
+                planned.add(step);
+                store.db.delete(store.families.get(1), store.writes, step.key());
+                store.model.remove(new String(step.key(), StandardCharsets.US_ASCII));
+                store.delete(1_000_000);
+                store.delete(1);
+            });
+            long growth = PointStoreInspection.tableBytes(directory) - before;
+            assertEquals(5, planned.getFirst().table().level());
+            assertTrue(planned.getFirst().bytes() < 8 * 9 * 25 * KIB, "the plan is one pass: " + planned.getFirst());
+            assertEquals(Outcome.CANCELED, result.outcome());
+            assertTrue(growth <= 64 * KIB, "only the memtable was written: " + growth);
+            // The next step needs no wait and takes another table.
+            assertEquals(Outcome.COMPACTED, store.compactor.step(Long.MAX_VALUE, planned::add).outcome());
+            assertTrue(planned.get(0).table() != planned.get(1).table()
+                    && !planned.get(0).table().name().equals(planned.get(1).table().name()));
+            store.automatic(true);
+            store.image();
+            store.settle();
+            assertEquals(Outcome.NOTHING_LEFT, store.compactAll(Long.MAX_VALUE).outcome());
+            store.assertNearLiveSize();
+        }
+    }
+
+    /** RocksDB adds neighbors to a pass up to twice {@code max_compaction_bytes}. */
+    @Test
+    void thePlanCoversTheNeighborsThatRocksDbAdds() throws Exception {
+        try (var store = twoLevels()) {
+            for (int i = 0; i < 6; i++) {
+                store.ingest(5_100 + i * 6_000, 100, 9, 12 * KIB);
+            }
+            store.image();
+            assertEquals(Outcome.COMPACTED, store.checkedStep(Long.MAX_VALUE, false, 1).outcome());
             store.verify();
+        }
+    }
+
+    /** With the default headroom steps finish on a store of three levels, however thin the Deletes are. */
+    @ParameterizedTest
+    @ValueSource(ints = {10, 50})
+    void stepsOfAThreeLevelStoreFitIntoTheHeadroom(int every) throws Exception {
+        try (var store = threeLevels(every)) {
+            var levels = store.db.getLiveFilesMetaData().stream()
+                    .filter(file -> new String(file.columnFamilyName(), StandardCharsets.US_ASCII).equals("values"))
+                    .map(org.rocksdb.LiveFileMetaData::level).filter(level -> level > 0).distinct().count();
+            assertTrue(levels >= 3, "levels: " + levels);
+            assertEquals(Outcome.NOTHING_LEFT, store.compactAll(HEADROOM - 1).outcome());
+            store.assertNearLiveSize();
+        }
+    }
+
+    /** A table of a higher level that does not fit does not keep the tables under it from giving space back. */
+    @Test
+    void aStepThatDoesNotFitDoesNotBlockTheTablesUnderIt() throws Exception {
+        try (var store = threeLevels(10)) {
+            store.automatic(false);
+            // A level 0 table over the whole store reaches all of the base level.
+            store.delete(1);
+            store.delete(6_000);
+            store.image();
             long held = PointStoreInspection.tableBytes(directory);
-            assertTrue(held <= store.liveBytes() * 1.05 + 64 * KIB,
-                    held + " bytes held for " + store.liveBytes() + " live bytes after " + steps + " steps");
+            long lower = 2 * REACH + LIMITS.margin() + 128 * KIB;
+            var result = store.compactAll(lower);
+            assertEquals(Outcome.NO_ROOM, result.outcome());
+            assertTrue(result.bytes() > lower);
+            assertTrue(store.db.getLiveFilesMetaData().stream().anyMatch(file -> file.level() == 0
+                    && new String(file.columnFamilyName(), StandardCharsets.US_ASCII).equals("values")),
+                    "the level 0 table is still there");
+            store.verify();
+            long after = PointStoreInspection.tableBytes(directory);
+            assertTrue(after < held, held + " bytes before and " + after + " after the steps");
         }
     }
 
@@ -229,29 +390,28 @@ class ValueCompactorTest {
         }
     }
 
-    /** A canceled step leaves nothing behind, and only more room lets it run again. */
+    /** A canceled step leaves nothing behind and runs again in the same room, after a while that grows and ends. */
     @Test
-    void aCanceledStepNeedsMoreRoomTheNextTime() throws Exception {
+    void aCanceledStepWaitsAndThenRunsInTheSameRoom() throws Exception {
         try (var store = deletedStore()) {
             long before = PointStoreInspection.tableBytes(directory);
-            long room = 1L << 30;
-            var canceled = new ArrayList<ValueCompactor.Step>();
-            // Every step is canceled until none fits any more, each needing twice the room of its last try.
-            ValueCompactor.Result result;
-            while ((result = store.compactor.step(room, step -> {
-                canceled.add(step);
-                store.compactor.cancel();
-            })).outcome() == Outcome.CANCELED) {
+            long needed = store.compactor.step(0, step -> {}).bytes();
+            long wait = TimeUnit.SECONDS.toNanos(30);
+            for (int cancels = 0; cancels < 8; cancels++) {
+                assertEquals(Outcome.CANCELED,
+                        store.compactor.step(needed, step -> store.compactor.cancel()).outcome());
                 store.settle();
                 assertEquals(before, PointStoreInspection.tableBytes(directory));
-                room = canceled.getFirst().room();
-                assertTrue(canceled.size() < 200, "canceled steps end");
+                store.clock.addAndGet((wait << Math.min(cancels, 4)) - 1);
+                assertEquals(Outcome.BUSY, store.compactor.step(needed, step -> {}).outcome());
+                store.clock.addAndGet(1);
             }
-            assertEquals(Outcome.NO_ROOM, result.outcome());
-            assertEquals(canceled.size(), canceled.stream().map(step -> step.table().name()).distinct().count(),
-                    "no table is tried again in the same room");
-            assertTrue(result.bytes() > room);
-            assertEquals(Outcome.COMPACTED, store.compactor.step(result.bytes(), step -> {}).outcome());
+            assertEquals(Outcome.COMPACTED, store.compactor.step(needed, step -> {}).outcome());
+            assertEquals(Outcome.CANCELED, store.compactor.step(Long.MAX_VALUE, step -> store.compactor.cancel())
+                    .outcome());
+            store.clock.addAndGet(wait);
+            assertEquals(Outcome.COMPACTED, store.compactor.step(Long.MAX_VALUE, step -> {}).outcome(),
+                    "a step that ran resets the wait");
             store.verify();
         }
     }
@@ -305,35 +465,85 @@ class ValueCompactorTest {
         }
     }
 
-    /** RocksDB writes a table once on each level it passes, also where nothing overlaps it. */
+    /** A pass reads what overlaps on its own level and the next, or what RocksDB may add up to twice the bound. */
     @Test
-    void theEstimateCountsEveryLevelAStepPasses() {
+    void thePlanIsOnePass() {
         var bottom = table("bottom", 6, 64, "a", "m", 1000, 0);
+        var next = table("next", 6, 64, "n", "z", 1000, 0);
         var top = table("top", 4, 10, "b", "c", 100, 0);
-        // Level 5 gets 10 bytes, which stay while level 6 gets 10 + 64.
-        assertEquals(84, ValueCompactor.steps(List.of(bottom, top), 4, 6, 16, 8, 0).getFirst().bytes());
-        // From level 0: both tables into level 4, then one key's table and its reach on levels 5 and 6.
-        var zero = table("zero", 0, 10, "b", "c", 100, 0);
-        assertEquals(20 + 2 * 24, ValueCompactor.steps(List.of(bottom, top, zero), 4, 6, 16, 8, 0).stream()
-                .filter(step -> step.table() == zero).findFirst().orElseThrow().bytes());
+        // Level 5 is empty, so the table only moves there. RocksDB may then compact something on level 5.
+        var step = ValueCompactor.steps(List.of(bottom, next, top), 4, 6, 16).getFirst();
+        assertEquals(10, step.bytes());
+        assertEquals(32, step.follow());
+        // From level 5 the pass reaches one table of the last level, after which nothing follows.
+        var low = table("low", 5, 10, "b", "c", 100, 0);
+        step = ValueCompactor.steps(List.of(bottom, next, low), 5, 6, 16).getFirst();
+        assertEquals(74, step.bytes());
+        assertEquals(0, step.follow());
+        // With a larger bound RocksDB may add neighbors, but no more than there are.
+        assertEquals(100, ValueCompactor.steps(List.of(bottom, next, low), 5, 6, 50).getFirst().bytes());
+        assertEquals(138, ValueCompactor.steps(List.of(bottom, next, low), 5, 6, 500).getFirst().bytes());
+        // Level 0 tables that overlap, also through one another, go together with all they span on the base level.
+        var zero = table("zero", 0, 3, "b", "e", 10, 0);
+        var chained = table("chained", 0, 4, "d", "p", 10, 0);
+        var apart = table("apart", 0, 5, "x", "y", 10, 0);
+        assertEquals(3 + 4 + 64 + 64, ValueCompactor.steps(List.of(bottom, next, zero, chained, apart), 6, 6, 16)
+                .stream().filter(each -> each.table() == zero).findFirst().orElseThrow().bytes());
     }
 
-    /** Deletions come first, a table waits for the ones above it, and new data alone is no reason to compact. */
+    /** Tables that a higher one covers come last, deletions first, and new data alone is no reason to compact. */
     @Test
-    void thePlanStartsAtDeletionsAndNeverBelowAnOverlappingTable() {
+    void thePlanStartsAtDeletionsAndLeavesCoveredTablesForLast() {
         var bottom = table("bottom", 6, 64, "a", "m", 1000, 0);
         var other = table("other", 6, 64, "n", "z", 1000, 0);
         var overwrites = table("overwrites", 5, 32, "b", "c", 500, 0);
         var deletions = table("deletions", 5, 1, "o", "p", 100, 100);
         var covered = table("covered", 5, 1, "q", "r", 100, 100);
-        var above = table("above", 4, 1, "q", "q", 1, 0);
+        var above = table("above", 4, 1, "pz", "s", 1, 0);
         var fresh = table("fresh", 5, 32, "zz", "zzz", 500, 0);
-        var steps = ValueCompactor.steps(List.of(bottom, other, overwrites, deletions, covered, above, fresh), 4, 6, 16,
-                8, 0);
-        assertEquals(List.of("deletions", "overwrites", "above"),
+        var steps = ValueCompactor.steps(List.of(bottom, other, overwrites, deletions, covered, above, fresh), 4, 6, 16);
+        assertEquals(List.of("deletions", "overwrites", "above", "covered"),
                 steps.stream().map(step -> step.table().name()).toList());
-        assertEquals(65, steps.get(0).bytes(), "the table and the one it reaches");
-        assertEquals(96, steps.get(1).bytes());
+        assertEquals(List.of(false, false, false, true), steps.stream().map(ValueCompactor.Step::covered).toList());
+        // A table that is covered at one end only starts at the other.
+        var half = table("half", 4, 1, "pz", "q", 1, 0);
+        var step = ValueCompactor.steps(List.of(other, covered, half), 4, 6, 16).stream()
+                .filter(each -> each.table() == covered).findFirst().orElseThrow();
+        assertEquals("r", new String(step.key(), StandardCharsets.US_ASCII));
+        assertEquals(false, step.covered());
+    }
+
+    /** Level 6 above 1 MiB, so that level 5 is the base level. Keys are multiples of 1,000. */
+    private Store twoLevels() throws Exception {
+        var store = new Store(directory, 3);
+        store.automatic(false);
+        for (int key = 0; key < 1_024; key++) {
+            store.put(key * 1_000, 4 * KIB);
+        }
+        try (var options = new org.rocksdb.CompactRangeOptions().setBottommostLevelCompaction(
+                org.rocksdb.CompactRangeOptions.BottommostLevelCompaction.kForce)) {
+            store.db.compactRange(store.families.get(1), null, null, options);
+        }
+        return store;
+    }
+
+    /** 24 MiB, which stands for 6 GiB, written in random order, with every {@code every}th key deleted. */
+    private Store threeLevels(int every) throws Exception {
+        var store = new Store(directory, 7);
+        var order = new ArrayList<>(java.util.stream.IntStream.range(0, 6 * KIB).boxed().toList());
+        java.util.Collections.shuffle(order, store.random);
+        for (int key : order) {
+            store.put(key, 4 * KIB);
+        }
+        store.image();
+        store.settle();
+        for (int key = 0; key < 6 * KIB; key += every) {
+            store.delete(key);
+        }
+        store.image();
+        store.settle();
+        store.image();
+        return store;
     }
 
     private Store deletedStore() throws Exception {

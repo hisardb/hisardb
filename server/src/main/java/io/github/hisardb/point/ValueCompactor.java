@@ -1,6 +1,10 @@
 package io.github.hisardb.point;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -9,33 +13,46 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.LongSupplier;
+import org.rocksdb.AbstractEventListener;
 import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.CompactRangeOptions;
+import org.rocksdb.CompactionJobInfo;
+import org.rocksdb.CompactionReason;
 import org.rocksdb.LiveFileMetaData;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
 
 /**
  * Compacts one store generation's values in bounded steps, so that deleted and overwritten values give their space back
- * although RocksDB's own triggers do not fire (ADR 0009 decision F). A step is one {@code compactRange}. Its tables stay
- * on disk until it ends, and until a new image replaces the published one, so a step runs only if everything it may
- * write fits into the room the caller gives.
+ * although RocksDB's own triggers do not fire (ADR 0009 decision F). The tables a step replaces stay on disk until a new
+ * image replaces the published one, so a step runs only if everything it may write fits into the room the caller gives.
  *
- * <p>RocksDB cuts the tables it writes above the last level so that each reaches at most {@link #REACH_BYTES} of the
- * next level. That option is what keeps the steps small, however thinly the deletions are spread.
+ * <p>A step is one pass of {@code compactRange} from one level into the next, started at a single key:
+ * <ul>
+ *   <li>RocksDB starts at the highest level that holds the key, and flushes the memtable only if the key is in it.
+ *   <li>RocksDB would follow the key down to the last level. {@link Passes} cancels the compaction when its first pass is
+ *       installed, so the tables a step reads are known from the table list.
+ *   <li>If RocksDB nevertheless starts with more input than planned, because an entry for that key arrived meanwhile,
+ *       {@link Passes} cancels the pass as it begins. So the plan is a limit and not only an estimate.
+ * </ul>
+ * RocksDB cuts the tables it writes above the last level so that each reaches about {@link #REACH_BYTES} of the next
+ * level. That option keeps the passes small, however thinly the deletions are spread.
  *
- * <p>Each step moves at least one table toward the last level, and no table is tried twice at one level, so a store to
- * which nothing is applied runs out of steps.
+ * <p>Each pass moves data toward the last level, and no table is compacted twice at one level, so a store to which nothing
+ * is applied runs out of steps.
  *
  * <p>The monitor is a leaf lock, held only around bookkeeping. RocksDB frees the database on close even while a
  * compaction runs, so {@link #close()} cancels a running step and waits for it.
  */
 final class ValueCompactor {
-    /** {@code max_compaction_bytes} of every column family. RocksDB's default is 25 tables, 1.6 GiB. */
+    /** {@code max_compaction_bytes} of the values. RocksDB's default is 25 tables, 1.6 GiB. */
     static final long REACH_BYTES = 128L << 20;
-    /** RocksDB's default {@code target_file_size_base}. */
-    static final long TABLE_BYTES = 64L << 20;
-    private static final String VALUES = "values";
+    /** On top of a pass: a WAL block that a flush preallocates and the preallocated end of a table, 70.4 MiB each. */
+    static final long MARGIN_BYTES = 144L << 20;
+    private static final byte[] VALUES = "values".getBytes(StandardCharsets.US_ASCII);
+    private static final Duration BACKOFF = Duration.ofSeconds(30);
+    private static final int MAX_BACKOFF_DOUBLINGS = 4;
 
     enum Outcome {
         /** A step ran. */
@@ -44,9 +61,9 @@ final class ValueCompactor {
         NOTHING_LEFT,
         /** Every remaining step could take more than the room. */
         NO_ROOM,
-        /** RocksDB is compacting values itself, or a step already runs. */
+        /** RocksDB is compacting values itself, a step already runs, or a canceled one was too recent. */
         BUSY,
-        /** The step was canceled and gave back what it had written. */
+        /** The step was canceled, by a caller or because it met more than planned, and gave back what it had written. */
         CANCELED
     }
 
@@ -64,33 +81,30 @@ final class ValueCompactor {
         private Attempt attempt() {
             return new Attempt(name, level);
         }
+
+        private boolean spans(byte[] key) {
+            return overlaps(key, key);
+        }
+
+        private boolean overlaps(byte[] low, byte[] high) {
+            return Arrays.compareUnsigned(smallest, high) <= 0 && Arrays.compareUnsigned(largest, low) >= 0;
+        }
     }
 
     /** A table at a level: RocksDB can move a table down without rewriting it. */
     record Attempt(String table, int level) {}
 
     /**
-     * One {@code compactRange} over {@code [begin, end]}, which starts at {@code table} and writes at most {@code bytes}.
-     * {@code follow} is for a compaction that RocksDB may start by itself because of what the step wrote.
+     * One pass that starts at {@code key} of {@code table} and reads, and so writes, at most {@code bytes}.
+     * {@code follow} is for a compaction that RocksDB may start by itself because of what the pass wrote. A step is
+     * {@code covered} if a higher level may hold the key, so that RocksDB may start there instead.
      */
-    record Step(Table table, byte[] begin, byte[] end, long bytes, long follow, double gain) {
-        /** The room the step needs. */
-        long room() {
-            return Math.addExact(bytes, follow);
-        }
-    }
+    record Step(Table table, byte[] key, boolean covered, long bytes, long follow, double gain) {}
 
-    private final RocksDB db;
-    private final ColumnFamilyHandle values;
-    private final long reach;
-    private final long tableBytes;
-    private final int last;
-    private final Set<Attempt> done = new HashSet<>();
-    private final Map<Attempt, Integer> cancels = new HashMap<>();
-    /** The options of the running step, through which it is canceled, or null. */
-    private CompactRangeOptions running;
-    private boolean canceled;
-    private boolean closed;
+    /** The sizes that bound a pass: {@code max_compaction_bytes} of the values, and the margin. */
+    record Limits(long reach, long margin) {
+        static final Limits DEFAULT = new Limits(REACH_BYTES, MARGIN_BYTES);
+    }
 
     /** Runs right before RocksDB compacts. A test may throw to stand for a failure or cancel the step. */
     @FunctionalInterface
@@ -98,16 +112,112 @@ final class ValueCompactor {
         void beforeStep(Step step) throws RocksDBException;
     }
 
-    ValueCompactor(RocksDB db, ColumnFamilyHandle values) {
-        this(db, values, REACH_BYTES, TABLE_BYTES);
+    /**
+     * Ends a step after its first pass, and at once if that pass reads more than planned. RocksDB calls it from its own
+     * threads without holding its mutex, before it starts another pass. The store registers it when it opens the database
+     * and closes it after the database.
+     */
+    static final class Passes extends AbstractEventListener {
+        private final Path directory;
+        /** The running step, or null. */
+        private Running running;
+
+        Passes(Path directory) {
+            super(EnabledEventCallback.ON_COMPACTION_BEGIN, EnabledEventCallback.ON_COMPACTION_COMPLETED);
+            this.directory = directory;
+        }
+
+        private synchronized void watch(Running step) {
+            running = step;
+        }
+
+        @Override
+        public synchronized void onCompactionBegin(RocksDB db, CompactionJobInfo info) {
+            var step = running;
+            if (step == null || !ofStep(info)) {
+                return;
+            }
+            try {
+                long bytes = 0;
+                boolean table = false;
+                for (String input : info.inputFiles()) {
+                    // Paths are as RocksDB joins them, so only the name counts.
+                    String name = Path.of(input).getFileName().toString();
+                    bytes += Files.size(directory.resolve(name));
+                    table |= step.table.name().endsWith(name);
+                }
+                step.other = !table;
+                step.overrun = bytes > step.planned;
+            } catch (IOException | RuntimeException unknown) {
+                // Without its size the pass is not known to fit. An I/O error of the files surfaces in the compaction.
+                step.overrun = true;
+            }
+            if (step.overrun) {
+                step.options.setCanceled(true);
+            }
+        }
+
+        @Override
+        public synchronized void onCompactionCompleted(RocksDB db, CompactionJobInfo info) {
+            var step = running;
+            if (step != null && ofStep(info) && info.status().getCode() == org.rocksdb.Status.Code.Ok) {
+                step.passed = true;
+                step.options.setCanceled(true);
+            }
+        }
+
+        private static boolean ofStep(CompactionJobInfo info) {
+            return info.compactionReason() == CompactionReason.kManualCompaction
+                    && Arrays.equals(VALUES, info.columnFamilyName());
+        }
     }
 
-    /** For tests with smaller tables: the family's {@code max_compaction_bytes} and {@code target_file_size_base}. */
-    ValueCompactor(RocksDB db, ColumnFamilyHandle values, long reach, long tableBytes) {
+    /** The native options of a running step, through which it is canceled. */
+    private static final class Running {
+        /** RocksDB reads the flag of a running pass only if it was set before: the first call creates it. */
+        private final CompactRangeOptions options =
+                new CompactRangeOptions().setExclusiveManualCompaction(false).setCanceled(false);
+        /** The table to compact and the bytes its pass may read. */
+        private volatile Table table;
+        private volatile long planned;
+        /** Its pass reads other tables than planned, because a higher level held the key. */
+        private volatile boolean other;
+        /** Its pass would have read more than planned. */
+        private volatile boolean overrun;
+        /** Its pass is installed. */
+        private volatile boolean passed;
+        private volatile boolean canceled;
+
+        void cancel() {
+            canceled = true;
+            options.setCanceled(true);
+        }
+    }
+
+    private final RocksDB db;
+    private final ColumnFamilyHandle values;
+    private final Passes passes;
+    private final Limits limits;
+    private final LongSupplier clock;
+    private final int last;
+    private final Set<Attempt> done = new HashSet<>();
+    /** Tables whose pass would have read more than planned. Another step changes what they meet. */
+    private final Set<Attempt> deferred = new HashSet<>();
+    private Running running;
+    private boolean closed;
+    private int cancels;
+    private long notBefore;
+
+    ValueCompactor(RocksDB db, ColumnFamilyHandle values, Passes passes) {
+        this(db, values, passes, Limits.DEFAULT, System::nanoTime);
+    }
+
+    ValueCompactor(RocksDB db, ColumnFamilyHandle values, Passes passes, Limits limits, LongSupplier clock) {
         this.db = db;
         this.values = values;
-        this.reach = reach;
-        this.tableBytes = tableBytes;
+        this.passes = passes;
+        this.limits = limits;
+        this.clock = clock;
         try (var options = RocksPointStore.familyOptions()) {
             last = options.numLevels() - 1;
         }
@@ -115,59 +225,84 @@ final class ValueCompactor {
 
     /** Runs the best step that needs at most {@code room} bytes. Callers hold no lock: this takes as long as the step. */
     Result step(long room, BeforeStep hook) throws IOException {
-        var options = new CompactRangeOptions().setExclusiveManualCompaction(false);
+        var current = new Running();
         synchronized (this) {
-            if (closed) {
-                options.close();
-                throw new StorageErrors.Inactive("The store generation is closed");
-            }
-            if (running != null) {
-                options.close();
+            if (closed || running != null || (cancels > 0 && clock.getAsLong() - notBefore < 0)) {
+                current.options.close();
+                if (closed) {
+                    throw new StorageErrors.Inactive("The store generation is closed");
+                }
                 return new Result(Outcome.BUSY, 0);
             }
-            running = options;
-            canceled = false;
+            running = current;
         }
         Step step = null;
+        long needed = 0;
         try {
             var tables = db.getLiveFilesMetaData().stream()
-                    .filter(file -> VALUES.equals(new String(file.columnFamilyName(),
-                            java.nio.charset.StandardCharsets.US_ASCII)))
-                    .map(Table::of).toList();
+                    .filter(file -> Arrays.equals(VALUES, file.columnFamilyName())).map(Table::of).toList();
             if (tables.stream().anyMatch(Table::busy)) {
                 return new Result(Outcome.BUSY, 0);
             }
             var steps = steps(tables, Math.toIntExact(db.getLongProperty(values, "rocksdb.base-level")), last,
-                    reach, tableBytes, db.getLongProperty(values, "rocksdb.cur-size-all-mem-tables"));
-            steps = steps.stream().filter(candidate -> !done.contains(candidate.table().attempt())).toList();
+                    limits.reach()).stream().filter(candidate -> !done.contains(candidate.table().attempt())
+                            && !deferred.contains(candidate.table().attempt())).toList();
             if (steps.isEmpty()) {
                 return new Result(Outcome.NOTHING_LEFT, 0);
             }
-            // A step that was canceled must find more room than before, so that it cannot run and be canceled forever.
-            var fitting = steps.stream().filter(candidate -> needed(candidate) <= room).findFirst();
+            // A flush of the memtable, and what is applied until the step starts is within the margin.
+            long fixed = Math.addExact(limits.margin(), db.getLongProperty(values, "rocksdb.cur-size-all-mem-tables"));
+            var fitting = steps.stream().filter(candidate -> needed(candidate, fixed) <= room).findFirst();
             if (fitting.isEmpty()) {
-                return new Result(Outcome.NO_ROOM, steps.stream().mapToLong(this::needed).min().orElseThrow());
+                return new Result(Outcome.NO_ROOM,
+                        steps.stream().mapToLong(candidate -> needed(candidate, fixed)).min().orElseThrow());
             }
             step = fitting.get();
+            needed = needed(step, fixed);
+            current.table = step.table();
+            current.planned = step.bytes();
+            passes.watch(current);
             hook.beforeStep(step);
-            db.compactRange(values, step.begin(), step.end(), options);
-            done.add(step.table().attempt());
-            return new Result(Outcome.COMPACTED, step.room());
+            db.compactRange(values, step.key(), step.key(), current.options);
+            return completed(step, current, needed);
         } catch (RocksDBException failure) {
-            synchronized (this) {
-                if (canceled && step != null && !isStorageFailure(failure)) {
-                    cancels.merge(step.table().attempt(), 1, Integer::sum);
-                    return new Result(Outcome.CANCELED, step.room());
+            if (step != null && !isStorageFailure(failure)) {
+                if (current.passed) {
+                    return completed(step, current, needed);
+                }
+                if (current.canceled) {
+                    return canceled(needed);
+                }
+                if (current.overrun) {
+                    deferred.add(step.table().attempt());
+                    return new Result(Outcome.CANCELED, needed);
                 }
             }
             throw new IOException("Compacting deleted values failed", failure);
         } finally {
+            passes.watch(null);
             synchronized (this) {
                 running = null;
-                options.close();
+                current.options.close();
                 notifyAll();
             }
         }
+    }
+
+    private synchronized Result completed(Step step, Running run, long needed) {
+        if (!run.other) {
+            done.add(step.table().attempt());
+        }
+        deferred.clear();
+        cancels = 0;
+        return new Result(Outcome.COMPACTED, needed);
+    }
+
+    /** What canceled the step may last or come again, so the next one waits, longer each time. */
+    private synchronized Result canceled(long needed) {
+        notBefore = clock.getAsLong() + (BACKOFF.toNanos() << Math.min(cancels, MAX_BACKOFF_DOUBLINGS));
+        cancels++;
+        return new Result(Outcome.CANCELED, needed);
     }
 
     private static boolean isStorageFailure(RocksDBException failure) {
@@ -177,15 +312,15 @@ final class ValueCompactor {
         };
     }
 
-    private long needed(Step step) {
-        return Math.multiplyExact(step.room(), 1L << Math.min(10, cancels.getOrDefault(step.table().attempt(), 0)));
+    /** The room above the reserve that a step needs. */
+    private static long needed(Step step, long fixed) {
+        return Math.addExact(Math.addExact(step.bytes(), step.follow()), fixed);
     }
 
     /** Asks a running step to stop. RocksDB removes what the step has written. */
     synchronized void cancel() {
         if (running != null) {
-            canceled = true;
-            running.setCanceled(true);
+            running.cancel();
         }
     }
 
@@ -207,119 +342,87 @@ final class ValueCompactor {
     }
 
     /**
-     * The steps that may give space back: first those that start at tables with deletions, then those that start at
-     * tables with newer versions of older entries, each by the space they may free per byte written.
+     * The passes that bring entries closer to older ones below them: first those that no higher table may get in the way
+     * of, first those of tables with deletions, then by the space they may free per byte written.
      *
      * @param base the level that RocksDB compacts level 0 into
-     * @param reach the bytes of the next level that a table reaches at most
-     * @param tableBytes the size of a table
-     * @param memtable the bytes of the memtables, which a step flushes if its range reaches them
+     * @param reach {@code max_compaction_bytes}
      */
-    static List<Step> steps(List<Table> tables, int base, int last, long reach, long tableBytes,
-            long memtable) {
+    static List<Step> steps(List<Table> tables, int base, int last, long reach) {
+        var levels = new HashMap<Integer, List<Table>>();
+        for (var table : tables) {
+            levels.computeIfAbsent(table.level(), level -> new ArrayList<>()).add(table);
+        }
         var steps = new ArrayList<Step>();
         for (var table : tables) {
             if (table.level() == last) {
                 // RocksDB drops the deletions of the last level by itself.
                 continue;
             }
-            var older = new ArrayList<Table>();
-            long bytes = table.level() == 0 ? fromLevelZero(table, tables, base, last, reach + tableBytes, older)
-                    : fromLowerLevel(table, tables, last, reach, older);
-            if (bytes < 0 || older.isEmpty()) {
-                // Nothing older to drop, or not this table's turn yet.
+            var older = tables.stream().filter(other -> other != table && other.level() >= table.level()
+                    && other.overlaps(table.smallest(), table.largest())).toList();
+            if (older.isEmpty()) {
                 continue;
             }
-            long olderBytes = older.stream().mapToLong(Table::bytes).sum();
+            // Often one end lies outside every higher table. If not, a higher table still rarely holds just this key.
+            boolean covered = covered(table.smallest(), table, tables);
+            byte[] key = covered ? table.largest() : table.smallest();
+            covered = covered && covered(key, table, tables);
             long olderEntries = older.stream().mapToLong(Table::entries).sum();
-            double freed = olderBytes * Math.min(1, (double) table.entries() / Math.max(1, olderEntries));
-            byte[] end = table.level() == 0 ? table.smallest() : table.largest();
-            // The memtable is written to level 0 and, at most, once more by the compaction.
-            bytes = Math.addExact(bytes, 2 * memtable);
-            // New tables on the base level can raise its score so far that RocksDB moves one of them down.
-            long follow = table.level() == 0 && base < last ? reach + tableBytes : 0;
-            steps.add(new Step(table, table.smallest(), end, bytes, follow, freed / Math.max(1, bytes)));
+            double freed = bytes(older) * Math.min(1, (double) table.entries() / Math.max(1, olderEntries));
+            int output = table.level() == 0 ? base : table.level() + 1;
+            long bytes = pass(key, levels, table.level(), output, reach);
+            // What the output level gains can raise its score so far that RocksDB compacts one of its tables.
+            long follow = output < last ? 2 * reach : 0;
+            steps.add(new Step(table, key, covered, bytes, follow, freed / Math.max(1, bytes)));
         }
-        steps.sort(Comparator.comparing((Step step) -> step.table().deletions() == 0)
+        steps.sort(Comparator.comparing(Step::covered).thenComparing(step -> step.table().deletions() == 0)
                 .thenComparing(Comparator.comparingDouble(Step::gain).reversed())
                 .thenComparing(step -> step.table().name()));
         return steps;
     }
 
-    /**
-     * Level 0 is compacted into the base level from one key on. RocksDB takes every overlapping table of both levels,
-     * and then follows that key down: at each level, one table that was just written and what it reaches.
-     */
-    private static long fromLevelZero(Table table, List<Table> tables, int base, int last, long perLevel,
-            List<Table> older) {
-        long bytes = 0;
-        for (var other : tables) {
-            if (other.level() == 0 || other.level() == base) {
-                bytes += other.bytes();
-            }
-            if (other != table && overlap(other, table.smallest(), table.largest())) {
-                older.add(other);
-            }
-        }
-        return bytes + (last - base) * perLevel;
+    /** Whether a higher table spans the key, so that it may hold it. */
+    private static boolean covered(byte[] key, Table table, List<Table> tables) {
+        return tables.stream().anyMatch(other -> other.level() < table.level() && other.spans(key));
     }
 
-    /**
-     * A lower table is compacted over its key range down to the last level. Returns -1 if a table above it overlaps,
-     * because RocksDB would start there: that table's own step comes first.
-     */
-    private static long fromLowerLevel(Table table, List<Table> tables, int last, long reach, List<Table> older) {
-        byte[] low = table.smallest();
-        byte[] high = table.largest();
-        for (var other : tables) {
-            if (other.level() < table.level() && overlap(other, low, high)) {
-                return -1;
-            }
-        }
-        long total = 0;
-        long previous = 0;
-        long peak = 0;
-        for (int level = table.level(); level <= last; level++) {
-            long added = 0;
-            // Tables of one level can share a boundary key, and RocksDB then takes them together.
-            boolean grew = true;
-            var taken = new HashSet<Table>();
-            while (grew) {
-                grew = false;
-                for (var other : tables) {
-                    if (other.level() == level && !taken.contains(other) && overlap(other, low, high)) {
-                        taken.add(other);
-                        grew = true;
-                        added += other.bytes();
-                        low = min(low, other.smallest());
-                        high = max(high, other.largest());
-                        if (other != table) {
-                            older.add(other);
-                        }
-                    }
+    /** The most a pass from {@code key} reads: the tables RocksDB must take, or what it may add to them. */
+    private static long pass(byte[] key, Map<Integer, List<Table>> levels, int input, int output, long reach) {
+        var above = levels.getOrDefault(input, List.of());
+        var below = levels.getOrDefault(output, List.of());
+        // Level 0 tables overlap, and tables of a lower level can share a boundary key: RocksDB takes them together.
+        var taken = closure(above, key, key);
+        byte[] low = taken.stream().map(Table::smallest).min(Arrays::compareUnsigned).orElseThrow();
+        byte[] high = taken.stream().map(Table::largest).max(Arrays::compareUnsigned).orElseThrow();
+        long needed = bytes(taken) + bytes(closure(below, low, high));
+        // It adds neighbors of the input level while the whole pass stays below twice the bound.
+        return Math.max(needed, Math.min(2 * reach, bytes(above) + bytes(below)));
+    }
+
+    /** The tables that overlap the range, and those that overlap these, and so on. */
+    private static Set<Table> closure(List<Table> tables, byte[] low, byte[] high) {
+        var taken = new HashSet<Table>();
+        boolean grew = true;
+        while (grew) {
+            grew = false;
+            for (var table : tables) {
+                if (!taken.contains(table) && table.overlaps(low, high)) {
+                    taken.add(table);
+                    low = Arrays.compareUnsigned(table.smallest(), low) < 0 ? table.smallest() : low;
+                    high = Arrays.compareUnsigned(table.largest(), high) > 0 ? table.largest() : high;
+                    grew = true;
                 }
             }
-            total += added;
-            if (level > table.level()) {
-                // RocksDB writes the tables once per level, empty levels included, and what it wrote one level up is
-                // still there while it writes this one.
-                peak = Math.max(peak, previous + total);
-                previous = total;
-            }
         }
-        // RocksDB may add neighbors as long as the whole compaction stays below its bound.
-        return Math.max(peak, Math.min(reach, tables.stream().mapToLong(Table::bytes).sum()));
+        return taken;
     }
 
-    private static boolean overlap(Table table, byte[] low, byte[] high) {
-        return Arrays.compareUnsigned(table.smallest(), high) <= 0 && Arrays.compareUnsigned(table.largest(), low) >= 0;
-    }
-
-    private static byte[] min(byte[] a, byte[] b) {
-        return Arrays.compareUnsigned(a, b) <= 0 ? a : b;
-    }
-
-    private static byte[] max(byte[] a, byte[] b) {
-        return Arrays.compareUnsigned(a, b) >= 0 ? a : b;
+    private static long bytes(Iterable<Table> tables) {
+        long bytes = 0;
+        for (var table : tables) {
+            bytes += table.bytes();
+        }
+        return bytes;
     }
 }

@@ -215,7 +215,7 @@ class PointImageRecaptureIT {
 
     /**
      * Something else takes the room while a step runs: below the reserve the voter cancels it, and entries are applied
-     * meanwhile. It runs again only with more room than it had, and then gives the space back.
+     * meanwhile. It runs again in the same room after the backoff, and then gives the space back.
      */
     @Test
     @Timeout(180)
@@ -241,6 +241,9 @@ class PointImageRecaptureIT {
             assertEquals(0, node.compactions());
             assertFalse(node.health().stopped(), node.health().toString());
             node.storage().useProbe(() -> R + H - 1);
+            // The backoff is 30 s, about as long as one wait here.
+            TimeUnit.SECONDS.sleep(15);
+            assertEquals(0, node.compactions(), "a canceled step waits");
             await(() -> node.compactions() > 0, "a step runs again");
             assertFalse(node.health().stopped(), node.health().toString());
         }
