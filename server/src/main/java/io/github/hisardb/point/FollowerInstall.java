@@ -205,7 +205,11 @@ final class FollowerInstall implements AutoCloseable {
 
     private void run(Attempt attempt) {
         try {
+            // The leader may have purged past the last base while this follower still reloads from it (M1-37).
+            machine.awaitReloaded();
             runAttempt(attempt);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         } finally {
             // ADR 0009 decision A6: captures resume. An adoption, if any, keeps them off through its install flag.
             machine.endInstallAttempt();

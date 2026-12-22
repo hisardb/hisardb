@@ -1527,9 +1527,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * holds the follower's next entry: after a leader change, or when the follower's log grew past the leader's first
      * entry while the install ran (M1-32). {@code remind} then runs at once, at every {@code interval} without a
      * reload, and as soon as Ratis names a new leader. A leader that needs this voter for its majority loses the
-     * leadership within a few election timeouts, because its appender waits up to a second between requests once ten
-     * in a row were refused. After Ratis paused this machine it has consumed the answer, and a further reminder would
-     * only look like a heartbeat of a leader that may be dead, so there is none. If the
+     * leadership within a few election timeouts, because its appender waits about a second between requests after ten
+     * refusals in a row, and about five after thirty, unless a reply arrives. After Ratis paused this machine it has
+     * consumed the answer, and a further reminder would only look like a heartbeat of a leader that may be dead, so no
+     * further one starts. If the
      * deadline passes, or the node was fenced or Ratis closed the division while it waited, the install is ambiguous
      * after publication: fail stop. Returns early only when the node itself closes.
      */
@@ -1568,6 +1569,17 @@ final class RatisPointStateMachine extends BaseStateMachine {
                             failure);
                 }
             }
+        }
+    }
+
+    /**
+     * Waits until no install is unfinished. The install thread calls it before a new attempt, when only the reload of
+     * an earlier answer can be unfinished: every other end of an attempt aborts its install or fences the node. Returns
+     * early if the node is fenced or closes. A failed reload fences it.
+     */
+    synchronized void awaitReloaded() throws InterruptedException {
+        while (installing && !closing && failure == null) {
+            wait(20);
         }
     }
 

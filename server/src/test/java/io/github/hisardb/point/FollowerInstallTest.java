@@ -265,6 +265,49 @@ class FollowerInstallTest {
         }
     }
 
+    /**
+     * The leader purged past the installed base while this follower still reloads from it, and notifies again (M1-37).
+     * The first install is fine, so the next attempt waits for the reload to end instead of failing stop.
+     */
+    @Test
+    void aNotificationDuringTheReloadWaitsForItsEnd() throws Exception {
+        var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> stops.add(reason))) {
+            var reloading = new java.util.concurrent.CountDownLatch(1);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            own.attempt.onStep(step -> {
+                if (step == FollowerInstall.Step.RELOADING) {
+                    reloading.countDown();
+                    release.await();
+                }
+            });
+            assertEquals(TermIndex.valueOf(1, 2), own.answer());
+            own.machine.pause();
+            var reload = java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    own.machine.reinitialize();
+                } catch (java.io.IOException failed) {
+                    throw new java.io.UncheckedIOException(failed);
+                }
+            });
+            try {
+                assertTrue(reloading.await(10, java.util.concurrent.TimeUnit.SECONDS), "the reload starts");
+                var next = own.attempt.notified(role("point-9"), TermIndex.valueOf(1, 50));
+                assertEquals(null, stops.poll(1, java.util.concurrent.TimeUnit.SECONDS),
+                        "the unfinished reload belongs to the first install");
+                release.countDown();
+                reload.get(10, java.util.concurrent.TimeUnit.SECONDS);
+                // The notifying leader is not a peer here, so the second attempt goes on trying.
+                assertEquals(null, stops.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS));
+                assertFalse(own.machine.isFenced());
+                assertFalse(next.isDone());
+                assertEquals(TermIndex.valueOf(1, 2), own.machine.getLastAppliedTermIndex());
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
     @Test
     void anAbortedAdoptionThatSkippedEntriesFailsStop() throws Exception {
         var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
