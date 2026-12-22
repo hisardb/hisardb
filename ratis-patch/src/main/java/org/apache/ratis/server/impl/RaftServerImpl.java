@@ -1776,7 +1776,7 @@ class RaftServerImpl implements RaftServer.Division,
           + " is not in the log: the append that carried it failed"));
     }
     // HisarDB patch (M1-36): the request was checked against the committed index and the snapshot when it arrived. An
-    // install or a commit may have passed its entries since, and a conflicting one would then truncate them.
+    // install may have passed its entries since, and a conflicting one would then truncate them.
     final long settled = Math.max(state.getSnapshotIndex(), state.getLog().getLastCommittedIndex());
     for (LogEntryProto entry : entries) {
       if (entry.getIndex() > settled) {

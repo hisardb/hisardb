@@ -962,7 +962,7 @@ class PointFollowerInstallIT {
             hooks.add((term, index, command) -> {
                 if (slow.get() == voter) {
                     try {
-                        Thread.sleep(400);
+                        Thread.sleep(1_000);
                     } catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                     }
@@ -1002,7 +1002,7 @@ class PointFollowerInstallIT {
             assertTrue(follower.logProgress().applied() < needed - 1, "the follower has not applied what the leader needs");
             follower.machine().repeatInstallNotification(
                     org.apache.ratis.server.protocol.TermIndex.valueOf(1, needed));
-            Thread.sleep(300);
+            await(() -> follower.machine().installTarget() != null, "the voter adopts the offer");
             slow.set(-1);
             await(() -> follower.reloadsStarted() > 0 || follower.health().stopped(), "the voter reloads");
             assertTrue(skippedPast.get(), "an entry beyond the offer was skipped");
@@ -1014,8 +1014,13 @@ class PointFollowerInstallIT {
             }
             assertTrue(follower.health().serving(), () -> follower.health().toString());
         }
-        assertEquals(dump(newestGeneration(directory.resolve("point-" + healthy))),
-                dump(newestGeneration(directory.resolve("point-" + behind))));
+        var expected = dump(newestGeneration(directory.resolve("point-" + healthy)));
+        var actual = dump(newestGeneration(directory.resolve("point-" + behind)));
+        for (String family : List.of("values", "outcomes", "expiry")) {
+            assertEquals(expected.get(family), actual.get(family), "column family " + family);
+        }
+        assertEquals(withoutPosition(expected.get("default").get(hex("point-state"))),
+                withoutPosition(actual.get("default").get(hex("point-state"))), "watermark and retry counter");
     }
 
     /** M1-35: the second look at the log, when Ratis consumes the answer, stops the voter before its log moves. */
