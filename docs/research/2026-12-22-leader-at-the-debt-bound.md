@@ -64,6 +64,9 @@ Read in `RaftServerImpl.transferLeadershipAsync` and `startLeaderElection`, and 
 | Delay of each vote | Transfer |
 |---|---|
 | 100 ms | Succeeds, 558 ms |
+| 200 ms | 2 of 2 succeed, 280 and 2,459 ms |
+| 250 ms | 2 of 2 succeed, 2,327 and 3,117 ms |
+| 280 ms | 1 of 2 succeeds, 2,068 ms; the other timed out after 5 s |
 | 350 ms for 1.5 s | Succeeds, 1,555 ms: right after the delay ends |
 | 350 ms without an end | `TIMED_OUT(5s)`, "the current leader is null"; the target won once the delay ended |
 
@@ -71,7 +74,9 @@ The last line is the reply of the unexplained case, word for word. That case its
 
 **On Linux** the same transfer succeeded in 288 of 288 cases in one JVM ([run 51057953982](https://github.com/hisardb/hisardb/actions/runs/51057953982)): 96 with an idle runner, 96 beside four writers that sync 1 MiB blocks and 96 beside eight busy loops. The longest took 362 ms.
 
-**Consequence.** An election under such syncs fails with or without a handover, but a handover starts one where a leader still serves Gets. The leader therefore asks each voter to measure three durable writes. It stays unless the target and enough voters for a majority, itself included, take less than the shortest election timeout. This narrows the approved rule 2 and widens nothing.
+**With every voter in a process of its own** the implemented handover, before the fixes of its independent review, succeeded in 240 of 240 cases on Linux ([run 51063385404](https://github.com/hisardb/hisardb/actions/runs/51063385404)): the same three loads, 60 cases each without a kill, with a kill of the old leader before and after the transfer, and with a kill of the new one. From the first rejected Put, of which 2 s are the configured hold, to the next accepted one took a median of 2.9 to 3.2 s and at most 6.5 s. After a kill of the new leader the old one led again in 20 of 60 cases. Every case kept the acknowledged writes and ended with three equal voters.
+
+**Consequence.** An election under such syncs fails with or without a handover, but a handover starts one where a leader still serves Gets. The leader therefore asks each voter to measure three durable writes. It stays unless the target and enough voters for a majority, itself included, take less than the longest election timeout, above which no candidate can win. The first version used the shortest one, 150 ms; the independent review objected that slower votes still win, only in more rounds, and the table confirms it. Close to the limit a handover can still time out. This narrows the approved rule 2 and widens nothing.
 
 ## What it does not solve
 
