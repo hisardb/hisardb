@@ -51,6 +51,7 @@ The cost follows the number of log segments, not the number of writes. In the wo
 ## Known failures without a cause
 
 - **M1-17:** a child voter once did not exit within 20 s of an orderly stop. Not seen again in 57 Linux copies of the test class.
+- **M1-15:** once, on macOS, the group took 23.7 s to accept a Put again after the new leader of a handover was killed; at most 6.5 s in 148 later cases ([note](2026-12-22-leader-at-the-debt-bound.md#the-handover-that-timed-out)).
 - **M1-02d3d:** once, a voter stayed at applied index 0 for 30 s in a publication cut test.
 
 ## Not covered by M1

@@ -1,0 +1,41 @@
+# Stay on Ratis with the present patches?
+
+**Question.** The maintainer asked at the M1 closing review whether HisarDB should stay on Apache Ratis with the patches that M1 needed ([M1-EXIT](../BACKLOG.md)). **Status:** proposal of December 22, 2026; the decision is the maintainer's. A change of the library would change the baseline ([ADR 0001](../adr/0001-baseline.md)).
+
+## The load today
+
+Six of Ratis 3.2.1's classes are replaced ([README](../../ratis-patch/README.md), [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md)). Together the patches add 443 lines, comments and diagnostics included, and remove 28.
+
+| Fault in 3.2.1 | Task | Class | Upstream on December 22, 2026 |
+| --- | --- | --- | --- |
+| A follower acknowledges and commits entries it skipped | M1-05 | `RaftServerImpl` | [RATIS-2877](https://issues.apache.org/jira/browse/RATIS-2877), open |
+| A restart cannot evict the cache of closed segments | M1-12 | `SegmentedRaftLog` | [RATIS-2879](https://issues.apache.org/jira/browse/RATIS-2879), open |
+| Renames and creations in Raft storage are never synced | M1-22 | three storage classes | [RATIS-2890](https://issues.apache.org/jira/browse/RATIS-2890), open |
+| Elections run outside the server's lock | M1-23 | `LeaderElection` | [RATIS-2761](https://issues.apache.org/jira/browse/RATIS-2761), fixed for 3.4.0, not released; the rest is [RATIS-2891](https://issues.apache.org/jira/browse/RATIS-2891), open |
+| A follower's writes can run in another order than their checks | M1-25 | `RaftServerImpl` | Draft, not filed |
+| An install drops log writes that wait in the queue | M1-30 | `SegmentedRaftLogWorker` | Not filed |
+| A queued write can contradict committed entries | M1-36 | `RaftServerImpl` | Not filed |
+
+HisarDB also works around the unsynced log at a start ([RATIS-2889](https://issues.apache.org/jira/browse/RATIS-2889), M1-19 to M1-31) without a patch.
+
+At least four of the seven patched faults can lose an acknowledged write or a vote in the wrong combination of failures (M1-05, M1-22, M1-25, M1-36). M1-36 was found by reading, not by a test. More of this kind may remain, most likely around installs and restarts, where M1's last faults came from.
+
+## The options
+
+**A. Stay on 3.2.1 with the patches.** Nothing changes now. The patches cost work at each upgrade and each new fault is ours to find. The tests that would notice a lost patch exist and run in CI.
+
+**B. Move to 3.3.1.** It does not remove one patch: RATIS-2877 was reproduced on it ([measured](2026-12-08-ratis-skipped-append.md)), and RATIS-2761 is fixed only for 3.4.0. Tried without a build on its sources, the patches of three classes apply and three need porting by hand: `RaftServerImpl` (6 of 8 hunks fail), `LeaderElection` (1 of 9) and `RaftStorageImpl` (1 of 2). On the main branch `RaftServerImpl` (7 of 8), `LeaderElection` (4 of 9) and `RaftStorageImpl` (1 of 2) fail.
+
+**C. Another Java library.** SOFAJRaft (1.4.1, June 2026; 5 commits in the last six months) and MicroRaft (0.9, November 2026; 20 commits) are the candidates; Ratis had at least 100 commits in that time. Neither was tested for the faults above, so nothing says they are free of them. All of M1's recovery, install, purge and rebuild work sits on Ratis's log format and snapshot protocol and would be done and tested again.
+
+**D. A Raft implementation of our own.** Full control, and the largest risk: M1's faults show how much of the correctness lies in the details. It would replace known, tested patches with new, untested code.
+
+## Recommendation
+
+**Stay on 3.2.1 with the patches (A)**, with these conditions:
+
+1. **Report every fault upstream.** M1-25 is drafted; M1-30 and M1-36 still need an issue. Each accepted fix removes a patch.
+2. **Upgrade once, when it pays:** to the first release that contains the fixes for RATIS-2877 and RATIS-2761, with the full CI, disk fault and randomized install suites, not to 3.3.x before that.
+3. **Look at the decision again** if a further fault that can lose an acknowledged write needs a seventh class, if upstream rejects RATIS-2877 or RATIS-2890, or if M2's many groups per process need changes in Ratis's core. Then compare C and a permanent fork with a prototype, not on paper.
+
+**Evidence limits.** The state of the issues, releases and commit counts was read on December 22, 2026. The commit counts say little about quality. The port to 3.3.1 was judged by whether the patches apply, not by a build or a test.

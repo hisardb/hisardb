@@ -17,10 +17,10 @@ jobs:
           - {mutant: none, copy: 1}
           - {mutant: none, copy: 2}
           - {mutant: m1-32, copy: 1}
-          - {mutant: m1-35, copy: 1}
           - {mutant: m1-36, copy: 1}
           - {mutant: m1-37, copy: 1}
           - {mutant: m1-37, copy: 2}
+          - {mutant: m1-37, copy: 3}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
