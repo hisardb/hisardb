@@ -254,7 +254,7 @@ class PointInstallCrashIT {
      * the next leader never sends one. The follower repeats the notification to itself (M1-32): it reloads the base
      * without a restart, and the two voters that are left commit again.
      */
-    @org.junit.jupiter.api.Test
+    @org.junit.jupiter.api.RepeatedTest(25)
     @Timeout(400)
     void aFollowerFinishesItsInstallWhenTheNextLeaderStillHoldsItsNextEntry() throws Exception {
         try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
