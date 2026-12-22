@@ -1,5 +1,5 @@
 name: Research probe
-run-name: "Research probe: ${{ inputs.probe }} ${{ inputs.sizes }} x${{ inputs.samples }} ${{ inputs.probe == 'AdmissionThroughputProbe' && inputs.modes || '' }} ${{ inputs.probe == 'AdmissionThroughputProbe' && format('writers {0}', inputs.writers) || '' }} noise ${{ inputs.noise }}"
+run-name: "Research probe: ${{ inputs.probe }} ${{ inputs.sizes }} x${{ inputs.samples }} ${{ inputs.modes }} ${{ inputs.probe == 'AdmissionThroughputProbe' && format('writers {0}', inputs.writers) || '' }} noise ${{ inputs.noise }}"
 
 # Manual measurement runs of a probe from scripts/research on the Linux runner (M1-11b). It never runs on a push or
 # a pull request, and it is not a test: it prints measurements for a research note. Start it with
@@ -32,7 +32,7 @@ on:
         default: '3'
         type: string
       modes:
-        description: 'Admission modes, R<MiB> or off<MiB> (AdmissionThroughputProbe; samples = repetitions)'
+        description: 'Admission modes, R<MiB> or off<MiB> (AdmissionThroughputProbe; samples = repetitions), or captures: none, always or deferred (ApplyPauseProbe)'
         default: 'R1024,off1024,R2048,off2048'
         type: string
       seconds:
@@ -131,9 +131,10 @@ jobs:
               io.github.hisardb.point.AdmissionThroughputProbe "$RUNNER_TEMP/adm" "$SIZES" "$MODES" \
               "$SECONDS_PER_MODE" "$WRITERS" "$SAMPLES" "$NOISE" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/cost.txt"
           elif [[ "$PROBE" == ApplyPauseProbe ]]; then
-            [[ "$SECONDS_PER_MODE" =~ ^[0-9]+$ && "$NOISE" =~ ^[0-9]+$ ]] || { echo "Invalid inputs"; exit 1; }
+            [[ "$SECONDS_PER_MODE" =~ ^[0-9]+$ && "$NOISE" =~ ^[0-9]+$ && "$MODES" =~ ^(none|always|deferred)$ ]] \
+              || { echo "Invalid inputs"; exit 1; }
             java --enable-native-access=ALL-UNNAMED -cp "$classpath" \
-              io.github.hisardb.point.ApplyPauseProbe "$RUNNER_TEMP/pause" "$SIZES" "$SECONDS_PER_MODE" "$NOISE" \
+              io.github.hisardb.point.ApplyPauseProbe "$RUNNER_TEMP/pause" "$SIZES" "$SECONDS_PER_MODE" "$NOISE" "$MODES" \
               2>&1 | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/cost.txt"
           else
             java --enable-native-access=ALL-UNNAMED -cp "$classpath" \

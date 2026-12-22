@@ -21,8 +21,12 @@ import org.rocksdb.RocksDB;
  * compact them, which ends in RocksDB's own write stop. No Raft log and no network slow the entries down here, so the
  * pauses are longer than in a group on the same disk. See docs/research/2026-12-22-apply-that-never-returns.md.
  *
- * <p>Arguments: {@code DIR SIZES_MIB SECONDS NOISE}. For each store size it overwrites random keys of 1 MiB values without
+ * <p>Arguments: {@code DIR SIZES_MIB SECONDS NOISE [CAPTURES]}. For each store size it overwrites random keys of 1 MiB values without
  * a pause, while {@code NOISE} threads sync 64 KiB each to files on the same disk, and prints a {@code PAUSE} line.
+ * With {@code CAPTURES} {@code always} or {@code deferred}, it also captures a checkpoint between two applies after every
+ * 205 MiB, as a voter does at the replay debt mark: in any case, or only while the capture would not wait for a compaction.
+ * This process holds one store, as a voter's does. A cluster in one JVM shares RocksDB's background threads among its
+ * voters, so there a voter also waits for the compactions of the others.
  */
 public final class ApplyPauseProbe {
     private static final int VALUE_BYTES = PointCommand.MAX_VALUE_BYTES - 1024;
@@ -71,16 +75,21 @@ public final class ApplyPauseProbe {
         Path root = Files.createDirectories(Path.of(args[0]));
         int seconds = Integer.parseInt(args[2]);
         int noise = Integer.parseInt(args[3]);
+        String captures = args.length > 4 ? args[4] : "none";
+        if (!List.of("none", "always", "deferred").contains(captures)) {
+            throw new IllegalArgumentException("Unknown capture mode: " + captures);
+        }
         System.out.printf("ENV java=%s os=%s %s cpus=%d%n", System.getProperty("java.version"),
                 System.getProperty("os.name"), System.getProperty("os.arch"),
                 Runtime.getRuntime().availableProcessors());
         for (String size : args[1].split(",")) {
             run(Files.createDirectory(root.resolve("pause-" + size + "-" + System.nanoTime())), Integer.parseInt(size),
-                    seconds, noise);
+                    seconds, noise, captures);
         }
     }
 
-    private static void run(Path directory, int storeMib, int seconds, int noiseThreads) throws Exception {
+    private static void run(Path directory, int storeMib, int seconds, int noiseThreads,
+            String captures) throws Exception {
         var incarnation = PointFaultCluster.newIncarnation();
         var random = new Random(storeMib);
         var value = new byte[VALUE_BYTES];
@@ -108,6 +117,15 @@ public final class ApplyPauseProbe {
                     throw new IllegalStateException(failed);
                 }
             });
+            var env = org.rocksdb.Env.getDefault();
+            System.out.printf("ENV backgroundThreads low=%d high=%d%n",
+                    env.getBackgroundThreads(org.rocksdb.Priority.LOW), env.getBackgroundThreads(org.rocksdb.Priority.HIGH));
+            long longestCapture = 0;
+            long tablesAtLongest = 0;
+            int captured = 0;
+            int deferred = 0;
+            long capturedAt = 0;
+            var stages = Files.createDirectory(directory.resolve("stages"));
             long began = System.nanoTime();
             long longest = 0;
             int above = 0;
@@ -123,14 +141,38 @@ public final class ApplyPauseProbe {
                 if (took > TimeUnit.SECONDS.toNanos(1)) {
                     above++;
                 }
+                if (!captures.equals("none") && index - capturedAt >= 205) {
+                    if (captures.equals("deferred") && store.captureWouldWait()) {
+                        deferred++;
+                        continue;
+                    }
+                    capturedAt = index;
+                    long tables = Long.parseLong(db.getProperty(values, "rocksdb.num-files-at-level0"));
+                    var stage = stages.resolve("s" + captured++);
+                    long start = System.nanoTime();
+                    store.checkpointTo(stage);
+                    long lasted = System.nanoTime() - start;
+                    if (lasted > longestCapture) {
+                        longestCapture = lasted;
+                        tablesAtLongest = tables;
+                    }
+                    if (lasted > TimeUnit.SECONDS.toNanos(5)) {
+                        System.out.printf("STALL capture ms=%d level0Before=%d level0After=%s%n",
+                                TimeUnit.NANOSECONDS.toMillis(lasted), tables,
+                                db.getProperty(values, "rocksdb.num-files-at-level0"));
+                    }
+                    AdmissionThroughputProbe.deleteTree(stage);
+                }
             }
             double ran = (System.nanoTime() - began) / 1e9;
             ended.set(true);
             sampler.join();
             System.out.printf("PAUSE storeMiB=%d seconds=%.0f noise=%d applied=%d MiBps=%.1f longestApplyMs=%d"
-                    + " appliesAbove1s=%d writeStoppedMs=%d mostLevel0Tables=%d slowestNoiseSyncMs=%d%n", storeMib, ran,
+                    + " appliesAbove1s=%d writeStoppedMs=%d mostLevel0Tables=%d slowestNoiseSyncMs=%d"
+                    + " captures=%s captured=%d deferred=%d longestCaptureMs=%d level0AtLongest=%d%n", storeMib, ran,
                     noiseThreads, index - 1, (index - 1) / ran, TimeUnit.NANOSECONDS.toMillis(longest), above,
-                    stopped.get() * 20, mostTables.get(), noise.slowestMillis());
+                    stopped.get() * 20, mostTables.get(), noise.slowestMillis(), captures, captured, deferred,
+                    TimeUnit.NANOSECONDS.toMillis(longestCapture), tablesAtLongest);
         }
         AdmissionThroughputProbe.deleteTree(directory);
     }
