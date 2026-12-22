@@ -2,6 +2,7 @@ package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -11,8 +12,12 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.LongStream;
 import org.junit.jupiter.api.Timeout;
@@ -25,9 +30,9 @@ import org.junit.jupiter.params.provider.MethodSource;
  * and M1-37 all came from such combinations, and reviews, not tests, found the last two.
  *
  * <p>Each round cuts one voter off, lets the others write and purge past it, heals it so that it has to install, and
- * then runs the round's faults. In most rounds the install is held at one of its steps meanwhile, so that the faults
- * meet it. In the end every acknowledged write must be there and the three voters, each a process of its own, must
- * hold the same state. No voter may stop by itself, except to drop uncommitted entries that contradict the base it
+ * then runs the round's faults, one after the other or overlapping. In most rounds the install is held at one of its
+ * steps meanwhile and for a while longer, so that the faults and what they lead to meet it. In the end every acknowledged write must be there and the three voters, each a process of its own, must
+ * hold the same state; no term may have had two leaders. No voter may stop by itself, except to drop uncommitted entries that contradict the base it
  * installed, which is part of the design.
  *
  * <p>The seed fixes the schedule: who is cut off, how much is written, where the install is held and which faults
@@ -38,8 +43,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 class PointInstallStormIT {
     private static final String SEEDS = "hisardb.storm.seeds";
     private static final int ROUNDS = Integer.getInteger("hisardb.storm.rounds", 6);
-    /** More rounds than asked for run only until every kind of fault met an install. */
-    private static final int EXTRA_ROUNDS = 6;
+    /** Rounds that repeat a kind of fault that has not met an install yet, until it has. */
+    private static final int EXTRA_ROUNDS = 12;
     private static final int VALUE_BYTES = 512;
     private static final Duration LIMIT = Duration.ofSeconds(90);
 
@@ -74,10 +79,11 @@ class PointInstallStormIT {
 
     /**
      * {@code tail} writes go to the voter that is cut off, if it led, and stay uncommitted. {@code traffic} writes on
-     * during the faults. A null {@code hold} does not hold the install.
+     * during the faults. A null {@code hold} does not hold the install; otherwise it is held for
+     * {@code lingerMillis} after the faults. {@code overlapping} faults do not wait for the one before to end.
      */
-    record Round(Role cutOff, int tail, int writes, boolean bothPurge, FollowerInstall.Step hold, boolean traffic,
-            List<Fault> faults) {}
+    record Round(Role cutOff, int tail, int writes, boolean bothPurge, FollowerInstall.Step hold, int lingerMillis,
+            boolean traffic, boolean overlapping, List<Fault> faults) {}
 
     static LongStream seeds() {
         String given = System.getProperty(SEEDS);
@@ -110,7 +116,15 @@ class PointInstallStormIT {
         var steps = FollowerInstall.Step.values();
         return new Round(led ? Role.LEADER : Role.THIRD, led ? random.nextInt(150) : 0, 30 + random.nextInt(60),
                 random.nextInt(4) != 0, held ? steps[random.nextInt(steps.length)] : null,
-                random.nextBoolean(), List.copyOf(faults));
+                random.nextInt(1_500), random.nextBoolean(), random.nextBoolean(), List.copyOf(faults));
+    }
+
+    /** A round in which a fault of {@code kind} meets an install for sure, unless the install is over too soon. */
+    static Round extra(Random random, Kind kind) {
+        var steps = FollowerInstall.Step.values();
+        Role role = kind == Kind.RESTART ? Role.INSTALLING : Role.LEADER;
+        return new Round(Role.THIRD, 0, 60, true, steps[random.nextInt(steps.length)], random.nextInt(1_500), false,
+                false, List.of(new Fault(kind, role, random.nextInt(200), 2_500, 50)));
     }
 
     VoterDisks disks(Path directory) throws Exception {
@@ -134,16 +148,19 @@ class PointInstallStormIT {
             var storm = new Storm(cluster, met);
             try {
                 for (int round = 1; round <= ROUNDS || round <= ROUNDS + EXTRA_ROUNDS && met.containsValue(0); round++) {
-                    var plan = plan(random, due);
+                    var plan = round <= ROUNDS ? plan(random, due) : extra(random, met.entrySet().stream()
+                            .filter(kind -> kind.getValue() == 0).findFirst().orElseThrow().getKey());
                     System.out.println("STORM seed=" + seed + " round=" + round + " " + plan);
                     storm.run(plan);
                     System.out.println("STORM seed=" + seed + " round=" + round + " done: installs=" + storm.installs
                             + " met an install=" + met + " leader changes=" + storm.leaderChanges + " slowed syncs="
-                            + storm.slowedSyncs + " dropped tails=" + cluster.droppedTails() + " acknowledged=" + cluster.acknowledgedWrites());
+                            + storm.slowedSyncs + " dropped tails=" + cluster.droppedTails()
+                            + " acknowledged=" + cluster.acknowledgedWrites());
                 }
                 assertTrue(storm.installs > 0 && !met.containsValue(0),
                         "every kind of fault met an install: " + met + ", installs " + storm.installs);
                 cluster.stopAndCompare();
+                cluster.assertOneLeaderPerTerm();
             } catch (Exception | AssertionError failure) {
                 cluster.keepConsoles("storm-" + seed);
                 throw new AssertionError("Seed " + seed + " failed: " + failure.getMessage(), failure);
@@ -154,10 +171,15 @@ class PointInstallStormIT {
     private static final class Storm {
         private final VoterProcesses cluster;
         private final Map<Kind, Integer> met;
-        private final List<Writer> writers = new ArrayList<>();
+        private final List<Writer> writers = new CopyOnWriteArrayList<>();
+        /** The driver writes its checkpoint requests to one file for each voter. */
+        private final Object purges = new Object();
         private int installs;
         private int leaderChanges;
-        private long slowedSyncs;
+        private final AtomicLong slowedSyncs = new AtomicLong();
+        /** The newest base that this round's checkpoints published before the install. */
+        private long base;
+        private final AtomicInteger writerIds = new AtomicInteger();
         private int keys;
         private int cutOff;
         /** The process that installs in this round and how many install steps it had passed before. */
@@ -178,9 +200,10 @@ class PointInstallStormIT {
                 cluster.sendWithoutWaiting(cutOff, cluster.nextPut("tail-" + keys++, VALUE_BYTES));
             }
             write(round.writes());
+            base = -1;
             for (int slot = 0; slot < cluster.size(); slot++) {
                 if (slot != cutOff && (round.bothPurge() || slot == cluster.lastLeader())) {
-                    checkpoint(slot);
+                    base = Math.max(base, checkpoint(slot));
                 }
             }
             installing = cluster.voter(cutOff);
@@ -191,13 +214,31 @@ class PointInstallStormIT {
                 awaitHeldOrCaughtUp();
             }
             var traffic = round.traffic() ? new Writer() : null;
+            var running = new ArrayList<FutureTask<Void>>();
             for (var fault : round.faults()) {
                 TimeUnit.MILLISECONDS.sleep(fault.delayMillis());
-                cluster.supervise();
-                boolean during = installUnderWay();
-                if (apply(fault) && during) {
-                    met.merge(fault.kind(), 1, Integer::sum);
+                var task = new FutureTask<Void>(() -> {
+                    cluster.supervise();
+                    boolean during = installUnderWay();
+                    if (apply(fault) && during) {
+                        synchronized (met) {
+                            met.merge(fault.kind(), 1, Integer::sum);
+                        }
+                    }
+                    return null;
+                });
+                running.add(task);
+                Thread.ofPlatform().daemon().name("storm-fault").start(task);
+                if (!round.overlapping()) {
+                    task.get();
                 }
+            }
+            for (var task : running) {
+                task.get();
+            }
+            if (round.hold() != null) {
+                // What the faults lead to can meet the install as well: a leader notifies again after a purge.
+                TimeUnit.MILLISECONDS.sleep(round.lingerMillis());
             }
             if (traffic != null) {
                 traffic.end();
@@ -210,6 +251,7 @@ class PointInstallStormIT {
                 writer.join();
             }
             writers.clear();
+            writerIds.set(0);
             cluster.supervise();
             write(5);
             cluster.awaitCaughtUp(LIMIT);
@@ -256,10 +298,13 @@ class PointInstallStormIT {
                     if (leader < 0) {
                         return false;
                     }
+                    long term = term(leader);
                     cluster.isolate(leader);
                     TimeUnit.MILLISECONDS.sleep(fault.millis());
+                    int next = cluster.claimedLeader();
+                    boolean changed = next >= 0 && next != leader && term(next) > term;
                     cluster.healAll();
-                    return true;
+                    return changed;
                 }
                 case SLOW_SYNC -> {
                     var voter = cluster.voter(slot);
@@ -270,7 +315,7 @@ class PointInstallStormIT {
                     voter.endSlowSyncs();
                     writes.end();
                     long slowed = voter.slowedSyncs() - before;
-                    slowedSyncs += slowed;
+                    slowedSyncs.addAndGet(slowed);
                     return slowed > 0;
                 }
                 case PURGE -> {
@@ -282,21 +327,41 @@ class PointInstallStormIT {
                     }
                     boolean wrote = cluster.acknowledgedWrites() - before >= 20;
                     int leader = cluster.claimedLeader();
-                    if (leader >= 0) {
-                        cluster.voter(leader).requestCheckpoint();
-                        cluster.voter(leader).awaitCheckpointResult(Duration.ofSeconds(60));
-                    }
+                    // The leader purges up to what it published.
+                    boolean purged = leader >= 0 && published(cluster.voter(leader)) > base;
                     burst.end();
-                    return wrote && leader >= 0;
+                    return wrote && purged;
                 }
                 case RESTART -> {
-                    cluster.kill(slot);
-                    TimeUnit.MILLISECONDS.sleep(fault.millis() / 4);
-                    cluster.recover(slot);
+                    cluster.restart(slot, fault.millis() / 4);
                     return true;
                 }
             }
             throw new AssertionError(fault);
+        }
+
+        /** The index of the checkpoint that {@code voter} publishes now, or -1. Another fault may kill it meanwhile. */
+        private long published(PointVoterProcess voter) throws Exception {
+            synchronized (purges) {
+                try {
+                    voter.requestCheckpoint();
+                    String result = voter.awaitCheckpointResult(Duration.ofSeconds(60));
+                    return result.startsWith("OK ") ? Long.parseLong(result.substring(3)) : -1;
+                } catch (IOException failure) {
+                    if (voter.isAlive()) {
+                        throw failure;
+                    }
+                    return -1;
+                }
+            }
+        }
+
+        private long term(int slot) {
+            try {
+                return cluster.voter(slot).progress().term();
+            } catch (IOException | RuntimeException starting) {
+                return -1;
+            }
         }
 
         private int slot(Role role) {
@@ -316,10 +381,10 @@ class PointInstallStormIT {
             }
         }
 
-        private void checkpoint(int slot) throws Exception {
-            cluster.voter(slot).requestCheckpoint();
-            String result = cluster.voter(slot).awaitCheckpointResult(Duration.ofSeconds(60));
-            assertTrue(result.startsWith("OK "), "voter " + slot + " published: " + result);
+        private long checkpoint(int slot) throws Exception {
+            long index = published(cluster.voter(slot));
+            assertTrue(index >= 0, "voter " + slot + " published a checkpoint" + cluster.describe());
+            return index;
         }
 
         /** Writes one after the other until told to end. Each write is sent until it is acknowledged. */
@@ -329,7 +394,8 @@ class PointInstallStormIT {
             private final Thread thread;
 
             Writer() {
-                String keys = "writer-" + writers.size() + "-";
+                // One writer for each key at a time.
+                String keys = "writer-" + writerIds.getAndIncrement() + "-";
                 thread = Thread.ofPlatform().daemon().name("storm-writer").start(() -> {
                     try {
                         for (int i = 0; !ended.get(); i++) {

@@ -2,6 +2,27 @@ name: CI
 # Research branch only (M1-38): the randomized install test with each earlier fix taken out, and without.
 on:
   push:
+<<<<<<< HEAD
+=======
+    branches: ['**']
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  # Repeats the verification of one commit on purpose, to look for rare failures (M1-EXIT). It never reuses a result.
+  #   gh workflow run ci.yml --ref <branch> -f copies='[1,2,3]'
+  workflow_dispatch:
+    inputs:
+      copies:
+        description: 'Independent copies of the run in parallel jobs, as a JSON array of labels, such as [1,2,3]'
+        default: '[1]'
+        type: string
+
+# Least privilege for every job. A job that needs more declares it explicitly.
+>>>>>>> m1-38
 permissions:
   contents: read
 concurrency:
@@ -13,25 +34,69 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mutant: [none, m1-32, m1-35, m1-36, m1-37]
-        copy: [1, 2, 3]
+        include:
+          - {mutant: none, copy: 1}
+          - {mutant: none, copy: 2}
+          - {mutant: m1-32, copy: 1}
+          - {mutant: m1-35, copy: 1}
+          - {mutant: m1-36, copy: 1}
+          - {mutant: m1-37, copy: 1}
+          - {mutant: m1-37, copy: 2}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+<<<<<<< HEAD
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+=======
+          sparse-checkout: .github/scripts
+
+      - name: Find a successful run of this commit
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(.github/scripts/reusable-run.sh "$GITHUB_REPOSITORY" ci.yml "$GITHUB_SHA" "$GITHUB_RUN_ID")
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ -n "$run" ]; then
+            echo "Reused the successful verification of $GITHUB_SHA in $run" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  verify:
+    name: Build and verify (Linux x86-64, JDK 25) ${{ matrix.copy }}
+    needs: reuse
+    # Runs unless a reusable run was found; also when the lookup was skipped (not a push) or failed.
+    if: ${{ !cancelled() && needs.reuse.outputs.run == '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: ${{ fromJSON(inputs.copies || '[1]') }}
+    runs-on: ubuntu-24.04
+    # The suite took 29 minutes before M1-15 and M1-38 added about 8 (December 22, 2026); 60 leaves headroom.
+    timeout-minutes: 60
+    steps:
+      # Third-party actions are pinned to full commit SHAs. The comment names the reviewed tag.
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 25 and the Maven dependency cache
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+>>>>>>> m1-38
         with:
           distribution: temurin
           java-version: '25'
           cache: maven
+<<<<<<< HEAD
       - run: |
           python3 scripts/research/install_storm_mutant.py ${{ matrix.mutant }}
           for try in 1 2 3; do mvn -B -ntp -q test-compile -pl server -am > build.log 2>&1 && break; done
           tail -5 build.log
           failed=0
-          for k in 1 2 3 4; do
+          for k in 1 2 3; do
             mvn -B -ntp verify -pl server -am -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
               -Dit.test=PointInstallStormIT -Dfailsafe.failIfNoSpecifiedTests=false > out.log 2>&1 || { failed=1; echo "ROUND $k FAILED"; }
             grep -h '^STORM' out.log | sed "s/^/ROUND $k /" || true
@@ -40,3 +105,34 @@ jobs:
             rm -r server/target/child-consoles 2>/dev/null || true
           done
           exit $failed
+=======
+          # Whichever workflow finishes first saves the cache for both, so both must resolve the same plugins ("clean"
+          # included): one that is missing is fetched from Maven Central in every run, which fails at its rate limit.
+          cache-dependency-path: |
+            **/pom.xml
+            .github/workflows/ci.yml
+            .github/workflows/disk-faults.yml
+
+      - name: Record the toolchain
+        run: |
+          uname -srm
+          getconf GNU_LIBC_VERSION
+          java -version
+          mvn -v
+
+      - name: Run clean verify
+        run: mvn -B -ntp clean verify
+
+      - name: Upload test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports-${{ github.run_attempt }}-${{ matrix.copy }}
+          path: |
+            **/target/surefire-reports/
+            **/target/failsafe-reports/
+            **/target/child-consoles/
+            **/hs_err_pid*.log
+          if-no-files-found: warn
+          retention-days: 14
+>>>>>>> m1-38

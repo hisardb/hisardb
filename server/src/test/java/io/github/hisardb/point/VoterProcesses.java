@@ -35,7 +35,7 @@ final class VoterProcesses implements AutoCloseable {
     private final List<RaftPeer> peers = PointFaultCluster.newPeers();
     private final RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), peers);
     private final List<PointVoterProcess> voters = new java.util.concurrent.CopyOnWriteArrayList<>();
-    private final List<PointVoterProcess> everStarted = new ArrayList<>();
+    private final List<PointVoterProcess> everStarted = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final Map<String, ByteString> acknowledged = java.util.Collections.synchronizedMap(new TreeMap<>());
     /** Writes that nobody waits for: each may have been committed or not. */
     private final Map<String, ByteString> possible = java.util.Collections.synchronizedMap(new TreeMap<>());
@@ -43,7 +43,11 @@ final class VoterProcesses implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicInteger acknowledgedWrites =
             new java.util.concurrent.atomic.AtomicInteger();
     private int recoveries;
-    private int droppedTails;
+    private volatile int droppedTails;
+    /** The retry outcome that each acknowledged write must have left: its key and its mutation id, in hex. */
+    private final java.util.Set<String> acknowledgedOutcomes = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** Held while a voter's process is replaced, so that no other thread takes a kill for a stop of its own. */
+    private final Object lifecycle = new Object();
     private int mutations;
     private volatile int leader;
 
@@ -90,20 +94,52 @@ final class VoterProcesses implements AutoCloseable {
     }
 
     void kill(int slot) throws Exception {
-        voters.get(slot).kill();
-        disks.afterKill(slot);
+        synchronized (lifecycle) {
+            voters.get(slot).kill();
+            disks.afterKill(slot);
+        }
     }
 
     void recover(int slot) throws Exception {
-        var restarted = PointVoterProcess.start(voterPath(slot), directory.resolve("recovery-" + recoveries++), id(slot),
-                group, incarnation, true, PointVoterProcess.Cut.NONE, ByteString.EMPTY, options, jvmOptions);
-        everStarted.add(restarted);
-        voters.set(slot, restarted);
-        try {
-            restarted.awaitReady(Duration.ofSeconds(60));
-        } catch (IOException failed) {
-            throw new IOException("The restarted voter did not start: " + restarted.describeFailure(), failed);
+        synchronized (lifecycle) {
+            for (int attempt = 1; ; attempt++) {
+                var restarted = PointVoterProcess.start(voterPath(slot),
+                        directory.resolve("recovery-" + recoveries++), id(slot), group, incarnation, true,
+                        PointVoterProcess.Cut.NONE, ByteString.EMPTY, options, jvmOptions);
+                everStarted.add(restarted);
+                voters.set(slot, restarted);
+                try {
+                    restarted.awaitReady(Duration.ofSeconds(60));
+                    return;
+                } catch (IOException failed) {
+                    // It can install a base and stop to drop its tail before it says that it is ready.
+                    if (attempt == 5 || !droppedItsTail(restarted)) {
+                        throw new IOException("The restarted voter did not start: " + restarted.describeFailure(),
+                                failed);
+                    }
+                    disks.afterKill(slot);
+                    droppedTails++;
+                }
+            }
         }
+    }
+
+    /** Kills {@code slot} and starts it again after {@code pauseMillis}. */
+    void restart(int slot, long pauseMillis) throws Exception {
+        synchronized (lifecycle) {
+            supervise();
+            var killed = voter(slot);
+            kill(slot);
+            if (killed.console().contains("HisarDB fail stop") && !droppedItsTail(killed)) {
+                throw new AssertionError("Voter " + slot + " stopped by itself before the kill" + describe());
+            }
+            TimeUnit.MILLISECONDS.sleep(pauseMillis);
+            recover(slot);
+        }
+    }
+
+    private static boolean droppedItsTail(PointVoterProcess voter) throws IOException {
+        return !voter.isAlive() && voter.console().contains(RatisPointStateMachine.INSTALL_DROPS_LOG_TAIL);
     }
 
     /**
@@ -112,16 +148,32 @@ final class VoterProcesses implements AutoCloseable {
      * test.
      */
     void supervise() throws Exception {
-        for (int slot = 0; slot < size(); slot++) {
-            if (!voter(slot).isAlive()) {
-                if (!voter(slot).console().contains(RatisPointStateMachine.INSTALL_DROPS_LOG_TAIL)) {
-                    throw new AssertionError("Voter " + slot + " stopped by itself" + describe());
+        synchronized (lifecycle) {
+            for (int slot = 0; slot < size(); slot++) {
+                if (!voter(slot).isAlive()) {
+                    if (!droppedItsTail(voter(slot))) {
+                        throw new AssertionError("Voter " + slot + " stopped by itself" + describe());
+                    }
+                    disks.afterKill(slot);
+                    droppedTails++;
+                    recover(slot);
                 }
-                disks.afterKill(slot);
-                recover(slot);
-                droppedTails++;
             }
         }
+    }
+
+    /** Fails if two voters ever led in one term, as Ratis's log of every process of this cluster tells it. */
+    void assertOneLeaderPerTerm() throws IOException {
+        var leads = java.util.regex.Pattern.compile("(\\S+): changes role from\\s+CANDIDATE to LEADER at term (\\d+)");
+        var leaders = new TreeMap<Long, String>();
+        for (var process : everStarted) {
+            var matcher = leads.matcher(process.console());
+            while (matcher.find()) {
+                String other = leaders.put(Long.parseLong(matcher.group(2)), matcher.group(1));
+                assertEquals(null, other, "a second leader in term " + matcher.group(2) + ": " + matcher.group(1));
+            }
+        }
+        assertFalse(leaders.isEmpty(), "the consoles name the leaders");
     }
 
     /** How often {@link #supervise} restarted a voter that dropped its uncommitted entries. */
@@ -164,12 +216,17 @@ final class VoterProcesses implements AutoCloseable {
                 .setMutationId(PointFaultCluster.uuidV7(PointFaultCluster.NOW, mutations)).build();
     }
 
+    private static String outcome(PutRequest request) {
+        return HexFormat.of().formatHex(request.getKey().concat(request.getMutationId()).toByteArray());
+    }
+
     /** One attempt at the last known leader. Returns null once acknowledged, or why it was not. */
     StatusRuntimeException tryPut(PutRequest request) {
         try {
             voter(leader).stub().withDeadlineAfter(3, TimeUnit.SECONDS).put(request);
             acknowledged.put(request.getKey().toStringUtf8(), request.getValue());
             acknowledgedWrites.incrementAndGet();
+            acknowledgedOutcomes.add(outcome(request));
             return null;
         } catch (StatusRuntimeException failed) {
             return failed;
@@ -204,7 +261,12 @@ final class VoterProcesses implements AutoCloseable {
      */
     void sendWithoutWaiting(int slot, PutRequest request) {
         possible.put(request.getKey().toStringUtf8(), request.getValue());
-        voter(slot).futureStub().withDeadlineAfter(2, TimeUnit.SECONDS).put(request);
+        var answer = voter(slot).futureStub().withDeadlineAfter(2, TimeUnit.SECONDS).put(request);
+        answer.addListener(() -> {
+            if (answer.state() == java.util.concurrent.Future.State.SUCCESS) {
+                acknowledgedOutcomes.add(outcome(request));
+            }
+        }, Runnable::run);
     }
 
     /** The voter that says it leads in the highest term, or -1. */
@@ -284,7 +346,12 @@ final class VoterProcesses implements AutoCloseable {
             }
         });
         assertEquals(expected, first.get("values"), "voter 0 holds every acknowledged value and no other");
-        assertFalse(first.get("outcomes").isEmpty(), "the comparison includes retry state");
+        // Later writes replace the value of a key, but not the outcome of an earlier write. No outcome expires here:
+        // the voters' clock stands still.
+        var lost = new java.util.TreeSet<>(acknowledgedOutcomes);
+        lost.removeAll(first.get("outcomes").keySet());
+        assertFalse(acknowledgedOutcomes.isEmpty(), "some writes were acknowledged");
+        assertEquals(java.util.Set.of(), lost, "every acknowledged write was applied");
         for (int slot = 1; slot < size(); slot++) {
             assertEquals(first, VoterState.dump(VoterState.newestGeneration(voterPath(slot))),
                     "voter " + slot + " and voter 0 hold the same state");
@@ -298,7 +365,7 @@ final class VoterProcesses implements AutoCloseable {
     @Override
     public void close() throws IOException {
         IOException failure = null;
-        var all = new ArrayList<AutoCloseable>(everStarted.reversed());
+        var all = new ArrayList<AutoCloseable>(List.copyOf(everStarted).reversed());
         all.add(disks);
         for (var each : all) {
             try {
