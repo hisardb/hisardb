@@ -5,6 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.protobuf.ByteString;
+import io.github.hisardb.v1.DeleteRequest;
+import io.github.hisardb.v1.PutRequest;
+import io.github.hisardb.v1.PutResponse;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -14,12 +18,15 @@ import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.server.storage.RaftStorageDirectory;
 import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -93,6 +100,48 @@ class RaftLogStartupCopyDiskFaultIT {
             }
             device.cut();
             assertArrayEquals(content, Files.readAllBytes(log.segment));
+        }
+    }
+
+    /** The same with a whole voter, whose log volume has less room than its open segment. It serves and catches up. */
+    @Test
+    @Timeout(600)
+    void aVoterRestartsWithLessRoomThanItsOpenSegment() throws Exception {
+        try (var cluster = DiskFaultCluster.start(directory, Set.of(), slot -> PointVoterProcess.Options.NONE)) {
+            int leader = cluster.awaitLeader(-1);
+            cluster.write(leader, 10);
+            cluster.awaitCaughtUp(-1);
+            int victim = (leader + 1) % cluster.size();
+            cluster.moveRaftOntoDevice(victim);
+            leader = cluster.awaitLeader(-1);
+            for (int i = 0; i < 12; i++) {
+                assertEquals(PutResponse.getDefaultInstance(), cluster.voter(leader).stub()
+                        .withDeadlineAfter(30, TimeUnit.SECONDS).put(PutRequest.newBuilder()
+                                .setKey(ByteString.copyFromUtf8("large"))
+                                .setValue(ByteString.copyFrom(random(PointCommand.MAX_VALUE_BYTES - 1024)))
+                                .setClusterIncarnation(cluster.incarnation)
+                                .setMutationId(PointFaultCluster.uuidV7(PointFaultCluster.NOW, 2_000_000 + i))
+                                .build()));
+            }
+            // The convergence check knows only the values of cluster.write.
+            cluster.voter(leader).stub().withDeadlineAfter(30, TimeUnit.SECONDS).delete(DeleteRequest.newBuilder()
+                    .setKey(ByteString.copyFromUtf8("large")).setClusterIncarnation(cluster.incarnation)
+                    .setMutationId(PointFaultCluster.uuidV7(PointFaultCluster.NOW, 3_000_000)).build());
+            cluster.awaitCaughtUp(-1);
+            cluster.voter(victim).stopGracefully();
+            Path raft = cluster.voterPath(victim).resolve("raft");
+            long segment;
+            try (var files = Files.walk(raft)) {
+                segment = Files.size(files.filter(file -> file.getFileName().toString().startsWith("log_inprogress_"))
+                        .findFirst().orElseThrow());
+            }
+            // Enough for Ratis to preallocate and append, and too little for the copy.
+            assertTrue(segment > 10 * MIB, "the open segment holds " + segment + " bytes");
+            fill(raft, 8 * MIB);
+
+            cluster.recoverAndConverge(victim);
+            assertTrue(cluster.voter(victim).console().contains("No room to copy the Raft log segment"),
+                    cluster.voter(victim).console());
         }
     }
 

@@ -347,8 +347,16 @@ final class RatisLogRecovery {
             if (StorageErrors.classify(failure) != StorageErrors.Kind.OUT_OF_SPACE) {
                 throw failure;
             }
-            force(file);
-            if (!deviceHoldsWhatTheCacheShows(file)) {
+            try {
+                force(file);
+                if (!deviceHoldsWhatTheCacheShows(file)) {
+                    throw failure;
+                }
+            } catch (IOException comparison) {
+                // The operator needs the reason that a comparison was needed at all.
+                if (comparison != failure) {
+                    failure.addSuppressed(comparison);
+                }
                 throw failure;
             }
             LOG.log(System.Logger.Level.WARNING, "No room to copy the Raft log segment " + file.getFileName()
@@ -380,8 +388,23 @@ final class RatisLogRecovery {
         }
     }
 
-    /** Compares the file as the page cache shows it with a read that bypasses the cache. False if that is not possible. */
+    /**
+     * Filesystems whose direct reads the disk fault tests saw bypass the page cache. Others accept the option and may
+     * still answer from the cache (Btrfs with compression, older OpenZFS), and the cache would be compared with itself.
+     * So does ext4 for a file without support for direct reads, such as one in an encrypted directory (fscrypt), which
+     * this cannot see.
+     */
+    private static final Set<String> DIRECT_READS = Set.of("ext4", "xfs");
+
+    /**
+     * Compares the file as the page cache shows it with a read that bypasses the cache. False if that is not possible.
+     * Zeros also match blocks that the device has not marked as written. That is enough for entries, whose checksum and
+     * content are not all zeros in a block, and Ratis cuts the padding after them when it loads the segment.
+     */
     private static boolean deviceHoldsWhatTheCacheShows(Path file) throws IOException {
+        if (!DIRECT_READS.contains(Files.getFileStore(file).type())) {
+            return false;
+        }
         int block = Math.toIntExact(Files.getFileStore(file).getBlockSize());
         var cached = java.nio.ByteBuffer.allocate(COPY_CHUNK);
         // Direct reads need an aligned buffer and whole blocks, also at the end of the file.
