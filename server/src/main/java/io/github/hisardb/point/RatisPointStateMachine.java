@@ -527,17 +527,32 @@ final class RatisPointStateMachine extends BaseStateMachine {
         if (store.captureWouldWait()) {
             // Entries are applied on, and the request stays. If the replay debt reaches its limit first, the leader
             // refuses writes, which also ends what the compaction has to catch up with.
-            deferredCaptures.incrementAndGet();
+            long now = System.nanoTime();
+            if (deferredSince == 0) {
+                deferredSince = now;
+                deferredCaptures.incrementAndGet();
+            } else if (!deferralLogged && now - deferredSince > DEFERRAL_WARNING_NANOS) {
+                deferralLogged = true;
+                LOG.log(System.Logger.Level.WARNING, "No checkpoint was captured for a minute because RocksDB does not"
+                        + " keep up with compacting the store; the Raft log grows meanwhile");
+            }
             return false;
         }
+        deferredSince = 0;
+        deferralLogged = false;
         requested.set(false);
         return true;
     }
 
+    private static final long DEFERRAL_WARNING_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
+    /** Since when the due capture is put off, or 0, and whether that was logged. Under the snapshot lock. */
+    private long deferredSince;
+    private boolean deferralLogged;
+
     private final java.util.concurrent.atomic.AtomicLong deferredCaptures =
             new java.util.concurrent.atomic.AtomicLong();
 
-    /** How often a due capture was put off because it would have waited for a compaction (ADR 0009 decision A7). */
+    /** How many due captures were put off, each counted once, they would have waited for a compaction (ADR 0009 decision A7). */
     long deferredCaptures() {
         return deferredCaptures.get();
     }

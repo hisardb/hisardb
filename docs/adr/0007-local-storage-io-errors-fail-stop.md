@@ -99,15 +99,15 @@ The first version of this ADR counted only EIO, recognized by the C library's te
 | Clock | Work | Progress |
 | --- | --- | --- |
 | Apply | An entry is committed and not applied | The applied index moves |
-| Admission | A lock that every request takes before it is proposed stays taken by the same holder's work, for example a checkpoint capture. Then nothing is committed, and the apply clock alone would see nothing | The lock is passed, or the applied index moves |
+| Admission | A lock that every request takes before it is proposed stays taken, for example by a checkpoint capture: one attempt to pass it is still waiting. Then nothing is committed, and the apply clock alone would see nothing | The lock is passed, or the applied index moves |
 | Log | An entry is appended to the Raft log and not flushed | The flushed index moves |
 
 The log has a clock because Ratis never commits past the leader's own flushed index (`RaftLogBase.updateCommitIndex`). A log write that hangs on the leader therefore holds the group even while both followers have the entry.
 
 - **Leaders only.** A follower that stands still holds up nobody, and it catches up when its volume answers. Its clocks start when it leads.
-- **The limit** is 30 s (`hisardb.point.leader.stall-limit-ms`). The longest standstill of a healthy leader measured under load was 7.7 s, so the margin is about four times ([measurements](../research/2026-12-22-apply-that-never-returns.md#the-longest-pause-under-load)). That holds only because a checkpoint capture no longer waits for a compaction ([ADR 0009 decision A7](0009-checkpoint-off-the-apply-path.md#a-the-publication-runs-beside-apply)): before, a healthy leader stood still for up to 455 s, and no useful limit was safe.
+- **The limit** is 30 s (`hisardb.point.leader.stall-limit-ms`). The longest standstill of a healthy leader measured under load was 7.7 s, so the margin is about four times ([measurements](../research/2026-12-22-apply-that-never-returns.md#the-longest-pause-under-load)). That holds only because a checkpoint capture no longer waits for a compaction ([ADR 0009 decision A7](0009-checkpoint-off-the-apply-path.md#a-the-publication-runs-beside-apply)): before, a healthy leader stood still for up to 455 s in a test with three voters in one process, and no useful limit was safe.
 - **Time.** The clocks count the watch's own ticks, at most 200 ms each. A process that was suspended or starved is not taken for a stalled one, but a stall on a starved machine is seen later.
-- **No lock.** The watching thread reads atomic values only, and a second thread tries what may block. The stop takes no lock before the process ends, and it waits at most 5 seconds for the console.
+- **No lock.** The watching thread reads atomic values only, and a second thread tries what may block. The stop takes no lock before the process ends, and it waits at most 5 seconds for the console, unless the process cannot start a thread to print on.
 - **The node's own close.** Decision 3 lets a close pass without a fail stop. A close that hangs while the node still leads is an exception: the watch runs until Ratis has ended the leadership.
 
 **Safety.** The stop is a SIGKILL to the other voters and to the restart. An entry that was committed is in the logs of a majority, and an entry that was not flushed was never acknowledged.
@@ -159,5 +159,5 @@ The log has a clock because Ratis never commits past the leader's own flushed in
   - A follower's filesystem is remounted read-only by ext4 (`trigger_fs_error` with `errors=remount-ro`), and a requested checkpoint fails stop with status 70 on `EROFS`.
   - A leader meets a read error while it reads a scan continuation page, after the page cache was dropped, and fails stop with status 70.
   - Each repaired voter rebuilds and equals the others.
-- A leader without progress (M1-40): `LeaderProgressWatchTest` (the clocks and the threads), `PointLeaderStallIT` (a process for each voter: an apply, a log flush, a checkpoint capture and a lock that never return, on a leader and on a follower, stalls below the limit, and a close during a stall) and, on Linux, `PointLeaderStallDiskFaultIT` (a suspended device under the log and the store together, and under each alone).
+- A leader without progress (M1-40): `LeaderProgressWatchTest` (the clocks and the threads), `PointLeaderStallIT` (a process for each voter: an apply, a log flush, a checkpoint capture and a lock that never return on a leader, an apply and a log flush that never return on a follower, stalls below the limit, and a close during a stall) and, on Linux, `PointLeaderStallDiskFaultIT` (a suspended device under the log and the store together, and under each alone).
 - Earlier suites still pass: `PointStoreFailureDiskFaultIT`, `PointLogFailureDiskFaultIT`, `PointStorageSpaceDiskFaultIT` and `PointInstallDiskFaultIT`.

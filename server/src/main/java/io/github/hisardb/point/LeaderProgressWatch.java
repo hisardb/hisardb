@@ -123,6 +123,7 @@ final class LeaderProgressWatch implements AutoCloseable {
     private final Thread watcher;
     private final Thread prober;
     private volatile boolean closed;
+    private volatile boolean reported;
     private volatile long appended = -1;
     private volatile long probe;
     private volatile Waiting waiting = Waiting.NOTHING;
@@ -147,8 +148,12 @@ final class LeaderProgressWatch implements AutoCloseable {
     }
 
     private void watch() {
-        // Built once now: the first use of code may read it from a disk that hangs by the time it is needed.
-        reason(Stall.APPLY, sample());
+        try {
+            // Built once now: the first use of code may read it from a disk that hangs by the time it is needed.
+            new FailStop.Report(reason(Stall.APPLY, sample()), null);
+        } catch (Throwable failure) {
+            failed(failure);
+        }
         long at = System.nanoTime();
         while (!closed) {
             LockSupport.parkNanos(TICK_NANOS);
@@ -180,9 +185,14 @@ final class LeaderProgressWatch implements AutoCloseable {
                 + sample.committed() + ", flushed " + sample.flushed() + ", appended " + sample.appended() + ")";
     }
 
-    private static void failed(Throwable failure) {
+    /** Logs the first failure only, on a thread of its own: neither a flood nor a console that hangs may stop the watch. */
+    private void failed(Throwable failure) {
         try {
-            LOG.log(System.Logger.Level.WARNING, "The leader progress watch goes on after a failure", failure);
+            if (!reported) {
+                reported = true;
+                Thread.ofPlatform().daemon().name("hisardb-progress-report").start(() -> LOG.log(
+                        System.Logger.Level.WARNING, "The leader progress watch goes on after a failure", failure));
+            }
         } catch (Throwable unreported) {
             // Going on matters more than the message.
         }

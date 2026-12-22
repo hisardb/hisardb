@@ -847,13 +847,15 @@ final class RatisPointStateMachineTest {
             machine.useCheckpointTrigger(1);
             assertFalse(store.captureWouldWait());
             var forced = new java.util.concurrent.CompletableFuture<Void>();
-            try (var held = PointStoreInspection.holdLevel0Tables(store, 18)) {
+            try (var held = PointStoreInspection.holdLevel0Tables(store, 19)) {
                 assertTrue(store.captureWouldWait(), "the next table would slow writes down");
                 assertTrue(machine.requestCheckpoint());
                 // Without the check, this call does not return while the compaction is held.
                 assertEquals(-1, machine.takeSnapshot());
+                assertEquals(-1, machine.takeSnapshot());
                 assertFalse(machine.publicationPending());
-                assertEquals(1, machine.deferredCaptures());
+                assertEquals(1, machine.deferredCaptures(), "one capture, however often it is looked at");
+                assertEquals(ValueCompactor.Outcome.BUSY, store.compactStep(Long.MAX_VALUE).outcome());
 
                 assertThrows(RatisPointNode.UnavailableException.class, () -> machine.checkpointCovering(1,
                         System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(200), false));
@@ -872,6 +874,38 @@ final class RatisPointStateMachineTest {
             }
             forced.get(30, java.util.concurrent.TimeUnit.SECONDS);
             assertEquals(2, checkpoints.current().orElseThrow().index());
+        }
+    }
+
+    /** What the check stands for: RocksDB itself waits at 19 tables, and at 17 a capture passes without a compaction. */
+    @Test
+    @org.junit.jupiter.api.Timeout(60)
+    void aCaptureWaitsForACompactionOnlyFromNineteenTablesOn() throws Exception {
+        for (int tables : new int[] {17, 19}) {
+            var root = java.nio.file.Files.createDirectory(directory.resolve("tables-" + tables));
+            try (var store = RocksPointStore.create(root.resolve("points"), INCARNATION)) {
+                store.advance(1, 0);
+                store.apply(1, 1, new PointCommand.Bootstrap(INCARNATION, 100));
+                var capture = new java.util.concurrent.CompletableFuture<Void>();
+                try (var held = PointStoreInspection.holdLevel0Tables(store, tables)) {
+                    assertEquals(tables == 19, store.captureWouldWait());
+                    Thread.ofPlatform().daemon().start(() -> {
+                        try {
+                            store.checkpointTo(root.resolve("capture"));
+                            capture.complete(null);
+                        } catch (Throwable failure) {
+                            capture.completeExceptionally(failure);
+                        }
+                    });
+                    if (tables == 19) {
+                        assertThrows(java.util.concurrent.TimeoutException.class,
+                                () -> capture.get(2, java.util.concurrent.TimeUnit.SECONDS));
+                    } else {
+                        capture.get(30, java.util.concurrent.TimeUnit.SECONDS);
+                    }
+                }
+                capture.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            }
         }
     }
 

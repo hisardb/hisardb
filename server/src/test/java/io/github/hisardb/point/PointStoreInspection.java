@@ -89,8 +89,8 @@ final class PointStoreInspection {
     }
 
     /**
-     * Gives the values {@code tables} tables at level 0 and keeps RocksDB from compacting or flushing until the returned
-     * handle is closed. The tables hold a key below every key the tests use.
+     * Gives the values {@code tables} tables at level 0 and keeps RocksDB from compacting, but not from flushing, until
+     * the returned handle is closed: the process has no thread for compactions meanwhile. The tables hold a key below every key the tests use.
      */
     static AutoCloseable holdLevel0Tables(RocksPointStore store, int tables) throws Exception {
         var db = (RocksDB) field(store, "db");
@@ -102,9 +102,10 @@ final class PointStoreInspection {
                 db.flush(flush, values);
             }
         }
-        db.pauseBackgroundWork();
+        var env = org.rocksdb.Env.getDefault();
+        env.setBackgroundThreads(0, org.rocksdb.Priority.LOW);
         db.setOptions(values, org.rocksdb.MutableColumnFamilyOptions.builder().setDisableAutoCompactions(false).build());
-        return db::continueBackgroundWork;
+        return () -> env.setBackgroundThreads(1, org.rocksdb.Priority.LOW);
     }
 
     /** The directory of a running voter's live generation. */

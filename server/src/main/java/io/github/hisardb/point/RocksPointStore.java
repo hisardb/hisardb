@@ -172,6 +172,12 @@ final class RocksPointStore implements AutoCloseable {
      * no store monitor, so entries are applied and checkpoints captured meanwhile.
      */
     ValueCompactor.Result compactStep(long room) throws IOException {
+        synchronized (this) {
+            // Its flush would wait like a capture's, also after a cancel, and a close waits for the step.
+            if (!closed && failure == null && captureWouldWait()) {
+                return new ValueCompactor.Result(ValueCompactor.Outcome.BUSY, 0);
+            }
+        }
         return compactor.step(room, beforeWrite::beforeCompaction);
     }
 
@@ -664,8 +670,11 @@ final class RocksPointStore implements AutoCloseable {
      * Whether a capture now would wait for a compaction. Before it links the tables, RocksDB flushes the memtables, and
      * it holds that flush back until one more level 0 table would not slow writes down
      * ({@code DBImpl::WaitUntilFlushWouldNotStallWrites}; RocksJava has no option for a checkpoint without that wait).
-     * The capture holds this monitor meanwhile, so nothing is applied or read for as long as the compaction takes: 202 s
-     * were measured with a store of 4 GiB on a busy disk (M1-40).
+     * The capture holds this monitor meanwhile, so nothing is applied or read for as long as the compaction takes: up to
+     * 12.5 s were measured with a store of 4 GiB on a busy disk, and 455 s with three voters in one process (M1-40).
+     *
+     * <p>It answers true one table before RocksDB would wait. It does not cover the capture's own work, which takes
+     * seconds on a busy disk: the WAL sync, the flushes, and a memtable whose flush has started already.
      */
     synchronized boolean captureWouldWait() throws IOException {
         ensureHealthy();
