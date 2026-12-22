@@ -1,111 +1,42 @@
 name: CI
-
-# Compile, unit-test and integration-test every pushed branch and every pull request on Linux x86-64.
-# This workflow supplements local verification and never replaces it. Long failure-injection, stress and
-# benchmark suites belong in separate workflows with their own triggers.
-# A push or pull request that changes only files under docs/ or Markdown files starts no run: the build reads
-# neither, so the run of the latest commit that changed anything else covers the same code. A change to any other
-# file runs everything.
+# Research branch only (M1-38): the randomized install test with each earlier fix taken out, and without.
 on:
   push:
-    branches: ['**']
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
-  pull_request:
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
-
-# Least privilege for every job. A job that needs more declares it explicitly.
 permissions:
   contents: read
-
-# A newer push cancels the older run of the same branch or pull request. Each commit on main has its own group,
-# because GitHub would otherwise drop a queued run and leave a commit without a result.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.sha) || github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
-  # M1-10: a push of a commit that an earlier push already verified successfully, for example a branch fast-forwarded
-  # to main, reuses that result instead of running again. A pull request always verifies: it tests a merge commit.
-  # When the lookup finds nothing or fails, the full verification runs. See .github/scripts/reusable-run.sh.
-  reuse:
-    name: Look for a verification of this commit
-    if: github.event_name == 'push'
+  storm:
+    name: ${{ matrix.mutant }} ${{ matrix.copy }}
+    strategy:
+      fail-fast: false
+      matrix:
+        mutant: [none, m1-32, m1-35, m1-36, m1-37]
+        copy: [1, 2, 3]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      run: ${{ steps.find.outputs.run }}
+    timeout-minutes: 60
     steps:
-      - name: Check out the lookup script
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
-
-      - name: Find a successful run of this commit
-        id: find
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          run=$(.github/scripts/reusable-run.sh "$GITHUB_REPOSITORY" ci.yml "$GITHUB_SHA" "$GITHUB_RUN_ID")
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          if [ -n "$run" ]; then
-            echo "Reused the successful verification of $GITHUB_SHA in $run" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-  verify:
-    name: Build and verify (Linux x86-64, JDK 25)
-    needs: reuse
-    # Runs unless a reusable run was found; also when the lookup was skipped (pull request) or failed.
-    if: ${{ !cancelled() && needs.reuse.outputs.run == '' }}
-    runs-on: ubuntu-24.04
-    # The suite took 28 to 29 minutes before M1-09 added about 4 (December 18, 2026); 45 leaves headroom.
-    timeout-minutes: 45
-    steps:
-      # Third-party actions are pinned to full commit SHAs. The comment names the reviewed tag.
-      - name: Check out the repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up JDK 25 and the Maven dependency cache
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '25'
           cache: maven
-          # Whichever workflow finishes first saves the cache for both, so both must resolve the same plugins ("clean"
-          # included): one that is missing is fetched from Maven Central in every run, which fails at its rate limit.
-          cache-dependency-path: |
-            **/pom.xml
-            .github/workflows/ci.yml
-            .github/workflows/disk-faults.yml
-
-      - name: Record the toolchain
-        run: |
-          uname -srm
-          getconf GNU_LIBC_VERSION
-          java -version
-          mvn -v
-
-      - name: Run clean verify
-        run: mvn -B -ntp clean verify
-
-      - name: Upload test reports
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-reports-${{ github.run_attempt }}
-          path: |
-            **/target/surefire-reports/
-            **/target/failsafe-reports/
-            **/target/child-consoles/
-            **/hs_err_pid*.log
-          if-no-files-found: warn
-          retention-days: 14
+      - run: |
+          python3 scripts/research/install_storm_mutant.py ${{ matrix.mutant }}
+          for try in 1 2 3; do mvn -B -ntp -q test-compile -pl server -am > build.log 2>&1 && break; done
+          tail -5 build.log
+          failed=0
+          for k in 1 2 3 4; do
+            mvn -B -ntp verify -pl server -am -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
+              -Dit.test=PointInstallStormIT -Dfailsafe.failIfNoSpecifiedTests=false > out.log 2>&1 || { failed=1; echo "ROUND $k FAILED"; }
+            grep -h '^STORM' out.log | sed "s/^/ROUND $k /" || true
+            grep -E 'Seed [0-9]+ failed' -A14 out.log | cut -c1-500 | head -60 || true
+            for f in server/target/child-consoles/storm-*; do [ -f "$f" ] && { echo "CONSOLE $k $f"; grep -vE 'set configuration|set new conf|registerG|ConfigKeys' $f | tail -40 | cut -c1-300; }; done
+            rm -r server/target/child-consoles 2>/dev/null || true
+          done
+          exit $failed
