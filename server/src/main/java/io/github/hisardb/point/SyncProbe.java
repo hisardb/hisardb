@@ -12,6 +12,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 import java.util.function.LongUnaryOperator;
 
 /**
@@ -31,13 +32,19 @@ final class SyncProbe implements AutoCloseable {
     private static final int ROUNDS = 3;
 
     private final Path directory;
+    private final Consumer<Throwable> onIoError;
     private volatile LongUnaryOperator seam = measured -> measured;
     private CompletableFuture<Long> running;
     private Thread thread;
     private boolean closed;
 
-    SyncProbe(Path directory) {
+    /**
+     * @param onIoError gets an I/O error of the volume (ADR 0007), on the probe's thread, also when it comes after
+     *        every caller has stopped waiting
+     */
+    SyncProbe(Path directory, Consumer<Throwable> onIoError) {
         this.directory = directory;
+        this.onIoError = onIoError;
     }
 
     /** Test seam: replaces what was measured, on the probe's thread. */
@@ -61,7 +68,7 @@ final class SyncProbe implements AutoCloseable {
 
     private synchronized CompletableFuture<Long> running() throws IOException {
         if (closed) {
-            throw new IOException("The voter is closing");
+            throw new StorageErrors.Inactive("The voter is closing");
         }
         if (running == null || running.isDone()) {
             var result = new CompletableFuture<Long>();
@@ -69,6 +76,9 @@ final class SyncProbe implements AutoCloseable {
                 try {
                     result.complete(seam.applyAsLong(measure()));
                 } catch (Throwable failure) {
+                    if (StorageErrors.isIoError(failure)) {
+                        onIoError.accept(failure);
+                    }
                     result.completeExceptionally(failure);
                 }
             });
