@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.IOException;
@@ -31,7 +32,7 @@ import org.junit.jupiter.api.io.TempDir;
  * device then loses power; its {@code raft-meta} must still hold the vote.
  */
 class PointRaftMetadataDiskFaultIT {
-    private static final Pattern LEADING = Pattern.compile("role=LEADER term=(\\d+)");
+    private static final Pattern LAST_ENTRY = Pattern.compile(" last=\\(t:(\\d+), i:\\d+\\)");
 
     @Test
     @Timeout(600)
@@ -68,8 +69,10 @@ class PointRaftMetadataDiskFaultIT {
             var after = metadata(meta);
             System.out.printf("Victim's raft-meta: %s before the election, voted in term %d, after the cut %s%n",
                     before, granted, after);
-            assertEquals(Long.toString(granted), after.getProperty("term"),
-                    "The victim's persisted term after the power loss is the term it voted in");
+            // The third voter may have asked for another vote before the victim was killed.
+            long persisted = Long.parseLong(after.getProperty("term"));
+            assertTrue(persisted >= granted, "The victim's persisted term after the power loss, " + persisted
+                    + ", is not below " + granted + ", the term it voted in");
             assertEquals(cluster.peers.get(other).getId().toString(), after.getProperty("votedFor"),
                     "The victim's persisted vote after the power loss is the vote it granted");
 
@@ -83,9 +86,14 @@ class PointRaftMetadataDiskFaultIT {
     }
 
     /**
-     * Waits until the third voter leads a term above {@code before} and the victim's {@code raft-meta}, as the page
+     * Waits until the third voter has led a term above {@code before} and the victim's {@code raft-meta}, as the page
      * cache holds it, records its vote for that voter in that term; returns the term. The third voter could win only
      * with the victim's vote, which the victim replies with after writing the file.
+     *
+     * <p>The proof is an entry of that term in the third voter's log: the old leader is dead and the victim did not
+     * vote for itself, so only the third voter can have written it, as the leader. Its role is no proof to wait for.
+     * It steps down after about half a second, because the victim refuses its appends, and the child publishes its
+     * state only once a second.
      */
     private static long awaitGrantedVote(PointVoterProcess other, Path meta, long before, String otherId)
             throws Exception {
@@ -93,13 +101,14 @@ class PointRaftMetadataDiskFaultIT {
         String state = "";
         while (System.nanoTime() < deadline) {
             state = other.raftState();
-            var leading = LEADING.matcher(state);
-            if (leading.find() && Long.parseLong(leading.group(1)) > before) {
+            var last = LAST_ENTRY.matcher(state);
+            if (last.find() && Long.parseLong(last.group(1)) > before) {
                 var written = metadata(meta);
-                if (written.getProperty("term").equals(leading.group(1))
+                if (written.getProperty("term").equals(last.group(1))
                         && otherId.equals(written.getProperty("votedFor"))) {
-                    System.out.println("New leader: " + state + "; victim's raft-meta before the cut: " + written);
-                    return Long.parseLong(leading.group(1));
+                    System.out.println("Led with the victim's vote: " + state
+                            + "; victim's raft-meta before the cut: " + written);
+                    return Long.parseLong(last.group(1));
                 }
             }
             TimeUnit.MILLISECONDS.sleep(20);
