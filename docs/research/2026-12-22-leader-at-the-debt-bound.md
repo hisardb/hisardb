@@ -49,10 +49,29 @@ Read in `RaftServerImpl.transferLeadershipAsync` and `startLeaderElection`, and 
 | Gets under way, proposals held first | 12 of 12 | 155 ms to 1.4 s |
 
 - **The failures with Gets.** The log of two shows the cause. The leader asked the target at entry 393, then appended one more read marker, 394. The other two voters had it and refused their votes. An ordinary election followed. In one case the leadership went to nobody for five seconds, in another the group elected the old leader again. In two cases the third voter won.
-- **The failure without a request** timed out after 5 s with no leader; the target did win afterwards. It ran beside the full test suite and was not logged. The cause is unknown; slow syncs of the vote are likely.
+- **The failure without a request** timed out after 5 s with no leader; the target did win afterwards. It ran beside the full test suite and was not logged. [Below](#the-handover-that-timed-out) is what stood behind it.
 - In every transfer that moved the leadership, the old leader followed and stayed healthy.
 
-**Limits.** One JVM, small limits and an idle network. No transfer was measured on Linux or across processes. Fail stop was compared by reasoning, not by measurement.
+**Limits.** One JVM, small limits and an idle network. Fail stop was compared by reasoning, not by measurement.
+
+## The handover that timed out
+
+**Explanation:** the votes took longer than an election. A candidate counts votes for a random 150 to 300 ms (`ELECTION_TIMEOUT_MIN` and `_MAX`). A voter syncs the new term and its vote before it answers, and a leader that steps down does so twice. If the answers of both other voters come later, the candidate starts over in the next term, for which everybody syncs again. The votes that arrive meanwhile are for the old term and count for nothing. This goes on for as long as the syncs stay that slow.
+
+- **Seen in the log of a slow transfer** (1,097 ms, same setup): six syncs of term and vote took 169 to 290 ms. Two rounds ended with no answer; both answers arrived 20 ms to 105 ms after the round, and granted the vote. The third round had one answer after 71 ms and won.
+- **Reproduced on demand.** The probe delays every answer to a vote request:
+
+| Delay of each vote | Transfer |
+|---|---|
+| 100 ms | Succeeds, 558 ms |
+| 350 ms for 1.5 s | Succeeds, 1,555 ms: right after the delay ends |
+| 350 ms without an end | `TIMED_OUT(5s)`, "the current leader is null"; the target won once the delay ended |
+
+The last line is the reply of the unexplained case, word for word. That case itself was not logged, so the match shows a sufficient cause, not that no other one exists. It ran beside the full test suite, whose syncs the slow transfer above shows in this range.
+
+**On Linux** the same transfer succeeded in 288 of 288 cases in one JVM ([run 51057953982](https://github.com/hisardb/hisardb/actions/runs/51057953982)): 96 with an idle runner, 96 beside four writers that sync 1 MiB blocks and 96 beside eight busy loops. The longest took 362 ms.
+
+**Consequence.** An election under such syncs fails with or without a handover, but a handover starts one where a leader still serves Gets. The leader therefore asks each voter to measure three durable writes. It stays unless the target and enough voters for a majority, itself included, take less than the shortest election timeout. This narrows the approved rule 2 and widens nothing.
 
 ## What it does not solve
 
