@@ -76,7 +76,7 @@ round() {
   mount -o noinit_itable "/dev/mapper/$name" "$at"
   echo "RESULT mode='$mode' round=$number intact_at_mount=$before intact_after_e2fsck=$(intact "$at")/$files" \
     "e2fsck=$status cleared=$(grep -c 'deleted/unused inode' "$work/e2fsck.txt" || true)"
-  sed 's/^/    /' "$work/e2fsck.txt" | grep -v '^ *$' | head -20
+  sed 's/^/    /' "$work/e2fsck.txt" | grep -v '^ *$' | sed -n '1,20p'
   umount "$at"
   udevadm settle
   dmsetup remove --retry "$name"
