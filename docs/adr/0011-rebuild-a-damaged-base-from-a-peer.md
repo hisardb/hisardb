@@ -138,7 +138,7 @@ The maintainer's note on M1-09 (December 16, 2026) excludes one design. A voter 
 - **Repair only the damaged files.** Rejected: a base is verified as a whole.
 - **Accept only a base whose term is at most the persisted term.** Rejected: a voter that was down across an election would wait for ever.
 - **Raise the persisted term to the base's term.** Weighed in decision 7 and not chosen.
-- **Remove the voter's log tail when it contradicts the base at `B.index`.** Raft would truncate those entries itself, and the research note shows the removal Raft-safe. Not adopted, because M1-09 excludes changes to the log. `verify` refuses such a base, and the voter waits for a base beyond its log, which decision 8 provides. *Amendment (M1-35, December 22, 2026; proposed, awaits the maintainer): adopted. A base beyond the log does not exist while the group's log ends inside the tail, so the rebuild could fail at its deadline. The rebuild takes such a base, and the same start drops the log ([ADR 0003](0003-follower-checkpoint-install.md) decision 4).*
+- **Remove the voter's log tail when it contradicts the base at `B.index`.** Raft would truncate those entries itself, and the research note shows the removal Raft-safe. Not adopted, because M1-09 excludes changes to the log. `verify` refuses such a base, and the voter waits for a base beyond its log, which decision 8 provides. *Amendment (M1-35, approved by the maintainer on December 22, 2026): adopted. A base beyond the log does not exist while the group's log ends inside the tail, so the rebuild could fail at its deadline. The rebuild takes such a base, and the same start drops the log ([ADR 0003](0003-follower-checkpoint-install.md) decision 4).*
 
 ## Acceptance tests
 
