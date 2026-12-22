@@ -1566,6 +1566,19 @@ final class RatisPointStateMachine extends BaseStateMachine {
         });
     }
 
+    /**
+     * Fails stop because this leader makes no progress (ADR 0007, the M1-40 amendment). It takes no lock before the
+     * action ends the process: the stalled work may hold this monitor for good. Where the action does not end the
+     * process, as in tests, the node is fenced as soon as the monitor is free.
+     */
+    void progressStalled(String reason) {
+        failStopAction.stop(reason, null);
+        failStopLater(reason, null);
+    }
+
+    /** Takes and releases the lock that every request takes before it is proposed. */
+    synchronized void passMonitor() {}
+
     /** Reading the volume's free space failed. An I/O error fails stop (ADR 0007). Called from the sampler thread. */
     void spaceProbeFailed(Throwable failure) {
         if (StorageErrors.isIoError(failure)) {

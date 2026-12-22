@@ -26,6 +26,7 @@ final class DiskFaultDevice implements AutoCloseable {
     private final String filesystem;
     private final List<Path[]> binds = new ArrayList<>();
     private boolean mounted;
+    private boolean suspended;
 
     private DiskFaultDevice(String name, String loop, long sectors, Path mountPoint, String filesystem) {
         this.name = name;
@@ -107,6 +108,20 @@ final class DiskFaultDevice implements AutoCloseable {
      */
     void healWrites() throws IOException, InterruptedException {
         swap(table(""));
+    }
+
+    /**
+     * Makes the device stop answering: every later read and write that reaches it waits, without an error, until
+     * {@link #resume()}, as on a volume that hangs (M1-40). A process with a thread in such a wait cannot end before.
+     */
+    void suspend() throws IOException, InterruptedException {
+        sudo("dmsetup", "suspend", "--nolockfs", name);
+        suspended = true;
+    }
+
+    void resume() throws IOException, InterruptedException {
+        sudo("dmsetup", "resume", name);
+        suspended = false;
     }
 
     /**
@@ -285,6 +300,9 @@ final class DiskFaultDevice implements AutoCloseable {
     private void closeAfter(Throwable primary) throws IOException {
         var failures = new ArrayList<String>();
         try {
+            if (suspended) {
+                resume();
+            }
             if (mounted) {
                 try {
                     unmount();

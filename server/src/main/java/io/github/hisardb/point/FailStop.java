@@ -20,13 +20,37 @@ interface FailStop {
      * RocksDB's would wait for a running compaction. The orchestrator restarts the process.
      */
     FailStop EXIT = (reason, cause) -> {
-        System.err.println("HisarDB fail stop: " + reason);
-        if (cause != null) {
-            cause.printStackTrace(System.err);
-        }
-        System.err.flush();
+        report(reason, cause);
         ProcessExit.now(EXIT_STATUS);
     };
+
+    /**
+     * Prints why the process ends, on a thread of its own and for at most a few seconds: a console on a disk that
+     * hangs must not keep the process from ending (M1-40).
+     */
+    private static void report(String reason, Throwable cause) {
+        long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        try {
+            var printer = Thread.ofPlatform().daemon().name("hisardb-fail-stop-report").start(() -> {
+                System.err.println("HisarDB fail stop: " + reason);
+                if (cause != null) {
+                    cause.printStackTrace(System.err);
+                }
+                System.err.flush();
+            });
+            while (printer.isAlive() && System.nanoTime() < until) {
+                try {
+                    printer.join(java.time.Duration.ofMillis(100));
+                } catch (InterruptedException ending) {
+                    // The process ends in any case, and the reason should be on the console before.
+                    Thread.onSpinWait();
+                }
+            }
+        } catch (Throwable noThread) {
+            // Out of threads or memory: the exit matters more than its reason.
+            System.err.println("HisarDB fail stop: " + reason);
+        }
+    }
 
     /** Leaves the node fenced in a running process, for tests that run voters in one JVM. */
     FailStop FENCE = (reason, cause) -> {};

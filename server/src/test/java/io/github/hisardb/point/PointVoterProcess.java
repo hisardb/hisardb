@@ -361,6 +361,37 @@ final class PointVoterProcess implements AutoCloseable {
         }
     }
 
+    /** Work of this child's node that {@link #hang} keeps from returning (M1-40). */
+    enum Hang {
+        /** The next apply of a Put, under the state machine's monitor. */
+        APPLY,
+        /** The next flush of the Raft log. */
+        LOG,
+        /** The state machine's monitor, taken at once by a thread that does nothing else. */
+        ADMISSION
+    }
+
+    /**
+     * Keeps {@code work} from returning until {@link #endHang} (children that did not recover). Returns once the lock is
+     * taken for {@link Hang#ADMISSION}; the other work hangs when it runs next.
+     */
+    void hang(Hang work) throws IOException, InterruptedException {
+        Files.deleteIfExists(control.resolve("lock-held"));
+        publish(control, "hang-" + work, "");
+        if (work == Hang.ADMISSION) {
+            awaitFile("lock-held");
+        }
+    }
+
+    void endHang(Hang work) throws IOException {
+        Files.delete(control.resolve("hang-" + work));
+    }
+
+    /** Asks the child for an orderly stop and does not wait for it. */
+    void requestStop() throws IOException {
+        Files.writeString(control.resolve("stop"), "");
+    }
+
     /** How many syncs and votes this child slowed down. */
     long slowedSyncs() throws IOException {
         Path log = control.resolve("slowed-syncs");
@@ -701,8 +732,14 @@ final class PointVoterProcess implements AutoCloseable {
                     : RatisPointNode.start(directory, id, group, incarnation, index -> {
                         gate.beforeLogFlush(index);
                         slowDown(control);
+                        hangWhileAsked(control, Hang.LOG);
                     },
-                            gate::beforeWrite, allowed, tuning, publication::at)) {
+                            (term, index, command) -> {
+                                gate.beforeWrite(term, index, command);
+                                if (command instanceof PointCommand.Put) {
+                                    hangWhileAsked(control, Hang.APPLY);
+                                }
+                            }, allowed, tuning, publication::at)) {
                 gate.node = node;
                 // ADR 0009 acceptance test 3: the cuts of a local checkpoint before the publisher's own.
                 node.onLocalCheckpointCut(local -> publication.atName(local.name()));
@@ -773,6 +810,18 @@ final class PointVoterProcess implements AutoCloseable {
                 throw new UncheckedIOException(failure);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
+            }
+        }
+
+        private static void hangWhileAsked(Path control, Hang work) {
+            Path asked = control.resolve("hang-" + work);
+            long deadline = System.nanoTime() + CHILD_WATCHDOG.toNanos();
+            while (Files.exists(asked) && System.nanoTime() < deadline) {
+                try {
+                    TimeUnit.MILLISECONDS.sleep(5);
+                } catch (InterruptedException ignored) {
+                    // A storage operation that hangs does not answer an interrupt either.
+                }
             }
         }
 
@@ -862,11 +911,30 @@ final class PointVoterProcess implements AutoCloseable {
             CompletableFuture<PointResult> bootstrap = null;
             CompletableFuture<Void> checkpoint = null;
             var raftState = new RaftStateReport();
+            boolean lockHeld = false;
             long deadline = System.nanoTime() + CHILD_WATCHDOG.toNanos();
             while (System.nanoTime() < deadline) {
                 if (Files.exists(control.resolve("stop"))) {
                     return;
                 }
+                boolean holdLock = Files.exists(control.resolve("hang-" + Hang.ADMISSION));
+                if (holdLock && !lockHeld) {
+                    Thread.ofPlatform().daemon().name("test-lock-holder").start(() -> {
+                        try {
+                            node.machine().replyWhileReady(() -> {
+                                try {
+                                    publish(control, "lock-held", "");
+                                } catch (IOException failure) {
+                                    throw new UncheckedIOException(failure);
+                                }
+                                hangWhileAsked(control, Hang.ADMISSION);
+                            });
+                        } catch (IOException notReady) {
+                            throw new UncheckedIOException(notReady);
+                        }
+                    });
+                }
+                lockHeld = holdLock;
                 if (Files.deleteIfExists(control.resolve("store-switch-requested"))) {
                     publish(control, "store-switch", switchStoreMemtable(node));
                 }

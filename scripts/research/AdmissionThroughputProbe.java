@@ -99,6 +99,8 @@ public final class AdmissionThroughputProbe {
         Consumer<RaftProperties> tuning = properties -> {
             properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, reserve);
             properties.setBoolean(RatisPointNode.REPLAY_DEBT_ADMISSION_KEY, admission);
+            // The probe measures how long the leader makes no progress (M1-40), so nothing may cut that short.
+            properties.setLong(RatisPointNode.LEADER_STALL_LIMIT_KEY, TimeUnit.DAYS.toMillis(1));
             if (!admission) {
                 RaftServerConfigKeys.Snapshot.setAutoTriggerThreshold(properties, reserve / 5 / 2 / MIB);
             }
@@ -247,13 +249,14 @@ public final class AdmissionThroughputProbe {
                     + " accepted=%d"
                     + " MiBps=%.1f rejected=%d timeouts=%d errors=%d p50Ms=%.0f p99Ms=%.0f p999Ms=%.0f maxMs=%.0f"
                     + " meanDebtMiB=%.0f maxDebtMiB=%.0f bases=%d failedPublications=%d gets=%d getRejected=%d"
-                    + " getTimeouts=%d getP99Ms=%.0f getMaxMs=%.0f%n",
+                    + " getTimeouts=%d getP99Ms=%.0f getMaxMs=%.0f stallMs=%s leads=%s%n",
                     sizeMib, mode, repeat, mark / (double) MIB, limit / (double) MIB, runSeconds, writers, accepted.get(),
                     accepted.get() * (VALUE_BYTES / (double) MIB) / runSeconds, rejected.get(), timeouts.get(),
                     errors.size(), percentile(sorted, 0.5), percentile(sorted, 0.99), percentile(sorted, 0.999),
                     percentile(sorted, 1.0), samples == 0 ? 0 : sumDebt / (double) samples / MIB,
                     maxDebt / (double) MIB, bases, node.failedPublications(), gets.get(), getRejected.get(),
-                    getTimeouts.get(), percentile(getSorted, 0.99), percentile(getSorted, 1.0));
+                    getTimeouts.get(), percentile(getSorted, 0.99), percentile(getSorted, 1.0),
+                    node.longestStalls(), node.isLeader());
             errors.stream().distinct().limit(5).forEach(error -> System.out.println("ERROR " + error));
         }
     }

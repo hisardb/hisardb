@@ -395,6 +395,10 @@ final class RatisPointNode implements AutoCloseable {
             if (node.handover != null) {
                 node.handover.start();
             }
+            var watch = new LeaderProgressWatch(localId.toString(), node.new Progress(started.getDivision(group.getGroupId())),
+                    TimeUnit.MILLISECONDS.toNanos(leaderStallLimit(raftProperties)), machine::progressStalled);
+            node.progressWatch = watch;
+            watch.start();
             // Last: a start that fails before this point throws, and the close of its division is not a fail stop.
             machine.startedRunning();
             return node;
@@ -749,6 +753,65 @@ final class RatisPointNode implements AutoCloseable {
     }
 
     record LogProgress(long flushed, long committed, long applied) {}
+
+    private volatile LeaderProgressWatch progressWatch;
+
+    /** The longest times without progress while leading, in milliseconds, by kind. */
+    java.util.Map<LeaderProgressWatch.Stall, Long> longestStalls() {
+        return progressWatch.longestMillis();
+    }
+
+    /** This voter for its {@link LeaderProgressWatch}: atomic values, except in the two methods that may wait. */
+    private final class Progress implements LeaderProgressWatch.Voter {
+        private final org.apache.ratis.server.DivisionInfo info;
+        private final org.apache.ratis.server.raftlog.RaftLog log;
+
+        private Progress(RaftServer.Division division) {
+            this.info = division.getInfo();
+            this.log = division.getRaftLog();
+        }
+
+        @Override
+        public boolean leads() {
+            // A closing server ends its leadership first, but keeps the role.
+            return info.isLeader() && info.getLifeCycleState().isRunning();
+        }
+
+        @Override
+        public long term() {
+            return info.getCurrentTerm();
+        }
+
+        @Override
+        public long committed() {
+            return log.getLastCommittedIndex();
+        }
+
+        @Override
+        public long applied() {
+            return stateMachine.getLastAppliedTermIndex().getIndex();
+        }
+
+        @Override
+        public long flushed() {
+            return log.getFlushIndex();
+        }
+
+        @Override
+        public long appended() {
+            var last = log.getLastEntryTermIndex();
+            return last == null ? -1 : last.getIndex();
+        }
+
+        @Override
+        public void passAdmission() {
+            var debt = replayDebt;
+            if (debt != null) {
+                debt.inFlight();
+            }
+            stateMachine.passMonitor();
+        }
+    }
 
     /** Samples the three indexes independently without waiting for point application. */
     LogProgress logProgress() throws IOException {
@@ -1379,7 +1442,9 @@ final class RatisPointNode implements AutoCloseable {
         stateMachine.beginOrderlyClose();
         // Views end before Ratis closes the state machine, which then waits for any open iterator outside its monitor.
         scans.close();
-        try (voterOwner; java.io.Closeable reports = this::awaitReporter; stateMachine; server) {
+        // The watch ends after Ratis has stopped leading: until then, a close that hangs would hold the group as well.
+        try (voterOwner; java.io.Closeable reports = this::awaitReporter; stateMachine; var watch = progressWatch;
+                server) {
             // Drain Ratis callbacks and close the point store before releasing directory ownership.
         }
     }
@@ -1418,6 +1483,14 @@ final class RatisPointNode implements AutoCloseable {
      * {@code fence} leaves the node fenced, for tests that run several voters in one JVM.
      */
     static final String FAIL_STOP_KEY = "hisardb.point.install.fail-stop";
+
+    /**
+     * How long a leader with work may make no progress before it fails stop, in milliseconds (ADR 0007, the M1-40
+     * amendment; {@link LeaderProgressWatch}).
+     */
+    static final String LEADER_STALL_LIMIT_KEY = "hisardb.point.leader.stall-limit-ms";
+
+    static final long DEFAULT_LEADER_STALL_LIMIT_MILLIS = 30_000;
 
     /** How long an answered install may wait for Ratis to consume it before the node fails stop, in milliseconds. */
     static final String INSTALL_RELOAD_DEADLINE_KEY = "hisardb.point.install.reload-deadline-ms";
@@ -1593,6 +1666,14 @@ final class RatisPointNode implements AutoCloseable {
         var first = Duration.ofMillis(initial);
         return new CheckpointBackoff(first, first.compareTo(CheckpointBackoff.MAX) > 0 ? first : CheckpointBackoff.MAX,
                 System::nanoTime);
+    }
+
+    private static long leaderStallLimit(RaftProperties properties) {
+        long limit = properties.getLong(LEADER_STALL_LIMIT_KEY, DEFAULT_LEADER_STALL_LIMIT_MILLIS);
+        if (limit <= 0 || limit > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException("The leader's stall limit must be between 1 ms and one day");
+        }
+        return limit;
     }
 
     private static FailStop failStop(RaftProperties properties) {
