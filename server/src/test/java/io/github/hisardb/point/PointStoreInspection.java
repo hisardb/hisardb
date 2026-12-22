@@ -90,7 +90,7 @@ final class PointStoreInspection {
 
     /**
      * Gives the values {@code tables} tables at level 0 and keeps RocksDB from compacting, but not from flushing, until
-     * the returned handle is closed: the process has no thread for compactions meanwhile. The tables hold a key below every key the tests use.
+     * the returned handle is closed: the process has no thread for compactions meanwhile, unless another database is opened. The tables hold a key below every key the tests use.
      */
     static AutoCloseable holdLevel0Tables(RocksPointStore store, int tables) throws Exception {
         var db = (RocksDB) field(store, "db");

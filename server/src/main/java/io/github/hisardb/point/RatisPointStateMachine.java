@@ -258,7 +258,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 }
                 publication = pending;
                 if (publication == null) {
-                    later = store.captureWouldWait();
+                    later = deferCaptureLocked();
                     if (!later) {
                         publication = startLocked(true, false);
                         mine = true;
@@ -448,6 +448,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     void endInstallAttempt() {
         synchronized (snapshotLock) {
+            endDeferralLocked();
             installAttempt = false;
             installUnanswered = false;
         }
@@ -512,6 +513,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         long baseIndex = base == null ? 0 : base.getIndex();
         long applied = getLastAppliedTermIndex().getIndex();
         if (applied <= baseIndex) {
+            endDeferralLocked();
             // An idle log never captures again here; recaptureSuperseded is the one exception. A request deposited
             // meanwhile has no reason left: the base already covers what was applied.
             requested.set(false);
@@ -522,30 +524,45 @@ final class RatisPointStateMachine extends BaseStateMachine {
             return false;
         }
         if (!requested.get() && applied - baseIndex < triggerEntries) {
+            endDeferralLocked();
             return false;
         }
-        if (store.captureWouldWait()) {
+        if (deferCaptureLocked()) {
             // Entries are applied on, and the request stays. If the replay debt reaches its limit first, the leader
             // refuses writes, which also ends what the compaction has to catch up with.
-            long now = System.nanoTime();
-            if (deferredSince == 0) {
-                deferredSince = now;
-                deferredCaptures.incrementAndGet();
-            } else if (!deferralLogged && now - deferredSince > DEFERRAL_WARNING_NANOS) {
-                deferralLogged = true;
-                LOG.log(System.Logger.Level.WARNING, "No checkpoint was captured for a minute because RocksDB does not"
-                        + " keep up with compacting the store; the Raft log grows meanwhile");
-            }
             return false;
         }
-        deferredSince = 0;
-        deferralLogged = false;
         requested.set(false);
         return true;
     }
 
+    /** Whether a capture that is due has to be put off now. Counts the deferral, and logs it once if it lasts. */
+    private boolean deferCaptureLocked() throws IOException {
+        if (!store.captureWouldWait()) {
+            return false;
+        }
+        long now = System.nanoTime();
+        if (!deferring) {
+            deferring = true;
+            deferredSince = now;
+            deferredCaptures.incrementAndGet();
+        } else if (!deferralLogged && now - deferredSince > DEFERRAL_WARNING_NANOS) {
+            deferralLogged = true;
+            LOG.log(System.Logger.Level.WARNING, "No checkpoint was captured for a minute because RocksDB does not"
+                    + " keep up with compacting the store; the Raft log grows meanwhile");
+        }
+        return true;
+    }
+
+    /** A capture starts, or none is due any more. */
+    private void endDeferralLocked() {
+        deferring = false;
+        deferralLogged = false;
+    }
+
     private static final long DEFERRAL_WARNING_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
-    /** Since when the due capture is put off, or 0, and whether that was logged. Under the snapshot lock. */
+    /** Whether a due capture is put off, since when, and whether that was logged. Under the snapshot lock. */
+    private boolean deferring;
     private long deferredSince;
     private boolean deferralLogged;
 
@@ -738,14 +755,31 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * could run now, and otherwise what the look for a step came to. It never throws.
      */
     ValueCompactor.Outcome compactDeletedValues(java.util.function.LongSupplier room) {
+        if (stepWouldWait()) {
+            return ValueCompactor.Outcome.BUSY;
+        }
         long first = room.getAsLong();
         var outcome = compactUnobstructed(first, false);
         if (outcome == ValueCompactor.Outcome.COMPACTED) {
-            while (compactUnobstructed(room.getAsLong() - first / 2, true) == ValueCompactor.Outcome.COMPACTED) {
+            while (!stepWouldWait()
+                    && compactUnobstructed(room.getAsLong() - first / 2, true) == ValueCompactor.Outcome.COMPACTED) {
                 // The step was counted.
             }
         }
         return outcome;
+    }
+
+    /**
+     * Whether the flush of a step would wait for RocksDB's own compaction, as a capture's does. It would wait on after a
+     * cancel, and a close waits for the step. Asked before the room is read, because it can wait for a running capture.
+     */
+    private boolean stepWouldWait() {
+        try {
+            return store.captureWouldWait();
+        } catch (IOException unavailable) {
+            // The step meets the same store and classifies it.
+            return false;
+        }
     }
 
     /** Guarded by the snapshot lock, so that an install either keeps a step off or waits for its end. */
@@ -863,6 +897,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         var generation = store.generation();
         CheckpointStage.Captured captured;
         try {
+            endDeferralLocked();
             captured = checkpoints.capture();
         } catch (IOException | RuntimeException | Error failure) {
             captureFailed(failure, forced);

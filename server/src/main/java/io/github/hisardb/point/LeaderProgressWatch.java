@@ -189,9 +189,10 @@ final class LeaderProgressWatch implements AutoCloseable {
     private void failed(Throwable failure) {
         try {
             if (!reported) {
-                reported = true;
                 Thread.ofPlatform().daemon().name("hisardb-progress-report").start(() -> LOG.log(
                         System.Logger.Level.WARNING, "The leader progress watch goes on after a failure", failure));
+                // Only now: without memory or threads, the next failure is reported instead.
+                reported = true;
             }
         } catch (Throwable unreported) {
             // Going on matters more than the message.

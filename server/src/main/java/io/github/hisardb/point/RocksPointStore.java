@@ -172,12 +172,6 @@ final class RocksPointStore implements AutoCloseable {
      * no store monitor, so entries are applied and checkpoints captured meanwhile.
      */
     ValueCompactor.Result compactStep(long room) throws IOException {
-        synchronized (this) {
-            // Its flush would wait like a capture's, also after a cancel, and a close waits for the step.
-            if (!closed && failure == null && captureWouldWait()) {
-                return new ValueCompactor.Result(ValueCompactor.Outcome.BUSY, 0);
-            }
-        }
         return compactor.step(room, beforeWrite::beforeCompaction);
     }
 

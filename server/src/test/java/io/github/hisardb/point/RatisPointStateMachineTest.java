@@ -855,7 +855,9 @@ final class RatisPointStateMachineTest {
                 assertEquals(-1, machine.takeSnapshot());
                 assertFalse(machine.publicationPending());
                 assertEquals(1, machine.deferredCaptures(), "one capture, however often it is looked at");
-                assertEquals(ValueCompactor.Outcome.BUSY, store.compactStep(Long.MAX_VALUE).outcome());
+                assertEquals(ValueCompactor.Outcome.BUSY, machine.compactDeletedValues(() -> {
+                    throw new AssertionError("no step starts, so no room is read");
+                }));
 
                 assertThrows(RatisPointNode.UnavailableException.class, () -> machine.checkpointCovering(1,
                         System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(200), false));
@@ -871,9 +873,19 @@ final class RatisPointStateMachineTest {
                         ByteString.copyFromUtf8("v"), INCARNATION, mutationId(100, 1), 100));
                 machine.applyTransaction(transaction(machine, 1, 2, put)).join();
                 assertFalse(forced.isDone(), "it waits, but without the locks");
+                assertEquals(1, machine.deferredCaptures(), "the same deferral");
             }
             forced.get(30, java.util.concurrent.TimeUnit.SECONDS);
             assertEquals(2, checkpoints.current().orElseThrow().index());
+
+            // A deferral that another capture ended does not run on: the next one counts anew.
+            var later = PointCommandCodec.encode(new PointCommand.Put(ByteString.copyFromUtf8("k"),
+                    ByteString.copyFromUtf8("w"), INCARNATION, mutationId(100, 2), 100));
+            machine.applyTransaction(transaction(machine, 1, 3, later)).join();
+            try (var held = PointStoreInspection.holdLevel0Tables(store, 19)) {
+                machine.takeSnapshot();
+                assertEquals(2, machine.deferredCaptures());
+            }
         }
     }
 
