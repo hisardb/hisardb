@@ -4,7 +4,7 @@
 
 ## The load today
 
-Six of Ratis 3.2.1's classes are replaced ([README](../../ratis-patch/README.md), [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md)). Together the patches add 463 lines, comments and diagnostics included, and remove 28.
+Six of Ratis 3.2.1's classes are replaced ([README](../../ratis-patch/README.md), [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md)). Together the patches add 468 lines, comments and diagnostics included, and remove 29.
 
 | Fault in 3.2.1 | Task | Class | Upstream on December 22, 2026 |
 | --- | --- | --- | --- |
@@ -16,10 +16,11 @@ Six of Ratis 3.2.1's classes are replaced ([README](../../ratis-patch/README.md)
 | A follower's writes can run in another order than their checks | M1-25 | `RaftServerImpl` | One part is [RATIS-2644](https://issues.apache.org/jira/browse/RATIS-2644), fixed for 3.4.0, not released; the other two windows are drafted, not filed |
 | An install drops log writes that wait in the queue | M1-30 | `SegmentedRaftLogWorker` | Not filed |
 | A queued write can contradict committed entries | M1-36 | `RaftServerImpl` | Not filed |
+| An answer during an install names an entry the leader has not, and the voter stays behind | M1-41 (proposed) | `RaftServerImpl` | Not filed |
 
 HisarDB also works around the unsynced log at a start ([RATIS-2889](https://issues.apache.org/jira/browse/RATIS-2889), M1-19 to M1-31) without a patch.
 
-At least four of these eight faults can lose an acknowledged write or a vote in the wrong combination of failures (the skipped entries of M1-05, M1-22, M1-25, M1-36). M1-36 was found by reading, not by a test. More of this kind may remain, most likely around installs and restarts, where M1's last faults came from.
+At least four of these nine faults can lose an acknowledged write or a vote in the wrong combination of failures (the skipped entries of M1-05, M1-22, M1-25, M1-36). M1-36 was found by reading, not by a test. More of this kind may remain, most likely around installs and restarts, where M1's last faults came from.
 
 ## The options
 
@@ -35,7 +36,7 @@ At least four of these eight faults can lose an acknowledged write or a vote in 
 
 **Stay on 3.2.1 with the patches (A)**, with these conditions:
 
-1. **Report every fault upstream.** M1-25 is drafted; M1-30 and M1-36 still need an issue. Each accepted fix removes a patch.
+1. **Report every fault upstream.** M1-25 is drafted; M1-30, M1-36 and M1-41 still need an issue. Each accepted fix removes a patch.
 2. **Upgrade once, when it pays:** to the first release that contains the fixes for RATIS-2877 and RATIS-2761, with the full CI, disk fault and randomized install suites, not to 3.3.x before that. Such a release removes only a part of the load: every fault above that it does not fix still needs its patch, ported to the new version.
 3. **Look at the decision again** if a further fault that can lose an acknowledged write needs a seventh class, if upstream rejects RATIS-2877 or RATIS-2890, or if M2's many groups per process need changes in Ratis's core. Then compare C and a permanent fork with a prototype, not on paper.
 
