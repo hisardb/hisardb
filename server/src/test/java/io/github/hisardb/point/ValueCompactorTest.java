@@ -429,7 +429,8 @@ class ValueCompactorTest {
             assertEquals(5, planned.getFirst().table().level());
             assertEquals(Outcome.CANCELED, result.outcome());
             assertTrue(result.bytes() > lower, "the need that did not fit is reported: " + result);
-            assertEquals(Outcome.CANCELED, store.compactor.step(lower, planned::add).outcome());
+            var second = store.compactor.step(lower, planned::add);
+            assertEquals(Outcome.CANCELED, second.outcome());
             assertEquals(planned.get(0).table().name(), planned.get(1).table().name());
             assertTrue(!java.util.Arrays.equals(planned.get(0).key(), planned.get(1).key()), "the other end is tried");
             assertEquals(before, PointStoreInspection.tableBytes(directory), "nothing was written");
@@ -438,7 +439,7 @@ class ValueCompactorTest {
                 throw new AssertionError("no step may run");
             });
             assertEquals(Outcome.NO_ROOM, none.outcome());
-            assertTrue(none.bytes() > lower);
+            assertEquals(Math.min(result.bytes(), second.bytes()), none.bytes(), "no more than a start needs");
             assertEquals(Outcome.COMPACTED, store.compactor.step(none.bytes(), step -> {}).outcome());
             assertEquals(0, store.tables(0));
             store.verify();
