@@ -40,10 +40,11 @@ concurrency:
 
 jobs:
   # M1-10: a push or a full manual run of a commit that an earlier push or full manual run already verified
-  # successfully reuses that result. A pull request and a narrower manual selection always run.
+  # successfully reuses that result. A pull request, a narrower manual selection and a run of
+  # several copies always run.
   reuse:
     name: Look for a verification of this commit
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tests == '*DiskFaultIT')
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tests == '*DiskFaultIT' && inputs.copies == '[1]')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

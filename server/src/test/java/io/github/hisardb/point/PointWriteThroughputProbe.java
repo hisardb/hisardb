@@ -16,8 +16,8 @@ import org.apache.ratis.server.RaftServer;
  * Ratis variants. It is not a benchmark: one host, one run per invocation, no warmup control beyond a fixed prefix.
  *
  * <p>Arguments: {@code DIR SEQUENTIAL CONCURRENT IN_FLIGHT}. It bootstraps the group, writes 200 warmup puts, then
- * SEQUENTIAL puts one at a time and CONCURRENT puts with at most IN_FLIGHT outstanding, all 1 KiB values to the
- * leader, and prints the elapsed times. The system property {@code probe.outstanding}, when set, sets the leader's
+ * SEQUENTIAL puts one at a time and CONCURRENT puts with at most IN_FLIGHT outstanding, all values of
+ * {@code probe.value} bytes (1 KiB by default) to the leader, and prints the elapsed times. The system property {@code probe.outstanding}, when set, sets the leader's
  * {@code raft.grpc.server.leader.outstanding.appends.max}, and {@code probe.compose} sets
  * {@code raft.server.log.append-entries.compose.enabled} (ignored before Ratis 3.2.2). Which RaftServerImpl runs
  * depends on the classpath order.
@@ -53,7 +53,7 @@ public final class PointWriteThroughputProbe {
                 })) {
             int leader = cluster.awaitLeader();
             RatisPointNode node = cluster.nodes().get(leader);
-            var value = ByteString.copyFrom(new byte[1024]);
+            var value = ByteString.copyFrom(new byte[Integer.getInteger("probe.value", 1024)]);
             int[] next = {0};
             for (int i = 0; i < 200; i++) {
                 node.submit(put(cluster, next[0]++, value)).get(20, TimeUnit.SECONDS);
