@@ -49,6 +49,7 @@ class PointLeaderHandoverIT {
     private final CountDownLatch release = new CountDownLatch(1);
     private long submissionTimeoutMillis = 5_000;
     /** The voter that applies its next command only after the submission timeout, or -1. */
+    private static final ByteString SLOW_KEY = ByteString.copyFromUtf8("slow");
     private final AtomicInteger applyLateOn = new AtomicInteger(-1);
 
     @ParameterizedTest
@@ -163,7 +164,7 @@ class PointLeaderHandoverIT {
                     applyLateOn.set(leader);
                     var slow = assertThrows(StatusRuntimeException.class,
                             () -> rpc.stub().withDeadlineAfter(10, TimeUnit.SECONDS)
-                                    .put(cluster.put(ByteString.copyFromUtf8("slow"), VALUE, 9_001)));
+                                    .put(cluster.put(SLOW_KEY, VALUE, 9_001)));
                     assertEquals(Status.Code.DEADLINE_EXCEEDED, slow.getStatus().getCode());
                     put(cluster, rpc, "recovered", 9_002);
                 }
@@ -309,8 +310,10 @@ class PointLeaderHandoverIT {
         };
         return PointFaultCluster.start(directory,
                 IntStream.range(0, 3).<RocksPointStore.BeforeWrite>mapToObj(slot -> (term, index, command) -> {
-                    if (applyLateOn.compareAndSet(slot, -1)) {
-                        // Not a park, which returns at once if the thread was unparked before.
+                    // Only the Put itself: an entry of Ratis before it would hold up the Put's admission instead, which
+                    // waits for the apply before the submission timeout starts (M1-39).
+                    if (command instanceof PointCommand.Put put && put.key().equals(SLOW_KEY)
+                            && applyLateOn.compareAndSet(slot, -1)) {
                         try {
                             Thread.sleep(2 * submissionTimeoutMillis);
                         } catch (InterruptedException closing) {
