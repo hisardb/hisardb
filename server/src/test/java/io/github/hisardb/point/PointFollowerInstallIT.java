@@ -961,27 +961,13 @@ class PointFollowerInstallIT {
      * base, replays the rest from its own log and equals a healthy voter. A leader with a stale view of the voter sends
      * such a notification; here the test sends it in the leader's name.
      */
-    @org.junit.jupiter.api.RepeatedTest(20)
+    @org.junit.jupiter.api.RepeatedTest(30)
     @Timeout(300)
     void aFollowerWhoseLogIsCommittedPastTheOfferReplaysTheRestAfterTheInstall() throws Exception {
-        var slow = new AtomicInteger(-1);
-        var hooks = new java.util.ArrayList<RocksPointStore.BeforeWrite>();
-        for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
-            int voter = slot;
-            hooks.add((term, index, command) -> {
-                if (slow.get() == voter) {
-                    try {
-                        Thread.sleep(1_000);
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                    }
-                }
-            });
-        }
+        var adopted = new java.util.concurrent.CountDownLatch(1);
         int behind;
         int healthy;
-        try (var cluster = PointFaultCluster.start(directory, hooks, java.util.List.of(i -> {}, i -> {}, i -> {}),
-                (from, to) -> true, PointFollowerInstallIT::installing, cut -> {})) {
+        try (var cluster = start()) {
             int leader = cluster.awaitLeader();
             behind = (leader + 1) % PointFaultCluster.VOTERS;
             healthy = (leader + 2) % PointFaultCluster.VOTERS;
@@ -989,7 +975,14 @@ class PointFollowerInstallIT {
             var follower = cluster.nodes().get(behind);
             write(cluster, leader, 1, 5);
             awaitApplied(follower, node.logProgress().committed());
-            slow.set(behind);
+            // Outside the monitor that the install needs, so that the two do not compete for it.
+            follower.machine().beforeApply(() -> {
+                try {
+                    adopted.await(100, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            });
             write(cluster, leader, 100, 12, 3_500);
             long base = node.takeCheckpoint(30).orElseThrow().getIndex();
             write(cluster, leader, 200, 40, 10);
@@ -1000,6 +993,7 @@ class PointFollowerInstallIT {
             follower.onInstallStep(step -> {
                 if (step == FollowerInstall.Step.PUBLISHED) {
                     // The updater runs past the offer before the answer.
+                    adopted.countDown();
                     long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
                     long offered = follower.machine().installTarget().getIndex();
                     while (follower.machine().lastSkipped() <= offered && System.nanoTime() < until) {
@@ -1011,25 +1005,7 @@ class PointFollowerInstallIT {
             assertTrue(follower.logProgress().applied() < needed - 1, "the follower has not applied what the leader needs");
             follower.machine().repeatInstallNotification(
                     org.apache.ratis.server.protocol.TermIndex.valueOf(1, needed));
-            long diag = System.nanoTime();
-            var last = new java.util.concurrent.atomic.AtomicReference<String>("");
-            try {
-                await(() -> {
-                    String now = "applied=" + follower.logProgress().applied() + " target=" + follower.machine().installTarget()
-                            + " reloads=" + follower.reloadsStarted() + " failure=" + follower.machine().diagInstallFailure();
-                    if (!now.equals(last.getAndSet(now))) {
-                        System.out.println("DIAG +" + (System.nanoTime() - diag) / 1_000_000 + "ms needed=" + needed + " base=" + base + " " + now);
-                    }
-                    if (follower.machine().installTarget() == null && follower.reloadsStarted() > 0) {
-                        System.out.println("DIAG MISSED the adoption");
-                        return true;
-                    }
-                    return follower.machine().installTarget() != null;
-                }, "the voter adopts the offer");
-            } finally {
-                System.out.println("DIAG end " + follower.raftStateSummary());
-            }
-            slow.set(-1);
+            assertTrue(adopted.await(90, TimeUnit.SECONDS), "the voter adopts the offer");
             await(() -> follower.reloadsStarted() > 0 || follower.health().stopped(), "the voter reloads");
             assertTrue(skippedPast.get(), "an entry beyond the offer was skipped");
             assertTrue(base < committed);

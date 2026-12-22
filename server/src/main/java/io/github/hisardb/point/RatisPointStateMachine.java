@@ -59,6 +59,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile boolean installing;
     private volatile TermIndex pendingInstall;
     private volatile TermIndex installTarget;
+    private volatile Runnable beforeApply = () -> {};
     /** The last entry whose apply was skipped for the present install, or -1. */
     private long lastSkipped = -1;
     private IOException failure;
@@ -1057,7 +1058,17 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     @Override
-    public synchronized CompletableFuture<Message> applyTransaction(TransactionContext transaction) {
+    public CompletableFuture<Message> applyTransaction(TransactionContext transaction) {
+        beforeApply.run();
+        return applyLocked(transaction);
+    }
+
+    /** A seam for tests that hold the next apply without holding this monitor. */
+    void beforeApply(Runnable hook) {
+        beforeApply = hook;
+    }
+
+    private synchronized CompletableFuture<Message> applyLocked(TransactionContext transaction) {
         try {
             var entry = transaction.getLogEntry();
             if (installing && transaction.getServerRole() == org.apache.ratis.proto.RaftProtos.RaftPeerRole.LEADER) {
@@ -1277,10 +1288,6 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
         failStop(profileMismatch(committed, profile), null);
         return true;
-    }
-
-    String diagInstallFailure() {
-        return install == null ? "none" : String.valueOf(install.lastFailure());
     }
 
     void useInstall(FollowerInstall install) {

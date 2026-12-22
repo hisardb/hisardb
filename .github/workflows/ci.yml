@@ -29,7 +29,7 @@ jobs:
           for try in 1 2 3 4 5; do mvn -B -ntp -q test-compile -pl server -am > build.log 2>&1 && break; sleep 30; done
           tail -5 build.log
           for k in 1 2; do
-            for t in PointFollowerInstallIT#aFollowerWhoseLogIsCommittedPastTheOfferReplaysTheRestAfterTheInstall; do
+            for t in PointLeaderHandoverIT#handsOverUnderConcurrentWritesWhateverHappenedBefore PointFollowerInstallIT#aFollowerWhoseLogIsCommittedPastTheOfferReplaysTheRestAfterTheInstall; do
               mvn -B -ntp verify -pl server -am -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
                 "-Dit.test=$t" -Dfailsafe.failIfNoSpecifiedTests=false > out.log 2>&1 && r=ok || r=FAILED
               echo "ROUND $k $r $t"
