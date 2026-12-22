@@ -46,24 +46,36 @@ class PointInstallRestartIT {
     Path directory;
 
     private final AtomicInteger isolated = new AtomicInteger(-1);
+    /** The voter that gets every message but AppendEntries, or -1. */
+    private final AtomicInteger withoutAppends = new AtomicInteger(-1);
 
     @Test
     @Timeout(300)
     void aFollowerStoppedAfterPublishingAndBeforeTheAnswerRestartsFromTheInstalledBase() throws Exception {
-        stopAndRestart(FollowerInstall.Step.PUBLISHED);
+        stopAndRestart(FollowerInstall.Step.PUBLISHED, false);
     }
 
     @Test
     @Timeout(300)
     void aFollowerStoppedAfterTheAnswerAndBeforeTheReloadRestartsFromTheInstalledBase() throws Exception {
-        stopAndRestart(FollowerInstall.Step.RELOADING);
+        stopAndRestart(FollowerInstall.Step.RELOADING, false);
+    }
+
+    /**
+     * Once Ratis has consumed the answer, its log starts behind the base and takes the leader's next entries while the
+     * reload still runs. A stop then leaves the old segments below the base, a gap, and new entries behind the base.
+     */
+    @Test
+    @Timeout(300)
+    void aFollowerStoppedBeforeTheReloadWithNewEntriesBehindTheBaseRestartsFromTheInstalledBase() throws Exception {
+        stopAndRestart(FollowerInstall.Step.RELOADING, true);
     }
 
     @Test
     @Timeout(300)
     void onlyAMatchingInstallRecordLetsTheBaseLieBeyondTheLog() throws Exception {
         try (var cluster = start()) {
-            var stopped = stopDuringInstall(cluster, FollowerInstall.Step.PUBLISHED);
+            var stopped = stopDuringInstall(cluster, FollowerInstall.Step.PUBLISHED, false);
             checkVerificationRules(cluster, stopped);
             InstallRecord.delete(stopped.root());
             var failure = assertThrows(IOException.class, () -> RatisPointNode.recover(stopped.root(),
@@ -87,7 +99,7 @@ class PointInstallRestartIT {
         int lagged;
         int healthy;
         try (var cluster = start()) {
-            var stopped = stopDuringInstall(cluster, FollowerInstall.Step.PUBLISHED);
+            var stopped = stopDuringInstall(cluster, FollowerInstall.Step.PUBLISHED, false);
             isolated.set(stopped.lagging());
             assertTrue(stopped.logEnd() < stopped.base(), "the published base lies beyond the retained log");
             String installedImage = image(stopped.root());
@@ -177,16 +189,20 @@ class PointInstallRestartIT {
 
     private record Stopped(int leader, int lagging, int other, Path root, RaftPeerId id, long base, long logEnd) {}
 
-    private void stopAndRestart(FollowerInstall.Step step) throws Exception {
+    private void stopAndRestart(FollowerInstall.Step step, boolean entriesBehind) throws Exception {
         int lagging;
         int other;
         try (var cluster = start()) {
-            var stopped = stopDuringInstall(cluster, step);
+            var stopped = stopDuringInstall(cluster, step, entriesBehind);
             lagging = stopped.lagging();
             other = stopped.other();
             System.out.printf("Stopped at %s: installed base %d, retained log ends at %d%n", step, stopped.base(),
                     stopped.logEnd());
-            assertTrue(stopped.logEnd() < stopped.base(), "the published base lies beyond the retained log");
+            if (entriesBehind) {
+                assertTrue(stopped.logEnd() > stopped.base(), "the log holds entries behind the published base");
+            } else {
+                assertTrue(stopped.logEnd() < stopped.base(), "the published base lies beyond the retained log");
+            }
             try (var restarted = RatisPointNode.recover(stopped.root(), stopped.id(), cluster.group(),
                     cluster.incarnation(), (t, i, c) -> {}, this::allowed, PointInstallRestartIT::installing)) {
                 assertEquals(stopped.base(), restarted.restoredFrom().orElseThrow().getIndex(),
@@ -213,8 +229,13 @@ class PointInstallRestartIT {
         assertTrue(!expected.get("outcomes").isEmpty());
     }
 
-    /** Lags a follower past a purge, lets it install up to {@code step}, holds it there and closes it. */
-    private Stopped stopDuringInstall(PointFaultCluster cluster, FollowerInstall.Step step) throws Exception {
+    /**
+     * Lags a follower past a purge, lets it install up to {@code step}, holds it there and closes it. Once its base
+     * is published it gets no AppendEntries: the leader can have an entry behind the base, and Ratis would append it as soon as it
+     * has consumed the answer (M1-26). With {@code entriesBehind}, it gets such entries on purpose before it closes.
+     */
+    private Stopped stopDuringInstall(PointFaultCluster cluster, FollowerInstall.Step step, boolean entriesBehind)
+            throws Exception {
         int leader = cluster.awaitLeader();
         int lagging = (leader + 1) % PointFaultCluster.VOTERS;
         int other = (leader + 2) % PointFaultCluster.VOTERS;
@@ -232,6 +253,9 @@ class PointInstallRestartIT {
         var reached = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         follower.onInstallStep(at -> {
+            if (at == FollowerInstall.Step.PUBLISHED) {
+                withoutAppends.set(lagging);
+            }
             if (at == step) {
                 reached.countDown();
                 release.await();
@@ -242,6 +266,11 @@ class PointInstallRestartIT {
             assertTrue(reached.await(90, TimeUnit.SECONDS), "the install reached " + step);
             var root = cluster.voterRoot(lagging);
             long base = InstallRecord.read(root).getFirst().index();
+            if (entriesBehind) {
+                withoutAppends.set(-1);
+                write(cluster, leader, 306, 5);
+                await(() -> lastRetainedIndex(root) > base, "the follower appends behind the base");
+            }
             var close = new FutureTask<Void>(() -> {
                 follower.close();
                 return null;
@@ -257,6 +286,7 @@ class PointInstallRestartIT {
             return new Stopped(leader, lagging, other, root, cluster.peerId(lagging), base, lastRetainedIndex(root));
         } finally {
             release.countDown();
+            withoutAppends.set(-1);
         }
     }
 
@@ -271,7 +301,19 @@ class PointInstallRestartIT {
 
     private PointFaultCluster start() throws IOException {
         var hooks = List.<RocksPointStore.BeforeWrite>of((t, i, c) -> {}, (t, i, c) -> {}, (t, i, c) -> {});
-        return PointFaultCluster.start(directory, hooks, this::allowed, PointInstallRestartIT::installing);
+        var filter = new RatisPointNode.PeerMessageFilter() {
+            @Override
+            public boolean test(RaftPeerId sender, RaftPeerId receiver) {
+                return allowed(sender, receiver);
+            }
+
+            @Override
+            public boolean allowAppend(RaftPeerId sender, RaftPeerId receiver) {
+                return allowed(sender, receiver)
+                        && !receiver.equals(RaftPeerId.valueOf("point-" + withoutAppends.get()));
+            }
+        };
+        return PointFaultCluster.start(directory, hooks, filter, PointInstallRestartIT::installing);
     }
 
     private static void installing(RaftProperties properties) {
