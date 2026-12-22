@@ -296,14 +296,15 @@ class PointFollowerInstallIT {
                         release.countDown();
                         long first = lowestSegmentStart(cluster.voterRoot(leader));
                         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-                        while (System.nanoTime() < until && (lastLogIndex(follower) < first
-                                || !nextIndexesReach(cluster.nodes().get(leader), first))) {
+                        boolean both = false;
+                        while (System.nanoTime() < until && !both) {
                             Thread.sleep(20);
+                            both = lastLogIndex(follower) >= first
+                                    && nextIndexesReach(cluster.nodes().get(leader), first);
                         }
                         System.out.println("Published, leader's first entry " + first + ": " + follower.raftStateSummary()
                                 + " | " + cluster.nodes().get(leader).raftStateSummary());
-                        reached.set(lastLogIndex(follower) >= first
-                                && nextIndexesReach(cluster.nodes().get(leader), first));
+                        reached.set(both);
                     }
                 });
 
@@ -345,10 +346,18 @@ class PointFollowerInstallIT {
         }
     }
 
-    /** Whether every follower's next entry, as the leader sees it, is one the leader still holds. */
+    /**
+     * Whether every follower's next entry, as the leader sees it, is one the leader still holds. The leader leaves a
+     * follower out for a moment while it replaces the sender to it.
+     */
     private static boolean nextIndexesReach(RatisPointNode leader, long first) throws IOException {
         var next = Pattern.compile("next=\\[([^]]*)]").matcher(leader.raftStateSummary());
-        return next.find() && Stream.of(next.group(1).split(", ")).allMatch(index -> Long.parseLong(index) >= first);
+        if (!next.find()) {
+            return false;
+        }
+        String[] indexes = next.group(1).split(", ");
+        return indexes.length == PointFaultCluster.VOTERS - 1
+                && Stream.of(indexes).allMatch(index -> Long.parseLong(index) >= first);
     }
 
     /** Holds the log syncs of the gated voter from the given entry on. */
