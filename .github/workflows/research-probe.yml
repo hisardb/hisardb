@@ -142,7 +142,7 @@ jobs:
           fi
           {
             echo '```'
-            grep -e '^ENV' -e '^LOAD' -e '^SEALED' -e '^SAMPLE' -e '^RUN' -e '^PAUSE' -e '^ERROR' -e '^RESULT' "$RUNNER_TEMP/cost.txt"
+            grep -e '^ENV' -e '^LOAD' -e '^SEALED' -e '^SAMPLE' -e '^RUN' -e '^PAUSE' -e '^STALL' -e '^ERROR' -e '^RESULT' "$RUNNER_TEMP/cost.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

@@ -112,6 +112,7 @@ public final class AdmissionThroughputProbe {
             int leader = cluster.awaitLeader();
             var node = cluster.nodes().get(leader);
             Path log = logDirectory(cluster.voterRoot(leader));
+            var stalls = Thread.ofPlatform().daemon().name("stall-report").start(() -> reportStalls(node));
             var random = new Random(sizeMib);
             var mutations = new AtomicLong(1);
 
@@ -263,8 +264,64 @@ public final class AdmissionThroughputProbe {
                     node.longestStalls(), node.isLeader(), noiseThreads,
                     noise.slowestMillis());
             noise.close();
+            stalls.interrupt();
             errors.stream().distinct().limit(5).forEach(error -> System.out.println("ERROR " + error));
         }
+    }
+
+    /**
+     * Prints what the leader's threads do and how its store stands, every 5 seconds while its applied index does not
+     * move although entries are committed or a lock stays taken (M1-40).
+     */
+    private static void reportStalls(RatisPointNode node) {
+        try {
+            long applied = -1;
+            long since = System.nanoTime();
+            long reported = since;
+            long began = since;
+            while (true) {
+                Thread.sleep(200);
+                long now = System.nanoTime();
+                var progress = node.logProgress();
+                if (progress.applied() != applied) {
+                    applied = progress.applied();
+                    since = now;
+                } else if (now - since > 5_000_000_000L && now - reported > 5_000_000_000L) {
+                    reported = now;
+                    boolean printed = false;
+                    for (var thread : Thread.getAllStackTraces().entrySet()) {
+                        var frames = Arrays.stream(thread.getValue()).map(StackTraceElement::toString)
+                                .filter(frame -> frame.contains("hisardb") || frame.contains("rocksdb")).toList();
+                        if (frames.stream().anyMatch(frame -> frame.contains("rocksdb"))) {
+                            printed = true;
+                            System.out.printf("STALL at=%ds for=%.1fs %s thread=%s %s%n", (now - began) / 1_000_000_000,
+                                    (now - since) / 1e9, progress, thread.getKey().getName(),
+                                    frames.subList(0, Math.min(6, frames.size())));
+                        }
+                    }
+                    if (printed) {
+                        System.out.println("STALL " + storeState(node));
+                    }
+                }
+            }
+        } catch (InterruptedException ended) {
+            // The run is over.
+        } catch (Exception failed) {
+            System.out.println("ERROR stall report " + failed);
+        }
+    }
+
+    private static String storeState(RatisPointNode node) throws Exception {
+        var store = ApplyPauseProbe.field(node.machine(), "store");
+        var db = (org.rocksdb.RocksDB) ApplyPauseProbe.field(store, "db");
+        var values = (org.rocksdb.ColumnFamilyHandle) ((List<?>) ApplyPauseProbe.field(store, "families")).get(1);
+        var state = new StringBuilder("values:");
+        for (String name : List.of("num-files-at-level0", "num-immutable-mem-table", "is-write-stopped",
+                "actual-delayed-write-rate", "estimate-pending-compaction-bytes", "num-running-compactions",
+                "num-running-flushes", "mem-table-flush-pending", "compaction-pending", "cur-size-all-mem-tables")) {
+            state.append(' ').append(name).append('=').append(db.getProperty(values, "rocksdb." + name));
+        }
+        return state.toString();
     }
 
     private static void putAdmitted(PointFaultCluster cluster, RatisPointNode node, int key, ByteString value,

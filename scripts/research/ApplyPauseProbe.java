@@ -135,7 +135,7 @@ public final class ApplyPauseProbe {
         AdmissionThroughputProbe.deleteTree(directory);
     }
 
-    private static Object field(Object owner, String name) throws ReflectiveOperationException {
+    static Object field(Object owner, String name) throws ReflectiveOperationException {
         var field = owner.getClass().getDeclaredField(name);
         field.setAccessible(true);
         return field.get(owner);
