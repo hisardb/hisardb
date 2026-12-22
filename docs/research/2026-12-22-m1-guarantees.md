@@ -36,6 +36,17 @@
 | A leader that cannot publish a checkpoint does not hold the group for good | — | **M1-15, open.** Today the leader refuses writes at its debt bound for as long as no checkpoint publishes |
 | The group elects a new leader when one voter fails | `PointLeadershipIT`, `PointCheckpointCrashIT` | A new group whose third voter has no entry yet elects none (M1-33). Slow log flushes can cause leader changes (M1-28) |
 
+## The cost of M1-22's syncs
+
+M1-22 syncs the directory after Ratis creates, renames or deletes a file of its storage. [raft_sync_cost.sh](../../scripts/research/raft_sync_cost.sh) records every sync of three voters under load with the Java flight recorder and groups the syncs by the code that asked for them. Three rounds on a GitHub runner (ext4, [run 51035164782](https://github.com/hisardb/hisardb/actions/runs/51035164782)):
+
+| Load | Puts per second | Syncs of log entries | Syncs added by M1-22 | Their share of all sync time | Longest added sync |
+| --- | --- | --- | --- | --- | --- |
+| 40,000 Puts of 1 KiB, 64 in flight | 2,132 to 2,307 | 169,638 to 177,882 | 24 to 32 | 0.02% to 0.05% | 3.1 ms |
+| 6,000 Puts of 64 KiB, 32 in flight | 576 to 620 | 29,520 to 30,279 | 121 to 133 | 0.6% to 1.2% | 15.9 ms |
+
+The cost follows the number of log segments, not the number of writes. In the worst round the added syncs took 196 ms over all three voters in a run of about 10 s. **Limits:** one runner with a fast disk, three voters on it, no comparison without the syncs. On a loaded disk with 1 MiB entries, M1-24 saw the slowest segment rolls take longer with these syncs (p99 672 ms against 233 ms, [findings](2026-12-09-raft-timing-profile.md#linux-findings-from-m1-24-december-22-2026)); M1-28 is to measure what that does to leader changes.
+
 ## Known failures without a cause
 
 - **M1-17:** a child voter once did not exit within 20 s of an orderly stop. Not seen again in 57 Linux copies of the test class.
