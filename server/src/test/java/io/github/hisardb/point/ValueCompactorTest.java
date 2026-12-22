@@ -269,7 +269,11 @@ class ValueCompactorTest {
      * Random stores with deletions and overwrites, dense or thin, with small and large values, written in key order or
      * not. Some get Deletes before each step, which wait in the memtable, and some while a step starts. No step ever adds
      * more to the disk than planned, the steps end, every entry stays right, and the store ends near its live size.
+     *
+     * <p>Seed 6 takes about 100 steps, each with a synced image. On a disk shared with other suites that took more than
+     * 120 s three times, without a single slow step (34 s alone).
      */
+    @Timeout(360)
     @ParameterizedTest
     @ValueSource(longs = {1, 2, 3, 4, 5, 6})
     void stepsStayWithinTheirPlanAndEndNearTheLiveSize(long seed) throws Exception {
