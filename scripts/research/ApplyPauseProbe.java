@@ -87,6 +87,7 @@ public final class ApplyPauseProbe {
         long index = 1;
         try (var store = RocksPointStore.create(directory.resolve("points"), incarnation);
                 var noise = new SyncNoise(directory, noiseThreads)) {
+            store.advance(1, 0);
             store.apply(1, index, new PointCommand.Bootstrap(incarnation, PointFaultCluster.NOW));
             var db = (RocksDB) field(store, "db");
             var values = (ColumnFamilyHandle) ((List<?>) field(store, "families")).get(1);
