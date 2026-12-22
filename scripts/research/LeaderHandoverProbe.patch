@@ -1,0 +1,62 @@
+--- a/server/src/main/java/io/github/hisardb/point/RatisPointNode.java
++++ b/server/src/main/java/io/github/hisardb/point/RatisPointNode.java
+@@ -788,9 +788,35 @@
+             snapshotRequest();
+         } catch (RuntimeException ignored) {
+             // Sent again by the report thread or at a later sample.
++        }
++    }
++
++    /** Probe only (M1-15). */
++    RaftClientReply transferTo(RaftPeerId peer, long timeoutMillis) throws IOException {
++        replayDebt.hold(true);
++        try {
++            // Every proposal in flight ends, and the followers get the last entry.
++            long until = System.nanoTime() + 2_000_000_000L;
++            long last = -1;
++            while (System.nanoTime() < until) {
++                var progress = logProgress();
++                if (progress.committed() == last && progress.flushed() == last) {
++                    break;
++                }
++                last = progress.flushed();
++                java.util.concurrent.locks.LockSupport.parkNanos(20_000_000L);
++            }
++            return transferNow(peer, timeoutMillis);
++        } finally {
++            replayDebt.hold(false);
+         }
+     }
+ 
++    private RaftClientReply transferNow(RaftPeerId peer, long timeoutMillis) throws IOException {
++        return server.transferLeadership(new org.apache.ratis.protocol.TransferLeadershipRequest(clientId,
++                server.getId(), groupId, CallId.getAndIncrement(), peer, timeoutMillis));
++    }
++
+     /** Sends Ratis one snapshot request and returns its reply. Package-private so that tests can watch replies. */
+     CompletableFuture<RaftClientReply> snapshotRequest() {
+         var request = SnapshotManagementRequest.newCreate(clientId, server.getId(), groupId, CallId.getAndIncrement(),
+--- a/server/src/main/java/io/github/hisardb/point/ReplayDebt.java
++++ b/server/src/main/java/io/github/hisardb/point/ReplayDebt.java
+@@ -93,12 +93,21 @@
+         return lastEstimate;
+     }
+ 
++    private boolean held;
++
++    synchronized void hold(boolean hold) {
++        held = hold;
++    }
++
+     /**
+      * Reserves {@code commandBytes} plus the overhead for a proposal of the leader in {@code term}, or rejects it. A
+      * {@code put} is held at {@code D_max}, everything else at {@code D_max + G}. The check and the reservation are one
+      * step, so concurrent admissions never pass the limit together.
+      */
+     synchronized void admit(long term, boolean put, long commandBytes) throws IOException {
++        if (held) {
++            throw new Backlog("Probe: handing over");
++        }
+         refreshLocked(term, false);
+         long size = Math.addExact(commandBytes, limits.entryOverheadBytes());
+         long limit = put ? limits.maxBytes() : limits.maxBytes() + limits.readAllowanceBytes();

@@ -329,3 +329,17 @@ The maintainer approved the proposed final values: `R` = 1 GiB, `D_max = R / 5`,
 On macOS, 100 Gets at 20 per second over 5 s reserved 27,100 of 65,536 bytes and all passed. Past `G`, 937 more passed before the hold, and the log grew by 69,520 bytes at 67 bytes per read. On Linux, in [CI run 49751708748](https://github.com/hisardb/hisardb/actions/runs/49751708748) at commit `1849cf2`, 922 more passed past `G`, and the log grew by 69,585 bytes at 68.1 bytes per read.
 
 The stalled restart found by test 7 was followed up separately as M1-16. It was a harness timeout: the replay after the restart was still progressing when the test stopped waiting at 60 s ([M1-16 note](../research/2026-12-16-restarted-voter-stall.md)).
+
+## Proposed amendment: hand over the leadership at the bound (M1-15, December 22, 2026)
+
+**Status: proposed, not implemented.** It changes the follow-up named in the maintainer's decision of December 15, 2026: a handover takes the place of a timed fail stop. Evidence: [research note](../research/2026-12-22-leader-at-the-debt-bound.md).
+
+1. **When.** A leader has rejected a proposal with `CHECKPOINT_BACKLOG` and no base has been published for 60 seconds since the first such rejection. Failing and hanging checkpoints both count. A setting changes the time.
+2. **To whom.** The leader asks each other voter for its replay debt, applied index and space level, over the peer endpoint that serves checkpoints. A voter qualifies if its debt is below `D_max / 2`, its space level is Normal and it has applied what the leader had committed when it asked. The one with the lowest debt is chosen.
+3. **None qualifies.** The leader stays and logs it, and asks again after another 60 seconds. This covers a cause common to all voters.
+4. **How.** The leader rejects every proposal with `CHECKPOINT_BACKLOG`, for at most 2 seconds, until its log is committed. Then it asks Ratis to transfer the leadership, with a timeout of 5 seconds. If it still leads afterwards, it admits again as before.
+5. **No fail stop.** ADR 0007, 0008 and decision A4 keep theirs. The bound, its values and the client contract stay: a client backs off and retries with the same handle.
+6. **Consequences.** A group can change its leader at most once per 60 seconds for this reason. If every voter publishes too slowly for the write rate, the leadership may alternate; each new leader has at least half the bound free. A voter that cannot publish goes on as a follower with a growing log (decision C5), so it logs a warning and counts the handovers.
+7. **Acceptance tests.** With publications failing, and with one that hangs, on the leader only: Puts are accepted again through another voter, no acknowledged write is lost, three voters stay healthy. With publications failing on all voters: no transfer. With Gets under way: the named voter wins. A kill of the old or the new leader during the handover. The disk fault suite stays green.
+
+**Alternatives.** A timed fail stop costs a voter and, after a restart, can repeat. Leaving it as it is needs an operator to restart the leader.
