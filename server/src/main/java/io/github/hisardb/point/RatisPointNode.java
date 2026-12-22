@@ -796,6 +796,32 @@ final class RatisPointNode implements AutoCloseable {
         }
     }
 
+    /** Probe only (M1-15). */
+    RaftClientReply transferTo(RaftPeerId peer, long timeoutMillis) throws IOException {
+        replayDebt.hold(true);
+        try {
+            // Every proposal in flight ends, and the followers get the last entry.
+            long until = System.nanoTime() + 2_000_000_000L;
+            long last = -1;
+            while (System.nanoTime() < until) {
+                var progress = logProgress();
+                if (progress.committed() == last && progress.flushed() == last) {
+                    break;
+                }
+                last = progress.flushed();
+                java.util.concurrent.locks.LockSupport.parkNanos(20_000_000L);
+            }
+            return transferNow(peer, timeoutMillis);
+        } finally {
+            replayDebt.hold(false);
+        }
+    }
+
+    private RaftClientReply transferNow(RaftPeerId peer, long timeoutMillis) throws IOException {
+        return server.transferLeadership(new org.apache.ratis.protocol.TransferLeadershipRequest(clientId,
+                server.getId(), groupId, CallId.getAndIncrement(), peer, timeoutMillis));
+    }
+
     /** Sends Ratis one snapshot request and returns its reply. Package-private so that tests can watch replies. */
     CompletableFuture<RaftClientReply> snapshotRequest() {
         var request = SnapshotManagementRequest.newCreate(clientId, server.getId(), groupId, CallId.getAndIncrement(),

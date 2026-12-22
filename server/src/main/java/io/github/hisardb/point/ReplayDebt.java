@@ -93,12 +93,21 @@ final class ReplayDebt {
         return lastEstimate;
     }
 
+    private boolean held;
+
+    synchronized void hold(boolean hold) {
+        held = hold;
+    }
+
     /**
      * Reserves {@code commandBytes} plus the overhead for a proposal of the leader in {@code term}, or rejects it. A
      * {@code put} is held at {@code D_max}, everything else at {@code D_max + G}. The check and the reservation are one
      * step, so concurrent admissions never pass the limit together.
      */
     synchronized void admit(long term, boolean put, long commandBytes) throws IOException {
+        if (held) {
+            throw new Backlog("Probe: handing over");
+        }
         refreshLocked(term, false);
         long size = Math.addExact(commandBytes, limits.entryOverheadBytes());
         long limit = put ? limits.maxBytes() : limits.maxBytes() + limits.readAllowanceBytes();
