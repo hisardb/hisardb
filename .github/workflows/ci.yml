@@ -1,111 +1,47 @@
 name: CI
-
-# Compile, unit-test and integration-test every pushed branch and every pull request on Linux x86-64.
-# This workflow supplements local verification and never replaces it. Long failure-injection, stress and
-# benchmark suites belong in separate workflows with their own triggers.
-# A push or pull request that changes only files under docs/ or Markdown files starts no run: the build reads
-# neither, so the run of the latest commit that changed anything else covers the same code. A change to any other
-# file runs everything.
+# Research branch only (M1-15): repeats the leader handover with every voter in its own process.
 on:
   push:
-    branches: ['**']
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
-  pull_request:
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
-
-# Least privilege for every job. A job that needs more declares it explicitly.
 permissions:
   contents: read
-
-# A newer push cancels the older run of the same branch or pull request. Each commit on main has its own group,
-# because GitHub would otherwise drop a queued run and leave a commit without a result.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.sha) || github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
-  # M1-10: a push of a commit that an earlier push already verified successfully, for example a branch fast-forwarded
-  # to main, reuses that result instead of running again. A pull request always verifies: it tests a merge commit.
-  # When the lookup finds nothing or fails, the full verification runs. See .github/scripts/reusable-run.sh.
-  reuse:
-    name: Look for a verification of this commit
-    if: github.event_name == 'push'
+  handover:
+    name: ${{ matrix.load }} ${{ matrix.copy }}
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [none, disk, cpu]
+        copy: [1, 2, 3, 4]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      run: ${{ steps.find.outputs.run }}
+    timeout-minutes: 40
     steps:
-      - name: Check out the lookup script
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
-
-      - name: Find a successful run of this commit
-        id: find
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          run=$(.github/scripts/reusable-run.sh "$GITHUB_REPOSITORY" ci.yml "$GITHUB_SHA" "$GITHUB_RUN_ID")
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          if [ -n "$run" ]; then
-            echo "Reused the successful verification of $GITHUB_SHA in $run" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-  verify:
-    name: Build and verify (Linux x86-64, JDK 25)
-    needs: reuse
-    # Runs unless a reusable run was found; also when the lookup was skipped (pull request) or failed.
-    if: ${{ !cancelled() && needs.reuse.outputs.run == '' }}
-    runs-on: ubuntu-24.04
-    # The suite took 28 to 29 minutes before M1-09 added about 4 (December 18, 2026); 45 leaves headroom.
-    timeout-minutes: 45
-    steps:
-      # Third-party actions are pinned to full commit SHAs. The comment names the reviewed tag.
-      - name: Check out the repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up JDK 25 and the Maven dependency cache
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '25'
           cache: maven
-          # Whichever workflow finishes first saves the cache for both, so both must resolve the same plugins ("clean"
-          # included): one that is missing is fetched from Maven Central in every run, which fails at its rate limit.
-          cache-dependency-path: |
-            **/pom.xml
-            .github/workflows/ci.yml
-            .github/workflows/disk-faults.yml
-
-      - name: Record the toolchain
-        run: |
-          uname -srm
-          getconf GNU_LIBC_VERSION
-          java -version
-          mvn -v
-
-      - name: Run clean verify
-        run: mvn -B -ntp clean verify
-
-      - name: Upload test reports
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-reports-${{ github.run_attempt }}
-          path: |
-            **/target/surefire-reports/
-            **/target/failsafe-reports/
-            **/target/child-consoles/
-            **/hs_err_pid*.log
-          if-no-files-found: warn
-          retention-days: 14
+      - run: |
+          for try in 1 2 3; do mvn -B -ntp -q test-compile -pl server -am > build.log 2>&1 && break; done
+          case ${{ matrix.load }} in
+            disk) for i in 1 2 3 4; do (while :; do dd if=/dev/zero of=/tmp/load$i bs=1M count=64 oflag=dsync conv=notrunc 2>/dev/null; done) & done;;
+            cpu) for i in 1 2 3 4 5 6 7 8; do (while :; do :; done) & done;;
+          esac
+          failed=0
+          for k in 1 2 3 4 5; do
+            JDK_JAVA_OPTIONS=-Dhisardb.probe.keep-consoles=true mvn -B -ntp verify -pl server -am -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
+              -Dit.test=PointLeaderHandoverCrashIT -Dfailsafe.failIfNoSpecifiedTests=false > out.log 2>&1 || { failed=1; echo "ROUND $k FAILED"; }
+            grep -h 'Handover with' out.log | sed "s/^/ROUND $k /" || true
+            grep -hE '^\[ERROR\] +(io|Point)' out.log | head -12 || true
+            slow=$(grep -hE 'Handover with' out.log | sed -E 's/.*with ([A-Z_]+):.*after ([0-9]+) ms.*/\1 \2/' | awk '$2>9000{print $1}')
+            for kind in $slow; do for f in server/target/child-consoles/handover-$kind-*; do echo "CONSOLE $k $f"; grep -E 'handover|hand|changes role|Skipping|LOST|ELECTION|RAFT-STATE' $f | tail -60 | cut -c1-330; done; done
+            [ $failed = 1 ] && { tail -150 out.log | cut -c1-400; }
+            rm -r server/target/child-consoles 2>/dev/null || true
+          done
+          kill $(jobs -p) 2>/dev/null || true
+          exit $failed
