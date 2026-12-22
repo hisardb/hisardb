@@ -154,9 +154,7 @@ final class CheckpointTransferService {
             out.onError(Status.UNAVAILABLE.withDescription("The voter is closing").asRuntimeException());
             return;
         } catch (IOException | RuntimeException failure) {
-            if (StorageErrors.isIoError(failure)) {
-                storageIoError.accept(failure);
-            }
+            // Its only disk access is the sync probe, which reports an I/O error itself.
             out.onError(Status.INTERNAL.withDescription("Could not read the voter's status").asRuntimeException());
             return;
         }
