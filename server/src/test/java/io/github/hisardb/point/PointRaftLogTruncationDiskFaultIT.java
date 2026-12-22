@@ -120,6 +120,12 @@ class PointRaftLogTruncationDiskFaultIT {
                 assertTrue(truncated.terms().containsKey(index),
                         "entry " + index + ", which the victim reported flushed, survives the cut");
             }
+            if (filesystem.equals("ext4-nojournal")) {
+                // Without a journal a power loss leaves the inode bitmap behind the files. Until e2fsck has run, creating
+                // a file, as the restart does first, can then fail with EIO ("doubly allocated?").
+                System.out.println(device.repair());
+                assertEquals(truncated.terms(), terms(victimLog), "the check changes no log entry");
+            }
             cluster.recover(victim);
             cluster.writeAvoiding(-1, 5);
             cluster.awaitCaughtUp(-1);

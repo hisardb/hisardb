@@ -40,6 +40,10 @@ class FailedSyncPageCacheDiskFaultIT {
             Path plain = mount.resolve("plain");
             Path rewritten = mount.resolve("rewritten");
             Path appended = mount.resolve("appended");
+            // The new data makes these longer (M1-31): the blocks are allocated by the writeback that fails.
+            Path appendedRewritten = mount.resolve("appended-rewritten");
+            Path appendedCopied = mount.resolve("appended-copied");
+            Path[] files = {plain, rewritten, appended, appendedRewritten, appendedCopied};
             for (Path file : new Path[] {plain, rewritten}) {
                 try (var channel = FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                     writeFully(channel, pattern(SEGMENT, (byte) 0), 0);
@@ -47,14 +51,16 @@ class FailedSyncPageCacheDiskFaultIT {
                     channel.force(true);
                 }
             }
-            try (var channel = FileChannel.open(appended, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                writeFully(channel, pattern(MIB, (byte) 'A'), 0);
-                channel.force(true);
+            for (Path file : new Path[] {appended, appendedRewritten, appendedCopied}) {
+                try (var channel = FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                    writeFully(channel, pattern(MIB, (byte) 'A'), 0);
+                    channel.force(true);
+                }
             }
             device.sync();
 
             device.failWrites();
-            for (Path file : new Path[] {plain, rewritten, appended}) {
+            for (Path file : files) {
                 try (var channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
                     writeFully(channel, pattern(CHUNK, (byte) 'B'), MIB);
                     var failed = assertThrows(IOException.class, () -> channel.force(true),
@@ -64,7 +70,7 @@ class FailedSyncPageCacheDiskFaultIT {
             }
             device.healWrites();
 
-            for (Path file : new Path[] {plain, rewritten, appended}) {
+            for (Path file : files) {
                 report(file, "size after healing", Long.toString(Files.size(file)));
                 report(file, "cached read of the new range", describe(readCached(file, MIB, CHUNK)));
                 report(file, "direct read of the new range", describe(readDirect(file, MIB, CHUNK)));
@@ -80,9 +86,28 @@ class FailedSyncPageCacheDiskFaultIT {
             }
             report(rewritten, "direct read after the rewrite and sync", describe(readDirect(rewritten, MIB, CHUNK)));
 
+            byte[] longer = readCached(appendedRewritten, 0, MIB + CHUNK);
+            try (var channel = FileChannel.open(appendedRewritten, StandardOpenOption.WRITE)) {
+                writeFully(channel, ByteBuffer.wrap(longer), 0);
+                channel.force(true);
+            }
+            report(appendedRewritten, "direct read after the rewrite and sync",
+                    describe(readDirect(appendedRewritten, MIB, CHUNK)));
+            Path copy = mount.resolve("copy");
+            try (var channel = FileChannel.open(copy, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                writeFully(channel, ByteBuffer.wrap(readCached(appendedCopied, 0, MIB + CHUNK)), 0);
+                channel.force(true);
+            }
+            Files.move(copy, appendedCopied, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            try (var channel = FileChannel.open(mount, StandardOpenOption.READ)) {
+                channel.force(true);
+            }
+            report(appendedCopied, "direct read after the copy and rename",
+                    describe(readDirect(appendedCopied, MIB, CHUNK)));
+
             var cut = device.cut();
             System.out.printf("M1-20 power-loss cut: %d sectors dropped, %d ms%n", cut.droppedSectors(), cut.millis());
-            for (Path file : new Path[] {plain, rewritten, appended}) {
+            for (Path file : files) {
                 report(file, "size after the cut", Long.toString(Files.size(file)));
                 report(file, "read of the new range after the cut",
                         describe(readCached(file, MIB, (int) Math.min(CHUNK, Math.max(0, Files.size(file) - MIB)))));

@@ -153,7 +153,7 @@
 
 **M1-20 done** (December 19, 2026; [research note](research/2026-12-19-failed-log-sync.md)):
 - A probe on the runner (Linux 7.0, ext4) showed that after a failed log sync the page cache keeps the new data while the device does not, and later syncs succeed. A voter restarted on the same kernel, as after a container restart, counted those entries as flushed: the new disk fault test failed 3 of 3.
-- The verified restart now rewrites each open Raft segment through the page cache and syncs it before M1-19's sync. The Raft properties refuse a tuning that weakens the log sync. ADR 0006 rule 2 amended.
+- The verified restart now rewrites each open Raft segment through the page cache and syncs it before M1-19's sync. M1-31 replaced the rewrite by a synced copy, because the rewrite can miss blocks that the failed sync allocated. The Raft properties refuse a tuning that weakens the log sync. ADR 0006 rule 2 amended.
 - Evidence at `8af872e`: the startup sync tests 5 of 5 (one where the voter's own sync fails, with an `O_DIRECT` check that the failure state existed), the full disk fault suite (66 tests), CI (409 tests) and local `mvn clean verify`.
 - An independent review found no blocker; its findings are fixed or tracked in M1-21. Limits: one kernel and ext4 only.
 

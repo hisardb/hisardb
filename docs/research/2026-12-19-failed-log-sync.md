@@ -14,6 +14,8 @@ Measured on the disk fault runner:
 
 So M1-19's startup sync does not help, and a restarted voter counts entries the device never received as flushed.
 
+**Corrected on December 22, 2026 (M1-31):** the rewrite in place, described below as option D, does not help if the failed sync had to allocate blocks. The restart now replaces the segment with a synced copy: see [the correction](#correction-new-blocks-m1-31).
+
 **The fix.** At start, before the sync, each open Raft segment is rewritten in place through the page cache, which marks its pages dirty again, and synced chunk by chunk.
 - Without the fix, the new disk fault test failed 3 of 3 times: the restarted voter reported the entry flushed, and a power cut lost it.
 - With the fix, see the evidence below.
@@ -90,6 +92,8 @@ A sync that succeeds after a failed one therefore proves nothing about the data 
 
 ## Decision and implementation
 
+*This section describes the first version, which M1-31 replaced: see [the correction](#correction-new-blocks-m1-31).*
+
 `RatisLogRecovery.syncRetained` rewrites every open segment before it syncs each file and the directories. The rewrite reads 1 MiB, writes it back at the same offset and calls `force(false)`, in file order. A power loss during the rewrite leaves a synced prefix of what the voter read. The chunk being written may persist only some of its pages, so the result can include zeros inside the last record or before later data. Failed pages that the kernel evicted before the restart give the same shapes. The restart's log check refuses both: zeros followed by data fail with "Unexpected bytes after the complete open Raft entries", and zeros inside a record fail its checksum. The voter then needs an operator, as after a power loss during an append.
 
 The rewrite's first sync on a new descriptor may report a writeback error that no one has seen yet, for example when the process was killed before its own sync. That start fails, and the next start does not see the error again and goes on. One EIO at start therefore does not by itself mean a dead disk. If the ext4 journal aborted, the volume is read-only, and opening the segment for writing fails the start until the volume is repaired. A read-only log volume now always fails the start.
@@ -117,9 +121,38 @@ The `cut()` model counts what reached the device mapper as durable, so it cannot
 - At `8af872e`: the full disk fault suite, [run 50420956138](https://github.com/hisardb/hisardb/actions/runs/50420956138) (66 tests), CI [run 50420957410](https://github.com/hisardb/hisardb/actions/runs/50420957410) (409 tests) and local `mvn clean verify` passed.
 - One local full build before that failed in `CheckpointTransferIT`: a race in the test since M1-09, fixed in `8af872e` (the base already covered the applied index, so no capture was refused).
 
+## Correction: new blocks (M1-31)
+
+A full disk fault run ([50972819051](https://github.com/hisardb/hisardb/actions/runs/50972819051)) failed in `PointRaftLogStartupSyncDiskFaultIT`: the restarted voter counted an entry as flushed, and the power cut lost it. The entry ended 39 bytes past a 4 KiB block boundary. In the earlier runs that were compared it had always fit into the last block. The table above had left this case, a rewrite of a file that the failed write extended, as "not tried".
+
+[Run 50978835855](https://github.com/hisardb/hisardb/actions/runs/50978835855) (`6735c9f`, ext4, kernel 7.0) tried it, with the same result in 3 of 3 copies:
+
+| After a failed sync that extended the file by 256 KiB, and healing | `O_DIRECT` read | After a power cut |
+| --- | --- | --- |
+| Synced again | zeros | zeros |
+| **Rewritten in place and synced, both without an error** | zeros | zeros: the data is lost |
+| **Copied to a new file, synced, renamed over the old one** | the data | the data survives |
+
+The voter test with an entry of 10 KB, which always needs new blocks, failed in the same 3 copies, and the case without new blocks passed. A likely mechanism, not checked in the kernel source: the failed writeback allocates blocks but never marks them written, while the cached pages count as mapped. A later writeback then writes the data and leaves that mark out, so reads from the device return zeros.
+
+**Who is affected.** Ratis writes entries over zeros that it has written ahead, so most entries need no new block. A sync that fails while it also covers a newly preallocated range does. An acknowledged write is at risk only if such a sync fails, the device heals, the voter restarts on the same kernel, and its machine then loses power.
+
+**Fix.** `RatisLogRecovery.syncRetained` copies each open segment to `log_inprogress_<n>.copy`, syncs the copy, renames it over the segment and syncs the directory, before anything reads the log. The new file shares no page or block with the old one, so the result no longer depends on what a filesystem does with a failed page that is written again. It still depends on what the page cache shows at the restart (see the limits). A crash leaves the old segment, perhaps with a copy, which the next start removes. The copy needs room, at most 32 MiB. An independent review pointed out that a volume with less free space would then refuse every restart, although a restart also frees space; it showed the refusal for `syncRetained` alone. So without room the voter syncs the segment and compares it with an `O_DIRECT` read, and keeps it if both return the same bytes. If they differ, the start fails until there is room.
+
+The comparison is used on ext4 and XFS only, where the tests saw the direct read bypass the page cache. On any other filesystem the start fails without room. The second review found that some of them accept `O_DIRECT` and still read through the cache: Btrfs with [compression](https://btrfs.readthedocs.io/en/latest/Compression.html), and OpenZFS up to 2.2. ext4 does the same for a file without support for direct reads, for example in an [encrypted directory](https://docs.kernel.org/filesystems/fscrypt.html#direct-i-o-support). The voter cannot see that, so the comparison proves nothing there. A quota error is not treated as a lack of room, and refuses the start.
+
+**Evidence.** Each run repeats its tests in parallel copies.
+- `PointRaftLogStartupSyncDiskFaultIT`, with an entry that needs new blocks: failed 3 of 3 before the fix, passed 5 of 5 with it on ext4 ([run 50979349122](https://github.com/hisardb/hisardb/actions/runs/50979349122)). The value of that entry was all zeros, which lost blocks also return, so only 79 bytes differed. With random bytes about 10,040 differed, and the test passed 3 of 3 ([run 50980384336](https://github.com/hisardb/hisardb/actions/runs/50980384336), in which another test failed).
+- `RaftLogStartupCopyDiskFaultIT` runs the startup sync itself on ext4 and XFS and passed 3 of 3 ([run 50982417234](https://github.com/hisardb/hisardb/actions/runs/50982417234), `73f1aec`). After a failed sync that extended the segment, a full volume refuses the start, and with room the data survives a power cut. A healthy segment on a full volume does not stop the start.
+- The same class restarts a whole voter on ext4 whose log volume has 9 MB free and an open segment of more than 10 MiB. It starts without the copy, catches up and equals the other voters, 3 of 3 times in the same run.
+- The full suite ([50982730004](https://github.com/hisardb/hisardb/actions/runs/50982730004)) found a restart that failed after a power cut on ext4 **without a journal**: creating the copy returned EIO. The filesystem was at fault, not the copy: creating an empty file failed the same way in 3 of 3 copies ([50988806986](https://github.com/hisardb/hisardb/actions/runs/50988806986)), and the kernel logged "mounting unchecked fs, running e2fsck is recommended" and then "failed to insert inode 17: doubly allocated?". The power cut lost the inode bitmap, which nothing orders without a journal. The log entries were intact. Such a filesystem needs `e2fsck` after a power loss before a voter uses it. The earlier restart created no file that early, so it may have hidden this. The truncation test now runs the check.
+- Two earlier runs of that class failed in the test setup. In [50980384336](https://github.com/hisardb/hisardb/actions/runs/50980384336) it did not really fill XFS, and it synced the ext4 filesystem in a way that reported the old error again. In [50982014627](https://github.com/hisardb/hisardb/actions/runs/50982014627) it left its ballast file in the Raft directory, where the log check refuses foreign files.
+
+Not tested: a kill or power cut inside the copy, the rename or the directory sync (argued from the order of the steps), Btrfs, and other kernels. A writeback error on the old file that no one has seen no longer fails the start, because the copy holds all that the voter reads.
+
 ## Limits
 
-- Probed on one kernel and on ext4 only. XFS and Btrfs are untested; the paper reports that their page content after a failure differs.
-- If the kernel evicts some failed pages before the restart and keeps others, the cached view holds a hole followed by data. The rewrite makes that view durable, and the restart's log check refuses a segment with bytes after its end. The voter then needs an operator, as before.
-- The rewrite covers only the Raft log, by the argument above.
+- The probe ran on one kernel and on ext4 only. On XFS only the M1-31 fix was tested, not the rewrite in place. Btrfs is untested; the paper reports that their page content after a failure differs.
+- If the kernel evicts some failed pages before the restart and keeps others, the cached view holds a hole followed by data. The copy makes that view durable, and the restart's log check refuses a segment with bytes after its end. The voter then needs an operator, as before.
+- The copy covers only the Raft log, by the argument above.
 - Found while reading Ratis for this task, and outside its scope: a Ratis log truncation (`TruncateLog`) truncates (`FileChannel.truncate`) and renames (`Files.move`) segment files without a sync, as `javap` on `ratis-common` 3.2.1 shows. On ext4 the next sync's journal commit usually covers both, but nothing guarantees that. Backlog task M1-21 tracks it, with the install race above.
