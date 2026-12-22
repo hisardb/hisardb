@@ -59,9 +59,7 @@ class PointInstallTailIT {
                     assertTrue(published.startsWith("OK "), published);
                 }
             }
-            // The voters publish their Raft state about once a second.
-            TimeUnit.MILLISECONDS.sleep(1500);
-            assertLeaderLacksTheNextEntryOf(cluster.id(old).toString(), cluster.voter(leader).raftState());
+            awaitLeaderLacksTheNextEntryOf(cluster.id(old).toString(), cluster.voter(leader));
             installing.rearmInstallStep(FollowerInstall.Step.PUBLISHED);
             cluster.healAll();
             installing.resume();
@@ -82,11 +80,21 @@ class PointInstallTailIT {
     }
 
     /** Otherwise the leader sends entries first and may then treat the voter as a new peer, which hides the fault. */
-    private static void assertLeaderLacksTheNextEntryOf(String voter, String state) {
-        var matcher = LEADER.matcher(state);
-        assertTrue(matcher.find(), state);
-        int at = matcher.group(2).startsWith(voter + "@") ? 4 : 5;
-        assertTrue(Long.parseLong(matcher.group(at)) < Long.parseLong(matcher.group(1)), state);
+    private static void awaitLeaderLacksTheNextEntryOf(String voter, PointVoterProcess leader) throws Exception {
+        long until = System.nanoTime() + LIMIT.toNanos();
+        while (true) {
+            // Published about once a second, so it can still show the log before the purge.
+            String state = leader.raftState();
+            var matcher = LEADER.matcher(state);
+            if (matcher.find()) {
+                int at = matcher.group(2).startsWith(voter + "@") ? 4 : 5;
+                if (Long.parseLong(matcher.group(at)) < Long.parseLong(matcher.group(1))) {
+                    return;
+                }
+            }
+            assertTrue(System.nanoTime() < until, state);
+            TimeUnit.MILLISECONDS.sleep(100);
+        }
     }
 
     private static void write(VoterProcesses cluster, int count) throws Exception {

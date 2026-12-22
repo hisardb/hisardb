@@ -41,9 +41,13 @@ The fault does not come from M1-40: the code is the unmodified part of the 3.2.1
 | C. HisarDB changes the answer on its way, in the gRPC layer | No patch of a class, but a rule of the Raft protocol outside Ratis, and it needs the install state of the division |
 | D. HisarDB detects a voter that stays behind and changes the leader | Treats the effect, and costs a leader change for a fault of one answer |
 
-With A the answer is `max(0, min(end of the own log, first entry of the leader - 1))`, where the first entry is the one that the running install was started for. A leader that still holds that entry sends appends from there, and the voter refuses them until the install ends, as before.
+With A the answer is `max(0, min(end of the own log, first entry of the leader - 1))`, where the first entry is the one that the running install was started for. A leader that still holds that entry sends appends from there, and the voter refuses them until the install ends, as before. The voter's own reminder (M1-32) then ends the install. If such a leader starts only one or two entries lower, its appender can fail and start again, and Ratis refuses its notification with an exception, because the running install names a later first entry. That repeats, with the pause between retries, until the reminder ends the install or the attempt ends with the change of term. The old answer allowed the same at another index.
 
 **Cost.** The leader notifies about 130 times a second while a voter installs (measured on macOS, one voter held for 3 s), and logs each one. That is the rate Ratis already has for a voter whose log ends below the leader's first entry, the usual case of an install. RATIS-2657 asks for a pause between them.
+
+## Review
+
+An independent review (December 23, 2026) went through the leader's and the follower's source for a new stall, a failed assertion or an early acknowledgement and found none. The entry before the leader's first one is committed, so every later leader has it, and no other answer puts `nextIndex` past the end of the leader's log. A voter that runs the unpatched class can still send the old answer.
 
 ## Evidence limits
 

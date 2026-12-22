@@ -1685,16 +1685,16 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /**
      * Waits until Ratis consumes an answered install, which it shows by starting a reload. Ratis 3.2.1 consumes an
-     * answer only on the next notification from a leader and refuses appends until then. A leader sends none once it
-     * holds the follower's next entry: after a leader change, or when the follower's log grew past the leader's first
-     * entry while the install ran (M1-32). {@code remind} then runs at once, at every {@code interval} without a
-     * reload, and as soon as Ratis names a new leader. A leader that needs this voter for its majority loses the
-     * leadership within a few election timeouts, because its appender waits about a second between requests after ten
-     * refusals in a row, and about five after thirty, unless a reply arrives. After Ratis paused this machine it has
-     * consumed the answer, and a further reminder would only look like a heartbeat of a leader that may be dead, so no
-     * further one starts. If the
-     * deadline passes, or the node was fenced or Ratis closed the division while it waited, the install is ambiguous
-     * after publication: fail stop. Returns early only when the node itself closes.
+     * answer only on the next notification from a leader and refuses appends until then. A new leader sends none when
+     * it still holds the entry that the follower names (M1-32). Since M1-41 the leader that started the install keeps
+     * notifying, or starts again after the next refused append. {@code remind} then runs at once, at every {@code
+     * interval} without a reload, and as soon as Ratis names a new leader. A leader that needs this voter for its
+     * majority loses the leadership within a few election timeouts, because its appender waits about a second between
+     * requests after ten refusals in a row, and about five after thirty, unless a reply arrives. After Ratis paused
+     * this machine it has consumed the answer, and a further reminder would only look like a heartbeat of a leader that
+     * may be dead, so no further one starts. If the deadline passes, or the node was fenced or Ratis closed the
+     * division while it waited, the install is ambiguous after publication: fail stop. Returns early only when the node
+     * itself closes.
      */
     void awaitReload(long startedBefore, TermIndex answered, java.time.Duration deadline, java.time.Duration interval,
             Runnable remind) throws InterruptedException {

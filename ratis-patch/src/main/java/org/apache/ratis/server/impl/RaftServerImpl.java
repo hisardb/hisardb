@@ -1800,10 +1800,10 @@ class RaftServerImpl implements RaftServer.Division,
     final long installSnapshot = snapshotInstallationHandler.getInProgressInstallSnapshotIndex();
     if (installSnapshot != RaftLog.INVALID_LOG_INDEX) {
       LOG.info("{}: Failed appendEntries as snapshot ({}) installation is in progress", getMemberId(), installSnapshot);
-      // HisarDB patch (M1-41): name an entry before the leader's first one, installSnapshot, so that the leader keeps
-      // notifying until the installation ends. Upstream names the end of this log. When that lies past the leader's
-      // start, the leader stops notifying, and past the leader's end it sends no entries either: a server that restarts
-      // during the installation then stays behind.
+      // HisarDB patch (M1-41): name an entry before the leader's first one, installSnapshot, so that this leader keeps
+      // notifying until the installation ends (one with a lower first entry does not). Upstream names the end of this
+      // log. When that lies past the leader's start, the leader stops notifying, and past the leader's end it sends no
+      // entries either: a server that restarts during the installation then stays behind.
       return Math.max(RaftLog.LEAST_VALID_LOG_INDEX, Math.min(state.getNextIndex(), installSnapshot - 1));
     }
 
