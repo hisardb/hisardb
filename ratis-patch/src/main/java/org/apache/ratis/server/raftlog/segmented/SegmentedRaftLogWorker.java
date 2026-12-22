@@ -61,8 +61,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -271,11 +273,44 @@ class SegmentedRaftLogWorker {
    * worker's state accordingly.
    */
   void syncWithSnapshot(long lastSnapshotIndex) {
-    queue.clear();
+    // HisarDB patch (M1-30): upstream clears the queue. The futures of the cleared writes then never complete, and the
+    // follower's next append waits for them for good. Run the queued tasks instead: the caller holds the server's
+    // monitor, so no write joins them, and the worker is idle when its state changes below.
+    awaitQueuedTasks(lastSnapshotIndex);
     lastWrittenIndex = lastSnapshotIndex;
     flushIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
     safeCacheEvictIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
     pendingFlushNum = 0;
+  }
+
+  /** HisarDB patch (M1-30): waits until the worker has run every task queued so far. Fails if it cannot. */
+  private void awaitQueuedTasks(long lastSnapshotIndex) {
+    final long started = System.nanoTime();
+    final CompletableFuture<Long> reached = addIOTask(new Task() {
+      @Override
+      void execute() {
+        // Only marks a position in the queue.
+      }
+
+      @Override
+      long getEndIndex() {
+        return lastSnapshotIndex;
+      }
+    }).getFuture();
+    for (;;) {
+      try {
+        reached.get(1, TimeUnit.SECONDS);
+        break;
+      } catch (TimeoutException e) {
+        Preconditions.assertTrue(isAlive(), "the worker thread is not alive");
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException(name + ": interrupted while the queued log tasks run", e);
+      } catch (ExecutionException e) {
+        throw new IllegalStateException(name + ": a log task failed before the snapshot was installed", e.getCause());
+      }
+    }
+    logIfSlow("run the queued tasks before the installed snapshot", lastSnapshotIndex, started);
   }
 
   @Override

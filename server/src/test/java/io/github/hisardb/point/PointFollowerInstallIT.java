@@ -207,6 +207,81 @@ class PointFollowerInstallIT {
         }
     }
 
+    /**
+     * M1-30: a slow log sync can outlast the install. The entries queued behind it are then covered by the installed
+     * base, and the follower must go on appending once the sync ends.
+     */
+    @Test
+    @Timeout(300)
+    void aFollowerWhoseLogWritesWaitDuringAnInstallAppendsAgain() throws Exception {
+        var gated = new AtomicInteger(-1);
+        var gateFrom = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var flushes = new java.util.ArrayList<java.util.function.LongConsumer>();
+        for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
+            int voter = slot;
+            flushes.add(index -> {
+                if (voter == gated.get() && index >= gateFrom.get()) {
+                    entered.countDown();
+                    try {
+                        release.await(200, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+        }
+        try (var cluster = start(cut -> {}, flushes)) {
+            try {
+                int leader = cluster.awaitLeader();
+                int lagging = (leader + 1) % PointFaultCluster.VOTERS;
+                int other = (leader + 2) % PointFaultCluster.VOTERS;
+                var follower = cluster.nodes().get(lagging);
+                write(cluster, leader, 1, 5);
+                awaitApplied(follower, cluster.nodes().get(leader).logProgress().committed());
+
+                // Entries that wait at the leader arrive in one request: the first is held in its sync, the rest queue.
+                isolated.set(lagging);
+                long before = follower.logProgress().flushed();
+                write(cluster, leader, 6, 10);
+                gateFrom.set(before + 1);
+                gated.set(lagging);
+                isolated.set(-1);
+                assertTrue(entered.await(30, TimeUnit.SECONDS), "the follower's log sync is held");
+                Thread.sleep(500);
+                System.out.println("Held: " + follower.raftStateSummary());
+                isolated.set(lagging);
+                write(cluster, leader, 16, 300);
+                awaitApplied(cluster.nodes().get(other), cluster.nodes().get(leader).logProgress().committed());
+                cluster.nodes().get(leader).takeCheckpoint(30).orElseThrow();
+                cluster.nodes().get(other).takeCheckpoint(30).orElseThrow();
+                await(() -> lowestSegmentStart(cluster.voterRoot(leader)) > before + 11
+                        && lowestSegmentStart(cluster.voterRoot(other)) > before + 11,
+                        "both other voters purge past the held entries");
+                isolated.set(-1);
+                await(() -> follower.publishedBase().isPresent()
+                        && follower.logProgress().applied() > before + 11, "the install ends while the sync is held");
+                System.out.println("Installed: " + follower.raftStateSummary());
+                // Ratis learns of the installed base with the next notification and then ends the queued writes.
+                Thread.sleep(2_000);
+                release.countDown();
+
+                write(cluster, leader, 316, 20);
+                long target = cluster.nodes().get(leader).logProgress().committed();
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                while (follower.logProgress().applied() < target && System.nanoTime() < until) {
+                    Thread.sleep(50);
+                }
+                System.out.println("After the sync: " + follower.raftStateSummary() + ", target " + target
+                        + ", health " + follower.health());
+                assertTrue(follower.logProgress().applied() >= target, "the follower appends again");
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
     @Test
     @Timeout(300)
     void aCorruptOfferedImageIsRefusedUntilTheLeaderPublishesAGoodOne() throws Exception {
@@ -466,8 +541,13 @@ class PointFollowerInstallIT {
     }
 
     private PointFaultCluster start(CheckpointPublisher.Hook publisherHook) throws IOException {
+        return start(publisherHook, List.of(index -> {}, index -> {}, index -> {}));
+    }
+
+    private PointFaultCluster start(CheckpointPublisher.Hook publisherHook,
+            List<java.util.function.LongConsumer> beforeLogFlushes) throws IOException {
         var hooks = List.<RocksPointStore.BeforeWrite>of((t, i, c) -> {}, (t, i, c) -> {}, (t, i, c) -> {});
-        return PointFaultCluster.start(directory, hooks, (sender, receiver) -> {
+        return PointFaultCluster.start(directory, hooks, beforeLogFlushes, (sender, receiver) -> {
             int blocked = isolated.get();
             if (blocked < 0) {
                 return true;

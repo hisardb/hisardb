@@ -91,6 +91,21 @@ Consequences: a follower holds the server's monitor while entries enter the log 
 
 Evidence: in `RatisAppendAcknowledgementTest`, the three window cases fail on the class without this amendment and pass with it. Two more cases inject a failed append: later writes succeed, and a resend that writes nothing does not end the bound of a pending truncation. Each of the five passed 20 of 20 repeats. An independent review found one flaky test, the premature end of the bound and the configuration left by a dropped write in the first version; all three are fixed. Not covered: a cluster run that interleaves these steps, and a server that becomes leader with an old leader's write still queued, which only the source supports.
 
+### Amendment: queued log writes at an install (M1-30; proposed December 22, 2026, waiting for maintainer approval)
+
+When a follower has installed a checkpoint, Ratis 3.2.1 clears the log worker's queue (`SegmentedRaftLogWorker.syncWithSnapshot`). The futures of the cleared writes never complete. The follower's next append waits for them for good, while heartbeats succeed: the follower never appends again until it restarts, does not fail stop, and reports itself healthy. A HisarDB follower reaches this when a log sync outlasts an install: `PointFollowerInstallIT.aFollowerWhoseLogWritesWaitDuringAnInstallAppendsAgain` holds a sync with 19 entries queued behind it, lets a real install finish and then ends the sync. Without the change the follower appended nothing in the next 60 seconds. No acknowledged write is lost, but the group runs with one voter less without anyone noticing.
+
+The patch changes a class M1-22 already replaces: instead of clearing the queue, `syncWithSnapshot` waits until the worker has run it, and only then moves the written and flushed indexes to the installed position. Two more consequences:
+
+- The worker is idle when its state changes. Upstream changes it while a write may be in progress.
+- A log sync that fails while an install covers its entries now fails stop, like any other ([ADR 0007](0007-local-storage-io-errors-fail-stop.md)). Upstream ignored it (M1-21).
+
+The wait holds the server's monitor, so a follower whose log device hangs answers neither heartbeats nor votes meanwhile. Its votes need the same device.
+
+**Alternatives.** Complete the futures of the cleared writes: smaller, but the segment files then miss entries that the log cache holds, and cleared segment tasks stay undone. Wait in HisarDB before it reports the install to Ratis, without a patch: Ratis exposes the flushed index but not the queue, so a pending truncation would look finished, and a write accepted earlier could still join the queue. Fail stop: a restart for a delay that damages nothing.
+
+Upstream `master` (`040eeeed5a`, source only) clears the queue in the same way.
+
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).

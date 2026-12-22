@@ -1,9 +1,10 @@
 --- a/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java
 +++ b/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java
-@@ -15,6 +15,15 @@
+@@ -14,6 +14,15 @@
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
   * See the License for the specific language governing permissions and
   * limitations under the License.
-  */
++ */
 +/*
 + * Modified by the HisarDB project from Apache Ratis 3.2.1
 + * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java at tag
@@ -12,11 +13,21 @@
 + * failure instead of being ignored. The worker logs its slow steps and the time of each segment roll (M1-24).
 + * Upstream report: RATIS-2890. The complete change is
 + * ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
-+ */
+  */
  package org.apache.ratis.server.raftlog.segmented;
  
- import org.apache.ratis.metrics.Timekeeper;
-@@ -65,6 +74,9 @@
+@@ -52,8 +61,10 @@
+ import java.util.Optional;
+ import java.util.Queue;
+ import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ExecutionException;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.TimeUnit;
++import java.util.concurrent.TimeoutException;
+ import java.util.function.Consumer;
+ import java.util.function.Supplier;
+ 
+@@ -65,6 +76,9 @@
    static final Logger LOG = LoggerFactory.getLogger(SegmentedRaftLogWorker.class);
  
    static final TimeDuration ONE_SECOND = TimeDuration.valueOf(1, TimeUnit.SECONDS);
@@ -26,7 +37,53 @@
  
    private static final String CLASS_NAME = JavaUtils.getClassSimpleName(SegmentedRaftLogWorker.class);
    static final String RUN_WORKER = CLASS_NAME + ".runWorker";
-@@ -276,6 +288,7 @@
+@@ -259,11 +273,44 @@
+    * worker's state accordingly.
+    */
+   void syncWithSnapshot(long lastSnapshotIndex) {
+-    queue.clear();
++    // HisarDB patch (M1-30): upstream clears the queue. The futures of the cleared writes then never complete, and the
++    // follower's next append waits for them for good. Run the queued tasks instead: the caller holds the server's
++    // monitor, so no write joins them, and the worker is idle when its state changes below.
++    awaitQueuedTasks(lastSnapshotIndex);
+     lastWrittenIndex = lastSnapshotIndex;
+     flushIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
+     safeCacheEvictIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
+     pendingFlushNum = 0;
++  }
++
++  /** HisarDB patch (M1-30): waits until the worker has run every task queued so far. Fails if it cannot. */
++  private void awaitQueuedTasks(long lastSnapshotIndex) {
++    final long started = System.nanoTime();
++    final CompletableFuture<Long> reached = addIOTask(new Task() {
++      @Override
++      void execute() {
++        // Only marks a position in the queue.
++      }
++
++      @Override
++      long getEndIndex() {
++        return lastSnapshotIndex;
++      }
++    }).getFuture();
++    for (;;) {
++      try {
++        reached.get(1, TimeUnit.SECONDS);
++        break;
++      } catch (TimeoutException e) {
++        Preconditions.assertTrue(isAlive(), "the worker thread is not alive");
++      } catch (InterruptedException e) {
++        Thread.currentThread().interrupt();
++        throw new IllegalStateException(name + ": interrupted while the queued log tasks run", e);
++      } catch (ExecutionException e) {
++        throw new IllegalStateException(name + ": a log task failed before the snapshot was installed", e.getCause());
++      }
++    }
++    logIfSlow("run the queued tasks before the installed snapshot", lastSnapshotIndex, started);
+   }
+ 
+   @Override
+@@ -276,6 +323,7 @@
     */
    private Task addIOTask(Task task) {
      LOG.debug("{} adds IO task {}", name, task);
@@ -34,7 +91,7 @@
      try(UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
        for(; !queue.offer(task, ONE_SECOND); ) {
          Preconditions.assertTrue(isAlive(),
-@@ -291,6 +304,8 @@
+@@ -291,6 +339,8 @@
          Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
        }
      }
@@ -43,7 +100,7 @@
      task.startTimerOnEnqueue(raftLogMetrics.getEnqueuedTimer());
      return task;
    }
-@@ -318,7 +333,10 @@
+@@ -318,7 +368,10 @@
                }
              }
            } catch (IOException e) {
@@ -55,7 +112,7 @@
                LOG.info("Ignore IOException when handling task " + task
                    + " which is smaller than the lastWrittenIndex."
                    + " There should be a snapshot installed.", e);
-@@ -410,9 +428,11 @@
+@@ -410,9 +463,11 @@
    }
  
    private void flushOutStream() throws IOException {
@@ -67,7 +124,7 @@
    }
  
    private void updateFlushedIndexIncreasingly() {
-@@ -580,6 +600,7 @@
+@@ -580,6 +635,7 @@
    private class FinalizeLogSegment extends Task {
      private final long startIndex;
      private final long endIndex;
@@ -75,7 +132,7 @@
  
      FinalizeLogSegment(LogSegment segmentToClose) {
        Preconditions.assertTrue(segmentToClose != null, "Log segment to be rolled is null");
-@@ -589,7 +610,11 @@
+@@ -589,7 +645,11 @@
  
      @Override
      public void execute() throws IOException {
@@ -87,7 +144,7 @@
  
        final LogSegmentStartEnd openStartEnd = LogSegmentStartEnd.valueOf(startIndex);
        final File openFile = getFile(openStartEnd);
-@@ -600,12 +625,24 @@
+@@ -600,12 +660,24 @@
          final File dstFile = getFile(LogSegmentStartEnd.valueOf(startIndex, endIndex));
          Preconditions.assertTrue(!dstFile.exists());
  
@@ -112,13 +169,10 @@
        updateFlushedIndexIncreasingly();
        safeCacheEvictIndex.updateToMax(endIndex, traceIndexChange);
      }
-@@ -625,9 +662,33 @@
-     @Override
-     public String toString() {
-       return super.toString() + ": " + "startIndex=" + startIndex + " endIndex=" + endIndex;
-+    }
-+  }
-+
+@@ -628,6 +700,30 @@
+     }
+   }
+ 
 +  // HisarDB patch (M1-22): forces a file or a directory. A rename, creation or deletion is durable only once the
 +  // directory that names it is synced; fsync(2) on the file alone does not promise it. A slow force is logged (M1-24).
 +  private void force(File path, String step) throws IOException {
@@ -126,10 +180,10 @@
 +    try (java.nio.channels.FileChannel channel =
 +        java.nio.channels.FileChannel.open(path.toPath(), java.nio.file.StandardOpenOption.READ)) {
 +      channel.force(true);
-     }
++    }
 +    logIfSlow(step, path, started);
-   }
- 
++  }
++
 +  // HisarDB patch (M1-24)
 +  private void logIfSlow(String step, Object target, long startNanos) {
 +    final long nanos = System.nanoTime() - startNanos;
@@ -146,7 +200,7 @@
    private class StartLogSegment extends Task {
      private final long newStartIndex;
  
-@@ -641,9 +702,14 @@
+@@ -641,9 +737,14 @@
        Preconditions.assertTrue(!openFile.exists(), "open file %s exists for %s",
            openFile, name);
        Preconditions.assertTrue(pendingFlushNum == 0);
@@ -161,7 +215,7 @@
        LOG.info("{}: created new log segment {}", name, openFile);
      }
  
-@@ -651,6 +717,16 @@
+@@ -651,6 +752,16 @@
      long getEndIndex() {
        return newStartIndex;
      }
@@ -178,7 +232,7 @@
    }
  
    private class TruncateLog extends Task {
-@@ -693,6 +769,8 @@
+@@ -693,6 +804,8 @@
          Preconditions.assertTrue(fileToTruncate.exists(),
              "File %s to be truncated does not exist", fileToTruncate);
          FileUtils.truncateFile(fileToTruncate, segments.getToTruncate().getTargetLength());
@@ -187,7 +241,7 @@
  
          // rename the file
          final File dstFile = segments.getToTruncate().getNewFile(storage);
-@@ -705,6 +783,13 @@
+@@ -705,6 +818,13 @@
          // update lastWrittenIndex
          lastWrittenIndex = segments.getToTruncate().getNewEndIndex();
        }
@@ -201,7 +255,7 @@
  
        if (stateMachineFuture != null) {
          IOUtils.getFromFuture(stateMachineFuture, () -> this + "-truncateStateMachineData");
-@@ -724,7 +809,16 @@
+@@ -724,7 +844,16 @@
        return RaftLog.INVALID_LOG_INDEX;
      }
  
