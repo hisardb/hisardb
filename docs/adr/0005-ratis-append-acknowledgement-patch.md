@@ -1,6 +1,6 @@
 # ADR 0005 | Patch the Ratis follower append acknowledgement
 
-**Status** Accepted (M1-05; maintainer approval, December 8, 2026, conditional on the truncation and snapshot checks below, which pass). It changes the [ADR 0001](0001-baseline.md) baseline: HisarDB runs Apache Ratis 3.2.1 with patched server classes instead of the unmodified release: `RaftServerImpl` (M1-05; extended by M1-25, maintainer approval, December 22, 2026) and, by the amendments below, `SegmentedRaftLog` (M1-12; maintainer approval, December 14, 2026) `RaftStorageMetadataFileImpl`, `RaftStorageImpl` and `SegmentedRaftLogWorker` (M1-22; maintainer approval, December 19, 2026) and `LeaderElection` (M1-23; maintainer approval, December 21, 2026). Evidence: [research note](../research/2026-12-08-ratis-skipped-append.md).
+**Status** Accepted (M1-05; maintainer approval, December 8, 2026, conditional on the truncation and snapshot checks below, which pass). It changes the [ADR 0001](0001-baseline.md) baseline: HisarDB runs Apache Ratis 3.2.1 with patched server classes instead of the unmodified release: `RaftServerImpl` (M1-05; extended by M1-25, maintainer approval, December 22, 2026, and M1-41, maintainer approval, December 23, 2026) and, by the amendments below, `SegmentedRaftLog` (M1-12; maintainer approval, December 14, 2026) `RaftStorageMetadataFileImpl`, `RaftStorageImpl` and `SegmentedRaftLogWorker` (M1-22; maintainer approval, December 19, 2026) and `LeaderElection` (M1-23; maintainer approval, December 21, 2026). Evidence: [research note](../research/2026-12-08-ratis-skipped-append.md).
 
 ## Context
 
@@ -120,7 +120,7 @@ The patch adds one check where M1-25 already checks the term and the previous en
 
 Evidence: `RatisAppendAcknowledgementTest.aQueuedAppendNeverReplacesEntriesCommittedSinceItsCheck` moves the commit index past a queued conflicting entry, with a leader that contradicts itself in place of an install. The class without this amendment truncates the committed entries; with it the write fails and later appends go on. Upstream releases were not checked for it.
 
-### Amendment: the answer during an install (M1-41; proposed December 23, 2026, not yet approved)
+### Amendment: the answer during an install (M1-41; accepted, maintainer approval, December 23, 2026)
 
 While a follower installs a base, `RaftServerImpl` refuses every append and names the end of its own log as the next index. For an old leader with an uncommitted tail that index can lie past the end of the new leader's log. The leader then neither notifies the follower again nor sends it entries, and a follower that restarts during the install stays behind until the leader's log grows past that index. One of the ten closing runs ended this way.
 

@@ -16,7 +16,7 @@ Six of Ratis 3.2.1's classes are replaced ([README](../../ratis-patch/README.md)
 | A follower's writes can run in another order than their checks | M1-25 | `RaftServerImpl` | One part is [RATIS-2644](https://issues.apache.org/jira/browse/RATIS-2644), fixed for 3.4.0, not released; the other two windows are drafted, not filed |
 | An install drops log writes that wait in the queue | M1-30 | `SegmentedRaftLogWorker` | Not filed |
 | A queued write can contradict committed entries | M1-36 | `RaftServerImpl` | Not filed |
-| An answer during an install names an entry the leader has not, and the voter stays behind | M1-41 (proposed) | `RaftServerImpl` | Not filed |
+| An answer during an install names an entry the leader has not, and the voter stays behind | M1-41 | `RaftServerImpl` | Not filed |
 
 HisarDB also works around the unsynced log at a start ([RATIS-2889](https://issues.apache.org/jira/browse/RATIS-2889), M1-19 to M1-31) without a patch.
 

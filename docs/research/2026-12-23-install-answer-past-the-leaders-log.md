@@ -1,6 +1,6 @@
 # An answer during an install that names an entry the leader has not (M1-41)
 
-**Question.** One of the ten closing disk fault runs on `572ecb7` ended with a voter that never caught up ([run 51168688336](https://github.com/hisardb/hisardb/actions/runs/51168688336), copy 10, `PointInstallStormDiskFaultIT`, seed 556253249, round 6). Why, and what prevents it? **Status:** cause shown by a deterministic test; the fix is a proposed amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md).
+**Question.** One of the ten closing disk fault runs on `572ecb7` ended with a voter that never caught up ([run 51168688336](https://github.com/hisardb/hisardb/actions/runs/51168688336), copy 10, `PointInstallStormDiskFaultIT`, seed 556253249, round 6). Why, and what prevents it? **Status:** cause shown by a deterministic test; the fix is an amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md), approved by the maintainer on December 23, 2026.
 
 ## What was seen
 
@@ -36,7 +36,7 @@ The fault does not come from M1-40: the code is the unmodified part of the 3.2.1
 
 | Option | Result |
 | --- | --- |
-| **A. The voter answers with an index below the leader's first entry while it installs** (proposed) | The leader keeps notifying until the install ends, also after a restart of the voter. One statement in a class that is already patched |
+| **A. The voter answers with an index below the leader's first entry while it installs** (chosen) | The leader keeps notifying until the install ends, also after a restart of the voter. One statement in a class that is already patched |
 | B. The leader limits the index to the end of its own log | Also corrects the state after a restart, but the notifications still stop during the install. A seventh patched class |
 | C. HisarDB changes the answer on its way, in the gRPC layer | No patch of a class, but a rule of the Raft protocol outside Ratis, and it needs the install state of the division |
 | D. HisarDB detects a voter that stays behind and changes the leader | Treats the effect, and costs a leader change for a fault of one answer |
