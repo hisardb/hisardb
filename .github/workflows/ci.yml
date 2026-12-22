@@ -77,8 +77,8 @@ jobs:
       matrix:
         copy: ${{ fromJSON(inputs.copies || '[1]') }}
     runs-on: ubuntu-24.04
-    # The suite took 28 to 29 minutes before M1-09 added about 4 (December 18, 2026); 45 leaves headroom.
-    timeout-minutes: 45
+    # The suite took 29 minutes before M1-15 and M1-38 added about 8 (December 22, 2026); 60 leaves headroom.
+    timeout-minutes: 60
     steps:
       # Third-party actions are pinned to full commit SHAs. The comment names the reviewed tag.
       - name: Check out the repository

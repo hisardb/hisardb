@@ -1,6 +1,6 @@
 # M1 guarantees and their evidence
 
-**Purpose.** The list that the M1 closing review needs ([M1-EXIT](../BACKLOG.md)): each guarantee of the one-group reference path, the tests that check it and what they leave open. **Status:** draft of December 22, 2026. It covers M1-35 and M1-36, whose amendments await the maintainer. M1-15 is not included yet.
+**Purpose.** The list that the M1 closing review needs ([M1-EXIT](../BACKLOG.md)): each guarantee of the one-group reference path, the tests that check it and what they leave open. **Status:** draft of December 22, 2026. It covers everything up to M1-38.
 
 **How to read it.** All tests run three voters on one host unless a row says otherwise. *Kill* means that a child process is killed. *Power loss* means that a dm-flakey device under the filesystem drops every write that was not synced (ext4 in every such test, XFS only in some); those tests (`*DiskFaultIT`) run only in the Linux disk fault workflow. "By source" means that no test shows it.
 
@@ -22,7 +22,8 @@
 | A voter restarts from its base and log to the committed state after a kill at any step of a checkpoint or purge | `PointCheckpointCrashIT`, `PointPurgeRestartIT`, `PointBaseRestartIT`, `CheckpointPublisherTest` | — |
 | The same after a power loss | `PointCheckpointDiskFaultIT`, `PointRestartDiskFaultIT`, `PointUnsyncedStoreDiskFaultIT`, `RaftStorageSyncDiskFaultIT`, `RaftLogStartupCopyDiskFaultIT` | One kernel; a simulated device, no real power cut; not on Kubernetes volumes |
 | A follower that lags past a purge installs the leader's base and equals a healthy voter | `PointFollowerInstallIT`, `PointInstallCrashIT`, `PointInstallDiskFaultIT`, `PointInstallRestartIT`, `RaftLogInstallTest` | Loopback only |
-| A returning former leader drops only entries that never committed | `PointFollowerInstallIT` (three M1-35 cases), `PointBaseRebuildIT` | Orderly stops, no kill or power loss in these cases |
+| A returning former leader drops only entries that never committed | `PointFollowerInstallIT` (three M1-35 cases), `PointBaseRebuildIT`, `PointInstallStormIT` and `PointInstallStormDiskFaultIT` (cut-off leaders with uncommitted entries, at random) | — |
+| Installs keep every acknowledged write and end in one state while leaders change, syncs are slow, logs are purged and voters restart | `PointInstallStormIT` (random schedule from a printed seed, a process for each voter), `PointInstallStormDiskFaultIT` (the same with a power loss at every restart) | The seed repeats the schedule, not the timing. The final state is compared; the reads in between are not |
 | A damaged base is rebuilt from a peer; a damaged log, ledger or identity refuses the start | `PointBaseRebuildIT`, `PointRebuildCrashIT`, `PointRebuildDiskFaultIT`, `PointWitnessRestartIT`, `PointRestoreFenceIT` | A voter with a damaged log needs an operator |
 | A local I/O error stops the voter instead of serving | `PointStoreFailureDiskFaultIT`, `PointLogFailureDiskFaultIT`, `PointStorageIoErrorDiskFaultIT`, `FailStopExitTest`, `StorageErrorsTest` | The failure paths of M1-22's directory syncs are not injected |
 
@@ -33,7 +34,7 @@
 | A voter that returns catches up without help from later writes | `PointFollowerInstallIT`, `FollowerInstallTest`, `PointLaggingFollowerIT` | — |
 | The log and disk stay bounded with a dead follower | `PointDeadFollowerSpaceIT`, `PointImageSpaceDiskFaultIT`, `PointReplayDebtDiskFaultIT` | — |
 | Low space rejects writes before the volume is full, and space returns after deletes | `PointStorageSpaceIT`, `PointStorageSpaceDiskFaultIT`, `PointImageRecaptureIT`, `ValueCompactorTest` | — |
-| A leader that cannot publish a checkpoint does not hold the group for good | — | **M1-15, open.** Today the leader refuses writes at its debt bound for as long as no checkpoint publishes |
+| A leader that cannot publish a checkpoint does not hold the group for good | `LeaderHandoverTest`, `SyncProbeTest`, `PointLeaderHandoverIT`, `PointLeaderHandoverCrashIT` (a process for each voter, with kills) | If no voter can publish, or a majority syncs too slowly to elect, the leader stays and refuses writes |
 | The group elects a new leader when one voter fails | `PointLeadershipIT`, `PointCheckpointCrashIT` | A new group whose third voter has no entry yet elects none (M1-33). Slow log flushes can cause leader changes (M1-28) |
 
 ## The cost of M1-22's syncs
