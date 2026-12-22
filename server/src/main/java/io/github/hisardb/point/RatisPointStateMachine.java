@@ -95,6 +95,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private long reloadsStarted;
     /** Ratis paused this machine and has not started the reload yet. */
     private volatile boolean reloadDue;
+    /** {@link #reinitialize} has not returned yet. */
+    private boolean reloadRuns;
     private boolean stopped;
     private volatile ScanRegistry scans;
 
@@ -1573,13 +1575,25 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
-     * Waits until no install is unfinished. The install thread calls it before a new attempt, when only the reload of
-     * an earlier answer can be unfinished: every other end of an attempt aborts its install or fences the node. Returns
-     * early if the node is fenced or closes. A failed reload fences it.
+     * Waits until no install is unfinished and no reload runs. The install thread calls it before a new attempt, when
+     * only the reload of an earlier answer can be unfinished: every other end of an attempt aborts its install or fences
+     * the node, or the node is closing. The new store serves before the reload ends, but Ratis would then forget a
+     * second reload: its updater marks itself as running when {@link #reinitialize} returns. Returns false if
+     * {@code obsolete} holds before the reload ends. Returns early if the node is fenced, which a failed reload does,
+     * or closes.
      */
-    synchronized void awaitReloaded() throws InterruptedException {
-        while (installing && !closing && failure == null) {
-            wait(20);
+    boolean awaitReloaded(java.util.function.BooleanSupplier obsolete) throws InterruptedException {
+        while (true) {
+            synchronized (this) {
+                if (!installing && !reloadRuns || closing || failure != null) {
+                    return true;
+                }
+                wait(20);
+            }
+            // Asks Ratis, so without this monitor.
+            if (obsolete.getAsBoolean()) {
+                return false;
+            }
         }
     }
 
@@ -1644,11 +1658,23 @@ final class RatisPointStateMachine extends BaseStateMachine {
      */
     @Override
     public void reinitialize() throws IOException {
+        try {
+            reload();
+        } finally {
+            synchronized (this) {
+                reloadRuns = false;
+                notifyAll();
+            }
+        }
+    }
+
+    private void reload() throws IOException {
         TermIndex base;
         FollowerInstall attempt;
         synchronized (this) {
             reloadsStarted++;
             reloadDue = false;
+            reloadRuns = true;
             notifyAll();
             var observer = installObserver;
             if (observer != null) {
