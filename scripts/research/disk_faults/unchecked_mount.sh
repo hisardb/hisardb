@@ -62,7 +62,9 @@ round() {
   echo 3 > /proc/sys/vm/drop_caches
   describe "after the cut"
   if [ "$mode" != "e2fsck first" ]; then
-    mount -o "$mode" "/dev/mapper/$name" "$at"
+    # noatime: reading a file for the first time dirties its inode, and the unmount then writes the cached inode block
+    # over the zeros. The voters' files had been read before the cut, so nothing hid the loss there.
+    mount -o "$mode,noatime" "/dev/mapper/$name" "$at"
     before=$(intact "$at")
     echo "  lazy init thread: $(pgrep -a ext4lazyinit || echo none)"
     sleep 8
@@ -76,7 +78,8 @@ round() {
     "e2fsck=$status cleared=$(grep -c 'deleted/unused inode' "$work/e2fsck.txt" || true)"
   sed 's/^/    /' "$work/e2fsck.txt" | grep -v '^ *$' | head -20
   umount "$at"
-  dmsetup remove "$name"
+  udevadm settle
+  dmsetup remove --retry "$name"
   losetup -d "$loop"
 }
 
