@@ -857,6 +857,40 @@ final class RatisPointStateMachineTest {
         }
     }
 
+    /** ADR 0007: a step that fails on the storage stops the voter, and its outcome does not ask for another try. */
+    @Test
+    void aCompactionStepThatFailsOnTheStorageEndsTheSeries() throws Exception {
+        var hook = new RocksPointStore.BeforeWrite() {
+            @Override
+            public void beforeWrite(long term, long index, PointCommand command) {}
+
+            @Override
+            public void beforeCompaction(ValueCompactor.Step step) throws org.rocksdb.RocksDBException {
+                throw new org.rocksdb.RocksDBException("injected", new org.rocksdb.Status(
+                        org.rocksdb.Status.Code.IOError, org.rocksdb.Status.SubCode.None, "injected"));
+            }
+        };
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION, hook);
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION);
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            var stopped = new java.util.concurrent.CountDownLatch(1);
+            machine.useFailStop((reason, cause) -> stopped.countDown());
+            machine.notifyConfigurationChanged(1, 0, RaftConfigurationProto.newBuilder()
+                    .addPeers(VOTER.getRaftPeerProto()).build());
+            machine.notifyTermIndexUpdated(1, 0);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            for (int index = 2; index <= 3; index++) {
+                machine.applyTransaction(transaction(machine, 1, index, PointCommandCodec.encode(new PointCommand.Put(
+                        ByteString.copyFromUtf8("k"), ByteString.copyFromUtf8("v" + index), INCARNATION,
+                        mutationId(100, index), 100)))).join();
+                assertEquals(index, snapshot(machine));
+            }
+            assertEquals(ValueCompactor.Outcome.CANCELED, machine.compactDeletedValues(() -> Long.MAX_VALUE));
+            assertTrue(stopped.await(30, java.util.concurrent.TimeUnit.SECONDS), "the voter stops");
+        }
+    }
+
     /** A replacement that fails keeps the published image and obeys the backoff like an automatic checkpoint. */
     @Test
     void aFailedReplacementKeepsTheImageAndBacksOff() throws Exception {

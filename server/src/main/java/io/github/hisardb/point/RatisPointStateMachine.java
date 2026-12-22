@@ -705,7 +705,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /**
      * Runs one step. After a step of the same round, finding none is no news: the next round has the room that the new
-     * image gives back. A failure counts as {@code BUSY}: it either passes or stops the voter.
+     * image gives back. A closed or busy store counts as {@code BUSY}. A failure that stops the voter counts as
+     * {@code CANCELED}, which ends the series: a failed operation is never retried (ADR 0007).
      */
     private ValueCompactor.Outcome compactOnce(long room, boolean further) {
         ValueCompactor.Result result;
@@ -716,13 +717,14 @@ final class RatisPointStateMachine extends BaseStateMachine {
             if (kind == StorageErrors.Kind.STATE) {
                 // The generation was closed, or RocksDB was busy.
                 LOG.log(System.Logger.Level.DEBUG, "No compaction step ran", stepFailure);
+                return ValueCompactor.Outcome.BUSY;
             } else {
                 // A failed write or read of the local storage, out of space included (ADR 0006 decision 6, ADR 0007),
                 // or damaged tables. Any other failure is a defect that would repeat.
                 LOG.log(System.Logger.Level.WARNING, "Compacting deleted values failed", stepFailure);
                 failStopLater(COMPACTION_FAILED, stepFailure);
+                return ValueCompactor.Outcome.CANCELED;
             }
-            return ValueCompactor.Outcome.BUSY;
         }
         if (further && (result.outcome() == ValueCompactor.Outcome.NO_ROOM
                 || result.outcome() == ValueCompactor.Outcome.NOTHING_LEFT)) {
