@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import com.google.protobuf.ByteString;
 import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutResponse;
 import java.io.IOException;
@@ -30,6 +31,8 @@ import org.apache.ratis.util.SizeInBytes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * M1-19: a voter restarted over Raft log entries that only the page cache holds must not count them as flushed until
@@ -120,9 +123,10 @@ class PointRaftLogStartupSyncDiskFaultIT {
      * without writing anything ({@link FailedSyncPageCacheDiskFaultIT}), so the restart's sync alone cannot make the
      * entry durable. The restarted victim must still not count it as flushed unless it is on the device.
      */
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @Timeout(600)
-    void aRestartedVoterDoesNotCountLogEntriesWhoseSyncFailedAsFlushed(@TempDir Path directory) throws Exception {
+    void aRestartedVoterDoesNotCountLogEntriesWhoseSyncFailedAsFlushed(boolean newBlocks, @TempDir Path directory) throws Exception {
         try (var cluster = DiskFaultCluster.start(directory, Set.of(), slot -> PointVoterProcess.Options.NONE)) {
             int leader = cluster.awaitLeader(-1);
             int victim = (leader + 1) % cluster.size();
@@ -142,9 +146,16 @@ class PointRaftLogStartupSyncDiskFaultIT {
             var victimEnd = end(victimLog);
             int value = cluster.nextValue();
             var request = cluster.put(value);
+            if (newBlocks) {
+                // M1-31: an entry longer than a block always needs blocks that the failed sync allocates.
+                request = request.toBuilder().setKey(ByteString.copyFromUtf8("large"))
+                        .setValue(ByteString.copyFrom(new byte[10_000])).build();
+            }
             assertEquals(PutResponse.getDefaultInstance(), deadline(cluster.voter(leader).stub()).put(request),
                     "The leader and the other follower commit the Put");
-            cluster.acknowledged(value);
+            if (!newBlocks) {
+                cluster.acknowledged(value);
+            }
             var found = awaitEntry(current(cluster, leader), request.getMutationId());
             int other = 3 - leader - victim;
             cluster.voter(leader).kill();
@@ -319,7 +330,7 @@ class PointRaftLogStartupSyncDiskFaultIT {
     }
 
     /** Waits until the leader's open segment holds the Put with this mutation ID, and returns its encoded bytes. */
-    private static Found awaitEntry(Path current, com.google.protobuf.ByteString mutationId) throws Exception {
+    private static Found awaitEntry(Path current, ByteString mutationId) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (System.nanoTime() < deadline) {
             Path open = openSegment(current);
