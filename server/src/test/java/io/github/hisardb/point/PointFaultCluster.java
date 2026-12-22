@@ -138,6 +138,22 @@ final class PointFaultCluster implements AutoCloseable {
         return awaitLeaderExcluding(-1);
     }
 
+    /**
+     * Waits until every voter holds an entry durably. Call it before a leader is taken away: Ratis counts no vote of a
+     * voter with an empty log for a candidate that has committed entries, so the others could not elect a new leader.
+     */
+    void awaitNoEmptyLog() throws Exception {
+        long until = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        for (var node : nodes) {
+            while (node.logProgress().flushed() < 0) {
+                if (System.nanoTime() > until) {
+                    fail("A voter's log stayed empty: " + node.raftStateSummary());
+                }
+                Thread.sleep(10);
+            }
+        }
+    }
+
     int awaitLeaderExcluding(int excluded) throws Exception {
         return awaitBootstrap(nodes, incarnation, excluded);
     }

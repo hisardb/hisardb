@@ -180,6 +180,7 @@ class PointScanViewIT {
                 });
             }
             try {
+                cluster.awaitNoEmptyLog();
                 long flushed = node.logProgress().flushed();
                 isolated.set(leader);
                 int next = cluster.awaitLeaderExcluding(leader);
@@ -300,6 +301,7 @@ class PointScanViewIT {
             var superseded = node.openScan(ALL);
             assertTrue(reachedAgain.await(10, TimeUnit.SECONDS));
             assertEquals(1, node.liveSnapshots());
+            cluster.awaitNoEmptyLog();
             isolated.set(leader);
             await(() -> !node.isLeader() && node.scans().size() == 0, "the isolated leader steps down",
                     Duration.ofSeconds(20));

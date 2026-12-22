@@ -56,6 +56,7 @@ class PointApplyFailureIT {
         try (var cluster = PointFaultCluster.start(directory, hooks, partition,
                 properties -> properties.set(RatisPointNode.FAIL_STOP_KEY, "fence"))) {
             int leaderSlot = cluster.awaitLeader();
+            cluster.awaitNoEmptyLog();
             RatisPointNode failedLeader = cluster.nodes().get(leaderSlot);
             gatedSlot.set(leaderSlot);
             var observedGet = new GetArrival();

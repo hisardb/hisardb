@@ -53,6 +53,7 @@ class PointLeadershipIT {
         var partition = new PointFaultCluster.Partition();
         try (var cluster = PointFaultCluster.start(directory, List.of(noGate, noGate, noGate), partition)) {
             int originalSlot = cluster.awaitLeader();
+            cluster.awaitNoEmptyLog();
             var originalNode = cluster.nodes().get(originalSlot);
             var first = cluster.put(KEY, A, 1);
             var second = cluster.put(KEY, B, 2);

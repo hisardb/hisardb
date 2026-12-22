@@ -219,6 +219,7 @@ class PointScanRpcIT {
                 long term = node.currentTerm();
                 put(stub, cluster, ByteString.copyFrom(new byte[] {2}), hex("ff"));
 
+                cluster.awaitNoEmptyLog();
                 isolated.set(leader);
                 long isolatedAt = System.nanoTime();
                 // The server's submission times out and answers; the client's own deadline is far away.
@@ -353,6 +354,7 @@ class PointScanRpcIT {
                 assertReason(Status.Code.UNAVAILABLE, null, () -> scan(stub, start(null, null, 2)));
             }
             // The exit of a real process ends the leadership; here the stopped node is closed instead.
+            cluster.awaitNoEmptyLog();
             node.close();
             int next = cluster.awaitLeaderExcluding(leader);
             try (var rpc = cluster.rpc(next)) {
