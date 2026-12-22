@@ -21,6 +21,7 @@ on:
           - CheckpointCostProbe
           - AdmissionThroughputProbe
           - StoreSyncThroughputProbe
+          - UncheckedMountProbe
       sizes:
         description: 'Comma-separated store sizes in MiB'
         default: '1024,4096'
@@ -55,6 +56,7 @@ permissions:
 
 jobs:
   checkpoint-cost:
+    if: inputs.probe != 'UncheckedMountProbe'
     name: Checkpoint cost (Linux x86-64, JDK 25)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
@@ -132,3 +134,22 @@ jobs:
             grep -e '^ENV' -e '^LOAD' -e '^SEALED' -e '^SAMPLE' -e '^RUN' -e '^ERROR' -e '^RESULT' "$RUNNER_TEMP/cost.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # What a mount before e2fsck does to synced files after a power loss, on ext4 without a journal. No HisarDB code.
+  unchecked-mount:
+    if: inputs.probe == 'UncheckedMountProbe'
+    name: Unchecked mount (Linux x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure
+        env:
+          SAMPLES: ${{ inputs.samples }}
+        run: |
+          [[ "$SAMPLES" =~ ^[0-9]+$ ]] || { echo "Invalid inputs"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/unchecked"
+          sudo -n scripts/research/disk_faults/unchecked_mount.sh "$RUNNER_TEMP/unchecked" "$SAMPLES"
