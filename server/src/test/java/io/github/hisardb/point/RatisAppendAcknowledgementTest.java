@@ -341,7 +341,8 @@ class RatisAppendAcknowledgementTest {
     /**
      * A queued request must not replace entries that were committed after its check (M1-36). Request B passes the check
      * and waits behind A's flush. The commit index then passes B's entry, which has another term than the follower's.
-     * In a group, an install can do this. Without the change, B truncates the committed entries.
+     * In a group, only an install does this; the leader here contradicts itself to get the same state without one.
+     * Without the change, B truncates the committed entries.
      */
     @Test
     @Timeout(60)
