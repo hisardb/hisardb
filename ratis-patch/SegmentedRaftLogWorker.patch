@@ -1,10 +1,9 @@
 --- a/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java
 +++ b/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java
-@@ -14,6 +14,16 @@
-  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+@@ -15,6 +15,16 @@
   * See the License for the specific language governing permissions and
   * limitations under the License.
-+ */
+  */
 +/*
 + * Modified by the HisarDB project from Apache Ratis 3.2.1
 + * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java at tag
@@ -14,9 +13,10 @@
 + * After an install it runs the queued tasks instead of clearing them, and goes on after the log's end (M1-30).
 + * Upstream report: RATIS-2890. The complete change is
 + * ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
-  */
++ */
  package org.apache.ratis.server.raftlog.segmented;
  
+ import org.apache.ratis.metrics.Timekeeper;
 @@ -52,8 +62,10 @@
  import java.util.Optional;
  import java.util.Queue;
@@ -38,7 +38,25 @@
  
    private static final String CLASS_NAME = JavaUtils.getClassSimpleName(SegmentedRaftLogWorker.class);
    static final String RUN_WORKER = CLASS_NAME + ".runWorker";
-@@ -259,13 +274,69 @@
+@@ -148,6 +163,8 @@
+   private final DataBlockingQueue<Task> queue;
+   private final WriteLogTasks writeTasks = new WriteLogTasks();
+   private volatile boolean running = true;
++  /** HisarDB patch (M1-30): the worker's loop has ended, for whatever reason. */
++  private volatile boolean ended;
+   private final ExecutorService workerThreadExecutor;
+   private final RaftStorage storage;
+   @SuppressWarnings({"squid:S3077"}) // Suppress volatile for generic type
+@@ -241,7 +258,7 @@
+       Preconditions.assertTrue(openSegmentFile.exists());
+       allocateSegmentedRaftLogOutputStream(openSegmentFile, true);
+     }
+-    workerThreadExecutor.submit(this::run);
++    workerThreadExecutor.submit(this::runUntilEnd);
+   }
+ 
+   void close() {
+@@ -259,13 +276,68 @@
     * worker's state accordingly.
     */
    void syncWithSnapshot(long lastSnapshotIndex) {
@@ -58,9 +76,9 @@
 +  }
 +
 +  /**
-+   * HisarDB patch (M1-30): marks a position in the queue. It fails if an entry written before it is not flushed. A task
-+   * that failed with an IOException fails every later one, but run() does not record any other exception. Only for
-+   * synchronous flushes, which leave no entry unflushed when the next task is no write.
++   * HisarDB patch (M1-30): marks a position in the queue. A task that failed before it fails it, as every later task. As
++   * a second guard it checks that every written entry is flushed. That holds only for synchronous flushes, which leave
++   * no entry unflushed when the next task is no write.
 +   */
 +  private final class InstallMarker extends Task {
 +    private final long snapshotIndex;
@@ -99,9 +117,8 @@
 +        throw new IllegalStateException(name + ": interrupted while the queued log tasks run", e);
 +      } catch (ExecutionException e) {
 +        // Not every failed task reports itself, and the reload does not end after this: close the server, as run() does.
-+        // A thread of its own does it, because the caller holds the server's monitor.
 +        LOG.error("{}: a log task failed before the snapshot was installed", name, e.getCause());
-+        Optional.ofNullable(server).ifPresent(s -> new Thread(s::close, name + "-close").start());
++        closeServerAsync();
 +        throw new IllegalStateException(name + ": a log task failed before the snapshot was installed", e.getCause());
 +      }
 +    }
@@ -111,7 +128,7 @@
    @Override
    public String toString() {
      return name;
-@@ -276,6 +347,7 @@
+@@ -276,6 +348,7 @@
     */
    private Task addIOTask(Task task) {
      LOG.debug("{} adds IO task {}", name, task);
@@ -119,7 +136,7 @@
      try(UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
        for(; !queue.offer(task, ONE_SECOND); ) {
          Preconditions.assertTrue(isAlive(),
-@@ -291,6 +363,8 @@
+@@ -291,14 +364,39 @@
          Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
        }
      }
@@ -128,7 +145,39 @@
      task.startTimerOnEnqueue(raftLogMetrics.getEnqueuedTimer());
      return task;
    }
-@@ -318,7 +392,13 @@
+ 
+   boolean isAlive() {
+-    return running && !workerThreadExecutor.isTerminated();
++    return running && !ended && !workerThreadExecutor.isTerminated();
+   }
+ 
++  /**
++   * HisarDB patch (M1-30): run() handles every Exception, but an Error or an interrupt ends it. Upstream then kept the
++   * server open and the worker "alive": no queued task ever completed, and an install waited for them for good.
++   */
++  private void runUntilEnd() {
++    try {
++      run();
++    } catch (Throwable t) {
++      LOG.error("{}: the log worker died", name, t);
++      throw t;
++    } finally {
++      ended = true;
++      if (running) {
++        closeServerAsync();
++      }
++    }
++  }
++
++  /** Closes the server on a thread of its own: close() waits for the worker, and callers may hold the monitor. */
++  private void closeServerAsync() {
++    Optional.ofNullable(server).ifPresent(s -> new Thread(s::close, name + "-close").start());
++  }
++
+   private void run() {
+     // if and when a log task encounters an exception
+     RaftLogIOException logIOException = null;
+@@ -318,7 +416,13 @@
                }
              }
            } catch (IOException e) {
@@ -143,7 +192,19 @@
                LOG.info("Ignore IOException when handling task " + task
                    + " which is smaller than the lastWrittenIndex."
                    + " There should be a snapshot installed.", e);
-@@ -410,9 +490,11 @@
+@@ -350,6 +454,11 @@
+               Thread.currentThread().getName(), e);
+         } else {
+           LOG.error("{} hit exception", Thread.currentThread().getName(), e);
++          // HisarDB patch (M1-30): upstream records only an IOException. The task may have left the files or the indexes
++          // half changed, so no later task may run or count as done while the server closes.
++          if (logIOException == null) {
++            logIOException = new RaftLogIOException("Log already failed", e);
++          }
+           Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
+         }
+       }
+@@ -410,9 +519,11 @@
    }
  
    private void flushOutStream() throws IOException {
@@ -155,7 +216,7 @@
    }
  
    private void updateFlushedIndexIncreasingly() {
-@@ -580,6 +662,7 @@
+@@ -580,6 +691,7 @@
    private class FinalizeLogSegment extends Task {
      private final long startIndex;
      private final long endIndex;
@@ -163,7 +224,7 @@
  
      FinalizeLogSegment(LogSegment segmentToClose) {
        Preconditions.assertTrue(segmentToClose != null, "Log segment to be rolled is null");
-@@ -589,7 +672,11 @@
+@@ -589,7 +701,11 @@
  
      @Override
      public void execute() throws IOException {
@@ -175,7 +236,7 @@
  
        final LogSegmentStartEnd openStartEnd = LogSegmentStartEnd.valueOf(startIndex);
        final File openFile = getFile(openStartEnd);
-@@ -600,12 +687,24 @@
+@@ -600,12 +716,24 @@
          final File dstFile = getFile(LogSegmentStartEnd.valueOf(startIndex, endIndex));
          Preconditions.assertTrue(!dstFile.exists());
  
@@ -200,10 +261,13 @@
        updateFlushedIndexIncreasingly();
        safeCacheEvictIndex.updateToMax(endIndex, traceIndexChange);
      }
-@@ -628,6 +727,30 @@
-     }
-   }
- 
+@@ -625,9 +753,33 @@
+     @Override
+     public String toString() {
+       return super.toString() + ": " + "startIndex=" + startIndex + " endIndex=" + endIndex;
++    }
++  }
++
 +  // HisarDB patch (M1-22): forces a file or a directory. A rename, creation or deletion is durable only once the
 +  // directory that names it is synced; fsync(2) on the file alone does not promise it. A slow force is logged (M1-24).
 +  private void force(File path, String step) throws IOException {
@@ -211,10 +275,10 @@
 +    try (java.nio.channels.FileChannel channel =
 +        java.nio.channels.FileChannel.open(path.toPath(), java.nio.file.StandardOpenOption.READ)) {
 +      channel.force(true);
-+    }
+     }
 +    logIfSlow(step, path, started);
-+  }
-+
+   }
+ 
 +  // HisarDB patch (M1-24)
 +  private void logIfSlow(String step, Object target, long startNanos) {
 +    final long nanos = System.nanoTime() - startNanos;
@@ -231,7 +295,7 @@
    private class StartLogSegment extends Task {
      private final long newStartIndex;
  
-@@ -641,9 +764,14 @@
+@@ -641,9 +793,14 @@
        Preconditions.assertTrue(!openFile.exists(), "open file %s exists for %s",
            openFile, name);
        Preconditions.assertTrue(pendingFlushNum == 0);
@@ -246,7 +310,7 @@
        LOG.info("{}: created new log segment {}", name, openFile);
      }
  
-@@ -651,6 +779,16 @@
+@@ -651,6 +808,16 @@
      long getEndIndex() {
        return newStartIndex;
      }
@@ -263,7 +327,7 @@
    }
  
    private class TruncateLog extends Task {
-@@ -693,6 +831,8 @@
+@@ -693,6 +860,8 @@
          Preconditions.assertTrue(fileToTruncate.exists(),
              "File %s to be truncated does not exist", fileToTruncate);
          FileUtils.truncateFile(fileToTruncate, segments.getToTruncate().getTargetLength());
@@ -272,7 +336,7 @@
  
          // rename the file
          final File dstFile = segments.getToTruncate().getNewFile(storage);
-@@ -705,6 +845,13 @@
+@@ -705,6 +874,13 @@
          // update lastWrittenIndex
          lastWrittenIndex = segments.getToTruncate().getNewEndIndex();
        }
@@ -286,7 +350,7 @@
  
        if (stateMachineFuture != null) {
          IOUtils.getFromFuture(stateMachineFuture, () -> this + "-truncateStateMachineData");
-@@ -724,7 +871,16 @@
+@@ -724,7 +900,16 @@
        return RaftLog.INVALID_LOG_INDEX;
      }
  

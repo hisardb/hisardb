@@ -163,6 +163,8 @@ class SegmentedRaftLogWorker {
   private final DataBlockingQueue<Task> queue;
   private final WriteLogTasks writeTasks = new WriteLogTasks();
   private volatile boolean running = true;
+  /** HisarDB patch (M1-30): the worker's loop has ended, for whatever reason. */
+  private volatile boolean ended;
   private final ExecutorService workerThreadExecutor;
   private final RaftStorage storage;
   @SuppressWarnings({"squid:S3077"}) // Suppress volatile for generic type
@@ -256,7 +258,7 @@ class SegmentedRaftLogWorker {
       Preconditions.assertTrue(openSegmentFile.exists());
       allocateSegmentedRaftLogOutputStream(openSegmentFile, true);
     }
-    workerThreadExecutor.submit(this::run);
+    workerThreadExecutor.submit(this::runUntilEnd);
   }
 
   void close() {
@@ -287,9 +289,9 @@ class SegmentedRaftLogWorker {
   }
 
   /**
-   * HisarDB patch (M1-30): marks a position in the queue. It fails if an entry written before it is not flushed. A task
-   * that failed with an IOException fails every later one, but run() does not record any other exception. Only for
-   * synchronous flushes, which leave no entry unflushed when the next task is no write.
+   * HisarDB patch (M1-30): marks a position in the queue. A task that failed before it fails it, as every later task. As
+   * a second guard it checks that every written entry is flushed. That holds only for synchronous flushes, which leave
+   * no entry unflushed when the next task is no write.
    */
   private final class InstallMarker extends Task {
     private final long snapshotIndex;
@@ -328,9 +330,8 @@ class SegmentedRaftLogWorker {
         throw new IllegalStateException(name + ": interrupted while the queued log tasks run", e);
       } catch (ExecutionException e) {
         // Not every failed task reports itself, and the reload does not end after this: close the server, as run() does.
-        // A thread of its own does it, because the caller holds the server's monitor.
         LOG.error("{}: a log task failed before the snapshot was installed", name, e.getCause());
-        Optional.ofNullable(server).ifPresent(s -> new Thread(s::close, name + "-close").start());
+        closeServerAsync();
         throw new IllegalStateException(name + ": a log task failed before the snapshot was installed", e.getCause());
       }
     }
@@ -370,7 +371,30 @@ class SegmentedRaftLogWorker {
   }
 
   boolean isAlive() {
-    return running && !workerThreadExecutor.isTerminated();
+    return running && !ended && !workerThreadExecutor.isTerminated();
+  }
+
+  /**
+   * HisarDB patch (M1-30): run() handles every Exception, but an Error or an interrupt ends it. Upstream then kept the
+   * server open and the worker "alive": no queued task ever completed, and an install waited for them for good.
+   */
+  private void runUntilEnd() {
+    try {
+      run();
+    } catch (Throwable t) {
+      LOG.error("{}: the log worker died", name, t);
+      throw t;
+    } finally {
+      ended = true;
+      if (running) {
+        closeServerAsync();
+      }
+    }
+  }
+
+  /** Closes the server on a thread of its own: close() waits for the worker, and callers may hold the monitor. */
+  private void closeServerAsync() {
+    Optional.ofNullable(server).ifPresent(s -> new Thread(s::close, name + "-close").start());
   }
 
   private void run() {
@@ -430,6 +454,11 @@ class SegmentedRaftLogWorker {
               Thread.currentThread().getName(), e);
         } else {
           LOG.error("{} hit exception", Thread.currentThread().getName(), e);
+          // HisarDB patch (M1-30): upstream records only an IOException. The task may have left the files or the indexes
+          // half changed, so no later task may run or count as done while the server closes.
+          if (logIOException == null) {
+            logIOException = new RaftLogIOException("Log already failed", e);
+          }
           Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
         }
       }

@@ -5,11 +5,14 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.lang.reflect.Proxy;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -27,6 +30,7 @@ import org.apache.ratis.protocol.RaftGroupMemberId;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.server.raftlog.RaftLogIOException;
 import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLog;
 import org.apache.ratis.server.storage.RaftStorage;
 import org.apache.ratis.statemachine.StateMachine;
@@ -107,13 +111,13 @@ class RaftLogInstallTest {
 
     /**
      * A write that failed before the install must fail the install too, also when the log ends above the installed index
-     * and whether or not the worker recorded the failure: it records only an {@link IOException}. Otherwise the flush
-     * index would move over an entry that was never synced.
+     * and whatever the kind of failure. Otherwise the flush index would move over an entry that was never synced, or,
+     * after an {@link Error} that ended the worker, the install would wait for good.
      */
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void anInstallBelowAFailedWriteFailsAndClosesTheServer(boolean recorded) throws Exception {
-        var failure = recorded ? new IOException("injected") : new IllegalStateException("injected");
+    @ValueSource(classes = {IOException.class, IllegalStateException.class, OutOfMemoryError.class})
+    void anInstallBelowAFailedWriteFailsAndClosesTheServer(Class<? extends Throwable> kind) throws Exception {
+        var failure = kind.getConstructor(String.class).newInstance("injected");
         var reached = new CountDownLatch(1);
         var data = new StateMachine.DataApi() {
             @Override
@@ -124,6 +128,9 @@ class RaftLogInstallTest {
                 reached.countDown();
                 if (failure instanceof RuntimeException unchecked) {
                     throw unchecked;
+                }
+                if (failure instanceof Error error) {
+                    throw error;
                 }
                 return CompletableFuture.failedFuture(failure);
             }
@@ -141,19 +148,45 @@ class RaftLogInstallTest {
             append(log, 1);
             var write = log.appendEntry(entry(2));
             assertTrue(reached.await(10, TimeUnit.SECONDS));
-            var refused = assertThrows(IllegalStateException.class, () -> log.onSnapshotInstalled(1));
+            var refused = assertTimeoutPreemptively(Duration.ofSeconds(20),
+                    () -> assertThrows(IllegalStateException.class, () -> log.onSnapshotInstalled(1)));
             assertEquals(1, log.getFlushIndex(), "the entry that was not synced does not count as flushed");
             assertFalse(write.isDone() && !write.isCompletedExceptionally(), "the failed write is not acknowledged");
-            if (recorded) {
+            if (!(failure instanceof Error)) {
                 assertTrue(causes(refused).contains(failure), "the first failure is the reported cause: " + refused);
             }
-            Thread closer;
-            do {
-                closer = closers.poll(10, TimeUnit.SECONDS);
-                assertNotNull(closer, "the install closes the server");
-            } while (!closer.getName().endsWith("-close"));
-            assertNotSame(Thread.currentThread(), closer, "the caller holds the server's monitor");
+            awaitCloseByAnotherThread(closers);
         }
+    }
+
+    /** A truncation that fails with an unchecked exception leaves both indexes at the old end, and the write after it unrun. */
+    @Test
+    void anInstallAfterAFailedTruncationFails() throws Exception {
+        var machine = new BaseStateMachine();
+        var closers = new LinkedBlockingQueue<Thread>();
+        try (var storage = storage(RaftStorage.StartupOption.FORMAT);
+                var log = log(storage, -1, machine, division(machine, closers))) {
+            for (long index = 0; index <= 5; index++) {
+                append(log, index);
+            }
+            // The truncation refuses to rename the segment over this file.
+            Files.createFile(storage.getStorageDir().getCurrentDir().toPath().resolve("log_0-2"));
+            var conflicting = log.append(List.of(entry(3).toBuilder().setTerm(2).build()));
+            var refused = assertThrows(IllegalStateException.class, () -> log.onSnapshotInstalled(1));
+            assertTrue(causes(refused).stream().anyMatch(cause -> cause instanceof RaftLogIOException), refused.toString());
+            assertTrue(conflicting.stream().noneMatch(write -> write.isDone() && !write.isCompletedExceptionally()),
+                    "the write that never ran is not acknowledged");
+            awaitCloseByAnotherThread(closers);
+        }
+    }
+
+    private static void awaitCloseByAnotherThread(LinkedBlockingQueue<Thread> closers) throws InterruptedException {
+        Thread closer;
+        do {
+            closer = closers.poll(10, TimeUnit.SECONDS);
+            assertNotNull(closer, "the server is closed");
+        } while (!closer.getName().endsWith("-close"));
+        assertNotSame(Thread.currentThread(), closer, "the caller holds the server's monitor");
     }
 
     private static List<Throwable> causes(Throwable failure) {
