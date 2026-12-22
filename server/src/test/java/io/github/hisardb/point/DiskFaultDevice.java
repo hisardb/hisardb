@@ -195,6 +195,11 @@ final class DiskFaultDevice implements AutoCloseable {
         return "e2fsck status " + check.exitValue() + "\n" + report;
     }
 
+    /** What the kernel last logged about ext4, which names the damage behind an I/O error. */
+    static String ext4Messages() throws IOException, InterruptedException {
+        return sudo("sh", "-c", "dmesg | grep EXT4-fs | tail -n 12");
+    }
+
     /**
      * Bind-mounts {@code source}, a directory outside this device, at {@code target}, a directory on it, so that a
      * subtree of the voter stays on the normal disk. The bind is undone before every unmount and redone after every
