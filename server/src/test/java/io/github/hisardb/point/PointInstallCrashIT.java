@@ -158,7 +158,7 @@ class PointInstallCrashIT {
             if (point.cut() != null) {
                 assertEquals(point.cut(), cluster.voter(victim).awaitPublisherCut());
             } else {
-                assertEquals(point.step(), cluster.voter(victim).awaitInstallStep());
+                assertEquals(point.step(), awaitInstallStep(cluster, victim));
             }
             cluster.voter(victim).kill();
             cluster.disks.afterKill(victim);
@@ -270,7 +270,7 @@ class PointInstallCrashIT {
 
             cluster.voter(victim).armInstallStep(FollowerInstall.Step.PUBLISHED);
             healAll(cluster);
-            assertEquals(FollowerInstall.Step.PUBLISHED, cluster.voter(victim).awaitInstallStep());
+            assertEquals(FollowerInstall.Step.PUBLISHED, awaitInstallStep(cluster, victim));
             cluster.voter(leader).kill();
             cluster.disks.afterKill(leader);
             // The follower refuses appends until its answer is consumed, so the next leader cannot commit yet.
@@ -310,7 +310,7 @@ class PointInstallCrashIT {
 
             cluster.voter(victim).armInstallStep(FollowerInstall.Step.PUBLISHED);
             healAll(cluster);
-            assertEquals(FollowerInstall.Step.PUBLISHED, cluster.voter(victim).awaitInstallStep());
+            assertEquals(FollowerInstall.Step.PUBLISHED, awaitInstallStep(cluster, victim));
             replaceLeader(cluster, leader, other, victim);
             // Ratis 3.2.1 accepts a notification during an install only if its first entry is not below the one of
             // the notification that started the install. The old leader purged up to its base, so its first entry
@@ -466,6 +466,16 @@ class PointInstallCrashIT {
             }
             assertTrue(attempt < 5, "the old leader won " + attempt + " elections after its restart");
             System.out.println("The old leader led again after its restart; killed again");
+        }
+    }
+
+    /** Tells the state of every voter if the install does not get there: another leader may need no install. */
+    private static FollowerInstall.Step awaitInstallStep(Processes cluster, int installing) throws Exception {
+        try {
+            return cluster.voter(installing).awaitInstallStep();
+        } catch (IOException missed) {
+            throw new AssertionError("Voter " + installing + " did not reach the install step\n"
+                    + PointVoterProcess.describeAll("voters", cluster.size(), cluster::voter), missed);
         }
     }
 
