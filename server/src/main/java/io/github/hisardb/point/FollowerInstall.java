@@ -72,22 +72,15 @@ final class FollowerInstall implements AutoCloseable {
 
     private volatile Hook hook = step -> {};
 
-    /** Where the follower's Raft log ends. A seam so that unit tests without a Ratis division can supply it. */
+    /** The division's current term. A seam so that unit tests without a Ratis division can supply it. */
     @FunctionalInterface
-    interface LogEnd {
+    interface Term {
         long get() throws IOException;
     }
 
-    private volatile LogEnd logEnd;
+    private volatile Term term;
 
-    void useLogEnd(LogEnd logEnd) {
-        this.logEnd = logEnd;
-    }
-
-    /** The division's current term. A seam like {@link LogEnd}. */
-    private volatile LogEnd term;
-
-    void useTerm(LogEnd term) {
+    void useTerm(Term term) {
         this.term = term;
     }
 
@@ -145,7 +138,6 @@ final class FollowerInstall implements AutoCloseable {
         this.voterRoot = voterRoot;
         this.beforeWrite = beforeWrite;
         this.fetchDeadline = fetchDeadline;
-        this.logEnd = machine::lastLogIndex;
         this.executor = Executors.newSingleThreadExecutor(task -> {
             var thread = new Thread(task, "point-install-" + localId);
             thread.setDaemon(true);
@@ -301,24 +293,25 @@ final class FollowerInstall implements AutoCloseable {
 
     /** One try: fetch, verify, fence, publish. Returns the position that is now this follower's published base. */
     private TermIndex once() throws IOException, InterruptedException {
-        // An answer must cover what the leader no longer has and must not lie below this follower's last log entry
-        // (see RatisPointStateMachine.lastLogIndex). Ratis refuses new appends until the answer.
-        // Requests it accepted before can still extend the log; the patched log worker handles that (M1-30).
-        long need = Math.max(needIndex, logEnd.get());
+        // An answer must cover what the leader no longer has and must not move the store back. It may lie below the end
+        // of this follower's log: the patched log worker keeps the entries after it (M1-30). Asking for a base at the
+        // log's end instead can wait for good: the tail of a leader that was cut off can end above everything the group
+        // has, and this follower takes no entries meanwhile (M1-35).
+        long need = Math.max(needIndex, machine.getLastAppliedTermIndex().getIndex());
         // ADR 0009 decision A6: stop other captures, then wait for a pending publication and take its outcome, so that
         // no background pointer switch lands between this read and the install record.
         machine.beginInstallAttempt();
         var own = publisher.current();
         if ((own.isEmpty() || own.get().index() < need) && machine.getLastAppliedTermIndex().getIndex() >= need) {
-            // The follower already applied all of its log and what the leader no longer has: the leader's view of it
-            // was stale. A fetched offer would be refused as not ahead of the applied prefix, so publish a checkpoint
-            // of the own prefix and answer with that instead.
+            // The follower already applied what the leader no longer has: the leader's view of it was stale. A fetched
+            // offer could be refused as not ahead of the applied prefix, so publish a checkpoint of the own prefix and
+            // answer with that instead.
             machine.publishCheckpoint();
             own = publisher.current();
         }
         if (own.isPresent() && own.get().index() >= need) {
-            // This follower's published base covers what the leader no longer has and its whole log. After a restart
-            // Ratis answers such a notification itself from the reported snapshot. Answer with the base: Ratis
+            // This follower's published base covers what the leader no longer has and its applied prefix. After a
+            // restart Ratis answers such a notification itself from the reported snapshot. Answer with the base: Ratis
             // reloads from it.
             var base = TermIndex.valueOf(own.get().term(), own.get().index());
             InstallRecord.write(voterRoot, base.getTerm(), base.getIndex());
@@ -347,6 +340,10 @@ final class FollowerInstall implements AutoCloseable {
             if (offered.getTerm() > term) {
                 throw new StorageErrors.CheckFailed(
                         "The offered base term " + offered.getTerm() + " is above the local term " + term);
+            }
+            if (machine.committedEntryContradicts(offered)) {
+                machine.failStop(RatisPointStateMachine.INSTALL_CONTRADICTS_COMMITTED, null);
+                throw new Fatal("A committed entry of the log contradicts the offered base " + offered, null);
             }
             machine.beginInstall(offered);
         } catch (IOException | RuntimeException refused) {
@@ -404,6 +401,13 @@ final class FollowerInstall implements AutoCloseable {
         }
         machine.adopted(base);
         hook.at(Step.PUBLISHED);
+        if (machine.logContradicts(base)) {
+            // Entries that never committed follow the base in the log. Ratis offers no safe way to cut them from here:
+            // a truncation that meets an append still in its queue would fail that append and every later one. The
+            // restart drops them (RatisLogRecovery.verify), and it needs no other voter for that.
+            machine.failStop(RatisPointStateMachine.INSTALL_DROPS_LOG_TAIL, null);
+            throw new Fatal("The log holds uncommitted entries that contradict the installed base " + base, null);
+        }
         return base;
     }
 
@@ -427,7 +431,7 @@ final class FollowerInstall implements AutoCloseable {
      * Retires the generation an install reload replaced (ADR 0006 decision 2). The caller has closed its store without
      * error, and the installed base is durably published: by this process, which syncs the pointer switch, or by an
      * earlier one, whose restart synced it. The replaced generation applied nothing beyond that base, because an
-     * install answers only with a base that covers the follower's whole log. The ledger first records the base, so the
+     * install answers only with a base that covers the applied prefix. The ledger first records the base, so the
      * voter directory never lacks both its ledger and its genesis. A failure is recorded, not fatal: the generation
      * then stays a witness until the next restart retires it. An I/O error of the local storage fails stop (ADR 0007).
      */

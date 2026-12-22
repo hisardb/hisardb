@@ -86,6 +86,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String CHECKPOINT_TABLE_DAMAGED = "A point table differs from its recorded checksum";
     static final String CHECKPOINT_UNRECOVERABLE = "A checkpoint hit an unrecoverable error";
     static final String RATIS_CLOSED = "Ratis closed the point state machine by itself";
+    static final String INSTALL_DROPS_LOG_TAIL =
+            "The log holds uncommitted entries that contradict the installed base; the restart drops them";
+    static final String INSTALL_CONTRADICTS_COMMITTED =
+            "The leader's base contradicts an entry that this voter knows to be committed";
     static final String INSTALL_OFF_PURGED = "The leader purged past this voter, whose follower install is off";
     private volatile CheckpointBackoff checkpointBackoff;
     private volatile long recordBase = -1;
@@ -1337,8 +1341,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                     "The offered position " + offered + " is not ahead of the published base "
                     + base.getTermIndex());
         }
-        // The attempt fetches only offers at or beyond the log end, which is at or beyond the applied prefix. This is
-        // the local guard that an answer never moves the store back.
+        // The guard that an answer never moves the store back: entries may have been applied since the fetch began.
         if (offered.getIndex() <= getLastAppliedTermIndex().getIndex()) {
             throw new StorageErrors.CheckFailed(
                     "The offered position " + offered + " is not ahead of the applied prefix "
@@ -1374,6 +1377,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
         var current = published;
         if (current == null || !current.getTermIndex().equals(base)) {
             throw new StorageErrors.CheckFailed("The base " + base + " is not the one this follower reports");
+        }
+        if (getLastAppliedTermIndex().getIndex() > base.getIndex()) {
+            // Entries of the log after the base were applied meanwhile. The next try answers with a later base.
+            throw new StorageErrors.CheckFailed("The base " + base + " lies below the applied prefix "
+                    + getLastAppliedTermIndex());
         }
         installTarget = base;
         skippedDuringInstall = false;
@@ -1418,17 +1426,22 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /** The division's current Raft term, which Ratis persists before it acts on a leader's notification. */
     /**
-     * The index of the last entry in the division's Raft log. An install must never answer below it: Ratis 3.2.1
-     * then resets the log writer to the answered index while the entries after it stay in the log, and the next
-     * append fails the writer's index check and closes the division.
+     * Whether the division's log holds an entry of another term at {@code base}, a committed position. That entry and
+     * every later one are then uncommitted. False without a division, as in unit tests.
      */
-    long lastLogIndex() throws IOException {
-        try {
-            var log = getServer().getNow(null).getDivision(getGroupId()).getRaftLog();
-            return log.getNextIndex() - 1;
-        } catch (NullPointerException | IOException missing) {
-            throw new StorageErrors.Inactive("The Raft division is not available", missing);
+    boolean logContradicts(TermIndex base) throws IOException {
+        var server = getServer().getNow(null);
+        if (server == null) {
+            return false;
         }
+        var own = server.getDivision(getGroupId()).getRaftLog().getTermIndex(base.getIndex());
+        return own != null && own.getTerm() != base.getTerm();
+    }
+
+    /** Whether {@link #logContradicts} holds at an index that this voter knows to be committed: two histories. */
+    boolean committedEntryContradicts(TermIndex base) throws IOException {
+        return logContradicts(base) && getServer().getNow(null).getDivision(getGroupId()).getRaftLog()
+                .getLastCommittedIndex() >= base.getIndex();
     }
 
     long currentTerm() throws IOException {

@@ -592,9 +592,15 @@ final class RatisPointStateMachineTest {
             assertTrue(refused.getMessage().contains("being installed"), refused::getMessage);
             assertFalse(machine.publicationPending());
 
+            var below = assertThrows(IOException.class, () -> machine.adoptPublished(base));
+            assertTrue(below.getMessage().contains("below the applied prefix"), below::getMessage);
+            assertFalse(machine.isInstalling(), "a base that would move the store back is not adopted");
+            machine.publishCheckpoint();
+            var own = machine.publishedBase().orElseThrow();
+            assertEquals(5, own.getIndex(), "the attempt's own capture passes");
             java.util.concurrent.CompletableFuture.runAsync(() -> {
                 try {
-                    machine.adoptPublished(base);
+                    machine.adoptPublished(own);
                 } catch (IOException failure) {
                     throw new java.io.UncheckedIOException(failure);
                 }
@@ -602,7 +608,7 @@ final class RatisPointStateMachineTest {
             assertTrue(machine.isInstalling(), "the adoption fenced the machine");
             assertTrue(machine.takeSnapshot() < 0, "nothing is reported or captured during the adoption");
             assertFalse(machine.publicationPending());
-            assertEquals(2, held.checkpoints().current().orElseThrow().index(), "and nothing more was published");
+            assertEquals(5, held.checkpoints().current().orElseThrow().index(), "and nothing more was published");
         }
     }
 

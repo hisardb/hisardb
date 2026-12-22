@@ -178,14 +178,6 @@ final class BaseRebuild {
                 try {
                     base = attempt(voterRoot, raft, group, incarnation, localId, maxEntrySize, peer, identity,
                             need, witnesses, Duration.ofNanos(remaining), settings);
-                } catch (NewerBaseNeeded newer) {
-                    // The offer lies inside the voter's log, whose uncommitted tail holds another term there. Only a
-                    // base beyond that entry can be used; a peer that applied it captures one on request (decision 8).
-                    need = Math.max(need, newer.minimum());
-                    reasons.put(peer.getId().toString(), newer.getMessage());
-                    emit(settings, EVENT + "peer-skipped peer=" + peer.getId() + " need=" + need + " reason="
-                            + newer.getMessage());
-                    continue;
                 } catch (LocalRefusal refused) {
                     emit(settings, EVENT + "refused reason=verify peer=" + peer.getId() + " detail="
                             + refused.getCause().getMessage());
@@ -262,20 +254,6 @@ final class BaseRebuild {
         }
     }
 
-    /** The offer contradicts the voter's uncommitted log tail; a base at or above {@link #minimum()} may not. */
-    private static final class NewerBaseNeeded extends IOException {
-        private final long minimum;
-
-        NewerBaseNeeded(long minimum, String message) {
-            super(message);
-            this.minimum = minimum;
-        }
-
-        long minimum() {
-            return minimum;
-        }
-    }
-
     /** The restart's checks refused an offer for a reason no other offer can change: the start refuses. */
     private static final class LocalRefusal extends IOException {
         LocalRefusal(IOException cause) {
@@ -316,18 +294,13 @@ final class BaseRebuild {
                 throw new StorageErrors.CheckFailed("The offered base " + offered + " lies below the need " + need);
             }
             // The restart's own checks, with the offer as the base: no gap with the retained log, agreement with its
-            // terms, and coverage of every position the voter may have acknowledged or applied.
+            // terms, and coverage of every position the voter may have acknowledged or applied. If the log holds
+            // another term at the offer, the start drops its uncommitted tail (M1-35).
             var all = new ArrayList<>(witnesses);
             all.add(offered);
             try {
                 RatisLogRecovery.verify(raft, group, incarnation, maxEntrySize, all, offered, List.of(offered),
                         offered);
-            } catch (StorageErrors.TermDisagrees disagrees) {
-                if (disagrees.index() == offered.index()) {
-                    throw new NewerBaseNeeded(offered.index() + 1, "The offered base " + offered
-                            + " contradicts the term of the voter's own log entry at its index");
-                }
-                throw new LocalRefusal(disagrees);
             } catch (StorageErrors.CheckFailed refused) {
                 // Every witness lies at or below need and the offer at or above it, so the coverage and gap checks
                 // cannot depend on the offer: the voter's own log or witnesses are inconsistent.

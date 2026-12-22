@@ -62,10 +62,11 @@ final class RatisLogRecovery {
     }
 
     /**
-     * What a restart accepted. {@code replayThroughIndex} is the serving fence. {@code coveredSegments} are retained
-     * segments that lie wholly below an installed base beyond the log, highest first; empty otherwise. {@code matched}
-     * are the distinct witnesses that the retained log holds at their terms, by index: every witness except those the
-     * base covers below the retained log, or up to the base when the base lies beyond it.
+     * What a restart accepted. {@code replayThroughIndex} is the serving fence. {@code coveredSegments} are the
+     * retained segments when an installed base replaces the log, highest first; empty otherwise. It does if it lies
+     * beyond the log, or if the log holds another term at the base, so that its entries from there on are uncommitted.
+     * {@code matched} are the distinct witnesses that the retained log holds at their terms, by index: every witness
+     * except those the base covers below the retained log, or up to the base when the base replaces the log.
      */
     record Accepted(long replayThroughIndex, List<Path> coveredSegments, List<PointRecoveryWitness.Position> matched) {
         Accepted {
@@ -76,8 +77,8 @@ final class RatisLogRecovery {
 
     /**
      * Like the variant above. {@code installed} are the positions of an {@link InstallRecord}: a base at exactly one
-     * of them may lie beyond the end of the retained log, because a follower install published it before Ratis moved
-     * the log. Any other base beyond the retained log is refused.
+     * of them may lie beyond the end of the retained log or contradict its term there, because a follower install
+     * published it before Ratis moved the log. Any other such base is refused.
      */
     static Accepted verify(Path raft, RaftGroup group, com.google.protobuf.ByteString incarnation,
             SizeInBytes maxEntrySize, List<PointRecoveryWitness.Position> witnesses,
@@ -135,7 +136,12 @@ final class RatisLogRecovery {
             }
             lastWitnessIndex = Math.max(lastWitnessIndex, witness.index());
         }
-        var prefix = new Prefix(hardTerm, configuration, voters, incarnation, pendingWitnesses);
+        boolean installedBase = base != null && installed.contains(base);
+        if (installedBase && pendingWitnesses.getOrDefault(base.index(), base.term()) != base.term()) {
+            throw new StorageErrors.CheckFailed("Point recovery witnesses contradict the installed base");
+        }
+        var prefix = new Prefix(hardTerm, configuration, voters, incarnation, pendingWitnesses,
+                installedBase ? base : null);
         long firstStart = 0;
         var segments = new ArrayList<Segment>();
         try (var entries = Files.newDirectoryStream(current)) {
@@ -185,7 +191,17 @@ final class RatisLogRecovery {
         // that does not match an installed snapshot. The entry at the base cannot be compared, so its term is only
         // bounded by the persisted Raft term: the install refuses an offer whose term is above the local term.
         long lastRetained = prefix.nextIndex - 1;
-        boolean baseAhead = base != null && lastRetained < base.index() && installed.contains(base);
+        if (prefix.contradictsInstalled && (lastWitnessIndex > base.index()
+                || prefix.metadataCommitIndex >= base.index()
+                || (configuration.getTerm() != 0 && configuration.getIndex() >= base.index()))) {
+            // Ratis applies an entry, and writes its configuration file from one, only once it is committed. A
+            // committed entry at or after the contradiction means that two histories were committed.
+            throw new StorageErrors.CheckFailed(
+                    "The retained Raft log holds committed entries that contradict the installed base " + base);
+        }
+        // The same holds when the log reaches the base but has another term there (M1-35). The base is committed, so
+        // that entry and every later one never were: the tail of a leader that was cut off. It goes with the rest.
+        boolean baseAhead = installedBase && (lastRetained < base.index() || prefix.contradictsInstalled);
         if (baseAhead && base.term() > hardTerm && !base.equals(rebuilt)) {
             throw new StorageErrors.CheckFailed("The published base term is above the persisted Raft term");
         }
@@ -247,13 +263,13 @@ final class RatisLogRecovery {
     }
 
     /**
-     * Removes the segments that an installed base beyond the retained log covers. Ratis 3.2.1 purges only closed
+     * Removes the segments that an installed base replaces. Ratis 3.2.1 purges only closed
      * segments when it opens a log that ends below the snapshot, so an open segment below the base would stay and the
      * entry after the base could not be appended to it: the follower would never catch up. Every removed entry is
      * below the published base, which verify accepted and restart restored, so this is the purge Ratis applies after
-     * a completed install. Removal runs from the highest segment down and syncs the directory after each one, so a
-     * stop or host crash in between leaves a shorter contiguous prefix below the base, which a later restart accepts
-     * and removes again.
+     * a completed install, or belongs to an uncommitted tail that contradicts the base. Removal runs from the highest
+     * segment down and syncs the directory after each one, so a stop or host crash in between leaves a shorter
+     * contiguous prefix, which a later restart accepts and removes again.
      */
     static void retire(Accepted accepted) throws IOException {
         for (Path segment : accepted.coveredSegments()) {
@@ -506,6 +522,10 @@ final class RatisLogRecovery {
         private final Set<RaftPeerProto> voters;
         private final com.google.protobuf.ByteString incarnation;
         private final Map<Long, Long> pendingWitnesses;
+        /** The published base if an install or a rebuild recorded it, or null. */
+        private final PointRecoveryWitness.Position installed;
+        /** Whether the log holds an entry of another term at {@link #installed}. */
+        private boolean contradictsInstalled;
         private long nextIndex;
         private long lastTerm;
         private long metadataCommitIndex = -1;
@@ -514,7 +534,9 @@ final class RatisLogRecovery {
         private boolean sawOpenSegment;
 
         private Prefix(long hardTerm, LogEntryProto configurationFile, Set<RaftPeerProto> voters,
-                com.google.protobuf.ByteString incarnation, Map<Long, Long> pendingWitnesses) {
+                com.google.protobuf.ByteString incarnation, Map<Long, Long> pendingWitnesses,
+                PointRecoveryWitness.Position installed) {
+            this.installed = installed;
             this.hardTerm = hardTerm;
             this.configurationFile = configurationFile;
             this.voters = voters;
@@ -551,8 +573,11 @@ final class RatisLogRecovery {
                     throw new StorageErrors.CheckFailed("Invalid Raft prefix at index " + nextIndex);
                 }
                 Long witnessedTerm = pendingWitnesses.remove(nextIndex);
-                if (witnessedTerm != null && witnessedTerm != entry.getTerm()) {
-                    throw new StorageErrors.TermDisagrees(nextIndex);
+                if (installed != null && nextIndex == installed.index() && entry.getTerm() != installed.term()) {
+                    contradictsInstalled = true;
+                } else if (witnessedTerm != null && witnessedTerm != entry.getTerm()) {
+                    throw new StorageErrors.CheckFailed(
+                            "Retained Raft term disagrees with durably applied point position " + nextIndex);
                 }
                 switch (entry.getLogEntryBodyCase()) {
                     case CONFIGURATIONENTRY -> {

@@ -657,6 +657,153 @@ class PointFollowerInstallIT {
         }, PointFollowerInstallIT::installing, publisherHook);
     }
 
+    /**
+     * M1-35: a leader that was cut off returns with uncommitted entries that end above everything the group has, and
+     * the group purged what it needs. It installs the group's base, drops those entries at a restart and then counts
+     * toward a commit, with no help from the third voter or from later writes.
+     */
+    @Test
+    @Timeout(300)
+    void aFormerLeaderWhoseTailEndsAboveTheGroupsLogInstallsAndCommitsWithoutTheThirdVoter() throws Exception {
+        try (var cluster = start()) {
+            var tail = strandedTail(cluster, false);
+            var node = cluster.nodes().get(tail.leader());
+            long base = node.publishedBase().orElseThrow().getIndex();
+            assertTrue(tail.end() > node.logProgress().flushed(), "the tail ends above the group's log");
+            cluster.nodes().get(3 - tail.old() - tail.leader()).close();
+            isolated.set(-1);
+            var follower = cluster.nodes().get(tail.old());
+            await(() -> follower.health().stopped(), "the former leader stops after the publication");
+            assertEquals(RatisPointStateMachine.INSTALL_DROPS_LOG_TAIL, follower.health().reason());
+            follower.close();
+            try (var again = restart(cluster, tail.old())) {
+                assertEquals(base, again.restoredFrom().orElseThrow().getIndex());
+                // Without a majority the group's leader stepped down. Only it can win now, and only with this vote.
+                await(() -> {
+                    try {
+                        write(cluster, tail.leader(), 5_000, 1);
+                        return true;
+                    } catch (io.grpc.StatusRuntimeException noLeaderYet) {
+                        return false;
+                    }
+                }, "a write commits with two voters");
+                long committed = node.logProgress().committed();
+                await(() -> again.logProgress().applied() >= committed, "the restarted voter follows");
+                assertTrue(again.health().serving(), () -> again.health().toString());
+            }
+        }
+    }
+
+    /**
+     * M1-35: the tail ends exactly at the installed base, and the voter stops between the publication and the answer.
+     * The restart drops the tail. The restart's own rules are checked on the same files: only the install record
+     * explains the contradiction, and a committed entry in the tail refuses it.
+     */
+    @Test
+    @Timeout(300)
+    void aRestartDropsATailThatContradictsTheInstalledBaseAtItsEnd() throws Exception {
+        try (var cluster = start()) {
+            var tail = strandedTail(cluster, true);
+            var node = cluster.nodes().get(tail.leader());
+            var published = node.publishedBase().orElseThrow();
+            assertEquals(tail.end(), published.getIndex(), "the base lies at the end of the tail");
+            var follower = cluster.nodes().get(tail.old());
+            var reached = new java.util.concurrent.CountDownLatch(1);
+            follower.onInstallStep(step -> {
+                if (step == FollowerInstall.Step.PUBLISHED) {
+                    reached.countDown();
+                    Thread.sleep(100_000);
+                }
+            });
+            isolated.set(-1);
+            assertTrue(reached.await(60, TimeUnit.SECONDS), "the base is published");
+            follower.close();
+
+            var root = cluster.voterRoot(tail.old());
+            var base = new PointRecoveryWitness.Position(published.getTerm(), published.getIndex());
+            var witnesses = new java.util.ArrayList<>(PointRecoveryWitness.load(root, cluster.incarnation()));
+            witnesses.add(base);
+            var size = SizeInBytes.valueOf("4MB");
+            var raft = root.resolve("raft");
+            assertEquals(java.util.List.of(base), InstallRecord.read(root));
+            assertFalse(RatisLogRecovery.verify(raft, cluster.group(), cluster.incarnation(), size, witnesses, base,
+                    java.util.List.of(base)).coveredSegments().isEmpty(), "every segment goes");
+            var unexplained = org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
+                    () -> RatisLogRecovery.verify(raft, cluster.group(), cluster.incarnation(), size, witnesses, base,
+                            java.util.List.of()));
+            assertTrue(unexplained.getMessage().contains("disagrees with durably applied"), unexplained.getMessage());
+            // A base inside the tail replaces it as well, unless an entry of the tail was applied.
+            var inside = new PointRecoveryWitness.Position(base.term(), base.index() - 5);
+            var older = new java.util.ArrayList<>(PointRecoveryWitness.load(root, cluster.incarnation()));
+            older.removeIf(position -> position.index() > inside.index());
+            older.add(inside);
+            assertFalse(RatisLogRecovery.verify(raft, cluster.group(), cluster.incarnation(), size, older, inside,
+                    java.util.List.of(inside)).coveredSegments().isEmpty());
+            older.add(new PointRecoveryWitness.Position(tail.term(), tail.end()));
+            var committed = org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
+                    () -> RatisLogRecovery.verify(raft, cluster.group(), cluster.incarnation(), size, older, inside,
+                            java.util.List.of(inside)));
+            assertTrue(committed.getMessage().contains("committed entries that contradict"), committed.getMessage());
+
+            try (var again = restart(cluster, tail.old())) {
+                assertEquals(base.index(), again.restoredFrom().orElseThrow().getIndex());
+                write(cluster, tail.leader(), 5_000, 5);
+                long target = node.logProgress().committed();
+                await(() -> again.logProgress().applied() >= target, "the restarted voter follows");
+            }
+        }
+    }
+
+    private record Tail(int old, int leader, long term, long end) {}
+
+    /**
+     * Cuts the leader off with 80 entries that never commit. The others go on, publish a base and purge past the last
+     * common entry. Their base lies below the end of the tail, or exactly at it with {@code toTheEnd}.
+     */
+    private Tail strandedTail(PointFaultCluster cluster, boolean toTheEnd) throws Exception {
+        int old = cluster.awaitLeader();
+        write(cluster, old, 1, 5);
+        var stranded = cluster.nodes().get(old);
+        long agreed = stranded.logProgress().committed();
+        for (var node : cluster.nodes()) {
+            awaitApplied(node, agreed);
+        }
+        isolated.set(old);
+        try (var rpc = cluster.rpc(old); var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 80; i++) {
+                int suffix = 1_000 + i;
+                pool.submit(() -> rpc.stub().withDeadlineAfter(2, TimeUnit.SECONDS).put(cluster.put(
+                        ByteString.copyFromUtf8("tail"), ByteString.copyFromUtf8("v"), suffix)));
+            }
+        }
+        int leader = cluster.awaitLeaderExcluding(old);
+        var node = cluster.nodes().get(leader);
+        write(cluster, leader, 100, 12, 3_500);
+        long end = lastLogIndex(stranded);
+        assertTrue(end >= agreed + 60, "the cut-off leader appends its tail: " + stranded.raftStateSummary());
+        // An entry of the group may be metadata or a marker, so the last ones are written one by one.
+        for (int n = 3_000; toTheEnd && node.logProgress().applied() < end; n++) {
+            write(cluster, leader, n, 1, 10);
+            Thread.sleep(30);
+        }
+        node.takeCheckpoint(30).orElseThrow();
+        await(() -> lowestSegmentStart(cluster.voterRoot(leader)) > agreed + 1, "the group purges the common entries");
+        long term = stranded.logProgress().flushed() == end ? termOfLast(stranded) : -1;
+        return new Tail(old, leader, term, end);
+    }
+
+    private static long termOfLast(RatisPointNode node) throws java.io.IOException {
+        var last = java.util.regex.Pattern.compile("last=\\(t:(\\d+)").matcher(node.raftStateSummary());
+        assertTrue(last.find());
+        return Long.parseLong(last.group(1));
+    }
+
+    private RatisPointNode restart(PointFaultCluster cluster, int slot) throws java.io.IOException {
+        return RatisPointNode.recover(cluster.voterRoot(slot), cluster.peerId(slot), cluster.group(),
+                cluster.incarnation(), (term, index, command) -> {}, (from, to) -> true,
+                PointFollowerInstallIT::installing);
+    }
+
     private static void installing(RaftProperties properties) {
         properties.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, true);
         // Several voters share this JVM: a fail stop fences instead of ending the test run.

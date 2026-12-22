@@ -128,29 +128,6 @@ final class StorageErrors {
         }
     }
 
-    /**
-     * The retained Raft log holds a durably applied position with another term than the log entry at its index. A
-     * check failure like {@link CheckFailed}; a base rebuild (ADR 0011) reads {@link #index()} to tell an offered base
-     * that its own uncommitted log tail contradicts from a local inconsistency.
-     */
-    static final class TermDisagrees extends IOException implements Classified {
-        private final long index;
-
-        TermDisagrees(long index) {
-            super("Retained Raft term disagrees with durably applied point position " + index);
-            this.index = index;
-        }
-
-        long index() {
-            return index;
-        }
-
-        @Override
-        public Kind kind() {
-            return Kind.VALIDATION;
-        }
-    }
-
     /** Whether a {@link Damaged} failure is anywhere in the cause chain or among the suppressed failures. */
     static boolean isDamaged(Throwable failure) {
         var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());

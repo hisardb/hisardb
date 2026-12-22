@@ -45,8 +45,6 @@ class FollowerInstallTest {
         publisher = LocalCheckpoints.createPublisher(temp.resolve("checkpoints"), group, INCARNATION, cut -> {});
         install = new FollowerInstall(machine, publisher, group, INCARNATION, RaftPeerId.valueOf("point-1"), temp,
                 (term, index, command) -> {}, Duration.ofSeconds(2));
-        // No Ratis division here: the follower's log is empty.
-        install.useLogEnd(() -> -1);
     }
 
     @AfterEach
@@ -102,23 +100,8 @@ class FollowerInstallTest {
             own.applyTransaction(transaction(own, 1, 1,
                     PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
             own.notifyTermIndexUpdated(1, 2);
-            // An unapplied entry at the end of the log: the own prefix does not reach it, so no answer from it.
-            var logEnd = new java.util.concurrent.atomic.AtomicLong(3);
-            attempt.useLogEnd(logEnd::get);
-            var pending = attempt.notified(role("point-9"), TermIndex.valueOf(1, 3));
-            long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
-            while (attempt.lastFailure() == null && System.nanoTime() < until) {
-                Thread.sleep(20);
-            }
-            assertTrue(attempt.lastFailure().getMessage().contains("not a peer of the group"),
-                    "it went on to fetch, from a leader outside the group: " + attempt.lastFailure());
-            assertFalse(pending.isDone());
-            assertTrue(ownPublisher.current().isEmpty(), "and published nothing");
-
-            // Once the log ends at the applied prefix the attempt answers with a checkpoint of it. The leader is
-            // outside the group, so any fetch would fail: the answer must come from the own prefix.
-            logEnd.set(2);
-            var answer = pending
+            // The leader is outside the group, so any fetch would fail: the answer must come from the own prefix.
+            var answer = attempt.notified(role("point-9"), TermIndex.valueOf(1, 3))
                     .get(10, java.util.concurrent.TimeUnit.SECONDS);
             assertEquals(TermIndex.valueOf(1, 2), answer);
             assertEquals(2, ownPublisher.current().orElseThrow().index(), "the answer is a published base");
@@ -256,7 +239,6 @@ class FollowerInstallTest {
             attempt = new FollowerInstall(machine, publisher, group, INCARNATION, RaftPeerId.valueOf("point-1"), root,
                     (term, index, command) -> {}, Duration.ofSeconds(2), reloadDeadline);
             machine.useInstall(attempt);
-            attempt.useLogEnd(() -> 2);
             machine.notifyTermIndexUpdated(1, 0);
             machine.applyTransaction(transaction(machine, 1, 1,
                     PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();

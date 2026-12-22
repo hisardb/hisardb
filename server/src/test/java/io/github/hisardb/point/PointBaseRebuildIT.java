@@ -325,12 +325,12 @@ class PointBaseRebuildIT {
     /**
      * Implementation review finding 2. The voter is a leader cut off from the group and appends entries that never
      * commit. The others elect a leader of a newer term and commit other entries at those indices, and their bases lie
-     * inside the voter's conflicting tail. Such an offer contradicts the voter's log; the rebuild raises its minimum
-     * past it, a peer captures a base beyond the tail on request, and the voter takes it and catches up.
+     * inside the voter's conflicting tail. The voter takes such an offer, drops its tail and catches up, although the
+     * group's log still ends inside the tail (M1-35).
      */
     @Test
     @Timeout(400)
-    void anOfferInsideAnUncommittedConflictingTailRaisesTheMinimum() throws Exception {
+    void anOfferInsideAnUncommittedConflictingTailReplacesTheTail() throws Exception {
         int victim;
         int other;
         try (var cluster = start()) {
@@ -367,26 +367,25 @@ class PointBaseRebuildIT {
                 assertTrue(base > applied && base <= tailEnd, "the peer base " + base + " lies inside the tail ("
                         + applied + ", " + tailEnd + "]");
             }
-            try (var rpc = new PointFaultCluster.Rpc(live.get(now), PointFaultCluster.CLOCK)) {
-                for (int i = 100; i < 130; i++) {
-                    put(rpc, cluster.incarnation(), i);
-                }
-            }
-            long committed = live.get(now).logProgress().committed();
-            assertTrue(committed > tailEnd, "the group commits past the tail");
-            for (var node : live) {
-                awaitApplied(node, committed);
-            }
             damage(root, Damage.POINTER);
             isolated.set(-1);
             var events = new CopyOnWriteArrayList<String>();
             try (var rebuilt = recover(cluster, victim, events::add, step -> {}, properties -> {})) {
-                assertTrue(events.stream().anyMatch(line -> line.contains("peer-skipped")
-                        && line.contains("contradicts the term")), events.toString());
+                assertTrue(events.stream().noneMatch(line -> line.contains("peer-skipped")), events.toString());
                 long base = rebuilt.restoredFrom().orElseThrow().getIndex();
-                assertTrue(base > tailEnd, "the rebuilt base " + base + " lies beyond the conflicting tail " + tailEnd);
+                assertTrue(base > applied && base <= tailEnd, "the rebuilt base " + base + " lies inside the tail");
                 assertTrue(segmentStarts(root).allMatch(start -> start > base), "the conflicting tail is retired");
+                try (var rpc = new PointFaultCluster.Rpc(live.get(now), PointFaultCluster.CLOCK)) {
+                    for (int i = 100; i < 130; i++) {
+                        put(rpc, cluster.incarnation(), i);
+                    }
+                }
+                long committed = live.get(now).logProgress().committed();
+                assertTrue(committed > tailEnd, "the group commits past the tail");
                 awaitApplied(rebuilt, committed);
+                for (var node : live) {
+                    awaitApplied(node, committed);
+                }
             }
         }
         // The voter dropped its uncommitted tail and holds the committed history.
