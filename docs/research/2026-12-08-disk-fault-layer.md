@@ -48,6 +48,25 @@ Result of [run 48097692905](https://github.com/hisardb/hisardb/actions/runs/4809
 * What survives a dm-flakey cut is a legal outcome of a power loss, not the worst one: writeback may already have written some unsynced data. The worst case for data is forced by cutting soon after the operation (within `dirty_expire_centisecs`) and, for metadata, by mounting with a long journal `commit` interval. Exhaustive enumeration would need dm-log-writes.
 * The tests need root and Linux. They run in a separate workflow, as `ci.yml` asks of long failure-injection suites, and fail there rather than skip when the layer is missing. They cannot run on the macOS reference host, so their evidence is Linux CI only.
 
+## Mounting ext4 without a journal before e2fsck
+
+On December 22, 2026 `PointRaftLogTruncationDiskFaultIT` failed once in its case without a journal ([51018428276](https://github.com/hisardb/hisardb/actions/runs/51018428276), a commit that changed only the Ratis log worker). After the power cut the voter's log held every flushed entry. After `e2fsck` only one of its segments was left: nine files, `raft-meta` included, had "deleted/unused" inodes. The lost inodes were 17 and above, which is the second block of the inode table.
+
+The cause is outside HisarDB. An `fsync` without a journal writes the inode and the directory, but not the group descriptor, which keeps counting the new inodes as never used. After the next mount the kernel initializes inode tables in the background, starting at a random time within about five seconds, and zeroes what the descriptor calls unused. The test mounted the filesystem to read the log before it ran `e2fsck`.
+
+[`unchecked_mount.sh`](../../scripts/research/disk_faults/unchecked_mount.sh) shows this without HisarDB: 40 synced files, a power cut, a mount of eight seconds, then `e2fsck`. Run it with `gh workflow run research-probe.yml --ref <branch> -f probe=UncheckedMountProbe -f samples=3`. In [51022684248](https://github.com/hisardb/hisardb/actions/runs/51022684248) (Linux 7.0, e2fsck 1.47.0):
+
+| Mount after the cut | Files left of 40, each of three rounds |
+|---|---|
+| default options | 5, 5, 5 |
+| `init_itable=0` | 5, 5, 5 |
+| `noinit_itable` | 40, 40, 40 |
+| none: `e2fsck` first | 40, 40, 40 |
+
+The five files that stay have the inodes 12 to 16, in the table's first block, which the kernel does not zero. Two earlier versions of the probe lost nothing: one unmounted after two seconds, the other read the files for the first time after the cut, and the new access times made the unmount write the cached inodes over the zeros.
+
+**Consequence.** After a power loss, run `e2fsck` on such a filesystem before it is mounted. A mount first can destroy synced files, the persisted term and vote among them. The test device now mounts it with `noinit_itable`. Filesystems with a journal were not affected in any run; the probe does not cover them.
+
 ## Limits
 
 * One run, one kernel (the AWS variant). The Azure kernel and later images are unchecked until the suite runs on them.

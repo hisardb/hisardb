@@ -318,7 +318,14 @@ final class DiskFaultDevice implements AutoCloseable {
     }
 
     private void mount() throws IOException, InterruptedException {
-        sudo("mount", path(), mountPoint.toString());
+        if (filesystem.equals("ext4-nojournal")) {
+            // The tests read this filesystem between a cut and e2fsck. Mounted unchecked, the kernel's lazy inode table
+            // initialization may then zero the inodes of synced files, because the group descriptor, which nothing
+            // syncs without a journal, still counts them as unused (scripts/research/disk_faults/unchecked_mount.sh).
+            sudo("mount", "-o", "noinit_itable", path(), mountPoint.toString());
+        } else {
+            sudo("mount", path(), mountPoint.toString());
+        }
         mounted = true;
         // The voter directory must look like any other: no lost+found next to the Raft storage.
         Path lostAndFound = mountPoint.resolve("lost+found");
