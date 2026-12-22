@@ -530,7 +530,11 @@ final class RatisPointNode implements AutoCloseable {
      * debt mark. A one-shot request is deposited only while the backoff is ready (ADR 0009 decision A5, revised).
      */
     boolean requestCheckpointQuietly() {
-        if (stateMachine.requestCheckpoint()) {
+        return requestCheckpointQuietly(false);
+    }
+
+    private boolean requestCheckpointQuietly(boolean replacing) {
+        if (stateMachine.requestCheckpoint(replacing)) {
             sendSnapshotRequest();
             return true;
         }
@@ -580,16 +584,16 @@ final class RatisPointNode implements AutoCloseable {
         long until = nextRoundUntil;
         nextRoundUntil = 0;
         Thread.ofPlatform().daemon().name("hisardb-value-compaction").start(() -> {
-            boolean compacted = false;
+            var outcome = ValueCompactor.Outcome.BUSY;
             try {
-                compacted = stateMachine.compactDeletedValues(space::roomAboveReserve);
+                outcome = stateMachine.compactDeletedValues(space::roomAboveReserve);
             } finally {
+                boolean compacted = outcome == ValueCompactor.Outcome.COMPACTED;
                 if (compacted) {
                     imagesAtRoundEnd = stateMachine.imagesPublished();
                     nextRoundUntil = System.nanoTime() + NEXT_ROUND_NANOS;
-                } else if (stateMachine.lastCompaction()
-                        .filter(last -> last.outcome() == ValueCompactor.Outcome.BUSY).isPresent()) {
-                    // RocksDB compacts by itself, perhaps only the tables that the new image flushed.
+                } else if (outcome == ValueCompactor.Outcome.BUSY) {
+                    // A capture came first, or RocksDB compacts by itself, perhaps only what the new image flushed.
                     nextRoundUntil = until;
                 }
                 compacting.set(false);
@@ -823,7 +827,7 @@ final class RatisPointNode implements AutoCloseable {
                 } else if (!startCompactionStep(space) && nextRound
                         && stateMachine.imagesPublished() - imagesAtRoundEnd < 2
                         && stateMachine.imageHoldsReplacedTables() && !stateMachine.recaptureSuperseded()) {
-                    requestCheckpointQuietly();
+                    requestCheckpointQuietly(true);
                 }
             }
             if (stateMachine.reportLagging()) {

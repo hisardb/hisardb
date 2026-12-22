@@ -334,7 +334,15 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * the request would stay behind and start a needless capture after the next applied entry.
      */
     boolean requestCheckpoint() {
+        return requestCheckpoint(false);
+    }
+
+    /** As above. With {@code replacing}, a pending publication is waited for first: it may already replace the image. */
+    boolean requestCheckpoint(boolean replacing) {
         synchronized (snapshotLock) {
+            if (replacing && pending != null) {
+                return false;
+            }
             var backoff = checkpointBackoff;
             if (checkpoints == null || (backoff != null && !backoff.ready())) {
                 return false;
@@ -661,26 +669,27 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * Runs compaction steps on the calling thread and without a lock, each only if it fits into {@code room} as read
      * right before it. The published image holds the tables that a step replaced, so each step leaves less room for the
      * next, and further steps leave half of the first room to everything else. A close or a reload cancels a step.
-     * Returns whether a step ran to its end, so that the image should be replaced. It never throws.
+     * Returns {@code COMPACTED} if a step ran to its end, so that the image should be replaced, {@code BUSY} if none
+     * could run now, and otherwise what the look for a step came to. It never throws.
      */
-    boolean compactDeletedValues(java.util.function.LongSupplier room) {
+    ValueCompactor.Outcome compactDeletedValues(java.util.function.LongSupplier room) {
         long first = room.getAsLong();
-        if (!compactUnobstructed(first, false)) {
-            return false;
+        var outcome = compactUnobstructed(first, false);
+        if (outcome == ValueCompactor.Outcome.COMPACTED) {
+            while (compactUnobstructed(room.getAsLong() - first / 2, true) == ValueCompactor.Outcome.COMPACTED) {
+                // The step was counted.
+            }
         }
-        while (compactUnobstructed(room.getAsLong() - first / 2, true)) {
-            // The step was counted.
-        }
-        return true;
+        return outcome;
     }
 
     /** Guarded by the snapshot lock, so that an install either keeps a step off or waits for its end. */
     private boolean compactionStepRuns;
 
-    private boolean compactUnobstructed(long room, boolean further) {
+    private ValueCompactor.Outcome compactUnobstructed(long room, boolean further) {
         synchronized (snapshotLock) {
             if (!compactionUnobstructed()) {
-                return false;
+                return ValueCompactor.Outcome.BUSY;
             }
             compactionStepRuns = true;
         }
@@ -695,10 +704,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
-     * Runs one step and returns whether it ran to its end. After a step of the same round, finding none is no news: the
-     * next round has the room that the new image gives back.
+     * Runs one step. After a step of the same round, finding none is no news: the next round has the room that the new
+     * image gives back. A failure counts as {@code BUSY}: it either passes or stops the voter.
      */
-    private boolean compactOnce(long room, boolean further) {
+    private ValueCompactor.Outcome compactOnce(long room, boolean further) {
         ValueCompactor.Result result;
         try {
             result = store.compactStep(room);
@@ -713,11 +722,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 LOG.log(System.Logger.Level.WARNING, "Compacting deleted values failed", stepFailure);
                 failStopLater(COMPACTION_FAILED, stepFailure);
             }
-            return false;
+            return ValueCompactor.Outcome.BUSY;
         }
         if (further && (result.outcome() == ValueCompactor.Outcome.NO_ROOM
                 || result.outcome() == ValueCompactor.Outcome.NOTHING_LEFT)) {
-            return false;
+            return result.outcome();
         }
         var before = lastCompaction;
         lastCompaction = result;
@@ -750,7 +759,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 // RocksDB compacts by itself; the next request looks again.
             }
         }
-        return result.outcome() == ValueCompactor.Outcome.COMPACTED;
+        return result.outcome();
     }
 
     /** Asks a running compaction step to stop. Called from the space sampler below the reserve. */

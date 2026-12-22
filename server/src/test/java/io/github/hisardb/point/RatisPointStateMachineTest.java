@@ -847,11 +847,12 @@ final class RatisPointStateMachineTest {
             assertFalse(attempt.isDone(), "the attempt waits for the step");
             release.countDown();
             attempt.get(30, java.util.concurrent.TimeUnit.SECONDS);
-            assertTrue(step.get(30, java.util.concurrent.TimeUnit.SECONDS), "the step ran to its end");
+            assertEquals(ValueCompactor.Outcome.COMPACTED, step.get(30, java.util.concurrent.TimeUnit.SECONDS));
             assertEquals(1, machine.compactions());
             assertEquals(0, machine.canceledCompactions());
             assertFalse(machine.compactionAllowed());
-            assertFalse(machine.compactDeletedValues(() -> Long.MAX_VALUE), "no step during the attempt");
+            assertEquals(ValueCompactor.Outcome.BUSY, machine.compactDeletedValues(() -> Long.MAX_VALUE),
+                    "no step during the attempt");
             assertEquals(1, machine.compactions());
         }
     }

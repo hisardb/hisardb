@@ -19,6 +19,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -482,28 +483,38 @@ class ValueCompactorTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void aStepCanceledWhileItWritesLeavesNothingBehind(boolean close) throws Exception {
-        // A pass writes more than 700 KiB, so it takes seconds, and one table takes about one.
-        try (var store = deletedStore().slowed(256 * KIB)) {
+        // Deletes in one level 0 table above 896 KiB of values on the last level, whatever the timing: the one step
+        // rewrites the values into several tables, which takes seconds.
+        try (var store = deletesAboveTheLastLevel().slowed(128 * KIB)) {
             store.settle();
             store.automatic(false);
             long before = PointStoreInspection.tableBytes(directory);
-            var step = new FutureTask<>(() -> store.compactor.step(Long.MAX_VALUE, planned -> {}));
+            var planned = new AtomicReference<ValueCompactor.Step>();
+            var step = new FutureTask<>(() -> store.compactor.step(Long.MAX_VALUE, planned::set));
+            long started = System.nanoTime();
             Thread.ofPlatform().daemon().start(step);
-            while (PointStoreInspection.tableBytes(directory) < before + TABLE + 64 * KIB) {
-                assertTrue(!step.isDone(), "the step still writes");
+            long grown = 0;
+            while (grown < 64 * KIB) {
+                assertTrue(!step.isDone(), () -> "the step ended before it wrote a table: " + planned.get());
                 TimeUnit.MILLISECONDS.sleep(1);
+                grown = PointStoreInspection.tableBytes(directory) - before;
             }
+            long written = grown;
+            long canceledAfter = System.nanoTime() - started;
             if (close) {
                 store.compactor.close();
             } else {
                 store.compactor.cancel();
             }
-            assertEquals(Outcome.CANCELED, step.get(30, TimeUnit.SECONDS).outcome());
+            var result = step.get(30, TimeUnit.SECONDS);
+            assertEquals(Outcome.CANCELED, result.outcome(), () -> result + " of " + planned.get() + ", canceled after "
+                    + canceledAfter / 1_000_000 + " ms with " + written + " bytes written, ended after "
+                    + (System.nanoTime() - started) / 1_000_000 + " ms");
             assertEquals(before, PointStoreInspection.tableBytes(directory), "the finished tables are gone");
             store.verify();
             if (!close) {
                 store.clock.addAndGet(TimeUnit.SECONDS.toNanos(30));
-                assertEquals(Outcome.COMPACTED, store.compactor.step(Long.MAX_VALUE, planned -> {}).outcome());
+                assertEquals(Outcome.COMPACTED, store.compactor.step(Long.MAX_VALUE, again -> {}).outcome());
                 store.verify();
             }
         }
@@ -627,6 +638,26 @@ class ValueCompactorTest {
         }
         store.image();
         store.settle();
+        return store;
+    }
+
+    /** 14 values in tables of the last level and Deletes of some of them in one table of level 0. */
+    private Store deletesAboveTheLastLevel() throws Exception {
+        var store = new Store(directory, 1);
+        store.automatic(false);
+        for (int key = 0; key < 14; key++) {
+            store.put(key, 64 * KIB);
+        }
+        store.flush();
+        store.db.compactRange(store.families.get(1));
+        for (int key = 0; key < 14; key += 5) {
+            store.delete(key);
+        }
+        store.flush();
+        var levels = store.db.getLiveFilesMetaData().stream()
+                .filter(file -> new String(file.columnFamilyName(), StandardCharsets.US_ASCII).equals("values"))
+                .map(file -> file.level()).distinct().sorted().toList();
+        assertEquals(List.of(0, 6), levels);
         return store;
     }
 
