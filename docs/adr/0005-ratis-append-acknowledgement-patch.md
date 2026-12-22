@@ -120,6 +120,14 @@ The patch adds one check where M1-25 already checks the term and the previous en
 
 Evidence: `RatisAppendAcknowledgementTest.aQueuedAppendNeverReplacesEntriesCommittedSinceItsCheck` moves the commit index past a queued conflicting entry, with a leader that contradicts itself in place of an install. The class without this amendment truncates the committed entries; with it the write fails and later appends go on. Upstream releases were not checked for it.
 
+### Amendment: the answer during an install (M1-41; proposed December 23, 2026, not yet approved)
+
+While a follower installs a base, `RaftServerImpl` refuses every append and names the end of its own log as the next index. For an old leader with an uncommitted tail that index can lie past the end of the new leader's log. The leader then neither notifies the follower again nor sends it entries, and a follower that restarts during the install stays behind until the leader's log grows past that index. One of the ten closing runs ended this way.
+
+The patch changes that one answer: the next index is at most the entry before the leader's first one, as the notification of the running install named it, and at least 0. The leader then keeps notifying until the install ends. Nothing else about the refusal changes, and no answer acknowledges or commits more than before.
+
+Evidence: `PointInstallTailIT` and `RatisAppendAcknowledgementTest.aFollowerThatInstallsABaseNeverNamesAnEntryTheLeaderHasNot` fail without the change and pass with it. The alternatives, a limit on the leader's side in a seventh class among them, are in the [research note](../research/2026-12-23-install-answer-past-the-leaders-log.md). 3.3.1 and the main branch have the same fault.
+
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).

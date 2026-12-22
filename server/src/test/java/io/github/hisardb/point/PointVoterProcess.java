@@ -531,6 +531,22 @@ final class PointVoterProcess implements AutoCloseable {
         awaitExit("forced kill");
     }
 
+    /** Stops the process without ending it, so that it answers nothing, until {@link #resume}. */
+    void pause() throws IOException, InterruptedException {
+        signal("-STOP");
+    }
+
+    void resume() throws IOException, InterruptedException {
+        signal("-CONT");
+    }
+
+    private void signal(String signal) throws IOException, InterruptedException {
+        int status = new ProcessBuilder("kill", signal, Long.toString(process.pid())).inheritIO().start().waitFor();
+        if (status != 0) {
+            throw new IOException("kill " + signal + " failed with status " + status);
+        }
+    }
+
     void stopGracefully() throws IOException, InterruptedException {
         Files.writeString(control.resolve("stop"), "");
         awaitExit("orderly stop");

@@ -20,12 +20,15 @@ import org.apache.ratis.grpc.GrpcConfigKeys;
 import org.apache.ratis.proto.RaftProtos.AppendEntriesReplyProto;
 import org.apache.ratis.proto.RaftProtos.AppendEntriesReplyProto.AppendResult;
 import org.apache.ratis.proto.RaftProtos.AppendEntriesRequestProto;
+import org.apache.ratis.proto.RaftProtos.InstallSnapshotRequestProto;
+import org.apache.ratis.proto.RaftProtos.InstallSnapshotResult;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.proto.RaftProtos.RaftConfigurationProto;
 import org.apache.ratis.proto.RaftProtos.RaftGroupIdProto;
 import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
 import org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto;
 import org.apache.ratis.proto.RaftProtos.RequestVoteRequestProto;
+import org.apache.ratis.proto.RaftProtos.RoleInfoProto;
 import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
 import org.apache.ratis.proto.RaftProtos.TermIndexProto;
 import org.apache.ratis.protocol.ClientId;
@@ -266,6 +269,64 @@ class RatisAppendAcknowledgementTest {
         assertEquals(6, committed, "the follower commits the entries after the snapshot");
         assertEquals(List.of("t1/5", "t1/6"), durableLog(properties, follower, group, new SnapshotStateMachine(snapshot),
                 5), "the log on disk after a restart");
+    }
+
+    /**
+     * While a follower installs a base, it answers each append with a next index below the leader's first entry (M1-41).
+     * The leader notifies only a follower whose next entry it no longer has. Unpatched, the answer names the end of the
+     * follower's own log, here a tail that reaches past the leader's: the leader then sends neither entries nor
+     * notifications, and a follower that restarts during the install stays behind.
+     */
+    @Test
+    @Timeout(60)
+    void aFollowerThatInstallsABaseNeverNamesAnEntryTheLeaderHasNot(@TempDir Path directory) throws Exception {
+        RaftPeer follower = peer("follower");
+        RaftPeer old = peer("old");
+        RaftPeer next = peer("next");
+        RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), follower, old, next);
+        RaftProperties properties = properties(directory, follower);
+        RaftServerConfigKeys.Log.Appender.setInstallSnapshotEnabled(properties, false);
+        try (RaftServer server = start(properties, follower, group, new InstallingStateMachine(),
+                RaftStorage.StartupOption.FORMAT)) {
+            var tail = appendWhenReady(server, request(group, old, follower, 1, 1, null, 0, 9, 1))
+                    .get(20, TimeUnit.SECONDS);
+            assertEquals(9, tail.getMatchIndex());
+
+            // The next leader's log starts at 4 and ends at 6.
+            var notification = server.installSnapshot(notification(group, next, follower, 2, termIndex(1, 4)));
+            assertEquals(InstallSnapshotResult.IN_PROGRESS, notification.getResult());
+            var heartbeat = server.appendEntriesAsync(request(group, next, follower, 3, 2, null, 1, 0, 6))
+                    .get(20, TimeUnit.SECONDS);
+            assertEquals(AppendResult.INCONSISTENCY, heartbeat.getResult());
+            assertEquals(3, heartbeat.getNextIndex(), "an entry that the leader no longer has");
+            var entries = server.appendEntriesAsync(request(group, next, follower, 4, 2, termIndex(1, 4), 5, 6, 6))
+                    .get(20, TimeUnit.SECONDS);
+            assertEquals(AppendResult.INCONSISTENCY, entries.getResult());
+            assertEquals(3, entries.getNextIndex(), "an entry that the leader no longer has");
+        }
+    }
+
+    /** The same for a leader that still has its whole log: the answer stays a valid index and refuses the append. */
+    @Test
+    @Timeout(60)
+    void aFollowerThatInstallsABaseStillRefusesAppendsOfALeaderWithItsWholeLog(@TempDir Path directory)
+            throws Exception {
+        RaftPeer follower = peer("follower");
+        RaftPeer leader = peer("leader");
+        RaftPeer other = peer("other");
+        RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), follower, leader, other);
+        RaftProperties properties = properties(directory, follower);
+        RaftServerConfigKeys.Log.Appender.setInstallSnapshotEnabled(properties, false);
+        try (RaftServer server = start(properties, follower, group, new InstallingStateMachine(),
+                RaftStorage.StartupOption.FORMAT)) {
+            appendWhenReady(server, request(group, leader, follower, 1, 1, null, 0, 2, -1)).get(20, TimeUnit.SECONDS);
+            var notification = server.installSnapshot(notification(group, leader, follower, 1, termIndex(1, 0)));
+            assertEquals(InstallSnapshotResult.IN_PROGRESS, notification.getResult());
+            var answer = server.appendEntriesAsync(request(group, leader, follower, 3, 1, termIndex(1, 2), 3, 4, -1))
+                    .get(20, TimeUnit.SECONDS);
+            assertEquals(AppendResult.INCONSISTENCY, answer.getResult(), "the install is still running");
+            assertEquals(0, answer.getNextIndex());
+        }
     }
 
     /**
@@ -618,6 +679,28 @@ class RatisAppendAcknowledgementTest {
                 }
             };
         }
+    }
+
+    /** A state machine whose install of the leader's base never ends. */
+    private static final class InstallingStateMachine extends BaseStateMachine {
+        @Override
+        public CompletableFuture<TermIndex> notifyInstallSnapshotFromLeader(RoleInfoProto role, TermIndex first) {
+            return new CompletableFuture<>();
+        }
+    }
+
+    private static InstallSnapshotRequestProto notification(RaftGroup group, RaftPeer leader, RaftPeer follower,
+            long term, TermIndexProto first) {
+        return InstallSnapshotRequestProto.newBuilder()
+                .setServerRequest(RaftRpcRequestProto.newBuilder()
+                        .setRequestorId(leader.getId().toByteString())
+                        .setReplyId(follower.getId().toByteString())
+                        .setRaftGroupId(RaftGroupIdProto.newBuilder().setId(group.getGroupId().toByteString()))
+                        .setCallId(0))
+                .setLeaderTerm(term)
+                .setNotification(InstallSnapshotRequestProto.NotificationProto.newBuilder()
+                        .setFirstAvailableTermIndex(first))
+                .build();
     }
 
     private static RaftProperties properties(Path directory, RaftPeer follower) {
