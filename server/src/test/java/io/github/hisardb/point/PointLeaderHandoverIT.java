@@ -310,7 +310,12 @@ class PointLeaderHandoverIT {
         return PointFaultCluster.start(directory,
                 IntStream.range(0, 3).<RocksPointStore.BeforeWrite>mapToObj(slot -> (term, index, command) -> {
                     if (applyLateOn.compareAndSet(slot, -1)) {
-                        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2 * submissionTimeoutMillis));
+                        // Not a park, which returns at once if the thread was unparked before.
+                        try {
+                            Thread.sleep(2 * submissionTimeoutMillis);
+                        } catch (InterruptedException closing) {
+                            Thread.currentThread().interrupt();
+                        }
                     }
                 }).toList(), (a, b) -> true,
                 tuning, hook);
