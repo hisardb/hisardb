@@ -137,9 +137,14 @@ class RaftLogStartupCopyDiskFaultIT {
             }
             // Enough for Ratis to preallocate and append, and too little for the copy.
             assertTrue(segment > 10 * MIB, "the open segment holds " + segment + " bytes");
-            fill(raft, 8 * MIB);
-
-            cluster.recoverAndConverge(victim);
+            Path ballast = fill(raft, 8 * MIB);
+            // The log check refuses a foreign file here. An open file keeps its space after its name is gone.
+            try (var held = FileChannel.open(ballast, StandardOpenOption.READ)) {
+                Files.delete(ballast);
+                assertTrue(Files.getFileStore(raft).getUsableSpace() < segment, "the ballast still takes its space");
+                cluster.recoverAndConverge(victim);
+                assertTrue(held.isOpen());
+            }
             assertTrue(cluster.voter(victim).console().contains("No room to copy the Raft log segment"),
                     cluster.voter(victim).console());
         }
