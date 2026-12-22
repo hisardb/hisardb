@@ -1,10 +1,14 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.protocol.RaftGroupId;
@@ -13,6 +17,8 @@ import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLog;
 import org.apache.ratis.server.storage.RaftStorage;
+import org.apache.ratis.statemachine.StateMachine;
+import org.apache.ratis.statemachine.impl.BaseStateMachine;
 import org.apache.ratis.util.SizeInBytes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -56,17 +62,34 @@ class RaftLogInstallTest {
     /** Writes that wait in the worker's queue when the install ends are written, and their futures complete. */
     @Test
     void queuedWritesCompleteWhenAnInstallEnds() throws Exception {
-        try (var storage = storage(RaftStorage.StartupOption.FORMAT); var log = log(storage, -1)) {
+        var held = new CompletableFuture<Void>();
+        var data = new StateMachine.DataApi() {
+            @Override
+            public CompletableFuture<Void> flush(long index) {
+                return index == 0 ? CompletableFuture.completedFuture(null) : held;
+            }
+        };
+        var machine = new BaseStateMachine() {
+            @Override
+            public DataApi data() {
+                return data;
+            }
+        };
+        try (var storage = storage(RaftStorage.StartupOption.FORMAT); var log = log(storage, -1, machine)) {
             append(log, 0);
-            var writes = new java.util.ArrayList<java.util.concurrent.CompletableFuture<Long>>();
+            var writes = new ArrayList<CompletableFuture<Long>>();
             for (long index = 1; index <= 200; index++) {
                 writes.add(log.appendEntry(entry(index)));
             }
-            log.onSnapshotInstalled(100).get(10, TimeUnit.SECONDS);
+            var install = CompletableFuture.supplyAsync(() -> log.onSnapshotInstalled(100));
+            assertThrows(TimeoutException.class, () -> install.get(500, TimeUnit.MILLISECONDS), "the install waits");
+            assertFalse(writes.getLast().isDone());
+            held.complete(null);
+            install.get(10, TimeUnit.SECONDS).get(10, TimeUnit.SECONDS);
             for (var write : writes) {
                 write.get(10, TimeUnit.SECONDS);
             }
-            assertTrue(log.getFlushIndex() >= 200);
+            assertEquals(200, log.getFlushIndex());
         }
     }
 
@@ -88,12 +111,16 @@ class RaftLogInstallTest {
     }
 
     private static SegmentedRaftLog log(RaftStorage storage, long snapshot) throws Exception {
+        return log(storage, snapshot, null);
+    }
+
+    private static SegmentedRaftLog log(RaftStorage storage, long snapshot, StateMachine machine) throws Exception {
         var properties = new RaftProperties();
         RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
         var log = SegmentedRaftLog.newBuilder()
                 .setMemberId(RaftGroupMemberId.valueOf(RaftPeerId.valueOf("test"), RaftGroupId.randomId()))
                 .setNotifyTruncatedLogEntry(entry -> {}).setGetTransactionContext((entry, create) -> null)
-                .setSubmitUpdateCommitEvent(() -> {}).setStorage(storage).setSnapshotIndexSupplier(() -> snapshot)
+                .setSubmitUpdateCommitEvent(() -> {}).setStateMachine(machine).setStorage(storage).setSnapshotIndexSupplier(() -> snapshot)
                 .setProperties(properties).build();
         log.open(snapshot, null);
         return log;

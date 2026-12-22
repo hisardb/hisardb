@@ -312,6 +312,7 @@ class SegmentedRaftLogWorker {
       } catch (ExecutionException e) {
         // Not every failed task reports itself, and the reload does not end after this: close the server, as run() does.
         // A thread of its own does it, because the caller holds the server's monitor.
+        LOG.error("{}: a log task failed before the snapshot was installed", name, e.getCause());
         Optional.ofNullable(server).ifPresent(s -> new Thread(s::close, name + "-close").start());
         throw new IllegalStateException(name + ": a log task failed before the snapshot was installed", e.getCause());
       }

@@ -38,7 +38,7 @@
  
    private static final String CLASS_NAME = JavaUtils.getClassSimpleName(SegmentedRaftLogWorker.class);
    static final String RUN_WORKER = CLASS_NAME + ".runWorker";
-@@ -259,11 +274,49 @@
+@@ -259,11 +274,50 @@
     * worker's state accordingly.
     */
    void syncWithSnapshot(long lastSnapshotIndex) {
@@ -83,6 +83,7 @@
 +      } catch (ExecutionException e) {
 +        // Not every failed task reports itself, and the reload does not end after this: close the server, as run() does.
 +        // A thread of its own does it, because the caller holds the server's monitor.
++        LOG.error("{}: a log task failed before the snapshot was installed", name, e.getCause());
 +        Optional.ofNullable(server).ifPresent(s -> new Thread(s::close, name + "-close").start());
 +        throw new IllegalStateException(name + ": a log task failed before the snapshot was installed", e.getCause());
 +      }
@@ -91,7 +92,7 @@
    }
  
    @Override
-@@ -276,6 +329,7 @@
+@@ -276,6 +330,7 @@
     */
    private Task addIOTask(Task task) {
      LOG.debug("{} adds IO task {}", name, task);
@@ -99,7 +100,7 @@
      try(UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
        for(; !queue.offer(task, ONE_SECOND); ) {
          Preconditions.assertTrue(isAlive(),
-@@ -291,6 +345,8 @@
+@@ -291,6 +346,8 @@
          Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
        }
      }
@@ -108,7 +109,7 @@
      task.startTimerOnEnqueue(raftLogMetrics.getEnqueuedTimer());
      return task;
    }
-@@ -318,7 +374,10 @@
+@@ -318,7 +375,10 @@
                }
              }
            } catch (IOException e) {
@@ -120,7 +121,7 @@
                LOG.info("Ignore IOException when handling task " + task
                    + " which is smaller than the lastWrittenIndex."
                    + " There should be a snapshot installed.", e);
-@@ -410,9 +469,11 @@
+@@ -410,9 +470,11 @@
    }
  
    private void flushOutStream() throws IOException {
@@ -132,7 +133,7 @@
    }
  
    private void updateFlushedIndexIncreasingly() {
-@@ -580,6 +641,7 @@
+@@ -580,6 +642,7 @@
    private class FinalizeLogSegment extends Task {
      private final long startIndex;
      private final long endIndex;
@@ -140,7 +141,7 @@
  
      FinalizeLogSegment(LogSegment segmentToClose) {
        Preconditions.assertTrue(segmentToClose != null, "Log segment to be rolled is null");
-@@ -589,7 +651,11 @@
+@@ -589,7 +652,11 @@
  
      @Override
      public void execute() throws IOException {
@@ -152,7 +153,7 @@
  
        final LogSegmentStartEnd openStartEnd = LogSegmentStartEnd.valueOf(startIndex);
        final File openFile = getFile(openStartEnd);
-@@ -600,12 +666,24 @@
+@@ -600,12 +667,24 @@
          final File dstFile = getFile(LogSegmentStartEnd.valueOf(startIndex, endIndex));
          Preconditions.assertTrue(!dstFile.exists());
  
@@ -177,7 +178,7 @@
        updateFlushedIndexIncreasingly();
        safeCacheEvictIndex.updateToMax(endIndex, traceIndexChange);
      }
-@@ -628,6 +706,30 @@
+@@ -628,6 +707,30 @@
      }
    }
  
@@ -208,7 +209,7 @@
    private class StartLogSegment extends Task {
      private final long newStartIndex;
  
-@@ -641,9 +743,14 @@
+@@ -641,9 +744,14 @@
        Preconditions.assertTrue(!openFile.exists(), "open file %s exists for %s",
            openFile, name);
        Preconditions.assertTrue(pendingFlushNum == 0);
@@ -223,7 +224,7 @@
        LOG.info("{}: created new log segment {}", name, openFile);
      }
  
-@@ -651,6 +758,16 @@
+@@ -651,6 +759,16 @@
      long getEndIndex() {
        return newStartIndex;
      }
@@ -240,7 +241,7 @@
    }
  
    private class TruncateLog extends Task {
-@@ -693,6 +810,8 @@
+@@ -693,6 +811,8 @@
          Preconditions.assertTrue(fileToTruncate.exists(),
              "File %s to be truncated does not exist", fileToTruncate);
          FileUtils.truncateFile(fileToTruncate, segments.getToTruncate().getTargetLength());
@@ -249,7 +250,7 @@
  
          // rename the file
          final File dstFile = segments.getToTruncate().getNewFile(storage);
-@@ -705,6 +824,13 @@
+@@ -705,6 +825,13 @@
          // update lastWrittenIndex
          lastWrittenIndex = segments.getToTruncate().getNewEndIndex();
        }
@@ -263,7 +264,7 @@
  
        if (stateMachineFuture != null) {
          IOUtils.getFromFuture(stateMachineFuture, () -> this + "-truncateStateMachineData");
-@@ -724,7 +850,16 @@
+@@ -724,7 +851,16 @@
        return RaftLog.INVALID_LOG_INDEX;
      }
  
