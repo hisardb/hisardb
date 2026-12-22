@@ -495,8 +495,10 @@ final class ValueCompactor {
         long follow = limits.follow(output, last);
         var known = blocked.apply(Start.of(table, key));
         if (known != null) {
+            // The pass starts as planned or as it did before, so the need is the larger of the two, not a mix of both.
+            long need = Math.max(Math.addExact(bytes, follow), Math.addExact(known.bytes(), known.follow()));
             bytes = Math.max(bytes, known.bytes());
-            follow = Math.max(follow, known.follow());
+            follow = need - bytes;
         }
         return new Step(table, key, covered, bytes, follow, freed / Math.max(1, bytes));
     }
