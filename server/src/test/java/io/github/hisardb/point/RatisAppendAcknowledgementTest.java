@@ -339,45 +339,6 @@ class RatisAppendAcknowledgementTest {
     }
 
     /**
-     * A queued request must not replace entries that were committed after its check (M1-36). Request B passes the check
-     * and waits behind A's flush. The commit index then passes B's entry, which has another term than the follower's.
-     * In a group, only an install does this; the leader here contradicts itself to get the same state without one.
-     * Without the change, B truncates the committed entries.
-     */
-    @Test
-    @Timeout(60)
-    void aQueuedAppendNeverReplacesEntriesCommittedSinceItsCheck(@TempDir Path directory) throws Exception {
-        RaftPeer follower = peer("follower");
-        RaftPeer leader = peer("leader");
-        RaftPeer next = peer("next");
-        RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), follower, leader, next);
-        RaftProperties properties = properties(directory, follower);
-        var stateMachine = new HeldFlushStateMachine();
-        try (RaftServer server = start(properties, follower, group, stateMachine, RaftStorage.StartupOption.FORMAT)) {
-            RaftLog log = server.getDivision(group.getGroupId()).getRaftLog();
-            appendWhenReady(server, request(group, leader, follower, 1, 1, null, 0, 2, -1)).get(20, TimeUnit.SECONDS);
-            stateMachine.holdNext = true;
-            var a = server.appendEntriesAsync(request(group, next, follower, 2, 2, termIndex(1, 2), 3, 3, -1));
-            assertTrue(stateMachine.flushHeld.await(20, TimeUnit.SECONDS), "A reaches its flush");
-            var b = server.appendEntriesAsync(request(group, next, follower, 3, 2, termIndex(1, 0), 1, 1, -1));
-            server.appendEntriesAsync(request(group, next, follower, 4, 2, termIndex(1, 2), 1, 0, 2))
-                    .get(20, TimeUnit.SECONDS);
-            assertEquals(2, log.getLastCommittedIndex(), "the commit index passes B's entry");
-            assertFalse(b.isDone(), "B waits behind A");
-            stateMachine.release.complete(null);
-
-            a.get(20, TimeUnit.SECONDS);
-            var refused = assertThrows(ExecutionException.class, () -> b.get(20, TimeUnit.SECONDS));
-            assertTrue(refused.getMessage().contains("committed up to 2"), refused::getMessage);
-            var later = server.appendEntriesAsync(request(group, next, follower, 5, 2, termIndex(2, 3), 4, 4, 2))
-                    .get(20, TimeUnit.SECONDS);
-            assertEquals(4, later.getMatchIndex(), "later appends go on");
-        }
-        assertEquals(List.of("t1/0", "t1/1", "t1/2", "t2/3", "t2/4"), durableLog(properties, follower, group,
-                new HeldFlushStateMachine(), 0), "the log on disk after a restart");
-    }
-
-    /**
      * A vote states the last entry of the voter's log, so the voter must not add and acknowledge an old leader's entry
      * after it (M1-25). Request B waits behind A's flush when the follower votes for the next leader, whose log ends
      * where the follower's does. Unpatched, B is then written and acknowledged, and the old leader may commit an entry
