@@ -19,9 +19,10 @@ import java.util.function.LongSupplier;
  * entry. The leader holds every proposal first, because an entry that reaches the other voters after the target was
  * asked costs the target their votes.
  *
- * <p>An election needs votes within the election timeout, and a voter makes its vote durable before it answers. While
- * the syncs of a majority take longer than that, no candidate can win, and a transfer would leave the group without a
- * leader. The leader therefore stays until the target and enough voters for a majority sync fast enough.
+ * <p>A candidate waits a random time between the two election timeouts for votes, and a voter makes its vote durable
+ * before it answers. While the syncs of a majority take longer than the longest election timeout, no candidate can win,
+ * and a transfer would leave the group without a leader. The leader therefore stays until the target and enough voters
+ * for a majority sync faster than that. Between the two timeouts an election can take several rounds.
  */
 final class LeaderHandover {
     /** How long proposals are held at the bound, without a new base, before the leader looks for another voter. */
@@ -59,7 +60,8 @@ final class LeaderHandover {
 
         long committed() throws IOException;
 
-        long syncNanos() throws IOException;
+        /** The longest of a few durable writes, or {@link SyncProbe#TOO_SLOW}. Does not wait for a stalled volume. */
+        long syncNanos() throws IOException, InterruptedException;
 
         /** Asks every other voter. One that does not answer in time is missing. */
         List<Voter> ask(long committed) throws IOException, InterruptedException;
@@ -94,7 +96,7 @@ final class LeaderHandover {
      * @param voters how many voters the group has, this one included
      * @param after how long the hold lasts before the first attempt, and the least time between attempts
      * @param markBytes a voter qualifies below this debt
-     * @param syncLimit the shortest election timeout: a vote must be durable within it
+     * @param syncLimit the longest election timeout: a vote that takes longer to be durable never counts
      */
     LeaderHandover(String self, int voters, Node node, Duration after, long markBytes, Duration syncLimit,
             LongSupplier nanoTime) {
@@ -149,7 +151,8 @@ final class LeaderHandover {
             } catch (InterruptedException interrupted) {
                 // Only close() interrupts this thread.
                 return;
-            } catch (IOException | RuntimeException failure) {
+            } catch (IOException | RuntimeException | Error failure) {
+                // An Error too, such as no memory for a thread: this thread must go on to try again.
                 if (!closed) {
                     LOG.log(System.Logger.Level.WARNING, self + ": the leader handover failed and is tried again later",
                             failure);
@@ -192,8 +195,8 @@ final class LeaderHandover {
         if (target.isEmpty()) {
             LOG.log(System.Logger.Level.WARNING, self + ": proposals are held at the replay debt bound and no checkpoint"
                     + " publishes, but no other voter can take over; asking again in "
-                    + TimeUnit.NANOSECONDS.toSeconds(afterNanos) + " s. Own sync " + millis(ownSync)
-                    + " ms, committed " + committed + ", answers " + others);
+                    + TimeUnit.NANOSECONDS.toSeconds(afterNanos) + " s. Own sync "
+                    + (ownSync == SyncProbe.TOO_SLOW ? "not measured in time" : millis(ownSync) + " ms") + ", committed " + committed + ", answers " + others);
             return Outcome.NO_VOTER;
         }
         String voter = target.get().id();

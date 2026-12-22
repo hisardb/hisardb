@@ -25,7 +25,8 @@ import org.junit.jupiter.params.provider.CsvSource;
  * M1-15 feasibility: does Ratis hand the leadership of a leader that is held at its replay debt bound to a named voter?
  * The leader's publications fail or hang; the other voters publish. With {@code reads}, Gets run while the transfer is
  * asked for. The patch beside this file adds the call and holds every proposal before it; without the hold, a late read
- * marker can cost the target the election.
+ * marker can cost the target the election. The last two arguments delay each answer to a vote request, for a time after
+ * the transfer was asked for: they stand for a slow sync of the term and the vote.
  *
  * <p>Research use only. Run in a copy of the repository: apply {@code scripts/research/LeaderHandoverProbe.patch}, copy
  * this file to {@code server/src/test/java/io/github/hisardb/point/}, then {@code mvn verify -pl server -am -Dtest=none
@@ -37,9 +38,10 @@ class LeaderHandoverProbeIT {
     private static final ByteString VALUE = ByteString.copyFrom(new byte[16 << 10]);
 
     @ParameterizedTest
-    @CsvSource({"fail,false,1", "hang,false,1", "fail,true,1", "fail,true,2", "hang,true,1"})
+    @CsvSource({"fail,false,1,0,0", "hang,false,1,0,0", "fail,true,1,0,0", "fail,true,2,0,0", "hang,true,1,0,0",
+            "hang,false,1,100,20000", "hang,false,2,350,20000", "hang,false,3,350,1500"})
     @Timeout(120)
-    void handOver(String mode, boolean reads, int round, @TempDir Path directory) throws Exception {
+    void handOver(String mode, boolean reads, int round, long voteMillis, long slowFor, @TempDir Path directory) throws Exception {
         var sick = new AtomicReference<String>("");
         var release = new CountDownLatch(1);
         CheckpointPublisher.Hook hook = cut -> {
@@ -111,10 +113,26 @@ class LeaderHandoverProbeIT {
                     });
                     Thread.sleep(300);
                 }
-                System.err.println("ASK " + java.time.LocalTime.now());
+                System.out.println("ASK " + java.time.LocalTime.now() + " target " + target);
                 long asked = System.nanoTime();
+                // Stands for a slow sync of the term and the vote, which every voter does before it answers.
+                org.apache.ratis.util.CodeInjectionForTesting.put("RaftServerImpl.requestVote",
+                        (local, remote, args) -> {
+                            if (System.nanoTime() - asked < slowFor * 1_000_000) {
+                                try {
+                                    Thread.sleep(voteMillis);
+                                } catch (InterruptedException interrupted) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }
+                            return true;
+                        });
                 var reply = node.transferTo(cluster.peerId(target), 5_000);
                 long replied = System.nanoTime();
+                System.out.printf("SLOWVOTE vote_ms=%d slow_for=%d success=%s exception=%s reply_ms=%d%n", voteMillis,
+                        slowFor, reply.isSuccess(), reply.getException(), (replied - asked) / 1_000_000);
+                org.apache.ratis.util.CodeInjectionForTesting.remove("RaftServerImpl.requestVote");
+                System.out.println("REPLY " + java.time.LocalTime.now() + " " + reply.isSuccess());
                 int next = cluster.awaitLeaderExcluding(leader);
                 try (var other = cluster.rpc(next)) {
                     long until = System.nanoTime() + Duration.ofSeconds(30).toNanos();

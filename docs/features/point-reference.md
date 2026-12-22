@@ -311,9 +311,26 @@ Ratis skips a snapshot request while the applied index minus the reported base i
 | --- | --- | --- |
 | `hisardb.point.replay-debt.max-bytes` | `R / 5` | The bound `D_max` |
 | `hisardb.point.replay-debt.read-allowance-bytes` | 16 MiB | The read allowance `G` |
+| `hisardb.point.leader-handover.after-ms` | 60,000 | How long a leader is held at the bound before it hands over, and the least time between two attempts |
 | `hisardb.point.replay-debt.admission` | `true` | Internal switch for tests whose reserve cannot hold the bound |
 
 The per-entry overhead `h` is 256 bytes, about five times the measured 44 to 54 bytes. While Puts are held, Gets stay available for as long as their marker entries fit in `G`: a read rate times the hold that stays within `G` passes, and reads past it are held (`PointBackgroundCheckpointIT`).
+
+### Handover of a leader held at the bound
+
+A leader whose checkpoints fail or hang would hold the group at the bound for good, although another voter could lead. M1-15 hands the leadership over ([ADR 0009 amendment](../adr/0009-checkpoint-off-the-apply-path.md#amendment-hand-over-the-leadership-at-the-bound-m1-15-december-22-2026)). `LeaderHandover` runs on a thread of its own:
+
+1. **Due** once 60 seconds have passed since the first rejection at the bound in this term, with no new base since.
+2. **Ask** every other voter for its status over `hisardb.v1.CheckpointTransfer/Status`, for at most 3 seconds. A voter measures three durable writes and waits up to a second to apply what the leader had committed. The leader measures its own too. Writes that take more than 1.5 seconds count as too slow, so a stalled volume of the leader does not stop the handover when both others are fast.
+3. **Choose** the voter with the lowest debt among those that serve, have a debt below `D_max / 2`, a Normal space level, the leader's committed prefix applied and syncs below the longest election timeout (300 ms), above which no candidate can win. The leader and the voters that sync that fast must form a majority. If there is none, the leader stays, logs the answers and asks again after another 60 seconds.
+4. **Hold** every proposal with `CHECKPOINT_BACKLOG` until none is in flight and the log is committed, for at most 2 seconds.
+5. **Transfer** through Ratis, for at most 5 seconds. Then the hold ends, whatever the outcome.
+
+Clients see `CHECKPOINT_BACKLOG` a little longer and then a new leader. The old leader follows with a growing log until its checkpoints publish again. It logs a warning that says so and counts its handovers. The handover needs the peer service (`hisardb.point.checkpoint.transfer`) and the admission by debt; without either it is off.
+
+**Tests.** `LeaderHandoverTest` covers the rules and `SyncProbeTest` the measurement. `PointLeaderHandoverIT` runs three voters in one JVM: publications that fail or hang on the leader, with and without Gets; on all voters; a group that syncs too slowly to vote; and four writers during the handover, also after a request timed out or while the leader's own volume stalls. `PointLeaderHandoverCrashIT` runs each voter as a process and kills nobody, the old leader before or after the transfer, or the new one. It checks that every acknowledged write is kept and that the three voters end in the same state.
+
+**Limits.** A handover does not repair the voter that cannot publish. If every voter publishes too slowly for the write rate, the leadership may move once a minute.
 
 ## Restart from the published base
 

@@ -19,12 +19,12 @@ import org.junit.jupiter.api.Test;
 class LeaderHandoverTest {
     private static final long MARK = 1_000;
     private static final long FAST = TimeUnit.MILLISECONDS.toNanos(5);
-    private static final long SLOW = TimeUnit.MILLISECONDS.toNanos(150);
+    private static final long SLOW = TimeUnit.MILLISECONDS.toNanos(300);
 
     private final Fake node = new Fake();
     private long now;
     private final LeaderHandover handover = new LeaderHandover("a", 3, node, Duration.ofSeconds(60), MARK,
-            Duration.ofMillis(150), () -> now);
+            Duration.ofMillis(300), () -> now);
 
     @Test
     void handsOverToTheVoterWithTheLowestDebtOnceHeldLongEnough() throws Exception {
@@ -114,6 +114,30 @@ class LeaderHandoverTest {
         assertFalse(node.calls.contains("transfer c"));
     }
 
+    /** The leader's own volume stalls: its vote is not needed when both others are fast. */
+    @Test
+    void handsOverWithoutItsOwnVoteWhenTheOthersAreFast() throws Exception {
+        node.ownSync = SyncProbe.TOO_SLOW;
+        assertEquals(Outcome.HANDED_OVER, handover.step());
+    }
+
+    @Test
+    void anErrorDoesNotEndTheThread() throws Exception {
+        node.error = new OutOfMemoryError("no thread");
+        var quick = new LeaderHandover("a", 3, node, Duration.ofMillis(20), MARK, Duration.ofMillis(300),
+                System::nanoTime);
+        quick.start();
+        try {
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (node.calls.size() < 2 && System.nanoTime() < until) {
+                Thread.sleep(5);
+            }
+            assertTrue(node.calls.size() >= 2, "it asked again after the error");
+        } finally {
+            quick.close();
+        }
+    }
+
     @Test
     void closeEndsTheThread() throws Exception {
         handover.start();
@@ -135,7 +159,7 @@ class LeaderHandoverTest {
     }
 
     private static final class Fake implements LeaderHandover.Node {
-        final List<String> calls = new ArrayList<>();
+        final List<String> calls = java.util.Collections.synchronizedList(new ArrayList<>());
         long held = seconds(60);
         boolean leads = true;
         boolean leadsAfterTransfer = true;
@@ -144,6 +168,8 @@ class LeaderHandoverTest {
         boolean holding;
         boolean publishesWhileQuieting;
         IOException failure;
+        Error error;
+        long ownSync = FAST;
         List<Voter> answers = List.of(voter("b", 500, 100, FAST), voter("c", 400, 100, FAST));
 
         @Override
@@ -163,7 +189,10 @@ class LeaderHandoverTest {
 
         @Override
         public long syncNanos() {
-            return FAST;
+            if (error != null) {
+                throw error;
+            }
+            return ownSync;
         }
 
         @Override
