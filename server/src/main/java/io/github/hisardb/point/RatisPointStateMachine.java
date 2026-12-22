@@ -1170,6 +1170,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     @Override
     public void notifyLeaderChanged(org.apache.ratis.protocol.RaftGroupMemberId member,
             org.apache.ratis.protocol.RaftPeerId newLeader) {
+        // Ratis holds the server's monitor here: count only, without this object's monitor.
+        leaderChanges.incrementAndGet();
         endAllViews();
     }
 
@@ -1509,6 +1511,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
+    /** How soon {@link #awaitReload} sees a new leader. Ratis's thread does not wait for this monitor to report one. */
+    private static final long LEADER_CHECK_NANOS = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(5);
+    private final java.util.concurrent.atomic.AtomicLong leaderChanges = new java.util.concurrent.atomic.AtomicLong();
+
     synchronized long reloadsStarted() {
         return reloadsStarted;
     }
@@ -1517,20 +1523,24 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * Waits until Ratis consumes an answered install, which it shows by starting a reload. Ratis 3.2.1 consumes an
      * answer only on the next notification from a leader and refuses appends until then. A leader sends none once it
      * holds the follower's next entry: after a leader change, or when the follower's log grew past the leader's first
-     * entry while the install ran (M1-32). {@code remind} then runs at every {@code interval} without a reload. If the
+     * entry while the install ran (M1-32). {@code remind} then runs at every {@code interval} without a reload, and at
+     * once when Ratis names a new leader. A leader that needs this voter for its majority loses the leadership within
+     * a few election timeouts, because refused appends make its appender pause for a second. If the
      * deadline passes, or the node was fenced or Ratis closed the division while it waited, the install is ambiguous
      * after publication: fail stop. Returns early only when the node itself closes.
      */
     void awaitReload(long startedBefore, TermIndex answered, java.time.Duration deadline, java.time.Duration interval,
             Runnable remind) throws InterruptedException {
         long until = System.nanoTime() + deadline.toNanos();
+        long leadersSeen = leaderChanges.get();
         try {
             while (true) {
                 long next = Math.min(until - System.nanoTime(), interval.toNanos()) + System.nanoTime();
                 synchronized (this) {
                     while (reloadsStarted <= startedBefore && !closing && failure == null
-                            && next - System.nanoTime() > 0) {
-                        java.util.concurrent.TimeUnit.NANOSECONDS.timedWait(this, next - System.nanoTime());
+                            && leaderChanges.get() == leadersSeen && next - System.nanoTime() > 0) {
+                        java.util.concurrent.TimeUnit.NANOSECONDS.timedWait(this,
+                                Math.min(next - System.nanoTime(), LEADER_CHECK_NANOS));
                     }
                     if (reloadsStarted > startedBefore || closing || failure != null) {
                         return;
@@ -1540,6 +1550,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
                         return;
                     }
                 }
+                // Read before the reminder, so that a leader named while it runs is not missed.
+                leadersSeen = leaderChanges.get();
                 remind.run();
             }
         } finally {

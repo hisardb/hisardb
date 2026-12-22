@@ -566,7 +566,9 @@ class PointInstallCrashIT {
             }
             TimeUnit.MILLISECONDS.sleep(25);
         }
-        return fail("No eligible voter answered a committed read");
+        return fail("No eligible voter answered a committed read" + cluster.everStarted.stream()
+                .map(voter -> "\n" + voter.describeFailure())
+                .collect(java.util.stream.Collectors.joining()));
     }
 
     private static void awaitCaughtUp(Processes cluster, int excluded) throws Exception {

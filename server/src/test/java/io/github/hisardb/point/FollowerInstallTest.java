@@ -225,6 +225,37 @@ class FollowerInstallTest {
         }
     }
 
+    /**
+     * A leader that this follower keeps from a majority leads for about half a second only (M1-32), so the follower must
+     * repeat its notification as soon as it hears of a new leader, not at the next interval.
+     */
+    @Test
+    void aNewLeaderIsNamedAtOnceWhileAnAnswerWaits() throws Exception {
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> {})) {
+            var reminded = new java.util.concurrent.LinkedBlockingQueue<Long>();
+            var waiting = new Thread(() -> {
+                try {
+                    own.machine.awaitReload(own.machine.reloadsStarted(), TermIndex.valueOf(1, 2),
+                            Duration.ofSeconds(60), Duration.ofSeconds(30), () -> reminded.add(System.nanoTime()));
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            waiting.start();
+            try {
+                assertEquals(null, reminded.poll(300, java.util.concurrent.TimeUnit.MILLISECONDS),
+                        "nothing to repeat before the interval or a new leader");
+                own.machine.notifyLeaderChanged(null, RaftPeerId.valueOf("point-9"));
+                assertNotNull(reminded.poll(5, java.util.concurrent.TimeUnit.SECONDS),
+                        "a new leader is named long before the interval of 30 seconds");
+                assertEquals(null, reminded.poll(300, java.util.concurrent.TimeUnit.MILLISECONDS), "once per leader");
+            } finally {
+                waiting.interrupt();
+                waiting.join();
+            }
+        }
+    }
+
     @Test
     void anAbortedAdoptionThatSkippedEntriesFailsStop() throws Exception {
         var stops = new java.util.concurrent.LinkedBlockingQueue<String>();
