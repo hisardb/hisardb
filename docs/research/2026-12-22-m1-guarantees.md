@@ -37,6 +37,20 @@
 | A leader that cannot publish a checkpoint does not hold the group for good | `LeaderHandoverTest`, `SyncProbeTest`, `PointLeaderHandoverIT`, `PointLeaderHandoverCrashIT` (a process for each voter, with kills) | If no voter can publish, or a majority syncs too slowly to elect, the leader stays and refuses writes |
 | The group elects a new leader when one voter fails | `PointLeadershipIT`, `PointCheckpointCrashIT` | A new group whose third voter has no entry yet elects none (M1-33). Slow log flushes can cause leader changes (M1-28) |
 
+## Does the randomized install test find the earlier faults?
+
+[install_storm_mutant.py](../../scripts/research/install_storm_mutant.py) takes one fix out of the source; `PointInstallStormIT` then runs with new seeds, three to twelve rounds each, on GitHub runners. The test grew between the runs, so the counts are kept apart.
+
+| Fix taken out | [Run 51066964046](https://github.com/hisardb/hisardb/actions/runs/51066964046), first version | [Run 51070586876](https://github.com/hisardb/hisardb/actions/runs/51070586876), after the review | [Run 51073725367](https://github.com/hisardb/hisardb/actions/runs/51073725367), with purges while the installing voter is cut off |
+| --- | --- | --- | --- |
+| None | 0 of 36 seeds fail | 0 of 18 | 0 of 18 |
+| M1-32 | 4 of 36 | 0 of 9 | 2 of 9 |
+| M1-35 | 13 of 36 | 2 of 9 | not run |
+| M1-36 | **0 of 36** | **0 of 9** | **0 of 9** |
+| M1-37 | 0 of 36 | 0 of 18 | 8 of 27 |
+
+**Gap: the test does not find M1-36.** That fault needs several leader changes during one stalled flush and a leader that loses an unflushed entry. Only a test that drives one follower directly shows it (`RatisAppendAcknowledgementTest`). The other faults are found by some seeds, not by each, so one CI run with three seeds can miss them; the ten closing runs give thirty.
+
 ## The cost of M1-22's syncs
 
 M1-22 syncs the directory after Ratis creates, renames or deletes a file of its storage. [raft_sync_cost.sh](../../scripts/research/raft_sync_cost.sh) records every sync of three voters under load with the Java flight recorder and groups the syncs by the code that asked for them. Three rounds on a GitHub runner (ext4, [run 51035164782](https://github.com/hisardb/hisardb/actions/runs/51035164782)):

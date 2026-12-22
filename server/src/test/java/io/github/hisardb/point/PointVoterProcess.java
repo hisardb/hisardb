@@ -84,6 +84,7 @@ final class PointVoterProcess implements AutoCloseable {
     private static final Duration CHILD_WATCHDOG = Duration.ofSeconds(Long.getLong(WATCHDOG_PROPERTY, 180));
     private static final Duration INSTALL_TIMEOUT = Duration.ofSeconds(90);
 
+    private int slowers;
     private final Path control;
     private final Path console;
     private final Process process;
@@ -348,12 +349,16 @@ final class PointVoterProcess implements AutoCloseable {
      * Makes every sync of the Raft log and every vote of this child take {@code extra} longer, until
      * {@link #endSlowSyncs} (M1-38).
      */
-    void slowSyncs(Duration extra) throws IOException {
+    synchronized void slowSyncs(Duration extra) throws IOException {
         publish(control, "slow-sync", Long.toString(extra.toMillis()));
+        slowers++;
     }
 
-    void endSlowSyncs() throws IOException {
-        Files.deleteIfExists(control.resolve("slow-sync"));
+    /** Ends one {@link #slowSyncs}; the syncs stay slow until each has ended. */
+    synchronized void endSlowSyncs() throws IOException {
+        if (--slowers == 0) {
+            Files.deleteIfExists(control.resolve("slow-sync"));
+        }
     }
 
     /** How many syncs and votes this child slowed down. */

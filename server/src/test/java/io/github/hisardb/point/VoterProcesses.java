@@ -130,7 +130,9 @@ final class VoterProcesses implements AutoCloseable {
             supervise();
             var killed = voter(slot);
             kill(slot);
-            if (killed.console().contains("HisarDB fail stop") && !droppedItsTail(killed)) {
+            // Not just the words: a startup warning on macOS holds them too.
+            if (killed.console().lines().anyMatch(line -> line.startsWith("HisarDB fail stop:"))
+                    && !droppedItsTail(killed)) {
                 throw new AssertionError("Voter " + slot + " stopped by itself before the kill" + describe());
             }
             TimeUnit.MILLISECONDS.sleep(pauseMillis);

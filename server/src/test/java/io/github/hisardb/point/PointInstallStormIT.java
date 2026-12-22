@@ -31,13 +31,14 @@ import org.junit.jupiter.params.provider.MethodSource;
  *
  * <p>Each round cuts one voter off, lets the others write and purge past it, heals it so that it has to install, and
  * then runs the round's faults, one after the other or overlapping. In most rounds the install is held at one of its
- * steps meanwhile and for a while longer, so that the faults and what they lead to meet it. In the end every acknowledged write must be there and the three voters, each a process of its own, must
- * hold the same state; no term may have had two leaders. No voter may stop by itself, except to drop uncommitted entries that contradict the base it
- * installed, which is part of the design.
+ * steps meanwhile and for a while longer, so that the faults and what they lead to meet it. In the end every
+ * acknowledged write must be there and the three voters, each a process of its own, must hold the same state; no term
+ * may have had two leaders. No voter may stop by itself, except to drop uncommitted entries that contradict the base
+ * it installed, which is part of the design.
  *
- * <p>The seed fixes the schedule: who is cut off, how much is written, where the install is held and which faults
+ * <p>The seed fixes the schedule of the planned rounds: who is cut off, how much is written, where the install is held and which faults
  * follow after which delay. Voters are named by role, since who leads depends on timing. The timing itself is not
- * repeated. Every run prints its seeds and schedules; {@code -Dhisardb.storm.seeds=1,2} runs given ones and
+ * repeated, and so neither are the extra rounds, which repeat the kinds of fault that met no install. Every run prints its seeds and schedules; {@code -Dhisardb.storm.seeds=1,2} runs given ones and
  * {@code -Dhisardb.storm.rounds=n} changes the length.
  */
 class PointInstallStormIT {
@@ -218,26 +219,20 @@ class PointInstallStormIT {
             }
             var traffic = round.traffic() ? new Writer() : null;
             var running = new ArrayList<FutureTask<Void>>();
-            for (var fault : round.faults()) {
-                TimeUnit.MILLISECONDS.sleep(fault.delayMillis());
-                var task = new FutureTask<Void>(() -> {
-                    cluster.supervise();
-                    boolean during = installUnderWay();
-                    if (apply(fault) && during) {
-                        synchronized (met) {
-                            met.merge(fault.kind(), 1, Integer::sum);
+            try {
+                runFaults(round, running);
+            } catch (Exception | Error failure) {
+                // The other faults may still start voters, which the cluster's close would miss.
+                for (var task : running) {
+                    try {
+                        task.get(3, TimeUnit.MINUTES);
+                    } catch (Exception alsoFailed) {
+                        if (alsoFailed != failure) {
+                            failure.addSuppressed(alsoFailed);
                         }
                     }
-                    return null;
-                });
-                running.add(task);
-                Thread.ofPlatform().daemon().name("storm-fault").start(task);
-                if (!round.overlapping()) {
-                    task.get();
                 }
-            }
-            for (var task : running) {
-                task.get();
+                throw failure;
             }
             if (round.hold() != null) {
                 // What the faults lead to can meet the install as well: a leader notifies again after a purge.
@@ -266,6 +261,30 @@ class PointInstallStormIT {
             }
             if (cluster.voter(cluster.awaitLeader(LIMIT)).progress().term() > term) {
                 leaderChanges++;
+            }
+        }
+
+        private void runFaults(Round round, List<FutureTask<Void>> running) throws Exception {
+            for (var fault : round.faults()) {
+                TimeUnit.MILLISECONDS.sleep(fault.delayMillis());
+                var task = new FutureTask<Void>(() -> {
+                    cluster.supervise();
+                    boolean during = installUnderWay();
+                    if (apply(fault) && during) {
+                        synchronized (met) {
+                            met.merge(fault.kind(), 1, Integer::sum);
+                        }
+                    }
+                    return null;
+                });
+                running.add(task);
+                Thread.ofPlatform().daemon().name("storm-fault").start(task);
+                if (!round.overlapping()) {
+                    task.get();
+                }
+            }
+            for (var task : running) {
+                task.get();
             }
         }
 
