@@ -106,6 +106,11 @@ class PointInstallCrashIT {
     }
 
     private void killAndRecover(KillPoint point, boolean leaderChange) throws Exception {
+        SteadyLeader.run(directory, attempt -> killAndRecover(attempt, point, leaderChange));
+    }
+
+    private void killAndRecover(Path directory, KillPoint point, boolean leaderChange) throws Exception {
+        lastValue.clear();
         try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters();
             int leader = awaitLeader(cluster, -1);
@@ -129,6 +134,7 @@ class PointInstallCrashIT {
             Path leaderRoot = cluster.voterPath(leader);
             await(() -> lowestSegmentStart(leaderRoot) > victimFlushed + 1,
                     "the leader purges past the isolated follower");
+            SteadyLeader.require(cluster.voter(leader), "while it purged its log");
             if (leaderChange) {
                 // The old leader's process ends, so the next leader starts a new term with a configuration entry.
                 // Ratis does not sync the deletions of a purge, so a power loss right after it brings the purged
@@ -158,7 +164,7 @@ class PointInstallCrashIT {
             if (point.cut() != null) {
                 assertEquals(point.cut(), cluster.voter(victim).awaitPublisherCut());
             } else {
-                assertEquals(point.step(), awaitInstallStep(cluster, victim));
+                assertEquals(point.step(), awaitInstallStep(cluster, leader, victim));
             }
             cluster.voter(victim).kill();
             cluster.disks.afterKill(victim);
@@ -213,6 +219,11 @@ class PointInstallCrashIT {
     @org.junit.jupiter.api.Test
     @Timeout(400)
     void aLeaderThatDiesDuringTheTransferEndsTheAttemptAndTheNextLeaderInstalls() throws Exception {
+        SteadyLeader.run(directory, this::aLeaderThatDiesDuringTheTransferEndsTheAttemptAndTheNextLeaderInstallsIn);
+    }
+
+    private void aLeaderThatDiesDuringTheTransferEndsTheAttemptAndTheNextLeaderInstallsIn(Path directory) throws Exception {
+        lastValue.clear();
         try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters();
             int leader = awaitLeader(cluster, -1);
@@ -257,6 +268,11 @@ class PointInstallCrashIT {
     @org.junit.jupiter.api.Test
     @Timeout(400)
     void aFollowerFinishesItsInstallWhenTheNextLeaderStillHoldsItsNextEntry() throws Exception {
+        SteadyLeader.run(directory, this::aFollowerFinishesItsInstallWhenTheNextLeaderStillHoldsItsNextEntryIn);
+    }
+
+    private void aFollowerFinishesItsInstallWhenTheNextLeaderStillHoldsItsNextEntryIn(Path directory) throws Exception {
+        lastValue.clear();
         try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters();
             int leader = awaitLeader(cluster, -1);
@@ -270,7 +286,7 @@ class PointInstallCrashIT {
 
             cluster.voter(victim).armInstallStep(FollowerInstall.Step.PUBLISHED);
             healAll(cluster);
-            assertEquals(FollowerInstall.Step.PUBLISHED, awaitInstallStep(cluster, victim));
+            assertEquals(FollowerInstall.Step.PUBLISHED, awaitInstallStep(cluster, leader, victim));
             cluster.voter(leader).kill();
             cluster.disks.afterKill(leader);
             // The follower refuses appends until its answer is consumed, so the next leader cannot commit yet.
@@ -298,6 +314,11 @@ class PointInstallCrashIT {
     @org.junit.jupiter.api.Test
     @Timeout(400)
     void anAnswerConsumedByTheNextLeaderReloadsWithoutAFailStop() throws Exception {
+        SteadyLeader.run(directory, this::anAnswerConsumedByTheNextLeaderReloadsWithoutAFailStopIn);
+    }
+
+    private void anAnswerConsumedByTheNextLeaderReloadsWithoutAFailStopIn(Path directory) throws Exception {
+        lastValue.clear();
         try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters();
             int leader = awaitLeader(cluster, -1);
@@ -310,7 +331,7 @@ class PointInstallCrashIT {
 
             cluster.voter(victim).armInstallStep(FollowerInstall.Step.PUBLISHED);
             healAll(cluster);
-            assertEquals(FollowerInstall.Step.PUBLISHED, awaitInstallStep(cluster, victim));
+            assertEquals(FollowerInstall.Step.PUBLISHED, awaitInstallStep(cluster, leader, victim));
             replaceLeader(cluster, leader, other, victim);
             // Ratis 3.2.1 accepts a notification during an install only if its first entry is not below the one of
             // the notification that started the install. The old leader purged up to its base, so its first entry
@@ -350,6 +371,11 @@ class PointInstallCrashIT {
     @org.junit.jupiter.api.RepeatedTest(3)
     @Timeout(400)
     void aFollowerKilledWhileRatisPurgesItsOldLogAfterAnInstallRecovers() throws Exception {
+        SteadyLeader.run(directory, this::aFollowerKilledWhileRatisPurgesItsOldLogAfterAnInstallRecoversIn);
+    }
+
+    private void aFollowerKilledWhileRatisPurgesItsOldLogAfterAnInstallRecoversIn(Path directory) throws Exception {
+        lastValue.clear();
         try (var cluster = new Processes(directory, disks(directory, PointFaultCluster.VOTERS))) {
             cluster.startVoters();
             int leader = awaitLeader(cluster, -1);
@@ -441,6 +467,7 @@ class PointInstallCrashIT {
         checkpointIndex(cluster.voter(leader).awaitCheckpointResult());
         await(() -> lowestSegmentStart(cluster.voterPath(leader)) > victimFlushed + 1,
                 "the leader purges past the isolated follower");
+        SteadyLeader.require(cluster.voter(leader), "while it purged its log");
         if (otherPurges) {
             cluster.voter(other).requestCheckpoint();
             checkpointIndex(cluster.voter(other).awaitCheckpointResult());
@@ -469,14 +496,28 @@ class PointInstallCrashIT {
         }
     }
 
-    /** Tells the state of every voter if the install does not get there: another leader may need no install. */
-    private static FollowerInstall.Step awaitInstallStep(Processes cluster, int installing) throws Exception {
-        try {
-            return cluster.voter(installing).awaitInstallStep();
-        } catch (IOException missed) {
-            throw new AssertionError("Voter " + installing + " did not reach the install step\n"
-                    + PointVoterProcess.describeAll("voters", cluster.size(), cluster::voter), missed);
+    /**
+     * Waits until the install is held at its armed step. If the leadership moves first, the next leader may not need an
+     * install: the follower must then catch up without one, and the scenario starts again.
+     */
+    private static FollowerInstall.Step awaitInstallStep(Processes cluster, int leader, int installing)
+            throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(90).toNanos();
+        while (!cluster.voter(installing).heldAtInstallStep()) {
+            if (cluster.voter(installing).isAlive() && System.nanoTime() < deadline) {
+                if (!cluster.voter(leader).sampleProgress().leader()
+                        && !cluster.voter(installing).heldAtInstallStep()) {
+                    cluster.voter(installing).releaseInstallStep();
+                    awaitCaughtUp(cluster, -1);
+                    throw new SteadyLeader.Moved("before the install, and the follower caught up");
+                }
+                TimeUnit.MILLISECONDS.sleep(100);
+            } else {
+                fail("Voter " + installing + " did not reach the install step\n"
+                        + PointVoterProcess.describeAll("voters", cluster.size(), cluster::voter));
+            }
         }
+        return cluster.voter(installing).awaitInstallStep();
     }
 
     /** Waits until a voter reports that it leads, without needing a quorum to commit anything. */

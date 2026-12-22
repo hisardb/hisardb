@@ -29,6 +29,10 @@ class PointInstallTailIT {
     @Test
     @Timeout(300)
     void anOldLeaderKilledDuringItsInstallCatchesUpWithoutFurtherWrites() throws Exception {
+        SteadyLeader.run(directory, this::killDuringTheInstall);
+    }
+
+    private void killDuringTheInstall(Path directory) throws Exception {
         try (var cluster = new VoterProcesses(directory, VoterDisks.normal(directory),
                 PointVoterProcess.Options.INSTALLING, List.of())) {
             cluster.start();
@@ -92,6 +96,7 @@ class PointInstallTailIT {
                     return;
                 }
             }
+            SteadyLeader.require(leader, "while it purged its log");
             assertTrue(System.nanoTime() < until, state);
             TimeUnit.MILLISECONDS.sleep(100);
         }
