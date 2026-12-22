@@ -121,19 +121,8 @@ class PointRaftLogTruncationDiskFaultIT {
                         "entry " + index + ", which the victim reported flushed, survives the cut");
             }
             if (filesystem.equals("ext4-nojournal")) {
-                // Without a journal a power loss can leave the inode bitmap behind the files, and creating a file can
-                // then fail with EIO. Such a filesystem is checked before it is used again.
-                for (int i = 0; i < 4; i++) {
-                    Path probe = victimLog.resolve("probe-" + i);
-                    try {
-                        Files.createFile(probe);
-                        Files.delete(probe);
-                        System.out.println("Created a file before the check");
-                    } catch (java.io.IOException refused) {
-                        System.out.println("No new file before the check: " + refused);
-                    }
-                }
-                System.out.println(DiskFaultDevice.ext4Messages());
+                // Without a journal a power loss leaves the inode bitmap behind the files. Until e2fsck has run, creating
+                // a file, as the restart does first, can then fail with EIO ("doubly allocated?").
                 System.out.println(device.repair());
                 assertEquals(truncated.terms(), terms(victimLog), "the check changes no log entry");
             }

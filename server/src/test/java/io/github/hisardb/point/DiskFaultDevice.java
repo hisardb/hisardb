@@ -195,11 +195,6 @@ final class DiskFaultDevice implements AutoCloseable {
         return "e2fsck status " + check.exitValue() + "\n" + report;
     }
 
-    /** What the kernel last logged about ext4, which names the damage behind an I/O error. */
-    static String ext4Messages() throws IOException, InterruptedException {
-        return sudo("sh", "-c", "dmesg | grep EXT4-fs | tail -n 12");
-    }
-
     /**
      * Bind-mounts {@code source}, a directory outside this device, at {@code target}, a directory on it, so that a
      * subtree of the voter stays on the normal disk. The bind is undone before every unmount and redone after every
@@ -328,7 +323,9 @@ final class DiskFaultDevice implements AutoCloseable {
         // The voter directory must look like any other: no lost+found next to the Raft storage.
         Path lostAndFound = mountPoint.resolve("lost+found");
         if (Files.exists(lostAndFound)) {
-            sudo("rmdir", lostAndFound.toString());
+            // After a repair it can hold files that had lost their name.
+            System.out.print(sudo("find", lostAndFound.toString(), "-mindepth", "1", "-ls"));
+            sudo("find", lostAndFound.toString(), "-delete");
         }
         sudo("chown", run(List.of("id", "-u")).strip() + ":" + run(List.of("id", "-g")).strip(),
                 mountPoint.toString());
