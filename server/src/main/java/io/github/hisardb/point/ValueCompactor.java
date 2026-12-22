@@ -165,12 +165,11 @@ final class ValueCompactor {
                     names.add(name);
                 }
                 step.other = !table;
-                step.overrun = bytes > step.planned;
                 // A step into the last level plans no room for a compaction that follows. If RocksDB starts at a higher
                 // level instead, one may follow.
-                long pass = Math.addExact(bytes, step.limits.follow(info.outputLevel(), step.last));
-                if (!step.overrun && pass > step.room) {
-                    step.blocked = new Blocked(names, pass);
+                long follow = step.limits.follow(info.outputLevel(), step.last);
+                if (bytes > step.planned || Math.addExact(bytes, follow) > step.room) {
+                    step.blocked = new Blocked(names, bytes, follow);
                     step.overrun = true;
                 }
             } catch (IOException | RuntimeException unknown) {
@@ -205,8 +204,8 @@ final class ValueCompactor {
         }
     }
 
-    /** While the tables {@code inputs} exist, a step starts with them and it and what may follow take {@code bytes}. */
-    private record Blocked(List<String> inputs, long bytes) {
+    /** While the tables {@code inputs} exist, a step reads {@code bytes}, and RocksDB may then add {@code follow}. */
+    private record Blocked(List<String> inputs, long bytes, long follow) {
         private boolean holds(List<Table> tables) {
             return inputs.stream().allMatch(input -> tables.stream().anyMatch(table -> table.file().equals(input)));
         }
@@ -226,9 +225,9 @@ final class ValueCompactor {
         private final int last;
         /** Its pass reads other tables than planned, because a higher level held the key. */
         private volatile boolean other;
-        /** Its pass would have read more than planned. */
+        /** Its pass would have read more than planned, or it and what may follow do not fit. */
         private volatile boolean overrun;
-        /** Set with {@code overrun} if its pass was as small as planned, but what may follow does not fit. */
+        /** What its pass would have needed. Set with {@code overrun}. */
         private volatile Blocked blocked;
         /** The input of its pass could not be read. */
         private volatile Exception failure;
@@ -254,9 +253,9 @@ final class ValueCompactor {
     private final LongSupplier clock;
     private final int last;
     private final Set<Attempt> done = new HashSet<>();
-    /** Tables whose pass would have read more than planned. Another step changes what they meet. */
+    /** Tables for which RocksDB found nothing to compact. Another step changes what they meet. */
     private final Set<Attempt> deferred = new HashSet<>();
-    /** Steps that start at a higher level and did not fit. The same table may still be compacted from its other end. */
+    /** Steps that met more than planned, so that the next plan counts what they need or takes the table's other end. */
     private final HashMap<Start, Blocked> blocked = new HashMap<>();
     private Running running;
     private boolean closed;
@@ -301,7 +300,8 @@ final class ValueCompactor {
             }
             blocked.values().removeIf(each -> !each.holds(tables));
             var all = steps(tables, Math.toIntExact(db.getLongProperty(values, "rocksdb.base-level")), last,
-                    limits, blocked::containsKey).stream().filter(candidate -> !done.contains(candidate.table().attempt())).toList();
+                    limits, blocked::get).stream()
+                    .filter(candidate -> !done.contains(candidate.table().attempt())).toList();
             var steps = all.stream().filter(candidate -> !deferred.contains(candidate.table().attempt())).toList();
             if (steps.isEmpty()) {
                 // Deferred tables get another try at the next request.
@@ -348,13 +348,10 @@ final class ValueCompactor {
                     return canceled(needed);
                 }
                 if (current.overrun) {
-                    if (current.blocked != null) {
-                        blocked.put(Start.of(step.table(), step.key()), current.blocked);
-                        // The memtable and the margin, which the room of the pass leaves out, belong to the need.
-                        return new Result(Outcome.CANCELED, room - current.room + current.blocked.bytes());
-                    }
-                    deferred.add(step.table().attempt());
-                    return new Result(Outcome.CANCELED, needed);
+                    blocked.put(Start.of(step.table(), step.key()), current.blocked);
+                    // The memtable and the margin, which the room of the pass leaves out, belong to the need.
+                    return new Result(Outcome.CANCELED, Math.addExact(room - current.room,
+                            Math.addExact(current.blocked.bytes(), current.blocked.follow())));
                 }
             }
             throw new IOException("Compacting deleted values failed", failure);
@@ -412,10 +409,8 @@ final class ValueCompactor {
     }
 
     /** The room above the reserve that a step needs. */
-    private long needed(Step step, long fixed) {
-        var known = blocked.get(Start.of(step.table(), step.key()));
-        long bytes = Math.addExact(step.bytes(), step.follow());
-        return Math.addExact(known == null ? bytes : Math.max(bytes, known.bytes()), fixed);
+    private static long needed(Step step, long fixed) {
+        return Math.addExact(Math.addExact(step.bytes(), step.follow()), fixed);
     }
 
     /** Asks a running step to stop. The step then removes what it has written. */
@@ -449,13 +444,15 @@ final class ValueCompactor {
      * @param base the level that RocksDB compacts level 0 into
      */
     static List<Step> steps(List<Table> tables, int base, int last, Limits limits) {
-        return steps(tables, base, last, limits, start -> false);
+        return steps(tables, base, last, limits, start -> null);
     }
 
-    /** As above, but a step that is blocked from one end of its table starts at the other, unless that is blocked too. */
+    /**
+     * As above, but a step that met more than planned from one end of its table counts what it met, and starts at the
+     * other end if that needs less.
+     */
     private static List<Step> steps(List<Table> tables, int base, int last, Limits limits,
-            java.util.function.Predicate<Start> blocked) {
-        long reach = limits.reach();
+            java.util.function.Function<Start, Blocked> blocked) {
         var levels = new HashMap<Integer, List<Table>>();
         for (var table : tables) {
             levels.computeIfAbsent(table.level(), level -> new ArrayList<>()).add(table);
@@ -475,24 +472,33 @@ final class ValueCompactor {
             boolean covered = covered(table.smallest(), table, tables);
             byte[] key = covered ? table.largest() : table.smallest();
             covered = covered && covered(key, table, tables);
-            if (blocked.test(Start.of(table, key))) {
-                byte[] other = key == table.smallest() ? table.largest() : table.smallest();
-                if (!blocked.test(Start.of(table, other))) {
-                    key = other;
-                    covered = covered(key, table, tables);
-                }
-            }
             long olderEntries = older.stream().mapToLong(Table::entries).sum();
             double freed = bytes(older) * Math.min(1, (double) table.entries() / Math.max(1, olderEntries));
-            int output = table.level() == 0 ? base : table.level() + 1;
-            long bytes = pass(key, levels, table.level(), output, reach);
-            long follow = limits.follow(output, last);
-            steps.add(new Step(table, key, covered, bytes, follow, freed / Math.max(1, bytes)));
+            var step = from(key, covered, table, levels, base, last, limits, freed, blocked);
+            if (blocked.apply(Start.of(table, key)) != null) {
+                byte[] end = key == table.smallest() ? table.largest() : table.smallest();
+                var other = from(end, covered(end, table, tables), table, levels, base, last, limits, freed, blocked);
+                step = needed(other, 0) < needed(step, 0) ? other : step;
+            }
+            steps.add(step);
         }
         steps.sort(Comparator.comparing(Step::covered).thenComparing(step -> step.table().deletions() == 0)
                 .thenComparing(Comparator.comparingDouble(Step::gain).reversed())
                 .thenComparing(step -> step.table().name()));
         return steps;
+    }
+
+    private static Step from(byte[] key, boolean covered, Table table, Map<Integer, List<Table>> levels, int base,
+            int last, Limits limits, double freed, java.util.function.Function<Start, Blocked> blocked) {
+        int output = table.level() == 0 ? base : table.level() + 1;
+        long bytes = pass(key, levels, table.level(), output, limits.reach());
+        long follow = limits.follow(output, last);
+        var known = blocked.apply(Start.of(table, key));
+        if (known != null) {
+            bytes = Math.max(bytes, known.bytes());
+            follow = Math.max(follow, known.follow());
+        }
+        return new Step(table, key, covered, bytes, follow, freed / Math.max(1, bytes));
     }
 
     /** Whether a higher table spans the key, so that it may hold it. */

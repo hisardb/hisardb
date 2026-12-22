@@ -445,6 +445,51 @@ class ValueCompactorTest {
         }
     }
 
+    /**
+     * A level 0 table that holds end keys of many tables makes their steps read more than planned. In the same room each
+     * end is canceled once at most, a table with a free end is compacted from there, and more room runs the others.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stepsThatReadMoreThanPlannedAreNotCanceledForever(boolean both) throws Exception {
+        try (var store = twoLevels()) {
+            store.delete(1);
+            for (int i = 0; i < 8; i++) {
+                store.ingest(100_100 + i * 110_000, 100, 9, 25 * KIB);
+            }
+            for (int i = 0; i < 8; i++) {
+                store.delete(100_900 + i * 110_000);
+                if (both) {
+                    store.delete(100_100 + i * 110_000);
+                }
+            }
+            store.delete(1_000_000);
+            store.image();
+            long room = 2 * REACH + LIMITS.margin() + 128 * KIB;
+            int canceled = 0;
+            ValueCompactor.Result result;
+            do {
+                result = store.compactor.step(room, step -> {});
+                assertTrue(result.outcome() == Outcome.CANCELED || result.outcome() == Outcome.COMPACTED
+                        || result.outcome() == Outcome.NO_ROOM, result.toString());
+                if (result.outcome() == Outcome.CANCELED) {
+                    canceled++;
+                    assertTrue(result.bytes() > room, result.toString());
+                }
+                assertTrue(canceled <= 16, "each end is canceled once");
+            } while (result.outcome() != Outcome.NO_ROOM);
+            assertTrue(canceled > 0);
+            assertEquals(both ? 8 : 0, store.tables(5));
+            for (int i = 0; i < 20; i++) {
+                assertEquals(result, store.compactor.step(room, step -> {
+                    throw new AssertionError("no step may run");
+                }));
+            }
+            assertEquals(Outcome.COMPACTED, store.compactor.step(result.bytes(), step -> {}).outcome());
+            store.verify();
+        }
+    }
+
     /** The other end of that table may start as planned, whether the first end's key is in level 0 or the memtable. */
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
