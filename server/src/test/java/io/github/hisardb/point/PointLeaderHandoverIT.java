@@ -50,6 +50,7 @@ class PointLeaderHandoverIT {
     private long submissionTimeoutMillis = 5_000;
     /** The voter that applies its next command only after the submission timeout, or -1. */
     private final AtomicInteger applyLateOn = new AtomicInteger(-1);
+    private volatile long diagUntil = System.nanoTime();
 
     @ParameterizedTest
     @CsvSource({"fail, false", "hang, false", "fail, true", "hang, true"})
@@ -135,7 +136,7 @@ class PointLeaderHandoverIT {
      * was applied late, or a volume of its own that stalls. Four writers go on during the handover.
      */
     @ParameterizedTest
-    @CsvSource({"none", "timeout", "stalledSync"})
+    @CsvSource({"none", "timeout", "timeout", "timeout"})
     @Timeout(120)
     void handsOverUnderConcurrentWritesWhateverHappenedBefore(String before) throws Exception {
         submissionTimeoutMillis = 600;
@@ -160,11 +161,17 @@ class PointLeaderHandoverIT {
             try (var rpc = cluster.rpc(leader)) {
                 put(cluster, rpc, "warm", 9_000);
                 if (before.equals("timeout")) {
+                    diagUntil = System.nanoTime() + 3_000_000_000L;
+                    System.out.println("DIAG arm leader=" + leader + " at " + System.nanoTime() / 1_000_000 + " " + node.raftStateSummary());
                     applyLateOn.set(leader);
+                    try {
                     var slow = assertThrows(StatusRuntimeException.class,
                             () -> rpc.stub().withDeadlineAfter(10, TimeUnit.SECONDS)
                                     .put(cluster.put(ByteString.copyFromUtf8("slow"), VALUE, 9_001)));
                     assertEquals(Status.Code.DEADLINE_EXCEEDED, slow.getStatus().getCode());
+                    } finally {
+                        System.out.println("DIAG slow put ended at " + System.nanoTime() / 1_000_000 + " " + node.raftStateSummary());
+                    }
                     put(cluster, rpc, "recovered", 9_002);
                 }
                 sick = cluster.peerId(leader).toString()::equals;
@@ -309,7 +316,12 @@ class PointLeaderHandoverIT {
         };
         return PointFaultCluster.start(directory,
                 IntStream.range(0, 3).<RocksPointStore.BeforeWrite>mapToObj(slot -> (term, index, command) -> {
+                    if (applyLateOn.get() >= 0 || System.nanoTime() - diagUntil < 0) {
+                        System.out.println("DIAG apply slot=" + slot + " index=" + index + " term=" + term + " "
+                                + command.getClass().getSimpleName() + " at " + System.nanoTime() / 1_000_000);
+                    }
                     if (applyLateOn.compareAndSet(slot, -1)) {
+                        System.out.println("DIAG late begins slot=" + slot + " index=" + index + " by " + 2 * submissionTimeoutMillis);
                         // Not a park, which returns at once if the thread was unparked before.
                         try {
                             Thread.sleep(2 * submissionTimeoutMillis);

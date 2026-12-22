@@ -1011,7 +1011,20 @@ class PointFollowerInstallIT {
             assertTrue(follower.logProgress().applied() < needed - 1, "the follower has not applied what the leader needs");
             follower.machine().repeatInstallNotification(
                     org.apache.ratis.server.protocol.TermIndex.valueOf(1, needed));
-            await(() -> follower.machine().installTarget() != null, "the voter adopts the offer");
+            long diag = System.nanoTime();
+            var last = new java.util.concurrent.atomic.AtomicReference<String>("");
+            try {
+                await(() -> {
+                    String now = "applied=" + follower.logProgress().applied() + " target=" + follower.machine().installTarget()
+                            + " reloads=" + follower.reloadsStarted() + " failure=" + follower.machine().diagInstallFailure();
+                    if (!now.equals(last.getAndSet(now))) {
+                        System.out.println("DIAG +" + (System.nanoTime() - diag) / 1_000_000 + "ms needed=" + needed + " base=" + base + " " + now);
+                    }
+                    return follower.machine().installTarget() != null;
+                }, "the voter adopts the offer");
+            } finally {
+                System.out.println("DIAG end " + follower.raftStateSummary());
+            }
             slow.set(-1);
             await(() -> follower.reloadsStarted() > 0 || follower.health().stopped(), "the voter reloads");
             assertTrue(skippedPast.get(), "an entry beyond the offer was skipped");

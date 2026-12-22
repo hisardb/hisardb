@@ -1279,6 +1279,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
         return true;
     }
 
+    String diagInstallFailure() {
+        return install == null ? "none" : String.valueOf(install.lastFailure());
+    }
+
     void useInstall(FollowerInstall install) {
         this.install = install;
     }
