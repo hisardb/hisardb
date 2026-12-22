@@ -271,7 +271,7 @@ class ValueCompactorTest {
      * more to the disk than planned, the steps end, every entry stays right, and the store ends near its live size.
      *
      * <p>Seed 6 takes about 100 steps, each with a synced image. On a disk shared with other suites that took more than
-     * 120 s three times, without a single slow step (34 s alone).
+     * 120 s three times, without a single slow step (14 to 36 s otherwise).
      */
     @Timeout(360)
     @ParameterizedTest
