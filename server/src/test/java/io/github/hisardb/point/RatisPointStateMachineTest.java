@@ -483,21 +483,50 @@ final class RatisPointStateMachineTest {
         }
     }
 
+    /** M1-35: the log can be committed past the offer, so such an entry is skipped like one the base covers. */
     @Test
-    void anEntryBeyondTheOfferedBaseDuringAnInstallFencesTheNodeForGood() throws IOException {
+    void anEntryBeyondTheOfferedBaseIsSkippedAndAnInstallWithoutABaseThenFailsStop() throws IOException {
         try (var machine = createMachine()) {
             var stops = new java.util.ArrayList<String>();
             machine.useFailStop((reason, cause) -> stops.add(reason));
             machine.notifyTermIndexUpdated(1, 0);
             machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 10));
             machine.notifyTermIndexUpdated(1, 11);
+            assertFalse(machine.isFenced(), "the reload would replay it from the log");
+            assertEquals(0, machine.getLastAppliedTermIndex().getIndex(), "the store was not advanced");
             machine.abortInstall();
-            // Lifting the flag does not lift the fence, and the latched failure names the cause.
-            var failure = assertThrows(IOException.class, machine::checkActive);
-            assertEquals("An entry beyond the offered base arrived during an install", failure.getMessage());
             assertTrue(machine.isFenced());
-            assertEquals(java.util.List.of("An entry beyond the offered base arrived during an install"), stops,
-                    "class B fails stop");
+            assertEquals(java.util.List.of("Entries were skipped for an install that did not complete"), stops);
+        }
+    }
+
+    /** M1-35: an append queued before the install puts an entry of another term at the base after the last look. */
+    @Test
+    void anAnswerThatTheLogContradictsWhenRatisConsumesItFailsStopBeforeRatisMovesItsLog() throws IOException {
+        try (var machine = createMachine()) {
+            var stops = new java.util.ArrayList<String>();
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            var held = new java.util.concurrent.atomic.AtomicReference<org.apache.ratis.server.protocol.TermIndex>();
+            machine.useDivisionLog(new RatisPointStateMachine.DivisionLog() {
+                @Override
+                public org.apache.ratis.server.protocol.TermIndex at(long index) {
+                    return index == 10 ? held.get() : null;
+                }
+
+                @Override
+                public long committed() {
+                    return 0;
+                }
+            });
+            machine.notifyTermIndexUpdated(1, 0);
+            var base = org.apache.ratis.server.protocol.TermIndex.valueOf(2, 10);
+            machine.beginInstall(base);
+            machine.adopted(base);
+            assertFalse(machine.logContradicts(base));
+            // The log's term is the higher one here.
+            held.set(org.apache.ratis.server.protocol.TermIndex.valueOf(3, 10));
+            assertThrows(IllegalStateException.class, machine::pause);
+            assertEquals(java.util.List.of(RatisPointStateMachine.INSTALL_DROPS_LOG_TAIL), stops);
         }
     }
 

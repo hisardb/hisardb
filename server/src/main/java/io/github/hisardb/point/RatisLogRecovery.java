@@ -191,17 +191,23 @@ final class RatisLogRecovery {
         // that does not match an installed snapshot. The entry at the base cannot be compared, so its term is only
         // bounded by the persisted Raft term: the install refuses an offer whose term is above the local term.
         long lastRetained = prefix.nextIndex - 1;
-        if (prefix.contradictsInstalled && (lastWitnessIndex > base.index()
-                || prefix.metadataCommitIndex >= base.index()
-                || (configuration.getTerm() != 0 && configuration.getIndex() >= base.index()))) {
+        boolean contradicts = prefix.contradictedFrom < Long.MAX_VALUE;
+        if (contradicts) {
             // Ratis applies an entry, and writes its configuration file from one, only once it is committed. A
             // committed entry at or after the contradiction means that two histories were committed.
-            throw new StorageErrors.CheckFailed(
-                    "The retained Raft log holds committed entries that contradict the installed base " + base);
+            String committed = lastWitnessIndex > base.index() ? "an applied position after the base"
+                    : prefix.metadataCommitIndex >= prefix.contradictedFrom ? "the commit index in the log"
+                    : configuration.getTerm() != 0 && configuration.getIndex() >= prefix.contradictedFrom
+                            ? "the applied configuration" : null;
+            if (committed != null) {
+                throw new StorageErrors.CheckFailed("The retained Raft log holds committed entries that contradict the "
+                        + "installed base " + base + ", by " + committed);
+            }
         }
-        // The same holds when the log reaches the base but has another term there (M1-35). The base is committed, so
-        // that entry and every later one never were: the tail of a leader that was cut off. It goes with the rest.
-        boolean baseAhead = installedBase && (lastRetained < base.index() || prefix.contradictsInstalled);
+        // The same holds when the log reaches the base but has another term there, or at an earlier committed position
+        // (M1-35). That entry and every later one were then never committed: the tail of a leader that was cut off. It
+        // goes with the rest.
+        boolean baseAhead = installedBase && (lastRetained < base.index() || contradicts);
         if (baseAhead && base.term() > hardTerm && !base.equals(rebuilt)) {
             throw new StorageErrors.CheckFailed("The published base term is above the persisted Raft term");
         }
@@ -230,7 +236,10 @@ final class RatisLogRecovery {
         }
         // This is a serving fence. Only RaftLogBase.open and live Raft consensus
         // establish the commit index from which the fresh store can apply entries.
-        long fence = Math.max(lastWitnessIndex, Math.max(prefix.metadataCommitIndex, configuration.getIndex()));
+        // The entry that a notification's configuration names may never commit. If the leader that sent it is lost, the
+        // group's log can end below that index, and a fence there would refuse every request for good (M1-35).
+        long fence = Math.max(lastWitnessIndex,
+                Math.max(prefix.metadataCommitIndex, fromNotification ? -1 : configuration.getIndex()));
         var coveredSegments = new ArrayList<Path>();
         if (baseAhead) {
             for (var segment : segments.reversed()) {
@@ -524,8 +533,11 @@ final class RatisLogRecovery {
         private final Map<Long, Long> pendingWitnesses;
         /** The published base if an install or a rebuild recorded it, or null. */
         private final PointRecoveryWitness.Position installed;
-        /** Whether the log holds an entry of another term at {@link #installed}. */
-        private boolean contradictsInstalled;
+        /**
+         * The first index at which the log holds another term than {@link #installed} or a witness at or below it, or
+         * {@code Long.MAX_VALUE}. A witness below it can be an earlier base whose log a stopped start did not drop yet.
+         */
+        private long contradictedFrom = Long.MAX_VALUE;
         private long nextIndex;
         private long lastTerm;
         private long metadataCommitIndex = -1;
@@ -573,9 +585,19 @@ final class RatisLogRecovery {
                     throw new StorageErrors.CheckFailed("Invalid Raft prefix at index " + nextIndex);
                 }
                 Long witnessedTerm = pendingWitnesses.remove(nextIndex);
-                if (installed != null && nextIndex == installed.index() && entry.getTerm() != installed.term()) {
-                    contradictsInstalled = true;
-                } else if (witnessedTerm != null && witnessedTerm != entry.getTerm()) {
+                if (installed != null && nextIndex == installed.index()) {
+                    witnessedTerm = installed.term();
+                }
+                boolean differs = witnessedTerm != null && witnessedTerm != entry.getTerm();
+                if (installed != null && nextIndex <= installed.index() && witnessedTerm != null
+                        && (differs || contradictedFrom < nextIndex)) {
+                    if (!differs) {
+                        // Two logs that agree on an entry agree on every earlier one.
+                        throw new StorageErrors.CheckFailed("The retained Raft log holds the committed position "
+                                + nextIndex + " but contradicts an earlier one at " + contradictedFrom);
+                    }
+                    contradictedFrom = Math.min(contradictedFrom, nextIndex);
+                } else if (differs) {
                     throw new StorageErrors.CheckFailed(
                             "Retained Raft term disagrees with durably applied point position " + nextIndex);
                 }

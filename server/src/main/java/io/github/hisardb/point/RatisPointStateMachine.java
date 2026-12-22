@@ -1392,18 +1392,19 @@ final class RatisPointStateMachine extends BaseStateMachine {
     /**
      * While an install is pending, an entry at or below the offered position needs no apply: the base covers it. Once
      * the answer is given, no entry needs one: the reload resets the applied position to the base and Ratis replays
-     * the log after it. An entry beyond the offer before the answer is unexpected and fences the node.
+     * the log after it. The same holds for an entry beyond the offer before the answer: the log can be committed past
+     * the offer (M1-35). If the install then ends without a base, {@link #abortInstall} fails stop, because the store
+     * misses what was skipped.
      */
     private boolean coveredByInstall(long index) {
         if (!installing) {
             return false;
         }
-        var target = installTarget;
-        if (failure == null && target != null && (index <= target.getIndex() || pendingInstall != null)) {
+        if (failure == null && installTarget != null) {
             skippedDuringInstall = true;
             return true;
         }
-        fenceForGood("An entry beyond the offered base arrived during an install", null);
+        fenceForGood("Entry " + index + " arrived while the node was stopped for an install", null);
         return false;
     }
 
@@ -1425,23 +1426,44 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /** The division's current Raft term, which Ratis persists before it acts on a leader's notification. */
+    /** The division's Raft log. A seam so that unit tests without a Ratis division can supply it. */
+    interface DivisionLog {
+        /** The entry's position, or null if the log does not hold the index. */
+        TermIndex at(long index) throws IOException;
+
+        long committed() throws IOException;
+    }
+
+    private volatile DivisionLog divisionLog = new DivisionLog() {
+        @Override
+        public TermIndex at(long index) throws IOException {
+            var server = getServer().getNow(null);
+            return server == null ? null : server.getDivision(getGroupId()).getRaftLog().getTermIndex(index);
+        }
+
+        @Override
+        public long committed() throws IOException {
+            var server = getServer().getNow(null);
+            return server == null ? -1 : server.getDivision(getGroupId()).getRaftLog().getLastCommittedIndex();
+        }
+    };
+
+    void useDivisionLog(DivisionLog log) {
+        this.divisionLog = log;
+    }
+
     /**
      * Whether the division's log holds an entry of another term at {@code base}, a committed position. That entry and
-     * every later one are then uncommitted. False without a division, as in unit tests.
+     * every later one are then uncommitted.
      */
     boolean logContradicts(TermIndex base) throws IOException {
-        var server = getServer().getNow(null);
-        if (server == null) {
-            return false;
-        }
-        var own = server.getDivision(getGroupId()).getRaftLog().getTermIndex(base.getIndex());
+        var own = divisionLog.at(base.getIndex());
         return own != null && own.getTerm() != base.getTerm();
     }
 
     /** Whether {@link #logContradicts} holds at an index that this voter knows to be committed: two histories. */
     boolean committedEntryContradicts(TermIndex base) throws IOException {
-        return logContradicts(base) && getServer().getNow(null).getDivision(getGroupId()).getRaftLog()
-                .getLastCommittedIndex() >= base.getIndex();
+        return logContradicts(base) && divisionLog.committed() >= base.getIndex();
     }
 
     long currentTerm() throws IOException {
@@ -1601,7 +1623,36 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     @Override
-    public synchronized void pause() {
+    public void pause() {
+        refuseContradictedAnswer();
+        pauseLocked();
+    }
+
+    /**
+     * Ratis is about to move its log to the answered base. An append that was queued before the install can have put an
+     * entry of another term at the base after {@link FollowerInstall} looked (M1-35). Ratis would keep it. Ratis holds
+     * the server's monitor here and in every write of a follower's log, so no entry can follow this check: a queued one
+     * then fails the check of its previous entry. Throwing leaves Ratis's log as it is, and the restart drops it.
+     */
+    private void refuseContradictedAnswer() {
+        TermIndex base;
+        synchronized (this) {
+            base = installObserver == null ? pendingInstall : null;
+        }
+        // Reading the log takes its lock, so this monitor is not held.
+        try {
+            if (base == null || !logContradicts(base)) {
+                return;
+            }
+        } catch (IOException unavailable) {
+            failStop("The log could not be compared with the installed base", unavailable);
+            throw new java.io.UncheckedIOException(unavailable);
+        }
+        failStop(INSTALL_DROPS_LOG_TAIL, null);
+        throw new IllegalStateException(INSTALL_DROPS_LOG_TAIL);
+    }
+
+    private synchronized void pauseLocked() {
         // ADR 0009 decision A6: Ratis calls this under its server monitor, so it only raises the cancel flag.
         cancelPublication();
         var observer = installObserver;

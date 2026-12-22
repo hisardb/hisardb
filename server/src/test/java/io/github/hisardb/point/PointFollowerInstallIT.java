@@ -743,7 +743,8 @@ class PointFollowerInstallIT {
             var committed = org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
                     () -> RatisLogRecovery.verify(raft, cluster.group(), cluster.incarnation(), size, older, inside,
                             java.util.List.of(inside)));
-            assertTrue(committed.getMessage().contains("committed entries that contradict"), committed.getMessage());
+            assertTrue(committed.getMessage().contains("by an applied position after the base"), committed.getMessage());
+            checkContradictionRules(cluster, raft, tail, base, inside);
 
             try (var again = restart(cluster, tail.old())) {
                 assertEquals(base.index(), again.restoredFrom().orElseThrow().getIndex());
@@ -751,6 +752,148 @@ class PointFollowerInstallIT {
                 long target = node.logProgress().committed();
                 await(() -> again.logProgress().applied() >= target, "the restarted voter follows");
             }
+        }
+    }
+
+    /** The rest of the restart's rules for a contradicting log, on copies of the stopped voter's log. */
+    private void checkContradictionRules(PointFaultCluster cluster, java.nio.file.Path raft, Tail tail,
+            PointRecoveryWitness.Position base, PointRecoveryWitness.Position inside) throws Exception {
+        var size = SizeInBytes.valueOf("4MB");
+        // An earlier base that an unfinished start left behind contradicts the log as well (the review's fault 1).
+        var both = java.util.List.of(inside, base);
+        assertFalse(RatisLogRecovery.verify(raft, cluster.group(), cluster.incarnation(), size, both, base,
+                java.util.List.of(base)).coveredSegments().isEmpty());
+        // The log cannot hold a committed position after it contradicts one.
+        var agreeing = java.util.List.of(inside, new PointRecoveryWitness.Position(tail.term(), base.index()));
+        refused("contradicts an earlier one", cluster, raft, agreeing, agreeing.getLast());
+        // The log's own metadata says that index 1 is committed.
+        var early = new PointRecoveryWitness.Position(base.term(), 1);
+        refused("by the commit index in the log", cluster, raft, java.util.List.of(early), early);
+
+        // An applied configuration entry in the tail. One from a notification has no term and says nothing.
+        var copy = directory.resolve("contradiction-copy");
+        copyTree(raft, copy);
+        var file = copy.resolve(cluster.group().getGroupId().getUuid().toString()).resolve("current/raft-meta.conf");
+        var configuration = org.apache.ratis.proto.RaftProtos.LogEntryProto.parseFrom(java.nio.file.Files.readAllBytes(file));
+        java.nio.file.Files.write(file, configuration.toBuilder().setTerm(tail.term()).setIndex(base.index()).build()
+                .toByteArray());
+        refused("by the applied configuration", cluster, copy, java.util.List.of(base), base);
+        java.nio.file.Files.write(file, configuration.toBuilder().setTerm(0).setIndex(base.index() + 500).build()
+                .toByteArray());
+        var accepted = RatisLogRecovery.verify(copy, cluster.group(), cluster.incarnation(), size,
+                java.util.List.of(base), base, java.util.List.of(base));
+        assertEquals(base.index(), accepted.replayThroughIndex(), "the fence ignores the leader's configuration index");
+
+        // A stop inside the removal leaves a shorter log, which the next start accepts and removes.
+        int segments = accepted.coveredSegments().size();
+        for (int left = segments; left > 0; left--) {
+            var again = RatisLogRecovery.verify(copy, cluster.group(), cluster.incarnation(), size,
+                    java.util.List.of(base), base, java.util.List.of(base));
+            assertEquals(left, again.coveredSegments().size());
+            java.nio.file.Files.delete(again.coveredSegments().getFirst());
+        }
+    }
+
+    private static void refused(String reason, PointFaultCluster cluster, java.nio.file.Path raft,
+            java.util.List<PointRecoveryWitness.Position> witnesses, PointRecoveryWitness.Position base) {
+        var failure = org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
+                () -> RatisLogRecovery.verify(raft, cluster.group(), cluster.incarnation(), SizeInBytes.valueOf("4MB"),
+                        witnesses, base, java.util.List.of(base)));
+        assertTrue(failure.getMessage().contains(reason), failure.getMessage());
+    }
+
+    private static void copyTree(java.nio.file.Path from, java.nio.file.Path to) throws java.io.IOException {
+        try (var paths = java.nio.file.Files.walk(from)) {
+            for (var path : (Iterable<java.nio.file.Path>) paths::iterator) {
+                java.nio.file.Files.copy(path, to.resolve(from.relativize(path).toString()));
+            }
+        }
+    }
+
+    /**
+     * M1-35: the configuration that came with the notification names an entry of the leader that never committed. That
+     * leader is lost. The restarted voter leads the rest of the group, whose log ends below that index, and serves.
+     */
+    @Test
+    @Timeout(300)
+    void aRestartedVoterServesAlthoughTheNotifyingLeadersConfigurationEntryIsLost() throws Exception {
+        var cut = java.util.concurrent.ConcurrentHashMap.<RaftPeerId>newKeySet();
+        var mute = new java.util.concurrent.atomic.AtomicReference<RaftPeerId>();
+        java.util.function.BiPredicate<RaftPeerId, RaftPeerId> open =
+                (from, to) -> !cut.contains(from) && !cut.contains(to) && !from.equals(mute.get());
+        var hooks = java.util.List.<RocksPointStore.BeforeWrite>of((t, i, c) -> {}, (t, i, c) -> {}, (t, i, c) -> {});
+        try (var cluster = PointFaultCluster.start(directory, hooks, java.util.List.of(i -> {}, i -> {}, i -> {}),
+                open::test, PointFollowerInstallIT::installing, x -> {});
+                var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            int old = cluster.awaitLeader();
+            write(cluster, old, 1, 5);
+            var follower = cluster.nodes().get(old);
+            for (var node : cluster.nodes()) {
+                awaitApplied(node, follower.logProgress().committed());
+            }
+            try (var rpc = cluster.rpc(old)) {
+                cut.add(cluster.peerId(old));
+                strand(cluster, pool, rpc, 1_000, 80);
+            }
+            int leader = cluster.awaitLeaderExcluding(old);
+            int other = 3 - old - leader;
+            var node = cluster.nodes().get(leader);
+            var third = cluster.nodes().get(other);
+            write(cluster, leader, 100, 12, 3_500);
+            await(() -> {
+                node.takeCheckpoint(30);
+                Thread.sleep(300);
+                return node.publishedBase().orElseThrow().getIndex() == lastLogIndex(node)
+                        && lastLogIndex(third) == lastLogIndex(node);
+            }, "a base at the end of both logs");
+            long end = lastLogIndex(node);
+            try (var rpc = cluster.rpc(leader)) {
+                cut.add(cluster.peerId(other));
+                strand(cluster, pool, rpc, 7_000, 20);
+            }
+            cut.remove(cluster.peerId(old));
+            await(() -> follower.health().stopped(), "the voter publishes the base and stops");
+            assertEquals(RatisPointStateMachine.INSTALL_DROPS_LOG_TAIL, follower.health().reason());
+            follower.close();
+            node.close();
+            var file = cluster.voterRoot(old).resolve("raft").resolve(cluster.group().getGroupId().getUuid().toString())
+                    .resolve("current/raft-meta.conf");
+            var named = org.apache.ratis.proto.RaftProtos.LogEntryProto.parseFrom(java.nio.file.Files.readAllBytes(file));
+            assertEquals(0, named.getTerm(), "the configuration came with the notification");
+            assertTrue(named.getIndex() > end + 10, "it names a lost entry: " + named.getIndex() + " after " + end);
+
+            // The third voter answers but does not campaign until the restarted one leads.
+            mute.set(cluster.peerId(other));
+            cut.clear();
+            try (var again = RatisPointNode.recover(cluster.voterRoot(old), cluster.peerId(old), cluster.group(),
+                    cluster.incarnation(), (t, i, c) -> {}, open::test, PointFollowerInstallIT::installing)) {
+                await(() -> again.raftStateSummary().contains("role=LEADER"), "the restarted voter leads");
+                mute.set(null);
+                await(() -> {
+                    try (var rpc = new PointFaultCluster.Rpc(again, PointFaultCluster.CLOCK)) {
+                        rpc.stub().withDeadlineAfter(2, TimeUnit.SECONDS).put(cluster.put(
+                                ByteString.copyFromUtf8("later"), ByteString.copyFromUtf8("v"), 9_000));
+                        return true;
+                    } catch (io.grpc.StatusRuntimeException notYet) {
+                        return false;
+                    }
+                }, "a write commits: " + again.raftStateSummary());
+                assertTrue(again.logProgress().committed() < named.getIndex(), "the group is still below that index");
+            }
+        }
+    }
+
+    /** Sends writes that a cut-off leader appends and never commits, and waits until they have failed. */
+    private static void strand(PointFaultCluster cluster, java.util.concurrent.ExecutorService pool,
+            PointFaultCluster.Rpc rpc, int from, int count) throws Exception {
+        var sent = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+        for (int i = 0; i < count; i++) {
+            int suffix = from + i;
+            sent.add(pool.submit(() -> rpc.stub().withDeadlineAfter(2, TimeUnit.SECONDS).put(cluster.put(
+                    ByteString.copyFromUtf8("lost"), ByteString.copyFromUtf8("v"), suffix))));
+        }
+        for (var one : sent) {
+            org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.ExecutionException.class, one::get);
         }
     }
 

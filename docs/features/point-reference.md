@@ -520,6 +520,13 @@ Before this change the voter waited for a base at the end of its own log. On an 
 
 `PointFollowerInstallIT` reaches both cases in a cluster. `aFormerLeaderWhoseTailEndsAboveTheGroupsLogInstallsAndCommitsWithoutTheThirdVoter` keeps the third voter closed. `aRestartDropsATailThatContradictsTheInstalledBaseAtItsEnd` also checks the restart rules on the same files. Both fail without the change. The stop is a fenced node and an orderly close in these tests, not a kill or a power loss.
 
+An independent review of the first version found two blockers, both reproduced and fixed:
+
+- **A rebuild that stopped after it recorded a base inside the tail** refused every later start once the peers offered a later base, because the recorded base also contradicted the log. `PointBaseRebuildIT` covers it.
+- **The serving fence** took the index of the configuration that came with the notification. That entry of the leader may never commit. If the leader was lost, the restarted voter could lead the group and refuse every request. A fence no longer uses such a configuration. `PointFollowerInstallIT.aRestartedVoterServesAlthoughTheNotifyingLeadersConfigurationEntryIsLost` covers it.
+
+It also found two narrower paths by reading: a voter whose log is committed beyond the offered base stopped although it could go on, and an append queued before the install could put another term at the base after the check. Both are fixed and have unit tests only; no cluster run reached them.
+
 ## Leader changes and fail stop during a follower install
 
 M1-02e6d covers leader and term changes during an install and puts the layered fail stop of [ADR 0003](../adr/0003-follower-checkpoint-install.md) decision 6 in place for M1.
