@@ -70,12 +70,6 @@ Evidence:
 
 A failed write of `raft-meta` still halts the process (M1-22). Two paths reach it outside a running group: formatting at startup, where Ratis would fail the start anyway, and a group removal racing an election or a vote, which would turn the removal into a process halt. HisarDB does not remove groups; adding group removal must revisit that halt. The patch is removed once HisarDB moves to a Ratis release with RATIS-2761 and the leader change above.
 
-### Amendment: ending the process without exit handlers (M1-27; proposed December 22, 2026, waiting for maintainer approval)
-
-When the term and vote cannot be persisted, `RaftStorageMetadataFileImpl` stops the process with `Runtime.halt(70)` (M1-22). It ends in the C library's `exit`, whose handlers wait for RocksDB's background threads. So the process lives on until a running compaction ends, and on a hung device it may never end. With the RocksDB event listener of [ADR 0009 decision F](0009-checkpoint-off-the-apply-path.md#f-compacting-deleted-and-overwritten-values-below-normal) it never ends, because RocksDB's thread cannot enter a JVM that is exiting ([measurements](../research/2026-12-22-bounded-compaction.md#ending-the-process)).
-
-The patched class now calls `io.github.hisardb.ratis.ProcessExit`, a class of this project in the same artifact. It calls `_exit` through the JDK's foreign function API and falls back to `halt`. The status, the printed line and the moment stay the same. `FailStopExitTest` stops a process this way during a compaction.
-
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).

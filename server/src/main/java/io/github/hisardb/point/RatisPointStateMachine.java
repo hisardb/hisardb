@@ -375,9 +375,17 @@ final class RatisPointStateMachine extends BaseStateMachine {
         synchronized (snapshotLock) {
             installAttempt = true;
             installUnanswered = true;
+            // The install checks the free space, which a step must not take meanwhile. No further one starts, and a
+            // running one ends: canceling it would keep a voter that waits for space from ever compacting.
+            while (compactionStepRuns) {
+                try {
+                    snapshotLock.wait();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while waiting for a compaction step", interrupted);
+                }
+            }
         }
-        // The install checks the free space, which a step must not take meanwhile. No further step starts.
-        store.cancelCompaction();
         awaitNoPublication(false);
     }
 
@@ -627,13 +635,25 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     private boolean compactionAllowedNow() {
+        return compactionUnobstructed() && supersededTableBytes() == 0;
+    }
+
+    /** Whether replacing the published image now would give back the space of tables that only it holds. */
+    boolean imageHoldsReplacedTables() {
+        return checkpoints != null && compactionUnobstructed() && supersededTableBytes() > 0;
+    }
+
+    /** The bytes of the tables that only the published image holds, or -1 if they cannot be told now. */
+    private long supersededTableBytes() {
         try {
-            return compactionUnobstructed() && checkpoints.supersededTableBytes() == 0;
-        } catch (IOException unavailable) {
+            return checkpoints.supersededTableBytes();
+        } catch (IOException | RuntimeException unavailable) {
             if (StorageErrors.isIoError(unavailable)) {
                 failStopLater(CHECKPOINT_STORAGE_FAILED, unavailable);
+            } else {
+                LOG.log(System.Logger.Level.DEBUG, "Could not compare the image with the store", unavailable);
             }
-            return false;
+            return -1;
         }
     }
 
@@ -645,13 +665,33 @@ final class RatisPointStateMachine extends BaseStateMachine {
      */
     boolean compactDeletedValues(java.util.function.LongSupplier room) {
         long first = room.getAsLong();
-        if (!compactOnce(first, false)) {
+        if (!compactUnobstructed(first, false)) {
             return false;
         }
-        while (compactionUnobstructed() && compactOnce(room.getAsLong() - first / 2, true)) {
+        while (compactUnobstructed(room.getAsLong() - first / 2, true)) {
             // The step was counted.
         }
         return true;
+    }
+
+    /** Guarded by the snapshot lock, so that an install either keeps a step off or waits for its end. */
+    private boolean compactionStepRuns;
+
+    private boolean compactUnobstructed(long room, boolean further) {
+        synchronized (snapshotLock) {
+            if (!compactionUnobstructed()) {
+                return false;
+            }
+            compactionStepRuns = true;
+        }
+        try {
+            return compactOnce(room, further);
+        } finally {
+            synchronized (snapshotLock) {
+                compactionStepRuns = false;
+                snapshotLock.notifyAll();
+            }
+        }
     }
 
     /**
@@ -843,6 +883,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         var outcome = publication.done().join();
         var backoff = checkpointBackoff;
         if (outcome.base() != null) {
+            imagesPublished++;
             var position = TermIndex.valueOf(outcome.base().term(), outcome.base().index());
             boolean adopted;
             synchronized (this) {
@@ -868,6 +909,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
         if (publication != null) {
             publication.cancelled().set(true);
         }
+    }
+
+    /** How many images this process has published. Written under the snapshot lock. */
+    private volatile long imagesPublished;
+
+    long imagesPublished() {
+        return imagesPublished;
     }
 
     private record Publication(CheckpointStage.Captured captured, com.google.protobuf.ByteString generation,

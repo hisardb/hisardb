@@ -249,6 +249,56 @@ class PointImageRecaptureIT {
         }
     }
 
+    /**
+     * The next round starts once the image is replaced, not at the sampler's next request a minute later, also if the
+     * replacement is an ordinary checkpoint through Ratis because entries were applied meanwhile.
+     */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @Timeout(180)
+    void theNextRoundFollowsTheNewImage(boolean busy) throws Exception {
+        var entered = new CountDownLatch(PointFaultCluster.VOTERS);
+        var release = new CountDownLatch(1);
+        try (var cluster = start(step -> {
+            entered.countDown();
+            try {
+                release.await(60, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }, 60_000)) {
+            int leader = cluster.awaitLeader();
+            fillAndDelete(cluster, leader, VALUES / 2);
+            settledBases(cluster);
+            for (var node : cluster.nodes()) {
+                node.storage().useProbe(() -> R + H - 1);
+            }
+            assertTrue(entered.await(60, TimeUnit.SECONDS), "every voter starts a step");
+            if (busy) {
+                try (var rpc = cluster.rpc(leader)) {
+                    for (int i = VALUES / 2; i < VALUES; i++) {
+                        rpc.stub().withDeadlineAfter(20, TimeUnit.SECONDS)
+                                .get(io.github.hisardb.v1.GetRequest.newBuilder().setKey(key(i)).build());
+                    }
+                }
+                awaitApplied(cluster, leader);
+            }
+            release.countDown();
+            for (var node : cluster.nodes()) {
+                try {
+                    // Only a further round finds that nothing is left.
+                    await(() -> node.lastCompaction()
+                            .filter(last -> last.outcome() == ValueCompactor.Outcome.NOTHING_LEFT).isPresent(),
+                            "the next round runs");
+                } catch (AssertionError late) {
+                    throw new AssertionError(node.lastCompaction() + " steps=" + node.compactions() + " recaptures="
+                            + node.recaptures() + " base=" + node.publishedBase() + " " + node.raftStateSummary(), late);
+                }
+                assertTrue(node.compactions() > 0);
+            }
+        }
+    }
+
     /** RocksDB frees the database on close even under a compaction, so a close cancels the step and waits for it. */
     @Test
     @Timeout(180)
@@ -419,8 +469,12 @@ class PointImageRecaptureIT {
     }
 
     private PointFaultCluster start(CompactionGate noGate) throws IOException {
+        return start(noGate, 100);
+    }
+
+    private PointFaultCluster start(CompactionGate noGate, long spacingMillis) throws IOException {
         var cluster = PointFaultCluster.start(directory, List.of(noGate, noGate, noGate), (s, r) -> true, properties -> {
-            properties.setLong(RatisPointNode.STORAGE_CHECKPOINT_SPACING_KEY, 100);
+            properties.setLong(RatisPointNode.STORAGE_CHECKPOINT_SPACING_KEY, spacingMillis);
             properties.setLong(RatisPointNode.STORAGE_SAMPLE_KEY, 100);
         });
         for (var node : cluster.nodes()) {

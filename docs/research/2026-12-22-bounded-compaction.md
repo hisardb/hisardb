@@ -2,7 +2,7 @@
 
 **Question.** Below Normal, RocksDB's own triggers can leave deleted values in the live store ([M1-24 note](2026-12-21-space-test-failures.md#when-no-compaction-runs)). The maintainer approved compaction in bounded steps, none of which takes the usable bytes below the reserve `R`. How large is a step, how can it be kept small, does it also find overwritten values, and what does the bound cost normal writes?
 
-**Answer.** A step's size is set by how much of the next level one table reaches, and RocksDB's option `max_compaction_bytes` bounds that. A step must also end after one level, and it must be checked when RocksDB starts it, because an estimate alone was not a bound. At 128 MiB instead of the default 1.6 GiB, every measured case gave all deleted and overwritten values back. In a 1 GiB store the option cost random overwrites nothing measurable. The decision is [ADR 0009 F](../adr/0009-checkpoint-off-the-apply-path.md#f-compacting-deleted-and-overwritten-values-below-normal).
+**Answer.** A step's size is set by how much of the next level one table reaches, and RocksDB's option `max_compaction_bytes` bounds that. A step must also end after one level, and it must be checked when RocksDB starts it, because an estimate alone was not a bound. At 128 MiB instead of the default 1.6 GiB, every measured case gave all deleted and overwritten values back. The option has a cost: under sustained random overwrites of an 8 GiB store, compaction wrote about 16% more and the overwrites took about 13% longer. In a 1 GiB store it cost nothing measurable. The decision is [ADR 0009 F](../adr/0009-checkpoint-off-the-apply-path.md#f-compacting-deleted-and-overwritten-values-below-normal).
 
 ## Method
 
@@ -55,7 +55,17 @@ Room 900 MiB, bound 256 MiB:
 | **128 MiB** | 5578 | 28 | 11 | 1269 | 21.4 | 0 |
 | 64 MiB | 5452 | 29 | 12 | 1270 | 20.6 | 0 |
 
-The bound makes more and smaller tables above the last level. It did not add compaction writes at this size. The two runs with the default differ by 14 s, so the times say nothing about small differences. A store of many levels was not measured.
+The bound makes more and smaller tables above the last level. It did not add compaction writes at this size. The two runs with the default differ by 14 s, so the times say nothing about small differences.
+
+An 8 GiB store has more levels. 8 GiB of 4 KiB values, then 8 GiB of random overwrites, as fast as four threads write (`sustained <bound> 8 8 4`), two runs each on a machine that also ran other work at times:
+
+| `max_compaction_bytes` | Written by compaction, MiB | Tables | Above the last level | Held, MiB | Overwrites, s | Stalled, s | Most level 0 tables |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| default | 44579, 45943 | 146, 146 | 15, 16 | 9277, 9226 | 153.6, 137.5 | 31.2, 24.8 | 21, 21 |
+| 256 MiB | 50097, 50667 | 155, 156 | 24, 25 | 9375, 9443 | 176.1, 159.9 | 42.4, 41.3 | 21, 22 |
+| **128 MiB** | 53054, 52355 | 206, 219 | 75, 87 | 9358, 9325 | 164.3, 165.9 | 42.1, 41.7 | 21, 22 |
+
+So the bound costs about 16% more compaction writes, 13% more time and about 14 s more stalls in this load, which writes as fast as RocksDB takes it. Lighter loads were not measured. 256 MiB saves a third of the extra writes but none of the stalls, and its steps would need up to twice the room, which the default `H` of 1 GiB does not always give. The bound cannot be raised at Normal only, because the reach of a table is fixed when it is written. 128 MiB stays.
 
 ## Why an estimate was not enough
 
@@ -94,3 +104,7 @@ RocksDB waits for its background threads in a C exit handler. [ExitDuringCompact
 | yes | `_exit` | status 70 at once |
 
 So a fail stop waited for a running compaction before M1-27 too. With the listener it never ended, because the compaction's thread cannot enter a JVM that is exiting.
+
+Ratis ends the process by itself in further places, through `System.exit` or `Runtime.halt`. They need no change of a Ratis class: handlers run in reverse order, and glibc's `on_exit` passes the exit status to its handler, so registering `_exit` there after RocksDB has started skips RocksDB's handler on every path. macOS has no `on_exit`. `FailStopExitTest` covers a fail stop on both systems, and the two Ratis paths on Linux.
+
+The first version of that test, and of the test that cancels a step while it writes, slowed RocksDB with a rate limiter that started fast and was slowed later. That does not work: RocksDB first spends the quota it had granted. The compaction ran at full speed, and CI on Linux failed. Both tests now open the store with a limiter that is slow from the start, and check that the compaction still runs.

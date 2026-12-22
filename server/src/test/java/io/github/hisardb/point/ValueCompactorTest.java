@@ -59,25 +59,38 @@ class ValueCompactorTest {
         private final ValueCompactor compactor;
         private final ValueCompactor.Passes passes;
         private final AtomicLong clock = new AtomicLong();
-        /** Unlimited until a test slows compactions down. */
-        private final org.rocksdb.RateLimiter limiter = new org.rocksdb.RateLimiter(1L << 40);
+        /** Null unless a test slows compactions down. A limiter that starts fast does not become slow later. */
+        private final org.rocksdb.RateLimiter limiter;
         private final WriteOptions writes = new WriteOptions();
         private final TreeMap<String, byte[]> model = new TreeMap<>();
         private final Random random;
         private int images;
 
         Store(Path root, long seed) throws RocksDBException {
-            this(root, seed, root.resolve("live"));
+            this(root, seed, root.resolve("live"), 0);
         }
 
-        Store(Path root, long seed, Path tables) throws RocksDBException {
+        /** Closes this store and opens it again with compactions and flushes that write this many bytes a second. */
+        Store slowed(long bytesPerSecond) throws RocksDBException {
+            close();
+            var store = new Store(root, 1, root.resolve("live"), bytesPerSecond);
+            store.model.putAll(model);
+            store.images = images;
+            return store;
+        }
+
+        Store(Path root, long seed, Path tables, long bytesPerSecond) throws RocksDBException {
+            limiter = bytesPerSecond == 0 ? null : new org.rocksdb.RateLimiter(bytesPerSecond);
             this.root = root;
             random = new Random(seed);
             passes = new ValueCompactor.Passes(tables);
             try (var options = new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)
-                    .setListeners(List.of(passes)).setRateLimiter(limiter);
+                    .setListeners(List.of(passes));
                     var family = RocksPointStore.valuesOptions().setTargetFileSizeBase(TABLE)
                             .setMaxCompactionBytes(REACH).setWriteBufferSize(TABLE).setMaxBytesForLevelBase(4 * TABLE)) {
+                if (limiter != null) {
+                    options.setRateLimiter(limiter);
+                }
                 db = RocksDB.open(options, root.resolve("live").toString(),
                         List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, family),
                                 new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), family)),
@@ -158,7 +171,9 @@ class ValueCompactorTest {
             writes.close();
             db.close();
             passes.close();
-            limiter.close();
+            if (limiter != null) {
+                limiter.close();
+            }
         }
 
         long memtable() throws RocksDBException {
@@ -467,11 +482,11 @@ class ValueCompactorTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void aStepCanceledWhileItWritesLeavesNothingBehind(boolean close) throws Exception {
-        try (var store = deletedStore()) {
-            store.automatic(false);
+        // A pass writes more than 700 KiB, so it takes seconds, and one table takes about one.
+        try (var store = deletedStore().slowed(256 * KIB)) {
             store.settle();
+            store.automatic(false);
             long before = PointStoreInspection.tableBytes(directory);
-            store.limiter.setBytesPerSecond(2 * KIB * KIB);
             var step = new FutureTask<>(() -> store.compactor.step(Long.MAX_VALUE, planned -> {}));
             Thread.ofPlatform().daemon().start(step);
             while (PointStoreInspection.tableBytes(directory) < before + TABLE + 64 * KIB) {
@@ -487,7 +502,6 @@ class ValueCompactorTest {
             assertEquals(before, PointStoreInspection.tableBytes(directory), "the finished tables are gone");
             store.verify();
             if (!close) {
-                store.limiter.setBytesPerSecond(1L << 40);
                 store.clock.addAndGet(TimeUnit.SECONDS.toNanos(30));
                 assertEquals(Outcome.COMPACTED, store.compactor.step(Long.MAX_VALUE, planned -> {}).outcome());
                 store.verify();
@@ -498,7 +512,7 @@ class ValueCompactorTest {
     /** If the size of a pass cannot be read, it does not run, and the failure reaches the voter. */
     @Test
     void aStepWhoseTablesCannotBeReadFails() throws Exception {
-        try (var store = deletedStore(new Store(directory, 1, directory.resolve("elsewhere")))) {
+        try (var store = deletedStore(new Store(directory, 1, directory.resolve("elsewhere"), 0))) {
             var failure = assertThrows(IOException.class, () -> store.compactor.step(Long.MAX_VALUE, step -> {}));
             assertEquals(StorageErrors.Kind.IO_ERROR, StorageErrors.classify(failure));
             store.verify();

@@ -249,6 +249,8 @@ final class RatisPointNode implements AutoCloseable {
                 // power loss. The restore path syncs it already.
                 StoreGenerations.syncDirectory(directory);
             }
+            // The store may compact from now on, and that must not keep the process from ending.
+            ProcessExit.skipHandlers();
             // Superseded images go only now, after the base has been verified against the log and used.
             publisher.pruneSuperseded();
             // An I/O error while pruning fences the publisher (ADR 0007), and this start then stops here.
@@ -551,6 +553,17 @@ final class RatisPointNode implements AutoCloseable {
     /** Set with {@link #recaptureRequested}, but it outlasts a pending publication, which must end before a step. */
     private final java.util.concurrent.atomic.AtomicBoolean compactionRequested =
             new java.util.concurrent.atomic.AtomicBoolean();
+    /** How long the next round waits for the image that replaces the one a round left behind. */
+    private static final long NEXT_ROUND_NANOS = TimeUnit.SECONDS.toNanos(60);
+    /**
+     * Until when the report thread tries to start the next round, or 0. A new image may come through Ratis, which starts
+     * its capture some time after it was asked and can drop a request that meets the end of an earlier one. So the
+     * thread asks again while the image holds replaced tables, but only up to the second image after the round: the
+     * first one may have been captured before the round ended, and RocksDB's own compactions replace tables all the time.
+     */
+    private volatile long nextRoundUntil;
+    /** How many images were published when the last round ended. */
+    private volatile long imagesAtRoundEnd;
     private final java.util.concurrent.atomic.AtomicBoolean compacting =
             new java.util.concurrent.atomic.AtomicBoolean();
 
@@ -558,28 +571,37 @@ final class RatisPointNode implements AutoCloseable {
      * Below Normal, starts a round of compaction steps if the published image has no space to give back (ADR 0009
      * decision F). It runs on a thread of its own, because it can take seconds while the report thread watches the
      * replay debt. The image is replaced after a round, and then the next round starts, until one finds no step to run
-     * or the voter is Normal. Then only the sampler's next request looks again.
+     * or the voter is Normal. Then only the sampler's next request looks again. Returns whether a round was started.
      */
-    private void startCompactionStep(StorageSpace space) {
+    private boolean startCompactionStep(StorageSpace space) {
         if (compacting.get() || !stateMachine.compactionAllowed() || !compacting.compareAndSet(false, true)) {
-            return;
+            return false;
         }
+        long until = nextRoundUntil;
+        nextRoundUntil = 0;
         Thread.ofPlatform().daemon().name("hisardb-value-compaction").start(() -> {
             boolean compacted = false;
             try {
                 compacted = stateMachine.compactDeletedValues(space::roomAboveReserve);
             } finally {
+                if (compacted) {
+                    imagesAtRoundEnd = stateMachine.imagesPublished();
+                    nextRoundUntil = System.nanoTime() + NEXT_ROUND_NANOS;
+                } else if (stateMachine.lastCompaction()
+                        .filter(last -> last.outcome() == ValueCompactor.Outcome.BUSY).isPresent()) {
+                    // RocksDB compacts by itself, perhaps only the tables that the new image flushed.
+                    nextRoundUntil = until;
+                }
                 compacting.set(false);
                 if (compacted) {
                     // The image still holds the tables the step replaced.
                     requestCheckpointQuietly();
                     recaptureRequested.set(true);
-                    // Handled after the replacement above, once its publication has ended.
-                    compactionRequested.set(true);
                     java.util.concurrent.locks.LockSupport.unpark(reporter);
                 }
             }
         });
+        return true;
     }
 
     /** How many compaction steps ran to give back deleted values. Exported as a metric. */
@@ -792,11 +814,16 @@ final class RatisPointNode implements AutoCloseable {
                 }
             }
             stateMachine.takeFinishedRecapture();
-            if (compactionRequested.get() && !stateMachine.publicationPending()) {
+            boolean nextRound = nextRoundUntil != 0 && System.nanoTime() - nextRoundUntil < 0;
+            if ((compactionRequested.get() || nextRound) && !stateMachine.publicationPending()) {
                 compactionRequested.set(false);
                 var space = storage;
-                if (space != null && space.level() != StorageSpace.Level.NORMAL) {
-                    startCompactionStep(space);
+                if (space == null || space.level() == StorageSpace.Level.NORMAL) {
+                    nextRoundUntil = 0;
+                } else if (!startCompactionStep(space) && nextRound
+                        && stateMachine.imagesPublished() - imagesAtRoundEnd < 2
+                        && stateMachine.imageHoldsReplacedTables() && !stateMachine.recaptureSuperseded()) {
+                    requestCheckpointQuietly();
                 }
             }
             if (stateMachine.reportLagging()) {
@@ -1388,10 +1415,7 @@ final class RatisPointNode implements AutoCloseable {
     private static FailStop failStop(RaftProperties properties) {
         String value = properties.get(FAIL_STOP_KEY, "exit");
         return switch (value) {
-            case "exit" -> {
-                io.github.hisardb.ratis.ProcessExit.prepare();
-                yield FailStop.EXIT;
-            }
+            case "exit" -> FailStop.EXIT;
             case "fence" -> FailStop.FENCE;
             default -> throw new IllegalArgumentException("Unknown fail-stop action " + value);
         };

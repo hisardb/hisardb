@@ -1,7 +1,5 @@
 package io.github.hisardb.point;
 
-import io.github.hisardb.ratis.ProcessExit;
-
 /**
  * What the node does once it must stop: a follower install became ambiguous after its base was published (ADR 0003),
  * its persistent Raft log failed, a RocksDB failure met committed application (ADR 0006), the local storage reported an

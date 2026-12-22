@@ -185,7 +185,9 @@
 
 **M1-29 done** (December 22, 2026): package and groupId `io.github.hisardb`, a root README, a root NOTICE with the Ratis notice, change notes in the patched Ratis classes. The repository is still private; making it public is the maintainer's step.
 
-**Resume:** M1-25 (branch `m1-25`): bring its ADR 0005 amendment to the maintainer; it patches `RaftServerImpl` further, so it must not reach `main` before the approval. Then, in the maintainer's order, M1-27 (approved) and M1-26. M1-28, M1-30 and M1-13 are Ready afterwards.
+**M1-27 in progress** (branch `m1-27`): below Normal a voter compacts deleted and overwritten values in bounded steps ([ADR 0009 F](adr/0009-checkpoint-off-the-apply-path.md#f-compacting-deleted-and-overwritten-values-below-normal), [note](research/2026-12-22-bounded-compaction.md)). The backlog row names the checks still due. Open: `PointScanViewIT.afterAFailedReloadTheCloseWaitsForABorrowerOutsideTheMonitor` failed once in a full local run on this branch, because neither voter left after isolating the leader acknowledged a command within 15 s. It passed 48 repeats, 40 of them under load. The cause is unknown; M1-25's failed append chain would look the same, and this branch does not have that fix. The failure now prints each voter's Raft state.
+
+**Resume:** M1-25 (branch `m1-25`): bring its ADR 0005 amendment to the maintainer; it patches `RaftServerImpl` further, so it must not reach `main` before the approval. Then, in the maintainer's order, M1-27 (approach approved) and M1-26 (test fix ready on branch `m1-26`). M1-28, M1-30 and M1-13 are Ready afterwards.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

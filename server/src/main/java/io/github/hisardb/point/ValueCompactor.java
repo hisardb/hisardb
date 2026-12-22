@@ -331,6 +331,8 @@ final class ValueCompactor {
      * Removes the tables that a canceled pass had finished. RocksDB leaves them until it next scans its directory, which
      * after a failed compaction it does at once, but not after a canceled one. Turning file deletions off and on again
      * makes it scan. The calls nest, so a capture that holds deletions off meanwhile only delays the scan to its end.
+     * The scan spares the tables written since the start of any flush or compaction that still runs; the next one takes
+     * them.
      */
     private void deleteLeftovers() throws IOException {
         try {
@@ -357,7 +359,7 @@ final class ValueCompactor {
         return Math.addExact(Math.addExact(step.bytes(), step.follow()), fixed);
     }
 
-    /** Asks a running step to stop. RocksDB removes what the step has written. */
+    /** Asks a running step to stop. The step then removes what it has written. */
     synchronized void cancel() {
         if (running != null) {
             running.cancel();

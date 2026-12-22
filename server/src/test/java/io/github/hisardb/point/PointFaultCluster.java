@@ -165,7 +165,11 @@ final class PointFaultCluster implements AutoCloseable {
             }
             Thread.sleep(20);
         }
-        return fail("No eligible voter acknowledged the bootstrap command");
+        var states = new StringBuilder();
+        for (var node : nodes) {
+            states.append(System.lineSeparator()).append(node.raftStateSummary());
+        }
+        return fail("No eligible voter acknowledged the bootstrap command" + states);
     }
 
     Rpc rpc(int slot, ServerInterceptor... interceptors) throws IOException {

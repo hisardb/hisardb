@@ -114,7 +114,7 @@ java -cp ~/.m2/repository/org/rocksdb/rocksdbjni/9.10.0/rocksdbjni-9.10.0.jar \
 | every 5th of 400 | `compactRange` over everything | 399 | 719 | 319 | 383 |
 | first 40 of 400 | the same | 399 | 759 | 359 | 359 |
 
-- **The new image alone is not always enough.** The defaults compacted when everything was deleted: RocksDB adds the estimated deleted bytes to a level's score. The two smaller Deletes stayed below that score, so nothing ran, and the deleted 40 and 80 MiB stayed in the live store. `PointImageRecaptureIT.withoutACompactionTheDeletedValuesStayInTheLiveStoreAndNothingIsRecaptured` shows the same on three voters: they stay Low, capture nothing in vain, and return to Normal once a compaction runs.
+- **The new image alone is not always enough.** The defaults compacted when everything was deleted: RocksDB adds the estimated deleted bytes to a level's score. The two smaller Deletes stayed below that score, so nothing ran, and the deleted 40 and 80 MiB stayed in the live store. A test showed the same on three voters: they stayed Low, captured nothing in vain, and returned to Normal once a compaction ran. M1-27 replaced that test, because the voters now compact by themselves.
 - **A compaction first takes space.** Until the new image replaces the old one, the old tables stay. Scattered Deletes needed 320 MiB more for a while to give back 80.
 
 **Proposal (M1-27), approved by the maintainer on December 22, 2026, with the floor at `R`.** Below Normal, when the image has nothing to give back, the voter compacts the key ranges of tables that hold deletions, in bounded steps, and replaces the image after each step.

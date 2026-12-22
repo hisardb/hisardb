@@ -796,6 +796,66 @@ final class RatisPointStateMachineTest {
         }
     }
 
+    /**
+     * ADR 0009 decision F: a try of an install waits for a running compaction step without canceling it, and keeps
+     * further ones off. A voter whose install waits for free space could otherwise never compact.
+     */
+    @Test
+    void anInstallAttemptWaitsForARunningCompactionStepAndKeepsFurtherOnesOff() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var hook = new RocksPointStore.BeforeWrite() {
+            @Override
+            public void beforeWrite(long term, long index, PointCommand command) {}
+
+            @Override
+            public void beforeCompaction(ValueCompactor.Step step) {
+                entered.countDown();
+                try {
+                    release.await(30, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION, hook);
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION);
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            machine.notifyConfigurationChanged(1, 0, RaftConfigurationProto.newBuilder()
+                    .addPeers(VOTER.getRaftPeerProto()).build());
+            machine.notifyTermIndexUpdated(1, 0);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            for (int index = 2; index <= 3; index++) {
+                // Each snapshot flushes another table with the same key: too few for a compaction of RocksDB's own.
+                machine.applyTransaction(transaction(machine, 1, index, PointCommandCodec.encode(new PointCommand.Put(
+                        ByteString.copyFromUtf8("k"), ByteString.copyFromUtf8("v" + index), INCARNATION,
+                        mutationId(100, index), 100)))).join();
+                assertEquals(index, snapshot(machine));
+            }
+            var step = java.util.concurrent.CompletableFuture.supplyAsync(
+                    () -> machine.compactDeletedValues(() -> Long.MAX_VALUE), task -> Thread.ofPlatform().start(task));
+            assertTrue(entered.await(30, java.util.concurrent.TimeUnit.SECONDS));
+            var attempt = java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    machine.beginInstallAttempt();
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            }, task -> Thread.ofPlatform().start(task));
+            Thread.sleep(200);
+            assertFalse(attempt.isDone(), "the attempt waits for the step");
+            release.countDown();
+            attempt.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            assertTrue(step.get(30, java.util.concurrent.TimeUnit.SECONDS), "the step ran to its end");
+            assertEquals(1, machine.compactions());
+            assertEquals(0, machine.canceledCompactions());
+            assertFalse(machine.compactionAllowed());
+            assertFalse(machine.compactDeletedValues(() -> Long.MAX_VALUE), "no step during the attempt");
+            assertEquals(1, machine.compactions());
+        }
+    }
+
     /** A replacement that fails keeps the published image and obeys the backoff like an automatic checkpoint. */
     @Test
     void aFailedReplacementKeepsTheImageAndBacksOff() throws Exception {
