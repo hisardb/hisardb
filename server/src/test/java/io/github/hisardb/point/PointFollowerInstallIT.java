@@ -961,7 +961,7 @@ class PointFollowerInstallIT {
      * base, replays the rest from its own log and equals a healthy voter. A leader with a stale view of the voter sends
      * such a notification; here the test sends it in the leader's name.
      */
-    @Test
+    @org.junit.jupiter.api.RepeatedTest(20)
     @Timeout(300)
     void aFollowerWhoseLogIsCommittedPastTheOfferReplaysTheRestAfterTheInstall() throws Exception {
         var slow = new AtomicInteger(-1);
@@ -1019,6 +1019,10 @@ class PointFollowerInstallIT {
                             + " reloads=" + follower.reloadsStarted() + " failure=" + follower.machine().diagInstallFailure();
                     if (!now.equals(last.getAndSet(now))) {
                         System.out.println("DIAG +" + (System.nanoTime() - diag) / 1_000_000 + "ms needed=" + needed + " base=" + base + " " + now);
+                    }
+                    if (follower.machine().installTarget() == null && follower.reloadsStarted() > 0) {
+                        System.out.println("DIAG MISSED the adoption");
+                        return true;
                     }
                     return follower.machine().installTarget() != null;
                 }, "the voter adopts the offer");

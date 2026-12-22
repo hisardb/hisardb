@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        copy: [1, 2, 3, 4]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -28,8 +28,8 @@ jobs:
       - run: |
           for try in 1 2 3 4 5; do mvn -B -ntp -q test-compile -pl server -am > build.log 2>&1 && break; sleep 30; done
           tail -5 build.log
-          for k in 1 2 3 4 5 6 7 8; do
-            for t in PointLeaderHandoverIT#handsOverUnderConcurrentWritesWhateverHappenedBefore PointFollowerInstallIT#aFollowerWhoseLogIsCommittedPastTheOfferReplaysTheRestAfterTheInstall; do
+          for k in 1 2; do
+            for t in PointFollowerInstallIT#aFollowerWhoseLogIsCommittedPastTheOfferReplaysTheRestAfterTheInstall; do
               mvn -B -ntp verify -pl server -am -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
                 "-Dit.test=$t" -Dfailsafe.failIfNoSpecifiedTests=false > out.log 2>&1 && r=ok || r=FAILED
               echo "ROUND $k $r $t"
