@@ -62,7 +62,10 @@ class PointInstallStormIT {
         /** Cuts the leader off for a while, so that another voter leads. */
         LEADER_CUT_OFF,
         SLOW_SYNC,
-        /** Writes, and a checkpoint of the leader, which then purges beyond the base under installation. */
+        /**
+         * Writes, and a checkpoint of the leader, which then purges beyond the base under installation. With the role
+         * INSTALLING, that voter is cut off meanwhile, so that it needs a newer base as soon as it is back.
+         */
         PURGE,
         RESTART
     }
@@ -71,7 +74,7 @@ class PointInstallStormIT {
     record Fault(Kind kind, Role role, int delayMillis, int millis, int syncMillis) {
         @Override
         public String toString() {
-            return "+" + delayMillis + "ms " + kind + (kind == Kind.PURGE || kind == Kind.LEADER_CUT_OFF ? "" : " " + role)
+            return "+" + delayMillis + "ms " + kind + (kind == Kind.LEADER_CUT_OFF ? "" : " " + role)
                     + (kind == Kind.PURGE ? "" : " " + millis + "ms")
                     + (kind == Kind.SLOW_SYNC ? " by " + syncMillis + "ms" : "");
         }
@@ -319,6 +322,9 @@ class PointInstallStormIT {
                     return slowed > 0;
                 }
                 case PURGE -> {
+                    if (fault.role() == Role.INSTALLING) {
+                        cluster.isolate(cutOff);
+                    }
                     var burst = new Writer();
                     long before = cluster.acknowledgedWrites();
                     long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
@@ -330,6 +336,9 @@ class PointInstallStormIT {
                     // The leader purges up to what it published.
                     boolean purged = leader >= 0 && published(cluster.voter(leader)) > base;
                     burst.end();
+                    if (fault.role() == Role.INSTALLING) {
+                        cluster.healAll();
+                    }
                     return wrote && purged;
                 }
                 case RESTART -> {
