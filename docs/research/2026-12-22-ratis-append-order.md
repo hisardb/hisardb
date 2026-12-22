@@ -21,7 +21,7 @@ Window 1 needs two requests on two threads, which the CI failure had. Window 2 n
 * `master` at `756a166e26` (December 19, 2026) has windows 1 and 2, from the source of `AppendEntriesHandler` and `ServerImplUtils.NavigableIndices`: the monitor is released before the registration, the registration and the queuing are separate steps, and a failed future is never replaced. Not run.
 * [RATIS-2644](https://issues.apache.org/jira/browse/RATIS-2644) ([commit 5cce7c0](https://github.com/apache/ratis/commit/5cce7c083a), October 21, 2026) closes window 3: after the write the follower compares the term again and answers `NOT_LEADER`. The commit lists of 3.2.2, 3.3.0 and 3.3.1 do not contain it.
 * [RATIS-2387](https://issues.apache.org/jira/browse/RATIS-2387) added a setting that turns the chain off. 3.2.1 does not have it, and turning it off acknowledges a resent range before its flush ([M1-05](2026-12-08-ratis-skipped-append.md)).
-* A search of the RATIS project on December 22, 2026 for `NavigableIndices` and for reordered or stale appends found no report of windows 1 and 2.
+* A search of the RATIS project on December 22, 2026 for `NavigableIndices` and for reordered or stale appends found no report of windows 1 and 2. They are still in `master` at `040eeeed5a` (December 22, 2026, source only). The [issue draft](2026-12-22-ratis-append-order-jira-draft.md) describes both; it is not filed.
 
 ## Alternatives
 
@@ -30,9 +30,9 @@ Window 1 needs two requests on two threads, which the CI failure had. Window 2 n
 | Fail stop on a failed chain | Only the stuck follower of window 1 | A restart for a race that corrupts nothing |
 | Upgrade Ratis | Nothing: no release has a fix | A baseline change |
 | Backport RATIS-2644 alone | Window 3 | Windows 1 and 2 stay |
-| **Order the writes under the monitor, check again when they run, and backport RATIS-2644 (proposed)** | All three | A larger patch to a class HisarDB already patches |
+| **Order the writes under the monitor, check again when they run, and backport RATIS-2644 (accepted)** | All three | A larger patch to a class HisarDB already patches |
 
-The proposal is the M1-25 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md).
+The decision is the M1-25 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md).
 
 ## How to run
 

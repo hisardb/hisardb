@@ -1,6 +1,6 @@
 # Current state
 
-**December 22, 2026 · M1-24 and the public preparation (M1-29) done and on `main`; M1-25 in progress (branch `m1-25`).** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 22, 2026 · M1-24 and the public preparation (M1-29) done and on `main`; M1-25 done.** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -183,9 +183,9 @@
 - It is not enough when no compaction runs after the Deletes: RocksDB's defaults left 40 and 80 MiB of deleted values in a 400 MiB store. The maintainer approved M1-27 for it: compaction in bounded steps that never go below `R`.
 - The space test repeats a request after a leader change. The Linux timing findings, with M1-22's effect on segment rolls, are in the [M1-07 note](research/2026-12-09-raft-timing-profile.md#linux-findings-from-m1-24-december-22-2026); M1-28 follows them up.
 
-**M1-29 done** (December 22, 2026): package and groupId `io.github.hisardb`, a root README, a root NOTICE with the Ratis notice, change notes in the patched Ratis classes. The repository is still private; making it public is the maintainer's step.
+**M1-29 done** (December 22, 2026): package and groupId `io.github.hisardb`, a root README, a root NOTICE with the Ratis notice, change notes in the patched Ratis classes. The maintainer made the repository public on December 22, 2026; the Actions minutes are no longer limited, and rules on `main` refuse a deletion and a forced push.
 
-**Resume:** M1-25 (branch `m1-25`): bring its ADR 0005 amendment to the maintainer; it patches `RaftServerImpl` further, so it must not reach `main` before the approval. Then, in the maintainer's order, M1-27 (approved) and M1-26. M1-28, M1-30 and M1-13 are Ready afterwards.
+**Resume:** bring the branches `m1-31`, `m1-27` (approved) and `m1-26` to `main` after checking them merged. Then M1-30, by the maintainer's decision. M1-28 and M1-13 are Ready afterwards.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
