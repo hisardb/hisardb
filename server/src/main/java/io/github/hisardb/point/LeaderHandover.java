@@ -1,0 +1,255 @@
+package io.github.hisardb.point;
+
+import java.io.IOException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+
+/**
+ * Hands the leadership to a voter with a low replay debt when this leader has held proposals at its debt bound for too
+ * long (ADR 0009, the M1-15 amendment). A leader whose checkpoints fail or hang keeps its role and would otherwise
+ * hold the group for good.
+ *
+ * <p>The transfer is Ratis's own: the target starts an election and wins it only with a log that holds every committed
+ * entry. The leader holds every proposal first, because an entry that reaches the other voters after the target was
+ * asked costs the target their votes.
+ *
+ * <p>An election needs votes within the election timeout, and a voter makes its vote durable before it answers. While
+ * the syncs of a majority take longer than that, no candidate can win, and a transfer would leave the group without a
+ * leader. The leader therefore stays until the target and enough voters for a majority sync fast enough.
+ */
+final class LeaderHandover {
+    /** How long proposals are held at the bound, without a new base, before the leader looks for another voter. */
+    static final Duration DEFAULT_AFTER = Duration.ofSeconds(60);
+    static final Duration QUIET_LIMIT = Duration.ofSeconds(2);
+    static final Duration TRANSFER_TIMEOUT = Duration.ofSeconds(5);
+
+    /** What a voter answered. {@code debt} is negative when it does not bound its debt. */
+    record Voter(String id, boolean serving, long debt, long applied, boolean spaceNormal, long syncNanos) {}
+
+    enum Outcome {
+        /** Not a leader, or not held for long enough. */
+        NOT_DUE,
+        /** No voter is better off. */
+        NO_VOTER,
+        /** The log did not come to rest within the limit. */
+        NOT_QUIET,
+        /** The named voter leads. */
+        HANDED_OVER,
+        /** The transfer failed, and this voter still leads. */
+        STILL_LEADS,
+        /** The transfer failed, and this voter no longer leads: the group elects a leader. */
+        LOST
+    }
+
+    /** Points at which a test can hold a handover. */
+    enum Step { HELD, TRANSFERRED }
+
+    /** The leader's node, apart so that tests can replace it. */
+    interface Node {
+        /** Since when proposals of the current leadership are held at the bound without a new base, or -1. */
+        long heldNanos() throws IOException;
+
+        boolean leads() throws IOException;
+
+        long committed() throws IOException;
+
+        long syncNanos() throws IOException;
+
+        /** Asks every other voter. One that does not answer in time is missing. */
+        List<Voter> ask(long committed) throws IOException, InterruptedException;
+
+        /** While on, every proposal is rejected before it is proposed. */
+        void hold(boolean on);
+
+        /** Whether no proposal is in flight and the log is committed, within {@code limit}. */
+        boolean awaitQuiet(Duration limit) throws IOException, InterruptedException;
+
+        boolean transfer(String voter, Duration timeout) throws IOException, InterruptedException;
+    }
+
+    private static final System.Logger LOG = System.getLogger(LeaderHandover.class.getName());
+
+    private final Node node;
+    private final long afterNanos;
+    private final long markBytes;
+    private final long syncLimitNanos;
+    private final LongSupplier nanoTime;
+    private final String self;
+    private final int voters;
+    private final Thread thread;
+    private volatile boolean closed;
+    private volatile Consumer<Step> onStep = step -> {};
+    private volatile long handovers;
+    private volatile Outcome lastAttempt;
+    private boolean attempted;
+    private long attemptedAt;
+
+    /**
+     * @param voters how many voters the group has, this one included
+     * @param after how long the hold lasts before the first attempt, and the least time between attempts
+     * @param markBytes a voter qualifies below this debt
+     * @param syncLimit the shortest election timeout: a vote must be durable within it
+     */
+    LeaderHandover(String self, int voters, Node node, Duration after, long markBytes, Duration syncLimit,
+            LongSupplier nanoTime) {
+        this.self = self;
+        this.voters = voters;
+        this.node = node;
+        this.afterNanos = after.toNanos();
+        this.markBytes = markBytes;
+        this.syncLimitNanos = syncLimit.toNanos();
+        this.nanoTime = nanoTime;
+        this.thread = Thread.ofPlatform().daemon().name("hisardb-leader-handover").unstarted(this::run);
+    }
+
+    void start() {
+        thread.start();
+    }
+
+    /** How often this voter handed its leadership over since it started. */
+    long handovers() {
+        return handovers;
+    }
+
+    /** What the last attempt ended with, or null before the first one. */
+    Outcome lastAttempt() {
+        return lastAttempt;
+    }
+
+    /** Test seam: runs at each step on the handover's thread. */
+    void onStep(Consumer<Step> hook) {
+        this.onStep = hook;
+    }
+
+    /** Ends an attempt under way and waits for the thread, for a bounded time. */
+    void close() {
+        closed = true;
+        thread.interrupt();
+        try {
+            if (thread.isAlive() && Thread.currentThread() != thread && !thread.join(Duration.ofSeconds(10))) {
+                LOG.log(System.Logger.Level.WARNING, "The leader handover thread still runs after the close");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void run() {
+        long pause = Math.clamp(afterNanos / 4, TimeUnit.MILLISECONDS.toNanos(10), TimeUnit.SECONDS.toNanos(1));
+        while (!closed) {
+            try {
+                TimeUnit.NANOSECONDS.sleep(pause);
+                step();
+            } catch (InterruptedException interrupted) {
+                // Only close() interrupts this thread.
+                return;
+            } catch (IOException | RuntimeException failure) {
+                if (!closed) {
+                    LOG.log(System.Logger.Level.WARNING, self + ": the leader handover failed and is tried again later",
+                            failure);
+                }
+            }
+        }
+    }
+
+    /** One look at the hold, and one attempt if it is due. */
+    Outcome step() throws IOException, InterruptedException {
+        long now = nanoTime.getAsLong();
+        if (attempted && now - attemptedAt < afterNanos) {
+            return Outcome.NOT_DUE;
+        }
+        try {
+            if (!due()) {
+                return Outcome.NOT_DUE;
+            }
+        } catch (IOException | RuntimeException unavailable) {
+            // The division is starting or closing, so this voter leads nothing. Looked at again soon.
+            return Outcome.NOT_DUE;
+        }
+        // Before the attempt, so that one that throws is spaced as well.
+        attempted = true;
+        attemptedAt = now;
+        var outcome = attempt();
+        lastAttempt = outcome;
+        return outcome;
+    }
+
+    private boolean due() throws IOException {
+        return node.leads() && node.heldNanos() >= afterNanos;
+    }
+
+    private Outcome attempt() throws IOException, InterruptedException {
+        long committed = node.committed();
+        var others = node.ask(committed);
+        long ownSync = node.syncNanos();
+        var target = choose(others, ownSync, committed);
+        if (target.isEmpty()) {
+            LOG.log(System.Logger.Level.WARNING, self + ": proposals are held at the replay debt bound and no checkpoint"
+                    + " publishes, but no other voter can take over; asking again in "
+                    + TimeUnit.NANOSECONDS.toSeconds(afterNanos) + " s. Own sync " + millis(ownSync)
+                    + " ms, committed " + committed + ", answers " + others);
+            return Outcome.NO_VOTER;
+        }
+        String voter = target.get().id();
+        boolean moved;
+        node.hold(true);
+        try {
+            if (!node.awaitQuiet(QUIET_LIMIT)) {
+                LOG.log(System.Logger.Level.WARNING, self + ": the log did not come to rest within "
+                        + QUIET_LIMIT.toSeconds() + " s; the leadership stays");
+                return Outcome.NOT_QUIET;
+            }
+            onStep.accept(Step.HELD);
+            if (!due()) {
+                // A checkpoint published, or the leadership moved, while the voters were asked.
+                return Outcome.NOT_DUE;
+            }
+            LOG.log(System.Logger.Level.WARNING, self + ": proposals are held at the replay debt bound and no checkpoint"
+                    + " publishes; handing the leadership to " + target.get() + ". This voter keeps its log until its"
+                    + " checkpoints publish again: find out why they do not");
+            moved = node.transfer(voter, TRANSFER_TIMEOUT);
+            onStep.accept(Step.TRANSFERRED);
+        } finally {
+            node.hold(false);
+        }
+        if (moved) {
+            handovers++;
+            LOG.log(System.Logger.Level.WARNING, self + ": handed the leadership to " + voter + "; handovers since the"
+                    + " start: " + handovers);
+            return Outcome.HANDED_OVER;
+        }
+        var failed = node.leads() ? Outcome.STILL_LEADS : Outcome.LOST;
+        LOG.log(System.Logger.Level.WARNING, self + ": the leadership did not go to " + voter + " in time: " + failed);
+        return failed;
+    }
+
+    /**
+     * The voter to hand over to: serving, with a debt below the mark, enough space, everything the leader had committed
+     * applied, and a fast sync. Enough voters must sync fast to elect it, this leader included.
+     */
+    Optional<Voter> choose(List<Voter> others, long ownSync, long committed) {
+        var syncs = new ArrayList<Long>();
+        syncs.add(ownSync);
+        others.forEach(voter -> syncs.add(voter.syncNanos()));
+        // Of the whole group: a voter that did not answer cannot be counted on for a vote.
+        int majority = voters / 2 + 1;
+        long fast = syncs.stream().filter(sync -> sync < syncLimitNanos).count();
+        if (fast < majority) {
+            return Optional.empty();
+        }
+        return others.stream()
+                .filter(voter -> voter.serving() && voter.debt() >= 0 && voter.debt() < markBytes && voter.spaceNormal()
+                        && voter.applied() >= committed && voter.syncNanos() < syncLimitNanos)
+                .min(Comparator.comparingLong(Voter::debt).thenComparing(Voter::id));
+    }
+
+    private static long millis(long nanos) {
+        return TimeUnit.NANOSECONDS.toMillis(nanos);
+    }
+}

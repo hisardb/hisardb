@@ -341,6 +341,17 @@ final class RatisPointNode implements AutoCloseable {
                         () -> machine.publishedBase().map(TermIndex::getIndex).orElse(-1L), System::nanoTime,
                         debtLimits);
             }
+            node.syncProbe = new SyncProbe(directory);
+            if (transfer != null) {
+                transfer.onStatus(node::voterStatus);
+                if (debtLimits != null) {
+                    // Without the peer service no voter could answer, and without the bound nothing is held.
+                    node.handover = new LeaderHandover(localId.toString(), group.getPeers().size(),
+                            node.new HandoverNode(group, localId, LocalCheckpoints.identity(group, incarnation)),
+                            handoverAfter(raftProperties), debtLimits.markBytes(),
+                            Duration.ofMillis(ELECTION_TIMEOUT_MIN.toLong(TimeUnit.MILLISECONDS)), System::nanoTime);
+                }
+            }
             machine.useReportRequest(() -> java.util.concurrent.locks.LockSupport.unpark(node.reporter));
             var registry = scans;
             storage.useActions(new StorageSpace.Actions() {
@@ -372,6 +383,9 @@ final class RatisPointNode implements AutoCloseable {
             node.submissionTimeoutMillis = submissionTimeout;
             // After everything that can fail: the catch below does not stop this thread.
             node.reporter.start();
+            if (node.handover != null) {
+                node.handover.start();
+            }
             // Last: a start that fails before this point throws, and the close of its division is not a fail stop.
             machine.startedRunning();
             return node;
@@ -883,6 +897,135 @@ final class RatisPointNode implements AutoCloseable {
         return debt == null ? -1 : debt.estimate();
     }
 
+    /** The handover of a leadership held at the debt bound (ADR 0009, M1-15), or null when it is off. */
+    private volatile LeaderHandover handover;
+    private volatile SyncProbe syncProbe;
+    private volatile java.util.function.LongUnaryOperator syncSeam = measured -> measured;
+
+    Optional<LeaderHandover> handover() {
+        return Optional.ofNullable(handover);
+    }
+
+    /** Test seam: replaces what the sync probe of this voter measured. */
+    void onSyncProbe(java.util.function.LongUnaryOperator seam) {
+        this.syncSeam = seam;
+    }
+
+    private long probeSync() throws IOException {
+        return syncSeam.applyAsLong(syncProbe.longestNanos());
+    }
+
+    /** How long a voter waits to apply what the asking leader had committed. */
+    private static final long STATUS_APPLY_WAIT_NANOS = TimeUnit.SECONDS.toNanos(1);
+    /** Longer than that wait and three slow syncs. */
+    private static final Duration STATUS_DEADLINE = Duration.ofSeconds(3);
+
+    private io.github.hisardb.v1.VoterStatusResponse voterStatus(long committed)
+            throws IOException, InterruptedException {
+        long sync = probeSync();
+        long until = System.nanoTime() + STATUS_APPLY_WAIT_NANOS;
+        long applied = stateMachine.getLastAppliedTermIndex().getIndex();
+        while (applied < committed && System.nanoTime() - until < 0) {
+            Thread.sleep(5);
+            applied = stateMachine.getLastAppliedTermIndex().getIndex();
+        }
+        var space = storage;
+        return io.github.hisardb.v1.VoterStatusResponse.newBuilder()
+                .setServing(health().serving() && !stateMachine.installTryRunning())
+                .setReplayDebtBytes(replayDebt()).setAppliedIndex(applied)
+                .setSpaceNormal(space == null || space.level() == StorageSpace.Level.NORMAL)
+                .setSyncNanos(sync).build();
+    }
+
+    /** What {@link LeaderHandover} needs from this node. */
+    private final class HandoverNode implements LeaderHandover.Node {
+        private final java.util.Map<String, String> others = new java.util.TreeMap<>();
+        private final CheckpointManifest.Identity identity;
+
+        HandoverNode(RaftGroup group, RaftPeerId localId, CheckpointManifest.Identity identity) {
+            this.identity = identity;
+            for (var peer : group.getPeers()) {
+                if (!peer.getId().equals(localId)) {
+                    others.put(peer.getId().toString(), peer.getAddress());
+                }
+            }
+        }
+
+        @Override
+        public long heldNanos() throws IOException {
+            return replayDebt.blockedNanos(currentTerm());
+        }
+
+        @Override
+        public boolean leads() throws IOException {
+            return isLeader();
+        }
+
+        @Override
+        public long committed() throws IOException {
+            return logProgress().committed();
+        }
+
+        @Override
+        public long syncNanos() throws IOException {
+            try {
+                return probeSync();
+            } catch (IOException failure) {
+                if (StorageErrors.isIoError(failure)) {
+                    stateMachine.failStopLater(RatisPointStateMachine.SYNC_PROBE_FAILED, failure);
+                }
+                throw failure;
+            }
+        }
+
+        @Override
+        public java.util.List<LeaderHandover.Voter> ask(long committed) throws InterruptedException {
+            return VoterStatusClient.ask(others, identity, server.getId().toString(), committed, STATUS_DEADLINE);
+        }
+
+        @Override
+        public void hold(boolean on) {
+            replayDebt.hold(on);
+        }
+
+        /**
+         * At rest: no admitted proposal is in flight and the last entry is committed, twice in a row. Ratis appends
+         * an entry of its own after a commit, which the second look catches.
+         */
+        @Override
+        public boolean awaitQuiet(Duration limit) throws IOException, InterruptedException {
+            long until = System.nanoTime() + limit.toNanos();
+            long restedAt = -1;
+            while (System.nanoTime() - until < 0) {
+                var log = server.getDivision(groupId).getRaftLog();
+                var last = log.getLastEntryTermIndex();
+                long end = last == null ? -1 : last.getIndex();
+                boolean rests = replayDebt.inFlight() == 0 && log.getLastCommittedIndex() == end;
+                if (rests && end == restedAt) {
+                    return true;
+                }
+                restedAt = rests ? end : -1;
+                Thread.sleep(20);
+            }
+            return false;
+        }
+
+        @Override
+        public boolean transfer(String voter, Duration timeout) throws IOException, InterruptedException {
+            var request = new org.apache.ratis.protocol.TransferLeadershipRequest(clientId, server.getId(), groupId,
+                    CallId.getAndIncrement(), RaftPeerId.valueOf(voter), timeout.toMillis());
+            try {
+                // Ratis ends the request at its timeout; the margin covers a reply that never comes.
+                return server.transferLeadershipAsync(request)
+                        .get(timeout.toMillis() + 1_000, TimeUnit.MILLISECONDS).isSuccess();
+            } catch (java.util.concurrent.TimeoutException unanswered) {
+                return false;
+            } catch (java.util.concurrent.ExecutionException failed) {
+                throw new IOException("Ratis could not transfer the leadership", failed.getCause());
+            }
+        }
+    }
+
     private static final long REPORT_SPACING_MIN_NANOS = TimeUnit.MILLISECONDS.toNanos(20);
     private static final long REPORT_SPACING_MAX_NANOS = TimeUnit.SECONDS.toNanos(2);
     private volatile boolean reporting = true;
@@ -1134,6 +1277,7 @@ final class RatisPointNode implements AutoCloseable {
             } catch (IOException | RuntimeException notSubmitted) {
                 if (reserved) {
                     debt.release(encoded.size());
+                    debt.settle();
                 }
                 throw notSubmitted;
             }
@@ -1143,6 +1287,9 @@ final class RatisPointNode implements AutoCloseable {
                         if (held && notProposed(reply, failure)) {
                             // Ratis refused it before appending, through the future: nothing entered the log.
                             debt.release(encoded.size());
+                        }
+                        if (held) {
+                            debt.settle();
                         }
                         return complete(reply, failure, command);
                     })
@@ -1216,6 +1363,9 @@ final class RatisPointNode implements AutoCloseable {
         }
         reporting = false;
         java.util.concurrent.locks.LockSupport.unpark(reporter);
+        if (handover != null) {
+            handover.close();
+        }
         stateMachine.beginOrderlyClose();
         // Views end before Ratis closes the state machine, which then waits for any open iterator outside its monitor.
         scans.close();
@@ -1315,6 +1465,20 @@ final class RatisPointNode implements AutoCloseable {
 
     /** The read allowance {@code G} in bytes (default 16 MiB, provisional). */
     static final String REPLAY_DEBT_READ_ALLOWANCE_KEY = "hisardb.point.replay-debt.read-allowance-bytes";
+
+    /**
+     * How long a leader holds proposals at the bound, without a new base, before it hands the leadership to another
+     * voter, in milliseconds (default 60 seconds). Also the least time between two attempts (ADR 0009, M1-15).
+     */
+    static final String LEADER_HANDOVER_AFTER_KEY = "hisardb.point.leader-handover.after-ms";
+
+    private static Duration handoverAfter(RaftProperties properties) {
+        long millis = properties.getLong(LEADER_HANDOVER_AFTER_KEY, LeaderHandover.DEFAULT_AFTER.toMillis());
+        if (millis <= 0 || millis > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException("The leader handover time must be between 1 ms and one day");
+        }
+        return Duration.ofMillis(millis);
+    }
 
     /**
      * The limits of ADR 0009 decision C, checked against the restart reserve, or null when debt admission is off.
@@ -1602,6 +1766,7 @@ final class RatisPointNode implements AutoCloseable {
             all.add(RaftServerProtocolServiceGrpc.getInstallSnapshotMethod().getFullMethodName());
             if (checkpointTransfer) {
                 all.add(CheckpointTransferService.FETCH);
+                all.add(CheckpointTransferService.STATUS);
             }
             this.methods = Set.copyOf(all);
         }
@@ -1656,6 +1821,7 @@ final class RatisPointNode implements AutoCloseable {
         private static String senderOf(Object message) {
             if (message instanceof byte[] raw) {
                 try {
+                    // A status request holds its sender in the same field.
                     return io.github.hisardb.v1.CheckpointFetchRequest.parseFrom(raw).getRequesterId();
                 } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
                     return "";

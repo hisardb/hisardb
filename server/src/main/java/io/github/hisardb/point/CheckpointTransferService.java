@@ -8,6 +8,8 @@ import io.github.hisardb.v1.CheckpointFetchResponse;
 import io.github.hisardb.v1.CheckpointFileChunk;
 import io.github.hisardb.v1.CheckpointFooter;
 import io.github.hisardb.v1.CheckpointHeader;
+import io.github.hisardb.v1.VoterStatusRequest;
+import io.github.hisardb.v1.VoterStatusResponse;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -36,7 +38,10 @@ import org.apache.ratis.thirdparty.io.grpc.stub.StreamObserver;
 final class CheckpointTransferService {
     static final String SERVICE = "hisardb.v1.CheckpointTransfer";
     static final String FETCH = SERVICE + "/Fetch";
+    static final String STATUS = SERVICE + "/Status";
     static final int CHUNK_BYTES = 1 << 20;
+    private static final Status NOT_A_MEMBER = Status.PERMISSION_DENIED
+            .withDescription("Not this group, incarnation, voter set or a member voter");
 
     /** Test seam: runs before each chunk is sent. */
     @FunctionalInterface
@@ -51,6 +56,7 @@ final class CheckpointTransferService {
     private final Semaphore transfers = new Semaphore(1);
     private final java.util.function.Consumer<Throwable> storageIoError;
     private volatile java.util.function.LongPredicate captureNewer = minimum -> false;
+    private volatile StatusSource status;
 
     /**
      * {@code storageIoError} receives an I/O error of the local storage met while serving (ADR 0007), on the serving
@@ -72,6 +78,17 @@ final class CheckpointTransferService {
      */
     void onOlderThanRequested(java.util.function.LongPredicate captureNewer) {
         this.captureNewer = java.util.Objects.requireNonNull(captureNewer, "captureNewer");
+    }
+
+    /** Answers a leader that asks whether this voter can take over (ADR 0009, M1-15). */
+    @FunctionalInterface
+    interface StatusSource {
+        /** May wait a moment for {@code committed} to be applied. */
+        VoterStatusResponse status(long committed) throws IOException, InterruptedException;
+    }
+
+    void onStatus(StatusSource status) {
+        this.status = java.util.Objects.requireNonNull(status, "status");
     }
 
     /** Test seam: replaces the hook that runs before each chunk. */
@@ -98,8 +115,53 @@ final class CheckpointTransferService {
         var method = MethodDescriptor.<byte[], byte[]>newBuilder()
                 .setType(MethodDescriptor.MethodType.SERVER_STREAMING).setFullMethodName(FETCH)
                 .setRequestMarshaller(marshaller).setResponseMarshaller(marshaller).build();
+        var statusMethod = MethodDescriptor.<byte[], byte[]>newBuilder()
+                .setType(MethodDescriptor.MethodType.UNARY).setFullMethodName(STATUS)
+                .setRequestMarshaller(marshaller).setResponseMarshaller(marshaller).build();
         return ServerServiceDefinition.builder(SERVICE)
-                .addMethod(method, ServerCalls.asyncServerStreamingCall(this::fetch)).build();
+                .addMethod(method, ServerCalls.asyncServerStreamingCall(this::fetch))
+                .addMethod(statusMethod, ServerCalls.asyncUnaryCall(this::status)).build();
+    }
+
+    private boolean isMember(ByteString groupId, ByteString incarnation, ByteString voterDigest, String requester) {
+        return groupId.equals(identity.groupId()) && incarnation.equals(identity.incarnation())
+                && voterDigest.equals(identity.voterDigest()) && members.contains(requester);
+    }
+
+    private void status(byte[] encoded, StreamObserver<byte[]> out) {
+        VoterStatusRequest request;
+        try {
+            request = VoterStatusRequest.parseFrom(encoded);
+        } catch (InvalidProtocolBufferException malformed) {
+            out.onError(Status.INVALID_ARGUMENT.withDescription("Malformed request").asRuntimeException());
+            return;
+        }
+        if (!isMember(request.getGroupId(), request.getIncarnation(), request.getVoterDigest(),
+                request.getRequesterId())) {
+            out.onError(NOT_A_MEMBER.asRuntimeException());
+            return;
+        }
+        var source = status;
+        if (source == null) {
+            out.onError(Status.UNAVAILABLE.withDescription("The voter is starting").asRuntimeException());
+            return;
+        }
+        VoterStatusResponse answer;
+        try {
+            answer = source.status(request.getCommittedIndex());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            out.onError(Status.UNAVAILABLE.withDescription("The voter is closing").asRuntimeException());
+            return;
+        } catch (IOException | RuntimeException failure) {
+            if (StorageErrors.isIoError(failure)) {
+                storageIoError.accept(failure);
+            }
+            out.onError(Status.INTERNAL.withDescription("Could not read the voter's status").asRuntimeException());
+            return;
+        }
+        out.onNext(answer.toByteArray());
+        out.onCompleted();
     }
 
     private void fetch(byte[] encoded, StreamObserver<byte[]> observer) {
@@ -111,11 +173,9 @@ final class CheckpointTransferService {
             out.onError(Status.INVALID_ARGUMENT.withDescription("Malformed request").asRuntimeException());
             return;
         }
-        if (!request.getGroupId().equals(identity.groupId()) || !request.getIncarnation().equals(identity.incarnation())
-                || !request.getVoterDigest().equals(identity.voterDigest())
-                || !members.contains(request.getRequesterId())) {
-            out.onError(Status.PERMISSION_DENIED
-                    .withDescription("Not this group, incarnation, voter set or a member voter").asRuntimeException());
+        if (!isMember(request.getGroupId(), request.getIncarnation(), request.getVoterDigest(),
+                request.getRequesterId())) {
+            out.onError(NOT_A_MEMBER.asRuntimeException());
             return;
         }
         // A request that can only be refused, or that only asks for a newer capture, does not take the transfer slot.

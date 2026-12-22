@@ -76,6 +76,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String CHECKPOINT_STORAGE_FAILED = "Point storage failed while checkpointing";
     static final String SCAN_STORAGE_FAILED = "Point storage failed while reading a scan page";
     static final String TRANSFER_STORAGE_FAILED = "Point storage failed while serving a checkpoint";
+    static final String SYNC_PROBE_FAILED = "Point storage failed while measuring its syncs";
     static final String CLOSE_SYNC_FAILED = "Point storage failed to sync at an orderly close";
     static final String INSTALL_STORAGE_FAILED = "Point storage failed during an install";
     static final String SPACE_PROBE_FAILED = "Point storage failed while reading its free space";

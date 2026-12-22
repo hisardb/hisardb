@@ -72,6 +72,13 @@ final class ReplayDebt {
     private boolean sampled;
     private long estimate;
     private volatile long lastEstimate;
+    /** On while the leader hands over: nothing is admitted. */
+    private boolean held;
+    /** Admitted proposals whose submission has not ended. */
+    private int inFlight;
+    /** Whether a proposal was rejected at the bound since the last new term or base, and since when. */
+    private boolean blocked;
+    private long blockedSince;
 
     /**
      * @param logDirectory the Raft log's current directory of this division, or null while it is not available
@@ -99,15 +106,46 @@ final class ReplayDebt {
      * step, so concurrent admissions never pass the limit together.
      */
     synchronized void admit(long term, boolean put, long commandBytes) throws IOException {
+        if (held) {
+            throw new Backlog("The leader hands over because its replay debt is at its bound; nothing was proposed");
+        }
         refreshLocked(term, false);
         long size = Math.addExact(commandBytes, limits.entryOverheadBytes());
         long limit = put ? limits.maxBytes() : limits.maxBytes() + limits.readAllowanceBytes();
         if (estimate + size > limit) {
+            if (!blocked) {
+                blocked = true;
+                blockedSince = nanoTime.getAsLong();
+            }
             throw new Backlog("The replay debt " + estimate + " bytes is at its bound of " + limit
                     + " bytes; nothing was proposed until a checkpoint publishes");
         }
         estimate += size;
         lastEstimate = estimate;
+        inFlight++;
+    }
+
+    /** The submission of an admitted proposal ended, whatever its outcome. Called once for each admission. */
+    synchronized void settle() {
+        inFlight--;
+    }
+
+    synchronized int inFlight() {
+        return inFlight;
+    }
+
+    /** While on, every proposal is rejected as at the bound, without counting as blocked by it (ADR 0009, M1-15). */
+    synchronized void hold(boolean on) {
+        held = on;
+    }
+
+    /**
+     * How long proposals of the leader in {@code term} have been rejected at the bound: the time since the first
+     * rejection after the last new term or base, or -1 if there was none.
+     */
+    synchronized long blockedNanos(long term) {
+        return blocked && term == sampleTerm && baseIndex.getAsLong() == sampleBase
+                ? nanoTime.getAsLong() - blockedSince : -1;
     }
 
     /** Gives back a reservation whose proposal was not submitted. */
@@ -131,6 +169,9 @@ final class ReplayDebt {
         // A new term samples before it admits anything, so that entries appended as a follower are counted.
         estimate = sample(logDirectory.get(), base);
         lastEstimate = estimate;
+        if (term != sampleTerm || base != sampleBase) {
+            blocked = false;
+        }
         sampleTerm = term;
         sampleBase = base;
         sampledAt = now;

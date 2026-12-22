@@ -69,6 +69,51 @@ class ReplayDebtTest {
         assertEquals(500, debt.refresh(2), "and a stale sample is replaced");
     }
 
+    /** ADR 0009, M1-15: the time a leader is held counts from its first rejection, until a new base or term. */
+    @Test
+    void theHoldCountsFromTheFirstRejectionUntilANewBaseOrTerm() throws IOException {
+        segment("log_1-10", 900);
+        segment("log_inprogress_11", 50);
+        var debt = debt(new ReplayDebt.Limits(1_000, 0, 0));
+        debt.admit(1, true, 50);
+        assertEquals(-1, debt.blockedNanos(1), "nothing was rejected yet");
+        now.set(5);
+        assertThrows(ReplayDebt.Backlog.class, () -> debt.admit(1, true, 1));
+        now.set(3_000_000_005L);
+        assertThrows(ReplayDebt.Backlog.class, () -> debt.admit(1, true, 60));
+        debt.refresh(1);
+        assertEquals(3_000_000_000L, debt.blockedNanos(1), "a new sample does not restart it");
+        assertEquals(-1, debt.blockedNanos(2), "another leadership was not held");
+        base.set(10);
+        assertEquals(-1, debt.blockedNanos(1), "a published base ends it before the next sample");
+        debt.refresh(1);
+        assertEquals(-1, debt.blockedNanos(1));
+        base.set(-1);
+        debt.refresh(1);
+        assertThrows(ReplayDebt.Backlog.class, () -> debt.admit(1, true, 60));
+        debt.refresh(2);
+        debt.refresh(1);
+        assertEquals(-1, debt.blockedNanos(1), "a leadership in between ends it");
+    }
+
+    @Test
+    void aHandoverRejectsEverythingAndKnowsWhatIsInFlight() throws IOException {
+        segment("log_inprogress_1", 0);
+        var debt = debt(new ReplayDebt.Limits(1_000, 0, 0));
+        debt.admit(1, true, 1);
+        debt.admit(1, false, 1);
+        assertEquals(2, debt.inFlight());
+        debt.hold(true);
+        assertThrows(ReplayDebt.Backlog.class, () -> debt.admit(1, false, 1));
+        assertEquals(2, debt.inFlight());
+        assertEquals(-1, debt.blockedNanos(1), "the handover's own rejections do not count as held at the bound");
+        debt.settle();
+        debt.settle();
+        assertEquals(0, debt.inFlight());
+        debt.hold(false);
+        debt.admit(1, true, 1);
+    }
+
     @Test
     void concurrentAdmissionsNeverPassTheBound() throws Exception {
         segment("log_inprogress_1", 0);

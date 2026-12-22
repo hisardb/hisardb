@@ -330,6 +330,15 @@ final class PointVoterProcess implements AutoCloseable {
         Files.writeString(control.resolve("install-release"), "");
     }
 
+    /** Holds the child's next leader handover at {@code step} (ADR 0009, M1-15). */
+    void armHandoverStep(LeaderHandover.Step step) throws IOException {
+        publish(control, "handover-step", step.name());
+    }
+
+    LeaderHandover.Step awaitHandoverStep() throws IOException, InterruptedException {
+        return LeaderHandover.Step.valueOf(awaitFile("handover-step-reached", INSTALL_TIMEOUT));
+    }
+
     /** Holds the next chunk that this child serves as a checkpoint transfer source. */
     void holdNextTransferChunk() throws IOException {
         Files.writeString(control.resolve("transfer-hold"), "");
@@ -644,6 +653,19 @@ final class PointVoterProcess implements AutoCloseable {
                 gate.node = node;
                 // ADR 0009 acceptance test 3: the cuts of a local checkpoint before the publisher's own.
                 node.onLocalCheckpointCut(local -> publication.atName(local.name()));
+                node.handover().ifPresent(handover -> handover.onStep(step -> {
+                    try {
+                        Path armed = control.resolve("handover-step");
+                        if (Files.exists(armed) && Files.readString(armed).equals(step.name())) {
+                            publish(control, "handover-step-reached", step.name());
+                            holdUntil(control.resolve("handover-release"), publication.released);
+                        }
+                    } catch (IOException failure) {
+                        throw new UncheckedIOException(failure);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }));
                 if (installing) {
                     node.onInstallStep(step -> {
                         Path armed = control.resolve("install-step");
