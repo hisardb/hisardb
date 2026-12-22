@@ -92,6 +92,8 @@ A sync that succeeds after a failed one therefore proves nothing about the data 
 
 ## Decision and implementation
 
+*This section describes the first version, which M1-31 replaced: see [the correction](#correction-new-blocks-m1-31).*
+
 `RatisLogRecovery.syncRetained` rewrites every open segment before it syncs each file and the directories. The rewrite reads 1 MiB, writes it back at the same offset and calls `force(false)`, in file order. A power loss during the rewrite leaves a synced prefix of what the voter read. The chunk being written may persist only some of its pages, so the result can include zeros inside the last record or before later data. Failed pages that the kernel evicted before the restart give the same shapes. The restart's log check refuses both: zeros followed by data fail with "Unexpected bytes after the complete open Raft entries", and zeros inside a record fail its checksum. The voter then needs an operator, as after a power loss during an append.
 
 The rewrite's first sync on a new descriptor may report a writeback error that no one has seen yet, for example when the process was killed before its own sync. That start fails, and the next start does not see the error again and goes on. One EIO at start therefore does not by itself mean a dead disk. If the ext4 journal aborted, the volume is read-only, and opening the segment for writing fails the start until the volume is repaired. A read-only log volume now always fails the start.
@@ -135,11 +137,11 @@ The voter test with an entry of 10 KB, which always needs new blocks, failed in 
 
 **Who is affected.** Ratis writes entries over zeros that it has written ahead, so most entries need no new block. A sync that fails while it also covers a newly preallocated range does. An acknowledged write is at risk only if such a sync fails, the device heals, the voter restarts on the same kernel, and its machine then loses power.
 
-**Fix.** `RatisLogRecovery.syncRetained` copies each open segment to `log_inprogress_<n>.copy`, syncs the copy, renames it over the segment and syncs the directory, before anything reads the log. The new file shares no page or block with the old one, so nothing depends on how a filesystem treats failed pages. A crash leaves the old segment, perhaps with a copy, which the next start removes. It needs room for the copy, at most 32 MiB; without it the start fails. A writeback error on the old file that no one has seen no longer fails the start, because the copy holds all that the voter reads.
+**Fix.** `RatisLogRecovery.syncRetained` copies each open segment to `log_inprogress_<n>.copy`, syncs the copy, renames it over the segment and syncs the directory, before anything reads the log. The new file shares no page or block with the old one, so the result no longer depends on what a filesystem does with a failed page that is written again. It still depends on what the page cache shows at the restart (see the limits). A crash leaves the old segment, perhaps with a copy, which the next start removes. The copy needs room, at most 32 MiB. An independent review showed that a full volume would otherwise refuse every restart, although a restart also frees space. So without room the voter syncs the segment and compares it with an `O_DIRECT` read, and keeps it if both return the same bytes. If they differ, or if the filesystem has no direct reads, the start fails until there is room. A writeback error on the old file that no one has seen no longer fails the start, because the copy holds all that the voter reads.
 
 ## Limits
 
 - Probed on one kernel and on ext4 only. XFS and Btrfs are untested; the paper reports that their page content after a failure differs.
-- If the kernel evicts some failed pages before the restart and keeps others, the cached view holds a hole followed by data. The rewrite makes that view durable, and the restart's log check refuses a segment with bytes after its end. The voter then needs an operator, as before.
-- The rewrite covers only the Raft log, by the argument above.
+- If the kernel evicts some failed pages before the restart and keeps others, the cached view holds a hole followed by data. The copy makes that view durable, and the restart's log check refuses a segment with bytes after its end. The voter then needs an operator, as before.
+- The copy covers only the Raft log, by the argument above.
 - Found while reading Ratis for this task, and outside its scope: a Ratis log truncation (`TruncateLog`) truncates (`FileChannel.truncate`) and renames (`Files.move`) segment files without a sync, as `javap` on `ratis-common` 3.2.1 shows. On ext4 the next sync's journal commit usually covers both, but nothing guarantees that. Backlog task M1-21 tracks it, with the install race above.

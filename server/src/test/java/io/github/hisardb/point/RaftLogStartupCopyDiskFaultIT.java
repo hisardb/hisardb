@@ -1,0 +1,152 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Random;
+import java.util.UUID;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeer;
+import org.apache.ratis.server.storage.RaftStorageDirectory;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/** M1-31: the startup sync of an open Raft segment on the device itself, with and without room for a copy. */
+class RaftLogStartupCopyDiskFaultIT {
+    private static final int MIB = 1 << 20;
+
+    @TempDir
+    Path directory;
+
+    /**
+     * The failed sync extends the segment, so it allocates blocks. Without room for a copy the start is refused, because
+     * the device lacks the data. With room, what the segment showed survives a power loss.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"ext4", "xfs"})
+    @Timeout(300)
+    void aSegmentWhoseFailedSyncNeededBlocksIsCopiedOrRefused(String filesystem) throws Exception {
+        DiskFaultDevice.requireAvailable();
+        Assumptions.assumeTrue(DiskFaultDevice.canMake(filesystem));
+        Path mount = Files.createDirectory(directory.resolve("disk"));
+        try (var device = DiskFaultDevice.create(directory.resolve("disk.img"), mount, 512, filesystem)) {
+            var log = Log.create(mount.resolve("raft"));
+            byte[] content = random(9 * MIB);
+            write(log.segment, Arrays.copyOf(content, 8 * MIB), 0, true);
+            device.sync();
+            device.failWrites();
+            try {
+                assertThrows(IOException.class, () -> write(log.segment, Arrays.copyOfRange(content, 8 * MIB, 9 * MIB),
+                        8 * MIB, true));
+            } finally {
+                device.healWrites();
+            }
+            Assumptions.assumeTrue(Files.isWritable(log.segment) && Files.size(log.segment) == content.length,
+                    "the filesystem went on after the failed sync");
+            assertArrayEquals(content, Files.readAllBytes(log.segment), "the page cache shows the data");
+            assertTrue(DiskFaultDevice.bytesNotOnDevice(log.segment) > 0, "the device lacks it");
+
+            Path ballast = fill(mount, 4 * MIB);
+            var refused = assertThrows(IOException.class, () -> RatisLogRecovery.syncRetained(log.raft, log.group));
+            assertEquals(StorageErrors.Kind.OUT_OF_SPACE, StorageErrors.classify(refused));
+            assertEquals(List.of("log_inprogress_0"), log.files(), "the partial copy is gone");
+
+            Files.delete(ballast);
+            device.sync();
+            RatisLogRecovery.syncRetained(log.raft, log.group);
+            assertEquals(0, DiskFaultDevice.bytesNotOnDevice(log.segment));
+            device.cut();
+            assertEquals(List.of("log_inprogress_0"), log.files());
+            assertArrayEquals(content, Files.readAllBytes(log.segment), "the data survives the power loss");
+        }
+    }
+
+    /** ADR 0006: a voter that filled its volume restarts, because that is what frees space. */
+    @ParameterizedTest
+    @ValueSource(strings = {"ext4", "xfs"})
+    @Timeout(300)
+    void aHealthySegmentStaysWhenThereIsNoRoomForACopy(String filesystem) throws Exception {
+        DiskFaultDevice.requireAvailable();
+        Assumptions.assumeTrue(DiskFaultDevice.canMake(filesystem));
+        Path mount = Files.createDirectory(directory.resolve("disk"));
+        try (var device = DiskFaultDevice.create(directory.resolve("disk.img"), mount, 512, filesystem)) {
+            var log = Log.create(mount.resolve("raft"));
+            // The end is not aligned to a block, as after Ratis has cut the padding.
+            byte[] content = random(8 * MIB + 17);
+            write(log.segment, content, 0, false);
+            fill(mount, 4 * MIB);
+            for (int start = 0; start < 2; start++) {
+                RatisLogRecovery.syncRetained(log.raft, log.group);
+                assertEquals(List.of("log_inprogress_0"), log.files());
+            }
+            device.cut();
+            assertArrayEquals(content, Files.readAllBytes(log.segment));
+        }
+    }
+
+    private record Log(Path raft, RaftGroup group, Path segment) {
+        static Log create(Path raft) throws IOException {
+            var group = RaftGroup.valueOf(RaftGroupId.valueOf(UUID.randomUUID()),
+                    RaftPeer.newBuilder().setId("n0").setAddress("127.0.0.1:1").build());
+            Path current = Files.createDirectories(raft.resolve(group.getGroupId().getUuid().toString())
+                    .resolve(RaftStorageDirectory.CURRENT_DIR_NAME));
+            return new Log(raft, group, Files.createFile(current.resolve("log_inprogress_0")));
+        }
+
+        List<String> files() throws IOException {
+            try (var files = Files.list(segment.getParent())) {
+                return files.map(file -> file.getFileName().toString()).sorted().toList();
+            }
+        }
+    }
+
+    /** Fills the volume until less than {@code left} bytes are usable, and syncs. */
+    private static Path fill(Path mount, long left) throws IOException {
+        Path ballast = mount.resolve("ballast");
+        byte[] chunk = random(MIB);
+        try (var channel = FileChannel.open(ballast, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            while (Files.getFileStore(mount).getUsableSpace() > left) {
+                writeFully(channel, chunk, channel.size());
+                channel.force(true);
+            }
+        }
+        System.out.printf("M1-31 %d bytes usable after the ballast%n", Files.getFileStore(mount).getUsableSpace());
+        return ballast;
+    }
+
+    private static void write(Path file, byte[] bytes, long position, boolean sync) throws IOException {
+        try (var channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            writeFully(channel, bytes, position);
+            if (sync) {
+                channel.force(true);
+            }
+        }
+    }
+
+    private static void writeFully(FileChannel channel, byte[] bytes, long position) throws IOException {
+        var buffer = ByteBuffer.wrap(bytes);
+        while (buffer.hasRemaining()) {
+            channel.write(buffer, position + buffer.position());
+        }
+    }
+
+    private static byte[] random(int size) {
+        byte[] bytes = new byte[size];
+        new Random(size).nextBytes(bytes);
+        return bytes;
+    }
+}

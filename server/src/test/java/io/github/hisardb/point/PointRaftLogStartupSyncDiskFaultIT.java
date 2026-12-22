@@ -148,8 +148,11 @@ class PointRaftLogStartupSyncDiskFaultIT {
             var request = cluster.put(value);
             if (newBlocks) {
                 // M1-31: an entry longer than a block always needs blocks that the failed sync allocates.
+                // Random, because lost blocks read as zeros.
+                byte[] large = new byte[10_000];
+                new java.util.Random(1).nextBytes(large);
                 request = request.toBuilder().setKey(ByteString.copyFromUtf8("large"))
-                        .setValue(ByteString.copyFrom(new byte[10_000])).build();
+                        .setValue(ByteString.copyFrom(large)).build();
             }
             assertEquals(PutResponse.getDefaultInstance(), deadline(cluster.voter(leader).stub()).put(request),
                     "The leader and the other follower commit the Put");

@@ -39,6 +39,8 @@ final class RatisLogRecovery {
     private static final long MAX_CONFIGURATION_BYTES = 1_048_576;
     private static final long MAX_METADATA_BYTES = 65_536;
 
+    private static final System.Logger LOG = System.getLogger(RatisLogRecovery.class.getName());
+
     private RatisLogRecovery() {}
 
     static long verify(Path raft, RaftGroup group, com.google.protobuf.ByteString incarnation,
@@ -325,11 +327,42 @@ final class RatisLogRecovery {
         return matcher.matches() && matcher.group(1) != null;
     }
 
-    /** Replaces {@code file} by a synced copy of what the page cache shows. The caller syncs the directory. */
+    /**
+     * Replaces {@code file} by a synced copy of what the page cache shows. The caller syncs the directory. A volume
+     * without room for the copy must not refuse every restart, because a restart also frees space. The segment then
+     * stays if the device returns the same bytes as the page cache, and otherwise the start fails.
+     */
     private static void replaceWithCopy(Path file) throws IOException {
         Path copy = file.resolveSibling(file.getFileName() + COPY_SUFFIX);
         // A leftover may be listed after its segment.
         Files.deleteIfExists(copy);
+        try {
+            copyAndSync(file, copy);
+        } catch (IOException failure) {
+            try {
+                Files.deleteIfExists(copy);
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            if (StorageErrors.classify(failure) != StorageErrors.Kind.OUT_OF_SPACE) {
+                throw failure;
+            }
+            force(file);
+            if (!deviceHoldsWhatTheCacheShows(file)) {
+                throw failure;
+            }
+            LOG.log(System.Logger.Level.WARNING, "No room to copy the Raft log segment " + file.getFileName()
+                    + " at start. The device holds what it shows, so it stays as it is.");
+            return;
+        }
+        Files.move(copy, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /**
+     * Reads and writes every byte. {@code Files.copy} and {@code transferTo} may let the filesystem share the blocks of
+     * the source, which are the ones that cannot be trusted.
+     */
+    private static void copyAndSync(Path file, Path copy) throws IOException {
         try (var source = FileChannel.open(file, READ);
                 var target = FileChannel.open(copy, java.nio.file.StandardOpenOption.CREATE_NEW,
                         java.nio.file.StandardOpenOption.WRITE)) {
@@ -337,11 +370,7 @@ final class RatisLogRecovery {
             long size = source.size();
             for (long position = 0; position < size; position += buffer.limit()) {
                 buffer.clear().limit((int) Math.min(COPY_CHUNK, size - position));
-                while (buffer.hasRemaining()) {
-                    if (source.read(buffer, position + buffer.position()) < 0) {
-                        throw new java.io.EOFException("Raft segment " + file.getFileName() + " shrank while copied");
-                    }
-                }
+                readFully(source, buffer, position, file);
                 buffer.flip();
                 while (buffer.hasRemaining()) {
                     target.write(buffer, position + buffer.position());
@@ -349,7 +378,43 @@ final class RatisLogRecovery {
             }
             target.force(true);
         }
-        Files.move(copy, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /** Compares the file as the page cache shows it with a read that bypasses the cache. False if that is not possible. */
+    private static boolean deviceHoldsWhatTheCacheShows(Path file) throws IOException {
+        int block = Math.toIntExact(Files.getFileStore(file).getBlockSize());
+        var cached = java.nio.ByteBuffer.allocate(COPY_CHUNK);
+        // Direct reads need an aligned buffer and whole blocks, also at the end of the file.
+        var direct = java.nio.ByteBuffer.allocateDirect(COPY_CHUNK + 2 * block).alignedSlice(block);
+        try (var source = FileChannel.open(file, READ);
+                var device = FileChannel.open(file, READ, com.sun.nio.file.ExtendedOpenOption.DIRECT)) {
+            long size = source.size();
+            for (long position = 0; position < size; position += cached.limit()) {
+                int length = (int) Math.min(COPY_CHUNK, size - position);
+                cached.clear().limit(length);
+                readFully(source, cached, position, file);
+                direct.clear().limit((length + block - 1) / block * block);
+                while (direct.position() < length && direct.position() % block == 0
+                        && device.read(direct, position + direct.position()) > 0) {
+                    // A short read ends at the end of the file.
+                }
+                if (direct.position() < length || !cached.flip().equals(direct.flip().limit(length))) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (UnsupportedOperationException noDirectReads) {
+            return false;
+        }
+    }
+
+    private static void readFully(FileChannel source, java.nio.ByteBuffer buffer, long position, Path file)
+            throws IOException {
+        while (buffer.hasRemaining()) {
+            if (source.read(buffer, position + buffer.position()) < 0) {
+                throw new java.io.EOFException("Raft segment " + file.getFileName() + " shrank while it was read");
+            }
+        }
     }
 
     private static void force(Path path) throws IOException {
