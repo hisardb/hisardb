@@ -271,8 +271,10 @@ class PointFollowerInstallIT {
 
     /**
      * M1-32: requests accepted before the install extend the follower's log past the leader's first entry while the
-     * install runs. The leader then sends entries instead of notifications, and Ratis refuses them until a notification
-     * consumes the answer. The follower must finish the install by itself and go on without a restart.
+     * install runs. The leader can then send entries instead of notifications, and Ratis refuses them until a
+     * notification consumes the answer. The follower must finish the install and go on without a restart. Which of the
+     * two the leader sends depends on whether it heard of the held entries: since M1-41 a refusal alone makes it notify
+     * again. {@code PointInstallCrashIT} covers a leader that never notifies.
      */
     @Test
     @Timeout(300)
@@ -292,19 +294,18 @@ class PointFollowerInstallIT {
                 var reached = new java.util.concurrent.atomic.AtomicBoolean();
                 follower.onInstallStep(step -> {
                     if (step == FollowerInstall.Step.PUBLISHED && !reached.get()) {
-                        // The held requests enter the log now, and the leader learns of it before the answer.
+                        // The held requests enter the log now, before the answer.
                         release.countDown();
                         long first = lowestSegmentStart(cluster.voterRoot(leader));
                         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-                        boolean both = false;
-                        while (System.nanoTime() < until && !both) {
+                        boolean passed = false;
+                        while (System.nanoTime() < until && !passed) {
                             Thread.sleep(20);
-                            both = lastLogIndex(follower) >= first
-                                    && nextIndexesReach(cluster.nodes().get(leader), first);
+                            passed = lastLogIndex(follower) >= first;
                         }
                         System.out.println("Published, leader's first entry " + first + ": " + follower.raftStateSummary()
                                 + " | " + cluster.nodes().get(leader).raftStateSummary());
-                        reached.set(both);
+                        reached.set(passed);
                     }
                 });
 
@@ -344,20 +345,6 @@ class PointFollowerInstallIT {
                 release.countDown();
             }
         }
-    }
-
-    /**
-     * Whether every follower's next entry, as the leader sees it, is one the leader still holds. The leader leaves a
-     * follower out for a moment while it replaces the sender to it.
-     */
-    private static boolean nextIndexesReach(RatisPointNode leader, long first) throws IOException {
-        var next = Pattern.compile("next=\\[([^]]*)]").matcher(leader.raftStateSummary());
-        if (!next.find()) {
-            return false;
-        }
-        String[] indexes = next.group(1).split(", ");
-        return indexes.length == PointFaultCluster.VOTERS - 1
-                && Stream.of(indexes).allMatch(index -> Long.parseLong(index) >= first);
     }
 
     /** Holds the log syncs of the gated voter from the given entry on. */
