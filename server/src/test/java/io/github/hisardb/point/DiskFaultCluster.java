@@ -313,7 +313,8 @@ final class DiskFaultCluster implements AutoCloseable {
             }
             TimeUnit.MILLISECONDS.sleep(25);
         }
-        return fail("No eligible voter answered a committed read");
+        return fail("No voter other than " + excluded + " answered a committed read"
+                + PointVoterProcess.describeAll("no-leader", size(), this::voter));
     }
 
     void awaitCaughtUp(int excluded) throws Exception {

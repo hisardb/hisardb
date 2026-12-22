@@ -108,8 +108,10 @@ class PointLeaderStallDiskFaultIT {
     void aFollowerOnAHungDeviceHoldsUpNobodyAndCatchesUp() throws Exception {
         try (var cluster = DiskFaultCluster.start(directory, Set.of(0), slot -> options(STALL_LIMIT_MILLIS))) {
             int victim = 0;
-            cluster.writeAvoiding(victim, 20);
+            // Any voter may have won the first election, so the writes go to it before another one leads.
+            cluster.writeAvoiding(-1, 20);
             int leader = cluster.awaitLeader(-1);
+            System.out.println("Hung follower: voter " + leader + " led first");
             if (leader == victim) {
                 cluster.lead(1);
             }
@@ -124,7 +126,7 @@ class PointLeaderStallDiskFaultIT {
             } finally {
                 device.resume();
             }
-            cluster.writeAvoiding(victim, 5);
+            cluster.writeAvoiding(-1, 5);
             cluster.awaitCaughtUp(-1);
             assertTrue(cluster.voter(victim).isAlive(), "a stalled follower is not stopped");
             for (int slot = 0; slot < cluster.size(); slot++) {
