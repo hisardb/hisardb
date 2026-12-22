@@ -218,21 +218,7 @@ class PointFollowerInstallIT {
         var gateFrom = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
         var entered = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CountDownLatch(1);
-        var flushes = new java.util.ArrayList<java.util.function.LongConsumer>();
-        for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
-            int voter = slot;
-            flushes.add(index -> {
-                if (voter == gated.get() && index >= gateFrom.get()) {
-                    entered.countDown();
-                    try {
-                        release.await(200, TimeUnit.SECONDS);
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                    }
-                }
-            });
-        }
-        try (var cluster = start(cut -> {}, flushes)) {
+        try (var cluster = start(cut -> {}, gates(gated, gateFrom, entered, release))) {
             try {
                 int leader = cluster.awaitLeader();
                 int lagging = (leader + 1) % PointFaultCluster.VOTERS;
@@ -249,7 +235,7 @@ class PointFollowerInstallIT {
                 gated.set(lagging);
                 isolated.set(-1);
                 assertTrue(entered.await(30, TimeUnit.SECONDS), "the follower's log sync is held");
-                Thread.sleep(500);
+                await(() -> lastLogIndex(follower) > before + 5, "entries queue behind the held sync");
                 System.out.println("Held: " + follower.raftStateSummary());
                 isolated.set(lagging);
                 write(cluster, leader, 16, 300);
@@ -263,8 +249,8 @@ class PointFollowerInstallIT {
                 await(() -> follower.publishedBase().isPresent()
                         && follower.logProgress().applied() > before + 11, "the install ends while the sync is held");
                 System.out.println("Installed: " + follower.raftStateSummary());
-                // Ratis learns of the installed base with the next notification and then ends the queued writes.
-                Thread.sleep(2_000);
+                // Ratis learns of the installed base with the next notification and then waits for the queued writes.
+                await(PointFollowerInstallIT::waitsForQueuedWrites, "the install waits for the queued writes");
                 release.countDown();
 
                 write(cluster, leader, 316, 20);
@@ -276,10 +262,42 @@ class PointFollowerInstallIT {
                 System.out.println("After the sync: " + follower.raftStateSummary() + ", target " + target
                         + ", health " + follower.health());
                 assertTrue(follower.logProgress().applied() >= target, "the follower appends again");
+                assertTrue(follower.health().serving(), follower.health().toString());
             } finally {
                 release.countDown();
             }
         }
+    }
+
+    /** Holds the log syncs of the gated voter from the given entry on. */
+    private static List<java.util.function.LongConsumer> gates(AtomicInteger gated,
+            java.util.concurrent.atomic.AtomicLong from, java.util.concurrent.CountDownLatch entered,
+            java.util.concurrent.CountDownLatch release) {
+        var flushes = new java.util.ArrayList<java.util.function.LongConsumer>();
+        for (int slot = 0; slot < PointFaultCluster.VOTERS; slot++) {
+            int voter = slot;
+            flushes.add(index -> {
+                if (voter == gated.get() && index >= from.get()) {
+                    entered.countDown();
+                    try {
+                        release.await(200, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+        }
+        return flushes;
+    }
+
+    private static long lastLogIndex(RatisPointNode node) throws IOException {
+        var last = java.util.regex.Pattern.compile("last=\\(t:\\d+, i:(\\d+)\\)").matcher(node.raftStateSummary());
+        return last.find() ? Long.parseLong(last.group(1)) : -1;
+    }
+
+    private static boolean waitsForQueuedWrites() {
+        return Thread.getAllStackTraces().values().stream().flatMap(java.util.Arrays::stream)
+                .anyMatch(frame -> frame.getMethodName().equals("awaitQueuedTasks"));
     }
 
     @Test

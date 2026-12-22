@@ -277,8 +277,8 @@ final class RatisLogRecovery {
      * voter restarted on the same kernel would read entries the device never received and count them as flushed. With
      * every write synced before the next task (pinned in {@link RatisPointNode#properties}), a failed sync fails stop
      * before Ratis closes the segment, so only an open segment can hold such pages. One exception closes a segment over
-     * them: Ratis ignores a failed sync of entries that a checkpoint install covered meanwhile. The published base holds
-     * those entries, so the device losing them costs the voter its start (the log check refuses the segment), not an
+     * them: after a checkpoint install, Ratis ignores a failure of closing the open segment that the base covers. A sync
+     * queued before the install ends fails stop (M1-30). The published base holds those entries, so the device losing them costs the voter its start (the log check refuses the segment), not an
      * acknowledged write (M1-21).
      *
      * <p>So each open segment is first copied to a new file, which is synced and then renamed over it. What the device

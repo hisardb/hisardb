@@ -1,6 +1,6 @@
 --- a/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java
 +++ b/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java
-@@ -14,6 +14,15 @@
+@@ -14,6 +14,16 @@
   * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
   * See the License for the specific language governing permissions and
   * limitations under the License.
@@ -11,12 +11,13 @@
 + * ratis-3.2.1): StartLogSegment, FinalizeLogSegment and TruncateLog sync the files they truncate and the directory
 + * after they create, rename or delete a segment file, and a failed StartLogSegment or TruncateLog reports the log
 + * failure instead of being ignored. The worker logs its slow steps and the time of each segment roll (M1-24).
++ * After an install it runs the queued tasks instead of clearing them, and goes on after the log's end (M1-30).
 + * Upstream report: RATIS-2890. The complete change is
 + * ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
   */
  package org.apache.ratis.server.raftlog.segmented;
  
-@@ -52,8 +61,10 @@
+@@ -52,8 +62,10 @@
  import java.util.Optional;
  import java.util.Queue;
  import java.util.concurrent.CompletableFuture;
@@ -27,7 +28,7 @@
  import java.util.function.Consumer;
  import java.util.function.Supplier;
  
-@@ -65,6 +76,9 @@
+@@ -65,6 +77,9 @@
    static final Logger LOG = LoggerFactory.getLogger(SegmentedRaftLogWorker.class);
  
    static final TimeDuration ONE_SECOND = TimeDuration.valueOf(1, TimeUnit.SECONDS);
@@ -37,17 +38,21 @@
  
    private static final String CLASS_NAME = JavaUtils.getClassSimpleName(SegmentedRaftLogWorker.class);
    static final String RUN_WORKER = CLASS_NAME + ".runWorker";
-@@ -259,11 +273,44 @@
+@@ -259,11 +274,49 @@
     * worker's state accordingly.
     */
    void syncWithSnapshot(long lastSnapshotIndex) {
 -    queue.clear();
+-    lastWrittenIndex = lastSnapshotIndex;
+-    flushIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
 +    // HisarDB patch (M1-30): upstream clears the queue. The futures of the cleared writes then never complete, and the
 +    // follower's next append waits for them for good. Run the queued tasks instead: the caller holds the server's
-+    // monitor, so no write joins them, and the worker is idle when its state changes below.
++    // monitor, so no follower append joins them, and no write runs when the worker's state changes below. The log may
++    // end above the snapshot, with entries accepted before the install. They stay in the file, so the next write must
++    // follow them; with synchronous flushes the last of them was flushed before the marker ran.
 +    awaitQueuedTasks(lastSnapshotIndex);
-     lastWrittenIndex = lastSnapshotIndex;
-     flushIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
++    lastWrittenIndex = Math.max(lastWrittenIndex, lastSnapshotIndex);
++    flushIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
      safeCacheEvictIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
      pendingFlushNum = 0;
 +  }
@@ -76,6 +81,9 @@
 +        Thread.currentThread().interrupt();
 +        throw new IllegalStateException(name + ": interrupted while the queued log tasks run", e);
 +      } catch (ExecutionException e) {
++        // Not every failed task reports itself, and the reload does not end after this: close the server, as run() does.
++        // A thread of its own does it, because the caller holds the server's monitor.
++        Optional.ofNullable(server).ifPresent(s -> new Thread(s::close, name + "-close").start());
 +        throw new IllegalStateException(name + ": a log task failed before the snapshot was installed", e.getCause());
 +      }
 +    }
@@ -83,7 +91,7 @@
    }
  
    @Override
-@@ -276,6 +323,7 @@
+@@ -276,6 +329,7 @@
     */
    private Task addIOTask(Task task) {
      LOG.debug("{} adds IO task {}", name, task);
@@ -91,7 +99,7 @@
      try(UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
        for(; !queue.offer(task, ONE_SECOND); ) {
          Preconditions.assertTrue(isAlive(),
-@@ -291,6 +339,8 @@
+@@ -291,6 +345,8 @@
          Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
        }
      }
@@ -100,7 +108,7 @@
      task.startTimerOnEnqueue(raftLogMetrics.getEnqueuedTimer());
      return task;
    }
-@@ -318,7 +368,10 @@
+@@ -318,7 +374,10 @@
                }
              }
            } catch (IOException e) {
@@ -112,7 +120,7 @@
                LOG.info("Ignore IOException when handling task " + task
                    + " which is smaller than the lastWrittenIndex."
                    + " There should be a snapshot installed.", e);
-@@ -410,9 +463,11 @@
+@@ -410,9 +469,11 @@
    }
  
    private void flushOutStream() throws IOException {
@@ -124,7 +132,7 @@
    }
  
    private void updateFlushedIndexIncreasingly() {
-@@ -580,6 +635,7 @@
+@@ -580,6 +641,7 @@
    private class FinalizeLogSegment extends Task {
      private final long startIndex;
      private final long endIndex;
@@ -132,7 +140,7 @@
  
      FinalizeLogSegment(LogSegment segmentToClose) {
        Preconditions.assertTrue(segmentToClose != null, "Log segment to be rolled is null");
-@@ -589,7 +645,11 @@
+@@ -589,7 +651,11 @@
  
      @Override
      public void execute() throws IOException {
@@ -144,7 +152,7 @@
  
        final LogSegmentStartEnd openStartEnd = LogSegmentStartEnd.valueOf(startIndex);
        final File openFile = getFile(openStartEnd);
-@@ -600,12 +660,24 @@
+@@ -600,12 +666,24 @@
          final File dstFile = getFile(LogSegmentStartEnd.valueOf(startIndex, endIndex));
          Preconditions.assertTrue(!dstFile.exists());
  
@@ -169,7 +177,7 @@
        updateFlushedIndexIncreasingly();
        safeCacheEvictIndex.updateToMax(endIndex, traceIndexChange);
      }
-@@ -628,6 +700,30 @@
+@@ -628,6 +706,30 @@
      }
    }
  
@@ -200,7 +208,7 @@
    private class StartLogSegment extends Task {
      private final long newStartIndex;
  
-@@ -641,9 +737,14 @@
+@@ -641,9 +743,14 @@
        Preconditions.assertTrue(!openFile.exists(), "open file %s exists for %s",
            openFile, name);
        Preconditions.assertTrue(pendingFlushNum == 0);
@@ -215,7 +223,7 @@
        LOG.info("{}: created new log segment {}", name, openFile);
      }
  
-@@ -651,6 +752,16 @@
+@@ -651,6 +758,16 @@
      long getEndIndex() {
        return newStartIndex;
      }
@@ -232,7 +240,7 @@
    }
  
    private class TruncateLog extends Task {
-@@ -693,6 +804,8 @@
+@@ -693,6 +810,8 @@
          Preconditions.assertTrue(fileToTruncate.exists(),
              "File %s to be truncated does not exist", fileToTruncate);
          FileUtils.truncateFile(fileToTruncate, segments.getToTruncate().getTargetLength());
@@ -241,7 +249,7 @@
  
          // rename the file
          final File dstFile = segments.getToTruncate().getNewFile(storage);
-@@ -705,6 +818,13 @@
+@@ -705,6 +824,13 @@
          // update lastWrittenIndex
          lastWrittenIndex = segments.getToTruncate().getNewEndIndex();
        }
@@ -255,7 +263,7 @@
  
        if (stateMachineFuture != null) {
          IOUtils.getFromFuture(stateMachineFuture, () -> this + "-truncateStateMachineData");
-@@ -724,7 +844,16 @@
+@@ -724,7 +850,16 @@
        return RaftLog.INVALID_LOG_INDEX;
      }
  

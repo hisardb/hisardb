@@ -1,0 +1,101 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
+import org.apache.ratis.conf.RaftProperties;
+import org.apache.ratis.proto.RaftProtos.LogEntryProto;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftGroupMemberId;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLog;
+import org.apache.ratis.server.storage.RaftStorage;
+import org.apache.ratis.util.SizeInBytes;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/** What the patched Ratis log does when a checkpoint is installed at an index below, at or above its end (M1-30). */
+@Timeout(60)
+class RaftLogInstallTest {
+    private static final long END = 20;
+
+    @TempDir
+    Path directory;
+
+    /**
+     * Entries accepted before the install can extend the log beyond the installed index while the install runs. The next
+     * entry must follow them, be flushed, and still be there after a restart.
+     */
+    @ParameterizedTest
+    @ValueSource(longs = {5, END, 30})
+    void theLogGoesOnAfterAnInstall(long installed) throws Exception {
+        long next = Math.max(END, installed) + 1;
+        try (var storage = storage(RaftStorage.StartupOption.FORMAT); var log = log(storage, -1)) {
+            for (long index = 0; index <= END; index++) {
+                append(log, index);
+            }
+            log.onSnapshotInstalled(installed).get(10, TimeUnit.SECONDS);
+            assertEquals(next - 1, log.getFlushIndex());
+            append(log, next);
+            assertEquals(next, log.getFlushIndex());
+        }
+        try (var storage = storage(RaftStorage.StartupOption.RECOVER); var log = log(storage, installed)) {
+            assertEquals(next, log.getLastEntryTermIndex().getIndex());
+            for (long index = Math.max(installed + 1, log.getStartIndex()); index <= next; index++) {
+                assertEquals(index, log.get(index).getIndex());
+            }
+        }
+    }
+
+    /** Writes that wait in the worker's queue when the install ends are written, and their futures complete. */
+    @Test
+    void queuedWritesCompleteWhenAnInstallEnds() throws Exception {
+        try (var storage = storage(RaftStorage.StartupOption.FORMAT); var log = log(storage, -1)) {
+            append(log, 0);
+            var writes = new java.util.ArrayList<java.util.concurrent.CompletableFuture<Long>>();
+            for (long index = 1; index <= 200; index++) {
+                writes.add(log.appendEntry(entry(index)));
+            }
+            log.onSnapshotInstalled(100).get(10, TimeUnit.SECONDS);
+            for (var write : writes) {
+                write.get(10, TimeUnit.SECONDS);
+            }
+            assertTrue(log.getFlushIndex() >= 200);
+        }
+    }
+
+    private static void append(SegmentedRaftLog log, long index) throws Exception {
+        log.appendEntry(entry(index)).get(10, TimeUnit.SECONDS);
+    }
+
+    private static LogEntryProto entry(long index) {
+        return LogEntryProto.newBuilder().setTerm(1).setIndex(index)
+                .setMetadataEntry(org.apache.ratis.proto.RaftProtos.MetadataProto.newBuilder().setCommitIndex(index))
+                .build();
+    }
+
+    private RaftStorage storage(RaftStorage.StartupOption option) throws Exception {
+        var storage = RaftStorage.newBuilder().setDirectory(directory.resolve("raft").toFile()).setOption(option)
+                .setStorageFreeSpaceMin(SizeInBytes.ONE_MB).build();
+        storage.initialize();
+        return storage;
+    }
+
+    private static SegmentedRaftLog log(RaftStorage storage, long snapshot) throws Exception {
+        var properties = new RaftProperties();
+        RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
+        var log = SegmentedRaftLog.newBuilder()
+                .setMemberId(RaftGroupMemberId.valueOf(RaftPeerId.valueOf("test"), RaftGroupId.randomId()))
+                .setNotifyTruncatedLogEntry(entry -> {}).setGetTransactionContext((entry, create) -> null)
+                .setSubmitUpdateCommitEvent(() -> {}).setStorage(storage).setSnapshotIndexSupplier(() -> snapshot)
+                .setProperties(properties).build();
+        log.open(snapshot, null);
+        return log;
+    }
+}

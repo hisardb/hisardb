@@ -95,10 +95,12 @@ Evidence: in `RatisAppendAcknowledgementTest`, the three window cases fail on th
 
 When a follower has installed a checkpoint, Ratis 3.2.1 clears the log worker's queue (`SegmentedRaftLogWorker.syncWithSnapshot`). The futures of the cleared writes never complete. The follower's next append waits for them for good, while heartbeats succeed: the follower never appends again until it restarts, does not fail stop, and reports itself healthy. A HisarDB follower reaches this when a log sync outlasts an install: `PointFollowerInstallIT.aFollowerWhoseLogWritesWaitDuringAnInstallAppendsAgain` holds a sync with 19 entries queued behind it, lets a real install finish and then ends the sync. Without the change the follower appended nothing in the next 60 seconds. No acknowledged write is lost, but the group runs with one voter less without anyone noticing.
 
-The patch changes a class M1-22 already replaces: instead of clearing the queue, `syncWithSnapshot` waits until the worker has run it, and only then moves the written and flushed indexes to the installed position. Two more consequences:
+The patch changes a class M1-22 already replaces: instead of clearing the queue, `syncWithSnapshot` waits until the worker has run it, and only then moves the written and flushed indexes to the installed position. If the log ends above that position, they stay at its end. More consequences:
 
-- The worker is idle when its state changes. Upstream changes it while a write may be in progress.
-- A log sync that fails while an install covers its entries now fails stop, like any other ([ADR 0007](0007-local-storage-io-errors-fail-stop.md)). Upstream ignored it (M1-21).
+- No write runs when the worker's state changes. Upstream changes it while one may be in progress.
+- A log above the installed position goes on. Requests accepted before the install can wait for a slow sync and enter the log while the install runs. Upstream then sets the written index below the log's real end, the next append fails, and the voter stops. An independent review produced this with a real install in 4 of 6 runs. In the 2 others Ratis never consumed the install answer, because the leader already saw the follower beyond its log start, and the voter failed stop after 30 s. **The patch does not change that second case;** a restart recovers the voter.
+- A queued log sync that fails before the install ends now fails stop, like any other ([ADR 0007](0007-local-storage-io-errors-fail-stop.md)). Upstream ignored it (M1-21). Ratis still ignores a failure of the task that closes the covered open segment afterwards.
+- If a queued task fails, the patch also closes the server, because Ratis does not report every failed task and the reload would never end.
 
 The wait holds the server's monitor, so a follower whose log device hangs answers neither heartbeats nor votes meanwhile. Its votes need the same device.
 

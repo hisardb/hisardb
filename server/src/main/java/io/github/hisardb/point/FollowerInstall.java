@@ -270,7 +270,8 @@ final class FollowerInstall implements AutoCloseable {
     /** One try: fetch, verify, fence, publish. Returns the position that is now this follower's published base. */
     private TermIndex once() throws IOException, InterruptedException {
         // An answer must cover what the leader no longer has and must not lie below this follower's last log entry
-        // (see RatisPointStateMachine.lastLogIndex). Ratis refuses appends until the answer, so the log end is fixed.
+        // (see RatisPointStateMachine.lastLogIndex). Ratis refuses new appends until the answer.
+        // Requests it accepted before can still extend the log; the patched log worker handles that (M1-30).
         long need = Math.max(needIndex, logEnd.get());
         // ADR 0009 decision A6: stop other captures, then wait for a pending publication and take its outcome, so that
         // no background pointer switch lands between this read and the install record.

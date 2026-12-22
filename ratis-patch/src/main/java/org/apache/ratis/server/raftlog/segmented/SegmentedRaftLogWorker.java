@@ -21,6 +21,7 @@
  * ratis-3.2.1): StartLogSegment, FinalizeLogSegment and TruncateLog sync the files they truncate and the directory
  * after they create, rename or delete a segment file, and a failed StartLogSegment or TruncateLog reports the log
  * failure instead of being ignored. The worker logs its slow steps and the time of each segment roll (M1-24).
+ * After an install it runs the queued tasks instead of clearing them, and goes on after the log's end (M1-30).
  * Upstream report: RATIS-2890. The complete change is
  * ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
  */
@@ -275,10 +276,12 @@ class SegmentedRaftLogWorker {
   void syncWithSnapshot(long lastSnapshotIndex) {
     // HisarDB patch (M1-30): upstream clears the queue. The futures of the cleared writes then never complete, and the
     // follower's next append waits for them for good. Run the queued tasks instead: the caller holds the server's
-    // monitor, so no write joins them, and the worker is idle when its state changes below.
+    // monitor, so no follower append joins them, and no write runs when the worker's state changes below. The log may
+    // end above the snapshot, with entries accepted before the install. They stay in the file, so the next write must
+    // follow them; with synchronous flushes the last of them was flushed before the marker ran.
     awaitQueuedTasks(lastSnapshotIndex);
-    lastWrittenIndex = lastSnapshotIndex;
-    flushIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
+    lastWrittenIndex = Math.max(lastWrittenIndex, lastSnapshotIndex);
+    flushIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
     safeCacheEvictIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
     pendingFlushNum = 0;
   }
@@ -307,6 +310,9 @@ class SegmentedRaftLogWorker {
         Thread.currentThread().interrupt();
         throw new IllegalStateException(name + ": interrupted while the queued log tasks run", e);
       } catch (ExecutionException e) {
+        // Not every failed task reports itself, and the reload does not end after this: close the server, as run() does.
+        // A thread of its own does it, because the caller holds the server's monitor.
+        Optional.ofNullable(server).ifPresent(s -> new Thread(s::close, name + "-close").start());
         throw new IllegalStateException(name + ": a log task failed before the snapshot was installed", e.getCause());
       }
     }
