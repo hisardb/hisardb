@@ -1,6 +1,6 @@
 # Current state
 
-**December 22, 2026 · M1-24 and the public preparation (M1-29) done and on `main`; M1-25 in progress (branch `m1-25`).** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
+**December 22, 2026 · M1-24 and the public preparation (M1-29) done and on `main`; M1-25 done.** The Java 25 reference profile serves point RPCs in a fixed group, applies them without a store sync per entry and restarts from a verified local checkpoint plus the committed suffix, including after prefix purge. New checkpoints bind the fixed configuration to embedded RocksDB state. Follower installation and checkpoint transfer are on by default (M1-08), with peers on loopback until mutual TLS (M3-04).
 
 **Accepted.** [Product scope](PRODUCT.md) and [ADR 0001](adr/0001-baseline.md) define a distributed ordered KV database, its stack, deployment targets and consistency intent. No further architectural decision has been accepted.
 
@@ -183,11 +183,13 @@
 - It is not enough when no compaction runs after the Deletes: RocksDB's defaults left 40 and 80 MiB of deleted values in a 400 MiB store. The maintainer approved M1-27 for it: compaction in bounded steps that never go below `R`.
 - The space test repeats a request after a leader change. The Linux timing findings, with M1-22's effect on segment rolls, are in the [M1-07 note](research/2026-12-09-raft-timing-profile.md#linux-findings-from-m1-24-december-22-2026); M1-28 follows them up.
 
-**M1-29 done** (December 22, 2026): package and groupId `io.github.hisardb`, a root README, a root NOTICE with the Ratis notice, change notes in the patched Ratis classes. The repository is still private; making it public is the maintainer's step.
+**M1-29 done** (December 22, 2026): package and groupId `io.github.hisardb`, a root README, a root NOTICE with the Ratis notice, change notes in the patched Ratis classes. The maintainer made the repository public on December 22, 2026; the Actions minutes are no longer limited, and rules on `main` refuse a deletion and a forced push.
 
-**M1-27 in progress** (branch `m1-27`): below Normal a voter compacts deleted and overwritten values in bounded steps ([ADR 0009 F](adr/0009-checkpoint-off-the-apply-path.md#f-compacting-deleted-and-overwritten-values-below-normal), [note](research/2026-12-22-bounded-compaction.md)). The backlog row names the checks still due. Open: `PointScanViewIT.afterAFailedReloadTheCloseWaitsForABorrowerOutsideTheMonitor` failed once in a full local run on this branch, because neither voter left after isolating the leader acknowledged a command within 15 s. It passed 48 repeats, 40 of them under load. The cause is unknown; M1-25's failed append chain would look the same, and this branch does not have that fix. The failure now prints each voter's Raft state.
+**M1-27, M1-31 and M1-26 are merged and being checked together.** M1-27: below Normal a voter compacts deleted and overwritten values in bounded steps ([ADR 0009 F](adr/0009-checkpoint-off-the-apply-path.md#f-compacting-deleted-and-overwritten-values-below-normal), [note](research/2026-12-22-bounded-compaction.md)). M1-31: a restart replaces each open log segment with a synced copy, because rewriting it in place lost entries whose failed sync had needed new blocks ([note](research/2026-12-19-failed-log-sync.md#correction-new-blocks-m1-31)). M1-26: the install restart test keeps the leader's appends off the follower it holds.
 
-**Resume:** M1-25 (branch `m1-25`): bring its ADR 0005 amendment to the maintainer; it patches `RaftServerImpl` further, so it must not reach `main` before the approval. Then, in the maintainer's order, M1-27 (approach approved) and M1-26 (test fix ready on branch `m1-26`). M1-28, M1-30 and M1-13 are Ready afterwards.
+Open: `PointScanViewIT.afterAFailedReloadTheCloseWaitsForABorrowerOutsideTheMonitor` failed once in a full local run on `m1-27` before M1-25 was merged, because neither voter left after isolating the leader acknowledged a command within 15 s. It passed 48 repeats, 40 of them under load. The cause is unknown; M1-25's failed append chain would look the same. A failure now prints each voter's Raft state.
+
+**Resume:** M1-30, by the maintainer's decision. M1-28 and M1-13 are Ready afterwards.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

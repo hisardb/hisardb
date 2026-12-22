@@ -1,6 +1,6 @@
 # ADR 0005 | Patch the Ratis follower append acknowledgement
 
-**Status** Accepted (M1-05; maintainer approval, December 8, 2026, conditional on the truncation and snapshot checks below, which pass). It changes the [ADR 0001](0001-baseline.md) baseline: HisarDB runs Apache Ratis 3.2.1 with patched server classes instead of the unmodified release: `RaftServerImpl` (M1-05) and, by the amendments below, `SegmentedRaftLog` (M1-12; maintainer approval, December 14, 2026) `RaftStorageMetadataFileImpl`, `RaftStorageImpl` and `SegmentedRaftLogWorker` (M1-22; maintainer approval, December 19, 2026) and `LeaderElection` (M1-23; maintainer approval, December 21, 2026). Evidence: [research note](../research/2026-12-08-ratis-skipped-append.md).
+**Status** Accepted (M1-05; maintainer approval, December 8, 2026, conditional on the truncation and snapshot checks below, which pass). It changes the [ADR 0001](0001-baseline.md) baseline: HisarDB runs Apache Ratis 3.2.1 with patched server classes instead of the unmodified release: `RaftServerImpl` (M1-05; extended by M1-25, maintainer approval, December 22, 2026) and, by the amendments below, `SegmentedRaftLog` (M1-12; maintainer approval, December 14, 2026) `RaftStorageMetadataFileImpl`, `RaftStorageImpl` and `SegmentedRaftLogWorker` (M1-22; maintainer approval, December 19, 2026) and `LeaderElection` (M1-23; maintainer approval, December 21, 2026). Evidence: [research note](../research/2026-12-08-ratis-skipped-append.md).
 
 ## Context
 
@@ -69,6 +69,27 @@ Evidence:
 - Not covered: no test interleaves a vote request with a running election in a real cluster; the defect was not reproduced, only the lock it lacked.
 
 A failed write of `raft-meta` still halts the process (M1-22). Two paths reach it outside a running group: formatting at startup, where Ratis would fail the start anyway, and a group removal racing an election or a vote, which would turn the removal into a process halt. HisarDB does not remove groups; adding group removal must revisit that halt. The patch is removed once HisarDB moves to a Ratis release with RATIS-2761 and the leader change above.
+
+### Amendment: the order of a follower's writes (M1-25; accepted, maintainer approval, December 22, 2026)
+
+`RaftServerImpl` 3.2.1 checks a request's term and previous entry under the server's monitor, releases it, and only then registers the entries and queues their write behind the flush of every earlier write. Three windows follow, each reproduced on one follower driven directly ([research note](../research/2026-12-22-ratis-append-order.md)):
+
+1. A request overtakes the one it relies on. Its write fails, and every later write of that follower fails with it until a restart.
+2. A late write of an old leader truncates an entry that the follower has acknowledged to the next leader.
+3. A write queued before the follower votes in a newer term runs after the vote and is acknowledged to the old leader, which may commit an entry that the next leader lacks.
+
+The second and third can lose an acknowledged write. No such loss was observed in a cluster. The patch changes the class M1-05 already replaces:
+
+- The write is queued in the same hold of the monitor that checked the request, so writes run in the order of the checks.
+- When a write runs, it takes the monitor, and its entries enter the log only if the term is still the request's and the log holds the previous entry. A vote takes the same monitor, so an old leader's entry is in the log before the vote and counts in it, or is dropped.
+- A request whose term has passed when its write is done is answered `NOT_LEADER` with the new term: a backport of [RATIS-2644](https://issues.apache.org/jira/browse/RATIS-2644), which no release has (3.2.2, 3.3.0 and 3.3.1 checked).
+- A failed write no longer fails later ones; the check of the previous entry replaces that.
+- A configuration takes effect when its entry enters the log, not when the request is checked, so a dropped write leaves none behind.
+- The bound of step 2 above ends with the next append that writes an entry, instead of only with the append that set it.
+
+Consequences: a follower holds the server's monitor while entries enter the log cache and the log worker's queue, as a leader already does; it does not hold it during the flush. A dropped or failed write costs the leader a resend. Upstream `master` still has the first two windows (source of `756a166e26`, not run); an [issue draft](../research/2026-12-22-ratis-append-order-jira-draft.md) covers them.
+
+Evidence: in `RatisAppendAcknowledgementTest`, the three window cases fail on the class without this amendment and pass with it. Two more cases inject a failed append: later writes succeed, and a resend that writes nothing does not end the bound of a pending truncation. Each of the five passed 20 of 20 repeats. An independent review found one flaky test, the premature end of the bound and the configuration left by a dropped write in the first version; all three are fixed. Not covered: a cluster run that interleaves these steps, and a server that becomes leader with an old leader's write still queued, which only the source supports.
 
 ## Alternatives considered
 

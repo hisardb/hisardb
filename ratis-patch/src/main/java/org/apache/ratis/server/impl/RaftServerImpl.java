@@ -18,9 +18,11 @@
 /*
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java at tag ratis-3.2.1):
- * appendEntriesAsync acknowledges and commits only the durable, term-matching prefix of a request.
+ * appendEntriesAsync acknowledges and commits only the durable, term-matching prefix of a request, and queues the write
+ * of its entries in the same hold of the monitor that checked the request; a failed write does not fail later ones.
  * Upstream reports: RATIS-2877 (the skipped-append acknowledgement) and RATIS-2878 (the commit index while a
- * truncation is pending). The complete change is ratis-patch/RaftServerImpl.patch; see ratis-patch/README.md.
+ * truncation is pending). Backport: RATIS-2644 (NOT_LEADER when the term moved during the write).
+ * The complete change is ratis-patch/RaftServerImpl.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.impl;
 
@@ -1583,6 +1585,7 @@ class RaftServerImpl implements RaftServer.Division,
     final Optional<FollowerState> followerState;
     final Timekeeper.Context timer = raftServerMetrics.getFollowerAppendEntryTimer(isHeartbeat).time();
     final CompletableFuture<Void> future;
+    final CompletableFuture<Void> appendLog;
     synchronized (this) {
       // Check life cycle state again to avoid the PAUSING/PAUSED state.
       assertLifeCycleState(LifeCycle.States.STARTING_OR_RUNNING);
@@ -1622,11 +1625,13 @@ class RaftServerImpl implements RaftServer.Division,
         return future.thenApply(dummy -> reply);
       }
 
-      state.updateConfiguration(entries);
+      // HisarDB patch (M1-25): queue the write in the same hold of the monitor that checked the term and the previous
+      // entry. Upstream queues it after releasing the monitor, so a request could overtake the one it relies on, and a
+      // delayed request of an old leader could truncate entries already acknowledged to the next one.
+      appendLog = entries.isEmpty()? CompletableFuture.completedFuture(null)
+          : appendLog(future, leaderTerm, previous, entries);
     }
     future.join();
-    final CompletableFuture<Void> appendLog = entries.isEmpty()? CompletableFuture.completedFuture(null)
-        : appendLog(entries);
 
     proto.getCommitInfosList().forEach(commitInfoCache::update);
 
@@ -1644,6 +1649,18 @@ class RaftServerImpl implements RaftServer.Division,
       followerState.ifPresent(fs -> fs.updateLastRpcTime(FollowerState.UpdateType.APPEND_COMPLETE));
       timer.stop();
     }, getServerExecutor()).thenApply(v -> {
+      // Backport of RATIS-2644: this server may have granted a vote of a higher term since it checked the request. It
+      // must not report SUCCESS then, which the old leader could count toward committing an entry that the new leader
+      // may not have. NOT_LEADER with the current term makes the old leader step down.
+      final long replyTerm = state.getCurrentTerm();
+      if (replyTerm != leaderTerm) {
+        final AppendEntriesReplyProto reply = toAppendEntriesReplyProto(leaderId, getMemberId(),
+            replyTerm, followerCommit, state.getNextIndex(),
+            AppendResult.NOT_LEADER, callId, RaftLog.INVALID_LOG_INDEX, isHeartbeat);
+        LOG.info("{}: appendEntries* reply {} since term changed from {} to {}",
+            getMemberId(), toAppendEntriesReplyString(reply), leaderTerm, replyTerm);
+        return reply;
+      }
       // An append may have been skipped because another request with the same start index was in flight, and that
       // request may carry fewer entries or entries of another term. Acknowledge and commit only the prefix of this
       // request that the log holds durably with the request's terms (RATIS-2877, RATIS-2878).
@@ -1698,23 +1715,42 @@ class RaftServerImpl implements RaftServer.Division,
     return Math.min(matched, durable);
   }
 
-  /** Appends to the log; an append that overlaps the log bounds {@link #durableMatchIndex} until it completes. */
+  /**
+   * Appends to the log; an append that overlaps the log bounds {@link #durableMatchIndex} until it completes. A failed
+   * one leaves the bound to the next append that writes an entry: the writes run one at a time and the log worker runs
+   * them in order, so a flushed entry proves that every truncation queued before it is done. An append whose entries
+   * the log already holds writes nothing, proves nothing and leaves the bound as it was.
+   */
   private CompletableFuture<Void> appendToLog(List<LogEntryProto> entries) {
     final RaftLog log = state.getLog();
     final long first = entries.get(0).getIndex();
     final TermIndex last = log.getLastEntryTermIndex();
-    if (last == null || first > last.getIndex()) {
-      return JavaUtils.allOf(log.append(entries));
+    final long bound = overlappingAppendStart.get();
+    if (last != null && first <= last.getIndex()) {
+      overlappingAppendStart.set(Math.min(bound, first));
     }
-    overlappingAppendStart.set(first);
-    return JavaUtils.allOf(log.append(entries)).whenComplete((v, e) -> {
+    final List<CompletableFuture<Long>> writes = log.append(entries);
+    if (writes.isEmpty()) {
+      overlappingAppendStart.set(bound);
+      return CompletableFuture.completedFuture(null);
+    }
+    return JavaUtils.allOf(writes).whenComplete((v, e) -> {
       if (e == null) {
-        overlappingAppendStart.compareAndSet(first, Long.MAX_VALUE);
+        overlappingAppendStart.set(Long.MAX_VALUE);
       }
     });
   }
 
-  private CompletableFuture<Void> appendLog(List<LogEntryProto> entries) {
+  /**
+   * Queues the write of the entries behind every earlier one. Callers hold this server's monitor, so the writes run in
+   * the order in which the requests were checked. The write waits for {@code ready}, the end of the previous role.
+   *
+   * <p>A write may wait long behind the flush of an earlier one, so it checks the term and the previous entry again, in
+   * the same hold of the monitor in which its entries enter the log. A vote takes the monitor too and states the last
+   * entry of the log: an entry of an older term enters the log before the vote and counts in it, or not at all.
+   */
+  private CompletableFuture<Void> appendLog(CompletableFuture<Void> ready, long term, TermIndex previous,
+      List<LogEntryProto> entries) {
     final List<ConsecutiveIndices> entriesTermIndices = ConsecutiveIndices.convert(entries);
     if (!appendLogTermIndices.append(entriesTermIndices)) {
       // index already exists, return the last future
@@ -1722,9 +1758,28 @@ class RaftServerImpl implements RaftServer.Division,
     }
 
 
-    return appendLogFuture.updateAndGet(f -> f.thenComposeAsync(
-            ignored -> appendToLog(entries), serverExecutor))
+    // HisarDB patch (M1-25): a failed write no longer fails every later one; the checks in writeToLog replace that.
+    return appendLogFuture.updateAndGet(f -> f.handle((v, e) -> null).thenCombine(ready, (v, r) -> null)
+            .thenComposeAsync(ignored -> writeToLog(term, previous, entries), serverExecutor))
         .whenComplete((v, e) -> appendLogTermIndices.removeExisting(entriesTermIndices));
+  }
+
+  private synchronized CompletableFuture<Void> writeToLog(long term, TermIndex previous, List<LogEntryProto> entries) {
+    final long current = state.getCurrentTerm();
+    if (current != term) {
+      LOG.info("{}: Dropped an append of term {} that was still queued when term {} began: {}",
+          getMemberId(), term, current, entries.get(0).getIndex());
+      return CompletableFuture.completedFuture(null); // the reply is NOT_LEADER
+    }
+    if (previous != null && !state.containsTermIndex(previous)) {
+      return JavaUtils.completeExceptionally(new IOException(getMemberId() + ": The previous entry " + previous
+          + " is not in the log: the append that carried it failed"));
+    }
+    final CompletableFuture<Void> written = appendToLog(entries);
+    // A configuration takes effect when its entry enters the log. Upstream sets it when it checks the request, which
+    // would leave the configuration of a dropped write in effect.
+    state.updateConfiguration(entries);
+    return written;
   }
 
   private long checkInconsistentAppendEntries(TermIndex previous, List<LogEntryProto> entries) {
