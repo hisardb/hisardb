@@ -525,7 +525,7 @@ An independent review of the first version found two blockers, both reproduced a
 - **A rebuild that stopped after it recorded a base inside the tail** refused every later start once the peers offered a later base, because the recorded base also contradicted the log. `PointBaseRebuildIT` covers it.
 - **The serving fence** took the index of the configuration that came with the notification. That entry of the leader may never commit. If the leader was lost, the restarted voter could lead the group and refuse every request. A fence no longer uses such a configuration. `PointFollowerInstallIT.aRestartedVoterServesAlthoughTheNotifyingLeadersConfigurationEntryIsLost` covers it.
 
-It also found two narrower paths by reading: a voter whose log is committed beyond the offered base stopped although it could go on, and an append queued before the install could put another term at the base after the check. Both are fixed and have unit tests only; no cluster run reached them.
+It also found two narrower paths by reading: a voter whose log is committed beyond the offered base stopped although it could go on, and an append queued before the install could put another term at the base after the check. Both are fixed. A second review reproduced the first in a cluster and found no blocker. `aFollowerWhoseLogIsCommittedPastTheOfferReplaysTheRestAfterTheInstall` sends the notification in the leader's name, and `aVoterWhoseLogContradictsTheBaseOnlyWhenRatisConsumesTheAnswerStopsAndRestarts` replaces what the voter reads from its log, so neither shows how often this happens.
 
 ## Leader changes and fail stop during a follower install
 

@@ -110,6 +110,16 @@ The wait holds the server's monitor, so a follower whose log device hangs answer
 
 Upstream `master` (`040eeeed5a`, source only) clears the queue in the same way.
 
+### Amendment: a queued write below the committed prefix (M1-36; proposed December 22, 2026, awaits the maintainer)
+
+`RaftServerImpl` refuses a request whose first entry lies at or below the commit index or the snapshot, but only when the request arrives. Its write can wait behind an earlier flush. If an install or a commit passes its entries meanwhile and one of them has another term, the write truncates committed entries of the follower's log. The snapshot and the state machine keep the right history, so the voter's own log contradicts its base. A restart can then refuse to start.
+
+An install can lead to this only if the leader of term T lacks a committed entry that the follower holds, a later leader committed it without the follower, and the follower is still in term T. By our analysis that needs at least five voters. The second review of M1-35 found it by reading. No cluster run showed it.
+
+The patch adds one check where M1-25 already checks the term and the previous entry again, in the same hold of the monitor: the write fails if an entry at or below the commit index or the snapshot is not in the log or the snapshot with its term. A repeated entry with the same term passes. A failed write costs the leader a resend.
+
+Evidence: `RatisAppendAcknowledgementTest.aQueuedAppendNeverReplacesEntriesCommittedSinceItsCheck` moves the commit index past a queued conflicting entry. The class without this amendment truncates the committed entries; with it the write fails and later appends go on. Upstream releases were not checked for it.
+
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).

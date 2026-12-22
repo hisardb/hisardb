@@ -59,7 +59,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile boolean installing;
     private volatile TermIndex pendingInstall;
     private volatile TermIndex installTarget;
-    private boolean skippedDuringInstall;
+    /** The last entry whose apply was skipped for the present install, or -1. */
+    private long lastSkipped = -1;
     private IOException failure;
     private boolean bootstrapped;
     private boolean closing;
@@ -1348,7 +1349,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                     + getLastAppliedTermIndex());
         }
         installTarget = offered;
-        skippedDuringInstall = false;
+        lastSkipped = -1;
         installing = true;
     }
 
@@ -1384,7 +1385,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                     + getLastAppliedTermIndex());
         }
         installTarget = base;
-        skippedDuringInstall = false;
+        lastSkipped = -1;
         installing = true;
         pendingInstall = base;
     }
@@ -1401,7 +1402,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             return false;
         }
         if (failure == null && installTarget != null) {
-            skippedDuringInstall = true;
+            lastSkipped = index;
             return true;
         }
         fenceForGood("Entry " + index + " arrived while the node was stopped for an install", null);
@@ -1416,7 +1417,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         if (pendingInstall != null) {
             return;
         }
-        if (skippedDuringInstall) {
+        if (lastSkipped >= 0) {
             // The store misses entries that only the restart path replays from the retained log.
             failStop("Entries were skipped for an install that did not complete", null);
             return;
@@ -1425,7 +1426,6 @@ final class RatisPointStateMachine extends BaseStateMachine {
         installing = false;
     }
 
-    /** The division's current Raft term, which Ratis persists before it acts on a leader's notification. */
     /** The division's Raft log. A seam so that unit tests without a Ratis division can supply it. */
     interface DivisionLog {
         /** The entry's position, or null if the log does not hold the index. */
@@ -1466,6 +1466,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         return logContradicts(base) && divisionLog.committed() >= base.getIndex();
     }
 
+    /** The division's current Raft term, which Ratis persists before it acts on a leader's notification. */
     long currentTerm() throws IOException {
         try {
             return getServer().getNow(null).getDivision(getGroupId()).getInfo().getCurrentTerm();
@@ -1496,6 +1497,16 @@ final class RatisPointStateMachine extends BaseStateMachine {
     /** Whether an adoption is under way: begun or answered and not yet reloaded or aborted. */
     synchronized boolean isInstalling() {
         return installing;
+    }
+
+    /** Test hook. */
+    synchronized long lastSkipped() {
+        return lastSkipped;
+    }
+
+    /** Test hook: the base of the install under way, or null. */
+    synchronized TermIndex installTarget() {
+        return installTarget;
     }
 
     /** The base is published. From here the node either reloads from it or stays fenced. */
@@ -1631,8 +1642,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     /**
      * Ratis is about to move its log to the answered base. An append that was queued before the install can have put an
      * entry of another term at the base after {@link FollowerInstall} looked (M1-35). Ratis would keep it. Ratis holds
-     * the server's monitor here and in every write of a follower's log, so no entry can follow this check: a queued one
-     * then fails the check of its previous entry. Throwing leaves Ratis's log as it is, and the restart drops it.
+     * the server's monitor here and in every write of a follower's log, and once the base is its snapshot, such a write
+     * refuses an entry that contradicts it (M1-36). Throwing leaves Ratis's log as it is, and the restart drops it.
      */
     private void refuseContradictedAnswer() {
         TermIndex base;

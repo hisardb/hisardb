@@ -648,6 +648,11 @@ final class RatisPointNode implements AutoCloseable {
         stateMachine.observeInstall(observer);
     }
 
+    /** Test hook. */
+    RatisPointStateMachine machine() {
+        return stateMachine;
+    }
+
     /** How many times Ratis has reloaded this node's state machine from an installed base. */
     long reloadsStarted() {
         return stateMachine.reloadsStarted();
