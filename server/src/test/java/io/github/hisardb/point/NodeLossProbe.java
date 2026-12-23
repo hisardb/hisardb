@@ -128,6 +128,13 @@ public final class NodeLossProbe {
                 for (int g : affected) {
                     if (led[g] == 0) {
                         none++;
+                        // The script shows what Ratis logged about this group in between.
+                        var now = java.time.LocalTime.now();
+                        System.out.printf("NO NEW LEADER %s %tT %tT lost %d%n", cluster.groupId(g),
+                                now.minusNanos(System.nanoTime() - cut), now, lost);
+                        for (int host = 0; host < HostCluster.HOSTS; host++) {
+                            System.out.println("host " + host + " " + cluster.node(host, g).raftStateSummary());
+                        }
                     } else {
                         noLeader.add(TimeUnit.NANOSECONDS.toMillis(led[g] - cut));
                         if (wrote[g] != 0) {

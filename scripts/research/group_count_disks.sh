@@ -94,14 +94,22 @@ case "$1" in
         device "$host" "$6" "$7" "${11:-0}"
         mounted "$host" "$work/groups-$groups/host-$host"
       done
-      # The warnings of Ratis go to a file. Its end is shown when a round fails.
-      if ! java --enable-native-access=ALL-UNNAMED -Xmx5g -Dhisardb.test.log.level=WARN -cp "$2" \
+      # The log of Ratis goes to a file. Its end is shown when a round fails, and the elections of a group that got no
+      # new leader.
+      if ! java --enable-native-access=ALL-UNNAMED -Xmx5g -Dhisardb.test.log.level=INFO -cp "$2" \
           io.github.hisardb.point.NodeLossProbe "$work" "$groups" "$4" "$5" "${10}" "$8" "$9" \
           2> "$RUNNER_TEMP/loss-$groups.log" \
-          | sed "s/^timeout/RESULT latency $6 us depth $7 values ${10} bytes MB\/s ${11:-0} timeout/"; then
+          | sed "s/^timeout/RESULT latency $6 us depth $7 values ${10} bytes MB\/s ${11:-0} timeout/" \
+          | tee "$RUNNER_TEMP/loss-$groups.out"; then
         cut -c1-600 "$RUNNER_TEMP/loss-$groups.log" | tail -n 400
         exit 1
       fi
+      grep '^NO NEW LEADER' "$RUNNER_TEMP/loss-$groups.out" | while read -r _ _ _ group from to _; do
+        echo "Elections of $group from $from to $to"
+        awk -v from="$from" -v to="$to" -v group="$group" 'substr($1, 1, 8) >= from && substr($1, 1, 8) <= to \
+          && index($0, group)' "$RUNNER_TEMP/loss-$groups.log" \
+          | grep -E 'Election|FollowerState|LeaderState|RoleInfo|ServerState|[Vv]ote|change|WARN' | cut -c1-420 | head -n 400
+      done || true
       echo "Broken append streams: $(grep -c 'keep nextIndex' "$RUNNER_TEMP/loss-$groups.log" || true)"
       grep 'Failed appendEntries' "$RUNNER_TEMP/loss-$groups.log" | grep -o 'StatusRuntimeException.*' | cut -c1-160 \
         | sort | uniq -c | sort -rn | head -n 10 || true
