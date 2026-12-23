@@ -1004,7 +1004,7 @@ final class RatisPointStateMachineTest {
             try (var other = limits.compactions().tryTake()) {
                 assertEquals(ValueCompactor.Outcome.BUSY, machine.compactDeletedValues(() -> Long.MAX_VALUE));
             }
-            try (var image = limits.claim(() -> 10, 10)) {
+            try (var image = limits.claim(() -> 10, 10, () -> false)) {
                 assertEquals(ValueCompactor.Outcome.BUSY, machine.compactDeletedValues(() -> Long.MAX_VALUE));
             }
             assertEquals(0, machine.compactions());

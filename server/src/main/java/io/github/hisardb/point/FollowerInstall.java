@@ -329,6 +329,9 @@ final class FollowerInstall implements AutoCloseable {
     private TermIndex once(Attempt attempt) throws IOException, InterruptedException {
         boolean waited = false;
         while (true) {
+            if (givenUp(attempt)) {
+                throw new RatisPointNode.UnavailableException("The attempt ended before its fetch");
+            }
             var own = ownBase(attempt);
             if (own != null) {
                 return own;
@@ -349,11 +352,13 @@ final class FollowerInstall implements AutoCloseable {
             try (var held = turn) {
                 // A capture that began meanwhile may wait for those of other voters. Not with the turn in hand: this
                 // voter then queues again, once and without another capture.
-                if (!machine.resumeInstallAttempt() || machine.getLastAppliedTermIndex().getIndex() >= needIndex) {
+                // Without the bootstrap it has no base of its own, whatever it applied.
+                if (!machine.resumeInstallAttempt() || (machine.bootstrapApplied()
+                        && machine.getLastAppliedTermIndex().getIndex() >= needIndex)) {
                     waited = true;
                     continue;
                 }
-                staged = fetchFromLeader();
+                staged = fetchFromLeader(attempt);
             }
             return publishFetched(staged);
         }
@@ -404,14 +409,14 @@ final class FollowerInstall implements AutoCloseable {
     }
 
     /** From the leader that notified last, which may be another one than when this voter began to wait. */
-    private CheckpointStage.Staged fetchFromLeader() throws IOException {
+    private CheckpointStage.Staged fetchFromLeader(Attempt attempt) throws IOException {
         var peer = leader == null ? null : group.getPeer(RaftPeerId.valueOf(leader));
         if (peer == null || localId.equals(peer.getId())) {
             throw new StorageErrors.CheckFailed("The notifying leader is not a peer of the group");
         }
         Path stage = publisher.stagingDirectory().resolve("install-" + UUID.randomUUID());
         return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need(), stage,
-                publisher.maxBytes(), fetchDeadline, reserveBytes, limits);
+                publisher.maxBytes(), fetchDeadline, reserveBytes, limits, () -> givenUp(attempt));
     }
 
     private TermIndex publishFetched(CheckpointStage.Staged staged) throws IOException, InterruptedException {

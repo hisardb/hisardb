@@ -97,20 +97,22 @@ final class CheckpointFetcher {
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
             Path stage, long maxBytes, Duration deadline) throws IOException {
         return fetch(target, identity, requesterId, minimumIndex, stage, maxBytes, deadline, SPACE_MARGIN,
-                ProcessLimits.single());
+                ProcessLimits.single(), () -> false);
     }
 
     /**
      * Like the variant above, but the image is accepted only if at least {@code reserveBytes} stay free after it
      * (ADR 0006 decision 8), and never less than the fixed margin. What has not arrived yet is claimed in
-     * {@code limits}, so that no other voter of the process uses it meanwhile.
+     * {@code limits}, so that no other voter of the process uses it meanwhile. The wait for that ends with the deadline
+     * or when {@code givenUp} says so.
      */
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
-            Path stage, long maxBytes, Duration deadline, long reserveBytes, ProcessLimits limits)
-            throws IOException {
+            Path stage, long maxBytes, Duration deadline, long reserveBytes, ProcessLimits limits,
+            java.util.function.BooleanSupplier givenUp) throws IOException {
+        long until = System.nanoTime() + deadline.toNanos();
         try (Stream stream = open(target, identity, requesterId, minimumIndex, deadline)) {
             return receive(stream.responses, identity, minimumIndex, stage, maxBytes, Math.max(SPACE_MARGIN,
-                    reserveBytes), limits);
+                    reserveBytes), limits, () -> System.nanoTime() - until >= 0 || givenUp.getAsBoolean());
         } catch (StatusRuntimeException failed) {
             CheckpointStage.deleteTree(stage);
             throw new StorageErrors.TransferFailed(
@@ -126,6 +128,7 @@ final class CheckpointFetcher {
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
             Path stage, long maxBytes, Duration idle, Duration deadline, long reserveBytes, ProcessLimits limits)
             throws IOException {
+        long until = System.nanoTime() + deadline.toNanos();
         var watchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
             var thread = new Thread(task, "checkpoint-fetch-idle");
             thread.setDaemon(true);
@@ -166,7 +169,7 @@ final class CheckpointFetcher {
             };
             try {
                 return receive(watched, identity, minimumIndex, stage, maxBytes, Math.max(SPACE_MARGIN, reserveBytes),
-                        limits);
+                        limits, () -> System.nanoTime() - until >= 0);
             } catch (StatusRuntimeException failed) {
                 CheckpointStage.deleteTree(stage);
                 throw new StorageErrors.TransferFailed((idled.get() ? "The peer sent nothing for " + idle.toMillis()
@@ -188,17 +191,19 @@ final class CheckpointFetcher {
 
     static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
             long minimumIndex, Path stage, long maxBytes, long freeAfter) throws IOException {
-        return receive(stream, identity, minimumIndex, stage, maxBytes, freeAfter, ProcessLimits.single());
+        return receive(stream, identity, minimumIndex, stage, maxBytes, freeAfter, ProcessLimits.single(), () -> false);
     }
 
     private static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
-            long minimumIndex, Path stage, long maxBytes, long freeAfter, ProcessLimits limits) throws IOException {
+            long minimumIndex, Path stage, long maxBytes, long freeAfter, ProcessLimits limits,
+            java.util.function.BooleanSupplier givenUp) throws IOException {
         Files.createDirectory(stage);
         try {
             CheckpointManifest manifest = receiveHeader(stream, identity, minimumIndex, stage, maxBytes);
             Path data = Files.createDirectory(stage.resolve(CheckpointStage.DATA));
             var volume = Files.getFileStore(stage);
-            try (var space = limits.claim(() -> usable(volume) - freeAfter, manifest.totalBytes())) {
+            try (var space = limits.claim(() -> usable(volume) - freeAfter, manifest.totalBytes(),
+                    givenUp)) {
                 if (space == null) {
                     throw new StorageSpace.SpaceLow(
                             "Not enough free space for the offered checkpoint and the storage reserve");

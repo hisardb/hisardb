@@ -1,5 +1,6 @@
 package io.github.hisardb.point;
 
+import java.io.IOException;
 import io.github.hisardb.placement.KeyspaceMap;
 import java.util.HashSet;
 import java.util.Set;
@@ -194,14 +195,19 @@ final class ProcessLimits implements AutoCloseable {
     /**
      * Claims {@code bytes} of the free space {@code room} for an image, or returns null if other images leave less. Two
      * voters could otherwise both count on the same free bytes. An image goes before compaction steps, as within one
-     * voter: a voter that installs takes no entries. So this waits for a running step and keeps further ones off.
+     * voter: a voter that installs takes no entries. So this waits for a running step and keeps further ones off. It
+     * fails when {@code givenUp} says so, asked about every 50 ms.
      */
-    synchronized Claim claim(java.util.function.LongSupplier room, long bytes) throws InterruptedException {
+    synchronized Claim claim(java.util.function.LongSupplier room, long bytes,
+            java.util.function.BooleanSupplier givenUp) throws InterruptedException, IOException {
         images++;
         boolean claims = false;
         try {
             while (stepRuns) {
-                wait();
+                if (givenUp.getAsBoolean()) {
+                    throw new RatisPointNode.UnavailableException("The wait for a compaction step was given up");
+                }
+                wait(50);
             }
             claims = room.getAsLong() - claimed >= bytes;
             return claims ? new Claim(bytes) : null;

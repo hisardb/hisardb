@@ -180,27 +180,28 @@ class ProcessLimitsTest {
         var limits = ProcessLimits.shared(2, new RaftProperties());
         try (limits) {
             var free = new java.util.concurrent.atomic.AtomicLong(100);
-            try (var image = limits.claim(free::get, 70)) {
-                assertNull(limits.claim(free::get, 31));
+            try (var image = limits.claim(free::get, 70, () -> false)) {
+                assertNull(limits.claim(free::get, 31, () -> false));
                 assertFalse(limits.beginStep(), "no compaction while an image arrives");
                 // 50 bytes of the image arrive: the volume shows them, and the claim shrinks with them.
                 free.set(50);
                 image.used(50);
-                limits.claim(free::get, 30).close();
-                assertNull(limits.claim(free::get, 31));
+                limits.claim(free::get, 30, () -> false).close();
+                assertNull(limits.claim(free::get, 31, () -> false));
                 assertFalse(limits.idle());
             }
-            limits.claim(free::get, 50).close();
+            limits.claim(free::get, 50, () -> false).close();
             assertTrue(limits.idle());
 
             // An image that comes while a step runs waits for it, and no further step starts before it.
             assertTrue(limits.beginStep());
             assertFalse(limits.beginStep());
-            var arrives = new java.util.concurrent.FutureTask<>(() -> limits.claim(free::get, 50));
+            var arrives = new java.util.concurrent.FutureTask<>(() -> limits.claim(free::get, 50, () -> false));
             var thread = Thread.ofPlatform().start(arrives);
-            while (thread.getState() != Thread.State.WAITING) {
+            while (thread.getState() != Thread.State.TIMED_WAITING) {
                 Thread.sleep(1);
             }
+            assertThrows(RatisPointNode.UnavailableException.class, () -> limits.claim(free::get, 50, () -> true));
             limits.endStep();
             try (var image = arrives.get()) {
                 assertFalse(limits.beginStep());

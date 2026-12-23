@@ -104,11 +104,11 @@ case "$1" in
         cut -c1-600 "$RUNNER_TEMP/loss-$groups.log" | tail -n 400
         exit 1
       fi
-      grep '^NO NEW LEADER' "$RUNNER_TEMP/loss-$groups.out" | while read -r _ _ _ group from to _; do
-        echo "Elections of $group from $from to $to"
+      grep -E '^(NO NEW LEADER|SLOW FIRST WRITE)' "$RUNNER_TEMP/loss-$groups.out" | while read -r _ _ _ group from to _; do
+        echo "Log of $group from $from to $to"
         awk -v from="$from" -v to="$to" -v group="$group" 'substr($1, 1, 8) >= from && substr($1, 1, 8) <= to \
           && index($0, group)' "$RUNNER_TEMP/loss-$groups.log" \
-          | grep -E 'Election|FollowerState|LeaderState|RoleInfo|ServerState|[Vv]ote|change|WARN' | cut -c1-420 | head -n 400
+          | grep -E 'Election|FollowerState|LeaderState|RoleInfo|ServerState|[Vv]ote|change|WARN|appendEntries|INCONSISTENCY' | cut -c1-420 | head -n 400
       done || true
       echo "Broken append streams: $(grep -c 'keep nextIndex' "$RUNNER_TEMP/loss-$groups.log" || true)"
       grep 'Failed appendEntries' "$RUNNER_TEMP/loss-$groups.log" | grep -o 'StatusRuntimeException.*' | cut -c1-160 \

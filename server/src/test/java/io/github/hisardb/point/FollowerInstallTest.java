@@ -158,6 +158,65 @@ class FollowerInstallTest {
         assertFalse(machine.isFenced());
     }
 
+    /**
+     * A follower that applied only what comes before the bootstrap has no base of its own, also when the leader misses
+     * nothing more. It asks the leader, and does not look again and again without a pause.
+     */
+    @Test
+    void aFollowerWithoutTheBootstrapFetches() throws Exception {
+        for (int index = 0; index <= 5; index++) {
+            machine.notifyTermIndexUpdated(1, index);
+        }
+        var term = new java.util.concurrent.atomic.AtomicLong(2);
+        install.useTerm(term::get);
+        var first = install.notified(role("point-0"), TermIndex.valueOf(2, 3));
+        long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (install.lastFailure() == null && System.nanoTime() < until) {
+            Thread.sleep(5);
+        }
+        assertNotNull(install.lastFailure(), "it asked");
+        assertTrue(install.lastFailure().getMessage().contains("checkpoint transfer"),
+                install.lastFailure().getMessage());
+        term.set(3);
+        assertThrows(java.util.concurrent.ExecutionException.class,
+                () -> first.get(10, java.util.concurrent.TimeUnit.SECONDS));
+    }
+
+    /** The apply of one voter stands still. The others of its node still fetch. */
+    @Test
+    void aVoterThatStandsStillDoesNotKeepTheTurnToFetch() throws Exception {
+        var limits = ProcessLimits.single();
+        install.useLimits(limits);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var stands = new java.util.concurrent.CountDownLatch(1);
+        try (var other = limits.fetches().take(() -> false)) {
+            install.notified(role("point-0"), TermIndex.valueOf(2, 100));
+            while (limits.fetches().waiting() < 1) {
+                Thread.sleep(1);
+            }
+            Thread.ofPlatform().daemon().start(() -> {
+                try (var _ = machine.holdSnapshotLock()) {
+                    stands.countDown();
+                    release.await();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            stands.await();
+        }
+        try {
+            // The first in the queue gets the turn, cannot go on, and gives it back.
+            var next = new java.util.concurrent.FutureTask<>(() -> {
+                limits.fetches().take(() -> false).close();
+                return true;
+            });
+            Thread.ofPlatform().daemon().start(next);
+            assertTrue(next.get(10, java.util.concurrent.TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+        }
+    }
+
     /** The fetch asks the leader of the last notification, not the one from before the wait. */
     @Test
     void anAttemptThatWaitedFetchesFromTheNewestLeader() throws Exception {

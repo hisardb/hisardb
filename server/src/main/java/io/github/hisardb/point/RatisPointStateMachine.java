@@ -75,7 +75,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private boolean running;
     private boolean closed;
 
-    private final Object snapshotLock = new Object();
+    private final SnapshotLock snapshotLock = new SnapshotLock();
 
     /** Fail-stop reasons of the local storage I/O errors of ADR 0007, apart from committed application. */
     static final String CHECKPOINT_STORAGE_FAILED = "Point storage failed while checkpointing";
@@ -183,7 +183,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
      */
     @Override
     public long takeSnapshot() {
-        synchronized (snapshotLock) {
+        try (var _ = snapshotLock.hold()) {
             if (checkpoints == null || installing) {
                 return RaftLog.INVALID_LOG_INDEX;
             }
@@ -254,7 +254,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             Publication publication;
             boolean mine = false;
             boolean later = false;
-            synchronized (snapshotLock) {
+            try (var _ = snapshotLock.hold()) {
                 takeOutcomeLocked();
                 if (checkpoints == null) {
                     return;
@@ -388,7 +388,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /** As above. With {@code replacing}, a pending publication is waited for first: it may already replace the image. */
     boolean requestCheckpoint(boolean replacing) {
-        synchronized (snapshotLock) {
+        try (var _ = snapshotLock.hold()) {
             if (replacing && pending != null) {
                 return false;
             }
@@ -437,7 +437,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * publication may wait for those of other voters, and this voter takes no entries meanwhile.
      */
     void beginInstallAttempt(java.util.function.BooleanSupplier givenUp) throws IOException {
-        synchronized (snapshotLock) {
+        try (var _ = snapshotLock.hold()) {
             installAttempt = true;
             installUnanswered = true;
             // The install checks the free space, which a step must not take meanwhile. No further one starts, and a
@@ -447,7 +447,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                     throw new RatisPointNode.UnavailableException("The wait for a compaction step was given up");
                 }
                 try {
-                    snapshotLock.wait(50);
+                    snapshotLock.await(50);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new IOException("Interrupted while waiting for a compaction step", interrupted);
@@ -462,32 +462,41 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * own snapshot requests, so only the node's report thread can start one ({@link #captureBetweenInstallTries}).
      */
     void pauseInstallAttempt() {
-        synchronized (snapshotLock) {
+        try (var _ = snapshotLock.hold()) {
             installAttempt = false;
         }
     }
 
     /**
-     * Turns captures off again after {@link #pauseInstallAttempt}. Returns false if a publication or a compaction step is
-     * still under way, which {@link #beginInstallAttempt} then waits for.
+     * Turns captures off again after {@link #pauseInstallAttempt}. Returns false if a publication, a capture or a
+     * compaction step is still under way, which {@link #beginInstallAttempt} then waits for. This does not wait for
+     * them, because its caller has a turn that other voters want: a capture holds the lock while an apply stands still.
      */
-    boolean resumeInstallAttempt() {
-        synchronized (snapshotLock) {
+    boolean resumeInstallAttempt() throws InterruptedException {
+        try (var held = snapshotLock.tryHold(50)) {
+            if (held == null) {
+                return false;
+            }
             installAttempt = true;
             takeOutcomeLocked();
             return pending == null && !compactionStepRuns;
         }
     }
 
+    /** For tests: what a capture that waits for the apply does. */
+    SnapshotLock.Held holdSnapshotLock() {
+        return snapshotLock.hold();
+    }
+
     /** Whether a try of an install keeps captures off. */
     boolean installTryRunning() {
-        synchronized (snapshotLock) {
+        try (var _ = snapshotLock.hold()) {
             return installAttempt;
         }
     }
 
     void endInstallAttempt() {
-        synchronized (snapshotLock) {
+        try (var _ = snapshotLock.hold()) {
             endDeferralLocked();
             installAttempt = false;
             installUnanswered = false;
@@ -512,7 +521,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private void awaitNoPublication(boolean cancel, java.util.function.BooleanSupplier givenUp) throws IOException {
         while (true) {
             Publication publication;
-            synchronized (snapshotLock) {
+            try (var _ = snapshotLock.hold()) {
                 takeOutcomeLocked();
                 publication = pending;
                 if (publication == null) {
@@ -649,7 +658,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         try {
             TermIndex position;
             com.google.protobuf.ByteString generation;
-            synchronized (snapshotLock) {
+            try (var _ = snapshotLock.hold()) {
                 takeOutcomeLocked();
                 if (!recaptureAllowedLocked()) {
                     return false;
@@ -672,7 +681,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             if (superseded == 0) {
                 return false;
             }
-            synchronized (snapshotLock) {
+            try (var _ = snapshotLock.hold()) {
                 takeOutcomeLocked();
                 // A reload meanwhile retires the directory that was compared.
                 if (!recaptureAllowedLocked() || !published.getTermIndex().equals(position)
@@ -703,7 +712,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             return false;
         }
         try {
-            synchronized (snapshotLock) {
+            try (var _ = snapshotLock.hold()) {
                 takeOutcomeLocked();
                 if (!installUnanswered || isInstalling() || !captureDueLocked()) {
                     return false;
@@ -728,7 +737,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         if (publication == null || !publication.replaceEqual() || !publication.done().isDone()) {
             return;
         }
-        synchronized (snapshotLock) {
+        try (var _ = snapshotLock.hold()) {
             takeOutcomeLocked();
         }
     }
@@ -770,7 +779,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /** Whether no publication, install, reload or close keeps compaction steps off. */
     private boolean compactionUnobstructed() {
-        synchronized (snapshotLock) {
+        try (var _ = snapshotLock.hold()) {
             takeOutcomeLocked();
             if (pending != null || installAttempt || published == null || !bootstrapApplied()) {
                 return false;
@@ -823,24 +832,12 @@ final class RatisPointStateMachine extends BaseStateMachine {
             return ValueCompactor.Outcome.BUSY;
         }
         var first = new java.util.concurrent.atomic.AtomicLong();
-        var outcome = compactAsideImages(() -> first.updateAndGet(any -> room.getAsLong()), false);
+        var outcome = compactUnobstructed(() -> first.updateAndGet(any -> room.getAsLong()), false);
         var last = outcome;
         while (last == ValueCompactor.Outcome.COMPACTED && !stepWouldWait()) {
-            last = compactAsideImages(() -> Math.max(0, room.getAsLong() - first.get() / 2), true);
+            last = compactUnobstructed(() -> Math.max(0, room.getAsLong() - first.get() / 2), true);
         }
         return outcome;
-    }
-
-    /** One step, unless an image for a voter of this process arrives: both would count on the same free space. */
-    private ValueCompactor.Outcome compactAsideImages(java.util.function.LongSupplier room, boolean further) {
-        if (!limits.beginStep()) {
-            return ValueCompactor.Outcome.BUSY;
-        }
-        try {
-            return compactUnobstructed(room.getAsLong(), further);
-        } finally {
-            limits.endStep();
-        }
     }
 
     /**
@@ -859,19 +856,27 @@ final class RatisPointStateMachine extends BaseStateMachine {
     /** Guarded by the snapshot lock, so that an install either keeps a step off or waits for its end. */
     private boolean compactionStepRuns;
 
-    private ValueCompactor.Outcome compactUnobstructed(long room, boolean further) {
-        synchronized (snapshotLock) {
+    private ValueCompactor.Outcome compactUnobstructed(java.util.function.LongSupplier room, boolean further) {
+        try (var _ = snapshotLock.hold()) {
             if (!compactionUnobstructed()) {
                 return ValueCompactor.Outcome.BUSY;
             }
             compactionStepRuns = true;
         }
         try {
-            return compactOnce(room, further);
+            // Last, because an image for another voter waits for the end: nothing of this voter may hold the step up.
+            if (!limits.beginStep()) {
+                return ValueCompactor.Outcome.BUSY;
+            }
+            try {
+                return compactOnce(room.getAsLong(), further);
+            } finally {
+                limits.endStep();
+            }
         } finally {
-            synchronized (snapshotLock) {
+            try (var _ = snapshotLock.hold()) {
                 compactionStepRuns = false;
-                snapshotLock.notifyAll();
+                snapshotLock.changed();
             }
         }
     }
@@ -1598,7 +1603,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         // flag keeps a new capture from starting meanwhile.
         while (true) {
             awaitNoPublication(true);
-            synchronized (snapshotLock) {
+            try (var _ = snapshotLock.hold()) {
                 takeOutcomeLocked();
                 if (pending != null) {
                     continue;
@@ -1637,7 +1642,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     void adoptPublished(TermIndex base) throws IOException {
         while (true) {
             awaitNoPublication(true);
-            synchronized (snapshotLock) {
+            try (var _ = snapshotLock.hold()) {
                 takeOutcomeLocked();
                 if (pending != null) {
                     continue;
