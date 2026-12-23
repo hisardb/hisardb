@@ -1,6 +1,6 @@
 # M1 guarantees and their evidence
 
-**Purpose.** The list that the M1 closing review needs ([M1-EXIT](../BACKLOG.md)): each guarantee of the one-group reference path, the tests that check it and what they leave open. **Status:** December 23, 2026, for the review. It covers everything up to M1-41, at `836f8d1`, on which ten full CI runs and ten full disk fault runs passed ([run 51220474644](https://github.com/hisardb/hisardb/actions/runs/51220474644), [run 51220478707](https://github.com/hisardb/hisardb/actions/runs/51220478707)).
+**Purpose.** The list that the M1 closing review needs ([M1-EXIT](../BACKLOG.md)): each guarantee of the one-group reference path, the tests that check it and what they leave open. **Status:** approved by the maintainer at the M1 closing review on December 23, 2026, with the gaps named here. It covers everything up to M1-41, at `836f8d1`, on which ten full CI runs and ten full disk fault runs passed ([run 51220474644](https://github.com/hisardb/hisardb/actions/runs/51220474644), [run 51220478707](https://github.com/hisardb/hisardb/actions/runs/51220478707)).
 
 **How to read it.** All tests run three voters on one host unless a row says otherwise. *Kill* means that a child process is killed. *Power loss* means that a dm-flakey device under the filesystem drops every write that was not synced (ext4 in every such test, XFS only in some); those tests (`*DiskFaultIT`) run only in the Linux disk fault workflow. "By source" means that no test shows it.
 

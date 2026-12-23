@@ -193,7 +193,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1-40 and M1-41 are done and on `main`** (December 23, 2026). The ten closing pairs passed on `836f8d1` (CI [run 51220474644](https://github.com/hisardb/hisardb/actions/runs/51220474644), disk faults [run 51220478707](https://github.com/hisardb/hisardb/actions/runs/51220478707)), at the sixth try; the [backlog](BACKLOG.md) records every round and the cause of every failure. The second round found M1-41; the failures of the third to fifth came from the setups of tests.
 
-**Resume:** [M1-EXIT](BACKLOG.md) waits for the maintainer's closing review of the [list of guarantees](research/2026-12-22-m1-guarantees.md) and for the [decision about Ratis](research/2026-12-22-stay-on-ratis.md). Do not start M2 work before the maintainer approves it. First action after the approval: mark M1-EXIT Done, record the decision about Ratis, then take M2-00.
+**M1 is closed** (December 23, 2026). The maintainer approved the review with its documented limits and the decision to stay on Ratis 3.2.1 with the patches.
+
+**Resume:** [M2-00](BACKLOG.md) on branch `m2-00`. Then [M2-03](BACKLOG.md), the long linearizability test, and [M1-39](BACKLOG.md); both come before [M2-01](BACKLOG.md). A lost acknowledged write, an old read or two leaders found by M2-03 goes before all M2 work. M2-01 starts with an architecture proposal for the maintainer, without code.
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

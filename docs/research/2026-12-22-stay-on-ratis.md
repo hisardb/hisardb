@@ -1,6 +1,6 @@
 # Stay on Ratis with the present patches?
 
-**Question.** The maintainer asked at the M1 closing review whether HisarDB should stay on Apache Ratis with the patches that M1 needed ([M1-EXIT](../BACKLOG.md)). **Status:** proposal of December 22, 2026; the decision is the maintainer's. A change of the library would change the baseline ([ADR 0001](../adr/0001-baseline.md)).
+**Question.** The maintainer asked at the M1 closing review whether HisarDB should stay on Apache Ratis with the patches that M1 needed ([M1-EXIT](../BACKLOG.md)). **Status:** decided. The maintainer approved option A and the three conditions of the [recommendation](#recommendation) on December 23, 2026. A change of the library would change the baseline ([ADR 0001](../adr/0001-baseline.md)).
 
 ## The load today
 
