@@ -659,7 +659,7 @@ class PointFollowerInstallIT {
      * the group purged what it needs. It installs the group's base, drops those entries at a restart and then counts
      * toward a commit, with no help from the third voter or from later writes.
      */
-    @Test
+    @org.junit.jupiter.api.RepeatedTest(10)
     @Timeout(300)
     void aFormerLeaderWhoseTailEndsAboveTheGroupsLogInstallsAndCommitsWithoutTheThirdVoter() throws Exception {
         try (var cluster = start()) {

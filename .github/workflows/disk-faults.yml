@@ -134,6 +134,7 @@ jobs:
         env:
           TESTS: ${{ inputs.tests || '*DiskFaultIT' }}
           HISTORY_SECONDS: ${{ inputs.history_seconds || '60' }}
+          JAVA_TOOL_OPTIONS: -Dhisardb.test.log.level=INFO
           HISTORY_SEEDS: ${{ inputs.history_seeds }}
         run: >-
           mvn -B -ntp -pl server -am clean verify
