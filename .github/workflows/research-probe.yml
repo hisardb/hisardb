@@ -8,6 +8,8 @@ run-name: "Research probe: ${{ inputs.probe }} ${{ inputs.sizes }} x${{ inputs.s
 #     -f modes=R1024,off1024,R2048,off2048 -f seconds=120 -f writers=4
 #   gh workflow run research-probe.yml --ref <branch> -f probe=StoreSyncThroughputProbe -f samples=3 -f puts=20000 \
 #     -f writers=256 -f value_bytes=128
+#   gh workflow run research-probe.yml --ref <branch> -f probe=GroupCountProbe -f sizes=1,8,32 -f samples=2 \
+#     -f seconds=15 -f writers=256 -f value_bytes=128
 # See docs/research/2026-12-15-checkpoint-cost.md and docs/research/2026-12-15-async-checkpoint.md and
 # docs/research/2026-12-18-state-machine-sync.md.
 on:
@@ -23,8 +25,9 @@ on:
           - ApplyPauseProbe
           - StoreSyncThroughputProbe
           - UncheckedMountProbe
+          - GroupCountProbe
       sizes:
-        description: 'Comma-separated store sizes in MiB'
+        description: 'Comma-separated store sizes in MiB, or numbers of groups (GroupCountProbe)'
         default: '1024,4096'
         type: string
       samples:
@@ -100,7 +103,9 @@ jobs:
           javac -d "$RUNNER_TEMP/probe" -cp "server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
             scripts/research/CheckpointCostProbe.java scripts/research/AdmissionThroughputProbe.java \
             scripts/research/StoreSyncThroughputProbe.java scripts/research/ApplyPauseProbe.java \
-            server/src/test/java/io/github/hisardb/point/PointFaultCluster.java
+            server/src/test/java/io/github/hisardb/point/PointFaultCluster.java \
+            server/src/test/java/io/github/hisardb/point/HostCluster.java \
+            server/src/test/java/io/github/hisardb/point/GroupCountProbe.java
 
       - name: Measure
         # The inputs reach the shell only through the environment. bash here means pipefail: a failed probe fails.
@@ -130,6 +135,17 @@ jobs:
             java --enable-native-access=ALL-UNNAMED -cp "$classpath" \
               io.github.hisardb.point.AdmissionThroughputProbe "$RUNNER_TEMP/adm" "$SIZES" "$MODES" \
               "$SECONDS_PER_MODE" "$WRITERS" "$SAMPLES" "$NOISE" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/cost.txt"
+          elif [[ "$PROBE" == GroupCountProbe ]]; then
+            [[ "$SECONDS_PER_MODE" =~ ^[0-9]+$ && "$WRITERS" =~ ^[0-9]+$ && "$VALUE_BYTES" =~ ^[0-9]+$ ]] \
+              || { echo "Invalid inputs"; exit 1; }
+            for ((sample = 1; sample <= SAMPLES; sample++)); do
+              for groups in ${SIZES//,/ }; do
+                java --enable-native-access=ALL-UNNAMED -Xmx6g -cp "$classpath" \
+                  io.github.hisardb.point.GroupCountProbe "$RUNNER_TEMP/groups-$sample" "$groups" "$WRITERS" \
+                  "$SECONDS_PER_MODE" "$VALUE_BYTES" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' \
+                  | sed 's/^groups/RESULT groups/' | tee -a "$RUNNER_TEMP/cost.txt"
+              done
+            done
           elif [[ "$PROBE" == ApplyPauseProbe ]]; then
             [[ "$SECONDS_PER_MODE" =~ ^[0-9]+$ && "$NOISE" =~ ^[0-9]+$ && "$MODES" =~ ^(none|always|deferred)$ ]] \
               || { echo "Invalid inputs"; exit 1; }
