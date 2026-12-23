@@ -233,6 +233,95 @@ class PointRestartIT {
         }
     }
 
+    /** M1-44: a thread that may still write keeps the directory for this process, after a close and a failed start. */
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @Timeout(60)
+    void aVoterWithAThreadLeftKeepsItsDirectory(boolean failedStart, @TempDir Path directory) throws Exception {
+        var local = PointFaultCluster.newPeers().getFirst();
+        var group = RaftGroup.valueOf(RaftGroupId.randomId(), local);
+        var incarnation = PointFaultCluster.newIncarnation();
+        Path voter = directory.resolve("voter");
+        Path lock = voter.resolve(VoterGenesis.LOCK_FILE);
+        RatisPointNode.start(voter, local.getId(), group, incarnation).close();
+        assertEquals(0, VoterGenesisTest.probeOtherProcess(lock), "a proven end frees the directory");
+
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var left = Thread.ofPlatform().daemon().name(PeerServer.memberId(local.getId(), group.getGroupId()) + "-Left")
+                .unstarted(() -> {
+                    try {
+                        release.await();
+                    } catch (InterruptedException ended) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+        try {
+            Throwable failure;
+            if (failedStart) {
+                // Refused after the server, the reporter and the handover run.
+                org.junit.jupiter.api.function.Executable start = () -> RatisPointNode.recover(voter, local.getId(),
+                        group, incarnation, (term, index, command) -> {}, (from, to) -> true,
+                        properties -> properties.setLong(RatisPointNode.LEADER_STALL_LIMIT_KEY, -1));
+                assertThrows(IllegalArgumentException.class, start);
+                assertEquals(0, VoterGenesisTest.probeOtherProcess(lock), "a failed start that ended frees it too");
+                left.start();
+                failure = assertThrows(IllegalArgumentException.class, start);
+            } else {
+                var node = RatisPointNode.recover(voter, local.getId(), group, incarnation);
+                left.start();
+                failure = assertThrows(IOException.class, node::close);
+            }
+            var trace = new java.io.StringWriter();
+            failure.printStackTrace(new java.io.PrintWriter(trace));
+            assertTrue(trace.toString().contains("stays locked"), trace::toString);
+            assertTrue(trace.toString().contains(left.getName()), trace::toString);
+            assertEquals(2, VoterGenesisTest.probeOtherProcess(lock), "another process may not open the directory");
+            assertThrows(IOException.class, () -> RatisPointNode.recover(voter, local.getId(), group, incarnation));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    /** M1-44: Ratis waits for its updater without a limit. The directory stays locked meanwhile. */
+    @Test
+    @Timeout(60)
+    void aCloseThatHangsKeepsTheDirectory(@TempDir Path directory) throws Exception {
+        var local = PointFaultCluster.newPeers().getFirst();
+        var group = RaftGroup.valueOf(RaftGroupId.randomId(), local);
+        var incarnation = PointFaultCluster.newIncarnation();
+        Path voter = directory.resolve("voter");
+        Path lock = voter.resolve(VoterGenesis.LOCK_FILE);
+        var applying = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var node = RatisPointNode.start(voter, local.getId(), group, incarnation, index -> {},
+                (term, index, command) -> {
+            if (command instanceof PointCommand.Put) {
+                applying.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException interrupted) {
+                    throw new IOException(interrupted);
+                }
+            }
+        }, (sender, receiver) -> true, properties -> {});
+        PointFaultCluster.awaitBootstrap(List.of(node), incarnation, -1);
+        var closing = new java.util.concurrent.FutureTask<Void>(() -> {
+            node.close();
+            return null;
+        });
+        try {
+            node.submit(new PointCommand.Put(SEED_KEY, SEED, incarnation, uuidV7(NOW, 1), NOW));
+            assertTrue(applying.await(10, TimeUnit.SECONDS));
+            Thread.ofPlatform().daemon().start(closing);
+            assertThrows(TimeoutException.class, () -> closing.get(5, TimeUnit.SECONDS));
+            assertEquals(2, VoterGenesisTest.probeOtherProcess(lock), "the close still runs");
+        } finally {
+            release.countDown();
+        }
+        closing.get(30, TimeUnit.SECONDS);
+        assertEquals(0, VoterGenesisTest.probeOtherProcess(lock));
+    }
+
     private static void rejectTruncatedAppliedSuffix(Path directory, Path voter, Path current, RaftPeer peer,
             RaftGroup group, ByteString incarnation) throws IOException {
         Path logFile = current.resolve("log_inprogress_0");

@@ -276,7 +276,8 @@ final class PeerServer implements AutoCloseable {
      * Waits until no handler and no Ratis thread of a removed voter is left. Only then can a new instance own the
      * directory: Ratis stops waiting for its log worker after three seconds, and for an election thread not at all.
      */
-    void awaitEnded(Member member, long until) throws InterruptedException, java.util.concurrent.TimeoutException {
+    static void awaitEnded(RaftPeerId localId, Member member, long until) throws InterruptedException,
+            java.util.concurrent.TimeoutException {
         if (!member.gate.awaitEmpty(until)) {
             throw new java.util.concurrent.TimeoutException("A peer message is still handled by the old division");
         }
@@ -285,7 +286,12 @@ final class PeerServer implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        server.close();
+        try {
+            server.close();
+        } finally {
+            // A message that came in before may still be handled; no other one follows.
+            members.values().forEach(member -> member.gate.shut());
+        }
     }
 
     /** Admits the peer protocol and the checkpoint service only, through the gate of the voter a message names. */

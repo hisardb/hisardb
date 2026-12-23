@@ -669,7 +669,7 @@ The three voters of a group are fixed. A voter whose disk is lost for good stays
 
 ## Several voters in one process
 
-`RatisPointHost` holds one voter for each Raft group behind one peer endpoint (M2-00, [ADR 0003](../adr/0003-follower-checkpoint-install.md) decision 6). Each voter has its own directory, Raft log, store and checkpoints. [Several groups on a node](#several-groups-on-a-node) describes the keyspace map, the routing and the limits they share. A single voter with a server of its own (`RatisPointNode.start` and `recover`) works as before.
+`RatisPointHost` holds one voter for each Raft group behind one peer endpoint (M2-00, [ADR 0003](../adr/0003-follower-checkpoint-install.md) decision 6). Each voter has its own directory, Raft log, store and checkpoints. [Several groups on a node](#several-groups-on-a-node) describes the keyspace map, the routing and the limits they share. A single voter with a server of its own (`RatisPointNode.start` and `recover`) works as before. Since M1-44 it releases its directory lock under the same proof, except for the time at which the log worker ended: its process ends with it. A close or a failed start that cannot prove the end within ten seconds after Ratis has closed reports so and keeps the lock until the process ends, and a close that hangs keeps it meanwhile.
 
 **Restart of one voter.** When an install leaves a voter's state in doubt, the host restarts only that voter:
 

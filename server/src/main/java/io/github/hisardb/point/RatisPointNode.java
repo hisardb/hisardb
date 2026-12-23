@@ -255,6 +255,8 @@ final class RatisPointNode implements AutoCloseable {
         LocalCheckpoints checkpoints = null;
         ScanRegistry scans = null;
         StorageSpace storage = null;
+        RatisPointStateMachine built = null;
+        PeerServer.Member joined = null;
         try {
             storage = storageSpace(raftProperties, directory, limits);
             Duration sampleInterval = storageSampleInterval(raftProperties);
@@ -337,6 +339,7 @@ final class RatisPointNode implements AutoCloseable {
             TermIndex restoredBase = base.map(b -> TermIndex.valueOf(b.term(), b.index())).orElse(null);
             var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
                     checkpoints, restoredBase);
+            built = machine;
             machine.useOwnership(ownership);
             machine.useLimits(limits);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, true);
@@ -392,6 +395,7 @@ final class RatisPointNode implements AutoCloseable {
             }
             var member = new PeerServer.Member(group, machine, transfer, allowPeerMessage,
                     hosting == null);
+            joined = member;
             if (hosting == null) {
                 peers = PeerServer.forOne(localId, raftProperties, member, group);
             } else {
@@ -480,13 +484,20 @@ final class RatisPointNode implements AutoCloseable {
                 // the voter must not open the directory meanwhile.
                 throw new NotReleased(failure);
             }
-            closeAfterFailure(storage, failure);
-            closeAfterFailure(scans, failure);
-            closeAfterFailure(peers, failure);
-            closeAfterFailure(checkpoints, failure);
-            closeAfterFailure(checkpoints == null ? publisher : null, failure);
-            closeAfterFailure(store, failure);
-            closeAfterFailure(owner, failure);
+            var unfinished = nodeReference.get();
+            if (unfinished != null) {
+                unfinished.stopThreads();
+            }
+            // Every part, whatever the ones before it did.
+            boolean closed = closeAfterFailure(storage, failure) & closeAfterFailure(scans, failure)
+                    & closeAfterFailure(peers, failure) & closeAfterFailure(built, failure)
+                    & closeAfterFailure(checkpoints == null ? publisher : checkpoints, failure)
+                    & closeAfterFailure(store, failure);
+            if (closed && endedAfterFailure(unfinished, built, joined, localId, failure)) {
+                closeAfterFailure(owner, failure);
+            } else {
+                failure.addSuppressed(stillLocked(null));
+            }
             if (recovering && failure instanceof CompletionException) {
                 throw new IOException("Ratis could not recover the retained voter log", failure);
             }
@@ -1580,14 +1591,45 @@ final class RatisPointNode implements AutoCloseable {
             leaveServer();
             return;
         }
-        // The watch ends after Ratis has stopped leading: until then, a close that hangs would hold the group as well.
-        try (voterOwner; java.io.Closeable reports = this::awaitReporter; stateMachine; var watch = progressWatch;
-                peers) {
-            // Drain Ratis callbacks and close the point store before releasing directory ownership.
+        try {
+            // The watch ends after Ratis has stopped leading: until then, a close that hangs would hold the group too.
+            try (java.io.Closeable reports = this::awaitReporter; stateMachine; var watch = progressWatch; peers) {
+                // Drain Ratis callbacks and close the point store.
+            }
+            requireEnded(System.nanoTime() + LAST_THREADS.toNanos());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw stillLocked(interrupted);
+        } catch (IOException | RuntimeException | java.util.concurrent.TimeoutException failed) {
+            throw stillLocked(failed);
+        }
+        // Only now: another process may open the directory as soon as the lock is free. Unlike on a shared server, the
+        // log worker may have outlived Ratis's wait for it (LogWorkerEnd), as long as it has ended: the memory that it
+        // could have damaged goes with this process, which ends with its voter.
+        voterOwner.close();
+    }
+
+    /** Asks the node's own threads to end. A start that failed may not have started them, or not all of them. */
+    private void stopThreads() {
+        reporting = false;
+        java.util.concurrent.locks.LockSupport.unpark(reporter);
+        if (handover != null) {
+            handover.close();
+        }
+        if (syncProbe != null) {
+            syncProbe.close();
+        }
+        if (progressWatch != null) {
+            progressWatch.close();
         }
     }
 
-    /** How long an orderly close on a shared server waits for the last threads of a division that Ratis has closed. */
+    private static IOException stillLocked(Exception cause) {
+        return new IOException("The voter did not close completely; its directory stays locked until this process ends",
+                cause);
+    }
+
+    /** How long an orderly close waits for the last threads of a division that Ratis has closed. */
     private static final Duration LAST_THREADS = Duration.ofSeconds(10);
 
     /** The orderly close of a voter whose server goes on. The directory stays owned unless nothing can write it. */
@@ -1677,27 +1719,61 @@ final class RatisPointNode implements AutoCloseable {
     /** Whether nothing of this instance is left that could write to the voter's directory. */
     private void requireEnded(long until) throws IOException, InterruptedException,
             java.util.concurrent.TimeoutException {
-        peers.awaitEnded(member, until);
-        var install = stateMachine.install();
-        if (install.isPresent() && !install.get().awaitEnded(until)) {
-            throw new java.util.concurrent.TimeoutException("An install attempt still runs");
-        }
+        requireEnded(server.getId(), member, stateMachine, until);
+        requireThreadsEnded(until);
+    }
+
+    private void requireThreadsEnded(long until) throws InterruptedException, java.util.concurrent.TimeoutException {
         // The threads that write, or cause writes, in the voter's directory. Each one has been told to end.
         requireEnded(reporter, until);
         if (handover != null) {
             requireEnded(handover.thread(), until);
         }
-        requireEnded(syncProbe.lastThread().orElse(null), until);
+        if (syncProbe != null) {
+            requireEnded(syncProbe.lastThread().orElse(null), until);
+        }
         // Only the report thread starts one, and it has ended.
         requireEnded(compactionThread, until);
-        if (!stateMachine.closedCompletely()) {
+    }
+
+    /** The part of the proof that needs no node: the peer messages, the threads of the division, and the store. */
+    private static void requireEnded(RaftPeerId localId, PeerServer.Member member, RatisPointStateMachine machine,
+            long until) throws IOException, InterruptedException, java.util.concurrent.TimeoutException {
+        PeerServer.awaitEnded(localId, member, until);
+        var install = machine.install();
+        if (install.isPresent() && !install.get().awaitEnded(until)) {
+            throw new java.util.concurrent.TimeoutException("An install attempt still runs");
+        }
+        if (!machine.closedCompletely()) {
             throw new IOException("The point store or the publisher of the voter did not close");
         }
     }
 
+    /** The same proof after a start on a server of its own that failed. {@code null} stands for what never existed. */
+    private static boolean endedAfterFailure(RatisPointNode node, RatisPointStateMachine machine,
+            PeerServer.Member member, RaftPeerId localId, Throwable failure) {
+        long until = System.nanoTime() + LAST_THREADS.toNanos();
+        try {
+            if (member != null) {
+                member.gate().shut();
+                requireEnded(localId, member, machine, until);
+            }
+            if (node != null) {
+                node.requireThreadsEnded(until);
+            }
+            return true;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            failure.addSuppressed(interrupted);
+        } catch (IOException | java.util.concurrent.TimeoutException running) {
+            failure.addSuppressed(running);
+        }
+        return false;
+    }
+
     private static void requireEnded(Thread thread, long until) throws InterruptedException,
             java.util.concurrent.TimeoutException {
-        if (thread != null && !thread.join(Duration.ofNanos(Math.max(1, until - System.nanoTime())))) {
+        if (thread != null && thread.getState() != Thread.State.NEW && !thread.join(Duration.ofNanos(Math.max(1, until - System.nanoTime())))) {
             throw new java.util.concurrent.TimeoutException("A thread of the voter still runs: " + thread.getName());
         }
     }
@@ -2080,14 +2156,17 @@ final class RatisPointNode implements AutoCloseable {
         return port;
     }
 
-    private static void closeAfterFailure(AutoCloseable resource, Throwable failure) {
+    /** Returns whether it closed without an error. */
+    private static boolean closeAfterFailure(AutoCloseable resource, Throwable failure) {
         if (resource != null) {
             try {
                 resource.close();
             } catch (Exception cleanupFailure) {
                 failure.addSuppressed(cleanupFailure);
+                return false;
             }
         }
+        return true;
     }
 
     /** The scan must start again: its view is gone or was never captured (reason SCAN_RESTART_REQUIRED). */
