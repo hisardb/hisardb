@@ -217,6 +217,72 @@ class RocksPointStoreTest {
         }
     }
 
+    /**
+     * Where the search for expired outcomes starts is only in memory. So a store that was restored, also while more
+     * outcomes than one mutation may prune had expired, must answer and end like one that ran through.
+     */
+    @Test
+    void aRestoredStorePrunesTheSameOutcomesAsOneThatRanThrough() throws Exception {
+        var random = new java.util.Random(45);
+        Path through = temp.resolve("through");
+        Path restored = temp.resolve("restored-0");
+        var other = RocksPointStore.create(restored, INCARNATION);
+        try (var store = RocksPointStore.create(through, INCARNATION)) {
+            assertEquals(store.apply(1, 0, new PointCommand.Bootstrap(INCARNATION, TIME)),
+                    other.apply(1, 0, new PointCommand.Bootstrap(INCARNATION, TIME)));
+            long now = TIME;
+            int restores = 0;
+            var sent = new java.util.ArrayList<PointCommand.Put>();
+            for (int i = 1; i <= 12_000; i++) {
+                now += random.nextInt(40);
+                boolean jump = i % 2_500 == 0;
+                if (jump) {
+                    // About 2,500 outcomes expire at once, and each mutation prunes at most 256.
+                    now += 70_000;
+                }
+                PointCommand.Put put;
+                if (!sent.isEmpty() && random.nextInt(4) == 0) {
+                    var again = sent.get(Math.max(0, sent.size() - 1 - random.nextInt(4_000)));
+                    put = new PointCommand.Put(again.key(), random.nextInt(8) == 0 ? OLD : again.value(), INCARNATION,
+                            again.mutationId(), now);
+                } else {
+                    var key = random.nextBoolean() ? KEY : OTHER_KEY;
+                    put = new PointCommand.Put(key, NEW, INCARNATION, id(now - random.nextInt(2_000), i), now);
+                    sent.add(put);
+                }
+                assertEquals(store.apply(1, i, put), other.apply(1, i, put), "command " + i);
+                if (jump || i % 2_500 == 3 || random.nextInt(1_500) == 0) {
+                    Path checkpoint = temp.resolve("checkpoint-" + ++restores);
+                    other.checkpointTo(checkpoint);
+                    other.close();
+                    restored = temp.resolve("restored-" + restores);
+                    other = RocksPointStore.restore(restored, checkpoint, INCARNATION, 1, i,
+                            (term, index, command) -> {});
+                }
+            }
+            assertTrue(restores >= 8, "restored " + restores + " times");
+        } finally {
+            other.close();
+        }
+        assertEquals(contents(through), contents(restored));
+    }
+
+    private static java.util.List<String> contents(Path path) throws Exception {
+        var all = new java.util.ArrayList<String>();
+        readStore(path, (db, families) -> {
+            for (int family = 0; family < families.size(); family++) {
+                try (var iterator = db.newIterator(families.get(family))) {
+                    for (iterator.seekToFirst(); iterator.isValid(); iterator.next()) {
+                        all.add(family + " " + HexFormat.of().formatHex(iterator.key()) + " "
+                                + HexFormat.of().formatHex(iterator.value()));
+                    }
+                    iterator.status();
+                }
+            }
+        });
+        return all;
+    }
+
     @Test
     void failedPositionFencesLaterDataAndMetadata() throws Exception {
         Path path = temp.resolve("gap");
