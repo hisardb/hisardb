@@ -15,7 +15,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
-import org.apache.ratis.conf.RaftProperties;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -97,11 +96,6 @@ class CrossGroupSnapshotProbeIT {
 
     @TempDir
     Path directory;
-
-    private static void tuned(RaftProperties properties) {
-        properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, 64L << 20);
-        properties.setLong(RatisPointNode.STORAGE_HEADROOM_KEY, 64L << 20);
-    }
 
     private static ByteString key(int group, String part, int i) {
         return ByteString.copyFromUtf8("g" + group + "-" + part + "-" + String.format("%04d", i));
@@ -359,7 +353,7 @@ class CrossGroupSnapshotProbeIT {
         for (int g = 0; g < GROUPS; g++) {
             seen[g] = new Seen();
         }
-        try (var made = new HostCluster(directory, GROUPS, CrossGroupSnapshotProbeIT::tuned, "g1", "g2", "g3")) {
+        try (var made = new HostCluster(directory, GROUPS, properties -> {}, "g1", "g2", "g3")) {
             cluster = made;
             for (int g = 0; g < GROUPS; g++) {
                 var here = seen[g];
