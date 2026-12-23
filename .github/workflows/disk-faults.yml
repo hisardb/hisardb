@@ -1,6 +1,6 @@
 name: Disk faults
 # The title names the test selection, so that only a run of the same selection is reused (M1-10).
-run-name: "Disk faults: ${{ inputs.tests || '*DiskFaultIT' }}"
+run-name: "Disk faults: ${{ inputs.tests || '*DiskFaultIT' }}${{ (inputs.history_seconds || '60') != '60' && format(' for {0}s', inputs.history_seconds) || '' }}${{ inputs.history_seeds && format(' seeds {0}', inputs.history_seeds) || '' }}"
 
 # The Linux disk fault suites (M1-04): integration tests named *DiskFaultIT, which put voter storage on dm-flakey
 # devices over loop devices and need root. The default build excludes them, so ci.yml does not run them. This
