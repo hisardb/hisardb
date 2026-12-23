@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # How many voters one node can hold when every node has a disk of its own (M2-01, ADR 0012). Linux, passwordless sudo.
 #   group_count_disks.sh inventory
-# prints the disks of the machine, the time of a sync on each, and whether the kernel can model a disk.
+# prints the disks of the machine, the time of a sync, and whether the kernel can model a disk.
+#   group_count_disks.sh measure CLASSPATH GROUPS WRITERS SECONDS LATENCY_US DEPTH
+# runs GroupCountProbe for each number of GROUPS (separated by commas) with all three hosts on one device, and again
+# with a device for each host.
+#
+# The devices are null_blk disks in memory: a request takes LATENCY_US, and DEPTH requests run at once, so a device
+# completes at most DEPTH / LATENCY_US requests. They have a write cache, so a sync costs a flush as on a real disk.
 set -euo pipefail
 
 sync_time() { # directory
@@ -13,18 +19,65 @@ sync_time() { # directory
   echo "RESULT $1: $(((ended - began) / 500000)) us for each synced 4 KiB write"
 }
 
+device() { # number latency_us depth
+  local config=/sys/kernel/config/nullb/nullb$1
+  sudo mkdir "$config"
+  for setting in size=3072 memory_backed=1 queue_mode=2 irqmode=2 submit_queues=1 cache_size=64 \
+      "completion_nsec=$(($2 * 1000))" "hw_queue_depth=$3"; do
+    echo "${setting#*=}" | sudo tee "$config/${setting%%=*}" > /dev/null
+  done
+  echo 1 | sudo tee "$config/power" > /dev/null
+}
+
+clear_devices() {
+  local number
+  for number in 0 1 2; do
+    sudo umount "/dev/nullb$number" 2>/dev/null || true
+    if [[ -d /sys/kernel/config/nullb/nullb$number ]]; then
+      echo 0 | sudo tee "/sys/kernel/config/nullb/nullb$number/power" > /dev/null
+      sudo rmdir "/sys/kernel/config/nullb/nullb$number"
+    fi
+  done
+}
+
+mounted() { # number directory
+  sudo mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 "/dev/nullb$1"
+  mkdir -p "$2"
+  sudo mount "/dev/nullb$1" "$2"
+  sudo chown "$(id -u)" "$2"
+}
+
 case "$1" in
   inventory)
     lsblk -o NAME,TYPE,SIZE,ROTA,MODEL,MOUNTPOINTS,FSTYPE
-    df -h / /mnt
     uname -r; nproc; free -m
     sync_time "$RUNNER_TEMP"
-    sudo mkdir -p /mnt/probe; sudo chmod 777 /mnt/probe
-    sync_time /mnt/probe
-    for module in null_blk dm-delay brd scsi_debug; do
-      if sudo modprobe -n "$module" 2>/dev/null; then echo "RESULT module $module: available"; else echo "RESULT module $module: missing"; fi
+    sudo modprobe null_blk nr_devices=0 && echo "RESULT null_blk is available"
+    ;;
+  measure)
+    sudo modprobe null_blk nr_devices=0
+    trap clear_devices EXIT
+    for layout in shared separate; do
+      for groups in ${3//,/ }; do
+        work="$RUNNER_TEMP/$layout-$groups"
+        cluster="$work/groups-$groups"
+        clear_devices
+        if [[ $layout == shared ]]; then
+          device 0 "$6" "$7"
+          mounted 0 "$cluster"
+          devices=nullb0
+        else
+          devices=nullb0,nullb1,nullb2
+          for host in 0 1 2; do
+            device "$host" "$6" "$7"
+            mounted "$host" "$cluster/host-$host"
+          done
+        fi
+        [[ $groups == "${3%%,*}" ]] && sync_time "$(findmnt -n -o TARGET /dev/nullb0)"
+        java --enable-native-access=ALL-UNNAMED -Xmx5g -cp "$2" io.github.hisardb.point.GroupCountProbe \
+          "$work" "$groups" "$4" "$5" 128 "$devices" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' \
+          | sed "s/^groups/RESULT $layout latency $6 us depth $7 groups/"
+      done
     done
-    modinfo null_blk 2>/dev/null | grep parm || true
-    grep -E 'CONFIG_HZ=|BLK_DEV_THROTTLING=|BLK_CGROUP_IOCOST' "/boot/config-$(uname -r)" || true
     ;;
 esac
