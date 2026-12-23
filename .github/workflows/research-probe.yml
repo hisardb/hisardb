@@ -26,6 +26,7 @@ on:
           - StoreSyncThroughputProbe
           - UncheckedMountProbe
           - GroupCountProbe
+          - GroupCountDisks
       sizes:
         description: 'Comma-separated store sizes in MiB, or numbers of groups (GroupCountProbe)'
         default: '1024,4096'
@@ -64,7 +65,7 @@ permissions:
 
 jobs:
   checkpoint-cost:
-    if: inputs.probe != 'UncheckedMountProbe'
+    if: inputs.probe != 'UncheckedMountProbe' && inputs.probe != 'GroupCountDisks'
     name: Checkpoint cost (Linux x86-64, JDK 25)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
@@ -181,3 +182,51 @@ jobs:
           [[ "$SAMPLES" =~ ^[0-9]+$ ]] || { echo "Invalid inputs"; exit 1; }
           mkdir -p "$RUNNER_TEMP/unchecked"
           sudo -n scripts/research/disk_faults/unchecked_mount.sh "$RUNNER_TEMP/unchecked" "$SAMPLES"
+
+  # The number of voters on a node whose disk is its own (M2-01).
+  group-count-disks:
+    if: inputs.probe == 'GroupCountDisks'
+    name: Voters on separate disks, ${{ matrix.disk }}, ${{ matrix.sample }} (Linux x86-64, JDK 25)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # Latency in microseconds and requests at once. The first is limited only by its latency, like a local SSD; the
+        # second completes about 3,000 requests a second, like a small network volume.
+        disk: ['500 32', '700 2']
+        sample: [1, 2]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 25 and the Maven dependency cache
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Build the server classes and the probe
+        run: |
+          mvn -B -ntp -q -pl server -am compile dependency:build-classpath -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
+          javac -d "$RUNNER_TEMP/probe" -cp "server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
+            server/src/test/java/io/github/hisardb/point/PointFaultCluster.java \
+            server/src/test/java/io/github/hisardb/point/HostCluster.java \
+            server/src/test/java/io/github/hisardb/point/GroupCountProbe.java
+      - name: Inventory
+        run: scripts/research/group_count_disks.sh inventory
+      - name: Measure
+        shell: bash
+        env:
+          SIZES: ${{ inputs.sizes }}
+          SECONDS_PER_MODE: ${{ inputs.seconds }}
+          WRITERS: ${{ inputs.writers }}
+          DISK: ${{ matrix.disk }}
+        run: |
+          [[ "$SIZES" =~ ^[0-9]+(,[0-9]+)*$ && "$SECONDS_PER_MODE" =~ ^[0-9]+$ && "$WRITERS" =~ ^[0-9]+$ ]] \
+            || { echo "Invalid inputs"; exit 1; }
+          read -r latency depth <<< "$DISK"
+          scripts/research/group_count_disks.sh measure \
+            "$RUNNER_TEMP/probe:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" "$SIZES" "$WRITERS" \
+            "$SECONDS_PER_MODE" "$latency" "$depth"
