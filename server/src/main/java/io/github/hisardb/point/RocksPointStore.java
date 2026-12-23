@@ -57,6 +57,12 @@ final class RocksPointStore implements AutoCloseable {
     private final ValueCompactor compactor;
     private final ValueCompactor.Passes passes;
     private State state = new State(-1, -1, UNINITIALIZED_WATERMARK, 0);
+    /**
+     * No outcome that is still retained sorts before this key of {@link #expiry}. A search from the front would pass
+     * every deleted entry that RocksDB still holds, in each mutation. Only in memory: the first mutation after an open
+     * searches from the front. If the batch that prunes fails, the store is fenced and never searches again.
+     */
+    private byte[] oldestExpiry = EMPTY;
     /** The profile the store holds, or null if no bootstrap wrote one. */
     private ClusterProfile storedProfile;
     private ClusterProfile pendingProfile;
@@ -842,8 +848,11 @@ final class RocksPointStore implements AutoCloseable {
         int remaining = state.outcomeCount();
         // RocksDB's default unsigned byte ordering gives (expiry, identity) order for these keys.
         try (var iterator = db.newIterator(expiry)) {
-            iterator.seekToFirst();
-            for (int pruned = 0; pruned < MAX_PRUNED_PER_ATTEMPT && iterator.isValid(); pruned++) {
+            iterator.seek(oldestExpiry);
+            // Whatever is added from now on expires after this watermark, and the watermark never decreases. So the
+            // next search can start behind the watermark, or, if this one stops at its limit, at the entry it left.
+            byte[] next = ByteBuffer.allocate(Long.BYTES).putLong(watermark + 1).array();
+            for (int pruned = 0; iterator.isValid(); pruned++) {
                 byte[] entry = iterator.key();
                 if (entry.length <= Long.BYTES + ID_BYTES
                         || entry.length > Long.BYTES + ID_BYTES + PointCommand.MAX_KEY_BYTES) {
@@ -858,6 +867,10 @@ final class RocksPointStore implements AutoCloseable {
                 if (expiration > watermark) {
                     break;
                 }
+                if (pruned == MAX_PRUNED_PER_ATTEMPT) {
+                    next = entry;
+                    break;
+                }
                 byte[] identity = Arrays.copyOfRange(entry, Long.BYTES, entry.length);
                 validateFingerprint(db.get(outcomes, identity));
                 batch.delete(outcomes, identity);
@@ -866,6 +879,7 @@ final class RocksPointStore implements AutoCloseable {
                 iterator.next();
             }
             iterator.status();
+            oldestExpiry = next;
         }
         return remaining;
     }

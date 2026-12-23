@@ -184,6 +184,39 @@ class RocksPointStoreTest {
         });
     }
 
+    /**
+     * The oldest outcomes are deleted from the front of their order. A search that starts at the front passes every
+     * deletion that RocksDB has not compacted away yet, so each mutation would get slower with every one before it.
+     */
+    @Test
+    void theOutcomesThatExpiredBeforeDoNotSlowAMutation() throws Exception {
+        int count = 30_000;
+        try (var counters = org.rocksdb.RocksDB.open(temp.resolve("counters").toString());
+                var store = RocksPointStore.create(temp.resolve("expiring"), INCARNATION)) {
+            // The counters belong to the thread, whatever store it works on.
+            counters.setPerfLevel(org.rocksdb.PerfLevel.ENABLE_COUNT);
+            store.apply(1, 0, new PointCommand.Bootstrap(INCARNATION, TIME));
+            long began = System.nanoTime();
+            for (int i = 1; i <= count; i++) {
+                // An outcome lives for 6,000 mutations.
+                long now = TIME + 10L * i;
+                if (i == 6_000 || i == count - 1_000) {
+                    began = System.nanoTime();
+                }
+                if (i == count - 1_000) {
+                    counters.getPerfContext().reset();
+                }
+                assertEquals(OK, store.apply(1, i, new PointCommand.Put(KEY, NEW, INCARNATION, id(now, i), now)));
+                if (i == 7_000 || i == count) {
+                    System.out.println("1,000 mutations after " + (i - 7_000) + " expired outcomes: "
+                            + (System.nanoTime() - began) / 1_000_000 + " ms");
+                }
+            }
+            long skipped = counters.getPerfContext().getInternalDeleteSkippedCount();
+            assertTrue(skipped < 10_000, "1,000 mutations passed " + skipped + " deleted entries");
+        }
+    }
+
     @Test
     void failedPositionFencesLaterDataAndMetadata() throws Exception {
         Path path = temp.resolve("gap");
