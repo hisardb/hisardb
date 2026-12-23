@@ -96,7 +96,15 @@ final class CheckpointTransferService {
         this.hook = hook;
     }
 
-    ServerServiceDefinition definition() {
+    private volatile boolean retired;
+
+    /** Ends the transfer under way at its next chunk, and refuses every later request. */
+    void retire() {
+        retired = true;
+    }
+
+    /** One service for every voter of a server. {@code voters} finds the one a request names, or null. */
+    static ServerServiceDefinition definition(java.util.function.Function<ByteString, CheckpointTransferService> voters) {
         var marshaller = new MethodDescriptor.Marshaller<byte[]>() {
             @Override
             public InputStream stream(byte[] value) {
@@ -119,8 +127,9 @@ final class CheckpointTransferService {
                 .setType(MethodDescriptor.MethodType.UNARY).setFullMethodName(STATUS)
                 .setRequestMarshaller(marshaller).setResponseMarshaller(marshaller).build();
         return ServerServiceDefinition.builder(SERVICE)
-                .addMethod(method, ServerCalls.asyncServerStreamingCall(this::fetch))
-                .addMethod(statusMethod, ServerCalls.asyncUnaryCall(this::status)).build();
+                .addMethod(method, ServerCalls.asyncServerStreamingCall((request, out) -> fetch(voters, request, out)))
+                .addMethod(statusMethod, ServerCalls.asyncUnaryCall((request, out) -> status(voters, request, out)))
+                .build();
     }
 
     private boolean isMember(ByteString groupId, ByteString incarnation, ByteString voterDigest, String requester) {
@@ -128,7 +137,8 @@ final class CheckpointTransferService {
                 && voterDigest.equals(identity.voterDigest()) && members.contains(requester);
     }
 
-    private void status(byte[] encoded, StreamObserver<byte[]> out) {
+    private static void status(java.util.function.Function<ByteString, CheckpointTransferService> voters,
+            byte[] encoded, StreamObserver<byte[]> out) {
         VoterStatusRequest request;
         try {
             request = VoterStatusRequest.parseFrom(encoded);
@@ -136,12 +146,17 @@ final class CheckpointTransferService {
             out.onError(Status.INVALID_ARGUMENT.withDescription("Malformed request").asRuntimeException());
             return;
         }
-        if (!isMember(request.getGroupId(), request.getIncarnation(), request.getVoterDigest(),
+        var voter = voters.apply(request.getGroupId());
+        if (voter == null || !voter.isMember(request.getGroupId(), request.getIncarnation(), request.getVoterDigest(),
                 request.getRequesterId())) {
             out.onError(NOT_A_MEMBER.asRuntimeException());
             return;
         }
-        var source = status;
+        voter.status(request, out);
+    }
+
+    private void status(VoterStatusRequest request, StreamObserver<byte[]> out) {
+        var source = retired ? null : status;
         if (source == null) {
             out.onError(Status.UNAVAILABLE.withDescription("The voter is starting").asRuntimeException());
             return;
@@ -162,7 +177,8 @@ final class CheckpointTransferService {
         out.onCompleted();
     }
 
-    private void fetch(byte[] encoded, StreamObserver<byte[]> observer) {
+    private static void fetch(java.util.function.Function<ByteString, CheckpointTransferService> voters,
+            byte[] encoded, StreamObserver<byte[]> observer) {
         var out = (ServerCallStreamObserver<byte[]>) observer;
         CheckpointFetchRequest request;
         try {
@@ -171,11 +187,16 @@ final class CheckpointTransferService {
             out.onError(Status.INVALID_ARGUMENT.withDescription("Malformed request").asRuntimeException());
             return;
         }
-        if (!isMember(request.getGroupId(), request.getIncarnation(), request.getVoterDigest(),
+        var voter = voters.apply(request.getGroupId());
+        if (voter == null || !voter.isMember(request.getGroupId(), request.getIncarnation(), request.getVoterDigest(),
                 request.getRequesterId())) {
             out.onError(NOT_A_MEMBER.asRuntimeException());
             return;
         }
+        voter.fetch(request, out);
+    }
+
+    private void fetch(CheckpointFetchRequest request, ServerCallStreamObserver<byte[]> out) {
         // A request that can only be refused, or that only asks for a newer capture, does not take the transfer slot.
         try {
             var current = publisher.current();
@@ -268,9 +289,9 @@ final class CheckpointTransferService {
         return true;
     }
 
-    private static boolean awaitReady(ServerCallStreamObserver<byte[]> out) throws IOException {
-        while (!out.isReady()) {
-            if (out.isCancelled()) {
+    private boolean awaitReady(ServerCallStreamObserver<byte[]> out) throws IOException {
+        while (retired || !out.isReady()) {
+            if (retired || out.isCancelled()) {
                 return false;
             }
             try {

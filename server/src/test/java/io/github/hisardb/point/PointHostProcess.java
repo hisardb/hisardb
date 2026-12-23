@@ -1,0 +1,161 @@
+package io.github.hisardb.point;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.util.ProtoUtils;
+
+/** One host with a voter of each group in a process of its own, which can die at a step of a voter's restart. */
+final class PointHostProcess implements AutoCloseable {
+    /** Dies this long after the voter was fenced, instead of at a step. */
+    static final String AFTER = "AFTER-";
+
+    private final Path control;
+    private final Process process;
+
+    private PointHostProcess(Path control, Process process) {
+        this.control = control;
+        this.process = process;
+    }
+
+    static PointHostProcess start(HostCluster cluster, int host, Path control, boolean recover, String dieAt)
+            throws IOException {
+        Files.createDirectory(control);
+        var command = new ArrayList<String>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "--enable-native-access=ALL-UNNAMED", "-cp",
+                System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                Child.class.getName(), cluster.hostRoot(host).toString(), control.toString(),
+                cluster.id(host).toString(), Base64.getEncoder().encodeToString(cluster.incarnation.toByteArray()),
+                Boolean.toString(recover), dieAt));
+        for (var group : cluster.groups) {
+            command.add(Base64.getEncoder().encodeToString(ProtoUtils.toRaftGroupProtoBuilder(group).build()
+                    .toByteArray()));
+        }
+        return new PointHostProcess(control, new ProcessBuilder(command).redirectErrorStream(true)
+                .redirectOutput(control.resolve("console.log").toFile()).start());
+    }
+
+    /** The test reaches only the voters of its own process, so one of them has to lead. */
+    private static void following(org.apache.ratis.conf.RaftProperties properties) {
+        HostCluster.installing(properties);
+        org.apache.ratis.server.RaftServerConfigKeys.Rpc.setTimeoutMin(properties,
+                org.apache.ratis.util.TimeDuration.valueOf(4, TimeUnit.SECONDS));
+        org.apache.ratis.server.RaftServerConfigKeys.Rpc.setTimeoutMax(properties,
+                org.apache.ratis.util.TimeDuration.valueOf(5, TimeUnit.SECONDS));
+    }
+
+    void awaitFile(String name) throws IOException, InterruptedException {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (!Files.exists(control.resolve(name))) {
+            if (!process.isAlive() || System.nanoTime() > until) {
+                throw new AssertionError("The child did not report " + name + ":" + System.lineSeparator() + console());
+            }
+            Thread.sleep(10);
+        }
+    }
+
+    /** Lets the child fence its voter of the first group. */
+    void fence() throws IOException {
+        Files.createFile(control.resolve("fence"));
+    }
+
+    int awaitDeath() throws IOException, InterruptedException {
+        if (!process.waitFor(60, TimeUnit.SECONDS)) {
+            throw new AssertionError("The child did not die:" + System.lineSeparator() + console());
+        }
+        return process.exitValue();
+    }
+
+    String console() throws IOException {
+        return Files.readString(control.resolve("console.log"));
+    }
+
+    String consoleOrFailure() {
+        try {
+            return console();
+        } catch (IOException unreadable) {
+            return unreadable.toString();
+        }
+    }
+
+    @Override
+    public void close() throws InterruptedException {
+        process.destroyForcibly().waitFor();
+    }
+
+    static final class Child {
+        static final int KILLED = 137;
+
+        public static void main(String[] arguments) {
+            try {
+                run(arguments);
+            } catch (Throwable failure) {
+                failure.printStackTrace();
+                Runtime.getRuntime().halt(3);
+            }
+        }
+
+        private static void run(String[] arguments) throws Exception {
+            Path root = Files.createDirectories(Path.of(arguments[0]));
+            Path control = Path.of(arguments[1]);
+            var id = RaftPeerId.valueOf(arguments[2]);
+            var incarnation = ByteString.copyFrom(Base64.getDecoder().decode(arguments[3]));
+            boolean recover = Boolean.parseBoolean(arguments[4]);
+            String dieAt = arguments[5];
+            var groups = new ArrayList<RaftGroup>();
+            for (int i = 6; i < arguments.length; i++) {
+                groups.add(PointVoterProcess.Child.readGroup(arguments[i]));
+            }
+            String address = groups.getFirst().getPeer(id).getAddress();
+            var host = RatisPointHost.open(root, id, Integer.parseInt(address.substring(address.indexOf(':') + 1)),
+                    PointHostProcess::following);
+            for (int g = 0; g < groups.size(); g++) {
+                var voter = new RatisPointHost.Voter(root.resolve("group-" + g), groups.get(g), incarnation);
+                if (recover) {
+                    host.recover(voter);
+                } else {
+                    host.start(voter);
+                }
+            }
+            var first = groups.getFirst().getGroupId();
+            host.onStep((group, step) -> {
+                if (step.name().equals(dieAt)) {
+                    // Like a SIGKILL: nothing closes and no hook runs.
+                    Runtime.getRuntime().halt(KILLED);
+                }
+                if (step == RatisPointHost.Step.FENCED && dieAt.startsWith(AFTER)) {
+                    long delay = Long.parseLong(dieAt.substring(AFTER.length()));
+                    Thread.ofPlatform().daemon().start(() -> {
+                        java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MICROSECONDS.toNanos(delay));
+                        Runtime.getRuntime().halt(KILLED);
+                    });
+                }
+            });
+            report(control, "ready");
+            long until = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
+            while (!Files.exists(control.resolve("fence"))) {
+                if (System.nanoTime() > until) {
+                    Runtime.getRuntime().halt(3);
+                }
+                Thread.sleep(5);
+            }
+            host.node(first).orElseThrow().machine().failStopDivision("test", null);
+            // The parent, or the hook, ends the process.
+            Thread.sleep(TimeUnit.MINUTES.toMillis(3));
+            Runtime.getRuntime().halt(3);
+        }
+
+        private static void report(Path control, String name) throws IOException {
+            Path staged = Files.createFile(control.resolve(name + ".tmp"));
+            Files.move(staged, control.resolve(name), StandardCopyOption.ATOMIC_MOVE);
+        }
+    }
+}

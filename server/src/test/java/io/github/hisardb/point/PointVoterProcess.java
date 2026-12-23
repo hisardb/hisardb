@@ -864,7 +864,7 @@ final class PointVoterProcess implements AutoCloseable {
             }
         }
 
-        private static RaftGroup readGroup(String encoded) throws IOException {
+        static RaftGroup readGroup(String encoded) throws IOException {
             var proto = RaftGroupProto.parseFrom(Base64.getDecoder().decode(encoded));
             var peers = proto.getPeersList().stream().map(peer -> RaftPeer.newBuilder(ProtoUtils.toRaftPeer(peer))
                     .setAdminAddress(optionalAddress(peer.getAdminAddress()))

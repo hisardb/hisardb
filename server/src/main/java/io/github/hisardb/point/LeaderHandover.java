@@ -114,6 +114,10 @@ final class LeaderHandover {
         thread.start();
     }
 
+    Thread thread() {
+        return thread;
+    }
+
     /** How often this voter handed its leadership over since it started. */
     long handovers() {
         return handovers;

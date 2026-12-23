@@ -1,0 +1,392 @@
+package io.github.hisardb.point;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
+import java.util.function.BiPredicate;
+import org.apache.ratis.conf.Parameters;
+import org.apache.ratis.conf.RaftProperties;
+import org.apache.ratis.grpc.GrpcConfigKeys;
+import org.apache.ratis.proto.RaftProtos.AppendEntriesRequestProto;
+import org.apache.ratis.proto.RaftProtos.InstallSnapshotRequestProto;
+import org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto;
+import org.apache.ratis.proto.RaftProtos.RequestVoteRequestProto;
+import org.apache.ratis.proto.RaftProtos.StartLeaderElectionRequestProto;
+import org.apache.ratis.proto.grpc.RaftServerProtocolServiceGrpc;
+import org.apache.ratis.protocol.ClientId;
+import org.apache.ratis.protocol.GroupManagementRequest;
+import org.apache.ratis.protocol.RaftClientReply;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftGroupMemberId;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.rpc.CallId;
+import org.apache.ratis.server.RaftServer;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.server.storage.RaftStorage.StartupOption;
+import org.apache.ratis.thirdparty.io.grpc.ForwardingServerCallListener.SimpleForwardingServerCallListener;
+import org.apache.ratis.thirdparty.io.grpc.Metadata;
+import org.apache.ratis.thirdparty.io.grpc.ServerCall;
+import org.apache.ratis.thirdparty.io.grpc.ServerCallHandler;
+import org.apache.ratis.thirdparty.io.grpc.ServerInterceptor;
+import org.apache.ratis.thirdparty.io.grpc.Status;
+
+/**
+ * The Raft server of a process with its peer endpoint, and the voters it holds. Either it is built around one voter,
+ * which owns it ({@link #forOne}), or it starts empty and voters come and go ({@link #empty}, M2-00). Every peer message
+ * passes the {@link PeerGate} of the voter it names.
+ */
+final class PeerServer implements AutoCloseable {
+    /** One instance of a voter. A voter that restarts in the same process gets a new member. */
+    static final class Member {
+        private final RaftGroupId groupId;
+        private final RatisPointStateMachine machine;
+        private final CheckpointTransferService transfer;
+        private final BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage;
+        private final PeerGate gate;
+
+        Member(RaftGroupId groupId, RatisPointStateMachine machine, CheckpointTransferService transfer,
+                BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, boolean open) {
+            this.groupId = Objects.requireNonNull(groupId, "groupId");
+            this.machine = Objects.requireNonNull(machine, "machine");
+            this.transfer = transfer;
+            this.allowPeerMessage = Objects.requireNonNull(allowPeerMessage, "allowPeerMessage");
+            this.gate = new PeerGate(open);
+        }
+
+        PeerGate gate() {
+            return gate;
+        }
+    }
+
+    private final RaftPeerId localId;
+    private final RaftProperties properties;
+    private final ConcurrentMap<RaftGroupId, Member> members = new ConcurrentHashMap<>();
+    private final ClientId clientId = ClientId.randomId();
+    private final boolean hosting;
+    private RaftServer server;
+
+    private PeerServer(RaftPeerId localId, RaftProperties properties, boolean hosting) {
+        this.localId = localId;
+        this.properties = properties;
+        this.hosting = hosting;
+    }
+
+    /** Builds and starts a server around one voter. The server ends with it. */
+    static PeerServer forOne(RaftPeerId localId, RaftProperties properties, Member member, RaftGroup group,
+            StartupOption option) throws IOException {
+        var peers = new PeerServer(localId, properties, false);
+        peers.members.put(group.getGroupId(), member);
+        peers.start(group, option, member.transfer != null, member.allowPeerMessage);
+        return peers;
+    }
+
+    /**
+     * Builds and starts a server without a voter. Ratis starts every group directory it finds in its storage directory
+     * while it is built, unverified. {@code nothing} must therefore not exist; each {@link #add} names the real one.
+     */
+    static PeerServer empty(RaftPeerId localId, RaftProperties properties, Path nothing, boolean transfer)
+            throws IOException {
+        if (java.nio.file.Files.exists(nothing, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new StorageErrors.CheckFailed("The empty Raft storage directory must not exist: " + nothing);
+        }
+        RaftServerConfigKeys.setStorageDir(properties, List.of(nothing.toFile()));
+        var peers = new PeerServer(localId, properties, true);
+        peers.start(null, StartupOption.RECOVER, transfer, (sender, receiver) -> true);
+        return peers;
+    }
+
+    private void start(RaftGroup group, StartupOption option, boolean transfer,
+            BiPredicate<RaftPeerId, RaftPeerId> unknownGroup) throws IOException {
+        var parameters = new Parameters();
+        GrpcConfigKeys.Server.setServicesCustomizer(parameters, (builder, services) -> {
+            var guarded = builder.intercept(new PeerProtocolOnly(transfer, unknownGroup));
+            return transfer ? guarded.addService(CheckpointTransferService.definition(this::transferOf)) : guarded;
+        });
+        var builder = RaftServer.newBuilder()
+                .setServerId(localId)
+                .setStateMachineRegistry(id -> {
+                    var member = members.get(id);
+                    return member == null ? null : member.machine;
+                })
+                .setOption(option)
+                .setProperties(properties)
+                .setParameters(parameters);
+        if (group != null) {
+            builder.setGroup(group);
+        }
+        server = builder.build();
+        try {
+            server.start();
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                server.close();
+            } catch (IOException | RuntimeException closing) {
+                failure.addSuppressed(closing);
+            }
+            throw failure;
+        }
+    }
+
+    private CheckpointTransferService transferOf(com.google.protobuf.ByteString groupId) {
+        var member = memberOf(groupId.toByteArray());
+        return member == null ? null : member.transfer;
+    }
+
+    private Member memberOf(byte[] groupId) {
+        if (groupId.length != 16) {
+            return null;
+        }
+        return members.get(RaftGroupId.valueOf(org.apache.ratis.thirdparty.com.google.protobuf.ByteString
+                .copyFrom(groupId)));
+    }
+
+    RaftServer server() {
+        return server;
+    }
+
+    /** Whether this server outlives its voters. */
+    boolean hosting() {
+        return hosting;
+    }
+
+    static RaftGroupMemberId memberId(RaftPeerId localId, RaftGroupId groupId) {
+        return RaftGroupMemberId.valueOf(localId, groupId);
+    }
+
+    /** Refuses a voter that this server cannot hold, before anything of it exists. */
+    void requireRoom(RaftGroup group, int port) {
+        if (GrpcConfigKeys.Server.port(properties, ignored -> {}) != port) {
+            throw new IllegalArgumentException("The voter's peer port is not the port of its server");
+        }
+        var before = members.get(group.getGroupId());
+        if (before != null && !before.gate.isShut()) {
+            throw new IllegalStateException("The group " + group.getGroupId() + " already has a voter here");
+        }
+        String name = memberId(localId, group.getGroupId()).toString();
+        for (var other : members.keySet()) {
+            // Ratis names the threads of a division after the end of its group's UUID (DivisionThreads).
+            if (!other.equals(group.getGroupId()) && memberId(localId, other).toString().equals(name)) {
+                throw new IllegalArgumentException("Two groups of one server need different names: " + name);
+            }
+        }
+    }
+
+    /**
+     * Adds a voter whose log is in {@code log}, and lets peer messages reach it once it runs. After any failure the
+     * division may exist in part, and Ratis no longer names it: only the end of the process removes it.
+     */
+    synchronized void add(Member member, RaftGroup group, StartupOption option, Path log) throws IOException {
+        members.put(group.getGroupId(), member);
+        try {
+            // Ratis reads the storage directory when it creates the division, on its one group management thread, and
+            // this method adds one division at a time.
+            RaftServerConfigKeys.setStorageDir(properties, List.of(log.toFile()));
+            require(server.groupManagementAsync(GroupManagementRequest.newAdd(clientId, server.getId(),
+                    CallId.getAndIncrement(), group, option == StartupOption.FORMAT)).get());
+            var root = server.getDivision(group.getGroupId()).getRaftStorage().getStorageDir().getRoot().toPath();
+            var expected = log.resolve(group.getGroupId().getUuid().toString());
+            if (!root.toAbsolutePath().equals(expected.toAbsolutePath())) {
+                throw new StorageErrors.CheckFailed("Ratis opened " + root + " instead of " + expected);
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while Ratis added the division", interrupted);
+        } catch (ExecutionException failed) {
+            throw new IOException("Ratis could not add the division", failed.getCause());
+        } catch (IOException | RuntimeException failure) {
+            throw new IOException("The division could not be added", failure);
+        }
+        member.gate.open();
+    }
+
+    /**
+     * Removes a voter's division, keeps its directory, and returns once Ratis has closed it. That can take for good:
+     * the caller bounds it.
+     */
+    void remove(Member member) throws IOException, InterruptedException {
+        member.gate.shut();
+        try {
+            require(server.groupManagementAsync(GroupManagementRequest.newRemove(clientId, server.getId(),
+                    CallId.getAndIncrement(), member.groupId, false, false)).get());
+        } catch (ExecutionException failed) {
+            throw new IOException("Ratis could not remove the division", failed.getCause());
+        }
+    }
+
+    private static void require(RaftClientReply reply) throws IOException {
+        if (!reply.isSuccess()) {
+            throw new IOException("Ratis refused a group change", reply.getException());
+        }
+    }
+
+    /**
+     * Waits until no handler and no Ratis thread of a removed voter is left. Only then can a new instance own the
+     * directory: Ratis stops waiting for its log worker after three seconds, and for an election thread not at all.
+     */
+    void awaitEnded(Member member, long until) throws InterruptedException, java.util.concurrent.TimeoutException {
+        if (!member.gate.awaitEmpty(until)) {
+            throw new java.util.concurrent.TimeoutException("A peer message is still handled by the old division");
+        }
+        DivisionThreads.awaitNone(memberId(localId, member.groupId).toString(), until);
+    }
+
+    @Override
+    public void close() throws IOException {
+        server.close();
+    }
+
+    /** Admits the peer protocol and the checkpoint service only, through the gate of the voter a message names. */
+    private final class PeerProtocolOnly implements ServerInterceptor {
+        private static final Set<String> METHODS = Set.of(
+                RaftServerProtocolServiceGrpc.getRequestVoteMethod().getFullMethodName(),
+                RaftServerProtocolServiceGrpc.getStartLeaderElectionMethod().getFullMethodName(),
+                RaftServerProtocolServiceGrpc.getAppendEntriesMethod().getFullMethodName(),
+                // Also without install: the profile runs Ratis in notification mode, where a chunk request is answered
+                // with a configuration mismatch, and a notification to a voter without install fails stop (ADR 0003
+                // decision 8) instead of stalling it unseen.
+                RaftServerProtocolServiceGrpc.getInstallSnapshotMethod().getFullMethodName());
+
+        private final Set<String> methods;
+        private final BiPredicate<RaftPeerId, RaftPeerId> unknownGroup;
+
+        private PeerProtocolOnly(boolean checkpointTransfer, BiPredicate<RaftPeerId, RaftPeerId> unknownGroup) {
+            this.unknownGroup = unknownGroup;
+            var all = new HashSet<>(METHODS);
+            if (checkpointTransfer) {
+                all.add(CheckpointTransferService.FETCH);
+                all.add(CheckpointTransferService.STATUS);
+            }
+            this.methods = Set.copyOf(all);
+        }
+
+        @Override
+        public <Req, Resp> ServerCall.Listener<Req> interceptCall(ServerCall<Req, Resp> original,
+                Metadata headers, ServerCallHandler<Req, Resp> next) {
+            if (!methods.contains(original.getMethodDescriptor().getFullMethodName())) {
+                original.close(Status.UNIMPLEMENTED.withDescription("Only voting and log replication are enabled"),
+                        new Metadata());
+                return new ServerCall.Listener<>() {};
+            }
+            var call = new PeerGate.GuardedCall<>(original);
+            return new SimpleForwardingServerCallListener<Req>(next.startCall(call, headers)) {
+                private boolean rejected;
+                private PeerGate gate;
+
+                @Override
+                public void onMessage(Req message) {
+                    if (rejected) {
+                        return;
+                    }
+                    var header = headerOf(message);
+                    if (header == null || header.sender().isEmpty()) {
+                        reject(Status.INVALID_ARGUMENT.withDescription("Missing Raft sender"));
+                        return;
+                    }
+                    var member = memberOf(header.groupId());
+                    if (!allowed(member, message, RaftPeerId.valueOf(header.sender()))) {
+                        reject(Status.UNAVAILABLE.withDescription("Raft peer path is unavailable"));
+                        return;
+                    }
+                    var named = member == null ? null : member.gate;
+                    if (gate != null && gate != named) {
+                        // The stream reached an earlier instance of the voter: the sender starts a new one.
+                        reject(Status.UNAVAILABLE.withDescription("The Raft division restarted"));
+                        return;
+                    }
+                    gate = named;
+                    through(() -> super.onMessage(message));
+                }
+
+                @Override
+                public void onHalfClose() {
+                    // gRPC runs the handler of a call with one request here.
+                    if (!rejected) {
+                        through(super::onHalfClose);
+                    }
+                }
+
+                @Override
+                public void onCancel() {
+                    ended();
+                    super.onCancel();
+                }
+
+                @Override
+                public void onComplete() {
+                    ended();
+                    super.onComplete();
+                }
+
+                private void through(Runnable handler) {
+                    if (gate == null) {
+                        // Ratis and the checkpoint service refuse a group that this server does not hold.
+                        handler.run();
+                    } else if (gate.enter(call)) {
+                        try {
+                            handler.run();
+                        } finally {
+                            gate.leave();
+                        }
+                    } else {
+                        reject(Status.UNAVAILABLE.withDescription("The Raft division is restarting"));
+                    }
+                }
+
+                private void ended() {
+                    if (gate != null) {
+                        gate.forget(call);
+                    }
+                }
+
+                private void reject(Status status) {
+                    rejected = true;
+                    call.close(status, new Metadata());
+                }
+            };
+        }
+
+        private boolean allowed(Member member, Object message, RaftPeerId sender) {
+            var allow = member == null ? unknownGroup : member.allowPeerMessage;
+            if (message instanceof AppendEntriesRequestProto
+                    && allow instanceof RatisPointNode.PeerMessageFilter filter) {
+                return filter.allowAppend(sender, localId);
+            }
+            return allow.test(sender, localId);
+        }
+
+        private record Header(String sender, byte[] groupId) {}
+
+        private static Header headerOf(Object message) {
+            if (message instanceof byte[] raw) {
+                try {
+                    // A status request holds its sender and its group in the same fields.
+                    var request = io.github.hisardb.v1.CheckpointFetchRequest.parseFrom(raw);
+                    return new Header(request.getRequesterId(), request.getGroupId().toByteArray());
+                } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                    return null;
+                }
+            }
+            var request = requestHeader(message);
+            return request == null ? null : new Header(request.getRequestorId().toStringUtf8(),
+                    request.getRaftGroupId().getId().toByteArray());
+        }
+
+        private static RaftRpcRequestProto requestHeader(Object message) {
+            // The listener sees each message, including appends on a previously opened stream.
+            return switch (message) {
+                case RequestVoteRequestProto vote -> vote.getServerRequest();
+                case StartLeaderElectionRequestProto election -> election.getServerRequest();
+                case AppendEntriesRequestProto append -> append.getServerRequest();
+                case InstallSnapshotRequestProto install -> install.getServerRequest();
+                case null, default -> null;
+            };
+        }
+    }
+}

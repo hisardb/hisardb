@@ -87,6 +87,11 @@ final class SyncProbe implements AutoCloseable {
         return running;
     }
 
+    /** The thread of the last probe, which may have ended. */
+    synchronized java.util.Optional<Thread> lastThread() {
+        return java.util.Optional.ofNullable(thread);
+    }
+
     /** Ends a probe under way and waits for it, for a bounded time: a stalled sync cannot be interrupted. */
     @Override
     public void close() {

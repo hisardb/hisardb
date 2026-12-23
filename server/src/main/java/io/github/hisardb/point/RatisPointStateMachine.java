@@ -1265,7 +1265,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
      */
     @Override
     public synchronized void notifyLogFailed(Throwable cause, LogEntryProto entry) {
-        if (orderlyClose) {
+        if (orderlyClose || retiring && !concernsProcess(cause)) {
+            // While the division retires, its log may end under a queued write.
             fence("Persistent Raft log failed", cause);
         } else {
             failStop("Persistent Raft log failed", cause);
@@ -1320,7 +1321,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     @Override
     public synchronized void notifyGroupRemove() {
-        fenceForGood("Unexpected removal of the fixed voter group", null);
+        // The node closes the group itself, or retires it after it failed stop. Any other removal is unexpected.
+        if (!orderlyClose && !stopped) {
+            fenceForGood("Unexpected removal of the fixed voter group", null);
+        }
     }
 
     @Override
@@ -1526,7 +1530,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
         if (lastSkipped >= 0) {
             // The store misses entries that only the restart path replays from the retained log.
-            failStop("Entries were skipped for an install that did not complete", null);
+            failStopDivision("Entries were skipped for an install that did not complete", null);
             return;
         }
         installTarget = null;
@@ -1636,8 +1640,49 @@ final class RatisPointStateMachine extends BaseStateMachine {
         cancelPublication();
         var fenced = fence(reason, cause);
         stopped = true;
+        retiring = false;
         installing = true;
         failStopAction.stop(reason, fenced);
+    }
+
+    /** Stopped for this voter alone: the process goes on, so a failure that concerns it still has to stop it. */
+    private boolean retiring;
+
+    /**
+     * Fences the node for good because its own state is in doubt after an install (ADR 0003 decision 6). In a process
+     * with several voters only this one restarts (M2-00). An I/O error of the local storage or an {@code Error} behind
+     * it concerns the whole process, which then fails stop (ADR 0007).
+     */
+    synchronized void failStopDivision(String reason, Throwable cause) {
+        if (concernsProcess(cause)) {
+            failStop(reason, cause);
+            return;
+        }
+        cancelPublication();
+        var fenced = fence(reason, cause);
+        retiring = !stopped || retiring;
+        stopped = true;
+        installing = true;
+        failStopAction.retire(reason, fenced);
+    }
+
+    private static boolean concernsProcess(Throwable cause) {
+        for (Throwable link = cause; link != null; link = link.getCause()) {
+            if (link instanceof Error) {
+                return true;
+            }
+        }
+        return cause != null && StorageErrors.isIoError(cause);
+    }
+
+    /** The host retires this voter: the close that follows is expected. Its waits end, as in an orderly close. */
+    synchronized void beginRetire() {
+        beginClose();
+    }
+
+    /** Whether the store and the publisher closed without an error. */
+    synchronized boolean closedCompletely() {
+        return closedCompletely;
     }
 
     /**
@@ -1648,7 +1693,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     void failStopLater(String reason, Throwable cause) {
         Thread.ofPlatform().daemon().name("hisardb-fail-stop").start(() -> {
             synchronized (this) {
-                if (!stopped && !orderlyClose) {
+                if (!orderlyClose && (!stopped || retiring && concernsProcess(cause))) {
                     failStop(reason, cause);
                 }
             }
@@ -1718,7 +1763,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                         return;
                     }
                     if (until - System.nanoTime() <= 0) {
-                        failStop("Ratis did not consume the install answer " + answered + " within " + deadline, null);
+                        failStopDivision("Ratis did not consume the install answer " + answered + " within " + deadline, null);
                         return;
                     }
                 }
@@ -1727,8 +1772,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
             // Also when the wait is interrupted: a close by Ratis interrupts the install thread.
             synchronized (this) {
                 if (reloadsStarted <= startedBefore && (closing || failure != null) && !orderlyClose) {
-                    failStop("The node was fenced or closed before Ratis consumed the install answer " + answered,
-                            failure);
+                    failStopDivision("The node was fenced or closed before Ratis consumed the install answer "
+                            + answered, failure);
                 }
             }
         }
@@ -1814,10 +1859,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 return;
             }
         } catch (IOException unavailable) {
-            failStop("The log could not be compared with the installed base", unavailable);
+            failStopDivision("The log could not be compared with the installed base", unavailable);
             throw new java.io.UncheckedIOException(unavailable);
         }
-        failStop(INSTALL_DROPS_LOG_TAIL, null);
+        failStopDivision(INSTALL_DROPS_LOG_TAIL, null);
         throw new IllegalStateException(INSTALL_DROPS_LOG_TAIL);
     }
 
@@ -1873,12 +1918,12 @@ final class RatisPointStateMachine extends BaseStateMachine {
             attempt = install;
             if (base == null || attempt == null || observer != null) {
                 // Ratis has already moved its log to a snapshot that this node did not install.
-                failStop("Snapshot installation is disabled in the retained-log profile", null);
+                failStopDivision("Snapshot installation is disabled in the retained-log profile", null);
                 throw failure;
             }
             if (failure != null) {
                 // Fenced after the base was published and the answer consumed: the reload cannot be trusted.
-                failStop("A reload started on a fenced node", failure);
+                failStopDivision("A reload started on a fenced node", failure);
                 throw failure;
             }
         }
@@ -1952,8 +1997,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
             }
             synchronized (this) {
                 // Ratis has moved its log to the base, so the old instance cannot continue.
-                if (!stopped) {
-                    failStop("Reopening from the installed base failed", failure);
+                if (!stopped || retiring && concernsProcess(failure)) {
+                    failStopDivision("Reopening from the installed base failed", failure);
                 }
                 throw this.failure;
             }
@@ -2108,6 +2153,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
         generation.closeViews();
     }
 
+    private boolean closedCompletely;
+
     private synchronized void closeLocked() throws IOException {
         if (!closed) {
             closed = true;
@@ -2127,6 +2174,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                     checkpoints.close();
                 }
             }
+            closedCompletely = true;
         }
     }
 

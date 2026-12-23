@@ -19,16 +19,10 @@ import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import org.apache.ratis.RaftConfigKeys;
-import org.apache.ratis.conf.Parameters;
 import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.grpc.GrpcConfigKeys;
-import org.apache.ratis.proto.RaftProtos.AppendEntriesRequestProto;
 import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
-import org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto;
 import org.apache.ratis.proto.RaftProtos.ReplicationLevel;
-import org.apache.ratis.proto.RaftProtos.RequestVoteRequestProto;
-import org.apache.ratis.proto.RaftProtos.StartLeaderElectionRequestProto;
-import org.apache.ratis.proto.grpc.RaftServerProtocolServiceGrpc;
 import org.apache.ratis.protocol.ClientId;
 import org.apache.ratis.protocol.RaftClientReply;
 import org.apache.ratis.protocol.RaftClientRequest;
@@ -51,12 +45,6 @@ import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.server.storage.RaftStorage.StartupOption;
-import org.apache.ratis.thirdparty.io.grpc.ForwardingServerCallListener.SimpleForwardingServerCallListener;
-import org.apache.ratis.thirdparty.io.grpc.Metadata;
-import org.apache.ratis.thirdparty.io.grpc.ServerCall;
-import org.apache.ratis.thirdparty.io.grpc.ServerCallHandler;
-import org.apache.ratis.thirdparty.io.grpc.ServerInterceptor;
-import org.apache.ratis.thirdparty.io.grpc.Status;
 import org.apache.ratis.util.SizeInBytes;
 
 /**
@@ -72,6 +60,8 @@ final class RatisPointNode implements AutoCloseable {
     private static final long SUBMISSION_TIMEOUT_MILLIS = 5_000;
     private static final String RESTORE_PREFIX = "restore-";
 
+    private final PeerServer peers;
+    private final PeerServer.Member member;
     private final RaftServer server;
     private final RaftGroupId groupId;
     private final ByteString incarnation;
@@ -85,9 +75,11 @@ final class RatisPointNode implements AutoCloseable {
     private volatile long submissionTimeoutMillis = SUBMISSION_TIMEOUT_MILLIS;
     private boolean closed;
 
-    private RatisPointNode(RaftServer server, RaftGroupId groupId, ByteString incarnation,
+    private RatisPointNode(PeerServer peers, PeerServer.Member member, RaftGroupId groupId, ByteString incarnation,
             RatisPointStateMachine stateMachine, VoterGenesis voterOwner, ScanRegistry scans) {
-        this.server = server;
+        this.peers = peers;
+        this.member = member;
+        this.server = peers.server();
         this.groupId = groupId;
         this.incarnation = incarnation;
         this.stateMachine = stateMachine;
@@ -129,7 +121,7 @@ final class RatisPointNode implements AutoCloseable {
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning,
             CheckpointPublisher.Hook publisherHook) throws IOException {
         return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
-                StartupOption.FORMAT, tuning, publisherHook);
+                StartupOption.FORMAT, tuning, publisherHook, null);
     }
 
     static RatisPointNode recover(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation)
@@ -142,7 +134,7 @@ final class RatisPointNode implements AutoCloseable {
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) throws IOException {
         return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
-                StartupOption.RECOVER, properties -> {}, cut -> {});
+                StartupOption.RECOVER, properties -> {}, cut -> {}, null);
     }
 
     /** Like {@link #recover(Path, RaftPeerId, RaftGroup, ByteString)} with test hooks and Ratis tuning. */
@@ -158,13 +150,36 @@ final class RatisPointNode implements AutoCloseable {
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning)
             throws IOException {
         return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
-                StartupOption.RECOVER, tuning, cut -> {});
+                StartupOption.RECOVER, tuning, cut -> {}, null);
+    }
+
+    /** The server that a voter joins instead of owning one, and what the voter does once it must stop (M2-00). */
+    record Hosting(PeerServer peers, FailStop failStop) {}
+
+    /**
+     * A failure after Ratis was asked to add the division. Its files and threads may be in use, so nothing was closed:
+     * only the end of the process releases them.
+     */
+    static final class NotReleased extends IOException {
+        NotReleased(Throwable cause) {
+            super("The voter failed to start and could not be released", cause);
+        }
+    }
+
+    /** Starts or recovers a voter on a shared server. The arguments are those of {@link #start} and {@link #recover}. */
+    static RatisPointNode launchHosted(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, StartupOption option,
+            Consumer<RaftProperties> tuning, Hosting hosting) throws IOException {
+        return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage, option,
+                tuning, cut -> {}, Objects.requireNonNull(hosting, "hosting"));
     }
 
     private static RatisPointNode launch(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, StartupOption option,
-            Consumer<RaftProperties> tuning, CheckpointPublisher.Hook publisherHook) throws IOException {
+            Consumer<RaftProperties> tuning, CheckpointPublisher.Hook publisherHook, Hosting hosting)
+            throws IOException {
         Objects.requireNonNull(directory, "directory");
         Objects.requireNonNull(tuning, "tuning");
         Objects.requireNonNull(localId, "localId");
@@ -182,6 +197,9 @@ final class RatisPointNode implements AutoCloseable {
                 throw new IllegalArgumentException("Every voter must have a distinct local peer port");
             }
         }
+        if (hosting != null) {
+            hosting.peers().requireRoom(group, loopbackPort(group.getPeer(localId)));
+        }
         boolean recovering = option == StartupOption.RECOVER;
         Path log = directory.resolve("raft");
         var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
@@ -191,7 +209,8 @@ final class RatisPointNode implements AutoCloseable {
         var debtLimits = replayDebtLimits(raftProperties);
         VoterGenesis owner = recovering ? VoterGenesis.open(directory, localId, group, incarnation)
                 : VoterGenesis.create(directory, localId, group, incarnation);
-        RaftServer started = null;
+        PeerServer peers = null;
+        boolean joining = false;
         var nodeReference = new java.util.concurrent.atomic.AtomicReference<RatisPointNode>();
         RocksPointStore store = null;
         CheckpointPublisher publisher = null;
@@ -280,7 +299,7 @@ final class RatisPointNode implements AutoCloseable {
                 throw new IOException(RatisPointStateMachine.profileMismatch(committed.get(), profile));
             }
             machine.useProfile(profile);
-            machine.useFailStop(failStop(raftProperties));
+            machine.useFailStop(hosting == null ? failStop(raftProperties) : hosting.failStop());
             // A prune runs under the publisher monitor: failing stop from another thread adds no lock order edge.
             publisher.onStorageIoError(error -> machine.failStopLater(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED,
                     error));
@@ -321,25 +340,20 @@ final class RatisPointNode implements AutoCloseable {
                     return running != null && running.requestCheckpointQuietly();
                 });
             }
-            var transferService = transfer;
-            var parameters = new Parameters();
-            GrpcConfigKeys.Server.setServicesCustomizer(parameters, (builder, services) -> {
-                var guarded = builder.intercept(
-                        new PeerProtocolOnly(localId, allowPeerMessage, transferService != null));
-                return transferService == null ? guarded : guarded.addService(transferService.definition());
-            });
-            started = RaftServer.newBuilder()
-                    .setServerId(localId)
-                    .setGroup(group)
-                    .setStateMachineRegistry(id -> group.getGroupId().equals(id) ? machine : null)
-                    .setOption(option)
-                    .setProperties(raftProperties)
-                    .setParameters(parameters)
-                    .build();
-            started.start();
+            var member = new PeerServer.Member(group.getGroupId(), machine, transfer, allowPeerMessage,
+                    hosting == null);
+            if (hosting == null) {
+                peers = PeerServer.forOne(localId, raftProperties, member, group, option);
+            } else {
+                joining = true;
+                hosting.peers().add(member, group, option, log);
+                peers = hosting.peers();
+            }
+            var started = peers.server();
             started.getDivision(group.getGroupId());
             scans.startSweeper();
-            var node = new RatisPointNode(started, group.getGroupId(), incarnation, machine, owner, scans);
+            var node = new RatisPointNode(peers, member, group.getGroupId(), incarnation, machine, owner,
+                    scans);
             node.storage = storage;
             node.voterRoot = directory;
             nodeReference.set(node);
@@ -403,9 +417,14 @@ final class RatisPointNode implements AutoCloseable {
             machine.startedRunning();
             return node;
         } catch (IOException | RuntimeException | Error failure) {
+            if (joining) {
+                // Ratis closes neither a division that it could not start nor names it any more, and another process of
+                // the voter must not open the directory meanwhile.
+                throw new NotReleased(failure);
+            }
             closeAfterFailure(storage, failure);
             closeAfterFailure(scans, failure);
-            closeAfterFailure(started, failure);
+            closeAfterFailure(peers, failure);
             closeAfterFailure(checkpoints, failure);
             closeAfterFailure(checkpoints == null ? publisher : null, failure);
             closeAfterFailure(store, failure);
@@ -610,7 +629,7 @@ final class RatisPointNode implements AutoCloseable {
         }
         long until = nextRoundUntil;
         nextRoundUntil = 0;
-        Thread.ofPlatform().daemon().name("hisardb-value-compaction").start(() -> {
+        compactionThread = Thread.ofPlatform().daemon().name("hisardb-value-compaction").start(() -> {
             var outcome = ValueCompactor.Outcome.BUSY;
             try {
                 outcome = stateMachine.compactDeletedValues(space::roomAboveReserve);
@@ -673,6 +692,11 @@ final class RatisPointNode implements AutoCloseable {
     /** Test hook: observe the follower installation callbacks. */
     void observeInstall(RatisPointStateMachine.InstallObserver observer) {
         stateMachine.observeInstall(observer);
+    }
+
+    /** Test hook. */
+    RaftServer.Division division() throws IOException {
+        return server.getDivision(groupId);
     }
 
     /** Test hook. */
@@ -1442,12 +1466,100 @@ final class RatisPointNode implements AutoCloseable {
         stateMachine.beginOrderlyClose();
         // Views end before Ratis closes the state machine, which then waits for any open iterator outside its monitor.
         scans.close();
+        if (peers.hosting()) {
+            leaveServer();
+            return;
+        }
         // The watch ends after Ratis has stopped leading: until then, a close that hangs would hold the group as well.
         try (voterOwner; java.io.Closeable reports = this::awaitReporter; stateMachine; var watch = progressWatch;
-                server) {
+                peers) {
             // Drain Ratis callbacks and close the point store before releasing directory ownership.
         }
     }
+
+    /** How long an orderly close on a shared server waits for the last threads of a division that Ratis has closed. */
+    private static final Duration LAST_THREADS = Duration.ofSeconds(10);
+
+    /** The orderly close of a voter whose server goes on. The directory stays owned unless nothing can write it. */
+    private void leaveServer() throws IOException {
+        try {
+            try (stateMachine; var watch = progressWatch) {
+                peers.remove(member);
+            }
+            requireEnded(System.nanoTime() + LAST_THREADS.toNanos());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while the voter left its server", interrupted);
+        } catch (java.util.concurrent.TimeoutException running) {
+            throw new IOException("The voter left its server, but its directory is still in use", running);
+        }
+        voterOwner.close();
+    }
+
+    /**
+     * Ends this instance of a voter that failed stop, on a server that goes on (ADR 0003 decision 6, M2-00). When it
+     * returns, nothing of the instance can write to the voter's directory, and the directory is free for a new
+     * instance. Otherwise it throws, or it does not return: Ratis waits for the state machine updater without a limit.
+     * The caller then ends the process, which is what makes a second instance safe.
+     */
+    void retire(long until) throws IOException, InterruptedException, java.util.concurrent.TimeoutException {
+        synchronized (this) {
+            if (closed) {
+                throw new StorageErrors.Inactive("The voter is already closed");
+            }
+            closed = true;
+        }
+        // No new message, and no answer of this instance reaches a peer from here.
+        member.gate().shut();
+        progressWatch.close();
+        storage.close();
+        reporting = false;
+        java.util.concurrent.locks.LockSupport.unpark(reporter);
+        if (transferService != null) {
+            transferService.retire();
+        }
+        stateMachine.beginRetire();
+        if (handover != null) {
+            handover.close();
+        }
+        syncProbe.close();
+        scans.close();
+        peers.remove(member);
+        // Ratis closed it already, unless its updater had ended before.
+        stateMachine.close();
+        requireEnded(until);
+        voterOwner.close();
+    }
+
+    /** Whether nothing of this instance is left that could write to the voter's directory. */
+    private void requireEnded(long until) throws IOException, InterruptedException,
+            java.util.concurrent.TimeoutException {
+        peers.awaitEnded(member, until);
+        var install = stateMachine.install();
+        if (install.isPresent() && !install.get().awaitEnded(until)) {
+            throw new java.util.concurrent.TimeoutException("An install attempt still runs");
+        }
+        // The threads that write, or cause writes, in the voter's directory. Each one has been told to end.
+        requireEnded(reporter, until);
+        if (handover != null) {
+            requireEnded(handover.thread(), until);
+        }
+        requireEnded(syncProbe.lastThread().orElse(null), until);
+        // Only the report thread starts one, and it has ended.
+        requireEnded(compactionThread, until);
+        if (!stateMachine.closedCompletely()) {
+            throw new IOException("The point store or the publisher of the voter did not close");
+        }
+    }
+
+    private static void requireEnded(Thread thread, long until) throws InterruptedException,
+            java.util.concurrent.TimeoutException {
+        if (thread != null && !thread.join(Duration.ofNanos(Math.max(1, until - System.nanoTime())))) {
+            throw new java.util.concurrent.TimeoutException("A thread of the voter still runs: " + thread.getName());
+        }
+    }
+
+    private volatile Thread compactionThread;
 
     /**
      * Waits, for a bounded time, until the report thread ends. It may still be removing the stage of a capture, which a
@@ -1676,7 +1788,7 @@ final class RatisPointNode implements AutoCloseable {
         return limit;
     }
 
-    private static FailStop failStop(RaftProperties properties) {
+    static FailStop failStop(RaftProperties properties) {
         String value = properties.get(FAIL_STOP_KEY, "exit");
         return switch (value) {
             case "exit" -> FailStop.EXIT;
@@ -1833,105 +1945,5 @@ final class RatisPointNode implements AutoCloseable {
      */
     interface PeerMessageFilter extends BiPredicate<RaftPeerId, RaftPeerId> {
         boolean allowAppend(RaftPeerId sender, RaftPeerId receiver);
-    }
-
-    private static final class PeerProtocolOnly implements ServerInterceptor {
-        private static final Set<String> METHODS = Set.of(
-                RaftServerProtocolServiceGrpc.getRequestVoteMethod().getFullMethodName(),
-                RaftServerProtocolServiceGrpc.getStartLeaderElectionMethod().getFullMethodName(),
-                RaftServerProtocolServiceGrpc.getAppendEntriesMethod().getFullMethodName());
-
-        private final RaftPeerId localId;
-        private final BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage;
-
-        private final Set<String> methods;
-
-        private PeerProtocolOnly(RaftPeerId localId, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage,
-                boolean checkpointTransfer) {
-            this.localId = localId;
-            this.allowPeerMessage = allowPeerMessage;
-            var all = new java.util.HashSet<>(METHODS);
-            // Also without install: the profile runs Ratis in notification mode, where a chunk request is answered with
-            // a configuration mismatch, and a notification to a voter without install fails stop (ADR 0003 decision 8)
-            // instead of stalling it unseen.
-            all.add(RaftServerProtocolServiceGrpc.getInstallSnapshotMethod().getFullMethodName());
-            if (checkpointTransfer) {
-                all.add(CheckpointTransferService.FETCH);
-                all.add(CheckpointTransferService.STATUS);
-            }
-            this.methods = Set.copyOf(all);
-        }
-
-        @Override
-        public <Req, Resp> ServerCall.Listener<Req> interceptCall(ServerCall<Req, Resp> call,
-                Metadata headers, ServerCallHandler<Req, Resp> next) {
-            if (!methods.contains(call.getMethodDescriptor().getFullMethodName())) {
-                call.close(Status.UNIMPLEMENTED.withDescription("Only voting and log replication are enabled"),
-                        new Metadata());
-                return new ServerCall.Listener<>() {};
-            }
-            return new SimpleForwardingServerCallListener<Req>(next.startCall(call, headers)) {
-                private boolean rejected;
-
-                @Override
-                public void onMessage(Req message) {
-                    if (rejected) {
-                        return;
-                    }
-                    String sender = senderOf(message);
-                    if (sender.isEmpty()) {
-                        reject(Status.INVALID_ARGUMENT.withDescription("Missing Raft sender"));
-                    } else if (!allowed(message, RaftPeerId.valueOf(sender))) {
-                        reject(Status.UNAVAILABLE.withDescription("Raft peer path is unavailable"));
-                    } else {
-                        super.onMessage(message);
-                    }
-                }
-
-                @Override
-                public void onHalfClose() {
-                    if (!rejected) {
-                        super.onHalfClose();
-                    }
-                }
-
-                private void reject(Status status) {
-                    rejected = true;
-                    call.close(status, new Metadata());
-                }
-            };
-        }
-
-        private boolean allowed(Object message, RaftPeerId sender) {
-            if (message instanceof AppendEntriesRequestProto && allowPeerMessage instanceof PeerMessageFilter filter) {
-                return filter.allowAppend(sender, localId);
-            }
-            return allowPeerMessage.test(sender, localId);
-        }
-
-        private static String senderOf(Object message) {
-            if (message instanceof byte[] raw) {
-                try {
-                    // A status request holds its sender in the same field.
-                    return io.github.hisardb.v1.CheckpointFetchRequest.parseFrom(raw).getRequesterId();
-                } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
-                    return "";
-                }
-            }
-            var request = requestHeader(message);
-            return request == null ? "" : request.getRequestorId().toStringUtf8();
-        }
-
-        private static RaftRpcRequestProto requestHeader(Object message) {
-            // The listener sees each message, including appends on a previously opened stream.
-            return switch (message) {
-                case RequestVoteRequestProto vote -> vote.getServerRequest();
-                case StartLeaderElectionRequestProto election -> election.getServerRequest();
-                case AppendEntriesRequestProto append -> append.getServerRequest();
-                case org.apache.ratis.proto.RaftProtos.InstallSnapshotRequestProto install ->
-                        install.getServerRequest();
-                case null, default -> null;
-            };
-        }
     }
 }

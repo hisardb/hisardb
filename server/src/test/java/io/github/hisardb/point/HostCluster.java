@@ -1,0 +1,260 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.fail;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiPredicate;
+import java.util.function.Consumer;
+import java.util.function.LongConsumer;
+import org.apache.ratis.conf.RaftProperties;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeer;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.util.SizeInBytes;
+
+/** Three hosts with one voter of each group. A host may live in another process: its slot is then null. */
+final class HostCluster implements AutoCloseable {
+    static final int HOSTS = 3;
+
+    final Path directory;
+    final ByteString incarnation = PointFaultCluster.newIncarnation();
+    final List<RaftPeer> peers = PointFaultCluster.newPeers();
+    final List<RaftGroup> groups;
+    final RatisPointHost[] hosts = new RatisPointHost[HOSTS];
+    /** Fail stops that would have ended a host's process. */
+    final List<String> processStops = new CopyOnWriteArrayList<>();
+    private final Set<String> cut = ConcurrentHashMap.newKeySet();
+    private final Map<Integer, LongConsumer> logHooks = new ConcurrentHashMap<>();
+    private final Consumer<RaftProperties> tuning;
+
+    HostCluster(Path directory, int groupCount, Consumer<RaftProperties> tuning) throws IOException {
+        this.directory = directory;
+        this.tuning = tuning;
+        var made = new ArrayList<RaftGroup>();
+        for (int g = 0; g < groupCount; g++) {
+            made.add(RaftGroup.valueOf(RaftGroupId.randomId(), peers));
+        }
+        this.groups = List.copyOf(made);
+    }
+
+    /** Small segments and a purge at every base, so that a voter that lags soon needs an install. */
+    static void installing(RaftProperties properties) {
+        properties.setLong(RatisPointNode.STORAGE_CHECKPOINT_SPACING_KEY, 100);
+        properties.setLong(RatisPointNode.STORAGE_SAMPLE_KEY, 100);
+        RaftServerConfigKeys.Log.setSegmentSizeMax(properties, SizeInBytes.valueOf("16KB"));
+        RaftServerConfigKeys.Log.setWriteBufferSize(properties, SizeInBytes.valueOf("8KB"));
+        RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, SizeInBytes.valueOf("4KB"));
+        RaftServerConfigKeys.Log.setPreallocatedSize(properties, SizeInBytes.valueOf("4KB"));
+        RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
+    }
+
+    /** Runs on the log worker of every voter of {@code group} in this process. Set it before the voters start. */
+    void onLogFlush(int group, LongConsumer hook) {
+        logHooks.put(group, hook);
+    }
+
+    void startAll() throws Exception {
+        for (int h = 0; h < HOSTS; h++) {
+            start(h);
+        }
+        for (int g = 0; g < groups.size(); g++) {
+            awaitLeader(g, -1);
+        }
+    }
+
+    void start(int host) throws IOException {
+        Files.createDirectories(hostRoot(host));
+        hosts[host] = open(host);
+        for (int g = 0; g < groups.size(); g++) {
+            hosts[host].start(voter(host, g));
+        }
+    }
+
+    void recover(int host) throws IOException {
+        hosts[host] = open(host);
+        for (int g = 0; g < groups.size(); g++) {
+            hosts[host].recover(voter(host, g));
+        }
+    }
+
+    private RatisPointHost open(int host) throws IOException {
+        String address = peers.get(host).getAddress();
+        return RatisPointHost.open(hostRoot(host), id(host), Integer.parseInt(address.substring(address.indexOf(':') + 1)),
+                tuning, (reason, cause) -> {
+                    var text = new java.io.StringWriter();
+                    if (cause != null) {
+                        cause.printStackTrace(new java.io.PrintWriter(text));
+                    }
+                    processStops.add(host + ": " + reason + " " + text);
+                });
+    }
+
+    RatisPointHost.Voter voter(int host, int group) {
+        BiPredicate<RaftPeerId, RaftPeerId> connected = (sender, receiver) ->
+                !cut.contains(group + sender.toString()) && !cut.contains(group + receiver.toString());
+        return new RatisPointHost.Voter(voterRoot(host, group), groups.get(group), incarnation,
+                index -> logHooks.getOrDefault(group, i -> {}).accept(index), (term, index, command) -> {}, connected);
+    }
+
+    /** Cuts one host's voter of one group off from the group. The other groups keep their paths. */
+    void isolate(int host, int group) {
+        cut.add(group + id(host).toString());
+    }
+
+    void heal(int host, int group) {
+        cut.remove(group + id(host).toString());
+    }
+
+    RaftPeerId id(int host) {
+        return peers.get(host).getId();
+    }
+
+    RaftGroupId groupId(int group) {
+        return groups.get(group).getGroupId();
+    }
+
+    Path hostRoot(int host) {
+        return directory.resolve("host-" + host);
+    }
+
+    Path voterRoot(int host, int group) {
+        return hostRoot(host).resolve("group-" + group);
+    }
+
+    RatisPointNode node(int host, int group) {
+        return hosts[host].node(groupId(group)).orElse(null);
+    }
+
+    RatisPointHost.Status status(int host, int group) {
+        return hosts[host].status(groupId(group));
+    }
+
+    /** Bootstraps the group if needed and returns the host whose voter leads and serves. */
+    int awaitLeader(int group, int excluded) throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (System.nanoTime() < until) {
+            for (int h = 0; h < HOSTS; h++) {
+                var node = h == excluded || hosts[h] == null ? null : node(h, group);
+                if (node == null) {
+                    continue;
+                }
+                try {
+                    node.submit(new PointCommand.Bootstrap(incarnation, PointFaultCluster.NOW, node.clusterProfile()))
+                            .get(1, TimeUnit.SECONDS);
+                    return h;
+                } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException notLeading) {
+                    // The next voter may lead.
+                }
+            }
+            Thread.sleep(20);
+        }
+        return fail("No leader of group " + group + "; process stops: " + processStops);
+    }
+
+    /** One write, sent to the voters in turn until one acknowledges it. Repeating it is safe: its mutation ID is one. */
+    void put(int group, String key, String value, int suffix) throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        Throwable last = null;
+        while (System.nanoTime() < until) {
+            for (int h = 0; h < HOSTS; h++) {
+                var node = hosts[h] == null ? null : node(h, group);
+                if (node == null) {
+                    continue;
+                }
+                try {
+                    assertEquals(PointResult.Ack.OK, node.submit(new PointCommand.Put(ByteString.copyFromUtf8(key),
+                            ByteString.copyFromUtf8(value), incarnation, PointFaultCluster.uuidV7(PointFaultCluster.NOW,
+                                    suffix), PointFaultCluster.NOW)).get(6, TimeUnit.SECONDS));
+                    return;
+                } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failed) {
+                    last = failed;
+                }
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("No voter of group " + group + " acknowledged " + key + "; process stops: "
+                + processStops, last);
+    }
+
+    void fill(int group, int first, int count, int bytes, Map<String, String> written) throws Exception {
+        for (int i = first; i < first + count; i++) {
+            String key = "key-" + i % 7;
+            String value = i + "-" + "v".repeat(bytes);
+            put(group, key, value, i);
+            written.put(key, value);
+        }
+    }
+
+    /** Reads every key through the leader and compares it with what was acknowledged last. */
+    void requireAll(int group, Map<String, String> written) throws Exception {
+        int leader = awaitLeader(group, -1);
+        var read = new TreeMap<String, String>();
+        for (var key : written.keySet()) {
+            var result = node(leader, group).submit(new PointCommand.Get(ByteString.copyFromUtf8(key)))
+                    .get(20, TimeUnit.SECONDS);
+            read.put(key, result instanceof PointResult.Found found ? found.value().toStringUtf8() : "missing");
+        }
+        assertEquals(new TreeMap<>(written), read);
+    }
+
+    @FunctionalInterface
+    interface Condition {
+        boolean holds() throws Exception;
+    }
+
+    void await(Condition condition, String what) throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (!condition.holds()) {
+            if (System.nanoTime() > until) {
+                fail("Timed out waiting until " + what + "; process stops: " + processStops + states());
+            }
+            Thread.sleep(10);
+        }
+    }
+
+    private String states() throws IOException {
+        var text = new StringBuilder();
+        for (int h = 0; h < HOSTS; h++) {
+            for (int g = 0; hosts[h] != null && g < groups.size(); g++) {
+                var node = node(h, g);
+                text.append(System.lineSeparator()).append("host ").append(h).append(" group ").append(g).append(' ')
+                        .append(status(h, g)).append(' ').append(node == null ? "no instance"
+                                : node.raftStateSummary() + " base " + node.publishedBase() + " reloads "
+                                        + node.reloadsStarted() + " install " + node.installFailure() + " "
+                                        + node.health());
+            }
+        }
+        return text.toString();
+    }
+
+    @Override
+    public void close() throws IOException {
+        IOException failure = null;
+        for (var host : hosts) {
+            try {
+                if (host != null) {
+                    host.close();
+                }
+            } catch (IOException failed) {
+                failure = failed;
+            }
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
+}

@@ -254,7 +254,7 @@ final class FollowerInstall implements AutoCloseable {
                 if (machine.isInstalling()) {
                     // The adoption was neither published and answered nor aborted, for instance because the cleanup
                     // of a failed record write failed too. Neither retrying nor a failed answer is safe from here.
-                    machine.failStop("An install attempt failed with an unfinished adoption", failure);
+                    machine.failStopDivision("An install attempt failed with an unfinished adoption", failure);
                     return;
                 }
                 // Nothing is published. While the attempt runs, Ratis 3.2.1 hands no notification to the state
@@ -410,12 +410,12 @@ final class FollowerInstall implements AutoCloseable {
                 machine.keepInstallRecordUntilBeyond(offered.getIndex(), voterRoot);
                 throw failure;
             }
-            machine.failStop("The publication of the installed base is uncertain", failure);
+            machine.failStopDivision("The publication of the installed base is uncertain", failure);
             throw new Fatal("The publication of the installed base is uncertain", failure);
         }
         var base = TermIndex.valueOf(published.term(), published.index());
         if (!base.equals(offered)) {
-            machine.failStop("The published base differs from the verified offer", null);
+            machine.failStopDivision("The published base differs from the verified offer", null);
             throw new Fatal("The published base " + base + " differs from the offer " + offered, null);
         }
         machine.adopted(base);
@@ -424,7 +424,7 @@ final class FollowerInstall implements AutoCloseable {
             // Entries that never committed follow the base in the log. Ratis offers no safe way to cut them from here:
             // a truncation that meets an append still in its queue would fail that append and every later one. The
             // restart drops them (RatisLogRecovery.verify), and it needs no other voter for that.
-            machine.failStop(RatisPointStateMachine.INSTALL_DROPS_LOG_TAIL, null);
+            machine.failStopDivision(RatisPointStateMachine.INSTALL_DROPS_LOG_TAIL, null);
             throw new Fatal("The log holds uncommitted entries that contradict the installed base " + base, null);
         }
         return base;
@@ -473,5 +473,18 @@ final class FollowerInstall implements AutoCloseable {
     public void close() {
         closed = true;
         executor.shutdownNow();
+    }
+
+    /**
+     * Waits until the attempt and its reminder have ended after {@link #close()}. The reminder hands the division a
+     * message as a peer does, but not through the peer endpoint. Returns false at {@code until}.
+     */
+    boolean awaitEnded(long until) throws InterruptedException {
+        if (!executor.awaitTermination(Math.max(0, until - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+            return false;
+        }
+        // Only the attempt's thread starts one, and it has ended.
+        var last = reminder;
+        return last == null || last.join(Duration.ofNanos(Math.max(1, until - System.nanoTime())));
     }
 }

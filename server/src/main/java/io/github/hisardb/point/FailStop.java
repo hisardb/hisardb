@@ -15,6 +15,16 @@ interface FailStop {
     void stop(String reason, Throwable cause);
 
     /**
+     * What to do when only this voter's own state is in doubt, not the storage or the process: an install became
+     * ambiguous (ADR 0003 decision 6). A process that holds one voter stops. A {@link RatisPointHost} retires the
+     * voter's division and recovers it in a fresh instance. It is called with the voter's monitor held and must not
+     * block.
+     */
+    default void retire(String reason, Throwable cause) {
+        stop(reason, cause);
+    }
+
+    /**
      * Ends the process at once, like the SIGKILL the crash tests use: no shutdown hook runs, so nothing closes the
      * division or the store in a state that the restart could not validate. No C exit handler runs either, because
      * RocksDB's would wait for a running compaction. The orchestrator restarts the process.

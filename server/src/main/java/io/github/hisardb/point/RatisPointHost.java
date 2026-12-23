@@ -1,0 +1,440 @@
+package io.github.hisardb.point;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiPredicate;
+import java.util.function.Consumer;
+import java.util.function.LongConsumer;
+import org.apache.ratis.conf.RaftProperties;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.storage.RaftStorage.StartupOption;
+
+/**
+ * Several voters in one process, one for each Raft group, behind one peer endpoint (M2-00). Each voter keeps its own
+ * directory, store and log.
+ *
+ * <p>When an install leaves one voter's state in doubt, only that voter restarts (ADR 0003 decision 6): the host ends
+ * the instance, proves that nothing of it is left that could write, and recovers a fresh one through the same checks
+ * as a restarted process. The other voters serve meanwhile. If the old instance does not end within a deadline, the
+ * process stops, as it does for every other reason to fail stop.
+ */
+final class RatisPointHost implements AutoCloseable {
+    /**
+     * How long a voter's old instance may take to end, in milliseconds (default 30 seconds). After it the process fails
+     * stop.
+     */
+    static final String RETIRE_DEADLINE_KEY = "hisardb.point.retire.deadline-ms";
+
+    static final Duration DEFAULT_RETIRE_DEADLINE = Duration.ofSeconds(30);
+
+    /**
+     * An instance that served this long before it stopped, in milliseconds, is not part of a series: the next recovery
+     * starts at once (default five minutes). Within a series the pause doubles from one second to five minutes. Internal,
+     * for tests.
+     */
+    static final String SETTLED_KEY = "hisardb.point.retire.settled-ms";
+
+    private static final System.Logger LOG = System.getLogger(RatisPointHost.class.getName());
+
+    /** What a voter of this process does. */
+    enum State {
+        STARTING, SERVING,
+        /** The old instance ends. */
+        RETIRING,
+        /** No instance exists; the next one starts, now or after a pause. */
+        RECOVERING,
+        CLOSED
+    }
+
+    /** Test seam: the steps of a retirement at which a test may stop the process. */
+    enum Step {
+        /** The voter is fenced and nothing of it has ended yet. */
+        FENCED,
+        /** The old instance has ended and released its directory. */
+        RELEASED,
+        /** The fresh instance serves. */
+        RECOVERED
+    }
+
+    @FunctionalInterface
+    interface Hook {
+        void at(RaftGroupId group, Step step) throws IOException, InterruptedException;
+    }
+
+    /** A voter's directory, group and test hooks, which stay the same for every instance. */
+    record Voter(Path directory, RaftGroup group, ByteString incarnation, LongConsumer beforeLogFlush,
+            RocksPointStore.BeforeWrite beforeWrite, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) {
+        Voter {
+            Objects.requireNonNull(directory, "directory");
+            Objects.requireNonNull(group, "group");
+            Objects.requireNonNull(incarnation, "incarnation");
+            Objects.requireNonNull(beforeLogFlush, "beforeLogFlush");
+            Objects.requireNonNull(beforeWrite, "beforeWrite");
+            Objects.requireNonNull(allowPeerMessage, "allowPeerMessage");
+        }
+
+        Voter(Path directory, RaftGroup group, ByteString incarnation) {
+            this(directory, group, incarnation, index -> {}, (term, index, command) -> {}, (sender, receiver) -> true);
+        }
+    }
+
+    /** What an operator needs to know about one voter. {@code failure} is why it does not serve, or did not lately. */
+    record Status(State state, long retirements, long failedRecoveries, Throwable failure) {}
+
+    private final RaftPeerId localId;
+    private final Consumer<RaftProperties> tuning;
+    private final FailStop processStop;
+    private final Duration retireDeadline;
+    private final long settledMillis;
+    private final PeerServer peers;
+    private final ConcurrentMap<RaftGroupId, Slot> slots = new ConcurrentHashMap<>();
+    private volatile Hook hook = (group, step) -> {};
+    private volatile boolean closed;
+
+    private RatisPointHost(RaftPeerId localId, Consumer<RaftProperties> tuning, FailStop processStop,
+            Duration retireDeadline, long settledMillis, PeerServer peers) {
+        this.localId = localId;
+        this.tuning = tuning;
+        this.processStop = processStop;
+        this.retireDeadline = retireDeadline;
+        this.settledMillis = settledMillis;
+        this.peers = peers;
+    }
+
+    /**
+     * Opens the peer endpoint on a loopback port, without a voter. {@code directory} exists and holds nothing of the
+     * host; the voters' directories may lie in it.
+     */
+    static RatisPointHost open(Path directory, RaftPeerId localId, int port, Consumer<RaftProperties> tuning)
+            throws IOException {
+        return open(directory, localId, port, tuning, null);
+    }
+
+    /** {@code processStop} replaces the action that ends the process, for tests with several hosts in one JVM. */
+    static RatisPointHost open(Path directory, RaftPeerId localId, int port, Consumer<RaftProperties> tuning,
+            FailStop processStop) throws IOException {
+        Path nothing = directory.resolve("no-raft-storage");
+        var properties = RatisPointNode.properties(nothing, port, tuning);
+        long deadline = properties.getLong(RETIRE_DEADLINE_KEY, DEFAULT_RETIRE_DEADLINE.toMillis());
+        if (deadline <= 0 || deadline > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException("The retirement deadline must be between 1 ms and one day");
+        }
+        var peers = PeerServer.empty(localId, properties, nothing,
+                properties.getBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true));
+        return new RatisPointHost(localId, tuning,
+                processStop == null ? RatisPointNode.failStop(properties) : processStop, Duration.ofMillis(deadline),
+                properties.getLong(SETTLED_KEY, CheckpointBackoff.MAX.toMillis()), peers);
+    }
+
+    /** Creates a new voter. */
+    RatisPointNode start(Voter voter) throws IOException {
+        return add(voter, StartupOption.FORMAT);
+    }
+
+    /** Recovers a voter from its directory, as a process start does. */
+    RatisPointNode recover(Voter voter) throws IOException {
+        return add(voter, StartupOption.RECOVER);
+    }
+
+    private RatisPointNode add(Voter voter, StartupOption option) throws IOException {
+        var slot = new Slot(voter);
+        synchronized (this) {
+            if (closed) {
+                throw new StorageErrors.Inactive("The host is closed");
+            }
+            if (slots.putIfAbsent(slot.groupId(), slot) != null) {
+                throw new IllegalStateException("The group " + slot.groupId() + " already has a voter here");
+            }
+        }
+        try {
+            return slot.launch(option);
+        } catch (IOException | RuntimeException | Error failure) {
+            if (failure instanceof RatisPointNode.NotReleased) {
+                processStop.stop("A voter failed to start and could not be released", failure);
+            } else {
+                slots.remove(slot.groupId(), slot);
+            }
+            throw failure;
+        }
+    }
+
+    /** The instance of a group that serves now, or empty while the group has none. */
+    Optional<RatisPointNode> node(RaftGroupId group) {
+        var slot = slots.get(group);
+        return slot == null ? Optional.empty() : Optional.ofNullable(slot.node());
+    }
+
+    Status status(RaftGroupId group) {
+        return Objects.requireNonNull(slots.get(group), "no voter of this group").status();
+    }
+
+    /** Test hook. */
+    void onStep(Hook hook) {
+        this.hook = Objects.requireNonNull(hook, "hook");
+    }
+
+    /** Closes every voter in order, then the peer endpoint. A recovery under way ends first. */
+    @Override
+    public void close() throws IOException {
+        List<Slot> ending;
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            ending = new ArrayList<>(slots.values());
+        }
+        IOException failure = null;
+        for (var slot : ending) {
+            try {
+                slot.close();
+            } catch (IOException | RuntimeException failed) {
+                if (failure == null) {
+                    failure = new IOException("A voter did not close", failed);
+                } else {
+                    failure.addSuppressed(failed);
+                }
+            }
+        }
+        try (peers) {
+            if (failure != null) {
+                throw failure;
+            }
+        }
+    }
+
+    /** One voter of this process and the instance it has now. Its monitor is never held across a wait for Ratis. */
+    private final class Slot {
+        private final Voter voter;
+        private final CheckpointBackoff pause = new CheckpointBackoff(CheckpointBackoff.INITIAL, CheckpointBackoff.MAX,
+                System::nanoTime);
+        private State state = State.STARTING;
+        private RatisPointNode node;
+        private Instance current;
+        private long servingSince;
+        private long retirements;
+        private long failedRecoveries;
+        private Throwable failure;
+        private Thread supervisor;
+
+        Slot(Voter voter) {
+            this.voter = Objects.requireNonNull(voter, "voter");
+        }
+
+        RaftGroupId groupId() {
+            return voter.group().getGroupId();
+        }
+
+        synchronized RatisPointNode node() {
+            return node;
+        }
+
+        synchronized Status status() {
+            return new Status(state, retirements, failedRecoveries, failure);
+        }
+
+        /** Starts an instance on the calling thread and makes it the current one. */
+        RatisPointNode launch(StartupOption option) throws IOException {
+            var instance = new Instance(this);
+            synchronized (this) {
+                current = instance;
+            }
+            RatisPointNode started = null;
+            try {
+                started = RatisPointNode.launchHosted(voter.directory(), localId, voter.group(), voter.incarnation(),
+                        voter.beforeLogFlush(), voter.beforeWrite(), voter.allowPeerMessage(), option, tuning,
+                        new RatisPointNode.Hosting(peers, instance));
+                return started;
+            } finally {
+                synchronized (this) {
+                    node = started;
+                    instance.node = started;
+                    instance.launched = true;
+                    if (started != null) {
+                        state = State.SERVING;
+                        servingSince = System.nanoTime();
+                    } else if (state == State.STARTING) {
+                        // Never served. A failed recovery stays with its supervisor.
+                        state = State.CLOSED;
+                    }
+                    notifyAll();
+                }
+            }
+        }
+
+        /** Runs on a thread of its own from the fence of an instance until a fresh one serves. */
+        private void supervise(Instance instance, String reason, Throwable cause) {
+            try {
+                var ending = awaitLaunched(instance);
+                if (ending == null) {
+                    // The instance never started, and whoever started it knows.
+                    return;
+                }
+                synchronized (this) {
+                    if (state != State.SERVING) {
+                        // The host closes the voter.
+                        return;
+                    }
+                    state = State.RETIRING;
+                    node = null;
+                    retirements++;
+                    failure = cause;
+                    supervisor = Thread.currentThread();
+                    if (System.nanoTime() - servingSince >= TimeUnit.MILLISECONDS.toNanos(settledMillis)) {
+                        pause.succeeded();
+                    }
+                }
+                LOG.log(System.Logger.Level.WARNING, "Restarting the voter of " + groupId() + ": " + reason, cause);
+                hook.at(groupId(), Step.FENCED);
+                retire(ending);
+                hook.at(groupId(), Step.RELEASED);
+                recover();
+            } catch (TimeoutException late) {
+                processStop.stop("The voter of " + groupId() + " did not end within " + retireDeadline, late);
+            } catch (Throwable failed) {
+                // Without a clean end there is no safe second instance.
+                processStop.stop("The voter of " + groupId() + " could not be restarted", failed);
+            } finally {
+                synchronized (this) {
+                    if (supervisor == Thread.currentThread()) {
+                        supervisor = null;
+                    }
+                    notifyAll();
+                }
+            }
+        }
+
+        private synchronized RatisPointNode awaitLaunched(Instance instance) throws InterruptedException {
+            while (!instance.launched) {
+                wait();
+            }
+            return instance.node;
+        }
+
+        /** Ends the old instance. A thread of its own does the work, because it can wait for good. */
+        private void retire(RatisPointNode ending) throws Throwable {
+            long until = System.nanoTime() + retireDeadline.toNanos();
+            var failed = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            var worker = Thread.ofPlatform().daemon().name("hisardb-retire-" + groupId()).start(() -> {
+                try {
+                    ending.retire(until);
+                } catch (Throwable failure) {
+                    failed.set(failure);
+                }
+            });
+            if (!worker.join(retireDeadline)) {
+                var stuck = new TimeoutException("The retirement still waits");
+                stuck.setStackTrace(worker.getStackTrace());
+                throw stuck;
+            }
+            if (failed.get() != null) {
+                throw failed.get();
+            }
+        }
+
+        /** Tries until an instance serves or the host closes. Other voters serve meanwhile. */
+        private void recover() throws IOException, InterruptedException {
+            while (true) {
+                synchronized (this) {
+                    state = State.RECOVERING;
+                    notifyAll();
+                    while (!closed && !pause.ready()) {
+                        TimeUnit.MILLISECONDS.timedWait(this, 50);
+                    }
+                    if (closed) {
+                        state = State.CLOSED;
+                        return;
+                    }
+                    pause.failed();
+                }
+                try {
+                    launch(StartupOption.RECOVER);
+                } catch (IOException | RuntimeException failed) {
+                    if (failed instanceof RatisPointNode.NotReleased || StorageErrors.isIoError(failed)) {
+                        // ADR 0007: an I/O error of the local storage concerns the whole process.
+                        throw failed;
+                    }
+                    synchronized (this) {
+                        failedRecoveries++;
+                        failure = failed;
+                    }
+                    LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " could not be recovered and is"
+                            + " tried again", failed);
+                    continue;
+                }
+                LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " serves again");
+                hook.at(groupId(), Step.RECOVERED);
+                return;
+            }
+        }
+
+        void close() throws IOException {
+            RatisPointNode ending;
+            synchronized (this) {
+                notifyAll();
+                boolean interrupted = false;
+                while (supervisor != null || state == State.STARTING) {
+                    try {
+                        wait();
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                state = State.CLOSED;
+                ending = node;
+                node = null;
+            }
+            if (ending != null) {
+                ending.close();
+            }
+        }
+    }
+
+    /** What one instance does once it must stop. An instance asks at most once for its own restart. */
+    private final class Instance implements FailStop {
+        private final Slot slot;
+        private final AtomicBoolean retiring = new AtomicBoolean();
+        /** Guarded by the slot. */
+        private boolean launched;
+        private RatisPointNode node;
+
+        Instance(Slot slot) {
+            this.slot = slot;
+        }
+
+        @Override
+        public void stop(String reason, Throwable cause) {
+            processStop.stop(reason, cause);
+        }
+
+        @Override
+        public void retire(String reason, Throwable cause) {
+            if (!retiring.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                // The caller holds the voter's monitor, which the retirement needs.
+                Thread.ofPlatform().daemon().name("hisardb-voter-restart-" + slot.groupId())
+                        .start(() -> slot.supervise(this, reason, cause));
+            } catch (Throwable noThread) {
+                processStop.stop(reason, cause);
+            }
+        }
+    }
+}
