@@ -9,6 +9,7 @@ import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.ReadOptions;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksIterator;
+import org.rocksdb.Slice;
 import org.rocksdb.Snapshot;
 
 /**
@@ -173,11 +174,25 @@ final class PinnedSnapshots {
 
         /** A new iterator over the user values of the pinned snapshot. Closed with the borrow. */
         RocksIterator values() {
+            return values(null, 0);
+        }
+
+        /**
+         * The same below {@code upper}, or without an upper bound if it is null. A seek or next that passes more than
+         * {@code maxSkipped} entries without finding a value stops with the status {@code Incomplete}; 0 sets no limit.
+         */
+        RocksIterator values(byte[] upper, long maxSkipped) {
             if (returned) {
                 throw new IllegalStateException("The borrow is returned");
             }
-            var options = new ReadOptions().setSnapshot(snapshot);
+            var options = new ReadOptions().setSnapshot(snapshot).setMaxSkippableInternalKeys(maxSkipped);
             resources.add(options);
+            if (upper != null) {
+                // The iterator reads the bound until it is closed.
+                var bound = new Slice(upper);
+                resources.add(resources.size() - 1, bound);
+                options.setIterateUpperBound(bound);
+            }
             var iterator = db.newIterator(values, options);
             resources.add(iterator);
             return iterator;
