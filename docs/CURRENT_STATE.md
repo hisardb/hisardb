@@ -203,11 +203,13 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1-43 is done** (December 23, 2026): a voter that dies while Ratis cuts entries off its log starts again.
 
-**M2-01 is built on branch `m2-01b`** (December 23, 2026) and described in the [feature document](features/point-reference.md#several-groups-on-a-node). Its tests and measurements found two older faults of Ratis, which are fixed on the same branch: metadata files that a parallel or failed write damages (M1-47) and a group that stands still after a lost answer (M1-48).
+**M2-01 is built** (December 23, 2026) and described in the [feature document](features/point-reference.md#several-groups-on-a-node). Its tests and measurements found two older faults of Ratis, which are fixed with it: metadata files that a parallel or failed write damages (M1-47) and a group that stands still after a lost answer (M1-48).
 
 **Approved** (maintainer, December 23, 2026): the ADR 0005 amendments of [M1-47](adr/0005-ratis-append-acknowledgement-patch.md#amendment-whole-raft-metadata-files-m1-47-approved-by-the-maintainer-on-december-23-2026) and [M1-48](adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-heartbeat-reports-what-the-follower-holds-m1-48-approved-by-the-maintainer-on-december-23-2026), the change of ADR 0012 decision 3, and an [election timeout](research/2026-12-09-raft-timing-profile.md#loss-of-a-node-with-several-groups-m1-28-december-23-2026) of 500 to 1000 ms (M1-28) with the limits that follow from it. The free space that 12 voters need by default, 24 GiB, is to be reconsidered before M3 (M2-04).
 
-**Resume:** if `main` does not contain `m2-01b` yet, bring it there as a fast-forward once its CI, disk fault and local runs are clean, check the runs of `main`, and mark M1-28, M1-47, M1-48 and M2-01b to M2-01g Done. Then M2B-01 or M2-02. Independent Ready work is M2-04, M1-49, [M1-46](BACKLOG.md) and [M1-44](BACKLOG.md).
+**M1-28, M1-47, M1-48 and M2-01 are done** and on `main`. Check the CI and disk fault runs of `main` for the commit that brought them.
+
+**Resume:** M2-02 (common snapshots over several groups) or M2B-01 (the design of the membership change). First action for M2-02: run the [acquisition experiment](specifications/routing-and-scans.md#cross-group-acquisition-candidates). Independent Ready work is M2-04, M1-49, [M1-46](BACKLOG.md) and [M1-44](BACKLOG.md).
 
 **Waiting for the maintainer:** nothing.
 
