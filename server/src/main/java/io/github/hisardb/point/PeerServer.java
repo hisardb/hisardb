@@ -36,6 +36,7 @@ import org.apache.ratis.thirdparty.io.grpc.ServerCall;
 import org.apache.ratis.thirdparty.io.grpc.ServerCallHandler;
 import org.apache.ratis.thirdparty.io.grpc.ServerInterceptor;
 import org.apache.ratis.thirdparty.io.grpc.Status;
+import org.apache.ratis.util.LifeCycle;
 
 /**
  * The Raft server of a process with its peer endpoint, and the voters it holds. Either it is built around one voter,
@@ -55,6 +56,8 @@ final class PeerServer implements AutoCloseable {
         private final PeerGate gate;
         /** Whether a refusal was logged: a leader sends the same entries again and again. */
         private volatile boolean refused;
+        /** The division of the voter, once Ratis has built it. */
+        private volatile RaftServer.Division division;
 
         Member(RaftGroup group, RatisPointStateMachine machine, CheckpointTransferService transfer,
                 BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, boolean open) {
@@ -169,6 +172,9 @@ final class PeerServer implements AutoCloseable {
         }
         server = builder.build();
         try {
+            for (var member : members.values()) {
+                member.division = server.getDivision(member.groupId);
+            }
             server.start();
         } catch (IOException | RuntimeException | Error failure) {
             try {
@@ -236,7 +242,8 @@ final class PeerServer implements AutoCloseable {
             RaftServerConfigKeys.setStorageDir(properties, List.of(log.toFile()));
             require(server.groupManagementAsync(GroupManagementRequest.newAdd(clientId, server.getId(),
                     CallId.getAndIncrement(), group, false)).get());
-            var root = server.getDivision(group.getGroupId()).getRaftStorage().getStorageDir().getRoot().toPath();
+            member.division = server.getDivision(group.getGroupId());
+            var root = member.division.getRaftStorage().getStorageDir().getRoot().toPath();
             var expected = log.resolve(group.getGroupId().getUuid().toString());
             if (!root.toAbsolutePath().equals(expected.toAbsolutePath())) {
                 throw new StorageErrors.CheckFailed("Ratis opened " + root + " instead of " + expected);
@@ -273,13 +280,25 @@ final class PeerServer implements AutoCloseable {
     }
 
     /**
-     * Waits until no handler and no Ratis thread of a removed voter is left. Only then can a new instance own the
-     * directory: Ratis stops waiting for its log worker after three seconds, and for an election thread not at all.
+     * Waits until Ratis has closed the division of a voter and no handler and no Ratis thread of it is left. Only then
+     * can a new instance own the directory: Ratis stops waiting for its log worker after three seconds, and for an
+     * election thread not at all. The close itself runs on a thread that does not carry the name of the division. It
+     * cuts and closes the last log file after the log worker has ended, and the close of the server does not wait for it
+     * when it is interrupted or when the server closes already.
      */
     static void awaitEnded(RaftPeerId localId, Member member, long until) throws InterruptedException,
             java.util.concurrent.TimeoutException {
         if (!member.gate.awaitEmpty(until)) {
             throw new java.util.concurrent.TimeoutException("A peer message is still handled by the old division");
+        }
+        // Without a division Ratis failed to build it: its log was never opened.
+        var division = member.division;
+        while (division != null && division.getInfo().getLifeCycleState() != LifeCycle.State.CLOSED) {
+            if (System.nanoTime() - until >= 0) {
+                throw new java.util.concurrent.TimeoutException("Ratis has not closed the division: "
+                        + division.getInfo().getLifeCycleState());
+            }
+            Thread.sleep(5);
         }
         DivisionThreads.awaitNone(memberId(localId, member.groupId).toString(), until);
     }

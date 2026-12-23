@@ -675,7 +675,7 @@ The three voters of a group are fixed. A voter whose disk is lost for good stays
 
 1. The voter is fenced. Its peer messages are refused with `UNAVAILABLE` and its open peer calls are closed, so that the peers start new ones.
 2. Ratis removes the division and keeps its directory.
-3. The host waits until no peer message is handled by the old instance, no thread of the division or of the voter is left, the log worker ended before Ratis stopped waiting for it, and the store and the publisher are closed. Then it releases the directory lock.
+3. The host waits until Ratis has closed the division, no peer message is handled by the old instance, no thread of the division or of the voter is left, the log worker ended before Ratis stopped waiting for it, and the store and the publisher are closed. Then it releases the directory lock.
 4. A fresh instance recovers with the checks of a process restart.
 
 If steps 1 to 3 take longer than 30 seconds, or Ratis cannot add the fresh division, the process ends with status 70. A recovery that fails for another reason is tried again after a pause of one second that doubles up to five minutes. `RatisPointHost.status` names the state, the number of restarts and of failed recoveries, and the last failure.

@@ -7,7 +7,8 @@ import java.util.concurrent.TimeoutException;
 /**
  * The threads of a Ratis division that is closed. Ratis 3.2.1 names each one after the member it works for ({@code
  * voter@group-...}): the log worker, the state machine updater, the election, the follower's timer and the appenders.
- * The two request executors carry only the server's name, but the close of a division ends after them.
+ * The two request executors and the thread that closes the division carry only the server's name. Ratis marks the
+ * division closed after all three ({@link PeerServer#awaitEnded}).
  */
 final class DivisionThreads {
     private DivisionThreads() {}

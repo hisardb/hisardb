@@ -1570,9 +1570,30 @@ final class RatisPointNode implements AutoCloseable {
     @Override
     public synchronized void close() throws IOException {
         if (closed) {
+            if (closeFailure != null) {
+                throw stillLocked(closeFailure);
+            }
             return;
         }
         closed = true;
+        // Ratis does not wait for its close on an interrupted thread.
+        boolean interrupted = Thread.interrupted();
+        try {
+            closeOnce();
+        } catch (IOException failed) {
+            closeFailure = failed;
+            throw failed;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /** Why the first close kept the directory. */
+    private IOException closeFailure;
+
+    private void closeOnce() throws IOException {
         var space = storage;
         if (space != null) {
             // First, so that no sample asks for a checkpoint or releases views while the node closes.
@@ -1604,8 +1625,9 @@ final class RatisPointNode implements AutoCloseable {
             throw stillLocked(failed);
         }
         // Only now: another process may open the directory as soon as the lock is free. Unlike on a shared server, the
-        // log worker may have outlived Ratis's wait for it (LogWorkerEnd), as long as it has ended: the memory that it
-        // could have damaged goes with this process, which ends with its voter.
+        // log worker may have outlived Ratis's wait for it (LogWorkerEnd), as long as it has ended. The memory that it
+        // could have damaged goes with this process, which ends with its voter. A sync error that was lost with it
+        // concerns the open segment, which the next start copies and syncs before it reads it (RatisLogRecovery).
         voterOwner.close();
     }
 

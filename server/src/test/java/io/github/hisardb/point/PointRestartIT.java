@@ -282,6 +282,74 @@ class PointRestartIT {
         }
     }
 
+    /**
+     * M1-44: Ratis closes the division on a thread of its own, which still cuts the last log file after the log worker
+     * has ended. The close of the server does not wait for it if the caller is interrupted, or if another thread, such
+     * as Ratis's pause monitor, closes the server already.
+     */
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @Timeout(120)
+    void theDirectoryIsNotFreeBeforeRatisClosedTheDivision(boolean interrupt, @TempDir Path directory) throws Exception {
+        for (int round = 0; round < 8; round++) {
+            var local = PointFaultCluster.newPeers().getFirst();
+            var group = RaftGroup.valueOf(RaftGroupId.randomId(), local);
+            var incarnation = PointFaultCluster.newIncarnation();
+            Path voter = directory.resolve("voter-" + round);
+            var node = RatisPointNode.start(voter, local.getId(), group, incarnation, index -> {},
+                    (term, index, command) -> {}, (sender, receiver) -> true,
+                    properties -> properties.set(RatisPointNode.FAIL_STOP_KEY, "fence"));
+            PointFaultCluster.awaitBootstrap(List.of(node), incarnation, -1);
+            for (int i = 1; i <= 20; i++) {
+                node.submit(new PointCommand.Put(SEED_KEY, ByteString.copyFrom(new byte[4096]), incarnation,
+                        uuidV7(NOW, i), NOW)).get(10, TimeUnit.SECONDS);
+            }
+            var division = node.division();
+            if (interrupt) {
+                var closer = Thread.currentThread();
+                var worker = DivisionThreads.of(PeerServer.memberId(local.getId(), group.getGroupId())
+                        + "-SegmentedRaftLogWorker").getFirst();
+                Thread.ofPlatform().daemon().start(() -> {
+                    try {
+                        worker.join();
+                        closer.interrupt();
+                    } catch (InterruptedException unexpected) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            } else {
+                var server = division.getRaftServer();
+                Thread.ofPlatform().daemon().start(() -> {
+                    try {
+                        server.close();
+                    } catch (IOException ignored) {
+                        // The close of the node says what matters.
+                    }
+                });
+                while (server.getLifeCycleState() == org.apache.ratis.util.LifeCycle.State.RUNNING) {
+                    Thread.onSpinWait();
+                }
+            }
+            boolean freed;
+            try {
+                node.close();
+                freed = true;
+            } catch (IOException kept) {
+                assertTrue(interrupt, () -> "only an interrupt may cut the proof short: " + kept);
+                assertThrows(IOException.class, node::close, "a second close does not claim success");
+                freed = false;
+            }
+            var state = division.getInfo().getLifeCycleState();
+            Thread.interrupted();
+            if (freed) {
+                assertEquals(org.apache.ratis.util.LifeCycle.State.CLOSED, state, "round " + round);
+                assertEquals(0, VoterGenesisTest.probeOtherProcess(voter.resolve(VoterGenesis.LOCK_FILE)));
+            } else {
+                assertEquals(2, VoterGenesisTest.probeOtherProcess(voter.resolve(VoterGenesis.LOCK_FILE)));
+            }
+        }
+    }
+
     /** M1-44: Ratis waits for its updater without a limit. The directory stays locked meanwhile. */
     @Test
     @Timeout(60)
