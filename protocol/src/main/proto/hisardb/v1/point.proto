@@ -96,7 +96,8 @@ message ScanRow {
 message ScanResponse {
   // Rows in ascending unsigned byte order of their keys.
   repeated ScanRow rows = 1;
-  // Set only when the view holds another row after this page. Its absence ends the scan.
+  // Its absence ends the scan. A page with a continuation can hold fewer rows than the limit, or none: a page over many
+  // deleted values ends before it knows whether another row follows.
   optional bytes continuation = 2;
 }
 

@@ -95,6 +95,170 @@ class ScanPagesTest {
         }
     }
 
+    /**
+     * M1-46: rows among long runs of deleted keys, with the runs before the first row, between rows, after the last one
+     * and around the bounds. Every row comes once and in order, and empty pages move on.
+     */
+    @Test
+    void pagesOverDeletedRangesReturnEveryRowAndEndWithinTheirLimit() throws Exception {
+        int empty = 0;
+        for (int seed = 0; seed < 40; seed++) {
+            var random = new Random(seed);
+            try (var store = bootstrapped()) {
+                var reference = new TreeMap<ByteString, ByteString>(ScanQuery.ORDER);
+                int keys = 400;
+                for (int i = 0; i < keys; i++) {
+                    put(store, number(i), value(random));
+                }
+                if (random.nextBoolean()) {
+                    // A checkpoint flushes, so the values and their deletions lie in a table and in the memtable.
+                    store.checkpointTo(directory.resolve("flushed-" + seed));
+                }
+                int kept = random.nextInt(8);
+                var live = new java.util.HashSet<Integer>();
+                for (int i = 0; i < kept; i++) {
+                    live.add(random.nextInt(keys));
+                }
+                for (int i = 0; i < keys; i++) {
+                    if (live.contains(i)) {
+                        var value = value(random);
+                        put(store, number(i), value);
+                        reference.put(number(i), value);
+                    } else {
+                        delete(store, number(i));
+                    }
+                }
+                int from = random.nextInt(keys);
+                var query = switch (random.nextInt(4)) {
+                    case 0 -> new ScanQuery(null, null, 1 + random.nextInt(4));
+                    case 1 -> new ScanQuery(number(from), null, 1 + random.nextInt(4));
+                    case 2 -> new ScanQuery(null, number(from), ScanQuery.MAX_ROWS);
+                    default -> new ScanQuery(number(from / 2), number(from), 2);
+                };
+                var registry = registry(64);
+                int limit = 20 + random.nextInt(60);
+                var pages = pages(registry, Plain::new);
+                pages.useLimits(limit, System::nanoTime);
+                var view = capture(registry, store, query);
+                var context = "seed " + seed + ", " + describe(query) + ", limit " + limit + ", live " + live;
+                // A key deleted before the pin and written after it must not appear, and must not end the proof.
+                put(store, number(random.nextInt(keys)), hex("ee"));
+                var rows = new ArrayList<ScanRow>();
+                var page = pages.first(view);
+                int count = 1;
+                while (true) {
+                    rows.addAll(page.rows());
+                    if (page.terminal()) {
+                        break;
+                    }
+                    empty += page.rows().isEmpty() ? 1 : 0;
+                    var token = page.continuation();
+                    page = pages.next(pages.resolve(token));
+                    assertEquals(page.rows(), pages.next(pages.resolve(token)).rows(), context + ": a replay");
+                    assertTrue(++count <= 2 * keys, context + ": the scan moves on");
+                }
+                var expected = slice(reference, query);
+                assertEquals(new ArrayList<>(expected.keySet()), rows.stream().map(ScanRow::getKey).toList(), context);
+                assertEquals(new ArrayList<>(expected.values()), rows.stream().map(ScanRow::getValue).toList(), context);
+                assertEquals(List.of(), fences, context);
+                registry.release(view.scanId());
+                assertEquals(0, store.pins().borrowers(), context);
+            }
+        }
+        assertTrue(empty > 100, "only " + empty + " pages ended without a row");
+    }
+
+    /** A deleted range of several limits takes that many pages, each within the limit; the row behind it still comes. */
+    @Test
+    void anEmptyPageIsNotTheLastOne() throws Exception {
+        try (var store = bootstrapped()) {
+            for (int i = 0; i < 300; i++) {
+                put(store, number(i), hex("01"));
+            }
+            for (int i = 0; i < 299; i++) {
+                delete(store, number(i));
+            }
+            var registry = registry(64);
+            var pages = pages(registry, Plain::new);
+            pages.useLimits(100, System::nanoTime);
+            var page = pages.first(capture(registry, store, new ScanQuery(null, null, 10)));
+            int empty = 0;
+            while (page.rows().isEmpty()) {
+                assertFalse(page.terminal());
+                var next = pages.resolve(page.continuation());
+                page = pages.next(next);
+                empty++;
+            }
+            // Each deleted key is two entries: its value and its deletion.
+            assertTrue(empty >= 5 && empty <= 7, "empty pages: " + empty);
+            assertEquals(List.of(number(299)), page.rows().stream().map(ScanRow::getKey).toList());
+            assertTrue(page.terminal());
+        }
+    }
+
+    /** What RocksDB names as the place where it stopped is not trusted: a wrong key costs time, never a row. */
+    @Test
+    void aWrongPlaceNeverHidesARow() throws Exception {
+        try (var store = bootstrapped()) {
+            for (int i = 0; i < 300; i++) {
+                put(store, number(i), hex("01"));
+            }
+            for (int i = 0; i < 300; i++) {
+                if (i != 200) {
+                    delete(store, number(i));
+                }
+            }
+            for (var wrong : List.of(number(250), number(200), number(0), ByteString.EMPTY, hex("ffff"),
+                    ByteString.copyFrom(new byte[PointCommand.MAX_KEY_BYTES + 1]))) {
+                var registry = registry(64);
+                var pages = pages(registry, iterator -> new Plain(iterator) {
+                    @Override
+                    public byte[] key() {
+                        return isValid() ? super.key() : wrong.toByteArray();
+                    }
+                });
+                pages.useLimits(100, System::nanoTime);
+                var view = capture(registry, store, new ScanQuery(number(1), number(290), 10));
+                var rows = new ArrayList<ScanRow>();
+                var page = pages.first(view);
+                while (true) {
+                    rows.addAll(page.rows());
+                    if (page.terminal()) {
+                        break;
+                    }
+                    page = pages.next(pages.resolve(page.continuation()));
+                }
+                assertEquals(List.of(number(200)), rows.stream().map(ScanRow::getKey).toList());
+                registry.release(view.scanId());
+            }
+            assertEquals(List.of(), fences);
+        }
+    }
+
+    /** A page that takes long ends at its last row, and only if another one follows. */
+    @Test
+    void aSlowPageEndsAfterARow() throws Exception {
+        try (var store = bootstrapped()) {
+            for (int i = 0; i < 3; i++) {
+                put(store, number(i), hex("01"));
+            }
+            var registry = registry(64);
+            var pages = pages(registry, Plain::new);
+            var clock = new AtomicLong();
+            pages.useLimits(100, () -> clock.getAndAdd(ScanPages.MAX_PAGE_TIME.toNanos()));
+            var page = pages.first(capture(registry, store, new ScanQuery(null, null, 10)));
+            for (int i = 0; i < 3; i++) {
+                assertEquals(List.of(number(i)), page.rows().stream().map(ScanRow::getKey).toList());
+                assertEquals(i == 2, page.terminal());
+                page = page.terminal() ? null : pages.next(pages.resolve(page.continuation()));
+            }
+        }
+    }
+
+    private static ByteString number(int i) {
+        return ByteString.copyFromUtf8(String.format("k%05d", i));
+    }
+
     @Test
     void theNotableKeysPageOneAtATimeInUnsignedOrder() throws Exception {
         try (var store = bootstrapped()) {
