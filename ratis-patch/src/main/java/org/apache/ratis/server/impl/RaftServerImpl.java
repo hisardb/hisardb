@@ -1664,9 +1664,11 @@ class RaftServerImpl implements RaftServer.Division,
       // An append may have been skipped because another request with the same start index was in flight, and that
       // request may carry fewer entries or entries of another term. Acknowledge and commit only the prefix of this
       // request that the log holds durably with the request's terms (RATIS-2877, RATIS-2878).
-      final long verifiedIndex = durableMatchIndex(previous, entries);
-      final long matchIndex = isHeartbeat? RaftLog.INVALID_LOG_INDEX: verifiedIndex;
-      final long commitIndex = Math.min(requestCommitIndex, verifiedIndex);
+      // HisarDB patch (M1-48): a heartbeat reports what it verified as well. Upstream reports nothing. When a connection
+      // breaks, the leader does not send again what it had sent, and the answer that was due may be lost: only a
+      // heartbeat then tells a leader without further entries that this server holds them.
+      final long matchIndex = durableMatchIndex(previous, entries);
+      final long commitIndex = Math.min(requestCommitIndex, matchIndex);
       final boolean updated = state.updateCommitIndex(commitIndex, currentTerm, false);
       if (updated) {
         updateCommitInfoCache();
