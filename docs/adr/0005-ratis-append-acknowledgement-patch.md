@@ -128,6 +128,21 @@ The patch changes that one answer: the next index is at most the entry before th
 
 Evidence: `PointInstallTailIT` and `RatisAppendAcknowledgementTest.aFollowerThatInstallsABaseNeverNamesAnEntryTheLeaderHasNot` fail without the change and pass with it. The alternatives, a limit on the leader's side in a seventh class among them, are in the [research note](../research/2026-12-23-install-answer-past-the-leaders-log.md). 3.3.1 and the main branch have the same fault.
 
+### Amendment: a truncation that stops halfway (M1-43; accepted, maintainer approval, December 23, 2026)
+
+When a new leader's entries replace uncommitted ones inside a closed log segment, `TruncateLog` shortened and synced the file and only then gave it the name with its new last index. A process that ended in between left a file whose name promises more entries than it holds. The restart check refuses such a file, because a segment that lost its end looks the same, so the voter never started again without help. Nothing acknowledged was lost.
+
+The patched `TruncateLog` works in steps that each leave a log which a restart accepts:
+
+1. It deletes the later segments from the last one down and syncs the directory after each deletion. M1-22 synced once at the end.
+2. It renames the closed segment to `log_inprogress_<start>` and syncs the directory. An open segment may end anywhere.
+3. It shortens the file and syncs it.
+4. It gives the file its final name and syncs the directory.
+
+A voter that stopped before step 3 still holds the replaced entries, as if the truncation had not begun; the leader replaces them again. The cost is one rename and one directory sync for each truncation of a closed segment, and one directory sync for each deleted segment. Truncations happen only after a leader change.
+
+Evidence: `PointLogTruncationCrashIT` stops a voter in a cluster of processes between the steps. Without the patch it refused the restart (`Closed Raft segment does not match its declared range or length`); with it, it starts and ends in the state of the others. `RaftLogTruncationTest` opens the log again after every step. `PointLogTruncationCrashDiskFaultIT` and `RaftLogTruncationDiskFaultIT` do the same with a power loss, the latter also on XFS and on ext4 without a journal.
+
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).

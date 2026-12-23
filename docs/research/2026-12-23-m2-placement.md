@@ -1,6 +1,6 @@
 # M2-01: how data is divided and placed
 
-**Status:** proposal, December 23, 2026. The maintainer decides before any code of [M2-01](../BACKLOG.md) is written. Nothing here is decided or implemented. After the decision it becomes an ADR and replaces the open points of [ADR 0002](../adr/0002-ordered-keyspace-and-replication.md) decision 2.
+**Status:** accepted by the maintainer on December 23, 2026, as recommended here; [ADR 0012](../adr/0012-placement-and-ownership.md) is the decision. Replacing and adding voters (option B in section 3) becomes a milestone of its own before M3, not part of M2. This note keeps the alternatives and the reasons.
 
 **Question.** Four choices: how the keys are divided into groups, how many groups a node holds, whether the map from keys to groups can change, and how the groups of a node use RocksDB.
 

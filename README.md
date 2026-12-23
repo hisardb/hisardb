@@ -16,6 +16,7 @@ The [reference profile](docs/features/point-reference.md) describes the exact be
 ## What does not exist yet
 
 - Sharding across several groups, routing and a client library (milestone M2).
+- Replacing or adding a voter (M2B). A voter that loses its disk for good leaves its group with two voters, and the group cannot survive another failure.
 - A runnable server, container image, Helm chart, authentication and TLS between voters, backup and upgrades (M3).
 - Performance results that you could compare with other databases (M4).
 

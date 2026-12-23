@@ -71,6 +71,12 @@ The cost follows the number of log segments, not the number of writes. In the wo
 - **M1-15:** once, on macOS, the group took 23.7 s to accept a Put again after the new leader of a handover was killed; at most 6.5 s in 148 later cases ([note](2026-12-22-leader-at-the-debt-bound.md#the-handover-that-timed-out)).
 - **M1-02d3d:** once, a voter stayed at applied index 0 for 30 s in a publication cut test.
 
+## Known limit: a lost voter cannot be replaced
+
+The three voters of a group are fixed for its life. A voter that restarts, lags or finds a damaged checkpoint recovers by itself. A voter whose disk is lost for good, or whose Raft log or identity is damaged, stays out: an empty disk must not take part under the old name, because the voter would forget what it voted and acknowledged. The group then goes on with two voters, and if one of these fails, it accepts no reads or writes until that one returns. If that disk is lost too, only one copy is left, and it may lack acknowledged writes.
+
+Until the milestone [M2B](../ROADMAP.md) the only repair is a new cluster and a copy of the data. There is no tool for that copy yet.
+
 ## Not covered by M1
 
 Membership changes, several groups, deployment on Kubernetes or OpenShift, upgrades between versions, TLS, and checkpoints above 4096 files or 1 TiB (M1-13).
