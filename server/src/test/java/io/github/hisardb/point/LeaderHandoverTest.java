@@ -138,6 +138,96 @@ class LeaderHandoverTest {
         }
     }
 
+    private LeaderHandover preferring(String voter) {
+        node.held = -1;
+        return new LeaderHandover("a", 3, node, Duration.ofSeconds(60), MARK, Duration.ofMillis(300), () -> now,
+                new LeaderHandover.Preference(voter, Duration.ofSeconds(60), new Turns(1)));
+    }
+
+    @Test
+    void aHealthyLeaderHandsOverToThePreferredOneAfterAWhile() throws Exception {
+        var preferring = preferring("b");
+        assertEquals(Outcome.NOT_DUE, preferring.step());
+        now += seconds(60) - 1;
+        assertEquals(Outcome.NOT_DUE, preferring.step());
+        now += 1;
+        assertEquals(Outcome.PREFERRED, preferring.step());
+        assertEquals(List.of("ask 100", "hold true", "quiet", "transfer b", "hold false"), node.calls,
+                "to b, although c has a lower debt");
+        assertEquals(1, preferring.returns());
+        assertEquals(0, preferring.handovers());
+    }
+
+    @Test
+    void thePreferredLeaderItselfStays() throws Exception {
+        var preferring = preferring("a");
+        for (int i = 0; i < 100; i++) {
+            assertEquals(Outcome.NOT_DUE, preferring.step());
+            now += seconds(60);
+        }
+        assertEquals(List.of(), node.calls);
+    }
+
+    /** A leader that is held at its bound takes any voter that can work, and the preferred one gets no precedence. */
+    @Test
+    void theHoldComesBeforeThePreference() throws Exception {
+        var preferring = preferring("b");
+        preferring.step();
+        now += seconds(60);
+        node.held = seconds(1);
+        assertEquals(Outcome.NOT_DUE, preferring.step());
+        node.held = seconds(60);
+        assertEquals(Outcome.HANDED_OVER, preferring.step());
+        assertTrue(node.calls.contains("transfer c"));
+    }
+
+    @Test
+    void healthComesBeforeThePreference() throws Exception {
+        long slow = TimeUnit.MILLISECONDS.toNanos(31);
+        var c = voter("c", 0, 100, FAST);
+        for (var b : List.of(voter("b", MARK, 100, FAST), voter("b", 0, 99, FAST), voter("b", 0, 100, slow),
+                new Voter("b", false, 0, 100, true, FAST), new Voter("b", true, 0, 100, false, FAST))) {
+            node.answers = List.of(b, c);
+            var preferring = preferring("b");
+            preferring.step();
+            now += seconds(60);
+            assertEquals(Outcome.NO_VOTER, preferring.step(), b.toString());
+            now += seconds(60);
+            node.answers = List.of(voter("b", 0, 100, FAST), c);
+            assertEquals(Outcome.PREFERRED, preferring.step(), "and it takes over once it is healthy");
+            node.leads = true;
+        }
+        node.answers = List.of(voter("b", 0, 100, slow), c);
+        node.ownSync = slow;
+        var preferring = preferring("b");
+        preferring.step();
+        now += seconds(60);
+        assertEquals(Outcome.PREFERRED, preferring.step(), "it is no slower than this leader");
+    }
+
+    /** The leadership comes back at once each time, for a whole day. */
+    @Test
+    void aLeadershipThatKeepsComingBackMovesLessAndLessOften() throws Exception {
+        for (boolean moves : new boolean[] {true, false}) {
+            node.moves = moves;
+            var preferring = preferring("b");
+            var at = new ArrayList<Long>();
+            long start = now;
+            for (int second = 0; second < 24 * 3_600; second++) {
+                node.leads = true;
+                node.calls.clear();
+                preferring.step();
+                if (node.calls.contains("transfer b")) {
+                    at.add(TimeUnit.NANOSECONDS.toSeconds(now - start));
+                }
+                now += seconds(1);
+            }
+            assertEquals(List.of(60L, 180L, 420L, 900L), at.subList(0, 4), "each wait is twice the one before");
+            assertTrue(at.size() <= 30, "at most one an hour in the end: " + at);
+            assertEquals(3_600, at.getLast() - at.get(at.size() - 2));
+        }
+    }
+
     @Test
     void closeEndsTheThread() throws Exception {
         handover.start();

@@ -51,6 +51,8 @@ final class ProcessLimits implements AutoCloseable {
     private final Turns compactions = new Turns(1);
     /** One, because each image is checked against the free space as it finds it. */
     private final Turns fetches = new Turns(1);
+    /** One, because the writes of a group wait while its leadership moves. */
+    private final Turns handovers = new Turns(1);
     /** The voters that have started in this process. Guarded by this. */
     private final Set<RaftGroupId> started = new HashSet<>();
 
@@ -121,6 +123,10 @@ final class ProcessLimits implements AutoCloseable {
         return fetches;
     }
 
+    Turns handovers() {
+        return handovers;
+    }
+
     /** What the voters need together of a size that each of them needs on the volume they share. */
     long ofAll(long bytesOfOne) {
         return Math.multiplyExact(bytesOfOne, voters);
@@ -141,7 +147,7 @@ final class ProcessLimits implements AutoCloseable {
 
     /** Whether no voter holds or waits for a turn. */
     boolean idle() {
-        return checkpoints.idle() && compactions.idle() && fetches.idle();
+        return checkpoints.idle() && compactions.idle() && fetches.idle() && handovers.idle();
     }
 
     /** Only after every store has closed. */

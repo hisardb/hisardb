@@ -148,6 +148,12 @@ public final class KeyspaceMap {
         return digest;
     }
 
+    /** The range of a group. */
+    public Range range(UUID groupId) {
+        return ranges.stream().filter(range -> range.groupId().equals(groupId)).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("The keyspace map has no group " + groupId));
+    }
+
     /** How many voters the node holds. */
     public int votersOn(String node) {
         return (int) ranges.stream().filter(range -> range.voters().contains(node)).count();

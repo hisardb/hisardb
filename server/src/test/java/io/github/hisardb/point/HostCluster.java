@@ -65,7 +65,11 @@ final class HostCluster implements AutoCloseable {
     private HostCluster(Path directory, int groupCount, Consumer<RaftProperties> tuning, List<ByteString> bounds)
             throws IOException {
         this.directory = directory;
-        this.tuning = tuning;
+        // Leaders stay where a test puts them unless it asks for the preferred ones.
+        this.tuning = properties -> {
+            properties.setLong(RatisPointNode.PREFERRED_LEADER_AFTER_KEY, 0);
+            tuning.accept(properties);
+        };
         var made = new ArrayList<RaftGroup>();
         for (int g = 0; g < groupCount; g++) {
             made.add(RaftGroup.valueOf(RaftGroupId.randomId(), peers));

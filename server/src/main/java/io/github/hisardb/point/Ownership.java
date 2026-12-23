@@ -35,8 +35,7 @@ record Ownership(long epoch, ByteString mapDigest, UUID groupId, ByteString lowe
 
     /** What {@code map} gives to the group. */
     static Ownership of(KeyspaceMap map, UUID groupId) {
-        var range = map.ranges().stream().filter(candidate -> candidate.groupId().equals(groupId)).findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("The keyspace map has no group " + groupId));
+        var range = map.range(groupId);
         return new Ownership(map.epoch(), map.digest(), groupId, range.lower(), range.upper());
     }
 

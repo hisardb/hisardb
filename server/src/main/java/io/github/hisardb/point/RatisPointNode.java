@@ -163,7 +163,8 @@ final class RatisPointNode implements AutoCloseable {
     }
 
     /** The server that a voter joins instead of owning one, and what the voter does once it must stop (M2-00). */
-    record Hosting(PeerServer peers, FailStop failStop, ProcessLimits limits) {}
+    /** {@code preferredLeader} is null in a cluster without a keyspace map. */
+    record Hosting(PeerServer peers, FailStop failStop, ProcessLimits limits, String preferredLeader) {}
 
     /**
      * A failure after Ratis was asked to add the division. Its files and threads may be in use, so nothing was closed:
@@ -411,7 +412,8 @@ final class RatisPointNode implements AutoCloseable {
                     node.handover = new LeaderHandover(localId.toString(), group.getPeers().size(),
                             node.new HandoverNode(group, localId, identity),
                             handoverAfter(raftProperties), debtLimits.markBytes(),
-                            Duration.ofMillis(ELECTION_TIMEOUT_MAX.toLong(TimeUnit.MILLISECONDS)), System::nanoTime);
+                            Duration.ofMillis(ELECTION_TIMEOUT_MAX.toLong(TimeUnit.MILLISECONDS)), System::nanoTime,
+                            preference(raftProperties, hosting));
                 }
             }
             machine.useReportRequest(() -> java.util.concurrent.locks.LockSupport.unpark(node.reporter));
@@ -1744,6 +1746,23 @@ final class RatisPointNode implements AutoCloseable {
      * voter, in milliseconds (default 60 seconds). Also the least time between two attempts (ADR 0009, M1-15).
      */
     static final String LEADER_HANDOVER_AFTER_KEY = "hisardb.point.leader-handover.after-ms";
+
+    /**
+     * How long a voter leads before it hands the leadership to the preferred leader of the keyspace map, in milliseconds
+     * (default 60 seconds; 0 turns it off). Also the least time between two looks (ADR 0012, M2-01f).
+     */
+    static final String PREFERRED_LEADER_AFTER_KEY = "hisardb.point.preferred-leader.after-ms";
+
+    private static LeaderHandover.Preference preference(RaftProperties properties, Hosting hosting) {
+        long millis = properties.getLong(PREFERRED_LEADER_AFTER_KEY,
+                LeaderHandover.DEFAULT_PREFERRED_AFTER.toMillis());
+        if (millis < 0 || millis > LeaderHandover.PREFERRED_MAX.toMillis()) {
+            throw new IllegalArgumentException("The preferred leader time must be between 0 and one hour");
+        }
+        return hosting == null || hosting.preferredLeader() == null || millis == 0 ? null
+                : new LeaderHandover.Preference(hosting.preferredLeader(), Duration.ofMillis(millis),
+                        hosting.limits().handovers());
+    }
 
     private static Duration handoverAfter(RaftProperties properties) {
         long millis = properties.getLong(LEADER_HANDOVER_AFTER_KEY, LeaderHandover.DEFAULT_AFTER.toMillis());

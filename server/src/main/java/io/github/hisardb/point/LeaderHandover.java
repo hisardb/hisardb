@@ -9,11 +9,18 @@ import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.stream.Stream;
 
 /**
- * Hands the leadership to a voter with a low replay debt when this leader has held proposals at its debt bound for too
+ * Hands the leadership to another voter, for one of two reasons. The first is a leader that cannot work: it goes to a
+ * voter with a low replay debt when this leader has held proposals at its debt bound for too
  * long (ADR 0009, the M1-15 amendment). A leader whose checkpoints fail or hang keeps its role and would otherwise
  * hold the group for good.
+ *
+ * <p>The second is the keyspace map, which names a preferred leader for each group, so that the leaders of a cluster
+ * spread over its nodes (ADR 0012, M2-01f). A healthy leader hands over to that voter only if the voter is as healthy.
+ * Each time makes the wait before the next one twice as long, so a leadership that keeps coming back does not move
+ * without end.
  *
  * <p>The transfer is Ratis's own: the target starts an election and wins it only with a log that holds every committed
  * entry. The leader holds every proposal first, because an entry that reaches the other voters after the target was
@@ -30,6 +37,21 @@ final class LeaderHandover {
     static final Duration QUIET_LIMIT = Duration.ofSeconds(2);
     static final Duration TRANSFER_TIMEOUT = Duration.ofSeconds(5);
 
+    /** How long a voter leads before it looks whether the preferred leader can take over. */
+    static final Duration DEFAULT_PREFERRED_AFTER = Duration.ofSeconds(60);
+    /** The longest wait between two handovers to the preferred leader. After it the wait starts small again. */
+    static final Duration PREFERRED_MAX = Duration.ofHours(1);
+    /** The preferred leader gets the role only with syncs below this, or at most twice as slow as the leader's. */
+    static final Duration PREFERRED_SYNC = Duration.ofMillis(30);
+
+    /**
+     * The voter that should lead.
+     *
+     * @param after how long this voter leads first, and the least time between two looks
+     * @param turns one voter of a process hands over at a time, since the proposals of its group wait meanwhile
+     */
+    record Preference(String voter, Duration after, Turns turns) {}
+
     /** What a voter answered. {@code debt} is negative when it does not bound its debt. */
     record Voter(String id, boolean serving, long debt, long applied, boolean spaceNormal, long syncNanos) {}
 
@@ -45,7 +67,9 @@ final class LeaderHandover {
         /** The transfer failed, and this voter still leads. */
         STILL_LEADS,
         /** The transfer failed, and this voter no longer leads: the group elects a leader. */
-        LOST
+        LOST,
+        /** The preferred leader took over from a healthy one. */
+        PREFERRED
     }
 
     /** Points at which a test can hold a handover. */
@@ -91,6 +115,17 @@ final class LeaderHandover {
     private volatile Outcome lastAttempt;
     private boolean attempted;
     private long attemptedAt;
+    /** Null when this voter is the preferred leader itself, or without a map. */
+    private final Preference preference;
+    private volatile long returns;
+    /** Whether this voter led at the last look, and since when. The rest is about the preferred leader too. */
+    private boolean led;
+    private long ledSince;
+    private boolean looked;
+    private long lookedAt;
+    private boolean returned;
+    private long returnedAt;
+    private long returnWaitNanos;
 
     /**
      * @param voters how many voters the group has, this one included
@@ -100,6 +135,12 @@ final class LeaderHandover {
      */
     LeaderHandover(String self, int voters, Node node, Duration after, long markBytes, Duration syncLimit,
             LongSupplier nanoTime) {
+        this(self, voters, node, after, markBytes, syncLimit, nanoTime, null);
+    }
+
+    LeaderHandover(String self, int voters, Node node, Duration after, long markBytes, Duration syncLimit,
+            LongSupplier nanoTime, Preference preference) {
+        this.preference = preference == null || preference.voter().equals(self) ? null : preference;
         this.self = self;
         this.voters = voters;
         this.node = node;
@@ -121,6 +162,11 @@ final class LeaderHandover {
     /** How often this voter handed its leadership over since it started. */
     long handovers() {
         return handovers;
+    }
+
+    /** How often the preferred leader took over from this voter since it started. Exported as a metric. */
+    long returns() {
+        return returns;
     }
 
     /** What the last attempt ended with, or null before the first one. */
@@ -147,7 +193,8 @@ final class LeaderHandover {
     }
 
     private void run() {
-        long pause = Math.clamp(afterNanos / 4, TimeUnit.MILLISECONDS.toNanos(10), TimeUnit.SECONDS.toNanos(1));
+        long shortest = preference == null ? afterNanos : Math.min(afterNanos, preference.after().toNanos());
+        long pause = Math.clamp(shortest / 4, TimeUnit.MILLISECONDS.toNanos(10), TimeUnit.SECONDS.toNanos(1));
         while (!closed) {
             try {
                 TimeUnit.NANOSECONDS.sleep(pause);
@@ -165,8 +212,105 @@ final class LeaderHandover {
         }
     }
 
-    /** One look at the hold, and one attempt if it is due. */
+    /** One look at the hold and then at the preference, and one attempt if it is due. */
     Outcome step() throws IOException, InterruptedException {
+        var outcome = stepOnHold();
+        return outcome == Outcome.NOT_DUE && preference != null ? stepOnPreference() : outcome;
+    }
+
+    private Outcome stepOnPreference() throws IOException, InterruptedException {
+        long now = nanoTime.getAsLong();
+        boolean leads;
+        try {
+            // A leader that is held at its debt bound looks for any voter, not for this one.
+            leads = node.leads() && node.heldNanos() < 0;
+        } catch (IOException | RuntimeException unavailable) {
+            leads = false;
+        }
+        if (!leads) {
+            led = false;
+            return Outcome.NOT_DUE;
+        }
+        if (!led) {
+            led = true;
+            ledSince = now;
+        }
+        long after = preference.after().toNanos();
+        if (now - ledSince < after || looked && now - lookedAt < after || returned && now - returnedAt < returnWaitNanos) {
+            return Outcome.NOT_DUE;
+        }
+        looked = true;
+        lookedAt = now;
+        try (var turn = preference.turns().take(() -> closed || !leadsQuietly())) {
+            var outcome = turn == null ? Outcome.NOT_DUE : attemptPreferred(now);
+            if (outcome != Outcome.NOT_DUE) {
+                lastAttempt = outcome;
+            }
+            return outcome;
+        }
+    }
+
+    private boolean leadsQuietly() {
+        try {
+            return node.leads();
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private Outcome attemptPreferred(long now) throws IOException, InterruptedException {
+        long committed = node.committed();
+        var others = node.ask(committed);
+        long ownSync = node.syncNanos();
+        var target = preferred(others, ownSync, committed);
+        if (target.isEmpty()) {
+            LOG.log(System.Logger.Level.DEBUG, self + ": the preferred leader " + preference.voter()
+                    + " cannot take over now, answers " + others);
+            return Outcome.NO_VOTER;
+        }
+        boolean moved;
+        boolean asked = false;
+        node.hold(true);
+        try {
+            if (!node.awaitQuiet(QUIET_LIMIT)) {
+                return Outcome.NOT_QUIET;
+            }
+            onStep.accept(Step.HELD);
+            if (!node.leads()) {
+                return Outcome.NOT_DUE;
+            }
+            asked = true;
+            moved = node.transfer(preference.voter(), TRANSFER_TIMEOUT);
+            onStep.accept(Step.TRANSFERRED);
+        } finally {
+            node.hold(false);
+            if (asked) {
+                // Failed or not: either way the group was without a leader for a moment.
+                long max = PREFERRED_MAX.toNanos();
+                boolean fresh = !returned || now - returnedAt > 2 * max;
+                returnWaitNanos = Math.min(max, 2 * (fresh ? preference.after().toNanos() : returnWaitNanos));
+                returned = true;
+                returnedAt = now;
+            }
+        }
+        if (moved) {
+            returns++;
+            LOG.log(System.Logger.Level.INFO, self + ": handed the leadership to " + target.get()
+                    + ", which the keyspace map prefers");
+            return Outcome.PREFERRED;
+        }
+        return node.leads() ? Outcome.STILL_LEADS : Outcome.LOST;
+    }
+
+    /** The preferred leader if it qualifies as any other voter does and its disk is no slower than this leader's. */
+    Optional<Voter> preferred(List<Voter> others, long ownSync, long committed) {
+        long slowest = Math.max(PREFERRED_SYNC.toNanos(), ownSync > syncLimitNanos ? 0 : 2 * ownSync);
+        return qualified(others, ownSync, committed).filter(voter -> voter.id().equals(preference.voter())
+                && voter.syncNanos() <= slowest).findFirst();
+    }
+
+    /** One look at the hold, and one attempt if it is due. */
+    private Outcome stepOnHold() throws IOException, InterruptedException {
         long now = nanoTime.getAsLong();
         if (attempted && now - attemptedAt < afterNanos) {
             return Outcome.NOT_DUE;
@@ -241,6 +385,11 @@ final class LeaderHandover {
      * applied, and a fast sync. Enough voters must sync fast to elect it, this leader included.
      */
     Optional<Voter> choose(List<Voter> others, long ownSync, long committed) {
+        return qualified(others, ownSync, committed).min(Comparator.comparingLong(Voter::debt)
+                .thenComparing(Voter::id));
+    }
+
+    private Stream<Voter> qualified(List<Voter> others, long ownSync, long committed) {
         var syncs = new ArrayList<Long>();
         syncs.add(ownSync);
         others.forEach(voter -> syncs.add(voter.syncNanos()));
@@ -248,12 +397,11 @@ final class LeaderHandover {
         int majority = voters / 2 + 1;
         long fast = syncs.stream().filter(sync -> sync < syncLimitNanos).count();
         if (fast < majority) {
-            return Optional.empty();
+            return Stream.empty();
         }
         return others.stream()
                 .filter(voter -> voter.serving() && voter.debt() >= 0 && voter.debt() < markBytes && voter.spaceNormal()
-                        && voter.applied() >= committed && voter.syncNanos() < syncLimitNanos)
-                .min(Comparator.comparingLong(Voter::debt).thenComparing(Voter::id));
+                        && voter.applied() >= committed && voter.syncNanos() < syncLimitNanos);
     }
 
     private static long millis(long nanos) {
