@@ -109,6 +109,26 @@ class LinearizableHistoryTest {
         assertTrue(accepted > 5_000 && rejected > 5_000, accepted + " accepted, " + rejected + " rejected");
     }
 
+    /** While no voter leads, every client gives up on one mutation after the other. */
+    @Test
+    void decidesAHistoryWithManyUnansweredMutations() {
+        var history = new ArrayList<Operation>();
+        for (int i = 0; i < 120; i++) {
+            history.add(i % 3 == 0 ? put("lost" + i, 10 + i, UNKNOWN) : delete(10 + i, UNKNOWN));
+        }
+        history.add(put("a", 1, 2));
+        for (int i = 0; i < 60; i++) {
+            history.add(put("v" + i, 200 + 10 * i, 212 + 10 * i));
+            history.add(get(i % 7 == 0 ? null : "v" + i, 213 + 10 * i, 214 + 10 * i));
+        }
+        history.add(get("lost0", 900, 901));
+        assertTrue(LinearizableHistory.check(history).isEmpty());
+        history.add(get("lost0", 902, 903));
+        assertTrue(LinearizableHistory.check(history).isEmpty());
+        history.add(get("v59", 904, 905));
+        assertFalse(LinearizableHistory.check(history).isEmpty(), "a value that comes back");
+    }
+
     private static boolean exhaustive(List<Operation> history) {
         var unknown = history.stream().filter(operation -> !operation.known()).toList();
         for (int chosen = 0; chosen < 1 << unknown.size(); chosen++) {

@@ -133,6 +133,12 @@ final class LinearizableHistory {
 
     private record Configuration(BitSet ordered, int state) {}
 
+    /**
+     * Three choices need no second try, since every order can be turned into one that takes them:
+     * a Get that sees the present value comes next, because it changes nothing; of the Deletes without an outcome the
+     * one that started first is used first, because they differ in nothing else and none of them ever ends; and such a
+     * Delete is not used while the key is absent. Without them a few unanswered Deletes make the search explode.
+     */
     private static Optional<Violation> search(String key, List<Operation> history, Operation[] operations,
             Map<String, Integer> values) {
         Event head = events(operations);
@@ -145,13 +151,30 @@ final class LinearizableHistory {
         List<Operation> longest = List.of();
         Operation stuck = null;
         Event event = head.next;
-        while (remaining > 0) {
-            if (event.end != null || !operations[event.operation].known()) {
-                Operation operation = operations[event.operation];
-                int value = operation.value() == null ? 0 : values.get(operation.value());
-                boolean possible = operation.kind() != Kind.GET || value == state;
-                if (possible) {
-                    int next = operation.kind() == Kind.GET ? state : value;
+        boolean arrived = true;
+        while (true) {
+            if (arrived) {
+                for (Event get = matchingGet(head, operations, values, state); get != null;
+                        get = matchingGet(head, operations, values, state)) {
+                    ordered.set(get.operation);
+                    starts.add(get);
+                    states.add(state);
+                    remove(get);
+                    remove(get.end);
+                    remaining--;
+                }
+                event = head.next;
+                arrived = false;
+            }
+            if (remaining == 0) {
+                return Optional.empty();
+            }
+            Operation operation = operations[event.operation];
+            boolean start = event.end != null || !operation.known();
+            if (start) {
+                if (operation.kind() != Kind.GET && (operation.known() || operation.kind() == Kind.PUT
+                        || state != 0 && firstUnansweredDelete(head, operations) == event)) {
+                    int next = operation.value() == null ? 0 : values.get(operation.value());
                     ordered.set(event.operation);
                     if (visited.add(new Configuration((BitSet) ordered.clone(), next))) {
                         if (visited.size() > MAX_CONFIGURATIONS) {
@@ -165,7 +188,7 @@ final class LinearizableHistory {
                             remove(event.end);
                             remaining--;
                         }
-                        event = head.next;
+                        arrived = true;
                         continue;
                     }
                     ordered.clear(event.operation);
@@ -174,24 +197,49 @@ final class LinearizableHistory {
             } else {
                 // This operation has ended, so it must come before whatever starts later: undo the last choice.
                 if (stuck == null || starts.size() > longest.size()) {
-                    longest = starts.stream().map(start -> operations[start.operation]).toList();
-                    stuck = operations[event.operation];
+                    longest = starts.stream().map(each -> operations[each.operation]).toList();
+                    stuck = operation;
                 }
-                if (starts.isEmpty()) {
-                    return Optional.of(new Violation(key, history, longest, stuck));
-                }
-                Event last = starts.removeLast();
-                state = states.removeLast();
-                ordered.clear(last.operation);
-                if (last.end != null) {
-                    insert(last.end);
-                    remaining++;
-                }
-                insert(last);
+                Event last;
+                do {
+                    if (starts.isEmpty()) {
+                        return Optional.of(new Violation(key, history, longest, stuck));
+                    }
+                    last = starts.removeLast();
+                    state = states.removeLast();
+                    ordered.clear(last.operation);
+                    if (last.end != null) {
+                        insert(last.end);
+                        remaining++;
+                    }
+                    insert(last);
+                } while (operations[last.operation].kind() == Kind.GET);
                 event = last.next;
             }
         }
-        return Optional.empty();
+    }
+
+    /** A Get that may come next and saw {@code state}, or null. */
+    private static Event matchingGet(Event head, Operation[] operations, Map<String, Integer> values, int state) {
+        for (Event event = head.next; event != null; event = event.next) {
+            Operation operation = operations[event.operation];
+            if (event.end == null && operation.known()) {
+                return null;
+            }
+            if (operation.kind() == Kind.GET
+                    && (operation.value() == null ? 0 : values.get(operation.value())) == state) {
+                return event;
+            }
+        }
+        return null;
+    }
+
+    private static Event firstUnansweredDelete(Event head, Operation[] operations) {
+        Event event = head.next;
+        while (operations[event.operation].known() || operations[event.operation].kind() != Kind.DELETE) {
+            event = event.next;
+        }
+        return event;
     }
 
     /** Every start and every known end in the order of time, starts first where the times are equal. */

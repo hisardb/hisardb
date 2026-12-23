@@ -30,6 +30,14 @@ on:
         description: 'Independent copies of the run in parallel jobs, as a JSON array of labels, such as [1,2,3] (M1-16)'
         default: '[1]'
         type: string
+      history_seconds:
+        description: 'How long the faults of each PointHistoryStormDiskFaultIT seed go on (M2-03)'
+        default: '60'
+        type: string
+      history_seeds:
+        description: 'Comma-separated seeds of PointHistoryStormDiskFaultIT; empty for random ones (M2-03)'
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -44,7 +52,7 @@ jobs:
   # several copies always run.
   reuse:
     name: Look for a verification of this commit
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tests == '*DiskFaultIT' && inputs.copies == '[1]')
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tests == '*DiskFaultIT' && inputs.copies == '[1]' && inputs.history_seconds == '60' && inputs.history_seeds == '')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -125,10 +133,13 @@ jobs:
         # A manual run may select fewer suites; the input reaches the shell only through the environment.
         env:
           TESTS: ${{ inputs.tests || '*DiskFaultIT' }}
+          HISTORY_SECONDS: ${{ inputs.history_seconds || '60' }}
+          HISTORY_SEEDS: ${{ inputs.history_seeds }}
         run: >-
           mvn -B -ntp -pl server -am clean verify
           -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
           -Dit.test="$TESTS" -Dfailsafe.failIfNoSpecifiedTests=true
+          "-Dhisardb.histories.seconds=$HISTORY_SECONDS" "-Dhisardb.histories.seeds=$HISTORY_SEEDS"
 
       - name: Upload test reports
         if: ${{ !cancelled() }}

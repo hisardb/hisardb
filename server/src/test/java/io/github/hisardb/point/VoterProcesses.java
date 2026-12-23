@@ -140,6 +140,20 @@ final class VoterProcesses implements AutoCloseable {
         }
     }
 
+    /** Kills every voter, as when a whole rack loses power, and starts them again after {@code pauseMillis}. */
+    void restartAll(long pauseMillis) throws Exception {
+        synchronized (lifecycle) {
+            supervise();
+            for (int slot = 0; slot < size(); slot++) {
+                kill(slot);
+            }
+            TimeUnit.MILLISECONDS.sleep(pauseMillis);
+            for (int slot = 0; slot < size(); slot++) {
+                recover(slot);
+            }
+        }
+    }
+
     private static boolean droppedItsTail(PointVoterProcess voter) throws IOException {
         return !voter.isAlive() && voter.console().contains(RatisPointStateMachine.INSTALL_DROPS_LOG_TAIL);
     }
@@ -358,6 +372,29 @@ final class VoterProcesses implements AutoCloseable {
             assertEquals(first, VoterState.dump(VoterState.newestGeneration(voterPath(slot))),
                     "voter " + slot + " and voter 0 hold the same state");
         }
+    }
+
+    /** Stops every voter, checks that all hold the same state, and returns the values as text by key. */
+    Map<String, String> stopAndReadValues() throws Exception {
+        for (var voter : voters) {
+            voter.stopGracefully();
+        }
+        var first = VoterState.dump(VoterState.newestGeneration(voterPath(0)));
+        for (int slot = 1; slot < size(); slot++) {
+            assertEquals(first, VoterState.dump(VoterState.newestGeneration(voterPath(slot))),
+                    "voter " + slot + " and voter 0 hold the same state");
+        }
+        var values = new TreeMap<String, String>();
+        first.get("values").forEach((key, value) -> values.put(text(key), text(value)));
+        return values;
+    }
+
+    private static String text(String hex) {
+        return new String(HexFormat.of().parseHex(hex), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    ByteString incarnation() {
+        return incarnation;
     }
 
     String describe() {

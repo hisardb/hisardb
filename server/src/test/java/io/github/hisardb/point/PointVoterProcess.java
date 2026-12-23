@@ -107,6 +107,9 @@ final class PointVoterProcess implements AutoCloseable {
         return start(voterDirectory, controlDirectory, id, group, incarnation, recover, cut, key, options, List.of());
     }
 
+    /** A library that Linux loads into every child before its own, to put a fault below the JVM. */
+    static final String PRELOAD_PROPERTY = "hisardb.child.preload";
+
     /** Like the variant above, with extra options for the child JVM, such as a heap limit. */
     static PointVoterProcess start(Path voterDirectory, Path controlDirectory, RaftPeerId id,
             RaftGroup group, ByteString incarnation, boolean recover, Cut cut, ByteString key, Options options,
@@ -141,11 +144,14 @@ final class PointVoterProcess implements AutoCloseable {
                 options.publisherCut() == null ? "NONE" : options.publisherCut().name(),
                 Boolean.toString(options.purging()), Boolean.toString(options.installing()),
                 options.properties().isEmpty() ? "-" : options.properties()));
-        var process = new ProcessBuilder(command)
+        var builder = new ProcessBuilder(command)
                 .redirectErrorStream(true)
-                .redirectOutput(console.toFile())
-                .start();
-        return new PointVoterProcess(control, console, process);
+                .redirectOutput(console.toFile());
+        String preload = System.getProperty(PRELOAD_PROPERTY);
+        if (preload != null) {
+            builder.environment().put("LD_PRELOAD", preload);
+        }
+        return new PointVoterProcess(control, console, builder.start());
     }
 
     void awaitReady() throws IOException, InterruptedException {
