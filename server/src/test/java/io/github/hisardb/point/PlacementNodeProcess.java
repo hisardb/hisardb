@@ -40,6 +40,7 @@ final class PlacementNodeProcess implements AutoCloseable {
     private final Process process;
     private final Path console;
     private final BlockingQueue<String> answers = new LinkedBlockingQueue<>();
+    private final Thread reader;
     private volatile ManagedChannel channel;
 
     PlacementNodeProcess(Path root, Path mapFile, KeyspaceMap map, List<RaftPeer> peers, int node, Path console,
@@ -54,7 +55,7 @@ final class PlacementNodeProcess implements AutoCloseable {
                 Integer.toString(seconds)));
         peers.forEach(peer -> command.add(peer.getId() + "=" + peer.getAddress()));
         process = new ProcessBuilder(command).redirectErrorStream(true).start();
-        Thread.ofPlatform().daemon().name("console-" + node).start(this::readConsole);
+        reader = Thread.ofPlatform().daemon().name("console-" + node).start(this::readConsole);
     }
 
     /** Waits until every voter has started and the endpoint serves. */
@@ -88,11 +89,18 @@ final class PlacementNodeProcess implements AutoCloseable {
             if (line != null) {
                 return line;
             }
-            if (!process.isAlive() && answers.isEmpty()) {
+            if (!process.isAlive()) {
+                // Its last answer, to "stop" for example, can still be on the way through the reader.
+                reader.join(TimeUnit.SECONDS.toMillis(10));
+                line = answers.poll();
+                if (line != null) {
+                    return line;
+                }
                 break;
             }
         }
-        throw new IOException("The node did not answer; alive=" + process.isAlive() + ", console " + console);
+        throw new IOException("The node did not answer; "
+                + (process.isAlive() ? "alive" : "exit " + process.exitValue()) + ", console " + console);
     }
 
     synchronized String ask(String command) throws Exception {

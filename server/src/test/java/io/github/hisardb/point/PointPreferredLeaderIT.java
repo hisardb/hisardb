@@ -78,6 +78,8 @@ class PointPreferredLeaderIT {
                 long probe = host == 2 ? 200_000_000L : 1_000_000L;
                 cluster.node(host, 2).onSyncProbe(measured -> probe);
             }
+            // A leader counts a handover only after the transfer has returned, and its successor may lead before that.
+            Thread.sleep(2_000);
             long before = returns(cluster);
             for (int away : new int[] {1, 2}) {
                 int host = away;
