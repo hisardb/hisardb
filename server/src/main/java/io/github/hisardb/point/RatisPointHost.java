@@ -106,43 +106,61 @@ final class RatisPointHost implements AutoCloseable {
     private final Duration retireDeadline;
     private final long settledMillis;
     private final PeerServer peers;
+    private final ProcessLimits limits;
     private final ConcurrentMap<RaftGroupId, Slot> slots = new ConcurrentHashMap<>();
     private volatile Hook hook = (group, step) -> {};
     private volatile boolean closed;
 
     private RatisPointHost(RaftPeerId localId, Consumer<RaftProperties> tuning, FailStop processStop,
-            Duration retireDeadline, long settledMillis, PeerServer peers) {
+            Duration retireDeadline, long settledMillis, PeerServer peers, ProcessLimits limits) {
         this.localId = localId;
         this.tuning = tuning;
         this.processStop = processStop;
         this.retireDeadline = retireDeadline;
         this.settledMillis = settledMillis;
         this.peers = peers;
+        this.limits = limits;
     }
 
     /**
      * Opens the peer endpoint on a loopback port, without a voter. {@code directory} exists and holds nothing of the
-     * host; the voters' directories may lie in it.
+     * host; the voters' directories may lie in it. {@code voters} is how many voters the process will have, which share
+     * its limits. More than 48 are refused.
      */
-    static RatisPointHost open(Path directory, RaftPeerId localId, int port, Consumer<RaftProperties> tuning)
-            throws IOException {
-        return open(directory, localId, port, tuning, null);
+    static RatisPointHost open(Path directory, RaftPeerId localId, int port, int voters,
+            Consumer<RaftProperties> tuning) throws IOException {
+        return open(directory, localId, port, voters, tuning, null);
     }
 
     /** {@code processStop} replaces the action that ends the process, for tests with several hosts in one JVM. */
-    static RatisPointHost open(Path directory, RaftPeerId localId, int port, Consumer<RaftProperties> tuning,
-            FailStop processStop) throws IOException {
+    static RatisPointHost open(Path directory, RaftPeerId localId, int port, int voters,
+            Consumer<RaftProperties> given, FailStop processStop) throws IOException {
+        if (voters < 1 || voters > ProcessLimits.MAX_VOTERS) {
+            throw new IllegalArgumentException("A node holds 1 to " + ProcessLimits.MAX_VOTERS + " voters, not "
+                    + voters);
+        }
+        Consumer<RaftProperties> tuning = properties -> {
+            given.accept(properties);
+            ProcessLimits.divideLogCache(voters, properties);
+        };
         Path nothing = directory.resolve("no-raft-storage");
         var properties = RatisPointNode.properties(nothing, port, tuning);
         long deadline = properties.getLong(RETIRE_DEADLINE_KEY, DEFAULT_RETIRE_DEADLINE.toMillis());
         if (deadline <= 0 || deadline > Duration.ofDays(1).toMillis()) {
             throw new IllegalArgumentException("The retirement deadline must be between 1 ms and one day");
         }
-        var peers = PeerServer.empty(localId, properties, nothing,
-                properties.getBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true));
+        var limits = ProcessLimits.shared(voters, properties);
+        PeerServer peers;
+        try {
+            peers = PeerServer.empty(localId, properties, nothing,
+                    properties.getBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true));
+        } catch (IOException | RuntimeException | Error failure) {
+            limits.close();
+            throw failure;
+        }
         return new RatisPointHost(localId, tuning,
                 processStop == null ? RatisPointNode.failStop(properties) : processStop, Duration.ofMillis(deadline),
-                properties.getLong(SETTLED_KEY, CheckpointBackoff.MAX.toMillis()), peers);
+                properties.getLong(SETTLED_KEY, CheckpointBackoff.MAX.toMillis()), peers, limits);
     }
 
     /** Creates a new voter. */
@@ -160,6 +178,9 @@ final class RatisPointHost implements AutoCloseable {
         synchronized (this) {
             if (closed) {
                 throw new StorageErrors.Inactive("The host is closed");
+            }
+            if (slots.size() == limits.voters() && !slots.containsKey(slot.groupId())) {
+                throw new IllegalStateException("The host was opened for " + limits.voters() + " voters");
             }
             if (slots.putIfAbsent(slot.groupId(), slot) != null) {
                 throw new IllegalStateException("The group " + slot.groupId() + " already has a voter here");
@@ -185,6 +206,10 @@ final class RatisPointHost implements AutoCloseable {
 
     Status status(RaftGroupId group) {
         return Objects.requireNonNull(slots.get(group), "no voter of this group").status();
+    }
+
+    ProcessLimits limits() {
+        return limits;
     }
 
     /** Test hook. */
@@ -217,9 +242,11 @@ final class RatisPointHost implements AutoCloseable {
         }
         try (peers) {
             if (failure != null) {
+                // A store may still be open, so the memory it uses stays.
                 throw failure;
             }
         }
+        limits.close();
     }
 
     /** One voter of this process and the instance it has now. Its monitor is never held across a wait for Ratis. */
@@ -262,7 +289,7 @@ final class RatisPointHost implements AutoCloseable {
             try {
                 started = RatisPointNode.launchHosted(voter.directory(), localId, voter.group(), voter.incarnation(),
                         voter.ownership(), voter.beforeLogFlush(), voter.beforeWrite(), voter.allowPeerMessage(), option, tuning,
-                        new RatisPointNode.Hosting(peers, instance));
+                        new RatisPointNode.Hosting(peers, instance, limits));
                 return started;
             } finally {
                 synchronized (this) {

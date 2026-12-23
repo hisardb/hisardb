@@ -206,13 +206,18 @@ final class StorageSpace implements AutoCloseable {
 
     /** ADR 0006 decision 7: before a restart builds its generation, at least the reserve must be free. */
     void requireRestartReserve() throws IOException {
+        requireRestartReserve(reserveBytes);
+    }
+
+    /** With {@code needed} for this voter and those that start after it (ADR 0012 decision 4). */
+    void requireRestartReserve(long needed) throws IOException {
         long bytes = usable.getAsLong();
         lastUsable = bytes;
         restartCheck = new RestartCheck(bytes, System.currentTimeMillis());
-        if (bytes < reserveBytes) {
+        if (bytes < needed) {
             throw new StorageErrors.CheckFailed(
                     "Storage space below the restart reserve: " + bytes + " usable bytes, reserve "
-                    + reserveBytes);
+                    + needed);
         }
     }
 
@@ -233,18 +238,24 @@ final class StorageSpace implements AutoCloseable {
      * voter whose usable space is below {@code R + H}. A restarting voter needs only {@code R} usable bytes (decision 7,
      * {@link #requireRestartReserve()}), so that a voter at Low can rejoin and let checkpoints and purges free space.
      */
-    static void requireVolume(Path directory, long reserveBytes, long headroomBytes, boolean creating)
-            throws IOException {
+    static void requireVolume(Path directory, long reserveBytes, long headroomBytes, long usableNeeded,
+            boolean creating) throws IOException {
         Path existing = directory.toAbsolutePath();
         while (!Files.exists(existing) && existing.getParent() != null) {
             existing = existing.getParent();
         }
         var store = Files.getFileStore(existing);
-        requireVolume(store.getTotalSpace(), store.getUsableSpace(), reserveBytes, headroomBytes, creating);
+        requireVolume(store.getTotalSpace(), store.getUsableSpace(), reserveBytes, headroomBytes, usableNeeded, creating);
     }
 
     static void requireVolume(long totalBytes, long usableBytes, long reserveBytes, long headroomBytes,
             boolean creating) throws VolumeTooSmall {
+        requireVolume(totalBytes, usableBytes, reserveBytes, headroomBytes, reserveBytes + headroomBytes, creating);
+    }
+
+    /** {@code usableNeeded} leaves out what voters that were created before this one have already taken. */
+    static void requireVolume(long totalBytes, long usableBytes, long reserveBytes, long headroomBytes,
+            long usableNeeded, boolean creating) throws VolumeTooSmall {
         long needed = reserveBytes + headroomBytes;
         String limits = " the storage reserve " + reserveBytes + " (" + RatisPointNode.STORAGE_RESERVE_KEY
                 + ") plus the headroom " + headroomBytes + " (" + RatisPointNode.STORAGE_HEADROOM_KEY + ") = " + needed
@@ -252,7 +263,7 @@ final class StorageSpace implements AutoCloseable {
         if (totalBytes < needed) {
             throw new VolumeTooSmall("The voter volume holds " + totalBytes + " bytes in all, less than" + limits);
         }
-        if (creating && usableBytes < needed) {
+        if (creating && usableBytes < usableNeeded) {
             throw new VolumeTooSmall("A new voter needs free space for" + limits + " The volume has only "
                     + usableBytes + " usable bytes.");
         }

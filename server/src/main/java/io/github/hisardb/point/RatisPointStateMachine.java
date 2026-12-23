@@ -759,6 +759,16 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * could run now, and otherwise what the look for a step came to. It never throws.
      */
     ValueCompactor.Outcome compactDeletedValues(java.util.function.LongSupplier room) {
+        // The room is read only with the turn, so that no other voter's round uses the same room.
+        try (var turn = limits.compactions().take(() -> !compactionAllowed())) {
+            return turn == null ? ValueCompactor.Outcome.BUSY : compactInTurn(room);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return ValueCompactor.Outcome.BUSY;
+        }
+    }
+
+    private ValueCompactor.Outcome compactInTurn(java.util.function.LongSupplier room) {
         if (stepWouldWait()) {
             return ValueCompactor.Outcome.BUSY;
         }
@@ -948,6 +958,16 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
+    private Turns.Turn checkpointTurn(Publication publication) {
+        try {
+            return limits.checkpoints().take(publication.cancelled()::get);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            publication.cancelled().set(true);
+            return null;
+        }
+    }
+
     /**
      * Runs on the publication thread: hashes, seals and publishes a captured stage (ADR 0009 decisions A2 and B). It
      * takes no snapshot lock, no state machine or store monitor and no Ratis lock. A failure that ends the node fails
@@ -955,9 +975,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
      */
     private void publish(Publication publication) {
         Outcome outcome = null;
-        try {
-            outcome = new Outcome(checkpoints.publishCaptured(publication.captured(), publication.cancelled()::get,
-                    publication.replaceEqual()), null);
+        // Without a turn the publication was canceled meanwhile, and the call below only removes the stage.
+        try (var turn = checkpointTurn(publication)) {
+            outcome = new Outcome(checkpoints.publishCaptured(publication.captured(),
+                    turn == null ? () -> true : publication.cancelled()::get, publication.replaceEqual()), null);
         } catch (IOException | RuntimeException | Error failure) {
             outcome = new Outcome(null, failure);
             boolean cancelled = publication.cancelled().get() && failure instanceof CheckpointStage.Cancelled;
@@ -1409,6 +1430,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     private synchronized boolean bootstrapApplied() {
         return bootstrapped;
+    }
+
+    /** What this voter shares with the others of its process. Set once, before the division starts. */
+    private volatile ProcessLimits limits = ProcessLimits.single();
+
+    void useLimits(ProcessLimits limits) {
+        this.limits = limits;
     }
 
     /** Sets what the group owns in the keyspace map, or null without one. */

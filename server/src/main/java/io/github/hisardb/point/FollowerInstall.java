@@ -152,6 +152,13 @@ final class FollowerInstall implements AutoCloseable {
         this.reserveBytes = reserveBytes;
     }
 
+    private volatile ProcessLimits limits = ProcessLimits.single();
+
+    /** What this voter shares with the others of its process: the memory of the stores and the turns to fetch. */
+    void useLimits(ProcessLimits limits) {
+        this.limits = limits;
+    }
+
     Path voterRoot() {
         return voterRoot;
     }
@@ -348,8 +355,13 @@ final class FollowerInstall implements AutoCloseable {
             throw new StorageErrors.CheckFailed("The notifying leader is not a peer of the group");
         }
         Path stage = publisher.stagingDirectory().resolve("install-" + UUID.randomUUID());
-        var staged = CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage,
-                publisher.maxBytes(), fetchDeadline, reserveBytes);
+        CheckpointStage.Staged staged;
+        // A closing voter interrupts this thread.
+        try (var turn = limits.fetches().take(() -> false)) {
+            // The leader may have dropped more of its log while this voter waited.
+            staged = CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(),
+                    Math.max(need, needIndex), stage, publisher.maxBytes(), fetchDeadline, reserveBytes);
+        }
         var offered = TermIndex.valueOf(staged.manifest().term(), staged.manifest().index());
         try {
             // Restart accepts a base beyond the log only up to the persisted Raft term. Ratis persisted the notifying
@@ -443,7 +455,7 @@ final class FollowerInstall implements AutoCloseable {
         }
         return CheckpointRestore.restore(publisher, voterRoot.resolve(GENERATION_PREFIX + UUID.randomUUID()),
                 voterRoot.resolve(RESTORE_PREFIX + UUID.randomUUID()), identity, publisher.maxBytes(),
-                beforeWrite);
+                beforeWrite, limits.memory());
     }
 
     /**

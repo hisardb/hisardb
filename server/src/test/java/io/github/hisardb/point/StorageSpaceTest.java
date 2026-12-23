@@ -52,6 +52,30 @@ class StorageSpaceTest {
         return space;
     }
 
+    /** ADR 0012 decision 4: a restart of the process needs the reserve of every voter that has not started yet. */
+    @Test
+    void aRestartNeedsTheReserveOfTheVotersThatStartAfterIt() {
+        var limits = ProcessLimits.shared(3, new org.apache.ratis.conf.RaftProperties());
+        var groups = java.util.stream.Stream.generate(org.apache.ratis.protocol.RaftGroupId::randomId).limit(3).toList();
+        assertEquals(3 * R, limits.ofAll(R));
+        assertEquals(3 * R, limits.toStart(groups.get(0), R));
+        assertEquals(3 * R, limits.toStart(groups.get(1), R), "the first has not started");
+        limits.started(groups.get(0));
+        assertEquals(2 * R, limits.toStart(groups.get(1), R));
+        limits.started(groups.get(1));
+        limits.started(groups.get(2));
+        assertEquals(R, limits.toStart(groups.get(1), R), "a voter that restarts alone needs its own");
+        limits.close();
+
+        var space = space(true);
+        usable.set(2 * R - 1);
+        assertThrows(StorageErrors.CheckFailed.class, () -> space.requireRestartReserve(2 * R));
+        usable.set(2 * R);
+        assertDoesNotThrow(() -> space.requireRestartReserve(2 * R));
+        assertDoesNotThrow(() -> StorageSpace.requireVolume(24, 8, 12, 12, 8, true));
+        assertThrows(StorageSpace.VolumeTooSmall.class, () -> StorageSpace.requireVolume(24, 7, 12, 12, 8, true));
+    }
+
     /** ADR 0009 decision F: compaction uses only what lies above the reserve, and stops below it. */
     @Test
     void aCompactionGetsTheRoomAboveTheReserveAndIsCanceledBelowIt() {

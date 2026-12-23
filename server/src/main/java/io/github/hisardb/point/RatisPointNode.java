@@ -163,7 +163,7 @@ final class RatisPointNode implements AutoCloseable {
     }
 
     /** The server that a voter joins instead of owning one, and what the voter does once it must stop (M2-00). */
-    record Hosting(PeerServer peers, FailStop failStop) {}
+    record Hosting(PeerServer peers, FailStop failStop, ProcessLimits limits) {}
 
     /**
      * A failure after Ratis was asked to add the division. Its files and threads may be in use, so nothing was closed:
@@ -216,8 +216,8 @@ final class RatisPointNode implements AutoCloseable {
         Path log = directory.resolve("raft");
         var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
         // Before anything is written, so that a refused new voter leaves nothing behind.
-        StorageSpace.requireVolume(directory, storageReserve(raftProperties), storageHeadroom(raftProperties),
-                !existing);
+        var limits = hosting == null ? ProcessLimits.single() : hosting.limits();
+        requireVolume(directory, raftProperties, limits, group.getGroupId(), !existing);
         var debtLimits = replayDebtLimits(raftProperties);
         VoterGenesis owner = existing ? VoterGenesis.open(directory, localId, group, incarnation, ownership)
                 : VoterGenesis.create(directory, localId, group, incarnation, ownership);
@@ -228,8 +228,7 @@ final class RatisPointNode implements AutoCloseable {
             boolean unfinished = existing && FirstStart.unfinished(directory, group);
             if (unfinished) {
                 FirstStart.discard(directory);
-                StorageSpace.requireVolume(directory, storageReserve(raftProperties), storageHeadroom(raftProperties),
-                        true);
+                requireVolume(directory, raftProperties, limits, group.getGroupId(), true);
             }
             recovering = existing && !unfinished;
         } catch (IOException | RuntimeException | Error failure) {
@@ -246,7 +245,7 @@ final class RatisPointNode implements AutoCloseable {
         ScanRegistry scans = null;
         StorageSpace storage = null;
         try {
-            storage = storageSpace(raftProperties, directory);
+            storage = storageSpace(raftProperties, directory, limits);
             Duration sampleInterval = storageSampleInterval(raftProperties);
             Path checkpointRoot = directory.resolve("checkpoints");
             long replayThroughIndex = -1;
@@ -257,7 +256,8 @@ final class RatisPointNode implements AutoCloseable {
                 RatisLogRecovery.syncRetained(log, group);
                 removeStaleRestores(directory);
                 StoreGenerations.removeLeftovers(directory);
-                var rebuild = rebuildSettings(raftProperties, directory, storage.reserveBytes());
+                var rebuild = rebuildSettings(raftProperties, directory,
+                        limits.toStart(group.getGroupId(), storageReserve(raftProperties)), limits.fetches());
                 String resetToken = raftProperties.get(REBUILD_LIMIT_RESET_KEY);
                 if (resetToken != null) {
                     // ADR 0011 decision 9: a new token starts a new limit window without any edit of the record.
@@ -283,7 +283,7 @@ final class RatisPointNode implements AutoCloseable {
                         base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())));
                 retireOldGenerations(directory, checkpointRoot, incarnation, loaded, witnesses, accepted, base);
                 // ADR 0006 decision 7: the new generation needs the reserve, now that the old ones are gone.
-                storage.requireRestartReserve();
+                storage.requireRestartReserve(limits.toStart(group.getGroupId(), storageReserve(raftProperties)));
             } else {
                 publisher = LocalCheckpoints.createPublisher(checkpointRoot, identity, publisherHook);
             }
@@ -292,14 +292,15 @@ final class RatisPointNode implements AutoCloseable {
             if (base.isPresent()) {
                 store = CheckpointRestore.restore(publisher, generation,
                         directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), identity,
-                        publisher.maxBytes(), beforeWrite);
+                        publisher.maxBytes(), beforeWrite, limits.memory());
                 if (!publisher.current().equals(base)) {
                     throw new StorageErrors.CheckFailed("The published base changed during restart");
                 }
             } else {
                 store = recovering ? RocksPointStore.create(generation,
-                        directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), incarnation, beforeWrite)
-                        : RocksPointStore.create(generation, incarnation, beforeWrite);
+                        directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), incarnation, beforeWrite,
+                                limits.memory())
+                        : RocksPointStore.create(generation, incarnation, beforeWrite, limits.memory());
                 // The new generation is a witness for what it applies from now on: its directory entry must survive a
                 // power loss. The restore path syncs it already.
                 StoreGenerations.syncDirectory(directory);
@@ -325,6 +326,7 @@ final class RatisPointNode implements AutoCloseable {
             var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
                     checkpoints, restoredBase);
             machine.useOwnership(ownership);
+            machine.useLimits(limits);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, true);
             var profile = new ClusterProfile(followerInstall,
                     raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, true));
@@ -357,6 +359,7 @@ final class RatisPointNode implements AutoCloseable {
                 var install = new FollowerInstall(machine, publisher, group, identity, localId, directory,
                         beforeWrite, Duration.ofSeconds(60), Duration.ofMillis(reloadDeadline));
                 install.useReserve(storage.reserveBytes());
+                install.useLimits(limits);
                 machine.useInstall(install);
             }
             if (raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, true)) {
@@ -451,6 +454,7 @@ final class RatisPointNode implements AutoCloseable {
             watch.start();
             // Last: a start that fails before this point throws, and the close of its division is not a fail stop.
             machine.startedRunning();
+            limits.started(group.getGroupId());
             return node;
         } catch (IOException | RuntimeException | Error failure) {
             if (joining) {
@@ -541,7 +545,8 @@ final class RatisPointNode implements AutoCloseable {
 
     static final java.util.Map<Path, RebuildSeam> REBUILD_SEAMS = new java.util.concurrent.ConcurrentHashMap<>();
 
-    private static BaseRebuild.Settings rebuildSettings(RaftProperties properties, Path directory, long reserveBytes) {
+    private static BaseRebuild.Settings rebuildSettings(RaftProperties properties, Path directory, long reserveBytes,
+            Turns fetches) {
         String mode = properties.get(REBUILD_KEY, "automatic");
         if (!mode.equals("automatic") && !mode.equals("never")) {
             throw new IllegalArgumentException("The rebuild mode must be automatic or never");
@@ -557,7 +562,7 @@ final class RatisPointNode implements AutoCloseable {
         Consumer<String> standard = BaseRebuild.Settings.standardError();
         Consumer<String> events = seam == null ? standard : standard.andThen(seam.events());
         return new BaseRebuild.Settings(mode.equals("automatic"), Duration.ofMillis(idle), Duration.ofMillis(deadline),
-                reserveBytes, java.time.Clock.systemUTC(), seam == null ? step -> {} : seam.hook(), events);
+                reserveBytes, fetches, java.time.Clock.systemUTC(), seam == null ? step -> {} : seam.hook(), events);
     }
 
     /**
@@ -1791,9 +1796,21 @@ final class RatisPointNode implements AutoCloseable {
         return headroom;
     }
 
-    private static StorageSpace storageSpace(RaftProperties properties, Path directory) {
-        long reserve = storageReserve(properties);
-        long headroom = storageHeadroom(properties);
+    /** The checks of a voter's volume, which holds what every voter of the process needs. */
+    private static void requireVolume(Path directory, RaftProperties properties, ProcessLimits limits,
+            RaftGroupId group, boolean creating) throws IOException {
+        long needed = Math.addExact(storageReserve(properties), storageHeadroom(properties));
+        StorageSpace.requireVolume(directory, limits.ofAll(storageReserve(properties)),
+                limits.ofAll(storageHeadroom(properties)), limits.toStart(group, needed), creating);
+    }
+
+    /**
+     * The voters of a process share a volume, and a restart of the process needs the reserve of each of them. So the
+     * levels of all of them follow from the reserves and headrooms of all, and from the same free space.
+     */
+    private static StorageSpace storageSpace(RaftProperties properties, Path directory, ProcessLimits limits) {
+        long reserve = limits.ofAll(storageReserve(properties));
+        long headroom = limits.ofAll(storageHeadroom(properties));
         long spacing = properties.getLong(STORAGE_CHECKPOINT_SPACING_KEY,
                 StorageSpace.DEFAULT_CHECKPOINT_SPACING.toMillis());
         if (spacing <= 0 || spacing > Duration.ofDays(1).toMillis()) {

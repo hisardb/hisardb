@@ -122,7 +122,7 @@ final class PointHostProcess implements AutoCloseable {
             }
             String address = groups.getFirst().getPeer(id).getAddress();
             var host = RatisPointHost.open(root, id, Integer.parseInt(address.substring(address.indexOf(':') + 1)),
-                    PointHostProcess::following);
+                    groups.size(), PointHostProcess::following);
             if (dieAt.startsWith(CREATED)) {
                 String name = dieAt.substring(CREATED.length());
                 boolean grows = name.endsWith("+");

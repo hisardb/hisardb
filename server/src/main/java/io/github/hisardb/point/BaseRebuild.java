@@ -59,11 +59,12 @@ final class BaseRebuild {
      * How rebuilds run. {@code automatic} false refuses every rebuild ({@code hisardb.point.rebuild: never}).
      * {@code events} receives the fixed-prefix event lines.
      */
-    record Settings(boolean automatic, Duration idleTimeout, Duration deadline, long reserveBytes, Clock clock,
-            Hook hook, Consumer<String> events) {
+    record Settings(boolean automatic, Duration idleTimeout, Duration deadline, long reserveBytes, Turns fetches,
+            Clock clock, Hook hook, Consumer<String> events) {
         Settings {
             Objects.requireNonNull(idleTimeout, "idleTimeout");
             Objects.requireNonNull(deadline, "deadline");
+            Objects.requireNonNull(fetches, "fetches");
             Objects.requireNonNull(clock, "clock");
             Objects.requireNonNull(hook, "hook");
             Objects.requireNonNull(events, "events");
@@ -266,6 +267,22 @@ final class BaseRebuild {
         }
     }
 
+    private static CheckpointStage.Staged fetch(Path voterRoot, RaftPeer peer, CheckpointManifest.Identity identity,
+            RaftPeerId localId, long need, Path stage, long maxBytes, Duration remaining, Settings settings)
+            throws IOException {
+        try {
+            return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage, maxBytes,
+                    settings.idleTimeout(), remaining, settings.reserveBytes());
+        } catch (StorageSpace.SpaceLow low) {
+            // The set-aside roots are only diagnostic: free their space and try once more.
+            if (!clearDamaged(voterRoot)) {
+                throw low;
+            }
+            return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage, maxBytes,
+                    settings.idleTimeout(), remaining, settings.reserveBytes());
+        }
+    }
+
     /** One peer: fetch into a new root, verify against the log and witnesses, record, publish and swap in. */
     private static Rebuilt attempt(Path voterRoot, Path raft, RaftGroup group, Ownership ownership,
             RaftPeerId localId, SizeInBytes maxEntrySize, RaftPeer peer, CheckpointManifest.Identity identity,
@@ -278,16 +295,16 @@ final class BaseRebuild {
             publisher = CheckpointPublisher.create(newRoot, identity, LocalCheckpoints.MAX_BYTES);
             Path stage = publisher.stagingDirectory().resolve("rebuild-" + UUID.randomUUID());
             CheckpointStage.Staged staged;
-            try {
-                staged = CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage,
-                        publisher.maxBytes(), settings.idleTimeout(), remaining, settings.reserveBytes());
-            } catch (StorageSpace.SpaceLow low) {
-                // The set-aside roots are only diagnostic: free their space and try once more.
-                if (!clearDamaged(voterRoot)) {
-                    throw low;
+            long until = System.nanoTime() + remaining.toNanos();
+            try (var turn = settings.fetches().take(() -> System.nanoTime() - until >= 0)) {
+                if (turn == null) {
+                    throw new StorageErrors.CheckFailed("Another voter of this process fetched until the deadline");
                 }
-                staged = CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage,
-                        publisher.maxBytes(), settings.idleTimeout(), remaining, settings.reserveBytes());
+                staged = fetch(voterRoot, peer, identity, localId, need, stage, publisher.maxBytes(),
+                        Duration.ofNanos(Math.max(1, until - System.nanoTime())), settings);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new java.io.InterruptedIOException("Interrupted while waiting to fetch the base");
             }
             settings.hook().at(Step.FETCHED);
             var offered = new PointRecoveryWitness.Position(staged.manifest().term(), staged.manifest().index());

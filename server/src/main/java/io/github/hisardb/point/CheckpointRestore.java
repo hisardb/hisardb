@@ -19,16 +19,17 @@ final class CheckpointRestore {
      */
     static RocksPointStore restore(CheckpointPublisher publisher, Path generation, Identity identity, long maxBytes,
             RocksPointStore.BeforeWrite beforeWrite) throws IOException {
-        return restore(publisher, generation, null, identity, maxBytes, beforeWrite);
+        return restore(publisher, generation, null, identity, maxBytes, beforeWrite, StoreMemory.DEFAULTS);
     }
 
     /** With a non-null {@code staging}, builds there and renames to {@code generation} when complete. */
     static RocksPointStore restore(CheckpointPublisher publisher, Path generation, Path staging, Identity identity,
-            long maxBytes, RocksPointStore.BeforeWrite beforeWrite) throws IOException {
+            long maxBytes, RocksPointStore.BeforeWrite beforeWrite, StoreMemory memory) throws IOException {
         try (var pin = publisher.pin()) {
             CheckpointPublisher.Published base = pin.verify(identity, maxBytes);
             return RocksPointStore.restore(generation, base.data(), identity.incarnation(), base.term(), base.index(),
-                    beforeWrite, Files::createLink, staging, identity, base.manifest().isLegacy());
+                    beforeWrite, Files::createLink, staging, identity, base.manifest().isLegacy(),
+                    memory);
         }
     }
 }

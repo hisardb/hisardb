@@ -1,0 +1,189 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.google.protobuf.ByteString;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.apache.ratis.conf.RaftProperties;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+/** What the voters of a process share (ADR 0012 decision 4, M2-01d). */
+@Timeout(120)
+class ProcessLimitsTest {
+    private static final ByteString INCARNATION = PointFaultCluster.newIncarnation();
+
+    @TempDir
+    Path directory;
+
+    @Test
+    void aNodeHoldsAtMost48Voters() throws Exception {
+        for (int voters : new int[] {0, 49}) {
+            assertThrows(IllegalArgumentException.class, () -> RatisPointHost.open(directory,
+                    RaftPeerId.valueOf("point-1"), 1, voters, properties -> {}, null));
+        }
+        try (var cluster = new HostCluster(directory, 2, properties -> {})) {
+            var address = cluster.peers.getFirst().getAddress();
+            java.nio.file.Files.createDirectories(cluster.hostRoot(0));
+            try (var host = RatisPointHost.open(cluster.hostRoot(0), cluster.id(0),
+                    Integer.parseInt(address.substring(address.indexOf(':') + 1)), 1, properties -> {}, null)) {
+                host.start(cluster.voter(0, 0));
+                assertThrows(IllegalStateException.class, () -> host.start(cluster.voter(0, 1)));
+                assertFalse(java.nio.file.Files.exists(cluster.voterRoot(0, 1)), "nothing was created");
+            }
+        }
+    }
+
+    @Test
+    void everyVoterGetsAnEqualShareOfTheMemory() {
+        var properties = new RaftProperties();
+        ProcessLimits.divideLogCache(48, properties);
+        assertEquals(ProcessLimits.DEFAULT_LOG_CACHE_BYTES / 48,
+                RaftServerConfigKeys.Log.segmentCacheSizeMax(properties).getSize());
+        try (var limits = ProcessLimits.shared(48, properties)) {
+            assertEquals(ProcessLimits.DEFAULT_MEMTABLE_BYTES / 48, limits.memory().memtableBytes());
+        }
+        properties.setLong(ProcessLimits.MEMTABLES_KEY, 48 * ProcessLimits.MIN_MEMTABLE_BYTES - 1);
+        assertThrows(IllegalArgumentException.class, () -> ProcessLimits.shared(48, properties));
+    }
+
+    /**
+     * 48 stores that all write, and are all read after it. Each store may hold twice its share while it flushes, as
+     * RocksDB keeps the memtable that it flushes besides the next one, and the first blocks of the memtables of its
+     * other column families.
+     */
+    @Test
+    void theStoresOf48VotersStayInTheirMemory() throws Exception {
+        int voters = 48;
+        long cache = 16L << 20;
+        var properties = new RaftProperties();
+        properties.setLong(ProcessLimits.MEMTABLES_KEY, voters * ProcessLimits.MIN_MEMTABLE_BYTES);
+        properties.setLong(ProcessLimits.BLOCK_CACHE_KEY, cache);
+        var limits = ProcessLimits.shared(voters, properties);
+        var stores = new ArrayList<RocksPointStore>();
+        try {
+            for (int i = 0; i < voters; i++) {
+                stores.add(RocksPointStore.create(directory.resolve("store-" + i), INCARNATION,
+                        (term, index, command) -> {}, limits.memory()));
+                stores.getLast().advance(1, 0);
+                stores.getLast().apply(1, 1, new PointCommand.Bootstrap(INCARNATION, PointFaultCluster.NOW));
+            }
+            var random = new Random(48);
+            byte[] value = new byte[256 << 10];
+            long most = 0;
+            int writes = 48;
+            for (int n = 0; n < writes; n++) {
+                for (var store : stores) {
+                    random.nextBytes(value);
+                    store.apply(1, 2 + n, new PointCommand.Put(key(n), ByteString.copyFrom(value), INCARNATION,
+                            PointFaultCluster.uuidV7(PointFaultCluster.NOW, n), PointFaultCluster.NOW));
+                }
+                long sum = 0;
+                for (var store : stores) {
+                    long held = store.memtableBytes();
+                    assertTrue(held <= 2 * ProcessLimits.MIN_MEMTABLE_BYTES + (1 << 20), "one store holds " + held);
+                    sum += held;
+                }
+                most = Math.max(most, sum);
+            }
+            assertTrue(writes * (long) value.length > 2 * ProcessLimits.MIN_MEMTABLE_BYTES, "every store had to flush");
+            for (int n = 0; n < writes; n++) {
+                for (var store : stores) {
+                    assertTrue(store.apply(1, 2 + writes + n, new PointCommand.Get(key(n)))
+                            instanceof PointResult.Found);
+                }
+                long cached = limits.memory().blockCache().getUsage();
+                assertTrue(cached <= cache + (4 << 20), "the cache holds " + cached);
+            }
+            assertTrue(limits.memory().blockCache().getUsage() > cache / 2, "the stores do use the cache");
+            System.out.println("M2-01d memtables of " + voters + " stores: at most " + most + " bytes, cache "
+                    + limits.memory().blockCache().getUsage());
+        } finally {
+            for (var store : stores) {
+                store.close();
+            }
+            limits.close();
+        }
+    }
+
+    @Test
+    void turnsGoRoundInTheOrderOfTheAsking() throws Exception {
+        var turns = new Turns(1);
+        var order = new CopyOnWriteArrayList<Integer>();
+        var first = turns.take(() -> true);
+        var threads = new ArrayList<Thread>();
+        for (int i = 0; i < 5; i++) {
+            int me = i;
+            threads.add(Thread.ofPlatform().start(() -> {
+                try (var turn = turns.take(() -> false)) {
+                    order.add(me);
+                } catch (InterruptedException impossible) {
+                    order.add(-1);
+                }
+            }));
+            while (turns.waiting() <= i) {
+                Thread.sleep(1);
+            }
+        }
+        assertNull(turns.take(() -> true), "one that no longer wants it does not wait");
+        first.close();
+        first.close();
+        for (var thread : threads) {
+            thread.join();
+        }
+        assertEquals(List.of(0, 1, 2, 3, 4), order);
+        assertTrue(turns.idle());
+    }
+
+    @Test
+    void oneThatLeavesTheQueueDoesNotHoldUpTheOthers() throws Exception {
+        var turns = new Turns(1);
+        var held = turns.take(() -> false);
+        var leaves = new AtomicBoolean();
+        var results = new CopyOnWriteArrayList<String>();
+        var gone = Thread.ofPlatform().start(() -> {
+            try (var turn = turns.take(leaves::get)) {
+                results.add("" + turn);
+            } catch (InterruptedException impossible) {
+                results.add("interrupted");
+            }
+        });
+        while (turns.waiting() < 1) {
+            Thread.sleep(1);
+        }
+        var interrupted = Thread.ofPlatform().start(() -> {
+            try (var turn = turns.take(() -> false)) {
+                results.add("" + turn);
+            } catch (InterruptedException expected) {
+                results.add("interrupted");
+            }
+        });
+        while (turns.waiting() < 2) {
+            Thread.sleep(1);
+        }
+        leaves.set(true);
+        gone.join();
+        interrupted.interrupt();
+        interrupted.join();
+        assertEquals(List.of("null", "interrupted"), results);
+        held.close();
+        assertTrue(turns.idle());
+        turns.take(() -> false).close();
+    }
+
+    private static ByteString key(int n) {
+        return ByteString.copyFromUtf8("key-" + n);
+    }
+}

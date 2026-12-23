@@ -198,17 +198,31 @@ final class RocksPointStore implements AutoCloseable {
         }
     }
 
+    /** The bytes that the memtables of this store hold now, those being flushed included. */
+    long memtableBytes() throws IOException {
+        try {
+            return db.getAggregatedLongProperty("rocksdb.cur-size-all-mem-tables");
+        } catch (RocksDBException e) {
+            throw new IOException("Could not read the memtable size", e);
+        }
+    }
+
     /** Creates a new, exclusively owned directory for a verified fresh genesis. */
     static RocksPointStore create(Path directory, ByteString incarnation) throws IOException {
         return create(directory, incarnation, MAX_OUTCOMES);
     }
 
     static RocksPointStore create(Path directory, ByteString incarnation, int outcomeBudget) throws IOException {
-        return create(directory, incarnation, outcomeBudget, NO_GATE);
+        return create(directory, incarnation, outcomeBudget, NO_GATE, StoreMemory.DEFAULTS);
     }
 
     static RocksPointStore create(Path directory, ByteString incarnation, BeforeWrite beforeWrite) throws IOException {
-        return create(directory, incarnation, MAX_OUTCOMES, beforeWrite);
+        return create(directory, incarnation, beforeWrite, StoreMemory.DEFAULTS);
+    }
+
+    static RocksPointStore create(Path directory, ByteString incarnation, BeforeWrite beforeWrite, StoreMemory memory)
+            throws IOException {
+        return create(directory, incarnation, MAX_OUTCOMES, beforeWrite, memory);
     }
 
     /**
@@ -216,13 +230,13 @@ final class RocksPointStore implements AutoCloseable {
      * durable. RocksDB needs several files before a store can be read, and a later restart refuses a generation it
      * cannot read, because it could have been a witness. A leftover staging directory is never read (M1-42).
      */
-    static RocksPointStore create(Path directory, Path staging, ByteString incarnation, BeforeWrite beforeWrite)
-            throws IOException {
-        create(staging, incarnation, MAX_OUTCOMES, beforeWrite).close();
+    static RocksPointStore create(Path directory, Path staging, ByteString incarnation, BeforeWrite beforeWrite,
+            StoreMemory memory) throws IOException {
+        create(staging, incarnation, MAX_OUTCOMES, beforeWrite, memory).close();
         force(staging);
         Files.move(staging, directory, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
         force(directory.getParent());
-        return open(directory, incarnation, MAX_OUTCOMES, beforeWrite, false);
+        return open(directory, incarnation, MAX_OUTCOMES, beforeWrite, false, memory);
     }
 
     /**
@@ -281,26 +295,27 @@ final class RocksPointStore implements AutoCloseable {
     }
 
     private static RocksPointStore create(Path directory, ByteString incarnation, int outcomeBudget,
-            BeforeWrite beforeWrite) throws IOException {
+            BeforeWrite beforeWrite, StoreMemory memory) throws IOException {
         Objects.requireNonNull(beforeWrite, "beforeWrite");
         if (incarnation == null || incarnation.size() != ID_BYTES
                 || outcomeBudget < 1 || outcomeBudget > MAX_OUTCOMES) {
             throw new IllegalArgumentException("Invalid point store genesis configuration");
         }
         Files.createDirectory(directory);
-        return open(directory, incarnation, outcomeBudget, beforeWrite, true);
+        return open(directory, incarnation, outcomeBudget, beforeWrite, true, memory);
     }
 
     /** Opens a generation without any state. With {@code missing} RocksDB creates it. */
     private static RocksPointStore open(Path directory, ByteString incarnation, int outcomeBudget,
-            BeforeWrite beforeWrite, boolean missing) throws IOException {
+            BeforeWrite beforeWrite, boolean missing, StoreMemory memory) throws IOException {
         RocksDB.loadLibrary();
         var handles = new ArrayList<ColumnFamilyHandle>();
         RocksDB opened = null;
         var passes = new ValueCompactor.Passes(directory);
-        try (var options = writableOptions().setCreateIfMissing(missing).setCreateMissingColumnFamilies(missing)
+        try (var options = memory.apply(writableOptions()).setCreateIfMissing(missing).setCreateMissingColumnFamilies(missing)
                 .setListeners(List.of(passes));
-                var familyOptions = familyOptions(); var valuesOptions = valuesOptions()) {
+                var familyOptions = memory.apply(familyOptions());
+                var valuesOptions = memory.apply(valuesOptions())) {
             var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
                     new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), valuesOptions),
                     new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),
@@ -358,12 +373,12 @@ final class RocksPointStore implements AutoCloseable {
     static RocksPointStore restore(Path directory, Path checkpointData, ByteString incarnation, long expectedTerm,
             long expectedIndex, BeforeWrite beforeWrite, FileLinker linker, Path staging) throws IOException {
         return restore(directory, checkpointData, incarnation, expectedTerm, expectedIndex, beforeWrite, linker,
-                staging, null, false);
+                staging, null, false, StoreMemory.DEFAULTS);
     }
 
     static RocksPointStore restore(Path directory, Path checkpointData, ByteString incarnation, long expectedTerm,
             long expectedIndex, BeforeWrite beforeWrite, FileLinker linker, Path staging,
-            CheckpointManifest.Identity expectedIdentity, boolean legacy) throws IOException {
+            CheckpointManifest.Identity expectedIdentity, boolean legacy, StoreMemory memory) throws IOException {
         Objects.requireNonNull(beforeWrite, "beforeWrite");
         Objects.requireNonNull(linker, "linker");
         if (incarnation == null || incarnation.size() != ID_BYTES || expectedTerm < 0 || expectedIndex < 0
@@ -386,10 +401,11 @@ final class RocksPointStore implements AutoCloseable {
                 force(directory.getParent());
                 force(staging.getParent());
             }
-            try (var options = writableOptions().setCreateIfMissing(false).setCreateMissingColumnFamilies(false)
+            try (var options = memory.apply(writableOptions()).setCreateIfMissing(false).setCreateMissingColumnFamilies(false)
                     .setParanoidChecks(true).setWalRecoveryMode(WALRecoveryMode.AbsoluteConsistency)
                     .setListeners(List.of(passes));
-                    var familyOptions = familyOptions(); var valuesOptions = valuesOptions()) {
+                    var familyOptions = memory.apply(familyOptions());
+                var valuesOptions = memory.apply(valuesOptions())) {
                 var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
                         new ColumnFamilyDescriptor("values".getBytes(StandardCharsets.US_ASCII), valuesOptions),
                         new ColumnFamilyDescriptor("outcomes".getBytes(StandardCharsets.US_ASCII), familyOptions),

@@ -125,7 +125,8 @@ class CheckpointPublisherTest {
         assertThrows(IOException.class, () -> CheckpointPublisher.open(root, IDENTITY, LIMIT));
         Path missingBinding = temp.resolve("missing-v2-binding");
         assertThrows(IOException.class, () -> RocksPointStore.restore(missingBinding, data, INCARNATION, 1, 1,
-                (term, index, command) -> {}, Files::createLink, null, IDENTITY, false));
+                (term, index, command) -> {}, Files::createLink, null, IDENTITY, false,
+                StoreMemory.DEFAULTS));
         assertFalse(Files.exists(missingBinding));
         try (var publisher = CheckpointPublisher.open(root, IDENTITY, legacyIdentity, LIMIT, cut -> {}, false);
                 var restored = CheckpointRestore.restore(publisher, temp.resolve("from-v1"), IDENTITY, LIMIT,

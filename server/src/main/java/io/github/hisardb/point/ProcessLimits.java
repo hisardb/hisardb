@@ -1,0 +1,154 @@
+package io.github.hisardb.point;
+
+import io.github.hisardb.placement.KeyspaceMap;
+import java.util.HashSet;
+import java.util.Set;
+import org.apache.ratis.conf.RaftProperties;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.util.SizeInBytes;
+import org.rocksdb.LRUCache;
+import org.rocksdb.RocksDB;
+
+/**
+ * What the voters of one process share (ADR 0012 decision 4): memory, the free space of their volume and the heavy
+ * background work. The number of voters is fixed when the process starts.
+ *
+ * <p>Memory that a group fills by writing is divided evenly, so that no group can take the share of another. RocksDB's
+ * own limit across stores would not do that: only the store that writes flushes, so full memtables of idle stores would
+ * leave a busy one flushing at every write. The block cache is one for all, because it only loses speed.
+ */
+final class ProcessLimits implements AutoCloseable {
+    static final int MAX_VOTERS = KeyspaceMap.MAX_VOTERS_PER_NODE;
+
+    /** The bytes of the block cache of all stores. */
+    static final String BLOCK_CACHE_KEY = "hisardb.point.process.block-cache-bytes";
+
+    static final long DEFAULT_BLOCK_CACHE_BYTES = 512L << 20;
+
+    /** The bytes that the memtables of all stores may hold before they flush. */
+    static final String MEMTABLES_KEY = "hisardb.point.process.memtable-bytes";
+
+    static final long DEFAULT_MEMTABLE_BYTES = 512L << 20;
+
+    /** The bytes of closed Raft log segments that all voters keep in memory. The open segments come on top. */
+    static final String LOG_CACHE_KEY = "hisardb.point.process.log-cache-bytes";
+
+    static final long DEFAULT_LOG_CACHE_BYTES = 512L << 20;
+
+    /** How many voters hash and publish a checkpoint at once. */
+    static final String CHECKPOINTS_KEY = "hisardb.point.process.checkpoints";
+
+    static final int DEFAULT_CHECKPOINTS = 2;
+
+    /** Below this a store would flush files of a few hundred kilobytes. */
+    static final long MIN_MEMTABLE_BYTES = 4L << 20;
+
+    private final int voters;
+    private final StoreMemory memory;
+    private final Turns checkpoints;
+    /** One, because each step takes the room above the reserve as it finds it. */
+    private final Turns compactions = new Turns(1);
+    /** One, because each image is checked against the free space as it finds it. */
+    private final Turns fetches = new Turns(1);
+    /** The voters that have started in this process. Guarded by this. */
+    private final Set<RaftGroupId> started = new HashSet<>();
+
+    private ProcessLimits(int voters, StoreMemory memory, int checkpoints) {
+        this.voters = voters;
+        this.memory = memory;
+        this.checkpoints = new Turns(checkpoints);
+    }
+
+    /** For a voter that has the process for itself: nothing is divided, and RocksDB and Ratis keep their defaults. */
+    static ProcessLimits single() {
+        return new ProcessLimits(1, StoreMemory.DEFAULTS, 1);
+    }
+
+    static ProcessLimits shared(int voters, RaftProperties properties) {
+        if (voters < 1 || voters > MAX_VOTERS) {
+            throw new IllegalArgumentException("A node holds 1 to " + MAX_VOTERS + " voters, not " + voters);
+        }
+        long cache = positive(properties, BLOCK_CACHE_KEY, DEFAULT_BLOCK_CACHE_BYTES);
+        long memtables = positive(properties, MEMTABLES_KEY, DEFAULT_MEMTABLE_BYTES);
+        if (memtables / voters < MIN_MEMTABLE_BYTES) {
+            throw new IllegalArgumentException(MEMTABLES_KEY + " gives each of " + voters + " voters less than "
+                    + MIN_MEMTABLE_BYTES + " bytes");
+        }
+        int checkpoints = properties.getInt(CHECKPOINTS_KEY, DEFAULT_CHECKPOINTS);
+        if (checkpoints < 1) {
+            throw new IllegalArgumentException(CHECKPOINTS_KEY + " must be positive");
+        }
+        RocksDB.loadLibrary();
+        return new ProcessLimits(voters, new StoreMemory(new LRUCache(cache, -1, false, 0.5), memtables / voters),
+                checkpoints);
+    }
+
+    /** Sets each voter's share of the Raft log cache, which Ratis reads from the server's properties. */
+    static void divideLogCache(int voters, RaftProperties properties) {
+        long share = positive(properties, LOG_CACHE_KEY, DEFAULT_LOG_CACHE_BYTES) / voters;
+        if (properties.get(RaftServerConfigKeys.Log.SEGMENT_CACHE_SIZE_MAX_KEY) == null) {
+            RaftServerConfigKeys.Log.setSegmentCacheSizeMax(properties, SizeInBytes.valueOf(Math.min(share,
+                    RaftServerConfigKeys.Log.SEGMENT_CACHE_SIZE_MAX_DEFAULT.getSize())));
+        }
+    }
+
+    private static long positive(RaftProperties properties, String key, long byDefault) {
+        long value = properties.getLong(key, byDefault);
+        if (value < 1) {
+            throw new IllegalArgumentException(key + " must be positive");
+        }
+        return value;
+    }
+
+    int voters() {
+        return voters;
+    }
+
+    StoreMemory memory() {
+        return memory;
+    }
+
+    Turns checkpoints() {
+        return checkpoints;
+    }
+
+    Turns compactions() {
+        return compactions;
+    }
+
+    Turns fetches() {
+        return fetches;
+    }
+
+    /** What the voters need together of a size that each of them needs on the volume they share. */
+    long ofAll(long bytesOfOne) {
+        return Math.multiplyExact(bytesOfOne, voters);
+    }
+
+    /**
+     * What must be free for {@code group} to start: its own need and that of every voter that has not started in this
+     * process yet. Those that started have already used theirs.
+     */
+    synchronized long toStart(RaftGroupId group, long bytesOfOne) {
+        int others = voters - started.size() - (started.contains(group) ? 0 : 1);
+        return Math.multiplyExact(bytesOfOne, 1 + Math.max(0, others));
+    }
+
+    synchronized void started(RaftGroupId group) {
+        started.add(group);
+    }
+
+    /** Whether no voter holds or waits for a turn. */
+    boolean idle() {
+        return checkpoints.idle() && compactions.idle() && fetches.idle();
+    }
+
+    /** Only after every store has closed. */
+    @Override
+    public void close() {
+        if (memory.blockCache() != null) {
+            memory.blockCache().close();
+        }
+    }
+}

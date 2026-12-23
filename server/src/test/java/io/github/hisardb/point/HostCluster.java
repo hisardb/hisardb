@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import com.google.protobuf.ByteString;
@@ -149,7 +150,7 @@ final class HostCluster implements AutoCloseable {
     private RatisPointHost open(int host) throws IOException {
         String address = peers.get(host).getAddress();
         return RatisPointHost.open(hostRoot(host), id(host), Integer.parseInt(address.substring(address.indexOf(':') + 1)),
-                tuning, (reason, cause) -> {
+                groups.size(), tuning, (reason, cause) -> {
                     var text = new java.io.StringWriter();
                     if (cause != null) {
                         cause.printStackTrace(new java.io.PrintWriter(text));
@@ -309,6 +310,7 @@ final class HostCluster implements AutoCloseable {
             try {
                 if (host != null) {
                     host.close();
+                    assertTrue(host.limits().idle(), "a closed voter leaves no turn behind");
                 }
             } catch (IOException failed) {
                 failure = failed;
