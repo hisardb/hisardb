@@ -18,6 +18,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -59,8 +60,14 @@ class PointHistoryStormIT {
     private static final int KEYS = 4;
     /** Clients move to new keys after this time, which bounds the history of each key. */
     private static final long KEY_LIFE_NANOS = TimeUnit.SECONDS.toNanos(6);
-    /** How often each voter is asked for the key that was written last. No question waits for the one before. */
+    /**
+     * How often a voter is asked for the key that was written last. No question waits for the one before. The newest
+     * leader is asked less often: it syncs an entry for each Get, and would do little else.
+     */
     private static final int PROBE_MILLIS = 20;
+    private static final int LEADER_PROBE_MILLIS = 250;
+    /** How often a fault that took no effect is tried again at the end, for longer than an election takes. */
+    private static final int EXTRA_STEPS = 12;
     private static final int MAX_PROBES = 200;
     private static final Duration LIMIT = Duration.ofSeconds(90);
 
@@ -191,9 +198,10 @@ class PointHistoryStormIT {
             var violation = LinearizableHistory.check(operations);
             System.out.println("HISTORY seed=" + seed + " operations=" + operations.size() + " reads=" + reads
                     + " unknown outcomes=" + unknown + " acknowledged and sent again=" + resent + " refused=" + refused
-                    + " terms=" + firstTerm + ".." + lastTerm + " faults=" + met + " dropped tails="
-                    + cluster.droppedTails() + " checked in "
-                    + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - checking) + "ms");
+                    + " terms=" + firstTerm + ".." + lastTerm + " faults=" + met + " installs="
+                    + cluster.installs() + " dropped tails="
+                    + cluster.droppedTails() + " longest pauses=" + pauses(operations) + " checked in "
+                    + millis(System.nanoTime() - checking) + "ms");
             assertTrue(violation.isEmpty(), () -> violation.orElseThrow().toString());
             cluster.assertOneLeaderPerTerm();
             var expected = new TreeMap<String, String>();
@@ -211,20 +219,24 @@ class PointHistoryStormIT {
             var due = new ArrayList<Fault>();
             var running = new ArrayList<FutureTask<Void>>();
             long until = began + TimeUnit.SECONDS.toNanos(SECONDS);
-            // At most two rounds more, for a kind that took no effect so far.
-            int extra = 2 * Fault.values().length;
+            int extra = 0;
             try {
-                while (System.nanoTime() < until || met.containsValue(0) && extra-- > 0) {
-                    var step = step(random, due);
+                while (System.nanoTime() < until || met.containsValue(0) && extra++ < EXTRA_STEPS) {
+                    var step = extra == 0 ? step(random, due) : new Step(random.nextInt(1_200), met.entrySet().stream()
+                            .filter(kind -> kind.getValue() == 0).findFirst().orElseThrow().getKey(), 0, 4_000, 200, false);
                     System.out.println("HISTORY seed=" + seed + " at "
-                            + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began) + "ms " + step);
+                            + millis(now()) + "ms " + step);
                     TimeUnit.MILLISECONDS.sleep(step.gapMillis());
                     cluster.supervise();
                     throwFailure();
                     var task = new FutureTask<Void>(() -> {
-                        if (apply(step)) {
+                        long from = now();
+                        boolean took = apply(step);
+                        if (took) {
                             met.merge(step.fault(), 1, Integer::sum);
                         }
+                        System.out.println("HISTORY seed=" + seed + "   " + step.fault() + " from " + millis(from)
+                                + "ms to " + millis(now()) + "ms" + (took ? "" : " without effect"));
                         return null;
                     });
                     running.add(task);
@@ -355,6 +367,19 @@ class PointHistoryStormIT {
             }
         }
 
+        private static long millis(long nanos) {
+            return TimeUnit.NANOSECONDS.toMillis(nanos);
+        }
+
+        /** The longest times in which no mutation was acknowledged: where the group stood still. */
+        private static String pauses(List<Operation> operations) {
+            var ends = operations.stream().filter(operation -> operation.kind() != Kind.GET && operation.known())
+                    .mapToLong(Operation::end).sorted().toArray();
+            return java.util.stream.IntStream.range(1, ends.length).boxed()
+                    .sorted(Comparator.comparingLong((Integer i) -> ends[i - 1] - ends[i])).limit(3)
+                    .map(i -> millis(ends[i] - ends[i - 1]) + "ms at " + millis(ends[i - 1]) + "ms").toList().toString();
+        }
+
         private long now() {
             return System.nanoTime() - began;
         }
@@ -378,7 +403,7 @@ class PointHistoryStormIT {
             var open = new Semaphore(MAX_PROBES);
             try {
                 while (!ended) {
-                    TimeUnit.MILLISECONDS.sleep(PROBE_MILLIS);
+                    TimeUnit.MILLISECONDS.sleep(cluster.claimedLeader() == slot ? LEADER_PROBE_MILLIS : PROBE_MILLIS);
                     String key = lastWritten;
                     if (key == null || !open.tryAcquire()) {
                         continue;
@@ -499,7 +524,7 @@ class PointHistoryStormIT {
         Path keepHistory() throws IOException {
             Path kept = Files.createDirectories(Path.of(System.getProperty("basedir", ".")).resolve("target")
                     .resolve("child-consoles")).resolve("history-" + seed + ".txt");
-            Files.write(kept, history.stream().sorted(java.util.Comparator.comparingLong(Operation::start))
+            Files.write(kept, history.stream().sorted(Comparator.comparingLong(Operation::start))
                     .map(Operation::toString).toList(), StandardCharsets.UTF_8);
             return kept.toAbsolutePath();
         }

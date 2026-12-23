@@ -192,6 +192,15 @@ final class VoterProcesses implements AutoCloseable {
         assertFalse(leaders.isEmpty(), "the consoles name the leaders");
     }
 
+    /** How many bases the voters installed, over every process of this cluster. */
+    long installs() throws IOException {
+        long installs = 0;
+        for (var process : everStarted) {
+            installs += process.installSteps().stream().filter(FollowerInstall.Step.REOPENED.name()::equals).count();
+        }
+        return installs;
+    }
+
     /** How often {@link #supervise} restarted a voter that dropped its uncommitted entries. */
     int droppedTails() {
         return droppedTails;
