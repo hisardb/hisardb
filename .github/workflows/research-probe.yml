@@ -53,8 +53,12 @@ on:
         default: '20000'
         type: string
       value_bytes:
-        description: 'Value size in bytes (StoreSyncThroughputProbe)'
+        description: 'Value size in bytes (StoreSyncThroughputProbe, GroupCountProbe, NodeLossDisks)'
         default: '128'
+        type: string
+      mb_per_s:
+        description: 'Bandwidth of each modeled disk, 0 for no limit (NodeLossDisks)'
+        default: '0'
         type: string
       noise:
         description: 'Threads that sync to the same disk during the measurement (AdmissionThroughputProbe, ApplyPauseProbe)'
@@ -270,13 +274,16 @@ jobs:
           SIZES: ${{ inputs.sizes }}
           SAMPLES: ${{ inputs.samples }}
           TIMEOUT: ${{ matrix.timeout }}
+          VALUE_BYTES: ${{ inputs.value_bytes }}
+          MB_PER_S: ${{ inputs.mb_per_s }}
           WRITERS: ${{ inputs.writers }}
           DISK: ${{ matrix.disk }}
         run: |
-          [[ "$SIZES" =~ ^[0-9]+(,[0-9]+)*$ && "$SAMPLES" =~ ^[0-9]+$ && "$WRITERS" =~ ^[0-9]+$ ]] \
+          [[ "$SIZES" =~ ^[0-9]+(,[0-9]+)*$ && "$SAMPLES" =~ ^[0-9]+$ && "$WRITERS" =~ ^[0-9]+$ \
+            && "$VALUE_BYTES" =~ ^[0-9]+$ && "$MB_PER_S" =~ ^[0-9]+$ ]] \
             || { echo "Invalid inputs"; exit 1; }
           read -r latency depth <<< "$DISK"
           read -r min max <<< "$TIMEOUT"
           scripts/research/group_count_disks.sh loss \
             "$RUNNER_TEMP/probe:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" "$SIZES" "$WRITERS" \
-            "$SAMPLES" "$latency" "$depth" "$min" "$max"
+            "$SAMPLES" "$latency" "$depth" "$min" "$max" "$VALUE_BYTES" "$MB_PER_S"

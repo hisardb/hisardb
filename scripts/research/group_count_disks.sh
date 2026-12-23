@@ -5,8 +5,9 @@
 #   group_count_disks.sh measure CLASSPATH GROUPS WRITERS SECONDS LATENCY_US DEPTH
 # runs GroupCountProbe for each number of GROUPS (separated by commas) with all three hosts on one device, and again
 # with a device for each host.
-#   group_count_disks.sh loss CLASSPATH GROUPS WRITERS ROUNDS LATENCY_US DEPTH MIN_MS MAX_MS
-# runs NodeLossProbe with a device for each host and an election timeout from MIN_MS to MAX_MS (M1-28).
+#   group_count_disks.sh loss CLASSPATH GROUPS WRITERS ROUNDS LATENCY_US DEPTH MIN_MS MAX_MS VALUE_BYTES [MB_PER_S]
+# runs NodeLossProbe with a device for each host and an election timeout from MIN_MS to MAX_MS (M1-28). Large values
+# need MB_PER_S, a limit of each device: every written block stays in memory.
 #
 # The devices are null_blk disks in memory: a request takes LATENCY_US, and DEPTH requests run at once, so a device
 # completes at most DEPTH / LATENCY_US requests. Only written blocks take memory, so they can look large enough for the
@@ -22,11 +23,11 @@ sync_time() { # directory
   echo "RESULT $1: $(((ended - began) / 500000)) us for each synced 4 KiB write"
 }
 
-device() { # number latency_us depth
+device() { # number latency_us depth [mb_per_s]
   local config=/sys/kernel/config/nullb/nullb$1
   sudo mkdir "$config"
   for setting in size=131072 memory_backed=1 queue_mode=2 irqmode=2 submit_queues=1 cache_size=64 \
-      "completion_nsec=$(($2 * 1000))" "hw_queue_depth=$3"; do
+      "completion_nsec=$(($2 * 1000))" "hw_queue_depth=$3" "mbps=${4:-0}"; do
     echo "${setting#*=}" | sudo tee "$config/${setting%%=*}" > /dev/null
   done
   echo 1 | sudo tee "$config/power" > /dev/null
@@ -90,12 +91,12 @@ case "$1" in
       work="$RUNNER_TEMP/loss-$groups"
       clear_devices
       for host in 0 1 2; do
-        device "$host" "$6" "$7"
+        device "$host" "$6" "$7" "${11:-0}"
         mounted "$host" "$work/groups-$groups/host-$host"
       done
       java --enable-native-access=ALL-UNNAMED -Xmx5g -cp "$2" io.github.hisardb.point.NodeLossProbe \
-        "$work" "$groups" "$4" "$5" 128 "$8" "$9" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' \
-        | sed "s/^timeout/RESULT latency $6 us depth $7 timeout/"
+        "$work" "$groups" "$4" "$5" "${10}" "$8" "$9" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' \
+        | sed "s/^timeout/RESULT latency $6 us depth $7 values ${10} bytes MB\/s ${11:-0} timeout/"
     done
     ;;
 esac
