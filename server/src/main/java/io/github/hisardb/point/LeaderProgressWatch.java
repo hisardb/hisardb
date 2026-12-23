@@ -23,10 +23,11 @@ final class LeaderProgressWatch implements AutoCloseable {
         /** Committed entries are not applied. */
         APPLY("the applied index did not move although committed entries wait"),
         /**
-         * The lock of an admission or of an apply stays taken. Requests do not take the second one (M1-39): while
+         * The lock of an admission or of an apply stays taken, or the directory of the Raft log is not read to the end,
+         * without which nothing is admitted for long ({@link ReplayDebt}). Requests do not take the second one (M1-39): while
          * they arrive, their committed entries wait and {@link #APPLY} runs as well. This one also sees it before.
          */
-        ADMISSION("a lock that every request needs before or after its proposal stayed taken"),
+        ADMISSION("what every request needs before or after its proposal, a lock or the size of the log, stayed taken"),
         /**
          * Entries appended to the Raft log are not flushed. Ratis never commits past the leader's own flushed index, so
          * this holds the group also while both followers have the entries.
@@ -56,7 +57,7 @@ final class LeaderProgressWatch implements AutoCloseable {
         /** The last index of the Raft log. It may wait for the log's lock. */
         long appended();
 
-        /** Takes and releases the locks of an admission and of an apply. */
+        /** Takes and releases the lock of an apply, and waits for a reading of the log's directory that runs now. */
         void passAdmission();
     }
 

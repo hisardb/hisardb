@@ -226,7 +226,10 @@ class PointHistoryStormIT {
                     .forEach(operation -> expected.put(operation.key(), operation.value()));
             var stored = cluster.stopAndReadValues();
             assertEquals(expected, stored, "the voters hold what the clients read last");
-            assertTrue(pauses(operations).getFirst().nanos() < LIMIT.toNanos(), "mutations went on to the end");
+            // Two thirds of a short run, so that a group which stops to write early does not pass.
+            long pause = Math.min(LIMIT.toSeconds(), Math.max(40, SECONDS * 2L / 3));
+            assertTrue(pauses(operations).getFirst().nanos() < TimeUnit.SECONDS.toNanos(pause),
+                    "mutations went on to the end, without a pause of " + pause + " s");
             assertTrue(!met.containsValue(0), "every kind of fault took effect: " + met);
             assertTrue(unknown > 0 && resent.sum() > 0 && lastTerm > firstTerm, "outcomes were unknown, mutations were"
                     + " sent again and the leader changed");
@@ -318,9 +321,14 @@ class PointHistoryStormIT {
                 case FOLLOWER_CUT_OFF -> {
                     cluster.isolate(follower);
                     int before = history.size();
-                    TimeUnit.MILLISECONDS.sleep(step.millis());
+                    // What was on its way may still arrive.
+                    long settle = Math.min(100, step.millis() / 2);
+                    TimeUnit.MILLISECONDS.sleep(settle);
+                    long flushed = flushed(follower);
+                    TimeUnit.MILLISECONDS.sleep(step.millis() - settle);
+                    boolean stood = flushed >= 0 && flushed(follower) == flushed;
                     cluster.healAll();
-                    return history.size() > before;
+                    return stood && history.size() > before;
                 }
                 case SLOW_SYNC -> {
                     var voter = cluster.voter(step.follower() == 0 ? leader : follower);
@@ -363,6 +371,14 @@ class PointHistoryStormIT {
                     throw failed;
                 }
                 return false;
+            }
+        }
+
+        private long flushed(int slot) {
+            try {
+                return cluster.voter(slot).progress().flushed();
+            } catch (IOException | RuntimeException starting) {
+                return -1;
             }
         }
 
@@ -516,6 +532,9 @@ class PointHistoryStormIT {
 
         private record Mutation(PutRequest put, DeleteRequest delete, long madeAt) {}
 
+        /** To be sent again around the time at which its outcome expires. */
+        private record Aging(Mutation mutation, long againAtMillis) {}
+
         private boolean send(Mutation mutation, int slot) {
             var voter = cluster.voter(slot);
             try {
@@ -541,7 +560,7 @@ class PointHistoryStormIT {
             private int asked;
             private final ArrayDeque<Mutation> acknowledged = new ArrayDeque<>();
             /** Acknowledged mutations that wait until their outcome is about to expire. */
-            private final ArrayDeque<Mutation> aging = new ArrayDeque<>();
+            private final ArrayDeque<Aging> aging = new ArrayDeque<>();
 
             Client(String name, Random random) {
                 this.name = name;
@@ -575,8 +594,8 @@ class PointHistoryStormIT {
                         } else {
                             mutate(key, choice >= 90);
                         }
-                        if (!aging.isEmpty() && millis(now() - aging.getFirst().madeAt()) > 57_000 + random.nextInt(8_000)
-                                && send(aging.removeFirst(), asked)) {
+                        if (!aging.isEmpty() && millis(now()) > aging.getFirst().againAtMillis()
+                                && send(aging.removeFirst().mutation(), asked)) {
                             resent.increment();
                         }
                         if (acknowledged.size() > 5 && random.nextInt(4) == 0) {
@@ -607,7 +626,11 @@ class PointHistoryStormIT {
                     if (send(mutation, asked)) {
                         end = now();
                         lastWritten = key;
-                        (random.nextInt(20) == 0 ? aging : acknowledged).add(mutation);
+                        if (random.nextInt(20) == 0) {
+                            aging.add(new Aging(mutation, millis(start) + 57_000 + random.nextInt(8_000)));
+                        } else {
+                            acknowledged.add(mutation);
+                        }
                     } else {
                         another();
                     }

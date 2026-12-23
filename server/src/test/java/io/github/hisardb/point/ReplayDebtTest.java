@@ -182,10 +182,16 @@ class ReplayDebtTest {
                 var unknown = assertThrows(RatisPointNode.UnavailableException.class, () -> debt.admit(2, true, 1));
                 assertTrue(unknown.getMessage().contains("nothing was proposed"));
                 assertEquals(2, debt.inFlight());
+                var watch = Thread.ofPlatform().daemon().start(debt::awaitSampling);
+                watch.join(300);
+                assertTrue(watch.isAlive(), "the progress watch sees the reading that does not end");
+                release.countDown();
+                watch.join();
             } finally {
                 release.countDown();
             }
             stuck.get();
+            debt.awaitSampling();
         }
         assertEquals(100 + 200 + 1, debt.estimate(), "the sample may have missed what was admitted meanwhile");
         debt.admit(2, true, 1);

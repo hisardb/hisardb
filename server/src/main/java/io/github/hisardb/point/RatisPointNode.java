@@ -62,7 +62,7 @@ final class RatisPointNode implements AutoCloseable {
      * What Ratis lets wait on a leader. Both stay below the limits of the log's queue: a request that finds the queue
      * full waits for it with its thread and Ratis's server lock, without a time limit, and with it every later request
      * of the group (M1-39). At these limits a request is refused at once instead. The difference holds the framing of
-     * the entries and Ratis's own ones.
+     * the entries and Ratis's own ones. It does not cover what a new leader still has in the queue from an earlier term.
      */
     static final SizeInBytes PENDING_BYTES = SizeInBytes.valueOf("24MB");
     static final int PENDING_ELEMENTS = 4_096;
@@ -862,7 +862,7 @@ final class RatisPointNode implements AutoCloseable {
         public void passAdmission() {
             var debt = replayDebt;
             if (debt != null) {
-                debt.inFlight();
+                debt.awaitSampling();
             }
             stateMachine.passMonitor();
         }
@@ -1753,7 +1753,10 @@ final class RatisPointNode implements AutoCloseable {
         var limits = new ReplayDebt.Limits(properties.getLong(REPLAY_DEBT_MAX_KEY, reserve / 5),
                 properties.getLong(REPLAY_DEBT_READ_ALLOWANCE_KEY, ReplayDebt.DEFAULT_READ_ALLOWANCE_BYTES),
                 ReplayDebt.DEFAULT_ENTRY_OVERHEAD_BYTES);
-        ReplayDebt.requireFits(limits, reserve, RaftServerConfigKeys.Write.byteLimit(properties).getSize(),
+        // A sample misses what still waits in the log's queue: what is pending, and at a new term also older entries.
+        long unwritten = Math.max(RaftServerConfigKeys.Write.byteLimit(properties).getSize(),
+                RaftServerConfigKeys.Log.queueByteLimit(properties).getSize());
+        ReplayDebt.requireFits(limits, reserve, unwritten,
                 RaftServerConfigKeys.Write.elementLimit(properties),
                 RaftServerConfigKeys.Log.segmentSizeMax(properties).getSize(), RocksPointStore.fixedGenerationBytes());
         return limits;

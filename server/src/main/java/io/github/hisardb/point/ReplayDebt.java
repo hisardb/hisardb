@@ -79,6 +79,7 @@ final class ReplayDebt {
     private boolean sampled;
     /** Whether a thread samples now, and the bytes admitted since it began. */
     private boolean sampling;
+    private long samplings;
     private long admittedMeanwhile;
     private long estimate;
     private volatile long lastEstimate;
@@ -173,6 +174,25 @@ final class ReplayDebt {
         inFlight--;
     }
 
+    /**
+     * Waits for the end of a sampling that runs now, without a limit. For {@link LeaderProgressWatch}: while a sampling
+     * does not end nobody else samples, so in time the leader admits nothing.
+     */
+    synchronized void awaitSampling() {
+        long running = samplings;
+        boolean interrupted = false;
+        while (sampling && samplings == running) {
+            try {
+                wait();
+            } catch (InterruptedException ignored) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     synchronized int inFlight() {
         return inFlight;
     }
@@ -213,6 +233,7 @@ final class ReplayDebt {
                 return;
             }
             sampling = true;
+            samplings++;
             admittedMeanwhile = 0;
         }
         long total = -1;
