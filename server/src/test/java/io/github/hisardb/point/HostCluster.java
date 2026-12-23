@@ -247,6 +247,16 @@ final class HostCluster implements AutoCloseable {
         assertEquals(new TreeMap<>(written), read);
     }
 
+    /** The last entry of a voter's log once none came for a while: Ratis logs each commit in an entry of its own. */
+    long settled(RatisPointNode node) throws Exception {
+        long last = -1;
+        while (last != node.logProgress().flushed()) {
+            last = node.logProgress().flushed();
+            Thread.sleep(1_500);
+        }
+        return last;
+    }
+
     @FunctionalInterface
     interface Condition {
         boolean holds() throws Exception;

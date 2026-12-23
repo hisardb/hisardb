@@ -803,6 +803,11 @@ final class RatisPointNode implements AutoCloseable {
         return stateMachine.isFenced();
     }
 
+    /** For tests that break a connection. */
+    RaftServer raftServer() {
+        return server;
+    }
+
     boolean isLeader() throws IOException {
         return server.getDivision(groupId).getInfo().isLeader();
     }

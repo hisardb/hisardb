@@ -61,7 +61,7 @@
  
      proto.getCommitInfosList().forEach(commitInfoCache::update);
  
-@@ -1626,12 +1644,29 @@
+@@ -1626,12 +1644,31 @@
        }
      }
  
@@ -87,13 +87,15 @@
 +      // An append may have been skipped because another request with the same start index was in flight, and that
 +      // request may carry fewer entries or entries of another term. Acknowledge and commit only the prefix of this
 +      // request that the log holds durably with the request's terms (RATIS-2877, RATIS-2878).
-+      final long verifiedIndex = durableMatchIndex(previous, entries);
-+      final long matchIndex = isHeartbeat? RaftLog.INVALID_LOG_INDEX: verifiedIndex;
-+      final long commitIndex = Math.min(requestCommitIndex, verifiedIndex);
++      // HisarDB patch (M1-48): a heartbeat reports what it verified as well. Upstream reports nothing. When a connection
++      // breaks, the leader does not send again what it had sent, and the answer that was due may be lost: only a
++      // heartbeat then tells a leader without further entries that this server holds them.
++      final long matchIndex = durableMatchIndex(previous, entries);
++      final long commitIndex = Math.min(requestCommitIndex, matchIndex);
        final boolean updated = state.updateCommitIndex(commitIndex, currentTerm, false);
        if (updated) {
          updateCommitInfoCache();
-@@ -1645,7 +1680,77 @@
+@@ -1645,7 +1682,77 @@
        return reply;
      });
    }
@@ -172,7 +174,7 @@
      final List<ConsecutiveIndices> entriesTermIndices = ConsecutiveIndices.convert(entries);
      if (!appendLogTermIndices.append(entriesTermIndices)) {
        // index already exists, return the last future
-@@ -1653,9 +1758,41 @@
+@@ -1653,17 +1760,53 @@
      }
  
  
@@ -182,8 +184,8 @@
 +    return appendLogFuture.updateAndGet(f -> f.handle((v, e) -> null).thenCombine(ready, (v, r) -> null)
 +            .thenComposeAsync(ignored -> writeToLog(term, previous, entries), serverExecutor))
          .whenComplete((v, e) -> appendLogTermIndices.removeExisting(entriesTermIndices));
-+  }
-+
+   }
+ 
 +  private synchronized CompletableFuture<Void> writeToLog(long term, TermIndex previous, List<LogEntryProto> entries) {
 +    final long current = state.getCurrentTerm();
 +    if (current != term) {
@@ -213,10 +215,10 @@
 +    // would leave the configuration of a dropped write in effect.
 +    state.updateConfiguration(entries);
 +    return written;
-   }
- 
++  }
++
    private long checkInconsistentAppendEntries(TermIndex previous, List<LogEntryProto> entries) {
-@@ -1663,7 +1800,11 @@
+     // Check if a snapshot installation through state machine is in progress.
      final long installSnapshot = snapshotInstallationHandler.getInProgressInstallSnapshotIndex();
      if (installSnapshot != RaftLog.INVALID_LOG_INDEX) {
        LOG.info("{}: Failed appendEntries as snapshot ({}) installation is in progress", getMemberId(), installSnapshot);
