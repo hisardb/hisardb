@@ -137,10 +137,14 @@ class ScanPagesTest {
                 };
                 var registry = registry(64);
                 int limit = 20 + random.nextInt(60);
+                // The page's time ends at its first to fourth look at the clock, and at the same one in a replay.
+                long tick = ScanPages.MAX_PAGE_TIME.toNanos() / (1 + random.nextInt(4)) + 1;
+                var clock = new AtomicLong();
                 var pages = pages(registry, Plain::new);
-                pages.useLimits(limit, System::nanoTime);
+                pages.useLimits(limit, () -> clock.getAndAdd(tick));
                 var view = capture(registry, store, query);
-                var context = "seed " + seed + ", " + describe(query) + ", limit " + limit + ", live " + live;
+                var context = "seed " + seed + ", " + describe(query) + ", limit " + limit + ", tick " + tick
+                        + ", live " + live;
                 // A key deleted before the pin and written after it must not appear, and must not end the proof.
                 put(store, number(random.nextInt(keys)), hex("ee"));
                 var rows = new ArrayList<ScanRow>();
@@ -168,7 +172,10 @@ class ScanPagesTest {
         assertTrue(empty > 100, "only " + empty + " pages ended without a row");
     }
 
-    /** A deleted range of several limits takes that many pages, each within the limit; the row behind it still comes. */
+    /**
+     * A page goes on while it has time, and otherwise ends after one step. The row behind the deleted range comes in both
+     * cases.
+     */
     @Test
     void anEmptyPageIsNotTheLastOne() throws Exception {
         try (var store = bootstrapped()) {
@@ -180,7 +187,13 @@ class ScanPagesTest {
             }
             var registry = registry(64);
             var pages = pages(registry, Plain::new);
-            pages.useLimits(100, System::nanoTime);
+            pages.useLimits(100, () -> 0);
+            var whole = pages.first(capture(registry, store, new ScanQuery(null, null, 10)));
+            assertEquals(List.of(number(299)), whole.rows().stream().map(ScanRow::getKey).toList());
+            assertTrue(whole.terminal(), "a page with time passes the whole range");
+
+            var clock = new AtomicLong();
+            pages.useLimits(100, () -> clock.getAndAdd(ScanPages.MAX_PAGE_TIME.toNanos()));
             var page = pages.first(capture(registry, store, new ScanQuery(null, null, 10)));
             int empty = 0;
             while (page.rows().isEmpty()) {
@@ -208,8 +221,13 @@ class ScanPagesTest {
                     delete(store, number(i));
                 }
             }
-            for (var wrong : List.of(number(250), number(200), number(0), ByteString.EMPTY, hex("ffff"),
-                    ByteString.copyFrom(new byte[PointCommand.MAX_KEY_BYTES + 1]))) {
+            var places = List.of(number(250), number(200), number(0), ByteString.EMPTY, hex("ffff"),
+                    ByteString.copyFrom(new byte[PointCommand.MAX_KEY_BYTES + 1]));
+            for (int i = 0; i < 2 * places.size(); i++) {
+                var wrong = places.get(i / 2);
+                // Every page has all the time it needs, or time for one step.
+                long tick = i % 2 == 0 ? 0 : ScanPages.MAX_PAGE_TIME.toNanos();
+                var clock = new AtomicLong();
                 var registry = registry(64);
                 var pages = pages(registry, iterator -> new Plain(iterator) {
                     @Override
@@ -217,7 +235,7 @@ class ScanPagesTest {
                         return isValid() ? super.key() : wrong.toByteArray();
                     }
                 });
-                pages.useLimits(100, System::nanoTime);
+                pages.useLimits(100, () -> clock.getAndAdd(tick));
                 var view = capture(registry, store, new ScanQuery(number(1), number(290), 10));
                 var rows = new ArrayList<ScanRow>();
                 var page = pages.first(view);
@@ -232,6 +250,35 @@ class ScanPagesTest {
                 registry.release(view.scanId());
             }
             assertEquals(List.of(), fences);
+        }
+    }
+
+    /** A page may need a proof for each of its rows, but holds only one of them open at a time. */
+    @Test
+    void theProofsOfAPageAreClosedAtOnce() throws Exception {
+        try (var store = bootstrapped()) {
+            for (int i = 0; i < 600; i++) {
+                put(store, number(i), hex("01"));
+            }
+            for (int i = 0; i < 600; i++) {
+                if (i % 60 != 59) {
+                    delete(store, number(i));
+                }
+            }
+            var registry = registry(64);
+            var opened = new ArrayList<RocksIterator>();
+            var most = new AtomicLong();
+            var pages = pages(registry, iterator -> {
+                opened.add(iterator);
+                most.accumulateAndGet(opened.stream().filter(RocksIterator::isOwningHandle).count(), Math::max);
+                return new Plain(iterator);
+            });
+            pages.useLimits(20, () -> 0);
+            var page = pages.first(capture(registry, store, new ScanQuery(null, null, 100)));
+            assertEquals(10, page.rows().size());
+            assertTrue(page.terminal());
+            assertTrue(opened.size() > 10, "iterators: " + opened.size());
+            assertEquals(2, most.get(), "the page's own iterator and one proof");
         }
     }
 

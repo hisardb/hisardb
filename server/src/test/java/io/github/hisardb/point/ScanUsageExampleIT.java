@@ -151,16 +151,31 @@ class ScanUsageExampleIT {
      */
     static List<ScanRow> firstRows(PointServiceGrpc.PointServiceBlockingStub stub, ByteString lower, int rows,
             Instant deadline) throws InterruptedException {
-        ScanResponse response = page(stub, start(lower, null, rows), deadline);
-        if (response.hasContinuation()) {
-            try {
-                stub.withDeadlineAfter(5, TimeUnit.SECONDS).closeScan(
-                        CloseScanRequest.newBuilder().setContinuation(response.getContinuation()).build());
-            } catch (StatusRuntimeException ignored) {
-                // The rows are already read, and the view ends with its lease anyway.
+        // The first pages can be empty, or hold fewer rows, although more rows follow.
+        var first = new ArrayList<ScanRow>();
+        ScanRequest request = start(lower, null, rows);
+        while (true) {
+            ScanResponse response = page(stub, request, deadline);
+            for (ScanRow row : response.getRowsList()) {
+                if (first.size() < rows) {
+                    first.add(row);
+                }
+            }
+            if (!response.hasContinuation()) {
+                return first;
+            }
+            request = ScanRequest.newBuilder().setContinuation(response.getContinuation()).build();
+            if (first.size() == rows) {
+                break;
             }
         }
-        return response.getRowsList();
+        try {
+            stub.withDeadlineAfter(5, TimeUnit.SECONDS).closeScan(
+                    CloseScanRequest.newBuilder().setContinuation(request.getContinuation()).build());
+        } catch (StatusRuntimeException ignored) {
+            // The rows are already read, and the view ends with its lease anyway.
+        }
+        return first;
     }
     // docs:end close
 

@@ -25,12 +25,11 @@ import org.rocksdb.Status;
  * <p>Each page borrows the view's pinned snapshot, opens a fresh iterator, seeks to the exclusive last key of the
  * previous page and skips it by byte equality, never by deriving a next key. It stops at the row limit, or before the
  * serialized response with its token would exceed {@link #MAX_PAGE_BYTES}, and looks ahead one row to decide whether
- * a token follows. A page also ends, with a token and possibly without a row, once it has passed
- * {@link #MAX_SKIPPED} entries without finding a value, or has rows and took {@link #MAX_PAGE_TIME} (M1-46): deleted
- * values stay in RocksDB until a compaction, and a page must not hold its snapshot while it passes all of them. The
- * iterator status is checked after every seek and next. A storage or invariant failure discards
- * the page, closes the borrow, releases the view and then reports the failure through the callback, which
- * fails stop the node unless the failure is transient (ADR 0008); it never returns rows, an empty page or a terminal
+ * a token follows. Deleted values stay in RocksDB until a compaction, and a page must not hold its snapshot while it
+ * passes all of them (M1-46). It therefore passes them in steps of {@link #STEP}, and ends after
+ * {@link #MAX_PAGE_TIME} with a token, also without a row. The iterator status is checked after every seek and next. A
+ * storage or invariant failure discards the page, closes the borrow, releases the view and then reports the failure
+ * through the callback, which fails stop the node unless the failure is transient (ADR 0008); it never returns rows, an empty page or a terminal
  * page.
  *
  * <p>A page is returned only if its view is still live after the read, so a lease that ends or a leadership change
@@ -41,11 +40,12 @@ final class ScanPages {
     /** The serialized size cap of one {@link ScanResponse}, token included. */
     static final int MAX_PAGE_BYTES = 2 * 1_024 * 1_024;
     /**
-     * Entries that one step of a page passes without finding a value. RocksDB still holds a deleted value and its
-     * deletion, so this is about half as many deleted keys.
+     * Entries that one step of the iterator passes without finding a value before the page looks at the time. RocksDB
+     * still holds a deleted value and its deletion, so this is about half as many deleted keys. It also reads the
+     * deleted values, of up to 1 MiB each.
      */
-    static final long MAX_SKIPPED = 10_000;
-    /** A page with rows ends after this time, which a page needs only if it passes many deleted values between rows. */
+    static final long STEP = 500;
+    /** A page ends at the first look at the time after this. Only one that passes many deleted values needs so long. */
     static final Duration MAX_PAGE_TIME = Duration.ofMillis(250);
 
     /** A row as the iterator gives it, before it is copied into a page. */
@@ -71,8 +71,8 @@ final class ScanPages {
     }
 
     /**
-     * A page and, unless the view is known to hold no other row, the token that continues the scan. A page that passed
-     * too many deleted values has a token although it is empty or the last one with rows.
+     * A page and, unless the view is known to hold no other row, the token that continues the scan. A page whose time
+     * ended has a token although it may be empty or the last one with rows.
      */
     record Page(List<ScanRow> rows, ByteString continuation) {
         Page {
@@ -107,7 +107,7 @@ final class ScanPages {
     private final byte[] secret;
     private final BiConsumer<String, Throwable> fence;
     private final Function<RocksIterator, Cursor> cursors;
-    private long maxSkipped = MAX_SKIPPED;
+    private long step = STEP;
     private LongSupplier nanoTime = System::nanoTime;
 
     ScanPages(ScanRegistry registry, ByteString incarnation, BiConsumer<String, Throwable> fence) {
@@ -127,9 +127,9 @@ final class ScanPages {
         this.cursors = Objects.requireNonNull(cursors, "cursors");
     }
 
-    /** Tests choose the limit and the clock. */
-    void useLimits(long maxSkipped, LongSupplier nanoTime) {
-        this.maxSkipped = maxSkipped;
+    /** Tests choose the step and the clock. */
+    void useLimits(long step, LongSupplier nanoTime) {
+        this.step = step;
         this.nanoTime = nanoTime;
     }
 
@@ -154,7 +154,8 @@ final class ScanPages {
     /**
      * The page after {@code continuation.lastKey()}. A terminal continuation keeps the view for
      * {@link ScanRegistry#TERMINAL_HOLD} within its lease, unless it is closed or a new scan needs its pin, so a lost
-     * terminal response can be replayed with the same token, which returns the same page.
+     * terminal response can be replayed with the same token. The replay returns the same page, unless a page over deleted
+     * values ends elsewhere this time; its own token then continues it while the view lasts.
      */
     Page next(Continuation continuation) throws IOException {
         var page = read(continuation.view(), continuation.lastKey());
@@ -260,17 +261,9 @@ final class ScanPages {
     private Page readPage(PinnedSnapshots.Borrow borrow, ScanRegistry.Captured view, ByteString after)
             throws RocksDBException {
         ScanQuery query = view.query();
-        long began = nanoTime.getAsLong();
-        byte[] upper = query.upper() == null ? null : query.upper().toByteArray();
-        var cursor = cursors.apply(borrow.values(upper, maxSkipped));
-        if (!begin(cursor, query, after)) {
-            var passed = passed(borrow, cursor, query, after);
-            if (passed != null) {
-                return new Page(List.of(), token(view, passed));
-            }
-            // Where the cursor stopped is not certain. The page then passes every deleted value.
-            cursor = cursors.apply(borrow.values(upper, 0));
-            begin(cursor, query, after);
+        var walk = new Walk(borrow, query);
+        if (!walk.to(after, false)) {
+            return new Page(List.of(), token(view, walk.passed));
         }
         var rows = new ArrayList<ScanRow>();
         long size = 0;
@@ -278,7 +271,7 @@ final class ScanPages {
         while (true) {
             boolean full = rows.size() == query.limit();
             // The lookahead of a full page needs only the key, not a value of up to 1 MiB.
-            var row = eligible(cursor, query, previous, !full);
+            var row = eligible(walk.at, query, previous, !full);
             if (row == null) {
                 return new Page(rows, null);
             }
@@ -296,10 +289,108 @@ final class ScanPages {
             rows.add(row);
             size += rowBytes;
             previous = row.getKey();
-            cursor.next();
-            // A page that passed too much ends at its last row, also if no other row follows.
-            if (!found(cursor) || cursor.isValid() && nanoTime.getAsLong() - began >= MAX_PAGE_TIME.toNanos()) {
+            // Out of time, the page ends at its last row, also if no other row may follow.
+            if (!walk.to(previous, true) || walk.at.isValid() && walk.late()) {
                 return new Page(rows, token(view, previous));
+            }
+        }
+    }
+
+    /**
+     * Finds the rows of one page. RocksDB 9.10.0 leaves an iterator that stopped at the limit of a step at the key it
+     * looked at last, which may be a deleted one or a row. RocksJava does not promise that key. The walk therefore only
+     * uses it to continue, and a second iterator without a limit proves that no row lies before the place where the walk
+     * found the next one or ended. The proof reads the same entries again, so a page can take twice its time.
+     */
+    private final class Walk {
+        private final PinnedSnapshots.Borrow borrow;
+        private final ScanQuery query;
+        private final byte[] upper;
+        private final Cursor stepping;
+        /** Everything opened after the stepping iterator is closed as soon as the page is done with it. */
+        private final int opened;
+        private final long began = nanoTime.getAsLong();
+        /** On the next row, or not valid at the end of the scan. */
+        private Cursor at;
+        /** Without a row in time: the scan holds none up to and including this key. */
+        private ByteString passed;
+
+        Walk(PinnedSnapshots.Borrow borrow, ScanQuery query) {
+            this.borrow = borrow;
+            this.query = query;
+            this.upper = query.upper() == null ? null : query.upper().toByteArray();
+            this.stepping = cursors.apply(borrow.values(upper, step));
+            this.opened = borrow.opened();
+        }
+
+        boolean late() {
+            return nanoTime.getAsLong() - began >= MAX_PAGE_TIME.toNanos();
+        }
+
+        /**
+         * Moves to the first row after {@code after}, or of the scan if it is null. Returns false if the time ended
+         * first. With {@code onRow} the walk is on the row {@code after}, and {@link #passed} is not set then.
+         */
+        boolean to(ByteString after, boolean onRow) throws RocksDBException {
+            boolean found;
+            if (onRow && at == stepping) {
+                stepping.next();
+                found = found(stepping);
+            } else {
+                borrow.closeAfter(opened);
+                found = begin(stepping, query, after);
+            }
+            at = stepping;
+            ByteString stopped = null;
+            while (!found) {
+                var place = ByteString.copyFrom(stepping.key());
+                if (place.isEmpty() || place.size() > PointCommand.MAX_KEY_BYTES || !query.contains(place)
+                        || after != null && ScanQuery.ORDER.compare(place, after) <= 0
+                        || stopped != null && ScanQuery.ORDER.compare(place, stopped) <= 0) {
+                    return withoutSteps(after);
+                }
+                stopped = place;
+                if (late()) {
+                    return !onRow && end(after, stopped);
+                }
+                // At the place itself, which may be a row.
+                stepping.seek(stopped.toByteArray());
+                found = found(stepping);
+            }
+            return stopped == null || firstBefore(stopped.toByteArray(), after) == null || withoutSteps(after);
+        }
+
+        /** Ends the page at {@code stopped}, unless a row lies there or, against what RocksDB told, before it. */
+        private boolean end(ByteString after, ByteString stopped) throws RocksDBException {
+            // The next key in the order has the same bytes and a zero.
+            var row = firstBefore(java.util.Arrays.copyOf(stopped.toByteArray(), stopped.size() + 1), after);
+            if (row == null) {
+                passed = stopped;
+                return false;
+            }
+            return withoutSteps(after);
+        }
+
+        /** The first row after {@code after} and before {@code bound}, or null. */
+        private ByteString firstBefore(byte[] bound, ByteString after) throws RocksDBException {
+            var proof = cursors.apply(borrow.values(bound, 0));
+            requireFound(begin(proof, query, after));
+            var first = proof.isValid() ? ByteString.copyFrom(proof.key()) : null;
+            // A page can need one proof for each of its rows.
+            borrow.closeAfter(opened);
+            return first;
+        }
+
+        /** Finds the next row however many entries lie before it. */
+        private boolean withoutSteps(ByteString after) throws RocksDBException {
+            at = cursors.apply(borrow.values(upper, 0));
+            requireFound(begin(at, query, after));
+            return true;
+        }
+
+        private static void requireFound(boolean found) {
+            if (!found) {
+                throw new IllegalStateException("An iterator without a limit stopped at one");
             }
         }
     }
@@ -334,22 +425,6 @@ final class ScanPages {
             }
             throw stopped;
         }
-    }
-
-    /**
-     * The key that a stopped cursor reached, or null if it is not certain that the scan holds no row up to and
-     * including it. A second iterator that ends right after the key proves it, over the same entries.
-     */
-    private ByteString passed(PinnedSnapshots.Borrow borrow, Cursor stopped, ScanQuery query, ByteString after)
-            throws RocksDBException {
-        var key = ByteString.copyFrom(stopped.key());
-        if (key.isEmpty() || key.size() > PointCommand.MAX_KEY_BYTES || !query.contains(key)
-                || after != null && ScanQuery.ORDER.compare(key, after) <= 0) {
-            return null;
-        }
-        // The next key in the order: the same bytes and a zero.
-        var proof = cursors.apply(borrow.values(java.util.Arrays.copyOf(key.toByteArray(), key.size() + 1), 0));
-        return begin(proof, query, after) && !proof.isValid() ? key : null;
     }
 
     /** The row at the cursor if it lies in the scan after {@code previous}, or null at the end of the scan. */

@@ -7,7 +7,7 @@ Every example below is copied from [`ScanUsageExampleIT`](../../server/src/test/
 ## What a scan guarantees
 
 - A start of a non-empty interval commits a marker and pins a view: the committed state of the group at that marker. An empty interval (equal bounds) is answered at once with an empty final page. Every page of the scan reads that view, so later writes do not appear in it.
-- Each page has at most the `limit` rows of the start and at most 2 MiB. The absence of a `continuation` token ends the scan. A page with a token can hold fewer rows, or none: a page over many deleted values ends early, before it knows whether another row follows. Never take an empty page for the end.
+- Each page has at most the `limit` rows of the start and at most 2 MiB. The absence of a `continuation` token ends the scan. A page with a token can hold fewer rows, or none: a page over many deleted values, or many values written after the start of the scan, ends after about 250 ms, before it knows whether another row follows. Never take an empty page for the end.
 - A token is opaque, works only on the process that issued it, and only while its view lives. A view ends after 30 seconds (its lease, never renewed), on CloseScan, at once when the first page is the last, 10 seconds after a later terminal page (within the lease), or earlier when the leader changes, its storage space runs out, or the process restarts. A token whose view has ended is rejected with `SCAN_RESTART_REQUIRED`.
 - A scan changes no data. Its retries need no identity, and the same request may be sent again.
 
@@ -28,7 +28,7 @@ static String reason(StatusRuntimeException failure) {
 
 ## One page, with retries
 
-`UNAVAILABLE` and `DEADLINE_EXCEEDED` may hide a lost response, and three reasons say that nothing was proposed: `SCAN_PAGE_CAPACITY_EXHAUSTED` (the process serves 16 scan requests at once), `SCAN_CAPACITY_EXHAUSTED` (all 64 views of the process are in use; for a start only) and `STORAGE_SPACE_LOW`. After any of them the same request can be sent again after a backoff. After `UNAVAILABLE`, `DEADLINE_EXCEEDED` and `SCAN_PAGE_CAPACITY_EXHAUSTED` a continuation keeps its view while the leader keeps its term and the lease lasts, and a replayed continuation returns the same page. At `STORAGE_SPACE_LOW` the leader soon releases its views, so a retried continuation then gets `SCAN_RESTART_REQUIRED`. Each attempt waits at most 5 seconds and never past the deadline, which bounds the retries and restarts of a page, not the whole scan. Every other failure is final for the request. A start retried after a lost response pins a second view; the first one has no owner and ends with its lease.
+`UNAVAILABLE` and `DEADLINE_EXCEEDED` may hide a lost response, and three reasons say that nothing was proposed: `SCAN_PAGE_CAPACITY_EXHAUSTED` (the process serves 16 scan requests at once), `SCAN_CAPACITY_EXHAUSTED` (all 64 views of the process are in use; for a start only) and `STORAGE_SPACE_LOW`. After any of them the same request can be sent again after a backoff. After `UNAVAILABLE`, `DEADLINE_EXCEEDED` and `SCAN_PAGE_CAPACITY_EXHAUSTED` a continuation keeps its view while the leader keeps its term and the lease lasts, and a replayed continuation reads the same view from the same place. It returns the same page unless one of the two ended early over deleted values. Always use the rows and the token of one response together. At `STORAGE_SPACE_LOW` the leader soon releases its views, so a retried continuation then gets `SCAN_RESTART_REQUIRED`. Each attempt waits at most 5 seconds and never past the deadline, which bounds the retries and restarts of a page, not the whole scan. Every other failure is final for the request. A start retried after a lost response pins a second view; the first one has no owner and ends with its lease.
 
 ```java
 /**
@@ -125,15 +125,30 @@ A view holds a RocksDB snapshot, which keeps every version that later writes rep
  */
 static List<ScanRow> firstRows(PointServiceGrpc.PointServiceBlockingStub stub, ByteString lower, int rows,
         Instant deadline) throws InterruptedException {
-    ScanResponse response = page(stub, start(lower, null, rows), deadline);
-    if (response.hasContinuation()) {
-        try {
-            stub.withDeadlineAfter(5, TimeUnit.SECONDS).closeScan(
-                    CloseScanRequest.newBuilder().setContinuation(response.getContinuation()).build());
-        } catch (StatusRuntimeException ignored) {
-            // The rows are already read, and the view ends with its lease anyway.
+    // The first pages can be empty, or hold fewer rows, although more rows follow.
+    var first = new ArrayList<ScanRow>();
+    ScanRequest request = start(lower, null, rows);
+    while (true) {
+        ScanResponse response = page(stub, request, deadline);
+        for (ScanRow row : response.getRowsList()) {
+            if (first.size() < rows) {
+                first.add(row);
+            }
+        }
+        if (!response.hasContinuation()) {
+            return first;
+        }
+        request = ScanRequest.newBuilder().setContinuation(response.getContinuation()).build();
+        if (first.size() == rows) {
+            break;
         }
     }
-    return response.getRowsList();
+    try {
+        stub.withDeadlineAfter(5, TimeUnit.SECONDS).closeScan(
+                CloseScanRequest.newBuilder().setContinuation(request.getContinuation()).build());
+    } catch (StatusRuntimeException ignored) {
+        // The rows are already read, and the view ends with its lease anyway.
+    }
+    return first;
 }
 ```

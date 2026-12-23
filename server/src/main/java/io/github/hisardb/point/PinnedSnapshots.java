@@ -198,16 +198,17 @@ final class PinnedSnapshots {
             return iterator;
         }
 
-        @Override
-        public void close() {
-            if (returned) {
-                return;
-            }
-            returned = true;
+        /** A mark for {@link #closeAfter}: what is open now stays open. */
+        int opened() {
+            return resources.size();
+        }
+
+        /** Closes the iterators that were opened after the mark. */
+        void closeAfter(int opened) {
             RuntimeException failure = null;
-            for (AutoCloseable resource : resources.reversed()) {
+            while (resources.size() > opened) {
                 try {
-                    resource.close();
+                    resources.removeLast().close();
                 } catch (Exception e) {
                     if (failure == null) {
                         failure = new IllegalStateException("Could not close a view iterator", e);
@@ -216,9 +217,21 @@ final class PinnedSnapshots {
                     }
                 }
             }
-            giveBack(pin);
             if (failure != null) {
                 throw failure;
+            }
+        }
+
+        @Override
+        public void close() {
+            if (returned) {
+                return;
+            }
+            returned = true;
+            try {
+                closeAfter(0);
+            } finally {
+                giveBack(pin);
             }
         }
     }
