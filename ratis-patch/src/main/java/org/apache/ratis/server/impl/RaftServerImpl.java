@@ -1649,6 +1649,14 @@ class RaftServerImpl implements RaftServer.Division,
       followerState.ifPresent(fs -> fs.updateLastRpcTime(FollowerState.UpdateType.APPEND_COMPLETE));
       timer.stop();
     }, getServerExecutor()).thenApply(v -> {
+      // An append may have been skipped because another request with the same start index was in flight, and that
+      // request may carry fewer entries or entries of another term. Acknowledge and commit only the prefix of this
+      // request that the log holds durably with the request's terms (RATIS-2877, RATIS-2878).
+      // HisarDB patch (M1-48): a heartbeat reports what it verified as well. Upstream reports nothing. When a connection
+      // breaks, the leader does not send again what it had sent, and the answer that was due may be lost: only a
+      // heartbeat then tells a leader without further entries that this server holds them.
+      // Read before the term: an entry that came from a leader of a later term is then never reported to this one.
+      final long matchIndex = durableMatchIndex(previous, entries);
       // Backport of RATIS-2644: this server may have granted a vote of a higher term since it checked the request. It
       // must not report SUCCESS then, which the old leader could count toward committing an entry that the new leader
       // may not have. NOT_LEADER with the current term makes the old leader step down.
@@ -1661,13 +1669,6 @@ class RaftServerImpl implements RaftServer.Division,
             getMemberId(), toAppendEntriesReplyString(reply), leaderTerm, replyTerm);
         return reply;
       }
-      // An append may have been skipped because another request with the same start index was in flight, and that
-      // request may carry fewer entries or entries of another term. Acknowledge and commit only the prefix of this
-      // request that the log holds durably with the request's terms (RATIS-2877, RATIS-2878).
-      // HisarDB patch (M1-48): a heartbeat reports what it verified as well. Upstream reports nothing. When a connection
-      // breaks, the leader does not send again what it had sent, and the answer that was due may be lost: only a
-      // heartbeat then tells a leader without further entries that this server holds them.
-      final long matchIndex = durableMatchIndex(previous, entries);
       final long commitIndex = Math.min(requestCommitIndex, matchIndex);
       final boolean updated = state.updateCommitIndex(commitIndex, currentTerm, false);
       if (updated) {
