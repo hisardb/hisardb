@@ -19,7 +19,7 @@
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageMetadataFileImpl.java at tag ratis-3.2.1):
  * atomicWrite syncs the directory after the rename, so the term and vote are durable before Ratis acts on them, and a
- * failed write of the term and vote stops the process. persist is serialized. A slow write is logged (M1-24).
+ * failed write of the term and vote stops the process and leaves the old file (M1-47). persist is serialized. A slow write is logged (M1-24).
  * Upstream report: RATIS-2890. The complete change is
  * ratis-patch/RaftStorageMetadataFileImpl.patch; see ratis-patch/README.md.
  */
@@ -33,6 +33,7 @@ import org.apache.ratis.util.JavaUtils;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -107,10 +108,11 @@ class RaftStorageMetadataFileImpl implements RaftStorageMetadataFile {
     properties.setProperty(VOTED_FOR_KEY, metadata.getVotedFor().toString());
 
     final long started = System.nanoTime(); // HisarDB patch (M1-24)
-    try(BufferedWriter out = new BufferedWriter(
-        new OutputStreamWriter(new AtomicFileOutputStream(file), StandardCharsets.UTF_8))) {
+    final ByteArrayOutputStream content = new ByteArrayOutputStream(); // HisarDB patch (M1-47)
+    try(BufferedWriter out = new BufferedWriter(new OutputStreamWriter(content, StandardCharsets.UTF_8))) {
       properties.store(out, "");
     }
+    replace(file, content.toByteArray());
     // HisarDB patch (M1-22): the stream synced the temporary file and renamed it over the old one, but the rename is
     // durable only once the directory is synced. Ratis replies to a vote request, and follows a new leader, right after
     // this write; without the sync a power loss could bring back the old term and vote, and the voter could vote again
@@ -123,6 +125,20 @@ class RaftStorageMetadataFileImpl implements RaftStorageMetadataFile {
           TimeUnit.NANOSECONDS.toMillis(done - started), TimeUnit.NANOSECONDS.toMillis(done - written));
     }
     return metadata;
+  }
+
+  // HisarDB patch (M1-47): replaces the file by a synced one with this content, or leaves it as it is. Upstream closes
+  // the stream after a failed write as well, as on a full volume, and the close renames the partial file over the good
+  // one. The voter then refuses every restart.
+  static void replace(File file, byte[] content) throws IOException {
+    final AtomicFileOutputStream out = new AtomicFileOutputStream(file);
+    try {
+      out.write(content);
+    } catch (Throwable t) {
+      out.abort();
+      throw t;
+    }
+    out.close();
   }
 
   // HisarDB patch (M1-22): forces a file or a directory. A rename, creation or deletion is durable only once the
