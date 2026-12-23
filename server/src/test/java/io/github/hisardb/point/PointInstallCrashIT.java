@@ -509,7 +509,7 @@ class PointInstallCrashIT {
                         && !cluster.voter(installing).heldAtInstallStep()) {
                     cluster.voter(installing).releaseInstallStep();
                     awaitCaughtUp(cluster, -1);
-                    throw new SteadyLeader.Moved("before the install, and the follower caught up");
+                    throw new SteadyLeader.Moved("the leadership moved before the install, and the follower caught up");
                 }
                 TimeUnit.MILLISECONDS.sleep(100);
             } else {

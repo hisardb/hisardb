@@ -698,6 +698,14 @@ class PointFollowerInstallIT {
     @Test
     @Timeout(300)
     void aRestartDropsATailThatContradictsTheInstalledBaseAtItsEnd() throws Exception {
+        SteadyLeader.run(directory, attempt -> {
+            directory = attempt;
+            isolated.set(-1);
+            dropATailThatEndsAtTheBase();
+        });
+    }
+
+    private void dropATailThatEndsAtTheBase() throws Exception {
         try (var cluster = start()) {
             var tail = strandedTail(cluster, true);
             var node = cluster.nodes().get(tail.leader());
@@ -920,15 +928,34 @@ class PointFollowerInstallIT {
         write(cluster, leader, 100, 12, 3_500);
         long end = lastLogIndex(stranded);
         assertTrue(end >= agreed + 60, "the cut-off leader appends its tail: " + stranded.raftStateSummary());
-        // An entry of the group may be metadata or a marker, so the last ones are written one by one.
-        for (int n = 3_000; toTheEnd && node.logProgress().applied() < end; n++) {
+        // Ratis adds a metadata entry after most writes, so the last entries are written one by one, each once the log
+        // has settled. A log that passes the end all the same needs another try.
+        for (int n = 3_000; toTheEnd && settledIndex(node) < end; n++) {
             write(cluster, leader, n, 1, 10);
-            Thread.sleep(30);
+        }
+        if (toTheEnd && node.logProgress().applied() != end) {
+            throw new SteadyLeader.Moved("past the end of the tail, " + end + " (the group's log is at "
+                    + node.logProgress().applied() + ")");
         }
         node.takeCheckpoint(30).orElseThrow();
         await(() -> lowestSegmentStart(cluster.voterRoot(leader)) > agreed + 1, "the group purges the common entries");
         long term = stranded.logProgress().flushed() == end ? termOfLast(stranded) : -1;
         return new Tail(old, leader, term, end);
+    }
+
+    /** The last applied entry, once the log has had no new one for 100 ms and all of it is applied. */
+    private static long settledIndex(RatisPointNode node) throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        long last = -1;
+        int same = 0;
+        while (same < 5) {
+            assertTrue(System.nanoTime() < until, "the log settles: " + node.raftStateSummary());
+            Thread.sleep(20);
+            long now = lastLogIndex(node);
+            same = now == last && node.logProgress().applied() == now ? same + 1 : 0;
+            last = now;
+        }
+        return last;
     }
 
     private static long termOfLast(RatisPointNode node) throws java.io.IOException {
