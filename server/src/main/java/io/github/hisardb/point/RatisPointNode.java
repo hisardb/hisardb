@@ -380,7 +380,7 @@ final class RatisPointNode implements AutoCloseable {
                     return running != null && running.requestCheckpointQuietly();
                 });
             }
-            var member = new PeerServer.Member(group.getGroupId(), machine, transfer, allowPeerMessage,
+            var member = new PeerServer.Member(group, machine, transfer, allowPeerMessage,
                     hosting == null);
             if (hosting == null) {
                 peers = PeerServer.forOne(localId, raftProperties, member, group);
@@ -1404,8 +1404,8 @@ final class RatisPointNode implements AutoCloseable {
 
     /**
      * Before a group of a mapped cluster begins, every voter must say that it has this map and this identity. A voter
-     * takes no entry of another map ({@link PeerServer.Member}), so a wrong one can do no damage, but the group would run
-     * with one copy less. This finds the mistake at the start and names the node.
+     * takes no entry of another map or configuration ({@link PeerServer.Member}), so a wrong one can do no damage, but
+     * the group would run with one copy less. This finds the mistake at the start and names the node.
      */
     private void requireOneMap() {
         try {

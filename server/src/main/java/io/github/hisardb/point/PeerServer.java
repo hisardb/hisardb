@@ -48,6 +48,7 @@ final class PeerServer implements AutoCloseable {
     /** One instance of a voter. A voter that restarts in the same process gets a new member. */
     static final class Member {
         private final RaftGroupId groupId;
+        private final java.util.Set<org.apache.ratis.proto.RaftProtos.RaftPeerProto> voters;
         private final RatisPointStateMachine machine;
         private final CheckpointTransferService transfer;
         private final BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage;
@@ -55,9 +56,11 @@ final class PeerServer implements AutoCloseable {
         /** Whether a refusal was logged: a leader sends the same entries again and again. */
         private volatile boolean refused;
 
-        Member(RaftGroupId groupId, RatisPointStateMachine machine, CheckpointTransferService transfer,
+        Member(RaftGroup group, RatisPointStateMachine machine, CheckpointTransferService transfer,
                 BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, boolean open) {
-            this.groupId = Objects.requireNonNull(groupId, "groupId");
+            this.groupId = group.getGroupId();
+            this.voters = group.getPeers().stream().map(org.apache.ratis.protocol.RaftPeer::getRaftPeerProto)
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
             this.machine = Objects.requireNonNull(machine, "machine");
             this.transfer = transfer;
             this.allowPeerMessage = Objects.requireNonNull(allowPeerMessage, "allowPeerMessage");
@@ -69,30 +72,40 @@ final class PeerServer implements AutoCloseable {
         }
 
         /**
-         * Whether every command in {@code append} is one for this voter. Raft messages name only the group, so a leader
-         * with another map, without one or of an older build would otherwise have this voter store and acknowledge what
-         * it can never apply: the write would count as replicated, and the voters that got it would stop for good.
+         * Whether every command in {@code append} is one for this voter, and every configuration the one of the fixed
+         * voters. Raft messages name only the group, so a leader with another map, without one, with another address of a
+         * voter or of an older build would otherwise have this voter store and acknowledge what it can never apply: the
+         * write would count as replicated, and the voters that got it would stop for good. The first leader of a group
+         * writes its configuration before anything is proposed.
          */
         private boolean takes(AppendEntriesRequestProto append) {
             for (var entry : append.getEntriesList()) {
-                if (!entry.hasStateMachineLogEntry()) {
-                    continue;
-                }
-                var data = entry.getStateMachineLogEntry().getLogData();
-                var head = data.substring(0, Math.min(data.size(), PointCommandCodec.HEAD_BYTES));
-                if (!PointCommandCodec.isFor(com.google.protobuf.ByteString.copyFrom(head.asReadOnlyByteBuffer()),
-                        machine.ownership())) {
+                if (!takes(entry)) {
                     if (!refused) {
                         refused = true;
                         LOG.log(System.Logger.Level.ERROR, "Group " + groupId + ": refused entry " + entry.getIndex()
                                 + " of term " + entry.getTerm() + " from "
-                                + append.getServerRequest().getRequestorId().toStringUtf8()
-                                + ". That node has another keyspace map, none, or an incompatible build.");
+                                + append.getServerRequest().getRequestorId().toStringUtf8() + ". That node has "
+                                + (entry.hasConfigurationEntry() ? "other voters or addresses for this group."
+                                        : "another keyspace map, none, or an incompatible build."));
                     }
                     return false;
                 }
             }
             return true;
+        }
+
+        private boolean takes(org.apache.ratis.proto.RaftProtos.LogEntryProto entry) {
+            if (entry.hasConfigurationEntry()) {
+                return RatisLogRecovery.matchesFixedVoters(entry.getConfigurationEntry(), voters);
+            }
+            if (!entry.hasStateMachineLogEntry()) {
+                return true;
+            }
+            var data = entry.getStateMachineLogEntry().getLogData();
+            var head = data.substring(0, Math.min(data.size(), PointCommandCodec.HEAD_BYTES));
+            return PointCommandCodec.isFor(com.google.protobuf.ByteString.copyFrom(head.asReadOnlyByteBuffer()),
+                    machine.ownership());
         }
     }
 

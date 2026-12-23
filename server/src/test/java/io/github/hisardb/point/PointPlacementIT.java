@@ -166,6 +166,43 @@ class PointPlacementIT {
         }
     }
 
+    /**
+     * The first leader of a group has a wrong address for a voter. Its first entry is the configuration, before anything
+     * is proposed. Stored by a majority, it would stop the others for good.
+     */
+    @Test
+    void noVoterTakesAConfigurationWithAnotherAddress() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            cluster.mistaken.put(2, group -> RaftGroup.valueOf(group.getGroupId(), group.getPeers().stream()
+                    .map(peer -> !peer.getId().equals(cluster.id(1)) ? peer
+                            : RaftPeer.newBuilder(peer).setAddress("127.0.0.1:1").build()).toList()));
+            for (int host = 0; host < 2; host++) {
+                cluster.muted.add(A + cluster.id(host).toString());
+            }
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                cluster.start(host);
+            }
+            cluster.await(() -> cluster.node(2, A).isLeader(), "the node with the wrong address leads");
+            Thread.sleep(2_000);
+            for (int host = 0; host < 2; host++) {
+                assertEquals(-1, cluster.node(host, A).logProgress().flushed(), "host " + host + " stored nothing");
+                assertFalse(cluster.node(host, A).isFenced(), "host " + host);
+            }
+
+            cluster.isolate(2, A);
+            cluster.muted.clear();
+            cluster.await(() -> cluster.node(0, A).isLeader() || cluster.node(1, A).isLeader(), "a right one leads");
+            int leader = cluster.node(0, A).isLeader() ? 0 : 1;
+            cluster.await(() -> cluster.node(1 - leader, A).logProgress().committed() >= 0, "its entry commits");
+            // Both also start again from what they stored.
+            for (int host = 0; host < 2; host++) {
+                assertFalse(cluster.node(host, A).isFenced(), "host " + host);
+                cluster.hosts[host].close();
+                cluster.recover(host);
+            }
+        }
+    }
+
     private static void startHosts(HostCluster cluster) throws Exception {
         for (int host = 0; host < HostCluster.HOSTS; host++) {
             cluster.start(host);

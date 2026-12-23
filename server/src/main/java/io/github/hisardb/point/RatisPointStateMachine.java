@@ -437,7 +437,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * publication may wait for those of other voters, and this voter takes no entries meanwhile.
      */
     void beginInstallAttempt(java.util.function.BooleanSupplier givenUp) throws IOException {
-        try (var _ = snapshotLock.hold()) {
+        try (var _ = holdUnless(givenUp)) {
             installAttempt = true;
             installUnanswered = true;
             // The install checks the free space, which a step must not take meanwhile. No further one starts, and a
@@ -457,6 +457,24 @@ final class RatisPointStateMachine extends BaseStateMachine {
         awaitNoPublication(false, givenUp);
     }
 
+    /** Takes the snapshot lock, which a capture keeps while the apply stands still, or fails once {@code givenUp}. */
+    private SnapshotLock.Held holdUnless(java.util.function.BooleanSupplier givenUp) throws IOException {
+        try {
+            while (true) {
+                var held = snapshotLock.tryHold(50);
+                if (held != null) {
+                    return held;
+                }
+                if (givenUp.getAsBoolean()) {
+                    throw new RatisPointNode.UnavailableException("The wait for a capture was given up");
+                }
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while waiting for a capture", interrupted);
+        }
+    }
+
     /**
      * Lets captures run between two tries of an install. Ratis still counts the install as in progress and refuses its
      * own snapshot requests, so only the node's report thread can start one ({@link #captureBetweenInstallTries}).
@@ -468,8 +486,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
-     * Turns captures off again after {@link #pauseInstallAttempt}. Returns false if a publication, a capture or a
-     * compaction step is still under way, which {@link #beginInstallAttempt} then waits for. This does not wait for
+     * Turns captures off again after {@link #pauseInstallAttempt}. Returns false if a publication, its outcome, a
+     * capture or a compaction step is still under way, which {@link #beginInstallAttempt} then waits for. This does not wait for
      * them, because its caller has a turn that other voters want: a capture holds the lock while an apply stands still.
      */
     boolean resumeInstallAttempt() throws InterruptedException {
@@ -478,7 +496,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 return false;
             }
             installAttempt = true;
-            takeOutcomeLocked();
+            // The outcome of a finished publication counts as pending. To take it needs the monitor of this machine.
             return pending == null && !compactionStepRuns;
         }
     }
@@ -521,7 +539,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private void awaitNoPublication(boolean cancel, java.util.function.BooleanSupplier givenUp) throws IOException {
         while (true) {
             Publication publication;
-            try (var _ = snapshotLock.hold()) {
+            try (var _ = holdUnless(givenUp)) {
                 takeOutcomeLocked();
                 publication = pending;
                 if (publication == null) {
@@ -821,16 +839,17 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * could run now, and otherwise what the look for a step came to. It never throws.
      */
     ValueCompactor.Outcome compactDeletedValues(java.util.function.LongSupplier room) {
+        // Before the turn, which other voters want: both wait for an apply of this voter that stands still.
+        if (!compactionAllowed() || stepWouldWait()) {
+            return ValueCompactor.Outcome.BUSY;
+        }
         // Without a wait: this thread also reports checkpoints. The next request asks again.
         try (var turn = limits.compactions().tryTake()) {
-            return turn == null || !compactionAllowed() ? ValueCompactor.Outcome.BUSY : compactInTurn(room);
+            return turn == null ? ValueCompactor.Outcome.BUSY : compactInTurn(room);
         }
     }
 
     private ValueCompactor.Outcome compactInTurn(java.util.function.LongSupplier room) {
-        if (stepWouldWait()) {
-            return ValueCompactor.Outcome.BUSY;
-        }
         var first = new java.util.concurrent.atomic.AtomicLong();
         var outcome = compactUnobstructed(() -> first.updateAndGet(any -> room.getAsLong()), false);
         var last = outcome;

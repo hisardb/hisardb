@@ -184,10 +184,17 @@ final class HostCluster implements AutoCloseable {
                 : RatisPointHost.open(hostRoot(host), id(host), port, maps[host], tuning, stop);
     }
 
+    /** Peers that send no messages of their own, by group and peer as in {@link #cut}. They still answer. */
+    final java.util.Set<String> muted = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** What a host takes for the voters of its groups, if not the truth. */
+    final java.util.Map<Integer, java.util.function.UnaryOperator<RaftGroup>> mistaken =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     RatisPointHost.Voter voter(int host, int group) {
         BiPredicate<RaftPeerId, RaftPeerId> connected = (sender, receiver) ->
-                !cut.contains(group + sender.toString()) && !cut.contains(group + receiver.toString());
-        return new RatisPointHost.Voter(voterRoot(host, group), groups.get(group), incarnation,
+                !muted.contains(group + sender.toString()) && !cut.contains(group + sender.toString()) && !cut.contains(group + receiver.toString());
+        return new RatisPointHost.Voter(voterRoot(host, group),
+                mistaken.getOrDefault(host, known -> known).apply(groups.get(group)), incarnation,
                 mapOf(host) == null ? null : Ownership.of(maps[host], groupId(group).getUuid()),
                 index -> logHooks.getOrDefault(group, i -> {}).accept(index), (term, index, command) -> {
                     var hook = applyHooks.get(group);

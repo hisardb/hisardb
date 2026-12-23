@@ -217,6 +217,57 @@ class FollowerInstallTest {
         }
     }
 
+    /**
+     * The same with a checkpoint that ended while the voter waited: to take its outcome needs the monitor that the apply
+     * holds.
+     */
+    @Test
+    void aVoterWithAFinishedCheckpointDoesNotKeepTheTurnEither() throws Exception {
+        try (var own = new OwnPrefix(Duration.ofSeconds(30), (reason, cause) -> {})) {
+            var limits = ProcessLimits.single();
+            own.machine.useLimits(limits);
+            own.attempt.useLimits(limits);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CompletableFuture<TermIndex> attempt;
+            try (var other = limits.fetches().take(() -> false)) {
+                attempt = own.attempt.notified(role("point-0"), TermIndex.valueOf(2, 100));
+                while (limits.fetches().waiting() < 1) {
+                    Thread.sleep(1);
+                }
+                assertTrue(own.machine.requestCheckpoint());
+                own.machine.takeSnapshot();
+                while (own.publisher.current().isEmpty()) {
+                    Thread.sleep(1);
+                }
+                // The outcome follows the publication at once, and nobody takes it.
+                Thread.sleep(200);
+                var stands = new java.util.concurrent.CountDownLatch(1);
+                Thread.ofPlatform().daemon().start(() -> {
+                    synchronized (own.machine) {
+                        stands.countDown();
+                        try {
+                            release.await();
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                });
+                stands.await();
+            }
+            try {
+                var next = new java.util.concurrent.FutureTask<>(() -> {
+                    limits.fetches().take(() -> false).close();
+                    return true;
+                });
+                Thread.ofPlatform().daemon().start(next);
+                assertTrue(next.get(10, java.util.concurrent.TimeUnit.SECONDS));
+                assertFalse(attempt.isDone());
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
     /** The fetch asks the leader of the last notification, not the one from before the wait. */
     @Test
     void anAttemptThatWaitedFetchesFromTheNewestLeader() throws Exception {
