@@ -31,13 +31,23 @@ class PointFirstStartIT {
             "raft/GROUP/in_use.lock", "raft/GROUP/current/log_inprogress_0", "raft/GROUP/current/raft-meta.conf"})
     @Timeout(180)
     void aProcessKilledDuringItsFirstStartStartsAgain(String file) throws Exception {
-        try (var cluster = new HostCluster(directory.resolve("cluster"), 2, HostCluster::installing)) {
+        killAndStartAgain(directory, file, null);
+    }
+
+    /** With a {@code filesystem} the third host has a device of its own, and the kill drops what was not synced. */
+    static void killAndStartAgain(Path directory, String file, String filesystem) throws Exception {
+        try (var cluster = new HostCluster(directory.resolve("cluster"), 2, HostCluster::installing);
+                var disk = filesystem == null ? null : DiskFaultDevice.create(directory.resolve("host-2.img"),
+                        Files.createDirectories(cluster.hostRoot(2)), 1024, filesystem)) {
             cluster.start(0);
             cluster.start(1);
             try (var child = PointHostProcess.start(cluster, 2, directory.resolve("first"), false,
                     PointHostProcess.CREATED
                             + file.replace("GROUP", cluster.groupId(0).getUuid().toString()))) {
                 assertEquals(PointHostProcess.Child.KILLED, child.awaitDeath(), child::consoleOrFailure);
+            }
+            if (disk != null) {
+                System.out.println("Power lost on " + filesystem + ", sectors dropped: " + disk.cut().droppedSectors());
             }
             System.out.println("Killed after " + file + ": " + remnant(cluster, 0) + ", " + remnant(cluster, 1));
             var written = List.of(new TreeMap<String, String>(), new TreeMap<String, String>());
