@@ -148,6 +148,11 @@ public final class KeyspaceMap {
         return digest;
     }
 
+    /** How many voters the node holds. */
+    public int votersOn(String node) {
+        return (int) ranges.stream().filter(range -> range.voters().contains(node)).count();
+    }
+
     /** The range that holds {@code key}. */
     public Range owner(ByteString key) {
         if (key.isEmpty()) {

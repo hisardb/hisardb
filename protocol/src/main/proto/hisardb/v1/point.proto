@@ -17,6 +17,17 @@ service PointService {
   rpc CloseScan(CloseScanRequest) returns (CloseScanResponse);
 }
 
+// How the sender chose the group that serves a request. A client that has the cluster's keyspace map sets it, and a
+// server with another map then refuses the request before any effect. Without it the server's own map decides.
+message Route {
+  // The epoch of the sender's map.
+  uint64 map_epoch = 1;
+  // The 32-byte SHA-256 digest of the sender's map. Two maps of one epoch can differ.
+  bytes map_digest = 2;
+  // The 16-byte ID of the group that holds the key in that map, in network byte order.
+  bytes group_id = 3;
+}
+
 message PutRequest {
   bytes key = 1;
   // The caller must set value. A present zero-length value is valid.
@@ -25,12 +36,14 @@ message PutRequest {
   bytes cluster_incarnation = 3;
   // A 16-byte UUIDv7 in network byte order, reused for retries.
   bytes mutation_id = 4;
+  optional Route route = 5;
 }
 
 message PutResponse {}
 
 message GetRequest {
   bytes key = 1;
+  optional Route route = 2;
 }
 
 message GetResponse {
@@ -49,6 +62,7 @@ message DeleteRequest {
   bytes cluster_incarnation = 3;
   // A 16-byte UUIDv7 in network byte order, reused for retries.
   bytes mutation_id = 4;
+  optional Route route = 5;
 }
 
 // Acknowledges deletion, including when the key was already absent.
@@ -61,6 +75,7 @@ message ScanRequest {
     ScanStart start = 1;
     bytes continuation = 2;
   }
+  optional Route route = 3;
 }
 
 // The interval and page size of a new scan. Keys compare as unsigned bytes.
@@ -87,6 +102,7 @@ message ScanResponse {
 
 message CloseScanRequest {
   bytes continuation = 1;
+  optional Route route = 2;
 }
 
 message CloseScanResponse {}

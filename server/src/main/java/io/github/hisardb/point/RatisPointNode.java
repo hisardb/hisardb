@@ -1839,7 +1839,7 @@ final class RatisPointNode implements AutoCloseable {
         return millis;
     }
 
-    private static int scanPageLimit(RaftProperties properties) {
+    static int scanPageLimit(RaftProperties properties) {
         int limit = properties.getInt(SCAN_PAGE_LIMIT_KEY, DEFAULT_SCAN_PAGE_LIMIT);
         if (limit < 1 || limit > 1024) {
             throw new IllegalArgumentException("The scan page limit must be between 1 and 1,024");

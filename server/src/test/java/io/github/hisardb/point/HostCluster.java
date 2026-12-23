@@ -54,6 +54,16 @@ final class HostCluster implements AutoCloseable {
 
     /** With {@code bounds}, which divide the keys between the groups, the cluster has a keyspace map. */
     HostCluster(Path directory, int groupCount, Consumer<RaftProperties> tuning, String... bounds) throws IOException {
+        this(directory, groupCount, tuning, Arrays.stream(bounds).map(ByteString::copyFromUtf8).toList());
+    }
+
+    static HostCluster withBounds(Path directory, Consumer<RaftProperties> tuning, ByteString... bounds)
+            throws IOException {
+        return new HostCluster(directory, bounds.length + 1, tuning, List.of(bounds));
+    }
+
+    private HostCluster(Path directory, int groupCount, Consumer<RaftProperties> tuning, List<ByteString> bounds)
+            throws IOException {
         this.directory = directory;
         this.tuning = tuning;
         var made = new ArrayList<RaftGroup>();
@@ -61,17 +71,21 @@ final class HostCluster implements AutoCloseable {
             made.add(RaftGroup.valueOf(RaftGroupId.randomId(), peers));
         }
         this.groups = List.copyOf(made);
-        this.maps = new KeyspaceMap[bounds.length == 0 ? 0 : HOSTS];
-        Arrays.fill(maps, bounds.length == 0 ? null : map(bounds));
+        this.maps = new KeyspaceMap[bounds.isEmpty() ? 0 : HOSTS];
+        Arrays.fill(maps, bounds.isEmpty() ? null : map(bounds));
     }
 
     /** A map of epoch 1 that gives the groups the keys between {@code bounds}. Host {@code g % 3} should lead group g. */
     KeyspaceMap map(String... bounds) {
-        assertEquals(groups.size(), bounds.length + 1, "one bound between two groups");
+        return map(Arrays.stream(bounds).map(ByteString::copyFromUtf8).toList());
+    }
+
+    private KeyspaceMap map(List<ByteString> bounds) {
+        assertEquals(groups.size(), bounds.size() + 1, "one bound between two groups");
         var ranges = new ArrayList<KeyspaceMap.Range>();
         for (int g = 0; g < groups.size(); g++) {
-            ranges.add(new KeyspaceMap.Range(g == 0 ? ByteString.EMPTY : ByteString.copyFromUtf8(bounds[g - 1]),
-                    g == bounds.length ? null : ByteString.copyFromUtf8(bounds[g]), groupId(g).getUuid(),
+            ranges.add(new KeyspaceMap.Range(g == 0 ? ByteString.EMPTY : bounds.get(g - 1),
+                    g == bounds.size() ? null : bounds.get(g), groupId(g).getUuid(),
                     peers.stream().map(peer -> peer.getId().toString()).toList(), id(g % HOSTS).toString()));
         }
         return new KeyspaceMap(incarnation, 1, ranges);
@@ -149,14 +163,16 @@ final class HostCluster implements AutoCloseable {
 
     private RatisPointHost open(int host) throws IOException {
         String address = peers.get(host).getAddress();
-        return RatisPointHost.open(hostRoot(host), id(host), Integer.parseInt(address.substring(address.indexOf(':') + 1)),
-                groups.size(), tuning, (reason, cause) -> {
-                    var text = new java.io.StringWriter();
-                    if (cause != null) {
-                        cause.printStackTrace(new java.io.PrintWriter(text));
-                    }
-                    processStops.add(host + ": " + reason + " " + text);
-                });
+        int port = Integer.parseInt(address.substring(address.indexOf(':') + 1));
+        FailStop stop = (reason, cause) -> {
+            var text = new java.io.StringWriter();
+            if (cause != null) {
+                cause.printStackTrace(new java.io.PrintWriter(text));
+            }
+            processStops.add(host + ": " + reason + " " + text);
+        };
+        return maps.length == 0 ? RatisPointHost.open(hostRoot(host), id(host), port, groups.size(), tuning, stop)
+                : RatisPointHost.open(hostRoot(host), id(host), port, maps[host], tuning, stop);
     }
 
     RatisPointHost.Voter voter(int host, int group) {
@@ -271,6 +287,19 @@ final class HostCluster implements AutoCloseable {
             read.put(key, result instanceof PointResult.Found found ? found.value().toStringUtf8() : "missing");
         }
         assertEquals(new TreeMap<>(written), read);
+    }
+
+    /** Waits until every voter has flushed and applied all that its group committed. */
+    void awaitQuiet() throws Exception {
+        for (int g = 0; g < groups.size(); g++) {
+            int group = g;
+            long target = node(awaitLeader(group, -1), group).logProgress().flushed();
+            for (int h = 0; h < HOSTS; h++) {
+                int host = h;
+                await(() -> node(host, group).logProgress().flushed() >= target
+                        && node(host, group).logProgress().applied() >= target, "group " + group + " is quiet");
+            }
+        }
     }
 
     @FunctionalInterface

@@ -1,13 +1,18 @@
 package io.github.hisardb.point;
 
 import com.google.protobuf.ByteString;
+import io.github.hisardb.placement.KeyspaceMap;
+import io.grpc.Server;
+import io.grpc.ServerInterceptor;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
@@ -107,12 +112,15 @@ final class RatisPointHost implements AutoCloseable {
     private final long settledMillis;
     private final PeerServer peers;
     private final ProcessLimits limits;
+    /** The cluster's keyspace map, or null without one. */
+    private final KeyspaceMap map;
+    private final int scanPageLimit;
     private final ConcurrentMap<RaftGroupId, Slot> slots = new ConcurrentHashMap<>();
     private volatile Hook hook = (group, step) -> {};
     private volatile boolean closed;
 
     private RatisPointHost(RaftPeerId localId, Consumer<RaftProperties> tuning, FailStop processStop,
-            Duration retireDeadline, long settledMillis, PeerServer peers, ProcessLimits limits) {
+            Duration retireDeadline, long settledMillis, PeerServer peers, ProcessLimits limits, KeyspaceMap map, int scanPageLimit) {
         this.localId = localId;
         this.tuning = tuning;
         this.processStop = processStop;
@@ -120,6 +128,8 @@ final class RatisPointHost implements AutoCloseable {
         this.settledMillis = settledMillis;
         this.peers = peers;
         this.limits = limits;
+        this.map = map;
+        this.scanPageLimit = scanPageLimit;
     }
 
     /**
@@ -134,6 +144,21 @@ final class RatisPointHost implements AutoCloseable {
 
     /** {@code processStop} replaces the action that ends the process, for tests with several hosts in one JVM. */
     static RatisPointHost open(Path directory, RaftPeerId localId, int port, int voters,
+            Consumer<RaftProperties> given, FailStop processStop) throws IOException {
+        return open(directory, localId, port, voters, null, given, processStop);
+    }
+
+    /** A node of a cluster with a keyspace map. It takes exactly the voters that the map gives it. */
+    static RatisPointHost open(Path directory, RaftPeerId localId, int port, KeyspaceMap map,
+            Consumer<RaftProperties> tuning, FailStop processStop) throws IOException {
+        int voters = map.votersOn(localId.toString());
+        if (voters == 0) {
+            throw new IllegalArgumentException("The keyspace map gives no voter to node " + localId);
+        }
+        return open(directory, localId, port, voters, map, tuning, processStop);
+    }
+
+    private static RatisPointHost open(Path directory, RaftPeerId localId, int port, int voters, KeyspaceMap map,
             Consumer<RaftProperties> given, FailStop processStop) throws IOException {
         if (voters < 1 || voters > ProcessLimits.MAX_VOTERS) {
             throw new IllegalArgumentException("A node holds 1 to " + ProcessLimits.MAX_VOTERS + " voters, not "
@@ -160,7 +185,8 @@ final class RatisPointHost implements AutoCloseable {
         }
         return new RatisPointHost(localId, tuning,
                 processStop == null ? RatisPointNode.failStop(properties) : processStop, Duration.ofMillis(deadline),
-                properties.getLong(SETTLED_KEY, CheckpointBackoff.MAX.toMillis()), peers, limits);
+                properties.getLong(SETTLED_KEY, CheckpointBackoff.MAX.toMillis()), peers, limits, map,
+                RatisPointNode.scanPageLimit(properties));
     }
 
     /** Creates a new voter. */
@@ -174,6 +200,13 @@ final class RatisPointHost implements AutoCloseable {
     }
 
     private RatisPointNode add(Voter voter, StartupOption option) throws IOException {
+        var expected = map == null ? null : Ownership.of(map, voter.group().getGroupId().getUuid());
+        if (!Objects.equals(expected, voter.ownership())) {
+            throw new IllegalArgumentException("The voter's range is not the one of this node's keyspace map");
+        }
+        if (map != null && !voter.incarnation().equals(map.incarnation())) {
+            throw new IllegalArgumentException("The voter's cluster incarnation is not the one of the keyspace map");
+        }
         var slot = new Slot(voter);
         synchronized (this) {
             if (closed) {
@@ -206,6 +239,23 @@ final class RatisPointHost implements AutoCloseable {
 
     Status status(RaftGroupId group) {
         return Objects.requireNonNull(slots.get(group), "no voter of this group").status();
+    }
+
+    /** Starts the client endpoint for all groups of this node on a loopback port. The caller stops it. */
+    Server serveLoopback(Clock clock, ServerInterceptor... interceptors) throws IOException {
+        if (map == null) {
+            throw new IllegalStateException("Without a keyspace map no key says which group holds it");
+        }
+        return HostRpcService.startLoopback(this, map, clock, scanPageLimit, interceptors);
+    }
+
+    /** The ID of this node. */
+    String id() {
+        return localId.toString();
+    }
+
+    Optional<RatisPointNode> node(UUID group) {
+        return node(RaftGroupId.valueOf(group));
     }
 
     ProcessLimits limits() {

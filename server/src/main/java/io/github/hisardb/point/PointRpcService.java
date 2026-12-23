@@ -1,5 +1,6 @@
 package io.github.hisardb.point;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.MessageLite;
 import io.github.hisardb.v1.CloseScanRequest;
 import io.github.hisardb.v1.CloseScanResponse;
@@ -25,6 +26,7 @@ import java.net.InetSocketAddress;
 import java.time.Clock;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
@@ -48,7 +50,12 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     static final String CHECKPOINT_BACKLOG = "CHECKPOINT_BACKLOG";
     static final String SCAN_PAGE_CAPACITY_EXHAUSTED = "SCAN_PAGE_CAPACITY_EXHAUSTED";
 
-    private final RatisPointNode node;
+    /** The ID of the node to ask instead, if this one knows it. It is a hint: that node may have lost its role since. */
+    static final Metadata.Key<String> LEADER_HINT =
+            Metadata.Key.of("hisardb-leader", Metadata.ASCII_STRING_MARSHALLER);
+
+    /** The voter's instance that serves now. It is empty while the voter restarts, and another one after it. */
+    private final Supplier<Optional<RatisPointNode>> nodes;
     private final Clock clock;
     /**
      * The scan requests served at once, each from its marker to its reply (M1-03e3). A request holds up to 2 MiB of
@@ -59,10 +66,9 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     /** Reads pages off the Ratis reply threads; one thread per slot, so no read waits in a queue. */
     private final ExecutorService pageReaders;
 
-    private PointRpcService(RatisPointNode node, Clock clock) {
-        this.node = Objects.requireNonNull(node);
+    PointRpcService(Supplier<Optional<RatisPointNode>> nodes, Clock clock, int limit) {
+        this.nodes = Objects.requireNonNull(nodes);
         this.clock = Objects.requireNonNull(clock);
-        int limit = node.scanPageLimit();
         this.pageSlots = new Semaphore(limit);
         var readers = new java.util.concurrent.ThreadPoolExecutor(limit, limit, 60, java.util.concurrent.TimeUnit.SECONDS,
                 new java.util.concurrent.LinkedBlockingQueue<>(), task -> {
@@ -78,13 +84,33 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     // The reference profile is restricted to a local integration test endpoint.
     static Server startLoopback(RatisPointNode node, Clock clock, ServerInterceptor... interceptors)
             throws IOException {
+        Objects.requireNonNull(node, "node");
+        return startLoopback(new PointRpcService(() -> Optional.of(node), clock, node.scanPageLimit()), interceptors);
+    }
+
+    static Server startLoopback(PointServiceGrpc.PointServiceImplBase service, ServerInterceptor... interceptors)
+            throws IOException {
         var builder = NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
                 .maxInboundMessageSize(PointCommand.MAX_MESSAGE_BYTES)
-                .addService(new PointRpcService(node, clock));
+                .addService(service);
         for (ServerInterceptor interceptor : interceptors) {
             builder.intercept(interceptor);
         }
         return builder.build().start();
+    }
+
+    /** Whether a live scan view of this group has the ID. */
+    boolean hasView(ByteString scanId) {
+        return nodes.get().map(node -> node.scans().captured(scanId).isPresent()).orElse(false);
+    }
+
+    /** The instance to serve a request with, or null after an answer that there is none. */
+    private RatisPointNode serving(StreamObserver<?> response) {
+        var node = nodes.get().orElse(null);
+        if (node == null) {
+            response.onError(requestFailure(new RatisPointNode.UnavailableException("The voter restarts")));
+        }
+        return node;
     }
 
     @Override
@@ -124,6 +150,10 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
      */
     @Override
     public void scan(ScanRequest request, StreamObserver<ScanResponse> response) {
+        var node = serving(response);
+        if (node == null) {
+            return;
+        }
         if (!node.scanRpcEnabled()) {
             super.scan(request, response);
             return;
@@ -160,7 +190,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                         var acquisition = node.openScan(query, done);
                         // A caller that leaves before the view is delivered gives its reservation back.
                         context.addListener(cancelled -> acquisition.cancel(false), Runnable::run);
-                        page = acquisition.thenApplyAsync(view -> read(() -> pages.first(view), view, true),
+                        page = acquisition.thenApplyAsync(view -> read(node, () -> pages.first(view), view, true),
                                 pageReaders);
                     }
                 }
@@ -174,7 +204,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                     }
                     done = slotParts(1);
                     page = node.confirmScan(continuation.view()).thenApplyAsync(
-                            view -> read(() -> pages.next(continuation), view, false), pageReaders);
+                            view -> read(node, () -> pages.next(continuation), view, false), pageReaders);
                 }
                 default -> throw new IllegalArgumentException("A scan request sets either start or continuation");
             }
@@ -193,7 +223,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         Runnable answered = done;
         page.whenComplete((result, failure) -> {
             try {
-                deliver(result, failure, context, start, pages, response);
+                deliver(node, result, failure, context, start, pages, response);
             } finally {
                 answered.run();
             }
@@ -216,8 +246,8 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                 SCAN_PAGE_CAPACITY_EXHAUSTED);
     }
 
-    private void deliver(ScanPages.Page result, Throwable failure, Context context, boolean start, ScanPages pages,
-            StreamObserver<ScanResponse> response) {
+    private void deliver(RatisPointNode node, ScanPages.Page result, Throwable failure, Context context, boolean start,
+            ScanPages pages, StreamObserver<ScanResponse> response) {
         context.run(() -> {
             if (failure != null) {
                 if (!context.isCancelled()) {
@@ -253,7 +283,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
      * Reads a page, then requires the view's term and generation again (ADR 0004 decision 5). A terminal first page
      * has already released its view; it was read from a view whose marker the reply confirmed in its term.
      */
-    private ScanPages.Page read(PageRead read, ScanRegistry.Captured view, boolean first) {
+    private static ScanPages.Page read(RatisPointNode node, PageRead read, ScanRegistry.Captured view, boolean first) {
         try {
             var page = read.read();
             if (!(first && page.terminal())) {
@@ -279,6 +309,10 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
      */
     @Override
     public void closeScan(CloseScanRequest request, StreamObserver<CloseScanResponse> response) {
+        var node = serving(response);
+        if (node == null) {
+            return;
+        }
         if (!node.scanRpcEnabled()) {
             super.closeScan(request, response);
             return;
@@ -297,7 +331,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         response.onCompleted();
     }
 
-    private static RuntimeException scanFailure(Throwable failure) {
+    static RuntimeException scanFailure(Throwable failure) {
         while (failure instanceof CompletionException && failure.getCause() != null) {
             failure = failure.getCause();
         }
@@ -338,16 +372,20 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
             response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
             return;
         }
+        var node = serving(response);
+        if (node == null) {
+            return;
+        }
         if (command instanceof PointCommand.Mutation mutation
                 && !node.incarnation().equals(mutation.incarnation())) {
             response.onError(rejection(PointResult.Rejected.MUTATION_INCARNATION_MISMATCH));
             return;
         }
         node.submit(command).whenComplete((result, failure) ->
-                context.run(() -> complete(result, failure, context, mapResult, response)));
+                context.run(() -> complete(node, result, failure, context, mapResult, response)));
     }
 
-    private <T> void complete(PointResult result, Throwable failure, Context context,
+    private <T> void complete(RatisPointNode node, PointResult result, Throwable failure, Context context,
             Function<PointResult, T> mapResult, StreamObserver<T> response) {
         if (context.isCancelled()) {
             return;
@@ -391,8 +429,10 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
             case ReplayDebt.Backlog ignored -> reason(Status.RESOURCE_EXHAUSTED.withDescription(
                     "The leader's replay debt is at its bound until a checkpoint publishes; nothing was proposed"),
                     CHECKPOINT_BACKLOG);
-            case RatisPointNode.UnavailableException ignored -> Status.UNAVAILABLE
-                    .withDescription("Point group cannot serve this request").asRuntimeException();
+            case RatisPointNode.UnavailableException unavailable -> Status.UNAVAILABLE
+                    .withDescription("Point group cannot serve this request").asRuntimeException(leader(unavailable));
+            case Ownership.NotOwned misrouted -> reason(Status.FAILED_PRECONDITION.withDescription(
+                    misrouted.getMessage() + "; nothing was proposed"), HostRpcService.WRONG_GROUP);
             case TimeoutException ignored -> Status.DEADLINE_EXCEEDED
                     .withDescription("Point consensus timed out").asRuntimeException();
             default -> {
@@ -401,6 +441,15 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                 yield Status.INTERNAL.withDescription("Point request failed").asRuntimeException();
             }
         };
+    }
+
+    private static Metadata leader(RatisPointNode.UnavailableException unavailable) {
+        var trailers = new Metadata();
+        if (unavailable.getCause() instanceof org.apache.ratis.protocol.exceptions.NotLeaderException elsewhere
+                && elsewhere.getSuggestedLeader() != null) {
+            trailers.put(LEADER_HINT, elsewhere.getSuggestedLeader().getId().toString());
+        }
+        return trailers;
     }
 
     private static RuntimeException rejection(PointResult.Rejected reason) {
