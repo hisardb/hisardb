@@ -53,6 +53,8 @@ public final class NodeLossProbe {
             var next = new AtomicInteger(1_000);
             // Between rounds nobody writes, because a group may find no leader otherwise.
             var paused = new AtomicBoolean();
+            var quiet = new AtomicBoolean();
+            var calmMillis = new java.util.concurrent.ConcurrentLinkedQueue<Long>();
             for (int w = 0; w < writers; w++) {
                 int group = w % groups;
                 Thread.ofPlatform().daemon().start(() -> {
@@ -62,12 +64,17 @@ public final class NodeLossProbe {
                             continue;
                         }
                         int suffix = next.getAndIncrement();
+                        long asked = System.nanoTime();
+                        boolean calm = quiet.get();
                         try {
                             cluster.node(leaders.get(group), group).submit(new PointCommand.Put(
                                     ByteString.copyFromUtf8("key-" + suffix), value, cluster.incarnation,
                                     PointFaultCluster.uuidV7(PointFaultCluster.NOW, suffix), PointFaultCluster.NOW))
                                     .get(20, TimeUnit.SECONDS);
                             written.set(group, System.nanoTime());
+                            if (calm) {
+                                calmMillis.add(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - asked));
+                            }
                             writes.incrementAndGet();
                         } catch (Exception failure) {
                             int leader = leader(cluster, group, -1);
@@ -90,7 +97,9 @@ public final class NodeLossProbe {
                 long[] terms = terms(cluster, groups);
                 long before = writes.get();
                 long from = System.nanoTime();
+                quiet.set(true);
                 sleep(5_000);
+                quiet.set(false);
                 quietWrites += writes.get() - before;
                 quietNanos += System.nanoTime() - from;
                 long[] later = terms(cluster, groups);
@@ -110,6 +119,7 @@ public final class NodeLossProbe {
                 }
                 var led = new long[groups];
                 var wrote = new long[groups];
+                var shown = new boolean[groups];
                 while (System.nanoTime() - cut < GIVE_UP_NANOS
                         && affected.stream().anyMatch(g -> led[g] == 0 || wrote[g] == 0)) {
                     for (int g : affected) {
@@ -121,6 +131,10 @@ public final class NodeLossProbe {
                             }
                         } else if (wrote[g] == 0 && written.get(g) > led[g]) {
                             wrote[g] = written.get(g);
+                        } else if (wrote[g] == 0 && !shown[g]
+                                && System.nanoTime() - led[g] > TimeUnit.SECONDS.toNanos(4)) {
+                            shown[g] = true;
+                            showApply(cluster, g, leaders.get(g));
                         }
                     }
                     sleep(2);
@@ -168,9 +182,11 @@ public final class NodeLossProbe {
                 sleep(1_000);
             }
             System.out.printf("timeout %d-%d ms groups %d writers %d: %.0f puts/s; without a leader ms %s; without a"
-                    + " write ms %s; no leader within 20 s %d of %d; leader changes without a fault %d; stops %s%n",
+                    + " write ms %s; no leader within 20 s %d of %d; leader changes without a fault %d; puts without"
+                    + " a fault ms %s; stops %s%n",
                     min, max, groups, writers, quietWrites * 1e9 / quietNanos, describe(noLeader), describe(noWrite),
-                    none, none + noLeader.size(), unplanned, cluster.processStops);
+                    none, none + noLeader.size(), unplanned, describe(new ArrayList<>(calmMillis)),
+                    cluster.processStops);
             System.out.flush();
             // The writers go on, so nothing is closed in order.
             Runtime.getRuntime().halt(0);
@@ -190,6 +206,21 @@ public final class NodeLossProbe {
             millis.add(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - from));
         }
         return millis;
+    }
+
+    /** Where the apply of a new leader stands that took no write yet. */
+    private static void showApply(HostCluster cluster, int group, int host) throws java.io.IOException {
+        System.out.println("APPLY of " + cluster.groupId(group) + " on host " + host + ": "
+                + cluster.node(host, group).raftStateSummary());
+        Thread.getAllStackTraces().forEach((thread, stack) -> {
+            String name = thread.getName();
+            if (name.contains("point-" + host + "@") && name.contains(cluster.groupId(group).toString())
+                    && name.contains("StateMachineUpdater")) {
+                System.out.println("  " + thread.getState() + " " + java.util.Arrays.stream(stack).limit(14)
+                        .map(frame -> frame.getClassName().replaceAll(".*\\.", "") + "." + frame.getMethodName() + ":"
+                                + frame.getLineNumber()).toList());
+            }
+        });
     }
 
     /** The script shows what Ratis logged about this group between the two times. */
