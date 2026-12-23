@@ -49,7 +49,7 @@ class PointFirstStartIT {
     static void killAndStartAgain(Path directory, String filesystem, String... files) throws Exception {
         try (var cluster = new HostCluster(directory.resolve("cluster"), 2, HostCluster::installing);
                 var disk = filesystem == null ? null : DiskFaultDevice.create(directory.resolve("host-2.img"),
-                        Files.createDirectories(cluster.hostRoot(2)), 1024, filesystem)) {
+                        Files.createDirectories(cluster.hostRoot(2)), 4096, filesystem)) {
             cluster.start(0);
             cluster.start(1);
             for (int start = 0; start < files.length; start++) {

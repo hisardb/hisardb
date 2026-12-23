@@ -124,6 +124,24 @@ class VoterGenesisTest {
         }
     }
 
+
+    /** Java closes a channel that nothing refers to, and its lock goes with it. */
+    @Test
+    void anOwnerThatWasNeverClosedKeepsItsLock(@TempDir Path directory) throws Exception {
+        Path voter = directory.resolve("voter");
+        var collected = new java.lang.ref.WeakReference<>(new Object());
+        VoterGenesis.create(voter, LOCAL, RaftGroup.valueOf(RaftGroupId.randomId(), LOCAL_PEER), INCARNATION);
+        while (collected.get() != null) {
+            System.gc();
+        }
+        // The cleaner closes the file on a thread of its own.
+        for (int i = 0; i < 5; i++) {
+            System.gc();
+            Thread.sleep(50);
+        }
+        assertEquals(2, probeOtherProcess(voter.resolve("voter.lock")));
+    }
+
     private static int probeOtherProcess(Path lock) throws Exception {
         var java = Path.of(System.getProperty("java.home"), "bin", "java");
         var process = new ProcessBuilder(java.toString(), "-cp", System.getProperty("java.class.path"),

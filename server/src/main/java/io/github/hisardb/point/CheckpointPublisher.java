@@ -53,7 +53,8 @@ final class CheckpointPublisher implements AutoCloseable {
     private static final int MAX_POINTER_BYTES = 4 * 1024;
     private static final int MAX_NAME_BYTES = 128;
     private static final Pattern IMAGE_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
-    private static final Set<Object> LOCKS_IN_THIS_PROCESS = ConcurrentHashMap.newKeySet();
+    // The values keep the lock channels reachable, as in VoterGenesis.
+    private static final Map<Object, Object> LOCKS_IN_THIS_PROCESS = new ConcurrentHashMap<>();
 
     /** Steps at which a test may abandon a publication to model process termination. */
     enum Cut {
@@ -633,12 +634,13 @@ final class CheckpointPublisher implements AutoCloseable {
             throw new StorageErrors.CheckFailed(
                     "The publisher lock must be an existing empty regular file with a stable identity");
         }
-        if (!LOCKS_IN_THIS_PROCESS.add(key)) {
+        if (LOCKS_IN_THIS_PROCESS.putIfAbsent(key, key) != null) {
             throw new StorageErrors.CheckFailed("The checkpoint root is already owned by this process");
         }
         FileChannel channel = null;
         try {
             channel = FileChannel.open(lockPath, WRITE, NOFOLLOW_LINKS);
+            LOCKS_IN_THIS_PROCESS.put(key, channel);
             final FileLock exclusive;
             try {
                 exclusive = channel.tryLock();

@@ -17,7 +17,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Objects;
-import java.util.Set;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftPeerId;
@@ -32,7 +32,9 @@ final class VoterGenesis implements AutoCloseable {
     private static final int MAX_MANIFEST_BYTES = 64 * 1024;
 
     // POSIX locks can be released by closing a second channel for the same inode.
-    private static final Set<Object> LOCKS_IN_THIS_PROCESS = ConcurrentHashMap.newKeySet();
+    // The values keep the owners reachable: Java closes the channel of an owner that nothing refers to any more, and with
+    // it goes the lock. A voter that could not be stopped must keep its directory until the process ends.
+    private static final Map<Object, Object> LOCKS_IN_THIS_PROCESS = new ConcurrentHashMap<>();
 
     private final Object fileIdentity;
     private final FileChannel channel;
@@ -116,7 +118,7 @@ final class VoterGenesis implements AutoCloseable {
             throw new StorageErrors.CheckFailed(
                     "Voter lock must be an existing empty regular file with a stable identity");
         }
-        if (!LOCKS_IN_THIS_PROCESS.add(identity)) {
+        if (LOCKS_IN_THIS_PROCESS.putIfAbsent(identity, identity) != null) {
             throw new StorageErrors.CheckFailed("Voter directory is already owned by this process");
         }
 
@@ -132,7 +134,9 @@ final class VoterGenesis implements AutoCloseable {
             if (exclusive == null) {
                 throw new StorageErrors.CheckFailed("Voter directory is already owned by another process");
             }
-            return new VoterGenesis(identity, opened, exclusive);
+            var owner = new VoterGenesis(identity, opened, exclusive);
+            LOCKS_IN_THIS_PROCESS.put(identity, owner);
+            return owner;
         } catch (IOException | RuntimeException | Error failure) {
             if (opened != null) {
                 closeAfterFailure(opened, failure);
