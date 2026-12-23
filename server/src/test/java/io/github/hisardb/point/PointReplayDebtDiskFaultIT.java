@@ -76,6 +76,8 @@ class PointReplayDebtDiskFaultIT {
                     .with(RaftServerConfigKeys.Log.WRITE_BUFFER_SIZE_KEY, writeBuffer)
                     .with(RaftServerConfigKeys.Log.Appender.BUFFER_BYTE_LIMIT_KEY, writeBuffer / 2)
                     .with(RaftServerConfigKeys.Write.BYTE_LIMIT_KEY, pending)
+                    // The larger of the two counts as P.
+                    .with(RaftServerConfigKeys.Log.QUEUE_BYTE_LIMIT_KEY, pending)
                     .with(RatisPointNode.STORAGE_RESERVE_KEY, reserve)
                     .with(RatisPointNode.STORAGE_HEADROOM_KEY, 128 * MIB)
                     .with(RatisPointNode.REPLAY_DEBT_ADMISSION_KEY, true)
