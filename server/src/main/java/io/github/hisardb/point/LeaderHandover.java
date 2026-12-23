@@ -50,9 +50,10 @@ final class LeaderHandover {
      * The voter that should lead.
      *
      * @param after how long this voter leads first, and the least time between two looks
+     * @param syncLimit the shortest election timeout: a vote that takes longer can come too late
      * @param turns one voter of a process hands over at a time, since the proposals of its group wait meanwhile
      */
-    record Preference(String voter, Duration after, Turns turns) {}
+    record Preference(String voter, Duration after, Duration syncLimit, Turns turns) {}
 
     /** What a voter answered. {@code debt} is negative when it does not bound its debt. */
     record Voter(String id, boolean serving, long debt, long applied, boolean spaceNormal, long syncNanos) {}
@@ -275,9 +276,11 @@ final class LeaderHandover {
 
     /** The preferred leader if it can take over now. */
     private Optional<Voter> askPreferred() throws IOException, InterruptedException {
+        // Its own sync first: the answers must not grow old meanwhile.
+        long ownSync = node.syncNanos();
         long committed = node.committed();
         var others = node.ask(committed);
-        var target = preferred(others, node.syncNanos(), committed);
+        var target = preferred(others, ownSync, committed);
         if (target.isEmpty()) {
             LOG.log(System.Logger.Level.DEBUG, self + ": the preferred leader " + preference.voter()
                     + " cannot take over now, answers " + others);
@@ -316,10 +319,14 @@ final class LeaderHandover {
         return node.leads() ? Outcome.STILL_LEADS : Outcome.LOST;
     }
 
-    /** The preferred leader if it qualifies as any other voter does and its disk is no slower than this leader's. */
+    /**
+     * The preferred leader if it qualifies as any other voter does and its disk is no slower than this leader's. This
+     * leader is healthy and nothing presses, so the votes must also fit into the shortest election timeout. Between the
+     * two timeouts the target may need several rounds, and the group would have no leader meanwhile.
+     */
     Optional<Voter> preferred(List<Voter> others, long ownSync, long committed) {
         long slowest = Math.max(PREFERRED_SYNC.toNanos(), ownSync > syncLimitNanos ? 0 : 2 * ownSync);
-        return qualified(others, ownSync, committed).filter(voter -> voter.id().equals(preference.voter())
+        return qualified(others, ownSync, committed, preference.syncLimit().toNanos()).filter(voter -> voter.id().equals(preference.voter())
                 && voter.syncNanos() <= slowest).findFirst();
     }
 
@@ -400,23 +407,23 @@ final class LeaderHandover {
      * applied, and a fast sync. Enough voters must sync fast to elect it, this leader included.
      */
     Optional<Voter> choose(List<Voter> others, long ownSync, long committed) {
-        return qualified(others, ownSync, committed).min(Comparator.comparingLong(Voter::debt)
+        return qualified(others, ownSync, committed, syncLimitNanos).min(Comparator.comparingLong(Voter::debt)
                 .thenComparing(Voter::id));
     }
 
-    private Stream<Voter> qualified(List<Voter> others, long ownSync, long committed) {
+    private Stream<Voter> qualified(List<Voter> others, long ownSync, long committed, long limit) {
         var syncs = new ArrayList<Long>();
         syncs.add(ownSync);
         others.forEach(voter -> syncs.add(voter.syncNanos()));
         // Of the whole group: a voter that did not answer cannot be counted on for a vote.
         int majority = voters / 2 + 1;
-        long fast = syncs.stream().filter(sync -> sync < syncLimitNanos).count();
+        long fast = syncs.stream().filter(sync -> sync < limit).count();
         if (fast < majority) {
             return Stream.empty();
         }
         return others.stream()
                 .filter(voter -> voter.serving() && voter.debt() >= 0 && voter.debt() < markBytes && voter.spaceNormal()
-                        && voter.applied() >= committed && voter.syncNanos() < syncLimitNanos);
+                        && voter.applied() >= committed && voter.syncNanos() < limit);
     }
 
     private static long millis(long nanos) {

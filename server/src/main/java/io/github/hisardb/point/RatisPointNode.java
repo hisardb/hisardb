@@ -68,7 +68,7 @@ final class RatisPointNode implements AutoCloseable {
     static final int PENDING_ELEMENTS = 4_096;
     private static final long SUBMISSION_TIMEOUT_MILLIS = 5_000;
     /**
-     * Other limits follow from the two election timeouts: {@link LeaderHandover}'s limit for a sync,
+     * Other limits follow from the two election timeouts: {@link LeaderHandover}'s limits for a sync,
      * {@link #SYNC_PROBE_LIMIT}, {@link #STATUS_DEADLINE}, the reminders of {@link FollowerInstall}, and the slow steps
      * that the patched Ratis classes log. The last cannot refer to these, so {@code RatisPointNodePropertiesTest}
      * compares them.
@@ -1826,6 +1826,7 @@ final class RatisPointNode implements AutoCloseable {
         }
         return hosting == null || hosting.preferredLeader() == null || millis == 0 ? null
                 : new LeaderHandover.Preference(hosting.preferredLeader(), Duration.ofMillis(millis),
+                        Duration.ofMillis(ELECTION_TIMEOUT_MIN.toLong(TimeUnit.MILLISECONDS)),
                         hosting.limits().handovers());
     }
 

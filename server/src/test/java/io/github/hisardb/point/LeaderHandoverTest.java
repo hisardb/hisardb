@@ -21,6 +21,8 @@ class LeaderHandoverTest {
     private static final long FAST = TimeUnit.MILLISECONDS.toNanos(5);
     private static final long SLOW =
             RatisPointNode.ELECTION_TIMEOUT_MAX.toLong(TimeUnit.NANOSECONDS);
+    /** Every vote that is faster arrives in time. */
+    private static final long SURE = RatisPointNode.ELECTION_TIMEOUT_MIN.toLong(TimeUnit.NANOSECONDS);
 
     private final Fake node = new Fake();
     private volatile long now;
@@ -146,7 +148,8 @@ class LeaderHandoverTest {
     private LeaderHandover preferring(String voter, Turns turns) {
         node.held = -1;
         return new LeaderHandover("a", 3, node, Duration.ofSeconds(60), MARK, Duration.ofNanos(SLOW), () -> now,
-                new LeaderHandover.Preference(voter, Duration.ofSeconds(60), turns));
+                new LeaderHandover.Preference(voter, Duration.ofSeconds(60),
+                        Duration.ofNanos(SURE), turns));
     }
 
     @Test
@@ -272,6 +275,27 @@ class LeaderHandoverTest {
         preferring.step();
         now += seconds(60);
         assertEquals(Outcome.PREFERRED, preferring.step(), "it is no slower than this leader");
+    }
+
+    /** Between the two election timeouts a vote may come too late, which only a leader at its debt bound risks. */
+    @Test
+    void thePreferredLeaderNeedsVotesThatSurelyArriveInTime() throws Exception {
+        var c = voter("c", 0, 100, SURE);
+        node.ownSync = SURE - 1;
+        node.answers = List.of(voter("b", 0, 100, SURE), c);
+        var preferring = preferring("b");
+        preferring.step();
+        now += seconds(60);
+        assertEquals(Outcome.NO_VOTER, preferring.step(), "no slower than twice this leader, but too slow to be sure");
+        node.answers = List.of(voter("b", 0, 100, SURE - 1), c);
+        node.ownSync = SURE;
+        now += seconds(60);
+        assertEquals(Outcome.NO_VOTER, preferring.step(), "one sure vote is no majority");
+        node.ownSync = SURE - 1;
+        now += seconds(60);
+        assertEquals(Outcome.PREFERRED, preferring.step());
+        assertEquals(Optional.of("b"), handover.choose(List.of(voter("b", 0, 100, SURE)), SURE, 100).map(Voter::id),
+                "at the debt bound it would do");
     }
 
     /** The leadership comes back at once each time, for a whole day. */

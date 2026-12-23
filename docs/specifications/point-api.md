@@ -76,7 +76,7 @@ A node with several groups ([ADR 0012](../adr/0012-placement-and-ownership.md)) 
 | --- | --- | --- |
 | The `route` of the request names another map epoch or digest than the node's | `FAILED_PRECONDITION` / `KEYSPACE_MAP_MISMATCH` | Nothing was proposed. Do not retry with this map. |
 | The `route` names this map, but a group that does not hold the key | `FAILED_PRECONDITION` / `WRONG_GROUP` | Nothing was proposed. The sender computed the owner wrongly. |
-| The leader hands over to the preferred leader of its group | `UNAVAILABLE` / `LEADERSHIP_MOVING` | Nothing was proposed, so this attempt had no effect. Retry with the same handle after a short pause; the next leader is known within about 8 seconds and usually much sooner. |
+| The leader hands over to the preferred leader of its group | `UNAVAILABLE` / `LEADERSHIP_MOVING` | Nothing was proposed, so this attempt had no effect. Retry with the same handle after a short pause; the refusal ends within about 8 seconds and usually much sooner. If the preferred node fails in that moment, the group elects another leader as after any loss of one. |
 | The node has no voter of the group that holds the key | `UNAVAILABLE` / `GROUP_NOT_ON_NODE` | Nothing was proposed. Ask a node that has one; `hisardb-leader` names the preferred leader. |
 | The interval of a scan reaches over the range of one group | `FAILED_PRECONDITION` / `SCAN_CROSSES_GROUPS` | Scan each range by itself, until M2-02. The parts are not one snapshot. |
 
