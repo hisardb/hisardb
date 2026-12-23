@@ -119,11 +119,19 @@ final class RatisLogRecovery {
         requireDirectory(current);
         long hardTerm = readHardTerm(current.resolve("raft-meta"), group);
         Path configurationFile = current.resolve("raft-meta.conf");
-        requireBoundedFile(configurationFile, MAX_CONFIGURATION_BYTES);
-        LogEntryProto configuration = LogEntryProto.parseFrom(Files.readAllBytes(configurationFile));
+        // Ratis writes the file when it applies the first configuration entry, before any other entry is applied. A voter
+        // that stopped before that has no applied position and no base either (M1-42).
+        boolean neverConfigured = Files.notExists(configurationFile, NOFOLLOW_LINKS) && witnesses.isEmpty()
+                && base == null && installed.isEmpty() && rebuilt == null;
+        LogEntryProto configuration = LogEntryProto.getDefaultInstance();
+        if (!neverConfigured) {
+            requireBoundedFile(configurationFile, MAX_CONFIGURATION_BYTES);
+            configuration = LogEntryProto.parseFrom(Files.readAllBytes(configurationFile));
+        }
         Set<RaftPeerProto> voters = group.getPeers().stream().map(RaftPeer::getRaftPeerProto)
                 .collect(Collectors.toUnmodifiableSet());
-        if (!configuration.hasConfigurationEntry() || !matchesFixedVoters(configuration.getConfigurationEntry(), voters)) {
+        if (!neverConfigured && (!configuration.hasConfigurationEntry()
+                || !matchesFixedVoters(configuration.getConfigurationEntry(), voters))) {
             throw new StorageErrors.CheckFailed("Persisted Raft configuration differs from the fixed voter group");
         }
 
@@ -152,13 +160,10 @@ final class RatisLogRecovery {
                 }
                 var matcher = SEGMENT.matcher(name);
                 if (matcher.matches()) {
-                    if (Files.size(file) < SegmentedRaftLogFormat.getHeaderLength()) {
-                        throw new StorageErrors.CheckFailed("Missing segment header: " + name);
-                    }
                     boolean open = matcher.group(1) != null;
                     long start = Long.parseLong(matcher.group(open ? 1 : 2));
                     long end = open ? -1 : Long.parseLong(matcher.group(3));
-                    segments.add(new Segment(LogSegmentPath.matchLogSegment(file), start, end, open));
+                    segments.add(new Segment(file, start, end, open, holdsHeader(file, open)));
                 } else if (!name.equals("raft-meta") && !name.equals("raft-meta.conf")
                         && !name.equals("raft-meta.tmp") && !name.equals("raft-meta.conf.tmp")) {
                     throw new StorageErrors.CheckFailed("Unexpected file in Raft log directory: " + name);
@@ -214,7 +219,8 @@ final class RatisLogRecovery {
         // Ratis 3.2.1 also persists the configuration that a leader's install notification carries, at every
         // answered notification. The leader builds that entry from its own configuration without a term, at the
         // index of its latest configuration entry, which after a leader change lies beyond this follower's log. Such
-        // a file says nothing about this follower's log; its voters were checked above.
+        // a file says nothing about this follower's log; its voters were checked above. A file that was never written
+        // has no term either.
         boolean fromNotification = configuration.getTerm() == 0;
         if (!prefix.matchedConfiguration && !fromNotification) {
             // A purged configuration entry is acceptable only when the base already covers it. The persisted
@@ -243,7 +249,7 @@ final class RatisLogRecovery {
         var coveredSegments = new ArrayList<Path>();
         if (baseAhead) {
             for (var segment : segments.reversed()) {
-                coveredSegments.add(segment.path().getPath());
+                coveredSegments.add(segment.path());
             }
         }
         var matched = witnesses.stream().filter(witness -> !coveredByBase.test(witness.index())).distinct()
@@ -488,13 +494,39 @@ final class RatisLogRecovery {
             }
             long term = Long.parseLong(state.getProperty("term"));
             String vote = state.getProperty("votedFor");
-            if (term <= 0 || (!vote.isEmpty() && group.getPeers().stream()
+            // Ratis formats its directory with term 0 and no vote. A voter that stopped before its first term has nothing
+            // else: the log check refuses any entry above this term, and any applied position without its entry (M1-42).
+            if (term < 0 || (term == 0 && !vote.isEmpty()) || (!vote.isEmpty() && group.getPeers().stream()
                     .noneMatch(peer -> peer.getId().toString().equals(vote)))) {
                 throw new StorageErrors.CheckFailed("Persisted Raft term or vote contradicts the voter group");
             }
             return term;
         } catch (IllegalArgumentException failure) {
             throw new StorageErrors.CheckFailed("Malformed Raft hard-state metadata", failure);
+        }
+    }
+
+    /**
+     * Whether the segment holds its header. Ratis creates and preallocates an open segment, then writes and syncs the
+     * header, and only then writes an entry. A process that stopped before the header leaves an open segment without any
+     * entry: the start of the header, possibly none of it, and padding. Ratis deletes such a file (M1-42).
+     */
+    private static boolean holdsHeader(Path file, boolean open) throws IOException {
+        try (var input = Files.newInputStream(file)) {
+            byte[] header = input.readNBytes(SegmentedRaftLogFormat.getHeaderLength());
+            int matched = SegmentedRaftLogFormat.matchHeader(header, 0, header.length);
+            if (matched == SegmentedRaftLogFormat.getHeaderLength()) {
+                return true;
+            }
+            boolean padding = SegmentedRaftLogFormat.isTerminator(header, matched, header.length - matched);
+            byte[] buffer = new byte[8192];
+            for (int read; padding && (read = input.read(buffer)) != -1; ) {
+                padding = SegmentedRaftLogFormat.isTerminator(buffer, 0, read);
+            }
+            if (!open || !padding) {
+                throw new StorageErrors.CheckFailed("Missing segment header: " + file.getFileName());
+            }
+            return false;
         }
     }
 
@@ -523,7 +555,7 @@ final class RatisLogRecovery {
         }
     }
 
-    private record Segment(LogSegmentPath path, long start, long end, boolean open) {}
+    private record Segment(Path path, long start, long end, boolean open, boolean header) {}
 
     private static final class Prefix {
         private final long hardTerm;
@@ -568,8 +600,12 @@ final class RatisLogRecovery {
             }
             sawOpenSegment = segment.open();
             encodedBytes = SegmentedRaftLogFormat.getHeaderLength();
-            Path file = segment.path().getPath();
-            LogSegment.readSegmentFile(file.toFile(), segment.path().getStartEnd(), maxEntrySize,
+            Path file = segment.path();
+            if (!segment.header()) {
+                return;
+            }
+            // Not before the header was seen: matchLogSegment deletes an empty open segment.
+            LogSegment.readSegmentFile(file.toFile(), LogSegmentPath.matchLogSegment(file).getStartEnd(), maxEntrySize,
                     CorruptionPolicy.EXCEPTION, null, this::accept);
             if (segment.open()) {
                 verifyOpenPadding(file);

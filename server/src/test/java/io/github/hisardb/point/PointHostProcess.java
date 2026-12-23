@@ -17,6 +17,8 @@ import org.apache.ratis.util.ProtoUtils;
 final class PointHostProcess implements AutoCloseable {
     /** Dies this long after the voter was fenced, instead of at a step. */
     static final String AFTER = "AFTER-";
+    /** Dies as soon as this file exists in the directory of the first voter. */
+    static final String CREATED = "CREATED-";
 
     private final Path control;
     private final Process process;
@@ -118,9 +120,19 @@ final class PointHostProcess implements AutoCloseable {
             String address = groups.getFirst().getPeer(id).getAddress();
             var host = RatisPointHost.open(root, id, Integer.parseInt(address.substring(address.indexOf(':') + 1)),
                     PointHostProcess::following);
+            if (dieAt.startsWith(CREATED)) {
+                var file = root.resolve("group-0").resolve(dieAt.substring(CREATED.length())).toFile();
+                Thread.ofPlatform().daemon().start(() -> {
+                    while (!file.exists()) {
+                        Thread.onSpinWait();
+                    }
+                    Runtime.getRuntime().halt(KILLED);
+                });
+            }
             for (int g = 0; g < groups.size(); g++) {
                 var voter = new RatisPointHost.Voter(root.resolve("group-" + g), groups.get(g), incarnation);
-                if (recover) {
+                // An orchestrator decides in the same way: only a published identity makes a voter.
+                if (recover && java.nio.file.Files.exists(voter.directory().resolve(VoterGenesis.MANIFEST))) {
                     host.recover(voter);
                 } else {
                     host.start(voter);

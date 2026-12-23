@@ -79,11 +79,11 @@ final class PeerServer implements AutoCloseable {
     }
 
     /** Builds and starts a server around one voter. The server ends with it. */
-    static PeerServer forOne(RaftPeerId localId, RaftProperties properties, Member member, RaftGroup group,
-            StartupOption option) throws IOException {
+    static PeerServer forOne(RaftPeerId localId, RaftProperties properties, Member member, RaftGroup group)
+            throws IOException {
         var peers = new PeerServer(localId, properties, false);
         peers.members.put(group.getGroupId(), member);
-        peers.start(group, option, member.transfer != null, member.allowPeerMessage);
+        peers.start(group, member.transfer != null, member.allowPeerMessage);
         return peers;
     }
 
@@ -100,12 +100,11 @@ final class PeerServer implements AutoCloseable {
         }
         RaftServerConfigKeys.setStorageDir(properties, List.of(nothing.toFile()));
         var peers = new PeerServer(localId, properties, true);
-        peers.start(null, StartupOption.RECOVER, transfer, (sender, receiver) -> false);
+        peers.start(null, transfer, (sender, receiver) -> false);
         return peers;
     }
 
-    private void start(RaftGroup group, StartupOption option, boolean transfer,
-            BiPredicate<RaftPeerId, RaftPeerId> unknownGroup) throws IOException {
+    private void start(RaftGroup group, boolean transfer, BiPredicate<RaftPeerId, RaftPeerId> unknownGroup) throws IOException {
         var parameters = new Parameters();
         GrpcConfigKeys.Server.setServicesCustomizer(parameters, (builder, services) -> {
             var guarded = builder.intercept(new PeerProtocolOnly(transfer, unknownGroup));
@@ -117,7 +116,8 @@ final class PeerServer implements AutoCloseable {
                     var member = members.get(id);
                     return member == null ? null : member.machine;
                 })
-                .setOption(option)
+                // Ratis never formats a directory: FirstStart has done it, in an order that a power loss cannot undo.
+                .setOption(StartupOption.RECOVER)
                 .setProperties(properties)
                 .setParameters(parameters);
         if (group != null) {
@@ -184,14 +184,14 @@ final class PeerServer implements AutoCloseable {
      * Adds a voter whose log is in {@code log}, and lets peer messages reach it once it runs. After any failure the
      * division may exist in part, and Ratis no longer names it: only the end of the process removes it.
      */
-    synchronized void add(Member member, RaftGroup group, StartupOption option, Path log) throws IOException {
+    synchronized void add(Member member, RaftGroup group, Path log) throws IOException {
         members.put(group.getGroupId(), member);
         try {
             // Ratis reads the storage directory when it creates the division, on its one group management thread, and
             // this method adds one division at a time.
             RaftServerConfigKeys.setStorageDir(properties, List.of(log.toFile()));
             require(server.groupManagementAsync(GroupManagementRequest.newAdd(clientId, server.getId(),
-                    CallId.getAndIncrement(), group, option == StartupOption.FORMAT)).get());
+                    CallId.getAndIncrement(), group, false)).get());
             var root = server.getDivision(group.getGroupId()).getRaftStorage().getStorageDir().getRoot().toPath();
             var expected = log.resolve(group.getGroupId().getUuid().toString());
             if (!root.toAbsolutePath().equals(expected.toAbsolutePath())) {

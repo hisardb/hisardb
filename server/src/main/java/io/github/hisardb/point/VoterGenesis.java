@@ -24,9 +24,9 @@ import org.apache.ratis.protocol.RaftPeerId;
 
 /** Stores the fixed voter identity and holds exclusive ownership of its persistent directory. */
 final class VoterGenesis implements AutoCloseable {
-    private static final String MANIFEST = "voter-genesis";
-    private static final String STAGED_MANIFEST = ".voter-genesis.tmp";
-    private static final String LOCK_FILE = "voter.lock";
+    static final String MANIFEST = "voter-genesis";
+    static final String STAGED_MANIFEST = ".voter-genesis.tmp";
+    static final String LOCK_FILE = "voter.lock";
     private static final int MAGIC = 0x4853474e; // HSGN
     private static final int VERSION = 1;
     private static final int MAX_MANIFEST_BYTES = 64 * 1024;
@@ -49,16 +49,35 @@ final class VoterGenesis implements AutoCloseable {
             throws IOException {
         byte[] manifest = encode(localId, group, incarnation);
         Path root = voterRoot.toAbsolutePath();
-        Files.createDirectory(root);
-        Files.createFile(root.resolve(LOCK_FILE));
+        if (!Files.isDirectory(root, NOFOLLOW_LINKS)) {
+            Files.createDirectory(root);
+        } else if (!neverPublished(root)) {
+            throw new java.nio.file.FileAlreadyExistsException(root.toString());
+        }
+        if (Files.notExists(root.resolve(LOCK_FILE), NOFOLLOW_LINKS)) {
+            Files.createFile(root.resolve(LOCK_FILE));
+        }
         VoterGenesis owner = acquire(root);
         try {
+            // Under the lock: another process may have published meanwhile.
+            if (!neverPublished(root)) {
+                throw new java.nio.file.FileAlreadyExistsException(root.toString());
+            }
+            Files.deleteIfExists(root.resolve(STAGED_MANIFEST));
             owner.channel.force(true);
             publish(root, manifest);
             return owner;
         } catch (IOException | RuntimeException | Error failure) {
             closeAfterFailure(owner, failure);
             throw failure;
+        }
+    }
+
+    /** Whether {@code root} holds nothing but what a creation leaves that stopped before it published the identity. */
+    private static boolean neverPublished(Path root) throws IOException {
+        try (var files = Files.list(root)) {
+            return files.map(file -> file.getFileName().toString())
+                    .allMatch(name -> name.equals(LOCK_FILE) || name.equals(STAGED_MANIFEST));
         }
     }
 

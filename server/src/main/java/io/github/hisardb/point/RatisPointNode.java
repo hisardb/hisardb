@@ -200,15 +200,27 @@ final class RatisPointNode implements AutoCloseable {
         if (hosting != null) {
             hosting.peers().requireRoom(group, loopbackPort(group.getPeer(localId)));
         }
-        boolean recovering = option == StartupOption.RECOVER;
+        boolean existing = option == StartupOption.RECOVER;
         Path log = directory.resolve("raft");
         var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
         // Before anything is written, so that a refused new voter leaves nothing behind.
         StorageSpace.requireVolume(directory, storageReserve(raftProperties), storageHeadroom(raftProperties),
-                !recovering);
+                !existing);
         var debtLimits = replayDebtLimits(raftProperties);
-        VoterGenesis owner = recovering ? VoterGenesis.open(directory, localId, group, incarnation)
+        VoterGenesis owner = existing ? VoterGenesis.open(directory, localId, group, incarnation)
                 : VoterGenesis.create(directory, localId, group, incarnation);
+        boolean recovering;
+        try {
+            // A first start that was cut short before its Raft directory was formatted starts again from nothing (M1-42).
+            boolean unfinished = existing && FirstStart.unfinished(directory, group);
+            if (unfinished) {
+                FirstStart.discard(directory);
+            }
+            recovering = existing && !unfinished;
+        } catch (IOException | RuntimeException | Error failure) {
+            closeAfterFailure(owner, failure);
+            throw failure;
+        }
         PeerServer peers = null;
         boolean joining = false;
         var nodeReference = new java.util.concurrent.atomic.AtomicReference<RatisPointNode>();
@@ -258,7 +270,6 @@ final class RatisPointNode implements AutoCloseable {
                 // ADR 0006 decision 7: the new generation needs the reserve, now that the old ones are gone.
                 storage.requireRestartReserve();
             } else {
-                Files.createDirectory(log);
                 publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation, publisherHook);
             }
             Path generation = directory.resolve(recovering
@@ -275,6 +286,12 @@ final class RatisPointNode implements AutoCloseable {
                 // The new generation is a witness for what it applies from now on: its directory entry must survive a
                 // power loss. The restore path syncs it already.
                 StoreGenerations.syncDirectory(directory);
+            }
+            if (recovering) {
+                // A stop between the format and the mark leaves a voter that recovers without the mark.
+                FirstStart.finished(directory);
+            } else {
+                FirstStart.format(directory, group);
             }
             // The store may compact from now on, and that must not keep the process from ending.
             ProcessExit.skipHandlers();
@@ -343,10 +360,10 @@ final class RatisPointNode implements AutoCloseable {
             var member = new PeerServer.Member(group.getGroupId(), machine, transfer, allowPeerMessage,
                     hosting == null);
             if (hosting == null) {
-                peers = PeerServer.forOne(localId, raftProperties, member, group, option);
+                peers = PeerServer.forOne(localId, raftProperties, member, group);
             } else {
                 joining = true;
-                hosting.peers().add(member, group, option, log);
+                hosting.peers().add(member, group, log);
                 peers = hosting.peers();
             }
             var started = peers.server();
