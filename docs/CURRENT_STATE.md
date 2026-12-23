@@ -203,7 +203,11 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1-43 is done** (December 23, 2026): a voter that dies while Ratis cuts entries off its log starts again.
 
-**Resume:** M2-01, in the order of its parts in the [backlog](BACKLOG.md). Independent Ready work is [M1-46](BACKLOG.md) and [M1-44](BACKLOG.md).
+**M2-01 is built on branch `m2-01b`** (December 23, 2026) and described in the [feature document](features/point-reference.md#several-groups-on-a-node). Its tests and measurements found two older faults of Ratis, which are fixed on the same branch: metadata files that a parallel or failed write damages (M1-47) and a group that stands still after a lost answer (M1-48).
+
+**Waits for the maintainer:** the ADR 0005 amendments of [M1-47](adr/0005-ratis-append-acknowledgement-patch.md#amendment-whole-raft-metadata-files-m1-47-proposed-december-23-2026-waiting-for-the-maintainer) and [M1-48](adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-heartbeat-reports-what-the-follower-holds-m1-48-proposed-december-23-2026-waiting-for-the-maintainer), and the [election timeout](research/2026-12-09-raft-timing-profile.md#loss-of-a-node-with-several-groups-m1-28-december-23-2026) of 500 to 1000 ms (M1-28).
+
+**Resume:** after the approval, bring `m2-01b` to `main` as a fast-forward, check its CI and disk fault runs, and mark M1-47, M1-48 and M2-01b to M2-01g Done. Then M2B-01 or M2-02. Independent Ready work is M1-49, [M1-46](BACKLOG.md) and [M1-44](BACKLOG.md).
 
 **Waiting for the maintainer:** nothing.
 

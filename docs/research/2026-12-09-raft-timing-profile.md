@@ -78,6 +78,57 @@ A third run with the syncs measured 647 ms at p99 and 2207 ms at most. Without t
 
 **Consequence.** The pinned values stay for now. M1-28 repeats the measurement on Linux with 1 MiB entries and decides between a longer timeout, whose cost in failover time is measured above, and keeping the flush from delaying heartbeats. A changed availability behavior needs the maintainer's approval.
 
+## Loss of a node with several groups (M1-28, December 23, 2026)
+
+**Question.** What do the present 150 to 300 ms cost and save on Linux, with 1 MiB values and with many groups on a node, against longer election timeouts?
+
+**Answer.** Up to 12 groups with small values, the present timeout finds a new leader about 0.4 to 0.8 s sooner than 500 to 1000 ms. With 48 groups, or with values that keep the disk busy, it loses that lead on the faster disk model and has the longer tail: 10.4 s against 3.0 s at worst with 48 groups, with 32 leader changes that no fault caused. **Recommendation: 500 to 1000 ms.** 1000 to 2000 ms is slower everywhere and prevents nothing more. This changes the availability behavior, so it waits for the maintainer.
+
+**Method.** [NodeLossProbe](../../server/src/test/java/io/github/hisardb/point/NodeLossProbe.java), run by the [probe workflow](../../.github/workflows/research-probe.yml) (`NodeLossDisks`) on one runner: three hosts in one process, each on its own `null_blk` device with a modeled flush time and queue depth. In each round one host is cut off from all groups, and every group that it led is timed until another voter leads and until the first write there succeeds. "Without a fault" counts new terms in the 5 s before each cut. The writers wait for their answers, and with 1 MiB values they keep the modeled 40 MB/s busy. The request timeout stays at 3 s.
+
+**128-byte values, 240 writers, 6 rounds** (median / 90th percentile / maximum in ms; 4 and 12 groups: [run 51389863123](https://github.com/hisardb/hisardb/actions/runs/51389863123), without the M1-48 patch; 48 groups: [run 51404828506](https://github.com/hisardb/hisardb/actions/runs/51404828506), with it):
+
+| Disk model | Groups | Election timeout | Without a leader | Without a write | Changes without a fault |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 500 µs, depth 32 | 4 | 150–300 | 513 / 673 / 673 | 631 / 867 / 867 | 0 |
+| | | 500–1000 | 1324 / 1905 / 1905 | 1366 / 1939 / 1939 | 0 |
+| | | 1000–2000 | 2323 / 2767 / 2767 | 2385 / 2889 / 2889 | 0 |
+| | 12 | 150–300 | 555 / 736 / 861 | 751 / 1041 / 1196 | 0 |
+| | | 500–1000 | 1109 / 1592 / 1764 | 1219 / 1729 / 2061 | 0 |
+| | | 1000–2000 | 2448 / 2897 / 3332 | 2891 / 4124 / 4133 | 0 |
+| | 48 | 150–300 | 1999 / 5604 / 10390 | 2906 / 13017 / 16958 | 32 |
+| | | 500–1000 | 1763 / 2410 / 2992 | 2284 / 2835 / 3438 | 0 |
+| | | 1000–2000 | 2392 / 3301 / 3596 | 3402 / 4498 / 4934 | 0 |
+| 700 µs, depth 2 | 4 | 150–300 | 802 / 931 / 931 | 1095 / 1171 / 1171 | 0 |
+| | | 500–1000 | 1655 / 2114 / 2114 | 1831 / 2248 / 2248 | 0 |
+| | | 1000–2000 | 3318 / 3863 / 3863 | 3539 / 4048 / 4048 | 0 |
+| | 12 | 150–300 | 893 / 1014 / 1084 | 1338 / 1517 / 1612 | 0 |
+| | | 500–1000 | 1650 / 1905 / 2131 | 2072 / 2382 / 2646 | 0 |
+| | | 1000–2000 | 2687 / 3640 / 3989 | 3078 / 4060 / 4445 | 0 |
+| | 48 | 150–300 | 1298 / 1629 / 3305 | 3310 / 3855 / 15978 | 0 |
+| | | 500–1000 | 2002 / 2477 / 2696 | 4105 / 4564 / 4969 | 0 |
+| | | 1000–2000 | 2937 / 3601 / 4147 | 4616 / 5383 / 6083 | 0 |
+
+**1 MiB values, 12 groups, 24 writers, 40 MB/s, 4 rounds,** with the M1-48 patch, three runs one after the other ([run 51403777649](https://github.com/hisardb/hisardb/actions/runs/51403777649), [run 51408801966](https://github.com/hisardb/hisardb/actions/runs/51408801966), [run 51408817512](https://github.com/hisardb/hisardb/actions/runs/51408817512)):
+
+| Disk model | Election timeout | Without a leader, median | Maximum | Without a write, median | Maximum |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 500 µs, depth 32 | 150–300 | 1487, 3884, 2145 | 4675 (one group of 16 had none in 20 s), 7609, 7308 | 3817, 5627, 4508 | 7477, 9333, 10002 |
+| | 500–1000 | 2372, 3045, 2422 | 3809, 3893, 3303 | 4633, 5513, 4853 | 5801, 6335, 5586 |
+| | 1000–2000 | 3370, 3732, 3488 | 5483, 5127, 4996 | 5453, 5933, 5995 | 7765, 7470, 7075 |
+| 700 µs, depth 2 | 150–300 | 1019, 1625, 1720 | 2824, 2442, 2339 | 2996, 3328, 3595 | 4753, 4269, 4188 |
+| | 500–1000 | 2772, 2841, 2725 | 3275, 3502, 3662 | 4472, 4764, 4540 | 5334, 5322, 5625 |
+| | 1000–2000 | 3627, 3641, 4042 | 4216, 4478, 4904 | 5566, 5459, 6100 | 6754, 6357, 6851 |
+
+One of these 18 profiles had a single leader change without a fault, at 150 to 300 ms.
+
+**What the runs found besides:**
+
+- **A group could stand still for good** after a broken connection. That is a fault of Ratis, fixed by [M1-48](../adr/0005-ratis-append-acknowledgement-patch.md). Runs with large values before the patch show it and are not used here.
+- **A checkpoint can hold back the first write of a new leader.** With 4 groups and 1 MiB values the first write took up to 18 s in single rounds. In 4 of the 5 cases whose threads were recorded, the thread that applies entries was taking a checkpoint image: it syncs the store's log and writes the memtable out, on a disk that is already full with writes ([run 51408703545](https://github.com/hisardb/hisardb/actions/runs/51408703545)). In the fifth it waited for the next entry to commit. Puts without a fault took at most 4.4 s in the same setup. M1-49 follows this up.
+
+**Limits.** One runner with modeled disks, no real network, and few samples: 8 losses of a leader for 4 groups, 16 to 24 for 12, up to 96 for 48. The group that had no leader for 20 s did not come up again after the probe learned to print the elections, so its cause is not known; a vote is synced before it is answered, and a sync that takes longer than the election timeout would explain it. Runs of 6 rounds with 1 MiB values and 12 groups on the faster model were cut off, probably because the devices keep their data in memory; their finished parts agree with the table and are left out. The comparison with and without the syncs of M1-22 was not repeated: they are needed for durability whatever they cost.
+
 ## Decision and what stays open
 
 - The reference profile keeps 150 to 300 ms and 3 s, set explicitly by `RatisPointNode.properties`. A tuning may still override them, which the probe and the tests rely on. `RatisPointNodePropertiesTest.theRaftTimingIsPinnedToTheMeasuredDefaults` checks the values. The documented availability behavior does not change.
