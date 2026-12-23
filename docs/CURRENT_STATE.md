@@ -195,7 +195,15 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1 is closed** (December 23, 2026). The maintainer approved the review with its documented limits and the decision to stay on Ratis 3.2.1 with the patches.
 
-**Resume:** [M2-00](BACKLOG.md) on branch `m2-00`. Then [M2-03](BACKLOG.md), the long linearizability test, and [M1-39](BACKLOG.md); both come before [M2-01](BACKLOG.md). A lost acknowledged write, an old read or two leaders found by M2-03 goes before all M2 work. M2-01 starts with an architecture proposal for the maintainer, without code.
+**M2-00 and M1-42 are done and on `main`** (December 23, 2026; evidence in the [backlog](BACKLOG.md)): several voters in one process, of which one can restart alone, and a voter that starts again after its first start was cut short.
+
+**M1-39 and M2-03 are done and on `main`** (December 23, 2026). A group whose apply or log stands still holds up neither its own requests nor other groups. The long linearizability test found no lost acknowledged write, no old read and no term with two leaders in 3.6 million operations. It found that mutations got slower with every retry outcome that had expired (M1-45, fixed and on `main`) ([note](research/2026-12-23-linearizability-test.md)).
+
+**Resume:** M2-01 once the maintainer has decided. Until then the independent Ready work is [M1-46](BACKLOG.md) and [M1-44](BACKLOG.md).
+
+**Waiting for the maintainer:**
+- [M2-01](BACKLOG.md): the [placement proposal](research/2026-12-23-m2-placement.md). No M2-01 code before the decision, which then becomes an ADR.
+- [M1-43](BACKLOG.md): a change of a patched Ratis class (amendment of ADR 0005).
 
 **Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

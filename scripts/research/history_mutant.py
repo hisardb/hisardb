@@ -4,7 +4,7 @@
 Usage: history_mutant.py stale-read|doubled-write|lost-write
 Run it in a separate copy of the repository, then:
   mvn verify -pl server -am -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false -Dit.test=PointHistoryStormIT \
-      -Dfailsafe.failIfNoSpecifiedTests=false -Dhisardb.histories.seeds=21,22,23,24
+      -Dfailsafe.failIfNoSpecifiedTests=false -Dhisardb.histories.seeds=11,12 -Dhisardb.histories.seconds=100
 See docs/research/2026-12-23-linearizability-test.md.
 """
 import pathlib
