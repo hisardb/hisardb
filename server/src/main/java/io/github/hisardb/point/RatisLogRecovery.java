@@ -95,6 +95,14 @@ final class RatisLogRecovery {
             SizeInBytes maxEntrySize, List<PointRecoveryWitness.Position> witnesses,
             PointRecoveryWitness.Position base, List<PointRecoveryWitness.Position> installed,
             PointRecoveryWitness.Position rebuilt) throws IOException {
+        return verify(raft, group, incarnation, null, maxEntrySize, witnesses, base, installed, rebuilt);
+    }
+
+    /** Like the variant above, for a group that owns {@code ownership}: every command must be one of it. */
+    static Accepted verify(Path raft, RaftGroup group, com.google.protobuf.ByteString incarnation,
+            Ownership ownership, SizeInBytes maxEntrySize, List<PointRecoveryWitness.Position> witnesses,
+            PointRecoveryWitness.Position base, List<PointRecoveryWitness.Position> installed,
+            PointRecoveryWitness.Position rebuilt) throws IOException {
         requireDirectory(raft);
         Path groupDir = raft.resolve(group.getGroupId().getUuid().toString());
         requireDirectory(groupDir);
@@ -141,7 +149,7 @@ final class RatisLogRecovery {
         if (installedBase && pendingWitnesses.getOrDefault(base.index(), base.term()) != base.term()) {
             throw new StorageErrors.CheckFailed("Point recovery witnesses contradict the installed base");
         }
-        var prefix = new Prefix(hardTerm, configuration, voters, incarnation, pendingWitnesses,
+        var prefix = new Prefix(hardTerm, configuration, voters, incarnation, ownership, pendingWitnesses,
                 installedBase ? base : null);
         long firstStart = 0;
         var segments = new ArrayList<Segment>();
@@ -555,6 +563,7 @@ final class RatisLogRecovery {
         private final LogEntryProto configurationFile;
         private final Set<RaftPeerProto> voters;
         private final com.google.protobuf.ByteString incarnation;
+        private final Ownership ownership;
         private final Map<Long, Long> pendingWitnesses;
         /** The published base if an install or a rebuild recorded it, or null. */
         private final PointRecoveryWitness.Position installed;
@@ -571,13 +580,14 @@ final class RatisLogRecovery {
         private boolean sawOpenSegment;
 
         private Prefix(long hardTerm, LogEntryProto configurationFile, Set<RaftPeerProto> voters,
-                com.google.protobuf.ByteString incarnation, Map<Long, Long> pendingWitnesses,
+                com.google.protobuf.ByteString incarnation, Ownership ownership, Map<Long, Long> pendingWitnesses,
                 PointRecoveryWitness.Position installed) {
             this.installed = installed;
             this.hardTerm = hardTerm;
             this.configurationFile = configurationFile;
             this.voters = voters;
             this.incarnation = incarnation;
+            this.ownership = ownership;
             this.pendingWitnesses = pendingWitnesses;
         }
 
@@ -651,7 +661,8 @@ final class RatisLogRecovery {
                         if (entry.getStateMachineLogEntry().getType() != Type.WRITE) {
                             throw new StorageErrors.CheckFailed("Unsupported Raft application entry type");
                         }
-                        if (RatisPointStateMachine.decodeCommand(entry) instanceof PointCommand.Bootstrap bootstrap
+                        if (RatisPointStateMachine.decodeCommand(entry, ownership)
+                                instanceof PointCommand.Bootstrap bootstrap
                                 && !incarnation.equals(bootstrap.incarnation())) {
                             throw new StorageErrors.CheckFailed(
                                     "Retained bootstrap has a different cluster incarnation");

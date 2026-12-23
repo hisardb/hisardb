@@ -117,8 +117,8 @@ final class FollowerInstall implements AutoCloseable {
     FollowerInstall(RatisPointStateMachine machine, CheckpointPublisher publisher, RaftGroup group,
             com.google.protobuf.ByteString incarnation, RaftPeerId localId, Path voterRoot,
             RocksPointStore.BeforeWrite beforeWrite, Duration fetchDeadline) {
-        this(machine, publisher, group, incarnation, localId, voterRoot, beforeWrite, fetchDeadline,
-                Duration.ofMillis(RatisPointNode.DEFAULT_INSTALL_RELOAD_DEADLINE_MILLIS));
+        this(machine, publisher, group, LocalCheckpoints.identity(group, incarnation), localId, voterRoot, beforeWrite,
+                fetchDeadline, Duration.ofMillis(RatisPointNode.DEFAULT_INSTALL_RELOAD_DEADLINE_MILLIS));
     }
 
     /**
@@ -126,14 +126,14 @@ final class FollowerInstall implements AutoCloseable {
      * Ratis refuses appends until it consumes the answer.
      */
     FollowerInstall(RatisPointStateMachine machine, CheckpointPublisher publisher, RaftGroup group,
-            com.google.protobuf.ByteString incarnation, RaftPeerId localId, Path voterRoot,
+            CheckpointManifest.Identity identity, RaftPeerId localId, Path voterRoot,
             RocksPointStore.BeforeWrite beforeWrite, Duration fetchDeadline, Duration reloadDeadline) {
         this.reloadDeadline = reloadDeadline;
         this.term = machine::currentTerm;
         this.machine = machine;
         this.publisher = publisher;
         this.group = group;
-        this.identity = LocalCheckpoints.identity(group, incarnation);
+        this.identity = identity;
         this.localId = localId;
         this.voterRoot = voterRoot;
         this.beforeWrite = beforeWrite;

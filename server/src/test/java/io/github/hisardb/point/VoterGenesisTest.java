@@ -54,6 +54,33 @@ class VoterGenesisTest {
     }
 
     @Test
+    void aVoterKeepsItsRangeForGood(@TempDir Path directory) throws Exception {
+        var groupId = RaftGroupId.randomId();
+        var group = RaftGroup.valueOf(groupId, LOCAL_PEER, OTHER_PEER);
+        var digest = ByteString.copyFrom(new byte[32]);
+        var range = new Ownership(1, digest, groupId.getUuid(), ByteString.copyFromUtf8("a"),
+                ByteString.copyFromUtf8("m"));
+        Path mapped = directory.resolve("mapped");
+        VoterGenesis.create(mapped, LOCAL, group, INCARNATION, range).close();
+        VoterGenesis.open(mapped, LOCAL, group, INCARNATION, range).close();
+        for (var other : new Ownership[] {null, new Ownership(2, digest, range.groupId(), range.lower(), range.upper()),
+                new Ownership(1, digest.substring(1).concat(ByteString.copyFrom(new byte[] {1})), range.groupId(),
+                        range.lower(), range.upper()),
+                new Ownership(1, digest, range.groupId(), ByteString.copyFromUtf8("b"), range.upper()),
+                new Ownership(1, digest, range.groupId(), range.lower(), null)}) {
+            assertThrows(StorageErrors.CheckFailed.class,
+                    () -> VoterGenesis.open(mapped, LOCAL, group, INCARNATION, other), () -> "" + other);
+        }
+        assertThrows(IllegalArgumentException.class, () -> VoterGenesis.open(mapped, LOCAL, group, INCARNATION,
+                new Ownership(1, digest, java.util.UUID.randomUUID(), range.lower(), range.upper())));
+
+        // A voter of M1 does not get a range later either.
+        Path plain = directory.resolve("plain");
+        VoterGenesis.create(plain, LOCAL, group, INCARNATION).close();
+        assertThrows(StorageErrors.CheckFailed.class, () -> VoterGenesis.open(plain, LOCAL, group, INCARNATION, range));
+    }
+
+    @Test
     void rejectsCorruptedOrMissingGenesisWithoutReplacingIt(@TempDir Path directory) throws Exception {
         Path voter = directory.resolve("voter");
         var group = RaftGroup.valueOf(RaftGroupId.randomId(), LOCAL_PEER);

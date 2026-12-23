@@ -4,10 +4,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import com.google.protobuf.ByteString;
+import io.github.hisardb.placement.KeyspaceMap;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -42,7 +44,15 @@ final class HostCluster implements AutoCloseable {
     private final Map<Integer, RocksPointStore.BeforeWrite> applyHooks = new ConcurrentHashMap<>();
     private final Consumer<RaftProperties> tuning;
 
+    /** What each host believes the groups own; empty in a cluster without a keyspace map. A test may change it. */
+    final KeyspaceMap[] maps;
+
     HostCluster(Path directory, int groupCount, Consumer<RaftProperties> tuning) throws IOException {
+        this(directory, groupCount, tuning, new String[0]);
+    }
+
+    /** With {@code bounds}, which divide the keys between the groups, the cluster has a keyspace map. */
+    HostCluster(Path directory, int groupCount, Consumer<RaftProperties> tuning, String... bounds) throws IOException {
         this.directory = directory;
         this.tuning = tuning;
         var made = new ArrayList<RaftGroup>();
@@ -50,6 +60,20 @@ final class HostCluster implements AutoCloseable {
             made.add(RaftGroup.valueOf(RaftGroupId.randomId(), peers));
         }
         this.groups = List.copyOf(made);
+        this.maps = new KeyspaceMap[bounds.length == 0 ? 0 : HOSTS];
+        Arrays.fill(maps, bounds.length == 0 ? null : map(bounds));
+    }
+
+    /** A map of epoch 1 that gives the groups the keys between {@code bounds}. Host {@code g % 3} should lead group g. */
+    KeyspaceMap map(String... bounds) {
+        assertEquals(groups.size(), bounds.length + 1, "one bound between two groups");
+        var ranges = new ArrayList<KeyspaceMap.Range>();
+        for (int g = 0; g < groups.size(); g++) {
+            ranges.add(new KeyspaceMap.Range(g == 0 ? ByteString.EMPTY : ByteString.copyFromUtf8(bounds[g - 1]),
+                    g == bounds.length ? null : ByteString.copyFromUtf8(bounds[g]), groupId(g).getUuid(),
+                    peers.stream().map(peer -> peer.getId().toString()).toList(), id(g % HOSTS).toString()));
+        }
+        return new KeyspaceMap(incarnation, 1, ranges);
     }
 
     /** Small segments and a purge at every base, so that a voter that lags soon needs an install. */
@@ -138,6 +162,7 @@ final class HostCluster implements AutoCloseable {
         BiPredicate<RaftPeerId, RaftPeerId> connected = (sender, receiver) ->
                 !cut.contains(group + sender.toString()) && !cut.contains(group + receiver.toString());
         return new RatisPointHost.Voter(voterRoot(host, group), groups.get(group), incarnation,
+                maps.length == 0 ? null : Ownership.of(maps[host], groupId(group).getUuid()),
                 index -> logHooks.getOrDefault(group, i -> {}).accept(index), (term, index, command) -> {
                     var hook = applyHooks.get(group);
                     if (hook != null) {

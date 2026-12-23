@@ -75,7 +75,7 @@ final class RatisPointHost implements AutoCloseable {
     }
 
     /** A voter's directory, group and test hooks, which stay the same for every instance. */
-    record Voter(Path directory, RaftGroup group, ByteString incarnation, LongConsumer beforeLogFlush,
+    record Voter(Path directory, RaftGroup group, ByteString incarnation, Ownership ownership, LongConsumer beforeLogFlush,
             RocksPointStore.BeforeWrite beforeWrite, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) {
         Voter {
             Objects.requireNonNull(directory, "directory");
@@ -86,8 +86,14 @@ final class RatisPointHost implements AutoCloseable {
             Objects.requireNonNull(allowPeerMessage, "allowPeerMessage");
         }
 
+        /** A voter of a cluster without a keyspace map. */
         Voter(Path directory, RaftGroup group, ByteString incarnation) {
-            this(directory, group, incarnation, index -> {}, (term, index, command) -> {}, (sender, receiver) -> true);
+            this(directory, group, incarnation, null);
+        }
+
+        Voter(Path directory, RaftGroup group, ByteString incarnation, Ownership ownership) {
+            this(directory, group, incarnation, ownership, index -> {}, (term, index, command) -> {},
+                    (sender, receiver) -> true);
         }
     }
 
@@ -255,7 +261,7 @@ final class RatisPointHost implements AutoCloseable {
             RatisPointNode started = null;
             try {
                 started = RatisPointNode.launchHosted(voter.directory(), localId, voter.group(), voter.incarnation(),
-                        voter.beforeLogFlush(), voter.beforeWrite(), voter.allowPeerMessage(), option, tuning,
+                        voter.ownership(), voter.beforeLogFlush(), voter.beforeWrite(), voter.allowPeerMessage(), option, tuning,
                         new RatisPointNode.Hosting(peers, instance));
                 return started;
             } finally {

@@ -29,6 +29,8 @@ final class VoterGenesis implements AutoCloseable {
     static final String LOCK_FILE = "voter.lock";
     private static final int MAGIC = 0x4853474e; // HSGN
     private static final int VERSION = 1;
+    /** A voter of a cluster with a keyspace map: version 1 and then its {@link Ownership}. */
+    private static final int VERSION_WITH_OWNERSHIP = 2;
     private static final int MAX_MANIFEST_BYTES = 64 * 1024;
 
     // POSIX locks can be released by closing a second channel for the same inode.
@@ -47,9 +49,15 @@ final class VoterGenesis implements AutoCloseable {
         this.lock = lock;
     }
 
+    /** For a cluster without a keyspace map. */
     static VoterGenesis create(Path voterRoot, RaftPeerId localId, RaftGroup group, ByteString incarnation)
             throws IOException {
-        byte[] manifest = encode(localId, group, incarnation);
+        return create(voterRoot, localId, group, incarnation, null);
+    }
+
+    static VoterGenesis create(Path voterRoot, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            Ownership ownership) throws IOException {
+        byte[] manifest = encode(localId, group, incarnation, ownership);
         Path root = voterRoot.toAbsolutePath();
         if (!Files.isDirectory(root, NOFOLLOW_LINKS)) {
             Files.createDirectory(root);
@@ -89,9 +97,15 @@ final class VoterGenesis implements AutoCloseable {
         }
     }
 
+    /** For a cluster without a keyspace map. */
     static VoterGenesis open(Path voterRoot, RaftPeerId localId, RaftGroup group, ByteString incarnation)
             throws IOException {
-        byte[] expected = encode(localId, group, incarnation);
+        return open(voterRoot, localId, group, incarnation, null);
+    }
+
+    static VoterGenesis open(Path voterRoot, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            Ownership ownership) throws IOException {
+        byte[] expected = encode(localId, group, incarnation, ownership);
         Path root = voterRoot.toAbsolutePath();
         if (!Files.readAttributes(root, BasicFileAttributes.class, NOFOLLOW_LINKS).isDirectory()) {
             throw new StorageErrors.CheckFailed("Voter root must be an existing directory");
@@ -181,7 +195,7 @@ final class VoterGenesis implements AutoCloseable {
         }
     }
 
-    private static byte[] encode(RaftPeerId localId, RaftGroup group, ByteString incarnation) {
+    private static byte[] encode(RaftPeerId localId, RaftGroup group, ByteString incarnation, Ownership ownership) {
         Objects.requireNonNull(localId, "localId");
         Objects.requireNonNull(group, "group");
         Objects.requireNonNull(incarnation, "incarnation");
@@ -189,6 +203,10 @@ final class VoterGenesis implements AutoCloseable {
         if (incarnation.size() != PointCommand.IDENTITY_BYTES || localBytes == 0 || group.getPeer(localId) == null) {
             throw new IllegalArgumentException("Voter genesis requires a 16-byte incarnation and a local voter");
         }
+        if (ownership != null && !ownership.groupId().equals(group.getGroupId().getUuid())) {
+            throw new IllegalArgumentException("The range belongs to another group");
+        }
+        byte[] range = ownership == null ? new byte[0] : ownership.encode();
         byte[] groupId = group.getGroupId().toByteString().toByteArray();
         // Big-endian header, cluster incarnation, group UUID, local ID length and bytes, and peer count.
         int bytes = 4 * Integer.BYTES + PointCommand.IDENTITY_BYTES + groupId.length;
@@ -200,14 +218,16 @@ final class VoterGenesis implements AutoCloseable {
             peers.add(proto.toByteArray());
         }
         peers.sort(Arrays::compareUnsigned);
+        bytes = includeBounded(bytes, range.length);
 
-        ByteBuffer encoded = ByteBuffer.allocate(bytes).putInt(MAGIC).putInt(VERSION)
+        ByteBuffer encoded = ByteBuffer.allocate(bytes).putInt(MAGIC)
+                .putInt(ownership == null ? VERSION : VERSION_WITH_OWNERSHIP)
                 .put(incarnation.toByteArray()).put(groupId)
                 .putInt(localBytes).put(localId.toByteString().toByteArray()).putInt(peers.size());
         for (byte[] peer : peers) {
             encoded.putInt(peer.length).put(peer);
         }
-        return encoded.array();
+        return encoded.put(range).array();
     }
 
     private static int includeBounded(int bytes, long added) {

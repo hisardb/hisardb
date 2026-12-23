@@ -129,7 +129,7 @@ final class RatisPointNode implements AutoCloseable {
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning,
             CheckpointPublisher.Hook publisherHook) throws IOException {
-        return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
+        return launch(directory, localId, group, incarnation, null, beforeLogFlush, beforeWrite, allowPeerMessage,
                 StartupOption.FORMAT, tuning, publisherHook, null);
     }
 
@@ -142,7 +142,7 @@ final class RatisPointNode implements AutoCloseable {
     static RatisPointNode recover(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage) throws IOException {
-        return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
+        return launch(directory, localId, group, incarnation, null, beforeLogFlush, beforeWrite, allowPeerMessage,
                 StartupOption.RECOVER, properties -> {}, cut -> {}, null);
     }
 
@@ -158,7 +158,7 @@ final class RatisPointNode implements AutoCloseable {
             LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, Consumer<RaftProperties> tuning)
             throws IOException {
-        return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage,
+        return launch(directory, localId, group, incarnation, null, beforeLogFlush, beforeWrite, allowPeerMessage,
                 StartupOption.RECOVER, tuning, cut -> {}, null);
     }
 
@@ -175,17 +175,20 @@ final class RatisPointNode implements AutoCloseable {
         }
     }
 
-    /** Starts or recovers a voter on a shared server. The arguments are those of {@link #start} and {@link #recover}. */
+    /**
+     * Starts or recovers a voter on a shared server. The arguments are those of {@link #start} and {@link #recover};
+     * {@code ownership} is null in a cluster without a keyspace map, as it always is for those two.
+     */
     static RatisPointNode launchHosted(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
-            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            Ownership ownership, LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, StartupOption option,
             Consumer<RaftProperties> tuning, Hosting hosting) throws IOException {
-        return launch(directory, localId, group, incarnation, beforeLogFlush, beforeWrite, allowPeerMessage, option,
+        return launch(directory, localId, group, incarnation, ownership, beforeLogFlush, beforeWrite, allowPeerMessage, option,
                 tuning, cut -> {}, Objects.requireNonNull(hosting, "hosting"));
     }
 
     private static RatisPointNode launch(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
-            LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
+            Ownership ownership, LongConsumer beforeLogFlush, RocksPointStore.BeforeWrite beforeWrite,
             BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, StartupOption option,
             Consumer<RaftProperties> tuning, CheckpointPublisher.Hook publisherHook, Hosting hosting)
             throws IOException {
@@ -216,8 +219,9 @@ final class RatisPointNode implements AutoCloseable {
         StorageSpace.requireVolume(directory, storageReserve(raftProperties), storageHeadroom(raftProperties),
                 !existing);
         var debtLimits = replayDebtLimits(raftProperties);
-        VoterGenesis owner = existing ? VoterGenesis.open(directory, localId, group, incarnation)
-                : VoterGenesis.create(directory, localId, group, incarnation);
+        VoterGenesis owner = existing ? VoterGenesis.open(directory, localId, group, incarnation, ownership)
+                : VoterGenesis.create(directory, localId, group, incarnation, ownership);
+        var identity = LocalCheckpoints.identity(group, incarnation, ownership);
         boolean recovering;
         try {
             // A first start that was cut short before its Raft directory was formatted starts again from nothing (M1-42).
@@ -259,7 +263,7 @@ final class RatisPointNode implements AutoCloseable {
                     // ADR 0011 decision 9: a new token starts a new limit window without any edit of the record.
                     RebuildRecord.applyReset(directory, resetToken, rebuild.clock().millis(), rebuild.events());
                 }
-                publisher = openOrRebuild(directory, log, localId, group, incarnation, publisherHook, rebuild);
+                publisher = openOrRebuild(directory, log, localId, group, incarnation, ownership, publisherHook, rebuild);
                 base = publisher.current();
                 // Without a pointer the images may belong to a lost base. The specification allows an empty base
                 // only when the full history from genesis can be replayed, and verify below demands exactly that:
@@ -271,7 +275,7 @@ final class RatisPointNode implements AutoCloseable {
                 base.ifPresent(b -> witnesses.add(new PointRecoveryWitness.Position(b.term(), b.index())));
                 // A follower install records its base before publishing it, which is the only way a base may lie beyond
                 // the retained log (M1-02e6a).
-                accepted = RatisLogRecovery.verify(log, group, incarnation, LOG_BATCH_BYTES, witnesses,
+                accepted = RatisLogRecovery.verify(log, group, incarnation, ownership, LOG_BATCH_BYTES, witnesses,
                         base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())).orElse(null),
                         InstallRecord.read(directory), RebuildRecord.readBase(directory).orElse(null));
                 replayThroughIndex = accepted.replayThroughIndex();
@@ -281,13 +285,13 @@ final class RatisPointNode implements AutoCloseable {
                 // ADR 0006 decision 7: the new generation needs the reserve, now that the old ones are gone.
                 storage.requireRestartReserve();
             } else {
-                publisher = LocalCheckpoints.createPublisher(checkpointRoot, group, incarnation, publisherHook);
+                publisher = LocalCheckpoints.createPublisher(checkpointRoot, identity, publisherHook);
             }
             Path generation = directory.resolve(recovering
                     ? StoreGenerations.REPLAY_PREFIX + UUID.randomUUID() : StoreGenerations.GENESIS);
             if (base.isPresent()) {
                 store = CheckpointRestore.restore(publisher, generation,
-                        directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), LocalCheckpoints.identity(group, incarnation),
+                        directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), identity,
                         publisher.maxBytes(), beforeWrite);
                 if (!publisher.current().equals(base)) {
                     throw new StorageErrors.CheckFailed("The published base changed during restart");
@@ -316,10 +320,11 @@ final class RatisPointNode implements AutoCloseable {
                 // Only after the installed base is restored: the log below it is then redundant.
                 RatisLogRecovery.retire(accepted);
             }
-            checkpoints = LocalCheckpoints.over(publisher, store, group, incarnation);
+            checkpoints = LocalCheckpoints.over(publisher, store, identity);
             TermIndex restoredBase = base.map(b -> TermIndex.valueOf(b.term(), b.index())).orElse(null);
             var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
                     checkpoints, restoredBase);
+            machine.useOwnership(ownership);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, true);
             var profile = new ClusterProfile(followerInstall,
                     raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, true));
@@ -349,13 +354,13 @@ final class RatisPointNode implements AutoCloseable {
                 if (reloadDeadline <= 0 || reloadDeadline > Duration.ofDays(1).toMillis()) {
                     throw new IllegalArgumentException("The install reload deadline must be between 1 ms and one day");
                 }
-                var install = new FollowerInstall(machine, publisher, group, incarnation, localId, directory,
+                var install = new FollowerInstall(machine, publisher, group, identity, localId, directory,
                         beforeWrite, Duration.ofSeconds(60), Duration.ofMillis(reloadDeadline));
                 install.useReserve(storage.reserveBytes());
                 machine.useInstall(install);
             }
             if (raftProperties.getBoolean(CHECKPOINT_TRANSFER_KEY, true)) {
-                transfer = new CheckpointTransferService(publisher, LocalCheckpoints.identity(group, incarnation),
+                transfer = new CheckpointTransferService(publisher, identity,
                         group.getPeers().stream().map(peer -> peer.getId().toString())
                                 .collect(java.util.stream.Collectors.toSet()), (file, offset) -> {},
                         error -> machine.failStop(RatisPointStateMachine.TRANSFER_STORAGE_FAILED, error));
@@ -401,7 +406,7 @@ final class RatisPointNode implements AutoCloseable {
                 if (debtLimits != null) {
                     // Without the peer service no voter could answer, and without the bound nothing is held.
                     node.handover = new LeaderHandover(localId.toString(), group.getPeers().size(),
-                            node.new HandoverNode(group, localId, LocalCheckpoints.identity(group, incarnation)),
+                            node.new HandoverNode(group, localId, identity),
                             handoverAfter(raftProperties), debtLimits.markBytes(),
                             Duration.ofMillis(ELECTION_TIMEOUT_MAX.toLong(TimeUnit.MILLISECONDS)), System::nanoTime);
                 }
@@ -496,29 +501,30 @@ final class RatisPointNode implements AutoCloseable {
      * purge allows without a published base (ADR 0011 decision 2). Every other failure is thrown as before.
      */
     private static CheckpointPublisher openOrRebuild(Path directory, Path log, RaftPeerId localId, RaftGroup group,
-            ByteString incarnation, CheckpointPublisher.Hook hook, BaseRebuild.Settings settings) throws IOException {
+            ByteString incarnation, Ownership ownership, CheckpointPublisher.Hook hook, BaseRebuild.Settings settings)
+            throws IOException {
         Path root = directory.resolve(BaseRebuild.ROOT);
         if (BaseRebuild.prepare(directory)) {
-            BaseRebuild.rebuild(directory, log, group, incarnation, localId, LOG_BATCH_BYTES,
+            BaseRebuild.rebuild(directory, log, group, incarnation, ownership, localId, LOG_BATCH_BYTES,
                     "An interrupted rebuild left no checkpoint root", settings);
         }
         CheckpointPublisher publisher;
         try {
-            publisher = LocalCheckpoints.openPublisher(root, group, incarnation, hook);
+            publisher = LocalCheckpoints.openPublisher(root, group, incarnation, ownership, hook);
         } catch (StorageErrors.BaseDamaged damaged) {
-            BaseRebuild.rebuild(directory, log, group, incarnation, localId, LOG_BATCH_BYTES, damaged.getMessage(),
+            BaseRebuild.rebuild(directory, log, group, incarnation, ownership, localId, LOG_BATCH_BYTES, damaged.getMessage(),
                     settings);
-            publisher = LocalCheckpoints.openPublisher(root, group, incarnation, hook);
+            publisher = LocalCheckpoints.openPublisher(root, group, incarnation, ownership, hook);
         }
         try {
             long first = RatisLogRecovery.firstRetainedIndex(log, group);
             if (publisher.current().isEmpty() && first > 0) {
                 publisher.close();
                 publisher = null;
-                BaseRebuild.rebuild(directory, log, group, incarnation, localId, LOG_BATCH_BYTES,
+                BaseRebuild.rebuild(directory, log, group, incarnation, ownership, localId, LOG_BATCH_BYTES,
                         "The checkpoint pointer is missing while the retained Raft log starts at index " + first,
                         settings);
-                publisher = LocalCheckpoints.openPublisher(root, group, incarnation, hook);
+                publisher = LocalCheckpoints.openPublisher(root, group, incarnation, ownership, hook);
             }
             BaseRebuild.finish(directory);
             return publisher;
@@ -1163,7 +1169,7 @@ final class RatisPointNode implements AutoCloseable {
     Optional<PointCommand> commandAt(long index) throws IOException {
         var entry = server.getDivision(groupId).getRaftLog().get(index);
         if (entry != null && entry.hasStateMachineLogEntry()) {
-            return Optional.of(RatisPointStateMachine.decodeCommand(entry));
+            return Optional.of(RatisPointStateMachine.decodeCommand(entry, stateMachine.ownership()));
         }
         return Optional.empty();
     }
@@ -1212,6 +1218,7 @@ final class RatisPointNode implements AutoCloseable {
         long term;
         try {
             stateMachine.ensureReady();
+            stateMachine.requireOwned(query);
             var info = server.getDivision(groupId).getInfo();
             term = info.getCurrentTerm();
             if (!info.isLeader() || info.getCurrentTerm() != term) {
@@ -1378,7 +1385,7 @@ final class RatisPointNode implements AutoCloseable {
                 space.requireAdmits(command);
             }
             stateMachine.checkAdmission(command);
-            var encoded = PointCommandCodec.encode(command);
+            var encoded = PointCommandCodec.encode(command, stateMachine.ownership());
             boolean reserved = false;
             if (debt != null && leads) {
                 // ADR 0009 decision C2: the same leader-only, before-proposing rule as the space levels. The first

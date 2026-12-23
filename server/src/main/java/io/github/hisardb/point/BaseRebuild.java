@@ -114,7 +114,8 @@ final class BaseRebuild {
      * An I/O error of the local storage is thrown at once (ADR 0007).
      */
     static PointRecoveryWitness.Position rebuild(Path voterRoot, Path raft, RaftGroup group, ByteString incarnation,
-            RaftPeerId localId, SizeInBytes maxEntrySize, String cause, Settings settings) throws IOException {
+            Ownership ownership, RaftPeerId localId, SizeInBytes maxEntrySize, String cause, Settings settings)
+            throws IOException {
         if (!settings.automatic()) {
             emit(settings, EVENT + "refused reason=off cause=" + cause);
             throw new StorageErrors.CheckFailed("The published base is damaged and rebuilds are off: " + cause);
@@ -161,7 +162,7 @@ final class BaseRebuild {
                     + " detail=" + failure.getMessage());
             throw failure;
         }
-        var identity = LocalCheckpoints.identity(group, incarnation);
+        var identity = LocalCheckpoints.identity(group, incarnation, ownership);
         long deadline = System.nanoTime() + settings.deadline().toNanos();
         var reasons = new LinkedHashMap<String, String>();
         long backoff = 250;
@@ -176,7 +177,7 @@ final class BaseRebuild {
                 }
                 Rebuilt base;
                 try {
-                    base = attempt(voterRoot, raft, group, incarnation, localId, maxEntrySize, peer, identity,
+                    base = attempt(voterRoot, raft, group, ownership, localId, maxEntrySize, peer, identity,
                             need, witnesses, Duration.ofNanos(remaining), settings);
                 } catch (LocalRefusal refused) {
                     emit(settings, EVENT + "refused reason=verify peer=" + peer.getId() + " detail="
@@ -266,7 +267,7 @@ final class BaseRebuild {
     }
 
     /** One peer: fetch into a new root, verify against the log and witnesses, record, publish and swap in. */
-    private static Rebuilt attempt(Path voterRoot, Path raft, RaftGroup group, ByteString incarnation,
+    private static Rebuilt attempt(Path voterRoot, Path raft, RaftGroup group, Ownership ownership,
             RaftPeerId localId, SizeInBytes maxEntrySize, RaftPeer peer, CheckpointManifest.Identity identity,
             long need, List<PointRecoveryWitness.Position> witnesses, Duration remaining, Settings settings)
             throws IOException {
@@ -299,8 +300,8 @@ final class BaseRebuild {
             var all = new ArrayList<>(witnesses);
             all.add(offered);
             try {
-                RatisLogRecovery.verify(raft, group, incarnation, maxEntrySize, all, offered, List.of(offered),
-                        offered);
+                RatisLogRecovery.verify(raft, group, identity.incarnation(), ownership, maxEntrySize, all, offered,
+                        List.of(offered), offered);
             } catch (StorageErrors.CheckFailed refused) {
                 // Every witness lies at or below need and the offer at or above it, so the coverage and gap checks
                 // cannot depend on the offer: the voter's own log or witnesses are inconsistent.

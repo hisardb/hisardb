@@ -366,7 +366,8 @@ class FollowerInstallTest {
             var checkpoints = LocalCheckpoints.over(publisher, store, group, INCARNATION);
             machine = new RatisPointStateMachine(store, group, INCARNATION, index -> {}, -1, checkpoints);
             machine.useFailStop(failStop);
-            attempt = new FollowerInstall(machine, publisher, group, INCARNATION, RaftPeerId.valueOf("point-1"), root,
+            attempt = new FollowerInstall(machine, publisher, group,
+                    LocalCheckpoints.identity(group, INCARNATION), RaftPeerId.valueOf("point-1"), root,
                     (term, index, command) -> {}, Duration.ofSeconds(2), reloadDeadline);
             machine.useInstall(attempt);
             machine.notifyTermIndexUpdated(1, 0);

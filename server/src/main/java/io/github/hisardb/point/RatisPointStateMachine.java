@@ -28,6 +28,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile RocksPointStore store;
     private final Set<RaftPeerProto> voters;
     private final com.google.protobuf.ByteString incarnation;
+    /** What the group owns, or null in a cluster without a keyspace map. Set once, before the division starts. */
+    private volatile Ownership ownership;
     private final LongConsumer beforeLogFlush;
     private volatile long replayThroughIndex;
     /** Whether the store synced its WAL once the restart replay reached {@link #replayThroughIndex} (ADR 0010). */
@@ -1133,7 +1135,21 @@ final class RatisPointStateMachine extends BaseStateMachine {
             }
         } else {
             ensureReady();
+            if (ownership != null && !ownership.holds(command)) {
+                throw ownership.refusal("A key");
+            }
         }
+    }
+
+    /** Refuses a scan of keys that this group does not hold (ADR 0012). */
+    void requireOwned(ScanQuery query) throws IOException {
+        if (ownership != null && !ownership.holds(query)) {
+            throw ownership.refusal("A scan");
+        }
+    }
+
+    Ownership ownership() {
+        return ownership;
     }
 
     private void ensureActive() throws IOException {
@@ -1193,7 +1209,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 return CompletableFuture.completedFuture(new LocalResult(PointResult.Ack.OK));
             }
             ensureActive();
-            PointCommand command = decodeCommand(entry);
+            PointCommand command = decodeCommand(entry, ownership);
             var applying = store;
             var registry = scans;
             boolean leader = transaction.getServerRole() == org.apache.ratis.proto.RaftProtos.RaftPeerRole.LEADER;
@@ -1230,12 +1246,19 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
-    static PointCommand decodeCommand(LogEntryProto entry) throws IOException {
+    /** The command of an entry, which must be one for {@code ownership}. A failure is a broken invariant (ADR 0012). */
+    static PointCommand decodeCommand(LogEntryProto entry, Ownership ownership) throws IOException {
         ByteString bytes = entry.getStateMachineLogEntry().getLogData();
         if (bytes.size() > PointCommand.MAX_MESSAGE_BYTES) {
             throw new StorageErrors.CheckFailed("Persisted point command exceeds its size limit");
         }
-        return PointCommandCodec.decode(com.google.protobuf.ByteString.copyFrom(bytes.asReadOnlyByteBuffer()));
+        try {
+            return PointCommandCodec.decode(com.google.protobuf.ByteString.copyFrom(bytes.asReadOnlyByteBuffer()),
+                    ownership);
+        } catch (IllegalArgumentException refused) {
+            throw new StorageErrors.CheckFailed("The entry at index " + entry.getIndex() + " is not a command of this"
+                    + " group: " + refused.getMessage(), refused);
+        }
     }
 
     @Override
@@ -1386,6 +1409,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     private synchronized boolean bootstrapApplied() {
         return bootstrapped;
+    }
+
+    /** Sets what the group owns in the keyspace map, or null without one. */
+    void useOwnership(Ownership ownership) {
+        this.ownership = ownership;
     }
 
     /** Sets this voter's own switches. The start compares them with the store's committed profile. */

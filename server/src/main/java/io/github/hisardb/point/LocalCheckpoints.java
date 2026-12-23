@@ -43,7 +43,7 @@ final class LocalCheckpoints implements AutoCloseable {
 
     static LocalCheckpoints create(Path root, RocksPointStore store, RaftGroup group, ByteString incarnation,
             CheckpointPublisher.Hook hook) throws IOException {
-        Identity identity = identity(group, incarnation);
+        Identity identity = identity(group, incarnation, null);
         store.bindCheckpointIdentity(identity);
         return new LocalCheckpoints(store, CheckpointPublisher.create(root, identity, MAX_BYTES, hook), identity);
     }
@@ -51,14 +51,23 @@ final class LocalCheckpoints implements AutoCloseable {
     /** Binds an already opened publisher to the store that restart built from its base. */
     static LocalCheckpoints over(CheckpointPublisher publisher, RocksPointStore store, RaftGroup group,
             ByteString incarnation) throws IOException {
-        Identity identity = identity(group, incarnation);
+        return over(publisher, store, identity(group, incarnation, null));
+    }
+
+    static LocalCheckpoints over(CheckpointPublisher publisher, RocksPointStore store, Identity identity)
+            throws IOException {
         store.bindCheckpointIdentity(identity);
         return new LocalCheckpoints(store, publisher, identity);
     }
 
     static CheckpointPublisher createPublisher(Path root, RaftGroup group, ByteString incarnation,
             CheckpointPublisher.Hook hook) throws IOException {
-        return CheckpointPublisher.create(root, identity(group, incarnation), MAX_BYTES, hook);
+        return createPublisher(root, identity(group, incarnation, null), hook);
+    }
+
+    static CheckpointPublisher createPublisher(Path root, Identity identity, CheckpointPublisher.Hook hook)
+            throws IOException {
+        return CheckpointPublisher.create(root, identity, MAX_BYTES, hook);
     }
 
     static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation) throws IOException {
@@ -67,23 +76,40 @@ final class LocalCheckpoints implements AutoCloseable {
 
     static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation,
             CheckpointPublisher.Hook hook) throws IOException {
-        return CheckpointPublisher.open(root, identity(group, incarnation), legacyIdentity(group, incarnation),
-                MAX_BYTES, hook, false);
+        return openPublisher(root, group, incarnation, null, hook);
     }
 
-    /** The identity a checkpoint must carry: the Raft group, the incarnation and the fixed voter set. */
+    static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation, Ownership ownership,
+            CheckpointPublisher.Hook hook) throws IOException {
+        // A manifest v1 names no range. No build wrote one for a group with a keyspace map.
+        return CheckpointPublisher.open(root, identity(group, incarnation, ownership),
+                ownership == null ? legacyIdentity(group, incarnation) : null, MAX_BYTES, hook, false);
+    }
+
+    /** {@link #identity(RaftGroup, ByteString, Ownership)} for a cluster without a keyspace map. */
     static Identity identity(RaftGroup group, ByteString incarnation) {
+        return identity(group, incarnation, null);
+    }
+
+    /**
+     * The identity a checkpoint must carry: the Raft group, the incarnation and a digest over the fixed voter set and,
+     * in a cluster with a keyspace map, over what the group owns in it. The store binds the same digest, and the
+     * requests between voters name it.
+     */
+    static Identity identity(RaftGroup group, ByteString incarnation, Ownership ownership) {
+        byte[] range = ownership == null ? new byte[0] : ownership.encode();
         var peers = group.getPeers().stream().map(peer -> peer.getRaftPeerProto().toByteArray())
                 .sorted(Arrays::compareUnsigned).toList();
         int size = Integer.BYTES;
         for (byte[] peer : peers) {
             size = Math.addExact(size, Integer.BYTES + peer.length);
         }
+        size = Math.addExact(size, range.length);
         var canonical = ByteBuffer.allocate(size).putInt(peers.size());
         for (byte[] peer : peers) {
             canonical.putInt(peer.length).put(peer);
         }
-        return identityWithDigest(group, incarnation, canonical.array());
+        return identityWithDigest(group, incarnation, canonical.put(range).array());
     }
 
     /** Manifest v1 used only the peer IDs and addresses. Match it only through the old local pointer. */

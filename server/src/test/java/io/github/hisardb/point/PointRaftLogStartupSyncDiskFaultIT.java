@@ -351,7 +351,7 @@ class PointRaftLogStartupSyncDiskFaultIT {
             for (var entry : read(open)) {
                 int size = encodedSize(entry);
                 if (entry.hasStateMachineLogEntry()
-                        && RatisPointStateMachine.decodeCommand(entry) instanceof PointCommand.Put put
+                        && RatisPointStateMachine.decodeCommand(entry, null) instanceof PointCommand.Put put
                         && put.mutationId().equals(mutationId)) {
                     byte[] bytes = new byte[size];
                     try (var file = FileChannel.open(open, StandardOpenOption.READ)) {

@@ -17,10 +17,14 @@ import java.util.Objects;
  * Get (1) carries a length-prefixed key. Put (2) and Delete (3) carry a length-prefixed key,
  * 16-byte incarnation, 16-byte mutation ID, and eight-byte clock sample. Put ends with
  * a length-prefixed value. ScanMarker (4) carries a 16-byte scan ID. Lengths are four bytes.
+ *
+ * <p>v3 is v2 with the stamp of an {@link Ownership} after the operation byte: map epoch, map digest and group ID. A group
+ * of a cluster with a keyspace map writes and accepts only v3, and every other group only the versions before it.
  */
 final class PointCommandCodec {
     private static final int MAGIC = 0x48534442;
     static final int VERSION = 2;
+    static final int VERSION_WITH_OWNERSHIP = 3;
     static final int VERSION_WITHOUT_PROFILE = 1;
     private static final int BOOTSTRAP = 0;
     private static final int GET = 1;
@@ -30,34 +34,44 @@ final class PointCommandCodec {
 
     private PointCommandCodec() {}
 
+    /** The format that a group writes. */
+    static int version(Ownership ownership) {
+        return ownership == null ? VERSION : VERSION_WITH_OWNERSHIP;
+    }
+
+    /** For a group without a keyspace map. */
     static ByteString encode(PointCommand command) {
+        return encode(command, null);
+    }
+
+    /** {@code ownership} is null for a group without a keyspace map. */
+    static ByteString encode(PointCommand command, Ownership ownership) {
         Objects.requireNonNull(command, "command");
         var bytes = ByteString.newOutput();
         try (var output = new DataOutputStream(bytes)) {
             output.writeInt(MAGIC);
-            output.writeByte(VERSION);
+            output.writeByte(version(ownership));
+            output.writeByte(operation(command));
+            if (ownership != null) {
+                ownership.stamp().writeTo(output);
+            }
             switch (command) {
                 case PointCommand.Bootstrap bootstrap -> {
-                    output.writeByte(BOOTSTRAP);
                     bootstrap.incarnation().writeTo(output);
                     output.writeLong(bootstrap.sampleMillis());
                     output.writeByte(bootstrap.profile().encode());
                 }
                 case PointCommand.Get get -> {
-                    output.writeByte(GET);
                     writeField(output, get.key());
                 }
                 case PointCommand.Put put -> {
-                    output.writeByte(PUT);
                     writeMutation(output, put);
                     writeField(output, put.value());
                 }
                 case PointCommand.Delete delete -> {
-                    output.writeByte(DELETE);
                     writeMutation(output, delete);
                 }
                 case PointCommand.ScanMarker marker -> {
-                    output.writeByte(SCAN_MARKER);
                     marker.scanId().writeTo(output);
                 }
             }
@@ -67,7 +81,26 @@ final class PointCommandCodec {
         return bytes.toByteString();
     }
 
+    private static int operation(PointCommand command) {
+        return switch (command) {
+            case PointCommand.Bootstrap _ -> BOOTSTRAP;
+            case PointCommand.Get _ -> GET;
+            case PointCommand.Put _ -> PUT;
+            case PointCommand.Delete _ -> DELETE;
+            case PointCommand.ScanMarker _ -> SCAN_MARKER;
+        };
+    }
+
+    /** For a group without a keyspace map. */
     static PointCommand decode(ByteString bytes) {
+        return decode(bytes, null);
+    }
+
+    /**
+     * Decodes a command and refuses it if it is not one for {@code ownership}: another map, another group, a key outside
+     * the range, or a command with a map in a group without one ({@code null}) and the reverse.
+     */
+    static PointCommand decode(ByteString bytes, Ownership ownership) {
         if (bytes == null || bytes.size() > PointCommand.MAX_MESSAGE_BYTES) {
             throw new IllegalArgumentException("Invalid point command size");
         }
@@ -76,10 +109,14 @@ final class PointCommandCodec {
                 throw new IllegalArgumentException("Invalid point command header");
             }
             int version = input.readUnsignedByte();
-            if (version != VERSION && version != VERSION_WITHOUT_PROFILE) {
-                throw new IllegalArgumentException("Unsupported point command version " + version);
+            if (version != version(ownership) && (ownership != null || version != VERSION_WITHOUT_PROFILE)) {
+                throw new IllegalArgumentException("Unsupported point command version " + version + " in a group "
+                        + (ownership == null ? "without" : "with") + " a keyspace map");
             }
             int operation = input.readUnsignedByte();
+            if (ownership != null && !readBytes(input, Ownership.STAMP_BYTES).equals(ownership.stamp())) {
+                throw new IllegalArgumentException("The point command belongs to another keyspace map or group");
+            }
             PointCommand command = switch (operation) {
                 case BOOTSTRAP -> new PointCommand.Bootstrap(readBytes(input, PointCommand.IDENTITY_BYTES),
                         input.readLong(), version == VERSION_WITHOUT_PROFILE ? ClusterProfile.LEGACY
@@ -91,6 +128,9 @@ final class PointCommandCodec {
             };
             if (input.read() != -1) {
                 throw new IllegalArgumentException("Trailing bytes in point command");
+            }
+            if (ownership != null && !ownership.holds(command)) {
+                throw new IllegalArgumentException("The key of the point command lies outside the group's range");
             }
             return command;
         } catch (IOException failure) {

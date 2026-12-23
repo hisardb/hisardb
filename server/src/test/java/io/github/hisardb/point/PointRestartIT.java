@@ -245,7 +245,7 @@ class PointRestartIT {
         boolean found = false;
         for (var entry : entries) {
             if (entry.hasStateMachineLogEntry()
-                    && RatisPointStateMachine.decodeCommand(entry) instanceof PointCommand.Put) {
+                    && RatisPointStateMachine.decodeCommand(entry, null) instanceof PointCommand.Put) {
                 found = true;
                 break;
             }
