@@ -1,0 +1,253 @@
+package io.github.hisardb.point;
+
+import com.google.protobuf.ByteString;
+import io.github.hisardb.placement.KeyspaceMap;
+import io.github.hisardb.placement.KeyspaceMapFile;
+import io.github.hisardb.v1.PointServiceGrpc;
+import io.grpc.ManagedChannel;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeer;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.util.TimeDuration;
+
+/**
+ * A node of a cluster with a keyspace map, in a process of its own: a voter of each group that the map gives it and one
+ * client endpoint. It takes commands on its standard input, one line each, and answers each with a line on its output.
+ */
+final class PlacementNodeProcess implements AutoCloseable {
+    private static final String ANSWER = "@@";
+
+    private final Process process;
+    private final Path console;
+    private final BlockingQueue<String> answers = new LinkedBlockingQueue<>();
+    private volatile ManagedChannel channel;
+
+    PlacementNodeProcess(Path root, Path mapFile, KeyspaceMap map, List<RaftPeer> peers, int node, Path console,
+            int seconds) throws Exception {
+        this.console = console;
+        var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "--enable-native-access=ALL-UNNAMED", "-Xmx512m",
+                "-D" + io.github.hisardb.testlog.ChildLogProvider.LEVEL_PROPERTY + "=INFO", "-cp",
+                System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                Child.class.getName(), root.toString(), mapFile.toString(),
+                HexFormat.of().formatHex(map.digest().toByteArray()), peers.get(node).getId().toString(),
+                Integer.toString(seconds)));
+        peers.forEach(peer -> command.add(peer.getId() + "=" + peer.getAddress()));
+        process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        Thread.ofPlatform().daemon().name("console-" + node).start(this::readConsole);
+    }
+
+    /** Waits until every voter has started and the endpoint serves. */
+    void awaitReady() throws Exception {
+        String ready = answer(90);
+        channel = NettyChannelBuilder.forAddress("127.0.0.1", Integer.parseInt(ready)).usePlaintext().disableRetry()
+                .build();
+    }
+
+    private void readConsole() {
+        try (var lines = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
+                var out = Files.newBufferedWriter(console)) {
+            for (String line = lines.readLine(); line != null; line = lines.readLine()) {
+                if (line.startsWith(ANSWER)) {
+                    answers.add(line.substring(ANSWER.length()));
+                } else {
+                    out.write(line);
+                    out.newLine();
+                    out.flush();
+                }
+            }
+        } catch (IOException ended) {
+            // A killed process can end in the middle of a line.
+        }
+    }
+
+    private String answer(int seconds) throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
+        while (System.nanoTime() < until) {
+            String line = answers.poll(100, TimeUnit.MILLISECONDS);
+            if (line != null) {
+                return line;
+            }
+            if (!process.isAlive() && answers.isEmpty()) {
+                break;
+            }
+        }
+        throw new IOException("The node did not answer; alive=" + process.isAlive() + ", console " + console);
+    }
+
+    synchronized String ask(String command) throws Exception {
+        process.getOutputStream().write((command + "\n").getBytes(StandardCharsets.UTF_8));
+        process.getOutputStream().flush();
+        return answer(60);
+    }
+
+    PointServiceGrpc.PointServiceBlockingStub stub() {
+        return PointServiceGrpc.newBlockingStub(channel);
+    }
+
+    boolean isAlive() {
+        return process.isAlive();
+    }
+
+    Path console() {
+        return console;
+    }
+
+    void kill() throws InterruptedException {
+        process.destroyForcibly().waitFor();
+        if (channel != null) {
+            channel.shutdownNow();
+        }
+    }
+
+    /** Closes the node in order and waits for its end. */
+    void stop() throws Exception {
+        ask("stop");
+        channel.shutdownNow();
+        if (!process.waitFor(60, TimeUnit.SECONDS) || process.exitValue() != 0) {
+            throw new AssertionError("The node did not stop in order, console " + console);
+        }
+    }
+
+    @Override
+    public void close() throws InterruptedException {
+        kill();
+    }
+
+    static final class Child {
+        public static void main(String[] arguments) {
+            try {
+                run(arguments);
+            } catch (Throwable failure) {
+                failure.printStackTrace();
+                Runtime.getRuntime().halt(3);
+            }
+        }
+
+        private static void run(String[] arguments) throws Exception {
+            Path root = Files.createDirectories(Path.of(arguments[0]));
+            var map = KeyspaceMapFile.read(Path.of(arguments[1]),
+                    ByteString.copyFrom(HexFormat.of().parseHex(arguments[2])));
+            var id = RaftPeerId.valueOf(arguments[3]);
+            Thread.ofPlatform().daemon().name("watchdog").start(() -> {
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.SECONDS.toNanos(Long.parseLong(arguments[4])));
+                Runtime.getRuntime().halt(4);
+            });
+            var addresses = new java.util.HashMap<String, String>();
+            for (int i = 5; i < arguments.length; i++) {
+                String[] peer = arguments[i].split("=", 2);
+                addresses.put(peer[0], peer[1]);
+            }
+            String own = addresses.get(id.toString());
+            var host = RatisPointHost.open(root, id, Integer.parseInt(own.substring(own.indexOf(':') + 1)), map,
+                    properties -> {
+                        HostCluster.installing(properties);
+                        properties.setLong(RatisPointNode.PREFERRED_LEADER_AFTER_KEY, 3_000);
+                        // A vote is synced before it is sent. On macOS, where a full sync is slow, a group finds no leader
+                        // with 150 to 300 ms while the other groups keep the disk busy. On Linux it does (M1-28).
+                        RaftServerConfigKeys.Rpc.setTimeoutMin(properties, TimeDuration.valueOf(1, TimeUnit.SECONDS));
+                        RaftServerConfigKeys.Rpc.setTimeoutMax(properties, TimeDuration.valueOf(2, TimeUnit.SECONDS));
+                    }, null);
+            Map<UUID, Set<String>> cut = new ConcurrentHashMap<>();
+            var starting = new ArrayList<java.util.concurrent.FutureTask<RatisPointNode>>();
+            for (var range : map.ranges()) {
+                var group = RaftGroup.valueOf(RaftGroupId.valueOf(range.groupId()), range.voters().stream()
+                        .map(voter -> RaftPeer.newBuilder().setId(voter).setAddress(addresses.get(voter)).build()).toList());
+                cut.put(range.groupId(), Set.of());
+                var voter = new RatisPointHost.Voter(root.resolve(range.groupId().toString()), group, map.incarnation(),
+                        Ownership.of(map, range.groupId()), index -> {}, (term, index, command) -> {},
+                        (sender, receiver) -> !cut.get(range.groupId()).contains(sender.toString())
+                                && !cut.get(range.groupId()).contains(receiver.toString()));
+                // All at the same time, so that a node with many voters is not away for the sum of their starts.
+                var start = new java.util.concurrent.FutureTask<>(() ->
+                        Files.exists(voter.directory().resolve(VoterGenesis.MANIFEST))
+                                ? host.recover(voter) : host.start(voter));
+                starting.add(start);
+                Thread.ofPlatform().daemon().name("start-" + range.groupId()).start(start);
+            }
+            for (var start : starting) {
+                start.get();
+            }
+            var server = host.serveLoopback(Clock.systemUTC());
+            System.out.println(ANSWER + server.getPort());
+            var commands = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+            for (String line = commands.readLine(); line != null; line = commands.readLine()) {
+                String[] words = line.split(" ");
+                switch (words[0]) {
+                    // Every node hears which nodes are cut off from one group: "cut <group> [<node>...]".
+                    case "cut" -> {
+                        cut.put(UUID.fromString(words[1]), Set.of(java.util.Arrays.copyOfRange(words, 2, words.length)));
+                        System.out.println(ANSWER + "ok");
+                    }
+                    case "bootstrap" -> {
+                        String result = "ok";
+                        try {
+                            var node = host.node(UUID.fromString(words[1])).orElseThrow();
+                            node.submit(new PointCommand.Bootstrap(map.incarnation(), System.currentTimeMillis(),
+                                    node.clusterProfile())).get(5, TimeUnit.SECONDS);
+                        } catch (Exception failed) {
+                            result = "failed " + String.valueOf(failed).replace('\n', ' ');
+                        }
+                        System.out.println(ANSWER + result);
+                    }
+                    case "state" -> System.out.println(ANSWER + state(host, map));
+                    case "checkpoint" -> {
+                        String result = "ok";
+                        try {
+                            host.node(UUID.fromString(words[1])).orElseThrow().takeCheckpoint(20).orElseThrow();
+                        } catch (IOException | RuntimeException failed) {
+                            result = "failed " + String.valueOf(failed).replace('\n', ' ');
+                        }
+                        System.out.println(ANSWER + result);
+                    }
+                    case "stop" -> {
+                        server.shutdownNow().awaitTermination(20, TimeUnit.SECONDS);
+                        host.close();
+                        System.out.println(ANSWER + "ok");
+                        System.out.flush();
+                        System.exit(0);
+                    }
+                    default -> throw new IllegalArgumentException(line);
+                }
+            }
+            // The test is gone.
+            Runtime.getRuntime().halt(5);
+        }
+
+        /** For each group in key order: leader or not, term, flushed, applied, reloads of an installed base. */
+        private static String state(RatisPointHost host, KeyspaceMap map) {
+            var all = new ArrayList<String>();
+            for (var range : map.ranges()) {
+                try {
+                    var node = host.node(range.groupId()).orElseThrow();
+                    var progress = node.logProgress();
+                    all.add((node.isLeader() ? 1 : 0) + "," + node.currentTerm() + "," + progress.flushed() + ","
+                            + progress.applied() + "," + node.reloadsStarted());
+                } catch (IOException | RuntimeException restarting) {
+                    all.add("0,-1,-1,-1,0");
+                }
+            }
+            return String.join(" ", all);
+        }
+    }
+}

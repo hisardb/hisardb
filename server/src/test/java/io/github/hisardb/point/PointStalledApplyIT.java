@@ -32,10 +32,14 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * M1-39: the apply or the log of one group stands still on its leader, which also leads the other groups of its process.
- * Requests of the stalled group end within the submission timeout and keep no thread; the other groups go on as before.
+ * Requests of the stalled group end within the submission timeout and keep no thread; the other groups go on as before,
+ * although all of them share one client endpoint and one connection (M2-01g).
  */
 class PointStalledApplyIT {
-    private static final int GROUPS = 4;
+    /** Keys of group 0 start with "a" and so on. */
+    private static final ByteString[] BOUNDS = {ByteString.copyFromUtf8("b"), ByteString.copyFromUtf8("c"),
+            ByteString.copyFromUtf8("d")};
+    private static final int GROUPS = BOUNDS.length + 1;
     private static final int STALLED = 0;
     private static final long TIMEOUT_MILLIS = 1_000;
     /** Far from a timeout, so that a request which waits for the stalled apply cannot pass. */
@@ -66,8 +70,8 @@ class PointStalledApplyIT {
     void aStalledGroupHoldsNeitherItsRequestsNorTheOtherGroups(Stall stall) throws Exception {
         var channels = new ArrayList<ManagedChannel>();
         var servers = new ArrayList<Server>();
-        try (var cluster = new HostCluster(directory, GROUPS, properties ->
-                properties.setLong(RatisPointNode.SUBMISSION_TIMEOUT_KEY, TIMEOUT_MILLIS));
+        try (var cluster = HostCluster.withBounds(directory, properties ->
+                properties.setLong(RatisPointNode.SUBMISSION_TIMEOUT_KEY, TIMEOUT_MILLIS), BOUNDS);
                 var clients = Executors.newVirtualThreadPerTaskExecutor()) {
             var armed = new AtomicBoolean();
             var entered = new CountDownLatch(1);
@@ -78,12 +82,12 @@ class PointStalledApplyIT {
             int leader = cluster.awaitLeader(STALLED, -1);
             for (int group = 0; group < GROUPS; group++) {
                 cluster.lead(group, leader);
-                var server = PointRpcService.startLoopback(cluster.node(leader, group), PointFaultCluster.CLOCK);
-                servers.add(server);
-                channels.add(ManagedChannelBuilder.forAddress("127.0.0.1", server.getPort()).disableRetry()
-                        .usePlaintext().build());
             }
-            var stalled = PointServiceGrpc.newBlockingStub(channels.get(STALLED));
+            var server = cluster.hosts[leader].serveLoopback(PointFaultCluster.CLOCK);
+            servers.add(server);
+            channels.add(ManagedChannelBuilder.forAddress("127.0.0.1", server.getPort()).disableRetry()
+                    .usePlaintext().build());
+            var stalled = PointServiceGrpc.newBlockingStub(channels.getFirst());
 
             var before = load(cluster, channels, clients, 3_000);
             var updater = new AtomicReference<String>();
@@ -114,13 +118,13 @@ class PointStalledApplyIT {
                 flushed.set(hold);
             }
             armed.set(true);
-            clients.submit(() -> stalled.withDeadlineAfter(30, TimeUnit.SECONDS).put(put(cluster, "stalled")));
+            clients.submit(() -> stalled.withDeadlineAfter(30, TimeUnit.SECONDS).put(put(cluster, "a-stalled")));
             assertTrue(entered.await(20, TimeUnit.SECONDS), "the leader's " + stall + " is held");
             var during = clients.submit(() -> load(cluster, channels, clients, HOLD_MILLIS - 1_000));
             var answers = new ArrayList<Future<long[]>>();
             var refused = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
             for (int i = 0; i < (stall == Stall.LOG_LARGE ? LARGE : 0); i++) {
-                String key = "large-" + i;
+                String key = "a-large-" + i;
                 answers.add(clients.submit(() -> {
                     long start = System.nanoTime();
                     Status.Code code = Status.Code.OK;
@@ -144,12 +148,12 @@ class PointStalledApplyIT {
                     try {
                         if (id % 10 == 1) {
                             stalled.withDeadlineAfter(30, TimeUnit.SECONDS).scan(ScanRequest.newBuilder()
-                                    .setStart(ScanStart.newBuilder().setLimit(10)).build());
+                                    .setStart(ScanStart.newBuilder().setLimit(10).setUpper(BOUNDS[STALLED])).build());
                         } else if (id % 2 == 0) {
-                            stalled.withDeadlineAfter(30, TimeUnit.SECONDS).put(put(cluster, "waiting-" + id));
+                            stalled.withDeadlineAfter(30, TimeUnit.SECONDS).put(put(cluster, "a-waiting-" + id));
                         } else {
                             stalled.withDeadlineAfter(30, TimeUnit.SECONDS)
-                                    .get(PointFaultCluster.get(ByteString.copyFromUtf8("waiting")));
+                                    .get(PointFaultCluster.get(ByteString.copyFromUtf8("a-waiting")));
                         }
                         code = Status.Code.OK;
                     } catch (StatusRuntimeException failed) {
@@ -159,7 +163,8 @@ class PointStalledApplyIT {
                 }));
             }
             TimeUnit.MILLISECONDS.sleep(TIMEOUT_MILLIS / 2);
-            long blocked = threadsThatStayIn(PointRpcService.class);
+            long blocked = threadsThatStayIn(PointRpcService.class)
+                    + threadsThatStayIn(HostRpcService.class);
             long longest = 0;
             var codes = new java.util.TreeMap<Status.Code, Integer>();
             for (var answer : answers) {
@@ -192,11 +197,11 @@ class PointStalledApplyIT {
             assertTrue(percentile(others, 99) < TIMEOUT_MILLIS / 2, "the other groups answer: " + describe(others));
 
             // Everything that was proposed is applied now, and the group serves on. The leader may have changed.
-            cluster.put(STALLED, "after", "stall", mutations.incrementAndGet());
+            cluster.put(STALLED, "a-after", "stall", mutations.incrementAndGet());
             for (int i = 0; i < WAITING; i += 2) {
                 var read = cluster.node(cluster.awaitLeader(STALLED, -1), STALLED)
-                        .submit(new PointCommand.Get(ByteString.copyFromUtf8("waiting-" + i))).get(20, TimeUnit.SECONDS);
-                assertEquals(new PointResult.Found(ByteString.copyFromUtf8("waiting-" + i)), read);
+                        .submit(new PointCommand.Get(ByteString.copyFromUtf8("a-waiting-" + i))).get(20, TimeUnit.SECONDS);
+                assertEquals(new PointResult.Found(ByteString.copyFromUtf8("a-waiting-" + i)), read);
             }
             for (String key : refused) {
                 var read = cluster.node(cluster.awaitLeader(STALLED, -1), STALLED)
@@ -220,9 +225,10 @@ class PointStalledApplyIT {
         long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
         var running = new ArrayList<Future<List<Long>>>();
         for (int group = 1; group < GROUPS; group++) {
-            var stub = PointServiceGrpc.newBlockingStub(channels.get(group));
+            var stub = PointServiceGrpc.newBlockingStub(channels.getFirst());
+            String prefix = "abcd".charAt(group) + "-load-";
             for (int client = 0; client < 4; client++) {
-                String key = "load-" + client;
+                String key = prefix + client;
                 Callable<List<Long>> task = () -> {
                     var times = new ArrayList<Long>();
                     while (System.nanoTime() < until) {

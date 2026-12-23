@@ -25,7 +25,7 @@ sync_time() { # directory
 device() { # number latency_us depth
   local config=/sys/kernel/config/nullb/nullb$1
   sudo mkdir "$config"
-  for setting in size=65536 memory_backed=1 queue_mode=2 irqmode=2 submit_queues=1 cache_size=64 \
+  for setting in size=131072 memory_backed=1 queue_mode=2 irqmode=2 submit_queues=1 cache_size=64 \
       "completion_nsec=$(($2 * 1000))" "hw_queue_depth=$3"; do
     echo "${setting#*=}" | sudo tee "$config/${setting%%=*}" > /dev/null
   done
