@@ -695,7 +695,7 @@ class PointFollowerInstallIT {
      * The restart drops the tail. The restart's own rules are checked on the same files: only the install record
      * explains the contradiction, and a committed entry in the tail refuses it.
      */
-    @Test
+    @org.junit.jupiter.api.RepeatedTest(10)
     @Timeout(300)
     void aRestartDropsATailThatContradictsTheInstalledBaseAtItsEnd() throws Exception {
         SteadyLeader.run(directory, attempt -> {
