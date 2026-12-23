@@ -292,6 +292,8 @@ class PointBackgroundCheckpointIT {
 
                 // Publications succeed again: the mark's next request publishes and the leader admits again.
                 failing.set(false);
+                // Without this wait a Put may pass before the publication: a new sample replaces the high estimate.
+                await(() -> node.publishedBase().isPresent(), "the mark's next request publishes");
                 long until = System.nanoTime() + Duration.ofSeconds(60).toNanos();
                 while (true) {
                     try {
@@ -305,7 +307,6 @@ class PointBackgroundCheckpointIT {
                         TimeUnit.MILLISECONDS.sleep(100);
                     }
                 }
-                assertTrue(node.publishedBase().isPresent());
             }
         }
     }
