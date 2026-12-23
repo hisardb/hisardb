@@ -1,6 +1,6 @@
 # M1 guarantees and their evidence
 
-**Purpose.** The list that the M1 closing review needs ([M1-EXIT](../BACKLOG.md)): each guarantee of the one-group reference path, the tests that check it and what they leave open. **Status:** draft of December 23, 2026. It covers everything up to M1-41.
+**Purpose.** The list that the M1 closing review needs ([M1-EXIT](../BACKLOG.md)): each guarantee of the one-group reference path, the tests that check it and what they leave open. **Status:** December 23, 2026, for the review. It covers everything up to M1-41, at `836f8d1`, on which ten full CI runs and ten full disk fault runs passed ([run 51220474644](https://github.com/hisardb/hisardb/actions/runs/51220474644), [run 51220478707](https://github.com/hisardb/hisardb/actions/runs/51220478707)).
 
 **How to read it.** All tests run three voters on one host unless a row says otherwise. *Kill* means that a child process is killed. *Power loss* means that a dm-flakey device under the filesystem drops every write that was not synced (ext4 in every such test, XFS only in some); those tests (`*DiskFaultIT`) run only in the Linux disk fault workflow. "By source" means that no test shows it.
 
@@ -50,7 +50,7 @@
 | M1-36 | **0 of 36** | **0 of 9** | **0 of 9** |
 | M1-37 | 0 of 36 | 0 of 18 | 8 of 27 |
 
-**Gap: the test does not find M1-36.** That fault needs several leader changes during one stalled flush and a leader that loses an unflushed entry. Only a test that drives one follower directly shows it (`RatisAppendAcknowledgementTest`). The other faults are found by some seeds, not by each, so one CI run with three seeds can miss them; the ten closing runs give thirty.
+**Gap: the test does not find M1-36.** That fault needs several leader changes during one stalled flush and a leader that loses an unflushed entry. Only a test that drives one follower directly shows it (`RatisAppendAcknowledgementTest`). The other faults are found by some seeds, not by each, so one CI run with three seeds can miss them; the ten closing runs gave thirty, and thirty more with power losses.
 
 **It found M1-41,** which no other test had shown: once in ten runs of the disk fault variant (seed 556253249, [note](2026-12-23-install-answer-past-the-leaders-log.md)). That a fault this rare was still open says that others may be.
 
