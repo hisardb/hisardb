@@ -627,6 +627,38 @@ Limits:
 
 On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 106 server unit and 66 integration tests. The same tests passed on Linux x86-64 in [CI run 47799011047](https://github.com/hisardb/hisardb/actions/runs/47799011047) for commit 818b9ea.
 
+## Several voters in one process
+
+`RatisPointHost` holds one voter for each Raft group behind one peer endpoint (M2-00, [ADR 0003](../adr/0003-follower-checkpoint-install.md) decision 6). Each voter has its own directory, Raft log, store and checkpoints. The host has no routing and no client endpoint yet; those belong to M2-01. A single voter with a server of its own (`RatisPointNode.start` and `recover`) works as before.
+
+**Restart of one voter.** When an install leaves a voter's state in doubt, the host restarts only that voter:
+
+1. The voter is fenced. Its peer messages are refused with `UNAVAILABLE` and its open peer calls are closed, so that the peers start new ones.
+2. Ratis removes the division and keeps its directory.
+3. The host waits until no peer message is handled by the old instance, no thread of the division or of the voter is left, the log worker ended before Ratis stopped waiting for it, and the store and the publisher are closed. Then it releases the directory lock.
+4. A fresh instance recovers with the checks of a process restart.
+
+If steps 1 to 3 take longer than 30 seconds, or Ratis cannot add the fresh division, the process ends with status 70. A recovery that fails for another reason is tried again after a pause of one second that doubles up to five minutes. `RatisPointHost.status` names the state, the number of restarts and of failed recoveries, and the last failure.
+
+An I/O error of the local storage, a Java `Error`, and every fail stop that does not come from an install still end the process, with all its voters.
+
+**Evidence.**
+
+| Case | Test |
+| --- | --- |
+| An unfinished adoption, an answer that Ratis does not consume, and a failed reload each restart one voter. The other group is led from the same process and acknowledges every write. The fresh voter then commits without the third one. | `PointHostRestartIT` |
+| 40 restarts of leaders and followers under writes: nothing acknowledged is lost, the term never falls, and open files and threads do not grow | `PointHostRestartIT` |
+| A log worker that hangs in a write: the process stops, no second instance starts, and the directory stays owned | `PointHostRestartIT` |
+| A log worker that ends after one second: the voter restarts. One that ends after five seconds: the process stops, because Ratis has freed its buffer meanwhile | `PointHostRestartIT`, `LogWorkerEndTest` |
+| A peer message inside the old division holds the fresh one back | `PointHostRestartIT`, `PeerGateTest` |
+| A recovery that fails is tried again; a division that Ratis cannot add stops the process; an I/O error or an `Error` stops the process, an I/O error also during a restart | `PointHostRestartIT` |
+| Two voters of one process restart at the same time; the host closes during a restart and during the pause before the next try; a voter that does not close stops the process | `PointHostRestartIT` |
+| The process dies at each step of the restart and at five moments after the fence. The next process recovers both groups. | `PointHostCrashIT` |
+
+**A voter without its first configuration.** Ratis writes `raft-meta.conf` when a voter applies its first configuration entry, and the restart check refuses a voter without that file. A new voter that dies before that cannot start again without help (found on December 23, 2026 by `PointHostCrashIT`; older than M2-00; M1-42).
+
+**Not covered:** a client request that waits for a voter while it restarts gets an error and has to be sent again. Power loss during the restart of one voter is not tested on its own; the fresh instance uses the restart path that the power-loss tests cover. Threads that groups share, such as the gRPC threads, are M1-39.
+
 ## Purge profile with install
 
 M1-02e7 sets the purge and checkpoint profile that the node derives from its switches ([ADR 0003](../adr/0003-follower-checkpoint-install.md) decision 7). `RatisPointNode.properties` applies it after the test tuning, so an explicit `purge.upto.snapshot.index` in a tuning is kept.
@@ -730,7 +762,7 @@ M1-02f checks each row of the [M1 crash matrix](../specifications/durable-recove
 | A local publication delayed past a follower installation at a later position and a purge | [Checkpoint publication](#checkpoint-publication): a delayed lower publisher cannot replace a higher base; new: `PointFollowerInstallIT` holds the follower's own publication across an install (below) | Covered |
 | An interrupted transfer, or a corrupt or wrong-identity image | [Leader changes and fail stop](#leader-changes-and-fail-stop-during-a-follower-install): the leader dies mid-transfer; [Offers and images](#offers-and-images-through-the-install-path): a damaged image; [Checkpoint transfer](#checkpoint-transfer): another group, incarnation or voter set | Covered; wrong-identity images through the transfer client only |
 | The follower publishes S, then dies before or after the callback, or during reload or purge | [Restart during a follower install](#restart-during-a-follower-install); [Kills during a follower install](#kills-during-a-follower-install); new: `PointInstallCrashIT` kills the follower inside Ratis's purge after the install (below) | Covered |
-| A leader or division change between publication and consumption | [Leader changes and fail stop](#leader-changes-and-fail-stop-during-a-follower-install): the M1 layer exits and the restart recovers; retiring one division is M2-00 | Covered at the M1 layer |
+| A leader or division change between publication and consumption | [Leader changes and fail stop](#leader-changes-and-fail-stop-during-a-follower-install): a process with one voter exits and the restart recovers; [with several](#several-voters-in-one-process) only the voter restarts | Covered |
 | Restore an older backup into a fresh incarnation and retry an old mutation | [Crash tests around publication and purge](#crash-tests-around-publication-and-purge) (`PointRestoreFenceIT`): a start with another incarnation and a base of an older incarnation are refused; `PointRpcIT`: a mutation with another incarnation is rejected without effect | Open: no backup or restore procedure exists |
 
 The text under the matrix asks for two more checks, and neither has evidence: I/O failures were injected through hooks, and power loss and the sync behavior of a selected filesystem were not tested (every kill test keeps the page cache); and the node reports no availability state that could be compared with its serving gate, which answers `UNAVAILABLE` while fenced. M1-04 later added the first: real write errors of the Raft log and of the store ([Raft log write failure](#raft-log-write-failure), [Point storage write failure](#point-storage-write-failure)) and power-loss cuts of the crash tests on ext4 ([Power-loss cuts](#power-loss-cuts)). The availability state remains with M3-01.

@@ -299,7 +299,7 @@ final class RatisPointHost implements AutoCloseable {
                 }
                 LOG.log(System.Logger.Level.WARNING, "Restarting the voter of " + groupId() + ": " + reason, cause);
                 hook.at(groupId(), Step.FENCED);
-                retire(ending);
+                bounded("hisardb-retire-", until -> ending.retire(until, instance.logOpenAt));
                 hook.at(groupId(), Step.RELEASED);
                 recover();
             } catch (TimeoutException late) {
@@ -324,19 +324,19 @@ final class RatisPointHost implements AutoCloseable {
             return instance.node;
         }
 
-        /** Ends the old instance. A thread of its own does the work, because it can wait for good. */
-        private void retire(RatisPointNode ending) throws Throwable {
+        /** Ends an instance on a thread of its own, because Ratis can wait for good. */
+        private void bounded(String name, Ending ending) throws Throwable {
             long until = System.nanoTime() + retireDeadline.toNanos();
             var failed = new java.util.concurrent.atomic.AtomicReference<Throwable>();
-            var worker = Thread.ofPlatform().daemon().name("hisardb-retire-" + groupId()).start(() -> {
+            var worker = Thread.ofPlatform().daemon().name(name + groupId()).start(() -> {
                 try {
-                    ending.retire(until);
+                    ending.end(until);
                 } catch (Throwable failure) {
                     failed.set(failure);
                 }
             });
             if (!worker.join(retireDeadline)) {
-                var stuck = new TimeoutException("The retirement still waits");
+                var stuck = new TimeoutException("The voter still ends");
                 stuck.setStackTrace(worker.getStackTrace());
                 throw stuck;
             }
@@ -400,10 +400,37 @@ final class RatisPointHost implements AutoCloseable {
                 ending = node;
                 node = null;
             }
-            if (ending != null) {
-                ending.close();
+            if (ending == null) {
+                return;
+            }
+            // Not on this thread: an interrupt would cut Ratis's waits short.
+            boolean interrupted = Thread.interrupted();
+            try {
+                while (true) {
+                    try {
+                        bounded("hisardb-close-", until -> ending.close());
+                        return;
+                    } catch (InterruptedException again) {
+                        interrupted = true;
+                    }
+                }
+            } catch (IOException | RuntimeException | Error failed) {
+                throw failed;
+            } catch (TimeoutException late) {
+                processStop.stop("The voter of " + groupId() + " did not close within " + retireDeadline, late);
+                throw new IOException("The voter did not close", late);
+            } catch (Throwable failed) {
+                throw new IOException("The voter did not close", failed);
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
+    }
+
+    private interface Ending {
+        void end(long until) throws Exception;
     }
 
     /** What one instance does once it must stop. An instance asks at most once for its own restart. */
@@ -412,7 +439,9 @@ final class RatisPointHost implements AutoCloseable {
         private final AtomicBoolean retiring = new AtomicBoolean();
         /** Guarded by the slot. */
         private boolean launched;
-        private RatisPointNode node;
+        private volatile RatisPointNode node;
+        /** A time at which the log was open when the instance asked for its restart, or null. */
+        private volatile Long logOpenAt;
 
         Instance(Slot slot) {
             this.slot = slot;
@@ -427,6 +456,12 @@ final class RatisPointHost implements AutoCloseable {
         public void retire(String reason, Throwable cause) {
             if (!retiring.compareAndSet(false, true)) {
                 return;
+            }
+            // Now: after a failed reload Ratis closes the division as soon as this returns.
+            var started = node;
+            long now = System.nanoTime();
+            if (started != null && started.logOpen()) {
+                logOpenAt = now;
             }
             try {
                 // The caller holds the voter's monitor, which the retirement needs.

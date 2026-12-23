@@ -1658,9 +1658,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
             failStop(reason, cause);
             return;
         }
+        if (stopped && !retiring) {
+            // The process stops already.
+            return;
+        }
         cancelPublication();
         var fenced = fence(reason, cause);
-        retiring = !stopped || retiring;
+        retiring = true;
         stopped = true;
         installing = true;
         failStopAction.retire(reason, fenced);

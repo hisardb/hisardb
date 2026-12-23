@@ -34,7 +34,7 @@ final class PointHostProcess implements AutoCloseable {
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                 Child.class.getName(), cluster.hostRoot(host).toString(), control.toString(),
                 cluster.id(host).toString(), Base64.getEncoder().encodeToString(cluster.incarnation.toByteArray()),
-                Boolean.toString(recover), dieAt));
+                Boolean.toString(recover), dieAt, cluster.id(1).toString()));
         for (var group : cluster.groups) {
             command.add(Base64.getEncoder().encodeToString(ProtoUtils.toRaftGroupProtoBuilder(group).build()
                     .toByteArray()));
@@ -43,7 +43,7 @@ final class PointHostProcess implements AutoCloseable {
                 .redirectOutput(control.resolve("console.log").toFile()).start());
     }
 
-    /** The test reaches only the voters of its own process, so one of them has to lead. */
+    /** The test reaches only the voters of its own process, so one of them has to lead: this one rarely stands. */
     private static void following(org.apache.ratis.conf.RaftProperties properties) {
         HostCluster.installing(properties);
         org.apache.ratis.server.RaftServerConfigKeys.Rpc.setTimeoutMin(properties,
@@ -111,7 +111,8 @@ final class PointHostProcess implements AutoCloseable {
             boolean recover = Boolean.parseBoolean(arguments[4]);
             String dieAt = arguments[5];
             var groups = new ArrayList<RaftGroup>();
-            for (int i = 6; i < arguments.length; i++) {
+            var reachable = RaftPeerId.valueOf(arguments[6]);
+            for (int i = 7; i < arguments.length; i++) {
                 groups.add(PointVoterProcess.Child.readGroup(arguments[i]));
             }
             String address = groups.getFirst().getPeer(id).getAddress();
@@ -139,6 +140,7 @@ final class PointHostProcess implements AutoCloseable {
                     });
                 }
             });
+            Thread.ofPlatform().daemon().start(() -> followOnly(host, groups, reachable));
             report(control, "ready");
             long until = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
             while (!Files.exists(control.resolve("fence"))) {
@@ -151,6 +153,27 @@ final class PointHostProcess implements AutoCloseable {
             // The parent, or the hook, ends the process.
             Thread.sleep(TimeUnit.MINUTES.toMillis(3));
             Runtime.getRuntime().halt(3);
+        }
+
+        /** Hands every leadership that it wins all the same to a voter that the test reaches. */
+        private static void followOnly(RatisPointHost host, List<RaftGroup> groups, RaftPeerId reachable) {
+            var client = org.apache.ratis.protocol.ClientId.randomId();
+            for (long call = 0;; call++) {
+                for (var group : groups) {
+                    try {
+                        var node = host.node(group.getGroupId());
+                        if (node.isPresent() && node.get().division().getInfo().isLeader()) {
+                            var division = node.get().division();
+                            division.getRaftServer().transferLeadership(
+                                    new org.apache.ratis.protocol.TransferLeadershipRequest(client, division.getId(),
+                                            group.getGroupId(), call, reachable, 2_000));
+                        }
+                    } catch (IOException tryAgain) {
+                        // The voter restarts, or it does not lead any more.
+                    }
+                }
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(100));
+            }
         }
 
         private static void report(Path control, String name) throws IOException {

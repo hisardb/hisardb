@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** M2-00: one voter of a process with several groups restarts alone (ADR 0003 decision 6). */
 class PointHostRestartIT {
@@ -242,6 +243,198 @@ class PointHostRestartIT {
             release.countDown();
         } finally {
             release.countDown();
+        }
+    }
+
+    /**
+     * Ratis closes the log file and frees the write buffer three seconds after it asked the worker to end, whether it
+     * did or not. A worker that ends later leaves nothing behind to see, but it may have written into freed memory.
+     */
+    @ParameterizedTest
+    @ValueSource(longs = {1_000, 5_000})
+    @Timeout(120)
+    void aLogWorkerThatEndsAfterRatisGaveUpStopsTheProcess(long stall) throws Exception {
+        var hang = new AtomicBoolean();
+        var release = new CountDownLatch(1);
+        try (var cluster = new HostCluster(directory, 2, properties -> {})) {
+            var hung = new AtomicReference<Thread>();
+            var follower = new AtomicReference<String>();
+            cluster.onLogFlush(A, index -> {
+                if (hang.get() && Thread.currentThread().getName().startsWith(follower.get())
+                        && hung.compareAndSet(null, Thread.currentThread())) {
+                    // Like a stalled device: no interrupt ends it.
+                    boolean interrupted = false;
+                    while (release.getCount() > 0) {
+                        try {
+                            release.await();
+                        } catch (InterruptedException ignored) {
+                            interrupted = true;
+                        }
+                    }
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+            cluster.startAll();
+            int host = (cluster.awaitLeader(A, -1) + 1) % HostCluster.HOSTS;
+            follower.set(cluster.id(host) + "@");
+            hang.set(true);
+            cluster.put(A, "key", "value", 1);
+            cluster.await(() -> hung.get() != null, "a log worker hangs");
+            var old = cluster.node(host, A);
+            old.machine().failStopDivision("test", null);
+            cluster.await(() -> !old.logOpen(), "Ratis closes the log");
+            Thread.sleep(stall);
+            release.countDown();
+            if (stall < 3_000) {
+                cluster.await(() -> cluster.status(host, A).state() == RatisPointHost.State.SERVING,
+                        "the voter serves again");
+                assertEquals(java.util.List.of(), cluster.processStops);
+                return;
+            }
+            cluster.await(() -> !cluster.processStops.isEmpty(), "the process stops");
+            assertTrue(cluster.processStops.getFirst().contains("could not be restarted"),
+                    cluster.processStops::toString);
+            assertTrue(cluster.hosts[host].node(cluster.groupId(A)).isEmpty(), "no second instance");
+            assertThrows(IOException.class, () -> VoterGenesis.open(cluster.voterRoot(host, A), cluster.id(host),
+                    cluster.groups.get(A), cluster.incarnation), "the directory stays owned");
+        } finally {
+            release.countDown();
+        }
+    }
+
+    /** ADR 0007 also holds while a voter already retires. */
+    @Test
+    @Timeout(120)
+    void aStorageErrorDuringARetirementStopsTheProcess() throws Exception {
+        try (var cluster = new HostCluster(directory, 1, properties -> {})) {
+            cluster.startAll();
+            var machine = cluster.node(0, A).machine();
+            var fenced = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            cluster.hosts[0].onStep((group, step) -> {
+                if (step == RatisPointHost.Step.FENCED) {
+                    fenced.countDown();
+                    release.await();
+                }
+            });
+            try {
+                machine.failStopDivision("test", null);
+                fenced.await();
+                machine.failStopLater("a state failure", new StorageErrors.CheckFailed("test"));
+                Thread.sleep(200);
+                assertEquals(java.util.List.of(), cluster.processStops);
+                machine.failStopLater("an error of the device", new IOException("Input/output error"));
+                cluster.await(() -> !cluster.processStops.isEmpty(), "the process stops");
+                assertTrue(cluster.processStops.getFirst().contains("an error of the device"),
+                        cluster.processStops::toString);
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    void twoVotersOfOneHostRestartAtTheSameTime() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, properties -> {})) {
+            cluster.startAll();
+            var written = java.util.List.of(new TreeMap<String, String>(), new TreeMap<String, String>());
+            var both = new CountDownLatch(2);
+            cluster.hosts[0].onStep((group, step) -> {
+                if (step == RatisPointHost.Step.FENCED) {
+                    both.countDown();
+                    both.await();
+                }
+            });
+            for (int group = 0; group < 2; group++) {
+                cluster.awaitLeader(group, -1);
+                cluster.fill(group, 1, 5, 10, written.get(group));
+            }
+            cluster.node(0, A).machine().failStopDivision("test", null);
+            cluster.node(0, B).machine().failStopDivision("test", null);
+            for (int group = 0; group < 2; group++) {
+                int g = group;
+                cluster.await(() -> cluster.status(0, g).retirements() == 1
+                        && cluster.status(0, g).state() == RatisPointHost.State.SERVING, "voter " + g + " serves again");
+                cluster.fill(group, 100, 5, 10, written.get(group));
+                cluster.requireAll(group, written.get(group));
+            }
+            assertEquals(java.util.List.of(), cluster.processStops);
+        }
+    }
+
+    /** The host closes while a voter ends, or while it waits for the next try of its recovery. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(120)
+    void aHostClosesDuringARestart(boolean waiting) throws Exception {
+        try (var cluster = new HostCluster(directory, 1, properties -> {
+            // The second restart in a row waits.
+            properties.setLong(RatisPointHost.SETTLED_KEY, TimeUnit.MINUTES.toMillis(5));
+        })) {
+            cluster.startAll();
+            var host = cluster.hosts[0];
+            if (waiting) {
+                cluster.node(0, A).machine().failStopDivision("first", null);
+                cluster.await(() -> cluster.status(0, A).retirements() == 1
+                        && cluster.status(0, A).state() == RatisPointHost.State.SERVING, "the voter serves again");
+            }
+            var closer = new AtomicReference<Thread>();
+            var closed = new java.util.concurrent.CompletableFuture<Void>();
+            host.onStep((group, step) -> {
+                if (step == (waiting ? RatisPointHost.Step.RELEASED : RatisPointHost.Step.FENCED)) {
+                    closer.set(Thread.ofPlatform().start(() -> {
+                        try {
+                            host.close();
+                            closed.complete(null);
+                        } catch (Throwable failure) {
+                            closed.completeExceptionally(failure);
+                        }
+                    }));
+                    Thread.sleep(100);
+                }
+            });
+            cluster.node(0, A).machine().failStopDivision("test", null);
+            cluster.await(closed::isDone, "the host closes");
+            closed.get();
+            assertEquals(RatisPointHost.State.CLOSED, cluster.status(0, A).state());
+            assertEquals(java.util.List.of(), cluster.processStops);
+            assertEquals(java.util.List.of(), DivisionThreads.of(cluster.id(0) + "@" + cluster.groupId(A)));
+            VoterGenesis.open(cluster.voterRoot(0, A), cluster.id(0), cluster.groups.get(A), cluster.incarnation)
+                    .close();
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    void aHostWhoseVoterDoesNotCloseStopsTheProcess() throws Exception {
+        try (var cluster = new HostCluster(directory, 1, properties ->
+                properties.setLong(RatisPointHost.RETIRE_DEADLINE_KEY, 2_000))) {
+            cluster.startAll();
+            var machine = cluster.node(0, A).machine();
+            var held = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var holder = Thread.ofPlatform().daemon().start(() -> {
+                synchronized (machine) {
+                    held.countDown();
+                    try {
+                        release.await();
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+            held.await();
+            var closing = java.util.concurrent.CompletableFuture.supplyAsync(() -> assertThrows(IOException.class,
+                    cluster.hosts[0]::close));
+            cluster.await(() -> !cluster.processStops.isEmpty(), "the process stops");
+            assertTrue(cluster.processStops.getFirst().contains("did not close within"),
+                    cluster.processStops::toString);
+            release.countDown();
+            holder.join();
+            closing.get();
         }
     }
 

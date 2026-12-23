@@ -90,6 +90,8 @@ final class PeerServer implements AutoCloseable {
     /**
      * Builds and starts a server without a voter. Ratis starts every group directory it finds in its storage directory
      * while it is built, unverified. {@code nothing} must therefore not exist; each {@link #add} names the real one.
+     * A message for a group without a voter is refused: it could otherwise reach a division that is just being added
+     * without being counted by its gate.
      */
     static PeerServer empty(RaftPeerId localId, RaftProperties properties, Path nothing, boolean transfer)
             throws IOException {
@@ -98,7 +100,7 @@ final class PeerServer implements AutoCloseable {
         }
         RaftServerConfigKeys.setStorageDir(properties, List.of(nothing.toFile()));
         var peers = new PeerServer(localId, properties, true);
-        peers.start(null, StartupOption.RECOVER, transfer, (sender, receiver) -> true);
+        peers.start(null, StartupOption.RECOVER, transfer, (sender, receiver) -> false);
         return peers;
     }
 
@@ -326,7 +328,7 @@ final class PeerServer implements AutoCloseable {
 
                 private void through(Runnable handler) {
                     if (gate == null) {
-                        // Ratis and the checkpoint service refuse a group that this server does not hold.
+                        // Only a server around one voter gets here: Ratis and the checkpoint service refuse the group.
                         handler.run();
                     } else if (gate.enter(call)) {
                         try {

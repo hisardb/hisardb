@@ -33,6 +33,7 @@ class PointHostCrashIT {
             for (int group = 0; group < 2; group++) {
                 cluster.awaitLeader(group, -1);
                 cluster.fill(group, 1, 10, 500, written.get(group));
+                cluster.awaitConfigured(2, group);
             }
             child.fence();
             // Writes go on meanwhile, so that the log of the restarting voter is not at rest.

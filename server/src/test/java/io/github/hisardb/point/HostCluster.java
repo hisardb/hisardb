@@ -74,6 +74,21 @@ final class HostCluster implements AutoCloseable {
         for (int g = 0; g < groups.size(); g++) {
             awaitLeader(g, -1);
         }
+        for (int host = 0; host < HOSTS; host++) {
+            for (int group = 0; group < groups.size(); group++) {
+                awaitConfigured(host, group);
+            }
+        }
+    }
+
+    /**
+     * Waits until the voter applied its first configuration entry. Ratis writes {@code raft-meta.conf} only then, and
+     * a restart refuses a voter without it (M1-42).
+     */
+    void awaitConfigured(int host, int group) throws Exception {
+        var file = voterRoot(host, group).resolve("raft").resolve(groupId(group).getUuid().toString())
+                .resolve("current").resolve("raft-meta.conf");
+        await(() -> java.nio.file.Files.exists(file), "voter " + host + " of group " + group + " is configured");
     }
 
     void start(int host) throws IOException {
@@ -187,7 +202,7 @@ final class HostCluster implements AutoCloseable {
             Thread.sleep(10);
         }
         throw new AssertionError("No voter of group " + group + " acknowledged " + key + "; process stops: "
-                + processStops, last);
+                + processStops + System.lineSeparator() + states(), last);
     }
 
     void fill(int group, int first, int count, int bytes, Map<String, String> written) throws Exception {

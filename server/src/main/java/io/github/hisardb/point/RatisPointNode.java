@@ -354,6 +354,7 @@ final class RatisPointNode implements AutoCloseable {
             scans.startSweeper();
             var node = new RatisPointNode(peers, member, group.getGroupId(), incarnation, machine, owner,
                     scans);
+            node.raftLog = (org.apache.ratis.server.raftlog.RaftLogBase) node.division().getRaftLog();
             node.storage = storage;
             node.voterRoot = directory;
             nodeReference.set(node);
@@ -1501,14 +1502,28 @@ final class RatisPointNode implements AutoCloseable {
      * returns, nothing of the instance can write to the voter's directory, and the directory is free for a new
      * instance. Otherwise it throws, or it does not return: Ratis waits for the state machine updater without a limit.
      * The caller then ends the process, which is what makes a second instance safe.
+     *
+     * @param logOpenAt a time at which the log was open, or null if none is known ({@link LogWorkerEnd})
      */
-    void retire(long until) throws IOException, InterruptedException, java.util.concurrent.TimeoutException {
+    void retire(long until, Long logOpenAt) throws IOException, InterruptedException,
+            java.util.concurrent.TimeoutException {
         synchronized (this) {
             if (closed) {
                 throw new StorageErrors.Inactive("The voter is already closed");
             }
             closed = true;
         }
+        var logEnd = new java.util.concurrent.FutureTask<Void>(new java.util.concurrent.Callable<>() {
+            private final LogWorkerEnd end = LogWorkerEnd.of(RatisPointNode.this::logOpen,
+                    PeerServer.memberId(server.getId(), groupId).toString(), logOpenAt);
+
+            @Override
+            public Void call() throws Exception {
+                end.await(until);
+                return null;
+            }
+        });
+        Thread.ofPlatform().daemon().name("hisardb-log-end-" + groupId).start(logEnd);
         // No new message, and no answer of this instance reaches a peer from here.
         member.gate().shut();
         progressWatch.close();
@@ -1528,7 +1543,17 @@ final class RatisPointNode implements AutoCloseable {
         // Ratis closed it already, unless its updater had ended before.
         stateMachine.close();
         requireEnded(until);
+        try {
+            logEnd.get();
+        } catch (java.util.concurrent.ExecutionException failed) {
+            throw new IOException("The end of the Raft log is not certain", failed.getCause());
+        }
         voterOwner.close();
+    }
+
+    /** Whether Ratis has not started to close the division's log. */
+    boolean logOpen() {
+        return raftLog.isOpened();
     }
 
     /** Whether nothing of this instance is left that could write to the voter's directory. */
@@ -1560,6 +1585,8 @@ final class RatisPointNode implements AutoCloseable {
     }
 
     private volatile Thread compactionThread;
+    /** Kept, because Ratis no longer names a division that it removes. */
+    private org.apache.ratis.server.raftlog.RaftLogBase raftLog;
 
     /**
      * Waits, for a bounded time, until the report thread ends. It may still be removing the stage of a capture, which a
