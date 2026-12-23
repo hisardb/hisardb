@@ -68,6 +68,63 @@ class PointLostAppendReplyIT {
         }
     }
 
+    /** The case that stands still for good without the patch: the lost answer is for the first entry of a term. */
+    @Test
+    void aNewLeaderBecomesReadyAlthoughTheAnswerToItsFirstEntryWasLost() throws Exception {
+        var held = new AtomicReference<CountDownLatch>();
+        var writing = new CountDownLatch(1);
+        try (var cluster = new HostCluster(directory, 1, properties -> {})) {
+            cluster.onLogFlush(0, index -> {
+                var latch = held.get();
+                int host = Thread.currentThread().getName().charAt("point-".length()) - '0';
+                if (latch != null && !leads(cluster, host)) {
+                    writing.countDown();
+                    await(latch);
+                }
+            });
+            cluster.startAll();
+            cluster.lead(0, 0);
+            var written = new TreeMap<String, String>();
+            cluster.fill(0, 0, 7, 10, written);
+            long before = cluster.settled(cluster.node(0, 0));
+            for (int host = 1; host < HostCluster.HOSTS; host++) {
+                int follower = host;
+                cluster.await(() -> cluster.node(follower, 0).logProgress().flushed() == before, "it has all of it");
+            }
+
+            var release = new CountDownLatch(1);
+            held.set(release);
+            cluster.isolate(0, 0);
+            assertTrue(writing.await(30, TimeUnit.SECONDS), "a follower writes the first entry of the new term");
+            int host = leads(cluster, 1) ? 1 : 2;
+            var leader = cluster.node(host, 0);
+            var follower = cluster.node(3 - host, 0);
+            assertTrue(leader.isLeader());
+            leader.raftServer().getServerRpc().handleException(cluster.id(3 - host), new java.io.IOException("lost"),
+                    true);
+            TimeUnit.MILLISECONDS.sleep(500);
+            held.set(null);
+            release.countDown();
+            cluster.await(() -> follower.logProgress().flushed() > before, "the follower holds the entry");
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+            while (leader.logProgress().committed() <= before && System.nanoTime() < until) {
+                Thread.sleep(10);
+            }
+            assertTrue(leader.logProgress().committed() > before, "two of three hold it: " + leader.raftStateSummary());
+            cluster.put(0, "key-0", "after", 901);
+            written.put("key-0", "after");
+            assertTrue(leader.isLeader(), "without another election");
+        }
+    }
+
+    private static boolean leads(HostCluster cluster, int host) {
+        try {
+            return cluster.node(host, 0).isLeader();
+        } catch (java.io.IOException restarting) {
+            return false;
+        }
+    }
+
     private static void await(CountDownLatch latch) {
         try {
             latch.await();

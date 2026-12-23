@@ -199,6 +199,7 @@ class RatisAppendAcknowledgementTest {
                     });
             TimeUnit.MILLISECONDS.sleep(300);
             assertEquals(AppendResult.SUCCESS, heartbeat.getResult(), "the heartbeat is consistent with the cache");
+            assertEquals(-1, heartbeat.getMatchIndex(), "it reports no entry that is only in the cache (M1-48)");
             assertEquals(0, log.getLastCommittedIndex(),
                     "no commit above index 0 while the follower holds only index 0 of the committed log durably");
             assertEquals(0, stateMachine.getLastAppliedTermIndex().getIndex(), "nothing above index 0 is applied");
@@ -216,6 +217,7 @@ class RatisAppendAcknowledgementTest {
             var after = server.appendEntriesAsync(request(group, next, follower, 5, 2, termIndex(2, 3), 1, 0, 3))
                     .get(20, TimeUnit.SECONDS);
             assertEquals(AppendResult.SUCCESS, after.getResult(), "the next heartbeat is consistent");
+            assertEquals(3, after.getMatchIndex(), "it reports the entry before it, not the end of the log (M1-48)");
             committed = log.getLastCommittedIndex();
         }
         assertEquals(3, committed, "the follower commits once its log is durable");
@@ -251,6 +253,7 @@ class RatisAppendAcknowledgementTest {
             var atSnapshot = server.appendEntriesAsync(request(group, leader, follower, 2, 1, termIndex(1, 4), 1, 0, 4))
                     .get(20, TimeUnit.SECONDS);
             assertEquals(AppendResult.SUCCESS, atSnapshot.getResult(), "a heartbeat at the snapshot is consistent");
+            assertEquals(4, atSnapshot.getMatchIndex(), "the snapshot is durable");
 
             var flushed = new AtomicLong(Long.MIN_VALUE);
             var resend = server.appendEntriesAsync(request(group, leader, follower, 3, 1, termIndex(1, 4), 5, 6, 6))
