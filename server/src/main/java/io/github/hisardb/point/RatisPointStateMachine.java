@@ -1796,8 +1796,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
         return failure != null;
     }
 
-    /** Whether an adoption is under way: begun or answered and not yet reloaded or aborted. */
-    synchronized boolean isInstalling() {
+    /**
+     * Whether an adoption is under way: begun or answered and not yet reloaded or aborted. Takes no lock, as
+     * {@link #isFenced}: an attempt asks before it ends. Only its own thread begins an adoption.
+     */
+    boolean isInstalling() {
         return installing;
     }
 

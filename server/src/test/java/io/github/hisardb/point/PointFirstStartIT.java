@@ -45,11 +45,14 @@ class PointFirstStartIT {
         killAndStartAgain(directory, null, "raft/GROUP/current/raft-meta", file);
     }
 
-    /** With a {@code filesystem} the third host has a device of its own, and the kill drops what was not synced. */
+    /**
+     * With a {@code filesystem} the third host has a device of its own, and the kill drops what was not synced. Its two
+     * voters need 4 GiB, the reserve and the headroom of each (ADR 0012), and the file system takes some of it.
+     */
     static void killAndStartAgain(Path directory, String filesystem, String... files) throws Exception {
         try (var cluster = new HostCluster(directory.resolve("cluster"), 2, HostCluster::installing);
                 var disk = filesystem == null ? null : DiskFaultDevice.create(directory.resolve("host-2.img"),
-                        Files.createDirectories(cluster.hostRoot(2)), 4096, filesystem)) {
+                        Files.createDirectories(cluster.hostRoot(2)), 6144, filesystem)) {
             cluster.start(0);
             cluster.start(1);
             for (int start = 0; start < files.length; start++) {
