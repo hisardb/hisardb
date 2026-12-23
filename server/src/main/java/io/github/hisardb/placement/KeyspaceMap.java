@@ -117,10 +117,16 @@ public final class KeyspaceMap {
 
     private static void requireGroupsAndNodes(List<Range> ranges) {
         var groups = new HashSet<UUID>();
+        var names = new HashSet<Long>();
         var votersOf = new HashMap<String, Integer>();
         for (Range range : ranges) {
             if (!groups.add(range.groupId())) {
                 throw new IllegalArgumentException("Group " + range.groupId() + " has more than one range");
+            }
+            // Ratis names the threads of a voter after these digits, and a node keeps its voters apart by them.
+            if (!names.add(range.groupId().getLeastSignificantBits() & 0xffff_ffff_ffffL)) {
+                throw new IllegalArgumentException("The ID of group " + range.groupId()
+                        + " ends with the same 12 digits as the one of another group");
             }
             for (String node : range.voters()) {
                 if (votersOf.merge(node, 1, Integer::sum) > MAX_VOTERS_PER_NODE) {

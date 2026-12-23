@@ -227,8 +227,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * voter (ADR 0009 decision A6). Waits on the calling thread, never under a lock. Returns the published index.
      */
     long publishCheckpoint() throws IOException {
+        return publishCheckpoint(() -> false);
+    }
+
+    /** Like {@link #publishCheckpoint()}, but fails once {@code givenUp} says that the attempt has ended. */
+    long publishCheckpoint(java.util.function.BooleanSupplier givenUp) throws IOException {
         long applied = getLastAppliedTermIndex().getIndex();
-        checkpointCovering(applied, Long.MAX_VALUE, true);
+        checkpointCovering(applied, Long.MAX_VALUE, true, givenUp);
         var base = published;
         return base == null ? RaftLog.INVALID_LOG_INDEX : base.getIndex();
     }
@@ -240,6 +245,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * publication this call started. Returns without a base before the bootstrap is applied or without checkpoints.
      */
     void checkpointCovering(long applied, long deadlineNanos, boolean ownInstall) throws IOException {
+        checkpointCovering(applied, deadlineNanos, ownInstall, () -> false);
+    }
+
+    private void checkpointCovering(long applied, long deadlineNanos, boolean ownInstall,
+            java.util.function.BooleanSupplier givenUp) throws IOException {
         while (true) {
             Publication publication;
             boolean mine = false;
@@ -273,7 +283,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 awaitCompaction(deadlineNanos);
                 continue;
             }
-            var outcome = await(publication, deadlineNanos);
+            var outcome = await(publication, deadlineNanos, givenUp);
             if (mine && outcome.failure() != null) {
                 throw outcome.failure() instanceof IOException io ? io
                         : new IOException("The checkpoint publication failed", outcome.failure());
@@ -416,6 +426,14 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * publication and takes its outcome (ADR 0009 decision A6). Holds no lock while it waits.
      */
     void beginInstallAttempt() throws IOException {
+        beginInstallAttempt(() -> false);
+    }
+
+    /**
+     * Like {@link #beginInstallAttempt()}, but fails once {@code givenUp} says that the attempt has ended: the pending
+     * publication may wait for those of other voters, and this voter takes no entries meanwhile.
+     */
+    void beginInstallAttempt(java.util.function.BooleanSupplier givenUp) throws IOException {
         synchronized (snapshotLock) {
             installAttempt = true;
             installUnanswered = true;
@@ -430,7 +448,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 }
             }
         }
-        awaitNoPublication(false);
+        awaitNoPublication(false, givenUp);
     }
 
     /**
@@ -470,6 +488,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /** Waits, without a lock, until no publication is pending, cancelling it first if asked. */
     private void awaitNoPublication(boolean cancel) throws IOException {
+        awaitNoPublication(cancel, () -> false);
+    }
+
+    private void awaitNoPublication(boolean cancel, java.util.function.BooleanSupplier givenUp) throws IOException {
         while (true) {
             Publication publication;
             synchronized (snapshotLock) {
@@ -482,17 +504,30 @@ final class RatisPointStateMachine extends BaseStateMachine {
             if (cancel) {
                 publication.cancelled().set(true);
             }
-            await(publication, Long.MAX_VALUE);
+            await(publication, Long.MAX_VALUE, givenUp);
         }
     }
 
-    private static Outcome await(Publication publication, long deadlineNanos) throws IOException {
+    private static final long LOOK_AGAIN_NANOS = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(50);
+
+    private static Outcome await(Publication publication, long deadlineNanos,
+            java.util.function.BooleanSupplier givenUp) throws IOException {
         try {
-            if (deadlineNanos == Long.MAX_VALUE) {
-                return publication.done().get();
+            while (true) {
+                long left = deadlineNanos == Long.MAX_VALUE ? LOOK_AGAIN_NANOS
+                        : Math.min(LOOK_AGAIN_NANOS, Math.max(0, deadlineNanos - System.nanoTime()));
+                try {
+                    return publication.done().get(left, java.util.concurrent.TimeUnit.NANOSECONDS);
+                } catch (java.util.concurrent.TimeoutException waiting) {
+                    if (deadlineNanos != Long.MAX_VALUE && deadlineNanos - System.nanoTime() <= 0) {
+                        throw waiting;
+                    }
+                    if (givenUp.getAsBoolean()) {
+                        throw new RatisPointNode.UnavailableException(
+                                "The wait for a checkpoint publication was given up");
+                    }
+                }
             }
-            long left = deadlineNanos - System.nanoTime();
-            return publication.done().get(Math.max(0, left), java.util.concurrent.TimeUnit.NANOSECONDS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted while waiting for a checkpoint publication", interrupted);
@@ -759,12 +794,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * could run now, and otherwise what the look for a step came to. It never throws.
      */
     ValueCompactor.Outcome compactDeletedValues(java.util.function.LongSupplier room) {
-        // The room is read only with the turn, so that no other voter's round uses the same room.
-        try (var turn = limits.compactions().take(() -> !compactionAllowed())) {
-            return turn == null ? ValueCompactor.Outcome.BUSY : compactInTurn(room);
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            return ValueCompactor.Outcome.BUSY;
+        // Without a wait: this thread also reports checkpoints. The next request asks again.
+        try (var turn = limits.compactions().tryTake()) {
+            return turn == null || !compactionAllowed() ? ValueCompactor.Outcome.BUSY : compactInTurn(room);
         }
     }
 
@@ -772,12 +804,16 @@ final class RatisPointStateMachine extends BaseStateMachine {
         if (stepWouldWait()) {
             return ValueCompactor.Outcome.BUSY;
         }
-        long first = room.getAsLong();
-        var outcome = compactUnobstructed(first, false);
-        if (outcome == ValueCompactor.Outcome.COMPACTED) {
-            while (!stepWouldWait()
-                    && compactUnobstructed(room.getAsLong() - first / 2, true) == ValueCompactor.Outcome.COMPACTED) {
-                // The step was counted.
+        long first;
+        ValueCompactor.Outcome outcome;
+        try (var space = limits.claimRest(room, 0)) {
+            first = space.bytes();
+            outcome = compactUnobstructed(first, false);
+        }
+        var last = outcome;
+        while (last == ValueCompactor.Outcome.COMPACTED && !stepWouldWait()) {
+            try (var space = limits.claimRest(room, first / 2)) {
+                last = compactUnobstructed(space.bytes(), true);
             }
         }
         return outcome;
@@ -958,13 +994,35 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
+    /** How much one memtable of the values may hold before the store flushes it. */
+    long memtableLimitBytes() throws IOException {
+        return store.memtableLimitBytes();
+    }
+
+    private static final long LONG_WAIT_MILLIS = 30_000;
+    private final java.util.concurrent.atomic.AtomicLong longestCheckpointWaitMillis =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    /** The longest time that a captured checkpoint of this voter waited for those of other voters. */
+    long longestCheckpointWaitMillis() {
+        return longestCheckpointWaitMillis.get();
+    }
+
     private Turns.Turn checkpointTurn(Publication publication) {
+        long asked = System.nanoTime();
         try {
             return limits.checkpoints().take(publication.cancelled()::get);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             publication.cancelled().set(true);
             return null;
+        } finally {
+            long waited = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - asked);
+            longestCheckpointWaitMillis.accumulateAndGet(waited, Math::max);
+            if (waited > LONG_WAIT_MILLIS) {
+                LOG.log(System.Logger.Level.WARNING, "A checkpoint waited " + waited + " ms for those of other voters."
+                        + " The volume is slow or " + ProcessLimits.CHECKPOINTS_KEY + " is too low.");
+            }
         }
     }
 
@@ -1428,7 +1486,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         return profile;
     }
 
-    private synchronized boolean bootstrapApplied() {
+    synchronized boolean bootstrapApplied() {
         return bootstrapped;
     }
 

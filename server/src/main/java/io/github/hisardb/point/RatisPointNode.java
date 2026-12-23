@@ -257,8 +257,9 @@ final class RatisPointNode implements AutoCloseable {
                 RatisLogRecovery.syncRetained(log, group);
                 removeStaleRestores(directory);
                 StoreGenerations.removeLeftovers(directory);
-                var rebuild = rebuildSettings(raftProperties, directory,
-                        limits.toStart(group.getGroupId(), storageReserve(raftProperties)), limits.fetches());
+                // The reserve of all voters stays free, as in an install: their levels all follow from it.
+                var rebuild = rebuildSettings(raftProperties, directory, limits.ofAll(storageReserve(raftProperties)),
+                        limits);
                 String resetToken = raftProperties.get(REBUILD_LIMIT_RESET_KEY);
                 if (resetToken != null) {
                     // ADR 0011 decision 9: a new token starts a new limit window without any edit of the record.
@@ -403,6 +404,12 @@ final class RatisPointNode implements AutoCloseable {
                         () -> machine.publishedBase().map(TermIndex::getIndex).orElse(-1L), System::nanoTime,
                         debtLimits);
             }
+            node.identity = identity;
+            for (var peer : group.getPeers()) {
+                if (!peer.getId().equals(localId)) {
+                    node.others.put(peer.getId().toString(), peer.getAddress());
+                }
+            }
             node.syncProbe = new SyncProbe(directory,
                     failure -> machine.failStopLater(RatisPointStateMachine.SYNC_PROBE_FAILED, failure));
             if (transfer != null) {
@@ -410,7 +417,7 @@ final class RatisPointNode implements AutoCloseable {
                 if (debtLimits != null) {
                     // Without the peer service no voter could answer, and without the bound nothing is held.
                     node.handover = new LeaderHandover(localId.toString(), group.getPeers().size(),
-                            node.new HandoverNode(group, localId, identity),
+                            node.new HandoverNode(),
                             handoverAfter(raftProperties), debtLimits.markBytes(),
                             Duration.ofMillis(ELECTION_TIMEOUT_MAX.toLong(TimeUnit.MILLISECONDS)), System::nanoTime,
                             preference(raftProperties, hosting));
@@ -456,7 +463,6 @@ final class RatisPointNode implements AutoCloseable {
             watch.start();
             // Last: a start that fails before this point throws, and the close of its division is not a fail stop.
             machine.startedRunning();
-            limits.started(group.getGroupId());
             return node;
         } catch (IOException | RuntimeException | Error failure) {
             if (joining) {
@@ -548,7 +554,7 @@ final class RatisPointNode implements AutoCloseable {
     static final java.util.Map<Path, RebuildSeam> REBUILD_SEAMS = new java.util.concurrent.ConcurrentHashMap<>();
 
     private static BaseRebuild.Settings rebuildSettings(RaftProperties properties, Path directory, long reserveBytes,
-            Turns fetches) {
+            ProcessLimits limits) {
         String mode = properties.get(REBUILD_KEY, "automatic");
         if (!mode.equals("automatic") && !mode.equals("never")) {
             throw new IllegalArgumentException("The rebuild mode must be automatic or never");
@@ -564,7 +570,7 @@ final class RatisPointNode implements AutoCloseable {
         Consumer<String> standard = BaseRebuild.Settings.standardError();
         Consumer<String> events = seam == null ? standard : standard.andThen(seam.events());
         return new BaseRebuild.Settings(mode.equals("automatic"), Duration.ofMillis(idle), Duration.ofMillis(deadline),
-                reserveBytes, fetches, java.time.Clock.systemUTC(), seam == null ? step -> {} : seam.hook(), events);
+                reserveBytes, limits, java.time.Clock.systemUTC(), seam == null ? step -> {} : seam.hook(), events);
     }
 
     /**
@@ -1046,6 +1052,11 @@ final class RatisPointNode implements AutoCloseable {
     }
 
     /** Test seam: replaces what the sync probe of this voter measured. */
+    /** How often this voter handed the leadership to the preferred leader of its group. */
+    long preferredReturns() {
+        return handover == null ? 0 : handover.returns();
+    }
+
     void onSyncProbe(java.util.function.LongUnaryOperator seam) {
         syncProbe.onMeasured(seam);
     }
@@ -1056,6 +1067,9 @@ final class RatisPointNode implements AutoCloseable {
     private static final Duration SYNC_PROBE_LIMIT = Duration.ofMillis(1_500);
     /** Longer than the two together. */
     private static final Duration STATUS_DEADLINE = Duration.ofSeconds(3);
+    /** The peer addresses of the other voters. Filled before the node is handed out. */
+    private final java.util.Map<String, String> others = new java.util.concurrent.ConcurrentSkipListMap<>();
+    private volatile CheckpointManifest.Identity identity;
 
     private io.github.hisardb.v1.VoterStatusResponse voterStatus(long committed)
             throws IOException, InterruptedException {
@@ -1076,18 +1090,6 @@ final class RatisPointNode implements AutoCloseable {
 
     /** What {@link LeaderHandover} needs from this node. */
     private final class HandoverNode implements LeaderHandover.Node {
-        private final java.util.Map<String, String> others = new java.util.TreeMap<>();
-        private final CheckpointManifest.Identity identity;
-
-        HandoverNode(RaftGroup group, RaftPeerId localId, CheckpointManifest.Identity identity) {
-            this.identity = identity;
-            for (var peer : group.getPeers()) {
-                if (!peer.getId().equals(localId)) {
-                    others.put(peer.getId().toString(), peer.getAddress());
-                }
-            }
-        }
-
         @Override
         public long heldNanos() throws IOException {
             return replayDebt.blockedNanos(currentTerm());
@@ -1127,6 +1129,11 @@ final class RatisPointNode implements AutoCloseable {
         @Override
         public void hold(boolean on) {
             replayDebt.hold(on);
+        }
+
+        @Override
+        public void holdForPreferred() {
+            replayDebt.holdForPreferred();
         }
 
         /**
@@ -1381,6 +1388,38 @@ final class RatisPointNode implements AutoCloseable {
     }
 
     CompletableFuture<PointResult> submit(PointCommand command) {
+        if (command instanceof PointCommand.Bootstrap && stateMachine.ownership() != null
+                && !stateMachine.bootstrapApplied()) {
+            // A thread of its own, because it waits for the answers of the other voters.
+            return CompletableFuture.runAsync(this::requireOneMap, task -> Thread.ofVirtual()
+                    .name("point-bootstrap-check").start(task)).thenCompose(agreed -> propose(command));
+        }
+        return propose(command);
+    }
+
+    /**
+     * Before a group of a mapped cluster begins, every voter must say that it has this map and this identity. Raft
+     * messages name only the group, so a voter with another map could otherwise lead the group and get writes for a
+     * wrong range committed by voters that would refuse them at the apply. A voter keeps its identity for good, and
+     * nothing is acknowledged before the bootstrap, so once is enough. All voters and not a majority: an entry that
+     * counts on the log of a voter that can never apply it has one copy less than it seems.
+     */
+    private void requireOneMap() {
+        try {
+            var missing = new java.util.TreeSet<>(others.keySet());
+            VoterStatusClient.ask(others, identity, server.getId().toString(), 0, STATUS_DEADLINE)
+                    .forEach(voter -> missing.remove(voter.id()));
+            if (!missing.isEmpty()) {
+                throw new java.util.concurrent.CompletionException(new UnavailableException("The group begins only when"
+                        + " every voter confirms its keyspace map and identity; no confirmation from " + missing));
+            }
+        } catch (InterruptedException interrupted) {
+            throw new java.util.concurrent.CompletionException(interrupted);
+        }
+    }
+
+    /** {@link #submit} without the check of a bootstrap, apart so that tests can reach the check at the apply. */
+    CompletableFuture<PointResult> propose(PointCommand command) {
         try {
             var space = storage;
             var debt = replayDebt;
@@ -1799,7 +1838,7 @@ final class RatisPointNode implements AutoCloseable {
      */
     static final String STORAGE_ADMISSION_KEY = "hisardb.point.storage.admission";
 
-    private static long storageReserve(RaftProperties properties) {
+    static long storageReserve(RaftProperties properties) {
         long reserve = properties.getLong(STORAGE_RESERVE_KEY, StorageSpace.DEFAULT_RESERVE_BYTES);
         if (reserve < 0) {
             throw new IllegalArgumentException("The storage reserve must be non-negative");
@@ -1819,8 +1858,9 @@ final class RatisPointNode implements AutoCloseable {
     private static void requireVolume(Path directory, RaftProperties properties, ProcessLimits limits,
             RaftGroupId group, boolean creating) throws IOException {
         long needed = Math.addExact(storageReserve(properties), storageHeadroom(properties));
+        // A voter that recovers is checked once its old generations are gone.
         StorageSpace.requireVolume(directory, limits.ofAll(storageReserve(properties)),
-                limits.ofAll(storageHeadroom(properties)), limits.toStart(group, needed), creating);
+                limits.ofAll(storageHeadroom(properties)), creating ? limits.toStart(group, needed) : 0, creating);
     }
 
     /**
@@ -2031,6 +2071,18 @@ final class RatisPointNode implements AutoCloseable {
     static final class ScanRestartRequired extends IOException implements StorageErrors.Classified {
         ScanRestartRequired(String message) {
             super(message);
+        }
+
+        @Override
+        public StorageErrors.Kind kind() {
+            return StorageErrors.Kind.STATE;
+        }
+    }
+
+    /** The leader refuses everything for a moment while it hands over to the preferred leader. Nothing was proposed. */
+    static final class LeadershipMovingException extends IOException implements StorageErrors.Classified {
+        LeadershipMovingException() {
+            super("The leadership moves to the preferred leader; nothing was proposed");
         }
 
         @Override

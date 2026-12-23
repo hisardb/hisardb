@@ -54,21 +54,23 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     private final KeyspaceMap map;
     private final Map<UUID, PointRpcService> groups = new HashMap<>();
+    private final boolean scans;
 
-    HostRpcService(RatisPointHost host, KeyspaceMap map, Clock clock, int scanPageLimit) {
+    HostRpcService(RatisPointHost host, KeyspaceMap map, Clock clock, int scanPageLimit, boolean scans) {
         this.map = map;
+        this.scans = scans;
         // Each group has its own page slots and threads, so that a group that stalls does not hold those of the others.
         int pages = Math.min(scanPageLimit, Math.max(2, SCAN_PAGES / host.limits().voters()));
         for (var range : map.ranges()) {
             if (range.voters().contains(host.id())) {
-                groups.put(range.groupId(), new PointRpcService(() -> host.node(range.groupId()), clock, pages));
+                groups.put(range.groupId(), new PointRpcService(() -> host.node(range.groupId()), clock, pages, true));
             }
         }
     }
 
     static Server startLoopback(RatisPointHost host, KeyspaceMap map, Clock clock, int scanPageLimit,
-            ServerInterceptor... interceptors) throws IOException {
-        return PointRpcService.startLoopback(new HostRpcService(host, map, clock, scanPageLimit), interceptors);
+            boolean scans, ServerInterceptor... interceptors) throws IOException {
+        return PointRpcService.startLoopback(new HostRpcService(host, map, clock, scanPageLimit, scans), interceptors);
     }
 
     @Override
@@ -142,6 +144,10 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
     /** A scan stays in the range of one group until M2-02. */
     @Override
     public void scan(ScanRequest request, StreamObserver<ScanResponse> response) {
+        if (!scans) {
+            super.scan(request, response);
+            return;
+        }
         var route = request.hasRoute() ? request.getRoute() : null;
         switch (request.getPositionCase()) {
             case START -> {
@@ -189,6 +195,10 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     @Override
     public void closeScan(CloseScanRequest request, StreamObserver<CloseScanResponse> response) {
+        if (!scans) {
+            super.closeScan(request, response);
+            return;
+        }
         UUID owner;
         try {
             owner = issuer(request.getContinuation()).orElse(null);

@@ -233,7 +233,7 @@ final class FollowerInstall implements AutoCloseable {
         long backoff = 100;
         while (!closed && !machine.isFenced() && !attempt.future.isDone()) {
             try {
-                var base = once();
+                var base = once(attempt);
                 long reloads = machine.reloadsStarted();
                 attempt.future.complete(base);
                 // The answer is the point of no return. Ratis consumes it on a later notification. A leader that holds
@@ -317,22 +317,70 @@ final class FollowerInstall implements AutoCloseable {
         reminder.start();
     }
 
+    /**
+     * Whether waiting for other voters of the process has no use any more. A later term ends the attempt: until then
+     * this voter takes no entries, so a new leader may need it for a majority.
+     */
+    private boolean givenUp(Attempt attempt) {
+        return closed || machine.isFenced() || termMoved(attempt);
+    }
+
     /** One try: fetch, verify, fence, publish. Returns the position that is now this follower's published base. */
-    private TermIndex once() throws IOException, InterruptedException {
+    private TermIndex once(Attempt attempt) throws IOException, InterruptedException {
+        var own = ownBase(attempt);
+        if (own != null) {
+            return own;
+        }
+        CheckpointStage.Staged staged;
+        var turn = limits.fetches().tryTake();
+        if (turn == null) {
+            // Captures may run meanwhile, as between two tries.
+            machine.pauseInstallAttempt();
+            // A closing voter interrupts this thread.
+            turn = limits.fetches().take(() -> givenUp(attempt));
+            if (turn == null) {
+                throw new RatisPointNode.UnavailableException("The attempt ended while other voters fetched");
+            }
+            try {
+                own = ownBase(attempt);
+            } catch (IOException | RuntimeException | Error failure) {
+                turn.close();
+                throw failure;
+            }
+        }
+        try (var held = turn) {
+            if (own != null) {
+                return own;
+            }
+            staged = fetchFromLeader();
+        }
+        return publishFetched(staged);
+    }
+
+    /** What an answer must cover. Only grows while an attempt runs. */
+    private long need() {
+        return Math.max(needIndex, machine.getLastAppliedTermIndex().getIndex());
+    }
+
+    /**
+     * Turns captures off and answers with this voter's own base if it covers what the leader no longer has. Returns
+     * null if a base has to be fetched.
+     */
+    private TermIndex ownBase(Attempt attempt) throws IOException {
         // An answer must cover what the leader no longer has and must not move the store back. It may lie below the end
         // of this follower's log: the patched log worker keeps the entries after it (M1-30). Asking for a base at the
         // log's end instead can wait for good: the tail of a leader that was cut off can end above everything the group
         // has, and this follower takes no entries meanwhile (M1-35).
-        long need = Math.max(needIndex, machine.getLastAppliedTermIndex().getIndex());
+        long need = need();
         // ADR 0009 decision A6: stop other captures, then wait for a pending publication and take its outcome, so that
         // no background pointer switch lands between this read and the install record.
-        machine.beginInstallAttempt();
+        machine.beginInstallAttempt(() -> givenUp(attempt));
         var own = publisher.current();
         if ((own.isEmpty() || own.get().index() < need) && machine.getLastAppliedTermIndex().getIndex() >= need) {
             // The follower already applied what the leader no longer has: the leader's view of it was stale. A fetched
             // offer could be refused as not ahead of the applied prefix, so publish a checkpoint of the own prefix and
             // answer with that instead.
-            machine.publishCheckpoint();
+            machine.publishCheckpoint(() -> givenUp(attempt));
             own = publisher.current();
         }
         if (own.isPresent() && own.get().index() >= need) {
@@ -350,18 +398,21 @@ final class FollowerInstall implements AutoCloseable {
             }
             return base;
         }
+        return null;
+    }
+
+    /** From the leader that notified last, which may be another one than when this voter began to wait. */
+    private CheckpointStage.Staged fetchFromLeader() throws IOException {
         var peer = leader == null ? null : group.getPeer(RaftPeerId.valueOf(leader));
         if (peer == null || localId.equals(peer.getId())) {
             throw new StorageErrors.CheckFailed("The notifying leader is not a peer of the group");
         }
         Path stage = publisher.stagingDirectory().resolve("install-" + UUID.randomUUID());
-        CheckpointStage.Staged staged;
-        // A closing voter interrupts this thread.
-        try (var turn = limits.fetches().take(() -> false)) {
-            // The leader may have dropped more of its log while this voter waited.
-            staged = CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(),
-                    Math.max(need, needIndex), stage, publisher.maxBytes(), fetchDeadline, reserveBytes);
-        }
+        return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need(), stage,
+                publisher.maxBytes(), fetchDeadline, reserveBytes, limits);
+    }
+
+    private TermIndex publishFetched(CheckpointStage.Staged staged) throws IOException, InterruptedException {
         var offered = TermIndex.valueOf(staged.manifest().term(), staged.manifest().index());
         try {
             // Restart accepts a base beyond the log only up to the persisted Raft term. Ratis persisted the notifying

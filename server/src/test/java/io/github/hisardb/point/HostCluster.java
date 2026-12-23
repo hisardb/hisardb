@@ -244,7 +244,7 @@ final class HostCluster implements AutoCloseable {
             }
             Thread.sleep(20);
         }
-        return fail("No leader of group " + group + "; process stops: " + processStops);
+        return fail("No leader of group " + group + "; process stops: " + processStops + states());
     }
 
     /** One write, sent to the voters in turn until one acknowledges it. Repeating it is safe: its mutation ID is one. */

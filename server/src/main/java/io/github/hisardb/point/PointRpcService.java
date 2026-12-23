@@ -48,6 +48,8 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     static final String STORAGE_SPACE_LOW = "STORAGE_SPACE_LOW";
     /** ADR 0009 decision C2: the leader's replay debt is at its bound; nothing was proposed. */
     static final String CHECKPOINT_BACKLOG = "CHECKPOINT_BACKLOG";
+    /** The leader hands over to the preferred one, which takes a few seconds at most. Nothing was proposed. */
+    static final String LEADERSHIP_MOVING = "LEADERSHIP_MOVING";
     static final String SCAN_PAGE_CAPACITY_EXHAUSTED = "SCAN_PAGE_CAPACITY_EXHAUSTED";
 
     /** The ID of the node to ask instead, if this one knows it. It is a hint: that node may have lost its role since. */
@@ -66,8 +68,12 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     /** Reads pages off the Ratis reply threads; one thread per slot, so no read waits in a queue. */
     private final ExecutorService pageReaders;
 
-    PointRpcService(Supplier<Optional<RatisPointNode>> nodes, Clock clock, int limit) {
+    /** Whether {@link HostRpcService} has compared the route of a request with the node's map before. */
+    private final boolean routed;
+
+    PointRpcService(Supplier<Optional<RatisPointNode>> nodes, Clock clock, int limit, boolean routed) {
         this.nodes = Objects.requireNonNull(nodes);
+        this.routed = routed;
         this.clock = Objects.requireNonNull(clock);
         this.pageSlots = new Semaphore(limit);
         var readers = new java.util.concurrent.ThreadPoolExecutor(limit, limit, 60, java.util.concurrent.TimeUnit.SECONDS,
@@ -85,7 +91,8 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     static Server startLoopback(RatisPointNode node, Clock clock, ServerInterceptor... interceptors)
             throws IOException {
         Objects.requireNonNull(node, "node");
-        return startLoopback(new PointRpcService(() -> Optional.of(node), clock, node.scanPageLimit()), interceptors);
+        return startLoopback(new PointRpcService(() -> Optional.of(node), clock, node.scanPageLimit(), false),
+                interceptors);
     }
 
     static Server startLoopback(PointServiceGrpc.PointServiceImplBase service, ServerInterceptor... interceptors)
@@ -113,8 +120,23 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         return node;
     }
 
+    /** Refuses a request that was routed with a map when this endpoint has none: it is another cluster's. */
+    private boolean hasNoMap(boolean hasRoute, StreamObserver<?> response) {
+        if (routed || !hasRoute) {
+            return false;
+        }
+        var trailers = new Metadata();
+        trailers.put(REJECTION_REASON, HostRpcService.KEYSPACE_MAP_MISMATCH);
+        response.onError(Status.FAILED_PRECONDITION.withDescription("The request was routed with a keyspace map and this"
+                + " cluster has none; nothing was proposed").asRuntimeException(trailers));
+        return true;
+    }
+
     @Override
     public void put(PutRequest request, StreamObserver<PutResponse> response) {
+        if (hasNoMap(request.hasRoute(), response)) {
+            return;
+        }
         execute(request, () -> {
             if (!request.hasValue()) {
                 throw new IllegalArgumentException("Put value is required");
@@ -126,6 +148,9 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     @Override
     public void get(GetRequest request, StreamObserver<GetResponse> response) {
+        if (hasNoMap(request.hasRoute(), response)) {
+            return;
+        }
         execute(request, () -> new PointCommand.Get(request.getKey()), result -> switch (result) {
             case PointResult.Found found -> GetResponse.newBuilder().setValue(found.value()).build();
             case PointResult.Missing ignored -> GetResponse.newBuilder()
@@ -137,6 +162,9 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     @Override
     public void delete(DeleteRequest request, StreamObserver<DeleteResponse> response) {
+        if (hasNoMap(request.hasRoute(), response)) {
+            return;
+        }
         execute(request, () -> new PointCommand.Delete(request.getKey(), request.getClusterIncarnation(),
                 request.getMutationId(), clock.millis()),
                 result -> acknowledge(result, DeleteResponse.getDefaultInstance()), response);
@@ -150,6 +178,9 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
      */
     @Override
     public void scan(ScanRequest request, StreamObserver<ScanResponse> response) {
+        if (hasNoMap(request.hasRoute(), response)) {
+            return;
+        }
         var node = serving(response);
         if (node == null) {
             return;
@@ -309,6 +340,9 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
      */
     @Override
     public void closeScan(CloseScanRequest request, StreamObserver<CloseScanResponse> response) {
+        if (hasNoMap(request.hasRoute(), response)) {
+            return;
+        }
         var node = serving(response);
         if (node == null) {
             return;
@@ -429,6 +463,8 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
             case ReplayDebt.Backlog ignored -> reason(Status.RESOURCE_EXHAUSTED.withDescription(
                     "The leader's replay debt is at its bound until a checkpoint publishes; nothing was proposed"),
                     CHECKPOINT_BACKLOG);
+            case RatisPointNode.LeadershipMovingException moving -> reason(Status.UNAVAILABLE.withDescription(
+                    moving.getMessage()), LEADERSHIP_MOVING);
             case RatisPointNode.UnavailableException unavailable -> Status.UNAVAILABLE
                     .withDescription("Point group cannot serve this request").asRuntimeException(leader(unavailable));
             case Ownership.NotOwned misrouted -> reason(Status.FAILED_PRECONDITION.withDescription(

@@ -38,9 +38,19 @@ final class Turns {
         this.free = count;
     }
 
+    /** A free turn, if nobody waits for one, or null. */
+    synchronized Turn tryTake() {
+        if (free == 0 || !waiting.isEmpty()) {
+            return null;
+        }
+        free--;
+        return new Turn();
+    }
+
     /**
      * Waits for a turn, or returns null once {@code givenUp} says that it is no longer wanted. That is asked without a
-     * lock, and only after a first look, so a free turn is always taken.
+     * lock, and only after a first look, so a free turn is always taken. It must return at once: the first in the queue
+     * holds up the others while it asks.
      */
     Turn take(BooleanSupplier givenUp) throws InterruptedException {
         var place = new Object();

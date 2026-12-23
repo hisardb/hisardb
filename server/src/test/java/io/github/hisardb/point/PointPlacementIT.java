@@ -10,8 +10,12 @@ import io.github.hisardb.placement.KeyspaceMap;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.util.SizeInBytes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -96,7 +100,46 @@ class PointPlacementIT {
         }
     }
 
-    /** A deployment that gave one node another map: its voters stop before the first effect, and the others serve. */
+    /**
+     * A deployment that gave one node another map. Raft messages do not name the map, so that node could lead a group
+     * and have writes for a wrong range committed by voters that then refuse them. The group therefore does not begin.
+     */
+    @Test
+    void aGroupDoesNotBeginWhileAVoterHasAnotherMap() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            cluster.maps[2] = cluster.map("n");
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                cluster.start(host);
+            }
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                cluster.awaitConfigured(host, A);
+                var node = cluster.node(host, A);
+                var bootstrap = new PointCommand.Bootstrap(cluster.incarnation, PointFaultCluster.NOW,
+                        node.clusterProfile());
+                var refused = assertThrows(ExecutionException.class,
+                        () -> node.submit(bootstrap).get(20, TimeUnit.SECONDS));
+                var others = host == 2 ? "[point-0, point-1]" : "[point-2]";
+                assertTrue(refused.getCause().getMessage().endsWith("no confirmation from " + others),
+                        refused.getCause().getMessage());
+            }
+            // Without a bootstrap nothing else is accepted, also by the voter with the other map when it leads.
+            cluster.await(() -> {
+                for (int host = 0; host < 2; host++) {
+                    if (cluster.node(host, A).isLeader()) {
+                        cluster.isolate(host, A);
+                        Thread.sleep(1_000);
+                        cluster.heal(host, A);
+                    }
+                }
+                return cluster.node(2, A).isLeader();
+            }, "the voter with the other map leads");
+            assertThrows(ExecutionException.class,
+                    () -> cluster.node(2, A).submit(put(cluster, "m", 1)).get(20, TimeUnit.SECONDS));
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** Behind that check the voters still compare the map of each command, and stop before the first effect. */
     @Test
     void aVoterWithAnotherMapAppliesNothing() throws Exception {
         try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
@@ -105,7 +148,24 @@ class PointPlacementIT {
                 cluster.start(host);
             }
             for (int group : new int[] {A, B}) {
-                cluster.awaitLeader(group, 2);
+                cluster.await(() -> {
+                    for (int host = 0; host < 2; host++) {
+                        var node = cluster.node(host, group);
+                        try {
+                            node.propose(new PointCommand.Bootstrap(cluster.incarnation, PointFaultCluster.NOW,
+                                    node.clusterProfile())).get(1, TimeUnit.SECONDS);
+                            return true;
+                        } catch (ExecutionException | java.util.concurrent.TimeoutException notLeading) {
+                            // The other one may lead, or the third, which has to lose the role first.
+                        }
+                    }
+                    if (cluster.node(2, group).isLeader()) {
+                        cluster.isolate(2, group);
+                        Thread.sleep(1_000);
+                        cluster.heal(2, group);
+                    }
+                    return false;
+                }, "a voter with the right map begins the group");
                 cluster.put(group, group == A ? "a" : "x", "1", 1 + group);
                 cluster.await(() -> !cluster.node(2, group).health().serving() && cluster.node(2, group).isFenced(),
                         "the voter of group " + group + " is fenced");
@@ -115,6 +175,83 @@ class PointPlacementIT {
             }
             assertThrows(ExecutionException.class,
                     () -> cluster.node(2, A).submit(new PointCommand.Get(key("a"))).get(20, TimeUnit.SECONDS));
+        }
+    }
+
+    /** The host takes only the voters that the map gives it, with exactly the peers of the map. */
+    @Test
+    void aHostTakesOnlyTheVotersOfItsMap() throws Exception {
+        var peers = PointFaultCluster.newPeers();
+        var names = peers.stream().map(peer -> peer.getId().toString()).toList();
+        var incarnation = PointFaultCluster.newIncarnation();
+        var here = new UUID(1, 1);
+        var elsewhere = new UUID(1, 2);
+        var map = new KeyspaceMap(incarnation, 1, List.of(
+                new KeyspaceMap.Range(ByteString.EMPTY, key("m"), here, names, names.getFirst()),
+                new KeyspaceMap.Range(key("m"), null, elsewhere, List.of(names.get(1), names.get(2), "point-9"),
+                        "point-9")));
+        int port = Integer.parseInt(peers.getFirst().getAddress().split(":")[1]);
+        try (var host = RatisPointHost.open(directory, peers.getFirst().getId(), port, map, properties -> {},
+                FailStop.FENCE)) {
+            var foreign = List.of(peers.get(0), peers.get(1),
+                    RaftPeer.newBuilder().setId("point-9").setAddress(peers.get(2).getAddress()).build());
+            var other = new Ownership(2, Ownership.of(map, here).mapDigest(), here, ByteString.EMPTY, key("m"));
+            for (var voter : List.of(voter(here, foreign, incarnation, Ownership.of(map, here)),
+                    voter(elsewhere, peers, incarnation, Ownership.of(map, elsewhere)),
+                    voter(here, peers, PointFaultCluster.newIncarnation(), Ownership.of(map, here)),
+                    voter(here, peers, incarnation, other), voter(here, peers, incarnation, null))) {
+                assertThrows(IllegalArgumentException.class, () -> host.start(voter), voter.toString());
+                assertTrue(java.nio.file.Files.notExists(voter.directory()));
+            }
+            host.start(voter(here, peers, incarnation, Ownership.of(map, here)));
+        }
+        assertThrows(IllegalArgumentException.class, () -> RatisPointHost.open(directory, peers.getFirst().getId(),
+                port, map, properties -> properties.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, false),
+                FailStop.FENCE));
+    }
+
+    private RatisPointHost.Voter voter(UUID group, List<RaftPeer> peers, ByteString incarnation, Ownership ownership) {
+        return new RatisPointHost.Voter(directory.resolve("voter-" + group),
+                RaftGroup.valueOf(RaftGroupId.valueOf(group), peers), incarnation, ownership);
+    }
+
+    /** A damaged base is replaced by one of a peer with the same map, and an image of another map is refused. */
+    @Test
+    void aVoterRebuildsItsBaseWithItsMap() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 12, 3_500, written);
+            int host = (cluster.awaitLeader(A, -1) + 1) % HostCluster.HOSTS;
+            cluster.awaitQuiet();
+            for (int h = 0; h < HostCluster.HOSTS; h++) {
+                cluster.node(h, A).takeCheckpoint(30);
+            }
+            cluster.hosts[host].close();
+            var root = cluster.voterRoot(host, A).resolve("checkpoints");
+            var id = cluster.groupId(A).getUuid();
+            for (var wrong : new Ownership[] {null, Ownership.of(cluster.map("n"), id)}) {
+                assertThrows(java.io.IOException.class, () -> LocalCheckpoints.openPublisher(root,
+                        cluster.groups.get(A), cluster.incarnation, wrong, cut -> {}).close());
+            }
+            LocalCheckpoints.openPublisher(root, cluster.groups.get(A), cluster.incarnation,
+                    Ownership.of(cluster.maps[host], id), cut -> {}).close();
+            int damaged = 0;
+            try (var files = java.nio.file.Files.walk(root)) {
+                for (var table : files.filter(file -> file.toString().endsWith(".sst")).toList()) {
+                    byte[] content = java.nio.file.Files.readAllBytes(table);
+                    content[content.length / 2] ^= 1;
+                    // A new file: the live store may have a hard link to the old one.
+                    java.nio.file.Files.delete(table);
+                    java.nio.file.Files.write(table, content);
+                    damaged++;
+                }
+            }
+            assertTrue(damaged > 0);
+            cluster.recover(host);
+            cluster.fill(A, 200, 3, 10, written);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
         }
     }
 

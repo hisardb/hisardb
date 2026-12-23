@@ -134,6 +134,50 @@ class FollowerInstallTest {
         assertFalse(machine.isFenced(), "nothing was published, so the node is not fenced");
     }
 
+    /** Until the attempt ends this voter takes no entries, and a new leader may need it for a majority. */
+    @Test
+    void aTermChangeEndsAnAttemptThatWaitsForTheFetchOfAnotherVoter() throws Exception {
+        var limits = ProcessLimits.single();
+        install.useLimits(limits);
+        var term = new java.util.concurrent.atomic.AtomicLong(2);
+        install.useTerm(term::get);
+        try (var other = limits.fetches().take(() -> false)) {
+            var first = install.notified(role("point-0"), TermIndex.valueOf(2, 100));
+            while (limits.fetches().waiting() < 1) {
+                Thread.sleep(1);
+            }
+            assertFalse(machine.installTryRunning(), "the voter may capture meanwhile");
+            assertFalse(first.isDone());
+            term.set(3);
+            var ended = assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> first.get(10, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(ended.getCause().getMessage().contains("term moved from 2 to 3"), ended.getCause().getMessage());
+            assertEquals(0, limits.fetches().waiting());
+        }
+        assertTrue(limits.idle());
+        assertFalse(machine.isFenced());
+    }
+
+    /** The fetch asks the leader of the last notification, not the one from before the wait. */
+    @Test
+    void anAttemptThatWaitedFetchesFromTheNewestLeader() throws Exception {
+        var limits = ProcessLimits.single();
+        install.useLimits(limits);
+        try (var other = limits.fetches().take(() -> false)) {
+            install.notified(role("point-0"), TermIndex.valueOf(2, 100));
+            while (limits.fetches().waiting() < 1) {
+                Thread.sleep(1);
+            }
+            install.notified(role("point-9"), TermIndex.valueOf(2, 100));
+        }
+        long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (install.lastFailure() == null && System.nanoTime() < until) {
+            Thread.sleep(5);
+        }
+        assertTrue(install.lastFailure().getMessage().contains("not a peer of the group"),
+                install.lastFailure().getMessage());
+    }
+
     @Test
     void anAnswerThatRatisNeverConsumesFailsStop() throws Exception {
         var stops = new java.util.concurrent.LinkedBlockingQueue<String>();

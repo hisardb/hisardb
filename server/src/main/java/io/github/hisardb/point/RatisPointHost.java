@@ -115,12 +115,14 @@ final class RatisPointHost implements AutoCloseable {
     /** The cluster's keyspace map, or null without one. */
     private final KeyspaceMap map;
     private final int scanPageLimit;
+    private final boolean scanRpc;
     private final ConcurrentMap<RaftGroupId, Slot> slots = new ConcurrentHashMap<>();
     private volatile Hook hook = (group, step) -> {};
     private volatile boolean closed;
 
     private RatisPointHost(RaftPeerId localId, Consumer<RaftProperties> tuning, FailStop processStop,
-            Duration retireDeadline, long settledMillis, PeerServer peers, ProcessLimits limits, KeyspaceMap map, int scanPageLimit) {
+            Duration retireDeadline, long settledMillis, PeerServer peers, ProcessLimits limits, KeyspaceMap map,
+            int scanPageLimit, boolean scanRpc) {
         this.localId = localId;
         this.tuning = tuning;
         this.processStop = processStop;
@@ -130,6 +132,7 @@ final class RatisPointHost implements AutoCloseable {
         this.limits = limits;
         this.map = map;
         this.scanPageLimit = scanPageLimit;
+        this.scanRpc = scanRpc;
     }
 
     /**
@@ -150,11 +153,18 @@ final class RatisPointHost implements AutoCloseable {
 
     /** A node of a cluster with a keyspace map. It takes exactly the voters that the map gives it. */
     static RatisPointHost open(Path directory, RaftPeerId localId, int port, KeyspaceMap map,
-            Consumer<RaftProperties> tuning, FailStop processStop) throws IOException {
+            Consumer<RaftProperties> given, FailStop processStop) throws IOException {
         int voters = map.votersOn(localId.toString());
         if (voters == 0) {
             throw new IllegalArgumentException("The keyspace map gives no voter to node " + localId);
         }
+        Consumer<RaftProperties> tuning = properties -> {
+            given.accept(properties);
+            if (!properties.getBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true)) {
+                throw new IllegalArgumentException("A cluster with a keyspace map needs "
+                        + RatisPointNode.CHECKPOINT_TRANSFER_KEY + ": without it no voter confirms its map");
+            }
+        };
         return open(directory, localId, port, voters, map, tuning, processStop);
     }
 
@@ -186,7 +196,8 @@ final class RatisPointHost implements AutoCloseable {
         return new RatisPointHost(localId, tuning,
                 processStop == null ? RatisPointNode.failStop(properties) : processStop, Duration.ofMillis(deadline),
                 properties.getLong(SETTLED_KEY, CheckpointBackoff.MAX.toMillis()), peers, limits, map,
-                RatisPointNode.scanPageLimit(properties));
+                RatisPointNode.scanPageLimit(properties),
+                properties.getBoolean(RatisPointNode.SCAN_RPC_KEY, true));
     }
 
     /** Creates a new voter. */
@@ -206,6 +217,15 @@ final class RatisPointHost implements AutoCloseable {
         }
         if (map != null && !voter.incarnation().equals(map.incarnation())) {
             throw new IllegalArgumentException("The voter's cluster incarnation is not the one of the keyspace map");
+        }
+        if (map != null) {
+            // Two disjoint sets of voters for one group would both have a majority.
+            var peers = voter.group().getPeers().stream().map(peer -> peer.getId().toString()).sorted().toList();
+            var voters = map.range(voter.group().getGroupId().getUuid()).voters();
+            if (!peers.equals(voters) || !voters.contains(id())) {
+                throw new IllegalArgumentException("The keyspace map gives the group voters on " + voters
+                        + ", and node " + id() + " was told to hold one of " + peers);
+            }
         }
         var slot = new Slot(voter);
         synchronized (this) {
@@ -246,7 +266,7 @@ final class RatisPointHost implements AutoCloseable {
         if (map == null) {
             throw new IllegalStateException("Without a keyspace map no key says which group holds it");
         }
-        return HostRpcService.startLoopback(this, map, clock, scanPageLimit, interceptors);
+        return HostRpcService.startLoopback(this, map, clock, scanPageLimit, scanRpc, interceptors);
     }
 
     /** The ID of this node. */
@@ -346,6 +366,9 @@ final class RatisPointHost implements AutoCloseable {
                         new RatisPointNode.Hosting(peers, instance, limits, preferredLeader()));
                 return started;
             } finally {
+                if (started == null) {
+                    limits.ended(groupId());
+                }
                 synchronized (this) {
                     node = started;
                     instance.node = started;
@@ -387,6 +410,7 @@ final class RatisPointHost implements AutoCloseable {
                 LOG.log(System.Logger.Level.WARNING, "Restarting the voter of " + groupId() + ": " + reason, cause);
                 hook.at(groupId(), Step.FENCED);
                 retire(ending, instance.logOpenAt);
+                limits.ended(groupId());
                 hook.at(groupId(), Step.RELEASED);
                 recover();
             } catch (TimeoutException late) {

@@ -47,14 +47,50 @@ final class ProcessLimits implements AutoCloseable {
     private final int voters;
     private final StoreMemory memory;
     private final Turns checkpoints;
-    /** One, because each step takes the room above the reserve as it finds it. */
+    /** One, because a step may take all the room above the reserve. */
     private final Turns compactions = new Turns(1);
-    /** One, because each image is checked against the free space as it finds it. */
+    /** One, because an image comes over one network and goes to one volume. */
     private final Turns fetches = new Turns(1);
+    /** Apart from the installs: the fetch of a rebuild may take half an hour, and a waiting install stops a voter. */
+    private final Turns rebuilds = new Turns(1);
     /** One, because the writes of a group wait while its leadership moves. */
     private final Turns handovers = new Turns(1);
-    /** The voters that have started in this process. Guarded by this. */
-    private final Set<RaftGroupId> started = new HashSet<>();
+    /** The voters whose need was checked when they started and that did not end since. Guarded by this. */
+    private final Set<RaftGroupId> admitted = new HashSet<>();
+    /** Free bytes that work under way will still use, and that nobody else may count on. Guarded by this. */
+    private long claimed;
+
+    /** Free space that one piece of work will use. */
+    final class Claim implements AutoCloseable {
+        private long left;
+
+        private Claim(long bytes) {
+            left = bytes;
+            claimed += bytes;
+        }
+
+        /** What is claimed and not used yet. */
+        long bytes() {
+            synchronized (ProcessLimits.this) {
+                return left;
+            }
+        }
+
+        /** {@code bytes} are written now, so the volume itself shows them. */
+        void used(long bytes) {
+            synchronized (ProcessLimits.this) {
+                long part = Math.min(left, bytes);
+                left -= part;
+                claimed -= part;
+            }
+        }
+
+        /** Gives back what was not used. */
+        @Override
+        public void close() {
+            used(Long.MAX_VALUE);
+        }
+    }
 
     private ProcessLimits(int voters, StoreMemory memory, int checkpoints) {
         this.voters = voters;
@@ -123,6 +159,10 @@ final class ProcessLimits implements AutoCloseable {
         return fetches;
     }
 
+    Turns rebuilds() {
+        return rebuilds;
+    }
+
     Turns handovers() {
         return handovers;
     }
@@ -133,21 +173,41 @@ final class ProcessLimits implements AutoCloseable {
     }
 
     /**
-     * What must be free for {@code group} to start: its own need and that of every voter that has not started in this
-     * process yet. Those that started have already used theirs.
+     * What must be free for {@code group} to start: its own need and that of every voter that was not admitted yet. The
+     * space for those that were was found when they were, and they may have used it since. This admits the group, so
+     * voters may start at the same time.
      */
     synchronized long toStart(RaftGroupId group, long bytesOfOne) {
-        int others = voters - started.size() - (started.contains(group) ? 0 : 1);
-        return Math.multiplyExact(bytesOfOne, 1 + Math.max(0, others));
+        admitted.add(group);
+        return Math.multiplyExact(bytesOfOne, 1 + Math.max(0, voters - admitted.size()));
     }
 
-    synchronized void started(RaftGroupId group) {
-        started.add(group);
+    /** The group's voter ended or could not start. Its next start needs its share again. */
+    synchronized void ended(RaftGroupId group) {
+        admitted.remove(group);
     }
 
-    /** Whether no voter holds or waits for a turn. */
+    /**
+     * Claims {@code bytes} of the free space {@code room}, which is read here, or returns null if other claims leave
+     * less. Two voters could otherwise both count on the same free bytes.
+     */
+    synchronized Claim claim(java.util.function.LongSupplier room, long bytes) {
+        return room.getAsLong() - claimed < bytes ? null : new Claim(bytes);
+    }
+
+    /** Claims all of {@code room} that others left, except {@code spared} bytes. That can be nothing. */
+    synchronized Claim claimRest(java.util.function.LongSupplier room, long spared) {
+        return new Claim(Math.max(0, room.getAsLong() - claimed - spared));
+    }
+
+    /** Whether no voter holds or waits for a turn or claims space. */
     boolean idle() {
-        return checkpoints.idle() && compactions.idle() && fetches.idle() && handovers.idle();
+        return checkpoints.idle() && compactions.idle() && fetches.idle() && rebuilds.idle()
+                && handovers.idle() && unclaimed();
+    }
+
+    private synchronized boolean unclaimed() {
+        return claimed == 0;
     }
 
     /** Only after every store has closed. */

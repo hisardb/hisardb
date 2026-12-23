@@ -114,6 +114,22 @@ class ReplayDebtTest {
         debt.admit(1, true, 1);
     }
 
+    /** A client must not take the move for a leader that is short of checkpoints. */
+    @Test
+    void aMoveToThePreferredLeaderHasItsOwnReason() throws IOException {
+        segment("log_inprogress_1", 0);
+        var debt = debt(new ReplayDebt.Limits(1_000, 0, 0));
+        debt.admit(1, true, 1);
+        debt.holdForPreferred();
+        assertThrows(RatisPointNode.LeadershipMovingException.class, () -> debt.admit(1, false, 1));
+        assertEquals(-1, debt.blockedNanos(1));
+        debt.hold(true);
+        assertThrows(ReplayDebt.Backlog.class, () -> debt.admit(1, false, 1));
+        debt.holdForPreferred();
+        debt.hold(false);
+        debt.admit(1, true, 1);
+    }
+
     @Test
     void concurrentAdmissionsNeverPassTheBound() throws Exception {
         segment("log_inprogress_1", 0);

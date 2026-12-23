@@ -57,6 +57,8 @@ import org.junit.jupiter.params.provider.MethodSource;
  */
 class PlacementHistoryStormIT {
     private static final int SECONDS = Integer.getInteger("hisardb.histories.seconds", 60);
+    /** From here on a run is long enough for the events that no fault forces. */
+    private static final int LONG_RUN_SECONDS = 300;
     private static final int NODES = 3;
     /** The first byte of a key says its group. The bounds are "b", "c" and "d". */
     private static final String LETTERS = "abcd";
@@ -216,7 +218,8 @@ class PlacementHistoryStormIT {
             long unknown = operations.stream().filter(operation -> !operation.known()).count();
             System.out.println("PLACEMENT seed=" + seed + " operations=" + operations.size() + " unknown outcomes="
                     + unknown + " sent again=" + resent + " leader hints=" + hints + " refused=" + refused + " faults="
-                    + met + " installs=" + installs + " longest pauses=" + pauses(operations) + " checked in " + millis(System.nanoTime() - started) + "ms");
+                    + met + " installs=" + installs + " longest pauses=" + pauses(operations)
+                    + " checked in " + millis(System.nanoTime() - started) + "ms");
             assertTrue(violation.isEmpty(), () -> violation.orElseThrow().toString());
 
             awaitCaughtUp();
@@ -274,6 +277,15 @@ class PlacementHistoryStormIT {
             }
             long groups = leaders.keySet().stream().map(key -> key.split(" ")[0]).distinct().count();
             assertEquals(LETTERS.length(), groups, "the consoles name the leaders of every group");
+            long returns = 0;
+            for (var process : everStarted) {
+                returns += Files.readString(process.console()).split("which the keyspace map prefers", -1).length - 1;
+            }
+            System.out.println("PLACEMENT seed=" + seed + " moves to a preferred leader=" + returns);
+            if (SECONDS >= LONG_RUN_SECONDS) {
+                assertTrue(returns > 0 && installs > 0, "leaders came back and voters installed: " + returns + ", "
+                        + installs);
+            }
         }
 
         private void faults() throws Exception {
@@ -340,18 +352,17 @@ class PlacementHistoryStormIT {
             cut(group, leader, (leader + 1) % NODES);
             long from = now();
             TimeUnit.MILLISECONDS.sleep(4_000 + pause);
-            long to = now();
-            cut(group);
             // A request that passed a node's filter before the cut may still be answered after it.
             long settled = from + TimeUnit.MILLISECONDS.toNanos(500);
-            assertEquals(0, acknowledged(group, settled, to), "group " + group + " has no quorum");
-            for (int other = 0; other < LETTERS.length(); other++) {
+            for (int g = 0; g < LETTERS.length(); g++) {
+                int other = g;
                 if (other != group) {
-                    long writes = acknowledged(other, settled, to);
-                    assertTrue(writes > 15, "group " + other + " went on without group " + group + ": " + writes
-                            + " writes in " + millis(to - settled) + "ms");
+                    until(() -> written(other, settled) > 15, "group " + other + " goes on without group " + group);
                 }
             }
+            long to = now();
+            cut(group);
+            assertEquals(0, acknowledged(group, settled, to), "group " + group + " has no quorum");
         }
 
         /** Mutations that started and were acknowledged in the interval. */

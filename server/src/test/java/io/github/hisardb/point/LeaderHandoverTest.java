@@ -22,7 +22,7 @@ class LeaderHandoverTest {
     private static final long SLOW = TimeUnit.MILLISECONDS.toNanos(300);
 
     private final Fake node = new Fake();
-    private long now;
+    private volatile long now;
     private final LeaderHandover handover = new LeaderHandover("a", 3, node, Duration.ofSeconds(60), MARK,
             Duration.ofMillis(300), () -> now);
 
@@ -139,9 +139,13 @@ class LeaderHandoverTest {
     }
 
     private LeaderHandover preferring(String voter) {
+        return preferring(voter, new Turns(1));
+    }
+
+    private LeaderHandover preferring(String voter, Turns turns) {
         node.held = -1;
         return new LeaderHandover("a", 3, node, Duration.ofSeconds(60), MARK, Duration.ofMillis(300), () -> now,
-                new LeaderHandover.Preference(voter, Duration.ofSeconds(60), new Turns(1)));
+                new LeaderHandover.Preference(voter, Duration.ofSeconds(60), turns));
     }
 
     @Test
@@ -179,6 +183,70 @@ class LeaderHandoverTest {
         node.held = seconds(60);
         assertEquals(Outcome.HANDED_OVER, preferring.step());
         assertTrue(node.calls.contains("transfer c"));
+    }
+
+    /** The first handover after the preferred one was due must not wait for the handovers of other groups. */
+    @Test
+    void aLeaderThatReachesItsBoundLeavesTheQueue() throws Exception {
+        var turns = new Turns(1);
+        var preferring = preferring("b", turns);
+        preferring.step();
+        now += seconds(60);
+        try (var other = turns.take(() -> false)) {
+            var step = async(preferring);
+            while (turns.waiting() < 1) {
+                Thread.sleep(1);
+            }
+            node.held = seconds(60);
+            assertEquals(Outcome.NOT_DUE, step.get(10, TimeUnit.SECONDS));
+            assertEquals(Outcome.HANDED_OVER, preferring.step());
+            assertTrue(node.calls.contains("transfer c"));
+        }
+    }
+
+    @Test
+    void theAnswersAreAskedForAgainAfterALongWaitForTheTurn() throws Exception {
+        var turns = new Turns(1);
+        var preferring = preferring("b", turns);
+        preferring.step();
+        now += seconds(60);
+        java.util.concurrent.Future<Outcome> step;
+        try (var other = turns.take(() -> false)) {
+            step = async(preferring);
+            while (turns.waiting() < 1) {
+                Thread.sleep(1);
+            }
+            assertEquals(List.of("ask 100"), node.calls, "asked before the turn");
+            node.answers = List.of(voter("b", MARK, 100, FAST), voter("c", 0, 100, FAST));
+            now += LeaderHandover.ANSWER_AGE.toNanos() + 1;
+        }
+        assertEquals(Outcome.NO_VOTER, step.get(10, TimeUnit.SECONDS));
+        assertEquals(List.of("ask 100", "ask 100"), node.calls, "nothing was held");
+        assertTrue(turns.idle());
+    }
+
+    /** A hold that ends without a transfer refused requests too, so it is not repeated each time. */
+    @Test
+    void aGroupThatDoesNotGetQuietIsHeldLessAndLessOften() throws Exception {
+        node.quiet = false;
+        var preferring = preferring("b");
+        var at = new ArrayList<Long>();
+        long start = now;
+        for (int second = 0; second <= 1_000; second++) {
+            node.calls.clear();
+            if (preferring.step() == Outcome.NOT_QUIET) {
+                at.add(TimeUnit.NANOSECONDS.toSeconds(now - start));
+            }
+            assertFalse(node.holding);
+            now += seconds(1);
+        }
+        assertEquals(List.of(60L, 180L, 420L, 900L), at);
+    }
+
+    private static java.util.concurrent.Future<Outcome> async(LeaderHandover handover) {
+        var step = new java.util.concurrent.FutureTask<>(handover::step);
+        Thread.ofPlatform().daemon().start(step);
+        return step;
     }
 
     @Test
@@ -250,7 +318,7 @@ class LeaderHandoverTest {
 
     private static final class Fake implements LeaderHandover.Node {
         final List<String> calls = java.util.Collections.synchronizedList(new ArrayList<>());
-        long held = seconds(60);
+        volatile long held = seconds(60);
         boolean leads = true;
         boolean leadsAfterTransfer = true;
         boolean quiet = true;

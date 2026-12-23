@@ -36,6 +36,8 @@ final class LeaderHandover {
     static final Duration DEFAULT_AFTER = Duration.ofSeconds(60);
     static final Duration QUIET_LIMIT = Duration.ofSeconds(2);
     static final Duration TRANSFER_TIMEOUT = Duration.ofSeconds(5);
+    /** The answers of the voters are asked for again when the turn to hand over came later than this. */
+    static final Duration ANSWER_AGE = Duration.ofSeconds(1);
 
     /** How long a voter leads before it looks whether the preferred leader can take over. */
     static final Duration DEFAULT_PREFERRED_AFTER = Duration.ofSeconds(60);
@@ -92,6 +94,11 @@ final class LeaderHandover {
 
         /** While on, every proposal is rejected before it is proposed. */
         void hold(boolean on);
+
+        /** Turns {@link #hold} on for the move to the preferred leader, so that clients hear why. */
+        default void holdForPreferred() {
+            hold(true);
+        }
 
         /** Whether no proposal is in flight and the log is committed, within {@code limit}. */
         boolean awaitQuiet(Duration limit) throws IOException, InterruptedException;
@@ -220,14 +227,7 @@ final class LeaderHandover {
 
     private Outcome stepOnPreference() throws IOException, InterruptedException {
         long now = nanoTime.getAsLong();
-        boolean leads;
-        try {
-            // A leader that is held at its debt bound looks for any voter, not for this one.
-            leads = node.leads() && node.heldNanos() < 0;
-        } catch (IOException | RuntimeException unavailable) {
-            leads = false;
-        }
-        if (!leads) {
+        if (!leadsUnheld()) {
             led = false;
             return Outcome.NOT_DUE;
         }
@@ -241,61 +241,75 @@ final class LeaderHandover {
         }
         looked = true;
         lookedAt = now;
-        try (var turn = preference.turns().take(() -> closed || !leadsQuietly())) {
-            var outcome = turn == null ? Outcome.NOT_DUE : attemptPreferred(now);
-            if (outcome != Outcome.NOT_DUE) {
-                lastAttempt = outcome;
+        // Asked without the turn: a node that hangs would otherwise hold up the other groups that prefer it.
+        var target = askPreferred();
+        if (target.isEmpty()) {
+            return lastAttempt = Outcome.NO_VOTER;
+        }
+        long asked = nanoTime.getAsLong();
+        try (var turn = preference.turns().take(() -> closed || !leadsUnheld())) {
+            if (turn == null) {
+                return Outcome.NOT_DUE;
             }
-            return outcome;
+            if (nanoTime.getAsLong() - asked > ANSWER_AGE.toNanos()) {
+                target = askPreferred();
+                if (target.isEmpty()) {
+                    return lastAttempt = Outcome.NO_VOTER;
+                }
+            }
+            if (!leadsUnheld()) {
+                return Outcome.NOT_DUE;
+            }
+            return lastAttempt = movePreferred(now, target.get());
         }
     }
 
-    private boolean leadsQuietly() {
+    /** Whether this voter leads and is not held at its debt bound. Such a leader looks for any voter instead. */
+    private boolean leadsUnheld() {
         try {
-            return node.leads();
+            return node.leads() && node.heldNanos() < 0;
         } catch (IOException | RuntimeException unavailable) {
             return false;
         }
     }
 
-    private Outcome attemptPreferred(long now) throws IOException, InterruptedException {
+    /** The preferred leader if it can take over now. */
+    private Optional<Voter> askPreferred() throws IOException, InterruptedException {
         long committed = node.committed();
         var others = node.ask(committed);
-        long ownSync = node.syncNanos();
-        var target = preferred(others, ownSync, committed);
+        var target = preferred(others, node.syncNanos(), committed);
         if (target.isEmpty()) {
             LOG.log(System.Logger.Level.DEBUG, self + ": the preferred leader " + preference.voter()
                     + " cannot take over now, answers " + others);
-            return Outcome.NO_VOTER;
         }
+        return target;
+    }
+
+    private Outcome movePreferred(long now, Voter target) throws IOException, InterruptedException {
         boolean moved;
-        boolean asked = false;
-        node.hold(true);
+        node.holdForPreferred();
         try {
             if (!node.awaitQuiet(QUIET_LIMIT)) {
                 return Outcome.NOT_QUIET;
             }
             onStep.accept(Step.HELD);
             if (!node.leads()) {
-                return Outcome.NOT_DUE;
+                return Outcome.LOST;
             }
-            asked = true;
             moved = node.transfer(preference.voter(), TRANSFER_TIMEOUT);
             onStep.accept(Step.TRANSFERRED);
         } finally {
             node.hold(false);
-            if (asked) {
-                // Failed or not: either way the group was without a leader for a moment.
-                long max = PREFERRED_MAX.toNanos();
-                boolean fresh = !returned || now - returnedAt > 2 * max;
-                returnWaitNanos = Math.min(max, 2 * (fresh ? preference.after().toNanos() : returnWaitNanos));
-                returned = true;
-                returnedAt = now;
-            }
+            // Whatever came of it: the group refused every request for a moment.
+            long max = PREFERRED_MAX.toNanos();
+            boolean fresh = !returned || now - returnedAt > 2 * max;
+            returnWaitNanos = Math.min(max, 2 * (fresh ? preference.after().toNanos() : returnWaitNanos));
+            returned = true;
+            returnedAt = now;
         }
         if (moved) {
             returns++;
-            LOG.log(System.Logger.Level.INFO, self + ": handed the leadership to " + target.get()
+            LOG.log(System.Logger.Level.INFO, self + ": handed the leadership to " + target
                     + ", which the keyspace map prefers");
             return Outcome.PREFERRED;
         }
@@ -344,7 +358,8 @@ final class LeaderHandover {
             LOG.log(System.Logger.Level.WARNING, self + ": proposals are held at the replay debt bound and no checkpoint"
                     + " publishes, but no other voter can take over; asking again in "
                     + TimeUnit.NANOSECONDS.toSeconds(afterNanos) + " s. Own sync "
-                    + (ownSync == SyncProbe.TOO_SLOW ? "not measured in time" : millis(ownSync) + " ms") + ", committed " + committed + ", answers " + others);
+                    + (ownSync == SyncProbe.TOO_SLOW ? "not measured in time" : millis(ownSync) + " ms")
+                    + ", committed " + committed + ", answers " + others);
             return Outcome.NO_VOTER;
         }
         String voter = target.get().id();

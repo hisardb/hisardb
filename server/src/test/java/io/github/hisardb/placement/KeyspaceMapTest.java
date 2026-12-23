@@ -77,6 +77,9 @@ class KeyspaceMapTest {
         refused("does not start where", List.of(range(1, ByteString.EMPTY, hex("01")), range(3, hex("02"), hex("03")),
                 range(2, hex("01"), hex("02")), range(4, hex("03"), null)));
         refused("more than one range", List.of(range(1, ByteString.EMPTY, hex("01")), range(1, hex("01"), null)));
+        // The last 12 digits name a voter in a process.
+        refused("the same 12 digits", List.of(new Range(ByteString.EMPTY, hex("01"), new UUID(1, 7), NODES, "a"),
+                new Range(hex("01"), null, new UUID(2, 7 | 5L << 48), NODES, "a")));
         assertThrows(IllegalArgumentException.class, () -> range(1, hex("01"), hex("01")));
         assertThrows(IllegalArgumentException.class, () -> range(1, hex("02"), hex("01")));
         assertThrows(IllegalArgumentException.class, () -> range(0, ByteString.EMPTY, null));
@@ -107,7 +110,8 @@ class KeyspaceMapTest {
         var map = map(hex("10"), hex("20"));
         assertEquals(map, map(hex("10"), hex("20")));
         // Fixed for good: every voter of a cluster stores this value, so the canonical form must never change.
-        assertEquals("ca58324409462988fd49669a998cd80dcff6227f0a9076de2418cf2499b1a3fd", HexFormat.of().formatHex(map.digest().toByteArray()));
+        assertEquals("ca58324409462988fd49669a998cd80dcff6227f0a9076de2418cf2499b1a3fd",
+                HexFormat.of().formatHex(map.digest().toByteArray()));
 
         var others = new ArrayList<KeyspaceMap>();
         others.add(new KeyspaceMap(INCARNATION, 2, map.ranges()));

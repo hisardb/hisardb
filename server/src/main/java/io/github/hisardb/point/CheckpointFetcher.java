@@ -96,18 +96,21 @@ final class CheckpointFetcher {
     /** Fetches from {@code target} into {@code stage}, which must not exist. */
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
             Path stage, long maxBytes, Duration deadline) throws IOException {
-        return fetch(target, identity, requesterId, minimumIndex, stage, maxBytes, deadline, SPACE_MARGIN);
+        return fetch(target, identity, requesterId, minimumIndex, stage, maxBytes, deadline, SPACE_MARGIN,
+                ProcessLimits.single());
     }
 
     /**
      * Like the variant above, but the image is accepted only if at least {@code reserveBytes} stay free after it
-     * (ADR 0006 decision 8), and never less than the fixed margin.
+     * (ADR 0006 decision 8), and never less than the fixed margin. What has not arrived yet is claimed in
+     * {@code limits}, so that no other voter of the process uses it meanwhile.
      */
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
-            Path stage, long maxBytes, Duration deadline, long reserveBytes) throws IOException {
+            Path stage, long maxBytes, Duration deadline, long reserveBytes, ProcessLimits limits)
+            throws IOException {
         try (Stream stream = open(target, identity, requesterId, minimumIndex, deadline)) {
             return receive(stream.responses, identity, minimumIndex, stage, maxBytes, Math.max(SPACE_MARGIN,
-                    reserveBytes));
+                    reserveBytes), limits);
         } catch (StatusRuntimeException failed) {
             CheckpointStage.deleteTree(stage);
             throw new StorageErrors.TransferFailed(
@@ -121,7 +124,8 @@ final class CheckpointFetcher {
      * stalled peer is left. {@code deadline} still bounds the whole call.
      */
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
-            Path stage, long maxBytes, Duration idle, Duration deadline, long reserveBytes) throws IOException {
+            Path stage, long maxBytes, Duration idle, Duration deadline, long reserveBytes, ProcessLimits limits)
+            throws IOException {
         var watchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
             var thread = new Thread(task, "checkpoint-fetch-idle");
             thread.setDaemon(true);
@@ -161,7 +165,8 @@ final class CheckpointFetcher {
                 }
             };
             try {
-                return receive(watched, identity, minimumIndex, stage, maxBytes, Math.max(SPACE_MARGIN, reserveBytes));
+                return receive(watched, identity, minimumIndex, stage, maxBytes, Math.max(SPACE_MARGIN, reserveBytes),
+                        limits);
             } catch (StatusRuntimeException failed) {
                 CheckpointStage.deleteTree(stage);
                 throw new StorageErrors.TransferFailed((idled.get() ? "The peer sent nothing for " + idle.toMillis()
@@ -183,12 +188,24 @@ final class CheckpointFetcher {
 
     static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
             long minimumIndex, Path stage, long maxBytes, long freeAfter) throws IOException {
+        return receive(stream, identity, minimumIndex, stage, maxBytes, freeAfter, ProcessLimits.single());
+    }
+
+    private static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
+            long minimumIndex, Path stage, long maxBytes, long freeAfter, ProcessLimits limits) throws IOException {
         Files.createDirectory(stage);
         try {
-            CheckpointManifest manifest = receiveHeader(stream, identity, minimumIndex, stage, maxBytes, freeAfter);
+            CheckpointManifest manifest = receiveHeader(stream, identity, minimumIndex, stage, maxBytes);
             Path data = Files.createDirectory(stage.resolve(CheckpointStage.DATA));
-            for (var file : manifest.files()) {
-                receiveFile(stream, file, data.resolve(file.name()));
+            var volume = Files.getFileStore(stage);
+            try (var space = limits.claim(() -> usable(volume) - freeAfter, manifest.totalBytes())) {
+                if (space == null) {
+                    throw new StorageSpace.SpaceLow(
+                            "Not enough free space for the offered checkpoint and the storage reserve");
+                }
+                for (var file : manifest.files()) {
+                    receiveFile(stream, file, data.resolve(file.name()), space);
+                }
             }
             if (!stream.hasNext() || !stream.next().hasFooter()) {
                 throw new StorageErrors.TransferFailed(
@@ -210,7 +227,7 @@ final class CheckpointFetcher {
     }
 
     private static CheckpointManifest receiveHeader(Iterator<CheckpointFetchResponse> stream, Identity identity,
-            long minimumIndex, Path stage, long maxBytes, long freeAfter) throws IOException {
+            long minimumIndex, Path stage, long maxBytes) throws IOException {
         if (!stream.hasNext()) {
             throw new StorageErrors.TransferFailed("The checkpoint stream is empty");
         }
@@ -234,16 +251,20 @@ final class CheckpointFetcher {
             throw new StorageErrors.TransferFailed("The offered checkpoint exceeds the size limit: " + manifest.totalBytes()
                     + " bytes above " + maxBytes);
         }
-        Path parent = stage.toAbsolutePath().getParent();
-        if (Files.getFileStore(parent).getUsableSpace() - manifest.totalBytes() < freeAfter) {
-            throw new StorageSpace.SpaceLow("Not enough free space for the offered checkpoint and the storage reserve");
-        }
         Files.write(stage.resolve(CheckpointStage.MANIFEST), header.getManifest().toByteArray());
         return manifest;
     }
 
+    private static long usable(java.nio.file.FileStore volume) {
+        try {
+            return volume.getUsableSpace();
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+    }
+
     private static void receiveFile(Iterator<CheckpointFetchResponse> stream, CheckpointManifest.FileEntry file,
-            Path target) throws IOException {
+            Path target, ProcessLimits.Claim space) throws IOException {
         MessageDigest digest = sha256();
         long written = 0;
         try (FileChannel channel = FileChannel.open(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
@@ -266,6 +287,7 @@ final class CheckpointFetcher {
                 while (buffer.hasRemaining()) {
                     channel.write(buffer);
                 }
+                space.used(data.size());
                 written += data.size();
             }
             channel.force(true);

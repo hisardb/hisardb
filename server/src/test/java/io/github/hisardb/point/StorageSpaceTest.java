@@ -59,12 +59,15 @@ class StorageSpaceTest {
         var groups = java.util.stream.Stream.generate(org.apache.ratis.protocol.RaftGroupId::randomId).limit(3).toList();
         assertEquals(3 * R, limits.ofAll(R));
         assertEquals(3 * R, limits.toStart(groups.get(0), R));
-        assertEquals(3 * R, limits.toStart(groups.get(1), R), "the first has not started");
-        limits.started(groups.get(0));
-        assertEquals(2 * R, limits.toStart(groups.get(1), R));
-        limits.started(groups.get(1));
-        limits.started(groups.get(2));
+        assertEquals(2 * R, limits.toStart(groups.get(1), R), "the space of the first was found with the check before");
+        assertEquals(2 * R, limits.toStart(groups.get(1), R), "asking again changes nothing");
+        assertEquals(R, limits.toStart(groups.get(2), R));
+        limits.ended(groups.get(1));
         assertEquals(R, limits.toStart(groups.get(1), R), "a voter that restarts alone needs its own");
+        limits.ended(groups.get(0));
+        limits.ended(groups.get(1));
+        assertEquals(2 * R, limits.toStart(groups.get(1), R), "two that restart need theirs together");
+        assertEquals(R, limits.toStart(groups.get(0), R));
         limits.close();
 
         var space = space(true);

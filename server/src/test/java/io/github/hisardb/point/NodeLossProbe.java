@@ -139,10 +139,23 @@ public final class NodeLossProbe {
                 for (int g = 0; g < groups; g++) {
                     cluster.heal(lost, g);
                 }
+                long healed = System.nanoTime();
                 for (int g = 0; g < groups; g++) {
-                    cluster.lead(g, g % HostCluster.HOSTS);
+                    try {
+                        cluster.lead(g, g % HostCluster.HOSTS);
+                    } catch (AssertionError none60) {
+                        System.out.println("NO LEADER round " + round + " lost " + lost + " after "
+                                + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - healed) + " ms: " + none60);
+                        for (int i = 0; i < 20; i++) {
+                            System.out.println("sync ms " + syncMillis(cluster) + " leaders " + leadersNow(cluster, groups));
+                            sleep(3_000);
+                        }
+                        throw none60;
+                    }
                     leaders.set(g, g % HostCluster.HOSTS);
                 }
+                System.out.println("round " + round + " settled after "
+                        + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - healed) + " ms");
                 paused.set(false);
                 sleep(1_000);
             }
@@ -154,6 +167,29 @@ public final class NodeLossProbe {
             // The writers go on, so nothing is closed in order.
             Runtime.getRuntime().halt(0);
         }
+    }
+
+    /** One write and sync of 4 KiB on each host's volume, as long as a vote takes. */
+    private static ArrayList<Long> syncMillis(HostCluster cluster) throws java.io.IOException {
+        var millis = new ArrayList<Long>();
+        for (int host = 0; host < HostCluster.HOSTS; host++) {
+            long from = System.nanoTime();
+            try (var file = java.nio.channels.FileChannel.open(cluster.hostRoot(host).resolve("probe"),
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)) {
+                file.write(java.nio.ByteBuffer.allocate(4_096));
+                file.force(true);
+            }
+            millis.add(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - from));
+        }
+        return millis;
+    }
+
+    private static ArrayList<Integer> leadersNow(HostCluster cluster, int groups) {
+        var now = new ArrayList<Integer>();
+        for (int g = 0; g < groups; g++) {
+            now.add(leader(cluster, g, -1));
+        }
+        return now;
     }
 
     private static String describe(ArrayList<Long> millis) {

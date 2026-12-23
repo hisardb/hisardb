@@ -85,6 +85,8 @@ final class ReplayDebt {
     private volatile long lastEstimate;
     /** On while the leader hands over: nothing is admitted. */
     private boolean held;
+    /** Whether the hold is for the preferred leader and has nothing to do with the debt. */
+    private boolean moving;
     /** Admitted proposals whose submission has not ended. */
     private int inFlight;
     /** Whether a proposal was rejected at the bound since the last new term or base, and since when. */
@@ -124,7 +126,10 @@ final class ReplayDebt {
         } while (!reserve(term, put, commandBytes, giveUp));
     }
 
-    private synchronized void requireNotHeld() throws Backlog {
+    private synchronized void requireNotHeld() throws IOException {
+        if (held && moving) {
+            throw new RatisPointNode.LeadershipMovingException();
+        }
         if (held) {
             throw new Backlog("The leader hands over because its replay debt is at its bound; nothing was proposed");
         }
@@ -200,6 +205,13 @@ final class ReplayDebt {
     /** While on, every proposal is rejected as at the bound, without counting as blocked by it (ADR 0009, M1-15). */
     synchronized void hold(boolean on) {
         held = on;
+        moving = false;
+    }
+
+    /** Like a hold, but the proposals hear that the leadership moves to the preferred leader. */
+    synchronized void holdForPreferred() {
+        held = true;
+        moving = true;
     }
 
     /**

@@ -175,7 +175,8 @@ class PointStalledApplyIT {
             var others = during.get(60, TimeUnit.SECONDS);
             boolean stillHeld = release.getCount() == 1;
             release.countDown();
-            System.out.println("STALL " + stall + " of " + updater + " answers=" + codes + " longest=" + longest + "ms threads that wait=" + blocked
+            System.out.println("STALL " + stall + " of " + updater + " answers=" + codes + " longest=" + longest + "ms"
+                    + " threads that wait=" + blocked
                     + " other groups before: " + describe(before) + " during: " + describe(others));
 
             assertTrue(stillHeld, "the apply was held all the time");

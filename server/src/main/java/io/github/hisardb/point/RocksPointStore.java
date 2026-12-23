@@ -207,6 +207,14 @@ final class RocksPointStore implements AutoCloseable {
         }
     }
 
+    long memtableLimitBytes() throws IOException {
+        try (var options = values.getDescriptor().getOptions()) {
+            return options.writeBufferSize();
+        } catch (RocksDBException e) {
+            throw new IOException("Could not read the options of the values", e);
+        }
+    }
+
     /** Creates a new, exclusively owned directory for a verified fresh genesis. */
     static RocksPointStore create(Path directory, ByteString incarnation) throws IOException {
         return create(directory, incarnation, MAX_OUTCOMES);

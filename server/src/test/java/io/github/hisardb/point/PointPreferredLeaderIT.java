@@ -31,6 +31,15 @@ class PointPreferredLeaderIT {
         }
     }
 
+    /** How often a leader handed over to the preferred one of groups 1 and 2. */
+    private static long returns(HostCluster cluster) {
+        long returns = 0;
+        for (int host = 0; host < HostCluster.HOSTS; host++) {
+            returns += cluster.node(host, 1).preferredReturns() + cluster.node(host, 2).preferredReturns();
+        }
+        return returns;
+    }
+
     @Test
     void theLeadersSpreadAndComeBackAfterARestart() throws Exception {
         try (var cluster = cluster()) {
@@ -65,7 +74,12 @@ class PointPreferredLeaderIT {
             var space = lowOnSpace.storage();
             space.useProbe(() -> space.reserveBytes());
             var slow = cluster.node(2, 2);
-            slow.onSyncProbe(measured -> 200_000_000L);
+            // The others are fast whatever the machine does: a leader that is as slow itself hands over all the same.
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                long probe = host == 2 ? 200_000_000L : 1_000_000L;
+                cluster.node(host, 2).onSyncProbe(measured -> probe);
+            }
+            long before = returns(cluster);
             for (int away : new int[] {1, 2}) {
                 int host = away;
                 cluster.isolate(host, host);
@@ -81,8 +95,9 @@ class PointPreferredLeaderIT {
                 assertNotEquals(true, slow.isLeader(), "slow");
                 Thread.sleep(50);
             }
+            assertEquals(before, returns(cluster), "nobody handed over");
             space.useProbe(() -> 4 * space.reserveBytes());
-            slow.onSyncProbe(measured -> measured);
+            slow.onSyncProbe(measured -> 1_000_000L);
             awaitSpread(cluster);
         }
     }

@@ -230,6 +230,54 @@ class PointRoutingIT {
     }
 
     @Test
+    void anEndpointWithoutAMapRefusesARoute() throws Exception {
+        var a = ByteString.copyFromUtf8("a");
+        try (var cluster = new HostCluster(directory, 1, properties -> {})) {
+            cluster.startAll();
+            var server = PointRpcService.startLoopback(cluster.node(cluster.awaitLeader(0, -1), 0), CLOCK);
+            var channel = NettyChannelBuilder.forAddress("127.0.0.1", server.getPort()).usePlaintext().build();
+            try {
+                var stub = PointServiceGrpc.newBlockingStub(channel);
+                var route = Route.newBuilder().setMapEpoch(1).build();
+                for (var call : List.<org.junit.jupiter.api.function.Executable>of(
+                        () -> stub.get(GetRequest.newBuilder().setKey(a).setRoute(route).build()),
+                        () -> stub.delete(DeleteRequest.newBuilder().setKey(a).setRoute(route)
+                                .setClusterIncarnation(cluster.incarnation)
+                                .setMutationId(PointFaultCluster.uuidV7(PointFaultCluster.NOW, 1)).build()),
+                        () -> stub.scan(ScanRequest.newBuilder().setStart(ScanStart.newBuilder().setLimit(1))
+                                .setRoute(route).build()))) {
+                    var refusal = assertThrows(StatusRuntimeException.class, call);
+                    assertEquals(Status.Code.FAILED_PRECONDITION, refusal.getStatus().getCode(), refusal.toString());
+                    assertEquals(HostRpcService.KEYSPACE_MAP_MISMATCH,
+                            refusal.getTrailers().get(PointRpcService.REJECTION_REASON));
+                    assertFalse(refusal.getTrailers().containsKey(HostRpcService.MAP_EPOCH), "it has no epoch to name");
+                }
+                assertTrue(stub.get(GetRequest.newBuilder().setKey(a).build()).hasMissing());
+            } finally {
+                channel.shutdownNow();
+                server.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void anEndpointWithoutScansSaysSo() throws Exception {
+        try (var cluster = new HostCluster(directory, 2,
+                properties -> properties.setBoolean(RatisPointNode.SCAN_RPC_KEY, false), "m")) {
+            cluster.startAll();
+            try (var clients = new Endpoints(cluster)) {
+                var stub = clients.at(0);
+                for (org.junit.jupiter.api.function.Executable call : List.<org.junit.jupiter.api.function.Executable>of(
+                        () -> stub.scan(ScanRequest.newBuilder().setStart(ScanStart.newBuilder().setLimit(1)).build()),
+                        () -> stub.closeScan(CloseScanRequest.getDefaultInstance()))) {
+                    assertEquals(Status.Code.UNIMPLEMENTED,
+                            assertThrows(StatusRuntimeException.class, call).getStatus().getCode());
+                }
+            }
+        }
+    }
+
+    @Test
     void aClientFollowsTheLeaderWithTheSameMutation() throws Exception {
         var a = ByteString.copyFromUtf8("a");
         try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {

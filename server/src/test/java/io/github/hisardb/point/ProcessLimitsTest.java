@@ -148,6 +148,61 @@ class ProcessLimitsTest {
     }
 
     @Test
+    void aTurnIsTakenWithoutAWaitOnlyIfNobodyWaits() throws Exception {
+        var turns = new Turns(1);
+        var held = turns.tryTake();
+        assertNull(turns.tryTake());
+        var took = new java.util.concurrent.CountDownLatch(1);
+        var ends = new java.util.concurrent.CountDownLatch(1);
+        var waits = Thread.ofPlatform().start(() -> {
+            try (var turn = turns.take(() -> false)) {
+                took.countDown();
+                ends.await();
+            } catch (InterruptedException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+        });
+        while (turns.waiting() < 1) {
+            Thread.sleep(1);
+        }
+        held.close();
+        took.await();
+        assertNull(turns.tryTake());
+        ends.countDown();
+        waits.join();
+        turns.tryTake().close();
+        assertTrue(turns.idle());
+    }
+
+    /** An image that arrives and a compaction step must not both count on the same free bytes. */
+    @Test
+    void twoVotersDoNotCountOnTheSameFreeSpace() {
+        var limits = ProcessLimits.shared(2, new RaftProperties());
+        try (limits) {
+            var free = new java.util.concurrent.atomic.AtomicLong(100);
+            try (var image = limits.claim(free::get, 70)) {
+                assertNull(limits.claim(free::get, 31));
+                try (var step = limits.claimRest(free::get, 0)) {
+                    assertEquals(30, step.bytes());
+                    assertNull(limits.claim(free::get, 1));
+                }
+                // 50 bytes of the image arrive: the volume shows them, and the claim shrinks with them.
+                free.set(50);
+                image.used(50);
+                try (var step = limits.claimRest(free::get, 10)) {
+                    assertEquals(20, step.bytes());
+                }
+                try (var step = limits.claimRest(free::get, 40)) {
+                    assertEquals(0, step.bytes(), "never less than nothing");
+                }
+                assertFalse(limits.idle());
+            }
+            limits.claim(free::get, 50).close();
+            assertTrue(limits.idle());
+        }
+    }
+
+    @Test
     void oneThatLeavesTheQueueDoesNotHoldUpTheOthers() throws Exception {
         var turns = new Turns(1);
         var held = turns.take(() -> false);

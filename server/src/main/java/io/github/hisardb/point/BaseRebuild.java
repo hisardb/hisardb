@@ -59,12 +59,12 @@ final class BaseRebuild {
      * How rebuilds run. {@code automatic} false refuses every rebuild ({@code hisardb.point.rebuild: never}).
      * {@code events} receives the fixed-prefix event lines.
      */
-    record Settings(boolean automatic, Duration idleTimeout, Duration deadline, long reserveBytes, Turns fetches,
+    record Settings(boolean automatic, Duration idleTimeout, Duration deadline, long reserveBytes, ProcessLimits limits,
             Clock clock, Hook hook, Consumer<String> events) {
         Settings {
             Objects.requireNonNull(idleTimeout, "idleTimeout");
             Objects.requireNonNull(deadline, "deadline");
-            Objects.requireNonNull(fetches, "fetches");
+            Objects.requireNonNull(limits, "limits");
             Objects.requireNonNull(clock, "clock");
             Objects.requireNonNull(hook, "hook");
             Objects.requireNonNull(events, "events");
@@ -272,14 +272,14 @@ final class BaseRebuild {
             throws IOException {
         try {
             return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage, maxBytes,
-                    settings.idleTimeout(), remaining, settings.reserveBytes());
+                    settings.idleTimeout(), remaining, settings.reserveBytes(), settings.limits());
         } catch (StorageSpace.SpaceLow low) {
             // The set-aside roots are only diagnostic: free their space and try once more.
             if (!clearDamaged(voterRoot)) {
                 throw low;
             }
             return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage, maxBytes,
-                    settings.idleTimeout(), remaining, settings.reserveBytes());
+                    settings.idleTimeout(), remaining, settings.reserveBytes(), settings.limits());
         }
     }
 
@@ -296,9 +296,9 @@ final class BaseRebuild {
             Path stage = publisher.stagingDirectory().resolve("rebuild-" + UUID.randomUUID());
             CheckpointStage.Staged staged;
             long until = System.nanoTime() + remaining.toNanos();
-            try (var turn = settings.fetches().take(() -> System.nanoTime() - until >= 0)) {
+            try (var turn = settings.limits().rebuilds().take(() -> System.nanoTime() - until >= 0)) {
                 if (turn == null) {
-                    throw new StorageErrors.CheckFailed("Another voter of this process fetched until the deadline");
+                    throw new StorageErrors.CheckFailed("Another voter of this process rebuilt until the deadline");
                 }
                 staged = fetch(voterRoot, peer, identity, localId, need, stage, publisher.maxBytes(),
                         Duration.ofNanos(Math.max(1, until - System.nanoTime())), settings);
