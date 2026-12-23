@@ -32,6 +32,15 @@
 - A workload that mostly writes ascending keys and rarely scans.
 - A log that several groups can sync together. Ratis 3.2.1 has none.
 
+## How the decisions are implemented (M2-01, December 23, 2026)
+
+- **Identity.** A voter of a mapped cluster persists epoch, digest, group and range with its genesis and in every checkpoint image, and its commands carry epoch, digest and group. A cluster without a map keeps its files and its log format byte for byte.
+- **Routing.** A node has one client endpoint for all its groups. It serves a request with its own voter or refuses it with a [typed reason](../specifications/point-api.md#deadlines-results-and-sdk-retries). It never forwards one, so a client needs the addresses of the nodes.
+- **Memory.** The block cache is one for all voters. The memtables and the Raft log cache are divided evenly. A common memtable limit of RocksDB would let the full memtables of idle groups make a busy one flush at every write.
+- **Space.** All voters of a node share a volume, so the reserve `R` and the headroom `H` of [ADR 0006](0006-storage-failure-restart-and-disk-full.md) count once for each voter. With the defaults of 1 GiB each, 12 voters need 24 GiB of free space to take Puts and 48 need 96 GiB.
+- **Turns.** Two checkpoints, one compaction step, one image fetch and one planned change of a leader run at a time in a process, in the order of asking. An interrupted or closed voter leaves the queue.
+- **Preferred leaders.** A healthy leader that is not the preferred one hands over after 60 seconds, if the preferred voter qualifies as for a [handover at the debt bound](0009-checkpoint-off-the-apply-path.md#amendment-hand-over-the-leadership-at-the-bound-m1-15-december-22-2026) and its syncs take at most 30 ms or twice the leader's. The wait doubles with each attempt up to an hour. The group's scan views are lost, as with every change of the leader.
+
 ## The limits 12 and 48
 
 Measured on Linux with a modeled disk for each of three nodes, because the runner has only one real disk ([numbers and limits](../research/2026-12-23-m2-placement.md#voters-per-node-on-separate-disks)):

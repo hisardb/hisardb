@@ -1,6 +1,6 @@
 # Fixed ownership and ordered scans
 
-**Status** Proposed. The reference design uses one Raft group in M1. Fixed ranges and the cross-group acquisition protocol are M2 candidates. See the [placement comparison](../research/2026-12-06-m0-design.md), [point API](point-api.md) and [recovery contract](durable-recovery.md).
+**Status** The ownership and routing part is decided in [ADR 0012](../adr/0012-placement-and-ownership.md) and implemented by M2-01 ([behavior](../features/point-reference.md#several-groups-on-a-node)); where the two differ, the ADR holds. HisarDB does not forward requests between nodes. The cross-group acquisition protocol is a candidate for M2-02. See the [placement comparison](../research/2026-12-06-m0-design.md), [point API](point-api.md) and [recovery contract](durable-recovery.md).
 
 ## Ownership and routing
 

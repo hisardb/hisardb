@@ -58,6 +58,7 @@ Why this keeps the check's strength within the failure model. A batch is applied
 
    *Note ([ADR 0007](0007-local-storage-io-errors-fail-stop.md), December 9, 2026).* Outside committed application, every I/O error of the local storage now fails stop too, with no retry. Out of space keeps the handling of this ADR.
 7. **Restart preflight.** After rule 2 has retired the old generations, the restart requires at least `R` of free space before it builds the new generation. Otherwise it stops with the reason `Storage space below the restart reserve`, before writing anything else.
+   *Several voters on a volume (M2-01, December 23, 2026).* `R` and `H` count once for each voter of the process, because each of them needs its own room and all see the same free space ([ADR 0012](0012-placement-and-ownership.md)). At a start of the process, room is needed for the voters that have not started yet.
 8. **Install fetch.** A follower fetches a checkpoint image only if the free space minus the image's size stays at least `R`. The reload then retires the generation the image replaces. Otherwise it fails the attempt, and the next notification retries it.
 9. **Sizes.** `R` must cover:
    - one restart: the restore links, the replay of the retained log into the new store, and compaction headroom;

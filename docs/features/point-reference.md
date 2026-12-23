@@ -669,7 +669,7 @@ The three voters of a group are fixed. A voter whose disk is lost for good stays
 
 ## Several voters in one process
 
-`RatisPointHost` holds one voter for each Raft group behind one peer endpoint (M2-00, [ADR 0003](../adr/0003-follower-checkpoint-install.md) decision 6). Each voter has its own directory, Raft log, store and checkpoints. The host has no routing and no client endpoint yet; those belong to M2-01. A single voter with a server of its own (`RatisPointNode.start` and `recover`) works as before.
+`RatisPointHost` holds one voter for each Raft group behind one peer endpoint (M2-00, [ADR 0003](../adr/0003-follower-checkpoint-install.md) decision 6). Each voter has its own directory, Raft log, store and checkpoints. [Several groups on a node](#several-groups-on-a-node) describes the keyspace map, the routing and the limits they share. A single voter with a server of its own (`RatisPointNode.start` and `recover`) works as before.
 
 **Restart of one voter.** When an install leaves a voter's state in doubt, the host restarts only that voter:
 
@@ -696,6 +696,47 @@ An I/O error of the local storage, a Java `Error`, and every fail stop that does
 | The process dies at each step of the restart and at five moments after the fence. The next process recovers both groups. | `PointHostCrashIT` |
 
 **Not covered:** a client request that waits for a voter while it restarts gets an error and has to be sent again. Power loss during the restart of one voter is not tested on its own; the fresh instance uses the restart path that the power-loss tests cover. A group whose apply or log stands still holds up neither its own requests nor the other groups of its process (`PointStalledApplyIT`, M1-39: four groups led by one process, 100 waiting requests, held for six seconds, also with values that would fill the log's queue).
+
+## Several groups on a node
+
+A keyspace map divides the keys into ranges and gives each to one Raft group ([ADR 0012](../adr/0012-placement-and-ownership.md), M2-01).
+
+**The map** is a YAML file (`KeyspaceMapFile`) with the cluster incarnation, an epoch, and for each range its bounds, group ID, three voters and preferred leader. A bound is `utf8:` and text or `hex:` and bytes. The deployment gives the SHA-256 digest of the canonical form separately, and a node whose file does not match does not start. A gap, an overlap, a wrong order, a group or a voter twice, an unknown field and more than 48 voters on a node are refused. The map does not change during the life of a cluster.
+
+**Ownership.** Every voter keeps the epoch, the digest, its group and its range. It refuses to start with another map, also at the same epoch. The leader checks the key before it proposes, and every voter checks map, group and range again when it applies. A committed command that fails this is a broken invariant and fences the voter before any effect.
+
+**Client endpoint.** `RatisPointHost.serveLoopback` opens one endpoint for all groups of the node. It does not forward: a request for a group that is led elsewhere gets `UNAVAILABLE` with a hint, and the [other answers](../specifications/point-api.md#deadlines-results-and-sdk-retries) are typed. A scan must stay inside one range until M2-02. Each group has its own page slots: 64 divided by the voters of the node, at least 2 and at most 16.
+
+**Preferred leaders.** After 60 s a healthy leader hands over to the voter that the map prefers, if that voter serves, has applied everything committed, has a low debt and enough space, and syncs in at most 30 ms or twice the leader's time. The writes of that group wait for at most 7 s and usually much less. Its open scans have to start again. The wait doubles with each attempt up to an hour and starts small again after two quiet hours. A handover at the debt bound goes first.
+
+**Shared limits of a process:**
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `hisardb.point.process.block-cache-bytes` | 512 MiB | One block cache for all stores |
+| `hisardb.point.process.memtable-bytes` | 512 MiB | Divided evenly; at least 4 MiB for each voter |
+| `hisardb.point.process.log-cache-bytes` | 512 MiB | Closed Raft log segments in memory, divided evenly |
+| `hisardb.point.process.checkpoints` | 2 | Checkpoints that are hashed and published at once |
+| `hisardb.point.preferred-leader.after-ms` | 60000 | How long another voter leads before it looks; 0 turns it off |
+
+One compaction step, one image fetch and one handover to a preferred leader run at a time. The space reserve and the headroom count once for each voter: with the defaults 12 voters need 24 GiB of free space and 48 need 96 GiB.
+
+**Tests.**
+
+| Case | Test |
+| --- | --- |
+| The division of the keys, the canonical digest, and files that are refused | `KeyspaceMapTest`, `KeyspaceMapFileTest` |
+| Commands and images of another map or group; formats without a map stay byte for byte | `OwnershipTest`, `PointPlacementIT` |
+| A voter with another map, live and at a restart; an install of an image of a range | `PointPlacementIT` |
+| Every key through every node; stale routes; a retry that follows the leader; scan tokens | `PointRoutingIT` |
+| 48 voters; memory of their stores under writes; the order of the turns | `ProcessLimitsTest` |
+| Leaders spread, come back after a restart, and stay away from a node that is slow or low on space | `PointPreferredLeaderIT` |
+| A group whose apply, lock or log stands still, on the shared endpoint | `PointStalledApplyIT` |
+| Three processes, four groups, clients through every node, seven kinds of faults at random; histories checked for linearizability; no write in a group without a quorum while the others go on | `PlacementHistoryStormIT` |
+
+**What a fault costs.** A follower that restarts has to receive and replay its log first. If a second node dies before that, the group waits for the first one, as with a single group. In the history test on macOS that took up to about 10 s.
+
+**Not covered:** voters on separate machines, a real disk for each node, 48 voters with full stores, and power loss with several groups in one process. A map cannot be changed and a voter cannot be replaced (M2B).
 
 ## Purge profile with install
 
