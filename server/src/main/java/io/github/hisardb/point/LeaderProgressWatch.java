@@ -12,8 +12,8 @@ import java.util.function.Consumer;
  * storage that never returns gives no error to act on, and Ratis keeps a leader that still sends heartbeats, so the
  * whole group would wait for it for good. Three kinds of progress count, each with a clock of its own ({@link Stall}).
  *
- * <p>The watching thread reads only values that need no lock. What may wait for the stalled work, a request's locks
- * before it is proposed and the log's last index, is tried by a second thread, and the watching thread sees how long that
+ * <p>The watching thread reads only values that need no lock. What may wait for the stalled work, the locks of an
+ * admission and of an apply and the log's last index, is tried by a second thread, and the watching thread sees how long that
  * one waits. The clocks count the watching thread's own ticks, so time in which the whole process stood still, such as a
  * suspended machine, does not count.
  */
@@ -22,8 +22,11 @@ final class LeaderProgressWatch implements AutoCloseable {
     enum Stall {
         /** Committed entries are not applied. */
         APPLY("the applied index did not move although committed entries wait"),
-        /** A lock that every request takes before it is proposed stays taken, so nothing new can even commit. */
-        ADMISSION("no request could be admitted because a lock stayed taken"),
+        /**
+         * The lock of an admission or of an apply stays taken. Requests do not take the second one (M1-39): while
+         * they arrive, their committed entries wait and {@link #APPLY} runs as well. This one also sees it before.
+         */
+        ADMISSION("a lock that every request needs before or after its proposal stayed taken"),
         /**
          * Entries appended to the Raft log are not flushed. Ratis never commits past the leader's own flushed index, so
          * this holds the group also while both followers have the entries.
@@ -53,7 +56,7 @@ final class LeaderProgressWatch implements AutoCloseable {
         /** The last index of the Raft log. It may wait for the log's lock. */
         long appended();
 
-        /** Takes and releases every lock that a request takes before it is proposed. */
+        /** Takes and releases the locks of an admission and of an apply. */
         void passAdmission();
     }
 

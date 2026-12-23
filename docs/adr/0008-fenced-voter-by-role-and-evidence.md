@@ -98,7 +98,7 @@ This was read from the upstream source of tag `ratis-3.2.1` and checked against 
 - A corrupt block met by a scan on the leader ends the leader's process. Every live scan ends; the client restarts its scan on the new leader.
 - A voter with damaged state can loop between start and fail stop, or refuse to start. Each attempt prints its reason. Rebuilding it from a trusted peer is M1-09, which depends on enabling follower installs outside tests safely (M1-08, [ADR 0003](0003-follower-checkpoint-install.md)).
 - A deterministic failure in the read path, such as a row that never fits a page, is common to every voter. Each leader that serves the scan fails stop in turn as the client retries.
-- `health()` takes the machine monitor, so it waits behind a long application or checkpoint. M3-01 may need a reading that does not block.
+- `health()` waits for no application or checkpoint (since M1-39; before, it took the machine monitor). It can therefore say `SERVING` while an apply stalls; `LeaderProgressWatch` covers that on a leader.
 - In-process tests replace the fail-stop action with a recording one; `FailStop.FENCE` keeps a stopped node fenced in a running test JVM. In-process clusters (`PointFaultCluster`) use `fence` by default.
 
 ## Acceptance tests

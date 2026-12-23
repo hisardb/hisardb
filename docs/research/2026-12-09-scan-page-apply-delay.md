@@ -1,5 +1,7 @@
 # Scan page delivery and the apply delay (M1-03e1)
 
+**Superseded in part (M1-39, December 23, 2026).** Replies no longer take the monitor, because a stalled apply held them up. The time that this note measures inside the monitor is no longer spent there.
+
 **Question.** The scan RPC builds a page response and writes it to the gRPC stream inside `RatisPointStateMachine.replyWhileReady`, the monitor that `applyTransaction` also takes. Does this delay the apply of writes under concurrent maximum-size (2 MiB) pages, enough to move the serialization out of the monitor (maintainer decision, December 8, 2026)?
 
 **Answer.** No. Writing a 2 MiB page inside the monitor takes 0.45 to 0.65 ms (P50) and about 1.1 ms (P99), and holds the monitor 1.5 to 1.8% of the time at 23 to 37 pages per second. Put latency is the same with 64 KiB pages and with 2 MiB pages at the same page rate. What slows writes is the Raft entry each page commits: with four scanning clients the Put P50 rose from 22 to 41 ms without scans to 64 to 133 ms, whatever the page size. The serialization stays inside the monitor, which keeps the send inside the fence check. The page rate is the cost to bound (M1-03e3).

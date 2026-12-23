@@ -57,6 +57,15 @@ final class RatisPointNode implements AutoCloseable {
     private static final SizeInBytes RPC_MESSAGE_BYTES = SizeInBytes.valueOf("8MB");
     private static final SizeInBytes LOG_WRITE_BUFFER_BYTES = SizeInBytes.valueOf("8MB");
     private static final SizeInBytes LOG_QUEUE_BYTES = SizeInBytes.valueOf("32MB");
+    private static final int LOG_QUEUE_ELEMENTS = 8_192;
+    /**
+     * What Ratis lets wait on a leader. Both stay below the limits of the log's queue: a request that finds the queue
+     * full waits for it with its thread and Ratis's server lock, without a time limit, and with it every later request
+     * of the group (M1-39). At these limits a request is refused at once instead. The difference holds the framing of
+     * the entries and Ratis's own ones.
+     */
+    static final SizeInBytes PENDING_BYTES = SizeInBytes.valueOf("24MB");
+    static final int PENDING_ELEMENTS = 4_096;
     private static final long SUBMISSION_TIMEOUT_MILLIS = 5_000;
     private static final String RESTORE_PREFIX = "restore-";
 
@@ -1177,7 +1186,7 @@ final class RatisPointNode implements AutoCloseable {
         return stateMachine.profile();
     }
 
-    /** Serialize the point RPC response with changes to the serving fence. */
+    /** Runs the reply of a point RPC if this node may serve. It waits for no apply (M1-39). */
     void replyWhileHealthy(Runnable reply) throws IOException {
         stateMachine.replyWhileReady(reply);
     }
@@ -1879,6 +1888,9 @@ final class RatisPointNode implements AutoCloseable {
         RaftServerConfigKeys.Log.setForceSyncNum(properties, 1);
         RaftServerConfigKeys.Log.setCorruptionPolicy(properties, RaftServerConfigKeys.Log.CorruptionPolicy.EXCEPTION);
         RaftServerConfigKeys.Log.setQueueByteLimit(properties, LOG_QUEUE_BYTES);
+        RaftServerConfigKeys.Log.setQueueElementLimit(properties, LOG_QUEUE_ELEMENTS);
+        RaftServerConfigKeys.Write.setByteLimit(properties, PENDING_BYTES);
+        RaftServerConfigKeys.Write.setElementLimit(properties, PENDING_ELEMENTS);
         RaftServerConfigKeys.Log.setWriteBufferSize(properties, LOG_WRITE_BUFFER_BYTES);
         RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, LOG_BATCH_BYTES);
         RaftServerConfigKeys.Log.Appender.setInstallSnapshotEnabled(properties, false);

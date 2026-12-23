@@ -1205,11 +1205,12 @@ final class RatisPointStateMachine extends BaseStateMachine {
             updateLastAppliedTermIndex(entry.getTerm(), entry.getIndex());
             retireInstallRecord(entry.getIndex());
             if (command instanceof PointCommand.Bootstrap && result == PointResult.Ack.OK) {
-                bootstrapped = true;
                 if (profileMismatchStops()) {
                     // Class B (ADR 0008): this voter cannot run the cluster's switches.
                     return CompletableFuture.failedFuture(failure);
                 }
+                // Last: requests read it without the monitor, and none may pass before the profile is checked.
+                bootstrapped = true;
             }
             return CompletableFuture.completedFuture(new LocalResult(result));
         } catch (IOException | RuntimeException e) {
@@ -1735,7 +1736,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         failStopLater(reason, null);
     }
 
-    /** Takes and releases the lock that every request takes before it is proposed. */
+    /** Takes and releases the lock that every apply takes. */
     synchronized void passMonitor() {}
 
     /** Reading the volume's free space failed. An I/O error fails stop (ADR 0007). Called from the sampler thread. */

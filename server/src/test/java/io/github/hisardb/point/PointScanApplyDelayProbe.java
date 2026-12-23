@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Research harness for M1-03e1: does sending scan pages under the state machine monitor delay the apply of writes?
  * A scan page is built and written to the gRPC stream inside {@code RatisPointStateMachine.replyWhileReady}, the
- * monitor that {@code applyTransaction} also takes.
+ * monitor that {@code applyTransaction} also took until M1-39; since then its monitor times say nothing.
  *
  * <p>On a three-voter in-process group with the scan RPC on, it loads ROWS rows of VALUE_BYTES, then measures PUTS
  * sequential 1 KiB Puts through the leader's gRPC service in three conditions, interleaved for ROUNDS rounds: no

@@ -144,6 +144,54 @@ class ReplayDebtTest {
         assertTrue(debt.estimate() <= 10_000);
     }
 
+    /** M1-39: a directory that does not answer holds the one request that reads it and no other. */
+    @Test
+    @org.junit.jupiter.api.Timeout(30)
+    void aSampleThatDoesNotReturnHoldsUpNoOtherRequest() throws Exception {
+        segment("log_inprogress_1", 100);
+        var reading = new java.util.concurrent.atomic.AtomicReference<CountDownLatch>();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var debt = new ReplayDebt(() -> {
+            var hold = reading.getAndSet(null);
+            if (hold != null) {
+                entered.countDown();
+                try {
+                    hold.await();
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
+                }
+            }
+            return log;
+        }, base::get, now::get, new ReplayDebt.Limits(1_000, 0, 0));
+        debt.admit(1, true, 10);
+        now.addAndGet(2_000_000_000L);
+        reading.set(release);
+        try (var threads = Executors.newFixedThreadPool(1)) {
+            var stuck = threads.submit(() -> {
+                debt.admit(1, true, 1);
+                return null;
+            });
+            try {
+                entered.await();
+                debt.admit(1, true, 200);
+                assertEquals(310, debt.estimate(), "the last estimate goes on");
+                assertEquals(310, debt.refresh(1), "the report thread does not wait either");
+                assertEquals(2, debt.inFlight());
+                assertThrows(ReplayDebt.Backlog.class, () -> debt.admit(1, true, 691));
+                var unknown = assertThrows(RatisPointNode.UnavailableException.class, () -> debt.admit(2, true, 1));
+                assertTrue(unknown.getMessage().contains("nothing was proposed"));
+                assertEquals(2, debt.inFlight());
+            } finally {
+                release.countDown();
+            }
+            stuck.get();
+        }
+        assertEquals(100 + 200 + 1, debt.estimate(), "the sample may have missed what was admitted meanwhile");
+        debt.admit(2, true, 1);
+        assertEquals(101, debt.estimate(), "the new term has a sample of its own");
+    }
+
     @Test
     void theStartupCheckRefusesABoundThatTheReserveCannotReplay() {
         long mib = 1L << 20;

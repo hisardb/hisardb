@@ -5,6 +5,7 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -23,6 +24,10 @@ import java.util.regex.Pattern;
  * A rejection has no effect. A new sample replaces the estimate at each new term, when the published base moves, and
  * at least once a second. Entries admitted but not yet written are then missing from the sample; Ratis's pending limit
  * bounds them, which is why it is part of the bound.
+ *
+ * <p>One thread at a time samples, without the lock: a directory that does not answer must not hold up the other
+ * requests (M1-39). They go on with the last estimate, or are refused if the term has none yet. What is admitted during
+ * the sampling is added to its result, because the sample may have missed it.
  */
 final class ReplayDebt {
     /**
@@ -34,6 +39,8 @@ final class ReplayDebt {
     /** The startup check's factor: M1-11a measured a restart at 1.2 to 2.2 times the replayed log. */
     static final double RESTART_FACTOR = 2.5;
     private static final long SAMPLE_INTERVAL_NANOS = 1_000_000_000L;
+    /** How long a request waits for the first sample of a term that another thread takes. It usually takes under 1 ms. */
+    private static final long FIRST_SAMPLE_WAIT_NANOS = 100_000_000L;
     private static final Pattern CLOSED = Pattern.compile("log_(\\d+)-(\\d+)");
     private static final Pattern OPEN = Pattern.compile("log_inprogress_(\\d+)");
 
@@ -70,6 +77,9 @@ final class ReplayDebt {
     private long sampleBase = Long.MIN_VALUE;
     private long sampledAt;
     private boolean sampled;
+    /** Whether a thread samples now, and the bytes admitted since it began. */
+    private boolean sampling;
+    private long admittedMeanwhile;
     private long estimate;
     private volatile long lastEstimate;
     /** On while the leader hands over: nothing is admitted. */
@@ -105,11 +115,40 @@ final class ReplayDebt {
      * {@code put} is held at {@code D_max}, everything else at {@code D_max + G}. The check and the reservation are one
      * step, so concurrent admissions never pass the limit together.
      */
-    synchronized void admit(long term, boolean put, long commandBytes) throws IOException {
+    void admit(long term, boolean put, long commandBytes) throws IOException {
+        long giveUp = System.nanoTime() + FIRST_SAMPLE_WAIT_NANOS;
+        do {
+            requireNotHeld();
+            sampleIfStale(term);
+        } while (!reserve(term, put, commandBytes, giveUp));
+    }
+
+    private synchronized void requireNotHeld() throws Backlog {
         if (held) {
             throw new Backlog("The leader hands over because its replay debt is at its bound; nothing was proposed");
         }
-        refreshLocked(term, false);
+    }
+
+    /** Returns false if the term has no sample and no thread takes one, so that the caller must. */
+    private synchronized boolean reserve(long term, boolean put, long commandBytes, long giveUp) throws IOException {
+        while (!sampled || term != sampleTerm) {
+            long left = giveUp - System.nanoTime();
+            if (left <= 0) {
+                throw new RatisPointNode.UnavailableException(
+                        "The replay debt of this term is not known yet; nothing was proposed");
+            }
+            if (!sampling) {
+                return false;
+            }
+            try {
+                TimeUnit.NANOSECONDS.timedWait(this, left);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new RatisPointNode.UnavailableException("Interrupted; nothing was proposed");
+            }
+        }
+        // Again, in the same step as the reservation: a handover waits for what is in flight.
+        requireNotHeld();
         long size = Math.addExact(commandBytes, limits.entryOverheadBytes());
         long limit = put ? limits.maxBytes() : limits.maxBytes() + limits.readAllowanceBytes();
         if (estimate + size > limit) {
@@ -122,7 +161,11 @@ final class ReplayDebt {
         }
         estimate += size;
         lastEstimate = estimate;
+        if (sampling) {
+            admittedMeanwhile += size;
+        }
         inFlight++;
+        return true;
     }
 
     /** The submission of an admitted proposal ended, whatever its outcome. Called once for each admission. */
@@ -155,19 +198,40 @@ final class ReplayDebt {
     }
 
     /** Samples again if the sample is stale. Any role; the node's report thread calls it about once a second. */
-    synchronized long refresh(long term) throws IOException {
-        refreshLocked(term, false);
-        return estimate;
+    long refresh(long term) throws IOException {
+        sampleIfStale(term);
+        return lastEstimate;
     }
 
-    private void refreshLocked(long term, boolean force) throws IOException {
+    /** Samples if the sample is stale and no other thread does. The lock is free while the directory is read. */
+    private void sampleIfStale(long term) throws IOException {
         long base = baseIndex.getAsLong();
         long now = nanoTime.getAsLong();
-        if (!force && sampled && term == sampleTerm && base == sampleBase && now - sampledAt < SAMPLE_INTERVAL_NANOS) {
+        synchronized (this) {
+            if (sampling || sampled && term == sampleTerm && base == sampleBase
+                    && now - sampledAt < SAMPLE_INTERVAL_NANOS) {
+                return;
+            }
+            sampling = true;
+            admittedMeanwhile = 0;
+        }
+        long total = -1;
+        try {
+            // A new term samples before it admits anything, so that entries appended as a follower are counted.
+            total = sample(logDirectory.get(), base);
+        } finally {
+            sampledNow(term, base, now, total);
+        }
+    }
+
+    /** Ends a sampling; {@code total} is negative if it failed. */
+    private synchronized void sampledNow(long term, long base, long now, long total) {
+        sampling = false;
+        notifyAll();
+        if (total < 0) {
             return;
         }
-        // A new term samples before it admits anything, so that entries appended as a follower are counted.
-        estimate = sample(logDirectory.get(), base);
+        estimate = total + admittedMeanwhile;
         lastEstimate = estimate;
         if (term != sampleTerm || base != sampleBase) {
             blocked = false;

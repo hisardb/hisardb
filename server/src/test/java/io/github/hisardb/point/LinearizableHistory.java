@@ -16,7 +16,7 @@ import java.util.Set;
 /**
  * Checks a history of Get, Put and Delete for linearizability (M2-03). Linearizability is compositional, so each key is
  * checked on its own, as a register that starts absent. The search is the one of Wing and Gong with Lowe's memory of
- * visited configurations (G. Lowe, "Testing for linearizability", 2017), as Porcupine and Knossos use it.
+ * visited configurations (G. Lowe, "Testing for Linearizability").
  *
  * <p>A mutation without a known outcome may take effect at any time after its start, or never. A Get without an answer
  * says nothing. Every Put of a key must have a value of its own: a Get then names the Put that it saw, so that a write

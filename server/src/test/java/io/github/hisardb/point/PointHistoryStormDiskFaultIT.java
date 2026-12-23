@@ -76,8 +76,9 @@ class PointHistoryStormDiskFaultIT extends PointHistoryStormIT {
             }
             var found = assertThrows(AssertionError.class, () -> whatClientsSeeHasOneOrder(1));
             System.out.println("HISTORY without log syncs: " + found.getMessage());
+            // What is missing decides which check of the log refuses the restart: entries, or a segment's header.
             assertTrue(found.getMessage().contains("did not start")
-                    && found.getMessage().contains("missing from the contiguous retained log"), found::getMessage);
+                    && found.getMessage().contains(StorageErrors.CheckFailed.class.getName()), found::getMessage);
         } finally {
             System.clearProperty(PointVoterProcess.PRELOAD_PROPERTY);
         }

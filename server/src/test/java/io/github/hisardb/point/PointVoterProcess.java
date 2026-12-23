@@ -975,17 +975,13 @@ final class PointVoterProcess implements AutoCloseable {
                 boolean holdLock = Files.exists(control.resolve("hang-" + Hang.ADMISSION));
                 if (holdLock && !lockHeld) {
                     Thread.ofPlatform().daemon().name("test-lock-holder").start(() -> {
-                        try {
-                            node.machine().replyWhileReady(() -> {
-                                try {
-                                    publish(control, "lock-held", "");
-                                } catch (IOException failure) {
-                                    throw new UncheckedIOException(failure);
-                                }
-                                hangWhileAsked(control, Hang.ADMISSION);
-                            });
-                        } catch (IOException notReady) {
-                            throw new UncheckedIOException(notReady);
+                        synchronized (node.machine()) {
+                            try {
+                                publish(control, "lock-held", "");
+                            } catch (IOException failure) {
+                                throw new UncheckedIOException(failure);
+                            }
+                            hangWhileAsked(control, Hang.ADMISSION);
                         }
                     });
                 }

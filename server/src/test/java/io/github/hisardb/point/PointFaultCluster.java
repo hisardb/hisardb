@@ -220,12 +220,29 @@ final class PointFaultCluster implements AutoCloseable {
         return ByteString.copyFrom(bytes);
     }
 
+    /**
+     * A free port below the ones that Linux (from 32768) and macOS (from 49152) give to outgoing connections. One of
+     * those can be taken by a connection while its voter is down, and then the voter cannot start again.
+     */
+    private static ServerSocket freePort() throws IOException {
+        var random = new SecureRandom();
+        for (int attempt = 0;; attempt++) {
+            try {
+                return new ServerSocket(10_000 + random.nextInt(22_000), 0, InetAddress.getByName("127.0.0.1"));
+            } catch (java.net.BindException taken) {
+                if (attempt == 100) {
+                    throw taken;
+                }
+            }
+        }
+    }
+
     static List<RaftPeer> newPeers() throws IOException {
         var sockets = new ArrayList<ServerSocket>();
         try {
             var peers = new ArrayList<RaftPeer>();
             for (int slot = 0; slot < VOTERS; slot++) {
-                var socket = new ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"));
+                var socket = freePort();
                 sockets.add(socket);
                 peers.add(RaftPeer.newBuilder().setId("point-" + slot)
                         .setAddress("127.0.0.1:" + socket.getLocalPort()).build());

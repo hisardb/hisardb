@@ -47,7 +47,18 @@ class PointStalledApplyIT {
 
     private final AtomicInteger mutations = new AtomicInteger(1_000);
 
-    enum Stall { APPLY, LOG }
+    /** Together more than the queue of the Raft log holds (32 MiB). */
+    private static final int LARGE = 60;
+    private static final ByteString LARGE_VALUE = ByteString.copyFrom(new byte[1_000_000]);
+
+    enum Stall {
+        APPLY,
+        /** The lock that every apply takes, as a checkpoint capture that hangs holds it. */
+        LOCK,
+        LOG,
+        /** With so many bytes waiting that the queue of the log would fill. */
+        LOG_LARGE
+    }
 
     @ParameterizedTest
     @EnumSource(Stall.class)
@@ -84,7 +95,16 @@ class PointStalledApplyIT {
                     awaitQuietly(release);
                 }
             };
-            if (stall == Stall.APPLY) {
+            if (stall == Stall.LOCK) {
+                Thread.ofPlatform().daemon().name(cluster.id(leader) + "@lock").start(() -> {
+                    synchronized (cluster.node(leader, STALLED).machine()) {
+                        while (!armed.get()) {
+                            Thread.onSpinWait();
+                        }
+                        hold.run();
+                    }
+                });
+            } else if (stall == Stall.APPLY) {
                 cluster.onApply(STALLED, (term, index, command) -> {
                     if (command instanceof PointCommand.Put) {
                         hold.run();
@@ -98,6 +118,24 @@ class PointStalledApplyIT {
             assertTrue(entered.await(20, TimeUnit.SECONDS), "the leader's " + stall + " is held");
             var during = clients.submit(() -> load(cluster, channels, clients, HOLD_MILLIS - 1_000));
             var answers = new ArrayList<Future<long[]>>();
+            var refused = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+            for (int i = 0; i < (stall == Stall.LOG_LARGE ? LARGE : 0); i++) {
+                String key = "large-" + i;
+                answers.add(clients.submit(() -> {
+                    long start = System.nanoTime();
+                    Status.Code code = Status.Code.OK;
+                    try {
+                        stalled.withDeadlineAfter(30, TimeUnit.SECONDS)
+                                .put(put(cluster, key).toBuilder().setValue(LARGE_VALUE).build());
+                    } catch (StatusRuntimeException failed) {
+                        code = failed.getStatus().getCode();
+                        if (code == Status.Code.UNAVAILABLE) {
+                            refused.add(key);
+                        }
+                    }
+                    return new long[] {TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start), code.value()};
+                }));
+            }
             for (int i = 0; i < WAITING; i++) {
                 int id = i;
                 answers.add(clients.submit(() -> {
@@ -121,7 +159,7 @@ class PointStalledApplyIT {
                 }));
             }
             TimeUnit.MILLISECONDS.sleep(TIMEOUT_MILLIS / 2);
-            long blocked = threadsIn(PointRpcService.class);
+            long blocked = threadsThatStayIn(PointRpcService.class);
             long longest = 0;
             var codes = new java.util.TreeMap<Status.Code, Integer>();
             for (var answer : answers) {
@@ -137,13 +175,16 @@ class PointStalledApplyIT {
 
             assertTrue(stillHeld, "the apply was held all the time");
             assertEquals(0, blocked, "no request keeps a server thread");
-            if (stall == Stall.APPLY) {
-                // A few scans can meet the limit of pages at once.
-                assertEquals(java.util.Set.of(), codes.keySet().stream().filter(code ->
-                        code != Status.Code.DEADLINE_EXCEEDED && code != Status.Code.RESOURCE_EXHAUSTED).collect(
-                                java.util.stream.Collectors.toSet()), "no request tells more than is known: " + codes);
+            // A few scans can meet the limit of pages at once, and large values the limit of what may wait.
+            var expected = java.util.EnumSet.of(Status.Code.DEADLINE_EXCEEDED, Status.Code.RESOURCE_EXHAUSTED);
+            if (stall == Stall.LOG_LARGE) {
+                expected.add(Status.Code.UNAVAILABLE);
+                assertTrue(refused.size() >= LARGE / 4 && refused.size() < LARGE,
+                        "some large values wait and some are refused at once: " + refused.size());
+            } else {
                 assertTrue(codes.get(Status.Code.DEADLINE_EXCEEDED) >= WAITING * 9 / 10, codes::toString);
             }
+            assertTrue(expected.containsAll(codes.keySet()), "no request tells more than is known: " + codes);
             assertTrue(longest < TIMEOUT_MILLIS + 1_500, "the last request ended after " + longest + " ms");
             // A failure of another group throws in load().
             assertTrue(others.length > before.length / 2, "the other groups went on: " + others.length + " requests in "
@@ -156,6 +197,11 @@ class PointStalledApplyIT {
                 var read = cluster.node(cluster.awaitLeader(STALLED, -1), STALLED)
                         .submit(new PointCommand.Get(ByteString.copyFromUtf8("waiting-" + i))).get(20, TimeUnit.SECONDS);
                 assertEquals(new PointResult.Found(ByteString.copyFromUtf8("waiting-" + i)), read);
+            }
+            for (String key : refused) {
+                var read = cluster.node(cluster.awaitLeader(STALLED, -1), STALLED)
+                        .submit(new PointCommand.Get(ByteString.copyFromUtf8(key))).get(20, TimeUnit.SECONDS);
+                assertTrue(read instanceof PointResult.Missing, "a refused write was not proposed: " + key);
             }
             assertEquals(List.of(), cluster.processStops);
         } finally {
@@ -205,9 +251,24 @@ class PointStalledApplyIT {
                 + percentile(sorted, 100) + "ms";
     }
 
-    private static long threadsIn(Class<?> type) {
-        return Thread.getAllStackTraces().values().stream().filter(stack -> Arrays.stream(stack)
-                .anyMatch(frame -> frame.getClassName().equals(type.getName()))).count();
+    /** Threads inside {@code type} in each of several looks: requests of the other groups pass through it briefly. */
+    private static long threadsThatStayIn(Class<?> type) throws InterruptedException {
+        var staying = threadsIn(type);
+        for (int look = 0; look < 5; look++) {
+            TimeUnit.MILLISECONDS.sleep(40);
+            staying.retainAll(threadsIn(type));
+        }
+        return staying.size();
+    }
+
+    private static java.util.Set<Thread> threadsIn(Class<?> type) {
+        var inside = new java.util.HashSet<Thread>();
+        Thread.getAllStackTraces().forEach((thread, stack) -> {
+            if (Arrays.stream(stack).anyMatch(frame -> frame.getClassName().equals(type.getName()))) {
+                inside.add(thread);
+            }
+        });
+        return inside;
     }
 
     private PutRequest put(HostCluster cluster, String key) {

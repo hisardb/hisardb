@@ -61,6 +61,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 class PointHistoryStormIT {
     private static final String SEEDS = "hisardb.histories.seeds";
     private static final int SECONDS = Integer.getInteger("hisardb.histories.seconds", 60);
+    /** From here on a run must also have met what a short one may miss. */
+    private static final int LONG_SECONDS = 600;
     private static final int CLIENTS = 6;
     private static final int KEYS = 4;
     /** Clients move to new keys after this time, which bounds the history of each key. */
@@ -228,6 +230,8 @@ class PointHistoryStormIT {
             assertTrue(!met.containsValue(0), "every kind of fault took effect: " + met);
             assertTrue(unknown > 0 && resent.sum() > 0 && lastTerm > firstTerm, "outcomes were unknown, mutations were"
                     + " sent again and the leader changed");
+            assertTrue(SECONDS < LONG_SECONDS || cluster.installs() > 0 && expired.sum() > 0,
+                    "a long run also installs a checkpoint and sends a mutation after its outcome expired");
         }
 
         private void faults() throws Exception {

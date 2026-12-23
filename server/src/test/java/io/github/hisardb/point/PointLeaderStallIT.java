@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -69,12 +70,16 @@ class PointLeaderStallIT {
         }
     }
 
-    private static String phrase(PointVoterProcess.Hang hang) {
+    private static final String APPLY_WAITS = "committed entries wait";
+    private static final String LOCK_TAKEN = "stayed taken";
+
+    private static List<String> phrases(PointVoterProcess.Hang hang) {
         return switch (hang) {
-            case APPLY -> "committed entries wait";
-            case LOG -> "appended entries wait";
-            // No entry waits: the requests cannot even be proposed. A capture holds the same lock.
-            case CAPTURE, ADMISSION -> "no request could be admitted";
+            case APPLY -> List.of(APPLY_WAITS);
+            case LOG -> List.of("appended entries wait");
+            // Requests do not take the apply's lock (M1-39), so the write commits and waits. The clock of the lock may
+            // have started a little earlier.
+            case CAPTURE, ADMISSION -> List.of(APPLY_WAITS, LOCK_TAKEN);
         };
     }
 
@@ -84,7 +89,25 @@ class PointLeaderStallIT {
         assertEquals(FailStop.EXIT_STATUS, exit.status(), exit.console());
         var stops = exit.console().lines().filter(line -> line.startsWith("HisarDB fail stop:")).toList();
         assertEquals(1, stops.size(), exit.console());
-        assertTrue(stops.getFirst().contains(phrase(hang)), stops.getFirst());
+        assertTrue(phrases(hang).stream().anyMatch(stops.getFirst()::contains), stops.getFirst());
+    }
+
+    /** Nothing is committed and waits here, so only the clock of the lock can see it. */
+    @Test
+    void anIdleLeaderWhoseLockStaysTakenStops() throws Exception {
+        try (var cluster = start()) {
+            int old = cluster.lastLeader();
+            awaitRest(cluster.voter(old));
+            hang(cluster.voter(old), PointVoterProcess.Hang.ADMISSION);
+            var exit = cluster.voter(old).awaitExit(Duration.ofSeconds(30));
+            assertEquals(FailStop.EXIT_STATUS, exit.status(), exit.console());
+            assertTrue(exit.console().lines().anyMatch(line -> line.startsWith("HisarDB fail stop:")
+                    && line.contains(LOCK_TAKEN)), exit.console());
+            write(cluster, "without", 5);
+            cluster.recover(old);
+            cluster.awaitCaughtUp(LIMIT);
+            cluster.stopAndCompare();
+        }
     }
 
     @ParameterizedTest

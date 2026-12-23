@@ -99,7 +99,7 @@ The first version of this ADR counted only EIO, recognized by the C library's te
 | Clock | Work | Progress |
 | --- | --- | --- |
 | Apply | An entry is committed and not applied | The applied index moves |
-| Admission | A lock that every request takes before it is proposed stays taken, for example by a checkpoint capture: one attempt to pass it is still waiting. Then nothing is committed, and the apply clock alone would see nothing | The lock is passed, or the applied index moves |
+| Admission | The lock of an admission or of an apply stays taken, for example by a checkpoint capture: one attempt to pass it is still waiting. Since M1-39 requests do not take the lock of the apply, so with requests their committed entries wait and the apply clock runs as well; this clock also sees it on an idle leader | The lock is passed, or the applied index moves |
 | Log | An entry is appended to the Raft log and not flushed | The flushed index moves |
 
 The log has a clock because Ratis never commits past the leader's own flushed index (`RaftLogBase.updateCommitIndex`). A log write that hangs on the leader therefore holds the group even while both followers have the entry.
