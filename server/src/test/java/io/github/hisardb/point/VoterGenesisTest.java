@@ -142,7 +142,8 @@ class VoterGenesisTest {
         assertEquals(2, probeOtherProcess(voter.resolve("voter.lock")));
     }
 
-    private static int probeOtherProcess(Path lock) throws Exception {
+    /** 2 if another process cannot take the lock, 0 if it can. */
+    static int probeOtherProcess(Path lock) throws Exception {
         var java = Path.of(System.getProperty("java.home"), "bin", "java");
         var process = new ProcessBuilder(java.toString(), "-cp", System.getProperty("java.class.path"),
                 LockProbe.class.getName(), lock.toString()).redirectErrorStream(true).start();

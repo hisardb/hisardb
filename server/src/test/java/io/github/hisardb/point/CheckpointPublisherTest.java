@@ -999,4 +999,20 @@ class CheckpointPublisherTest {
     private static ByteString hex(String encoded) {
         return ByteString.copyFrom(HexFormat.of().parseHex(encoded));
     }
+
+    /** As in VoterGenesisTest: the lock of a publisher that could not be closed ends only with the process. */
+    @Test
+    void aPublisherThatWasNeverClosedKeepsItsLock() throws Exception {
+        Path root = temp.resolve("root");
+        var collected = new java.lang.ref.WeakReference<>(new Object());
+        CheckpointPublisher.create(root, IDENTITY, LIMIT);
+        while (collected.get() != null) {
+            System.gc();
+        }
+        for (int i = 0; i < 5; i++) {
+            System.gc();
+            Thread.sleep(50);
+        }
+        assertEquals(2, VoterGenesisTest.probeOtherProcess(root.resolve(CheckpointPublisher.LOCK_FILE)));
+    }
 }

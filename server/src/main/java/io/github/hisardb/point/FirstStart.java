@@ -95,7 +95,8 @@ final class FirstStart {
         var configuration = LogEntryProto.newBuilder().setConfigurationEntry(RaftConfigurationProto.newBuilder()
                 .addAllPeers(group.getPeers().stream().map(RaftPeer::getRaftPeerProto).toList()));
         write(current, "raft-meta.conf", configuration.build().toByteArray());
-        // Last: with this file the Raft directory is complete.
+        StoreGenerations.syncDirectory(current);
+        // Last, also after a power loss: with this file the Raft directory is complete.
         write(current, "raft-meta", "term=0\nvotedFor=\n".getBytes(StandardCharsets.ISO_8859_1));
         for (Path directory : new Path[] {current, groupDirectory, raft, voterRoot}) {
             StoreGenerations.syncDirectory(directory);
