@@ -253,6 +253,16 @@ final class DiskFaultDevice implements AutoCloseable {
         return restore;
     }
 
+    /**
+     * Lets the kernel write dirty pages back at once while {@link #holdWriteback()} still keeps the journal from
+     * committing on its own, and waits two seconds for it.
+     */
+    void writePagesBack() throws IOException, InterruptedException {
+        sudo("sysctl", "-q", "-w", "vm.dirty_expire_centisecs=1");
+        sudo("sysctl", "-q", "-w", "vm.dirty_writeback_centisecs=10");
+        java.util.concurrent.TimeUnit.SECONDS.sleep(2);
+    }
+
     /** What a power-loss cut dropped. */
     record Cut(long droppedSectors, long millis) {}
 

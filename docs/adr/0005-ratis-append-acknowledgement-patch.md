@@ -136,12 +136,16 @@ The patched `TruncateLog` works in steps that each leave a log which a restart a
 
 1. It deletes the later segments from the last one down and syncs the directory after each deletion. M1-22 synced once at the end.
 2. It renames the closed segment to `log_inprogress_<start>` and syncs the directory. An open segment may end anywhere.
-3. It shortens the file and syncs it.
+3. It copies the entries it keeps to `log_inprogress_<start>.copy`, syncs the copy, renames it over the segment and syncs the directory. A restart removes a copy that was left over (M1-31).
 4. It gives the file its final name and syncs the directory.
 
-A voter that stopped before step 3 still holds the replaced entries, as if the truncation had not begun; the leader replaces them again. The cost is one rename and one directory sync for each truncation of a closed segment, and one directory sync for each deleted segment. Truncations happen only after a leader change.
+Step 3 applies to an open segment too. The first version shortened the file in place. The independent review found that a power loss during the sync of the shorter file can then still leave a segment that no restart accepts: the file system zeroes the rest of the last block and may write that block before the new length, so zeros stand in front of old entries. MECHANISM_EVIDENCE
 
-Evidence: `PointLogTruncationCrashIT` stops a voter in a cluster of processes between the steps. Without the patch it refused the restart (`Closed Raft segment does not match its declared range or length`); with it, it starts and ends in the state of the others. `RaftLogTruncationTest` opens the log again after every step. `PointLogTruncationCrashDiskFaultIT` and `RaftLogTruncationDiskFaultIT` do the same with a power loss, the latter also on XFS and on ext4 without a journal.
+A voter that stopped before the copy took the segment's place still holds the replaced entries, as if the truncation had not begun; the leader replaces them again. Truncations happen only after a leader change. One costs a copy of at most one segment (32 MiB by default, with room for it on the volume), two renames and three directory syncs, and one directory sync for each deleted segment. If the volume has no room for the copy, the voter fails stop with its old log.
+
+**Left as in upstream:** the log names the shorter segment by its final name from the moment it accepts the new entries. A read of an entry that is no longer cached fails until step 4 has ended, and the voter then stops and restarts. That needs a follower whose applies lag by more than the cached segments. The copy makes this window longer. By source, not seen.
+
+Evidence: `PointLogTruncationCrashIT` stops a voter in a cluster of processes between the steps. Without the patch it refused the restart (`Closed Raft segment does not match its declared range or length`); with it, it starts and ends in the state of the others. `RaftLogTruncationTest` stops the log worker at each step and opens the log again. `PointLogTruncationCrashDiskFaultIT` and `RaftLogTruncationDiskFaultIT` do the same with a power loss, the latter also on XFS and on ext4 without a journal.
 
 ## Alternatives considered
 

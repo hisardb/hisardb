@@ -57,7 +57,7 @@
 | Nothing after a truncation is durable | The log the voter durably held before, and it acknowledged nothing after the truncation: safe. |
 | The truncation is durable, the next append is not | A shorter log; the lost entries were never acknowledged: safe. |
 | The next append is durable, but the truncation, a rename or a deletion is not | Overlapping segments or two open segments. `RatisLogRecovery.verify` refuses with "gap, overlap or repeated open segment", and so would Ratis (`validateAdding`). Availability only. |
-| A segment truncated but not renamed, or renamed with its old length back | "Closed Raft segment does not match its declared range or length": refused. Availability only. |
+| A segment truncated but not renamed, or renamed with its old length back | "Closed Raft segment does not match its declared range or length": refused. Availability only. A plain kill reaches the first of the two. Neither can occur since M1-43 ([ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md)). |
 | A purge's deletion is lost | Segments below the base come back as a contiguous prefix. |
 | `raft-meta.conf` from before its last write | The configuration is fixed in HisarDB, so the old file holds the same voters. The restart compares it with the log. |
 

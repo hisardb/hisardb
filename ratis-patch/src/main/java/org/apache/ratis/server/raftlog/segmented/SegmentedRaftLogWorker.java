@@ -20,7 +20,8 @@
  * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java at tag
  * ratis-3.2.1): StartLogSegment, FinalizeLogSegment and TruncateLog sync the files they truncate and the directory
  * after they create, rename or delete a segment file, and a failed StartLogSegment or TruncateLog reports the log
- * failure instead of being ignored. TruncateLog renames a closed segment to an open one before it shortens it (M1-43).
+ * failure instead of being ignored. TruncateLog renames a closed segment to an open one first, and copies the entries it
+ * keeps instead of shortening the file (M1-43).
  * The worker logs its slow steps and the time of each segment roll (M1-24).
  * After an install it runs the queued tasks instead of clearing them, and goes on after the log's end (M1-30).
  * Upstream report: RATIS-2890. The complete change is
@@ -768,6 +769,30 @@ class SegmentedRaftLogWorker {
     logIfSlow(step, path, started);
   }
 
+  // HisarDB patch (M1-43): a synced copy of the first bytes of a segment. A restart removes a copy that was left over.
+  private void copyStart(File source, File target, long length) throws IOException {
+    final long started = System.nanoTime();
+    try (java.nio.channels.FileChannel in =
+        java.nio.channels.FileChannel.open(source.toPath(), java.nio.file.StandardOpenOption.READ);
+        java.nio.channels.FileChannel out = java.nio.channels.FileChannel.open(target.toPath(),
+            java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)) {
+      final ByteBuffer buffer = ByteBuffer.allocate((int) Math.min(length, 1 << 20));
+      for (long copied = 0; copied < length; ) {
+        buffer.clear().limit((int) Math.min(buffer.capacity(), length - copied));
+        if (in.read(buffer, copied) < 0) {
+          throw new java.io.EOFException(source + " ends before the entries to keep");
+        }
+        buffer.flip();
+        copied += buffer.remaining();
+        while (buffer.hasRemaining()) {
+          out.write(buffer);
+        }
+      }
+      out.force(true);
+    }
+    logIfSlow("copy of the kept entries", source, started);
+  }
+
   // HisarDB patch (M1-24)
   private void logIfSlow(String step, Object target, long startNanos) {
     final long nanos = System.nanoTime() - startNanos;
@@ -865,6 +890,8 @@ class SegmentedRaftLogWorker {
             "File %s to be truncated does not exist", fileToTruncate);
         // HisarDB patch (M1-43): the name of a closed segment says where it ends, so a process that stopped between the
         // truncation and the rename below left a segment that no restart accepts. An open segment may end anywhere.
+        // It is not shortened in place either: the file system zeroes the rest of the last block and may write that
+        // block before the new length, so a power loss could leave zeros in front of old entries.
         if (!segments.getToTruncate().isOpen()) {
           final File open = LogSegmentStartEnd.valueOf(segments.getToTruncate().getStartIndex()).getFile(storage);
           Preconditions.assertTrue(!open.exists(), "Open segment file %s already exists", open);
@@ -872,9 +899,12 @@ class SegmentedRaftLogWorker {
           force(open.getAbsoluteFile().getParentFile(), "directory sync before the truncation");
           fileToTruncate = open;
         }
-        FileUtils.truncateFile(fileToTruncate, segments.getToTruncate().getTargetLength());
         // HisarDB patch (M1-22): the truncation must be durable before any entry appended after it is acknowledged.
-        force(fileToTruncate, "sync after the truncation");
+        final File kept = new File(fileToTruncate.getPath() + ".copy");
+        copyStart(fileToTruncate, kept, segments.getToTruncate().getTargetLength());
+        java.nio.file.Files.move(kept.toPath(), fileToTruncate.toPath(),
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        force(fileToTruncate.getAbsoluteFile().getParentFile(), "directory sync after the copy");
 
         // rename the file
         final File dstFile = segments.getToTruncate().getNewFile(storage);

@@ -12,7 +12,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
-import org.apache.ratis.proto.RaftProtos.MetadataProto;
+import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftGroupMemberId;
 import org.apache.ratis.protocol.RaftPeerId;
@@ -20,8 +20,8 @@ import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLog;
 import org.apache.ratis.server.storage.RaftStorage;
 import org.apache.ratis.statemachine.impl.BaseStateMachine;
+import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.apache.ratis.util.SizeInBytes;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -34,10 +34,17 @@ import org.junit.jupiter.params.provider.EnumSource;
 @Timeout(60)
 class RaftLogTruncationTest {
     private static final long LAST = 14;
+    /** An entry that is larger than a block of the file system. */
+    private static final ByteString LARGE = ByteString.copyFrom(new byte[10_000]);
 
-    /** Where the truncation of the log at {@code index} stops, and the files that this leaves. */
+    /**
+     * Where the truncation of the log at {@code index} stops, and the segments that this leaves. The worker stops at a
+     * file that it is about to create, or at one that it is about to delete and does not find.
+     */
     enum Stop {
+        AFTER_THE_FIRST_DELETION(3, "-log_5-9", List.of("log_0-4", "log_5-9")),
         BEFORE_THE_SEGMENT_OPENS(7, "log_inprogress_5", List.of("log_0-4", "log_5-9")),
+        BEFORE_THE_COPY(7, "log_inprogress_5.copy", List.of("log_0-4", "log_inprogress_5")),
         AFTER_THE_SEGMENT_IS_SHORTER(7, "log_5-6", List.of("log_0-4", "log_inprogress_5")),
         AFTER_THE_FIRST_SEGMENT_IS_SHORTER(3, "log_0-2", List.of("log_inprogress_0")),
         AFTER_THE_OPEN_SEGMENT_IS_SHORTER(12, "log_10-11", List.of("log_0-4", "log_5-9", "log_inprogress_10")),
@@ -53,6 +60,30 @@ class RaftLogTruncationTest {
             this.obstacle = obstacle;
             this.left = left;
         }
+
+        void place(Path current) throws Exception {
+            if (obstacle != null && obstacle.startsWith("-")) {
+                Files.move(current.resolve(obstacle.substring(1)), current.resolve("moved-away"));
+            } else if (obstacle != null) {
+                Files.createFile(current.resolve(obstacle));
+            }
+        }
+
+        /** After a power loss the directory may have forgotten the obstacle already. */
+        void remove(Path current) throws Exception {
+            if (obstacle != null && obstacle.startsWith("-")) {
+                if (Files.exists(current.resolve("moved-away"))) {
+                    Files.move(current.resolve("moved-away"), current.resolve(obstacle.substring(1)));
+                }
+            } else if (obstacle != null) {
+                Files.deleteIfExists(current.resolve(obstacle));
+            }
+        }
+
+        /** Whether the segment that holds the index still has the entries from there on. */
+        boolean whole() {
+            return this == AFTER_THE_FIRST_DELETION || this == BEFORE_THE_SEGMENT_OPENS || this == BEFORE_THE_COPY;
+        }
     }
 
     @TempDir
@@ -64,22 +95,9 @@ class RaftLogTruncationTest {
         Path raft = directory.resolve("raft");
         write(raft);
         truncate(raft, stop);
-        if (stop.obstacle != null) {
-            Files.delete(raft.resolve("current").resolve(stop.obstacle));
-        }
+        stop.remove(raft.resolve("current"));
         assertEquals(stop.left, segments(raft));
         requireUsable(raft, stop);
-    }
-
-    /** The one state that no obstacle can produce: the segment has its new name and still all its entries. */
-    @Test
-    void theLogOpensAgainWithARenamedSegmentThatIsStillWhole() throws Exception {
-        Path raft = directory.resolve("raft");
-        write(raft);
-        Path current = raft.resolve("current");
-        Files.delete(current.resolve("log_inprogress_10"));
-        Files.move(current.resolve("log_5-9"), current.resolve("log_inprogress_5"));
-        requireUsable(raft, Stop.BEFORE_THE_SEGMENT_OPENS);
     }
 
     static void write(Path raft) throws Exception {
@@ -101,9 +119,7 @@ class RaftLogTruncationTest {
             }
         };
         try (var storage = storage(raft, RaftStorage.StartupOption.RECOVER); var log = log(storage, machine)) {
-            if (stop.obstacle != null) {
-                Files.createFile(raft.resolve("current").resolve(stop.obstacle));
-            }
+            stop.place(raft.resolve("current"));
             var writes = log.append(List.of(entry(stop.index, 9)));
             if (stop.obstacle == null) {
                 writes.getLast().get(10, TimeUnit.SECONDS);
@@ -115,7 +131,8 @@ class RaftLogTruncationTest {
 
     static List<String> segments(Path raft) throws Exception {
         try (var files = Files.list(raft.resolve("current"))) {
-            return files.map(file -> file.getFileName().toString()).filter(name -> name.startsWith("log_")).sorted()
+            return files.map(file -> file.getFileName().toString()).filter(name -> name.startsWith("log_")
+                    && !name.endsWith(RatisLogRecovery.COPY_SUFFIX)).sorted()
                     .toList();
         }
     }
@@ -125,6 +142,9 @@ class RaftLogTruncationTest {
         try (var storage = storage(raft, RaftStorage.StartupOption.RECOVER);
                 var log = log(storage, new BaseStateMachine())) {
             requirePrefix(log, stop.index);
+            if (stop.obstacle != null) {
+                assertEquals(stop.whole(), log.getLastEntryTermIndex().getIndex() >= stop.index);
+            }
             // Nothing is left to write if the truncation ended.
             for (var write : log.append(List.of(entry(stop.index, 9)))) {
                 write.get(10, TimeUnit.SECONDS);
@@ -152,7 +172,7 @@ class RaftLogTruncationTest {
 
     private static LogEntryProto entry(long index, long term) {
         return LogEntryProto.newBuilder().setTerm(term).setIndex(index)
-                .setMetadataEntry(MetadataProto.newBuilder().setCommitIndex(index)).build();
+                .setStateMachineLogEntry(StateMachineLogEntryProto.newBuilder().setLogData(LARGE)).build();
     }
 
     private static RaftStorage storage(Path raft, RaftStorage.StartupOption option) throws Exception {

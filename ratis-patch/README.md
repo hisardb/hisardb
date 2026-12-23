@@ -14,7 +14,7 @@ Upstream replies with the index of the request's last entry, even when it skippe
 
 The patched `SegmentedRaftLogWorker` also logs each segment roll with the time of each step, and it and `RaftStorageMetadataFileImpl` warn about a log flush, file or directory force, segment creation, wait to queue a log task, or term and vote write that takes 50 ms or more (M1-24, [research note](../docs/research/2026-12-21-space-test-failures.md)). These logs change no behavior.
 
-The patched `TruncateLog` also renames a closed segment to `log_inprogress_<start>` before it shortens it, and syncs the directory after each segment it deletes (M1-43). Upstream shortens the file under its old name, and a process that ends before the rename leaves a segment that no restart accepts.
+The patched `TruncateLog` also renames a closed segment to `log_inprogress_<start>` before it cuts entries off it, replaces it by a synced copy of the entries it keeps, and syncs the directory after each step and each segment it deletes (M1-43). Upstream shortens the file in place and under its old name. A process that ends before the rename, or a power loss during the sync, then leaves a segment that no restart accepts.
 
 After an install, the patched `SegmentedRaftLogWorker` runs the queued log tasks before it moves to the installed position; upstream clears them, and the follower then waits for their futures for good. If the log ends above the installed position, the worker goes on after the log's end. If an entry written before the install is not flushed, the install fails and the server closes (M1-30).
 

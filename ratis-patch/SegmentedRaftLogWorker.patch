@@ -1,6 +1,6 @@
 --- a/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java
 +++ b/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java
-@@ -15,6 +15,17 @@
+@@ -15,6 +15,18 @@
   * See the License for the specific language governing permissions and
   * limitations under the License.
   */
@@ -9,7 +9,8 @@
 + * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java at tag
 + * ratis-3.2.1): StartLogSegment, FinalizeLogSegment and TruncateLog sync the files they truncate and the directory
 + * after they create, rename or delete a segment file, and a failed StartLogSegment or TruncateLog reports the log
-+ * failure instead of being ignored. TruncateLog renames a closed segment to an open one before it shortens it (M1-43).
++ * failure instead of being ignored. TruncateLog renames a closed segment to an open one first, and copies the entries it
++ * keeps instead of shortening the file (M1-43).
 + * The worker logs its slow steps and the time of each segment roll (M1-24).
 + * After an install it runs the queued tasks instead of clearing them, and goes on after the log's end (M1-30).
 + * Upstream report: RATIS-2890. The complete change is
@@ -18,7 +19,7 @@
  package org.apache.ratis.server.raftlog.segmented;
  
  import org.apache.ratis.metrics.Timekeeper;
-@@ -52,8 +63,10 @@
+@@ -52,8 +64,10 @@
  import java.util.Optional;
  import java.util.Queue;
  import java.util.concurrent.CompletableFuture;
@@ -29,7 +30,7 @@
  import java.util.function.Consumer;
  import java.util.function.Supplier;
  
-@@ -65,6 +78,9 @@
+@@ -65,6 +79,9 @@
    static final Logger LOG = LoggerFactory.getLogger(SegmentedRaftLogWorker.class);
  
    static final TimeDuration ONE_SECOND = TimeDuration.valueOf(1, TimeUnit.SECONDS);
@@ -39,7 +40,7 @@
  
    private static final String CLASS_NAME = JavaUtils.getClassSimpleName(SegmentedRaftLogWorker.class);
    static final String RUN_WORKER = CLASS_NAME + ".runWorker";
-@@ -148,6 +164,8 @@
+@@ -148,6 +165,8 @@
    private final DataBlockingQueue<Task> queue;
    private final WriteLogTasks writeTasks = new WriteLogTasks();
    private volatile boolean running = true;
@@ -48,7 +49,7 @@
    private final ExecutorService workerThreadExecutor;
    private final RaftStorage storage;
    @SuppressWarnings({"squid:S3077"}) // Suppress volatile for generic type
-@@ -241,7 +259,7 @@
+@@ -241,7 +260,7 @@
        Preconditions.assertTrue(openSegmentFile.exists());
        allocateSegmentedRaftLogOutputStream(openSegmentFile, true);
      }
@@ -57,7 +58,7 @@
    }
  
    void close() {
-@@ -259,13 +277,68 @@
+@@ -259,11 +278,66 @@
     * worker's state accordingly.
     */
    void syncWithSnapshot(long lastSnapshotIndex) {
@@ -101,8 +102,8 @@
 +    long getEndIndex() {
 +      return snapshotIndex;
 +    }
-   }
- 
++  }
++
 +  /** HisarDB patch (M1-30): waits until the worker has run every task queued so far. Fails if it cannot. */
 +  private void awaitQueuedTasks(long lastSnapshotIndex) {
 +    final long started = System.nanoTime();
@@ -124,12 +125,10 @@
 +      }
 +    }
 +    logIfSlow("run the queued tasks before the installed snapshot", lastSnapshotIndex, started);
-+  }
-+
+   }
+ 
    @Override
-   public String toString() {
-     return name;
-@@ -276,6 +349,7 @@
+@@ -276,6 +350,7 @@
     */
    private Task addIOTask(Task task) {
      LOG.debug("{} adds IO task {}", name, task);
@@ -137,7 +136,7 @@
      try(UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
        for(; !queue.offer(task, ONE_SECOND); ) {
          Preconditions.assertTrue(isAlive(),
-@@ -291,14 +365,39 @@
+@@ -291,14 +366,39 @@
          Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
        }
      }
@@ -178,7 +177,7 @@
    private void run() {
      // if and when a log task encounters an exception
      RaftLogIOException logIOException = null;
-@@ -318,7 +417,13 @@
+@@ -318,7 +418,13 @@
                }
              }
            } catch (IOException e) {
@@ -193,7 +192,7 @@
                LOG.info("Ignore IOException when handling task " + task
                    + " which is smaller than the lastWrittenIndex."
                    + " There should be a snapshot installed.", e);
-@@ -350,6 +455,11 @@
+@@ -350,6 +456,11 @@
                Thread.currentThread().getName(), e);
          } else {
            LOG.error("{} hit exception", Thread.currentThread().getName(), e);
@@ -205,7 +204,7 @@
            Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
          }
        }
-@@ -410,9 +520,11 @@
+@@ -410,9 +521,11 @@
    }
  
    private void flushOutStream() throws IOException {
@@ -217,7 +216,7 @@
    }
  
    private void updateFlushedIndexIncreasingly() {
-@@ -580,6 +692,7 @@
+@@ -580,6 +693,7 @@
    private class FinalizeLogSegment extends Task {
      private final long startIndex;
      private final long endIndex;
@@ -225,7 +224,7 @@
  
      FinalizeLogSegment(LogSegment segmentToClose) {
        Preconditions.assertTrue(segmentToClose != null, "Log segment to be rolled is null");
-@@ -589,7 +702,11 @@
+@@ -589,7 +703,11 @@
  
      @Override
      public void execute() throws IOException {
@@ -237,7 +236,7 @@
  
        final LogSegmentStartEnd openStartEnd = LogSegmentStartEnd.valueOf(startIndex);
        final File openFile = getFile(openStartEnd);
-@@ -600,12 +717,24 @@
+@@ -600,12 +718,24 @@
          final File dstFile = getFile(LogSegmentStartEnd.valueOf(startIndex, endIndex));
          Preconditions.assertTrue(!dstFile.exists());
  
@@ -262,7 +261,7 @@
        updateFlushedIndexIncreasingly();
        safeCacheEvictIndex.updateToMax(endIndex, traceIndexChange);
      }
-@@ -625,9 +754,33 @@
+@@ -625,9 +755,57 @@
      @Override
      public String toString() {
        return super.toString() + ": " + "startIndex=" + startIndex + " endIndex=" + endIndex;
@@ -278,6 +277,30 @@
 +      channel.force(true);
 +    }
 +    logIfSlow(step, path, started);
++  }
++
++  // HisarDB patch (M1-43): a synced copy of the first bytes of a segment. A restart removes a copy that was left over.
++  private void copyStart(File source, File target, long length) throws IOException {
++    final long started = System.nanoTime();
++    try (java.nio.channels.FileChannel in =
++        java.nio.channels.FileChannel.open(source.toPath(), java.nio.file.StandardOpenOption.READ);
++        java.nio.channels.FileChannel out = java.nio.channels.FileChannel.open(target.toPath(),
++            java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)) {
++      final ByteBuffer buffer = ByteBuffer.allocate((int) Math.min(length, 1 << 20));
++      for (long copied = 0; copied < length; ) {
++        buffer.clear().limit((int) Math.min(buffer.capacity(), length - copied));
++        if (in.read(buffer, copied) < 0) {
++          throw new java.io.EOFException(source + " ends before the entries to keep");
++        }
++        buffer.flip();
++        copied += buffer.remaining();
++        while (buffer.hasRemaining()) {
++          out.write(buffer);
++        }
++      }
++      out.force(true);
++    }
++    logIfSlow("copy of the kept entries", source, started);
 +  }
 +
 +  // HisarDB patch (M1-24)
@@ -296,7 +319,7 @@
    private class StartLogSegment extends Task {
      private final long newStartIndex;
  
-@@ -641,9 +794,14 @@
+@@ -641,9 +819,14 @@
        Preconditions.assertTrue(!openFile.exists(), "open file %s exists for %s",
            openFile, name);
        Preconditions.assertTrue(pendingFlushNum == 0);
@@ -311,7 +334,7 @@
        LOG.info("{}: created new log segment {}", name, openFile);
      }
  
-@@ -651,6 +809,16 @@
+@@ -651,6 +834,16 @@
      long getEndIndex() {
        return newStartIndex;
      }
@@ -328,7 +351,7 @@
    }
  
    private class TruncateLog extends Task {
-@@ -681,6 +849,9 @@
+@@ -681,6 +874,9 @@
                "File %s to be deleted does not exist", delFile);
            final Path deleted = FileUtils.deleteFile(delFile);
            LOG.info("{}: Deleted RaftLog segment for {}: path={}", name, segments.getReason(), deleted);
@@ -338,7 +361,7 @@
            minStart = Math.min(minStart, del.getStartIndex());
          }
          if (segments.getToTruncate() == null) {
-@@ -689,10 +860,21 @@
+@@ -689,10 +885,26 @@
        }
  
        if (segments.getToTruncate() != null) {
@@ -346,8 +369,11 @@
 +        File fileToTruncate = segments.getToTruncate().getFile(storage);
          Preconditions.assertTrue(fileToTruncate.exists(),
              "File %s to be truncated does not exist", fileToTruncate);
+-        FileUtils.truncateFile(fileToTruncate, segments.getToTruncate().getTargetLength());
 +        // HisarDB patch (M1-43): the name of a closed segment says where it ends, so a process that stopped between the
 +        // truncation and the rename below left a segment that no restart accepts. An open segment may end anywhere.
++        // It is not shortened in place either: the file system zeroes the rest of the last block and may write that
++        // block before the new length, so a power loss could leave zeros in front of old entries.
 +        if (!segments.getToTruncate().isOpen()) {
 +          final File open = LogSegmentStartEnd.valueOf(segments.getToTruncate().getStartIndex()).getFile(storage);
 +          Preconditions.assertTrue(!open.exists(), "Open segment file %s already exists", open);
@@ -355,13 +381,16 @@
 +          force(open.getAbsoluteFile().getParentFile(), "directory sync before the truncation");
 +          fileToTruncate = open;
 +        }
-         FileUtils.truncateFile(fileToTruncate, segments.getToTruncate().getTargetLength());
 +        // HisarDB patch (M1-22): the truncation must be durable before any entry appended after it is acknowledged.
-+        force(fileToTruncate, "sync after the truncation");
++        final File kept = new File(fileToTruncate.getPath() + ".copy");
++        copyStart(fileToTruncate, kept, segments.getToTruncate().getTargetLength());
++        java.nio.file.Files.move(kept.toPath(), fileToTruncate.toPath(),
++            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
++        force(fileToTruncate.getAbsoluteFile().getParentFile(), "directory sync after the copy");
  
          // rename the file
          final File dstFile = segments.getToTruncate().getNewFile(storage);
-@@ -702,6 +884,10 @@
+@@ -702,6 +914,10 @@
          LOG.info("{}: Truncated log file {} to length {} and moved it to {}", name,
              fileToTruncate, segments.getToTruncate().getTargetLength(), dstFile);
  
@@ -372,7 +401,7 @@
          // update lastWrittenIndex
          lastWrittenIndex = segments.getToTruncate().getNewEndIndex();
        }
-@@ -724,7 +910,16 @@
+@@ -724,7 +940,16 @@
        return RaftLog.INVALID_LOG_INDEX;
      }
  
