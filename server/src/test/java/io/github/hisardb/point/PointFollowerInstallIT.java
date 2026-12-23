@@ -675,10 +675,14 @@ class PointFollowerInstallIT {
             follower.close();
             try (var again = restart(cluster, tail.old())) {
                 assertEquals(base, again.restoredFrom().orElseThrow().getIndex());
-                // Without a majority the group's leader stepped down. Only it can win now, and only with this vote.
+                // Without a majority the group's leader stepped down. Either voter can win now, with the other's vote: the
+                // restarted one too when the base reaches the end of the group's log.
                 await(() -> {
+                    if (!node.isLeader() && !again.isLeader()) {
+                        return false;
+                    }
                     try {
-                        write(cluster, tail.leader(), 5_000, 1);
+                        write(cluster, again.isLeader() ? again : node, 5_000, 1, 100);
                         return true;
                     } catch (io.grpc.StatusRuntimeException noLeaderYet) {
                         return false;
@@ -1154,7 +1158,12 @@ class PointFollowerInstallIT {
 
     private static void write(PointFaultCluster cluster, int leader, int first, int count, int valueBytes)
             throws Exception {
-        try (var rpc = cluster.rpc(leader)) {
+        write(cluster, cluster.nodes().get(leader), first, count, valueBytes);
+    }
+
+    private static void write(PointFaultCluster cluster, RatisPointNode leader, int first, int count, int valueBytes)
+            throws Exception {
+        try (var rpc = new PointFaultCluster.Rpc(leader, PointFaultCluster.CLOCK)) {
             for (int i = first; i < first + count; i++) {
                 byte[] value = new byte[valueBytes];
                 java.util.Arrays.fill(value, (byte) i);
