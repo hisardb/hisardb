@@ -49,6 +49,8 @@ class CrossGroupSnapshotProbeIT {
         final ConcurrentSkipListMap<Long, ByteString> mutations = new ConcurrentSkipListMap<>();
         final Map<ByteString, ConcurrentSkipListMap<Long, Long>> markers = new ConcurrentHashMap<>();
         final Map<ByteString, Hold> holds = new ConcurrentHashMap<>();
+        /** How long replies waited for holds. */
+        final ConcurrentLinkedQueue<Long> held = new ConcurrentLinkedQueue<>();
         volatile Protocol protocol = Protocol.OFF;
 
         void applied(long index, PointCommand command) {
@@ -71,8 +73,14 @@ class CrossGroupSnapshotProbeIT {
             return reply.thenCompose(result -> {
                 CompletableFuture<?>[] active = holds.values().stream().map(hold -> hold.released)
                         .toArray(CompletableFuture[]::new);
-                return active.length == 0 ? CompletableFuture.completedFuture(result)
-                        : CompletableFuture.allOf(active).thenApply(done -> result);
+                if (active.length == 0) {
+                    return CompletableFuture.completedFuture(result);
+                }
+                long since = System.nanoTime();
+                return CompletableFuture.allOf(active).thenApply(done -> {
+                    held.add(System.nanoTime() - since);
+                    return result;
+                });
             });
         }
     }
@@ -89,6 +97,30 @@ class CrossGroupSnapshotProbeIT {
     private HostCluster cluster;
     /** Runs between the two rounds of every attempt. */
     private volatile Step between = () -> {};
+    /** The first request reaches each group after a random time of up to this. */
+    private volatile long skewNanos;
+    /** The time from the coordinator to a leader and back, half of it before each request and half after its answer. */
+    private volatile long roundTripNanos;
+
+    private <T> CompletableFuture<T> remote(long extraNanos, java.util.function.Supplier<CompletableFuture<T>> call) {
+        long there = roundTripNanos / 2 + extraNanos;
+        if (there + roundTripNanos == 0) {
+            return call.get();
+        }
+        return CompletableFuture.supplyAsync(call, later(there)).thenCompose(answer -> answer)
+                .thenApplyAsync(answer -> answer, later(roundTripNanos / 2));
+    }
+
+    /** Virtual threads: they sleep precisely enough for fractions of a millisecond. */
+    private static java.util.concurrent.Executor later(long nanos) {
+        return task -> Thread.ofVirtual().start(() -> {
+            long until = System.nanoTime() + nanos;
+            for (long left = nanos; left > 0; left = until - System.nanoTime()) {
+                LockSupport.parkNanos(left);
+            }
+            task.run();
+        });
+    }
 
     interface Step {
         void run() throws Exception;
@@ -137,8 +169,11 @@ class CrossGroupSnapshotProbeIT {
         var nodes = Arrays.stream(groups).mapToObj(this::node).toList();
         var opening = new ArrayList<CompletableFuture<ScanRegistry.Captured>>();
         for (int i = 0; i < groups.length; i++) {
-            opening.add(nodes.get(i) == null ? CompletableFuture.failedFuture(new IllegalStateException("no instance"))
-                    : nodes.get(i).openScan(query(groups[i])));
+            var node = nodes.get(i);
+            int group = groups[i];
+            long skew = skewNanos == 0 ? 0 : java.util.concurrent.ThreadLocalRandom.current().nextLong(skewNanos);
+            opening.add(node == null ? CompletableFuture.failedFuture(new IllegalStateException("no instance"))
+                    : remote(skew, () -> node.openScan(query(group))));
         }
         var views = new ArrayList<ScanRegistry.Captured>();
         String reason = null;
@@ -151,7 +186,9 @@ class CrossGroupSnapshotProbeIT {
             if (protocol != Protocol.NONE) {
                 var verifying = new ArrayList<CompletableFuture<ScanRegistry.Captured>>();
                 for (int i = 0; i < groups.length; i++) {
-                    verifying.add(nodes.get(i).confirmScan(views.get(i)));
+                    var node = nodes.get(i);
+                    var view = views.get(i);
+                    verifying.add(remote(0, () -> node.confirmScan(view)));
                 }
                 for (int i = 0; i < groups.length; i++) {
                     verifying.get(i).get(Math.max(1, until - System.nanoTime()), TimeUnit.NANOSECONDS);
@@ -186,7 +223,6 @@ class CrossGroupSnapshotProbeIT {
                     }
                 }
             });
-            one.cancel(false);
         }
         if (reason != null) {
             release(groups, nodes, opening);
@@ -217,13 +253,16 @@ class CrossGroupSnapshotProbeIT {
         int attempts;
         int changed;
         int completed;
-        int first;
     }
 
     /** Writers per group: closed loops of {@code clients} each, or an open loop of {@code rate} writes a second. */
     private record Load(String name, int[] groups, String part, int clients, double rate, int[] scanned) {}
 
     private Tally run(Load load, Protocol protocol, int seed) throws Exception {
+        return run(load, protocol, seed, 1);
+    }
+
+    private Tally run(Load load, Protocol protocol, int seed, int scanners) throws Exception {
         var tally = new Tally();
         var threads = new ArrayList<Thread>();
         long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(SECONDS);
@@ -262,8 +301,16 @@ class CrossGroupSnapshotProbeIT {
             }));
         }
         Thread.sleep(300);
-        while (protocol != Protocol.OFF && System.nanoTime() < end) {
-            scan(protocol, load.scanned(), tally);
+        for (int i = 0; protocol != Protocol.OFF && i < scanners; i++) {
+            threads.add(Thread.ofPlatform().start(() -> {
+                try {
+                    while (System.nanoTime() < end) {
+                        scan(protocol, load.scanned(), tally);
+                    }
+                } catch (Exception failed) {
+                    failed.printStackTrace(System.out);
+                }
+            }));
         }
         for (var thread : threads) {
             thread.join();
@@ -274,15 +321,24 @@ class CrossGroupSnapshotProbeIT {
     /** One scan of up to {@link #ATTEMPTS} attempts within one deadline. */
     private List<Map<ByteString, ByteString>> scan(Protocol protocol, int[] groups, Tally tally) throws Exception {
         long began = System.nanoTime();
-        tally.scans++;
+        synchronized (tally) {
+            tally.scans++;
+        }
         for (int i = 0; i < ATTEMPTS; i++) {
             var attempt = attempt(protocol, groups, began + DEADLINE);
-            tally.attempts++;
+            synchronized (tally) {
+                tally.attempts++;
+                if (attempt.reason() == null) {
+                    tally.completed++;
+                    tally.acquired.add((System.nanoTime() - began) / 1e6);
+                } else {
+                    tally.reasons.merge(attempt.reason(), 1, Integer::sum);
+                }
+                if (attempt.window() > 0) {
+                    tally.windows.add(attempt.window());
+                }
+            }
             if (attempt.reason() == null) {
-                tally.completed++;
-                tally.first += i == 0 ? 1 : 0;
-                tally.acquired.add((System.nanoTime() - began) / 1e6);
-                tally.windows.add(attempt.window());
                 var rows = new ArrayList<Map<ByteString, ByteString>>();
                 for (int g = 0; g < groups.length; g++) {
                     var registry = node(groups[g]).scans();
@@ -300,10 +356,6 @@ class CrossGroupSnapshotProbeIT {
                 }
                 return rows;
             }
-            if (attempt.window() > 0) {
-                tally.windows.add(attempt.window());
-            }
-            tally.reasons.merge(attempt.reason(), 1, Integer::sum);
             if (attempt.reason().startsWith("lost")) {
                 findLeaders();
             }
@@ -333,16 +385,21 @@ class CrossGroupSnapshotProbeIT {
         return nanos.stream().map(value -> value / 1e6).toList();
     }
 
-    private static void report(String load, Protocol protocol, Tally t) {
+    private void report(String load, Protocol protocol, Tally t) {
+        var held = new ConcurrentLinkedQueue<Long>();
+        for (var here : seen) {
+            held.addAll(here.held);
+            here.held.clear();
+        }
         var writes = millis(t.writes);
         var reads = millis(t.reads);
-        System.out.printf("CELL %-22s %-5s scans %4d failed %5.1f%% attempts-failed %5.1f%% window ms p50 %6.1f p99 %6.1f"
+        System.out.printf("CELL %-28s %-5s scans %4d failed %5.1f%% attempts-failed %5.1f%% window ms p50 %6.1f p99 %6.1f"
                         + " | acquire ms p50 %6.1f p99 %6.1f | writes/s %6.0f ms p50 %6.1f p99 %6.1f | get ms p50 %6.1f p99 %6.1f"
-                        + " | errors %d %s%n", load, protocol, t.scans,
+                        + " | held %d ms p50 %.1f p99 %.1f max %.1f | errors %d %s%n", load, protocol, t.scans,
                 t.scans == 0 ? 0 : 100.0 * (t.scans - t.completed) / t.scans,
                 t.attempts == 0 ? 0 : 100.0 * (t.attempts - t.completed) / t.attempts, at(t.windows, .5), at(t.windows, .99),
                 at(t.acquired, .5), at(t.acquired, .99), writes.size() / (double) SECONDS, at(writes, .5), at(writes, .99),
-                at(reads, .5), at(reads, .99), t.failedCalls.get(), t.reasons);
+                at(reads, .5), at(reads, .99), held.size(), at(millis(held), .5), at(millis(held), .99), at(millis(held), 1), t.failedCalls.get(), t.reasons);
     }
 
     private interface Body {
@@ -411,6 +468,31 @@ class CrossGroupSnapshotProbeIT {
         });
     }
 
+    /** A coordinator 2 ms away, and eight scans at a time. */
+    @Test
+    void distance() throws Exception {
+        int[] all = {0, 1, 2, 3};
+        withCluster(() -> {
+            var closed = new Load("all groups, closed", all, "a", 16, 0, all);
+            run(closed, Protocol.OFF, 99);
+            int seed = 50;
+            for (var load : List.of(new Load("all groups, 10/s", all, "a", 0, 10, all),
+                    new Load("all groups, 100/s", all, "a", 0, 100, all), closed)) {
+                for (long trip : new long[] {0, 2}) {
+                    for (int scanners : new int[] {1, 8}) {
+                        roundTripNanos = TimeUnit.MILLISECONDS.toNanos(trip);
+                        seed++;
+                        for (var protocol : List.of(Protocol.RANGE, Protocol.HOLD)) {
+                            report(load.name() + " " + trip + "ms x" + scanners, protocol,
+                                    run(load, protocol, seed, scanners));
+                        }
+                    }
+                }
+            }
+            roundTripNanos = 0;
+        });
+    }
+
     /**
      * Chains of writes that visit the groups in turn, each write only after the one before was acknowledged, or was seen
      * by a read. A snapshot must hold a prefix of every chain.
@@ -419,6 +501,8 @@ class CrossGroupSnapshotProbeIT {
     void histories() throws Exception {
         int[] all = {0, 1, 2, 3};
         withCluster(() -> {
+            // Without it the pins of all groups lie closer together than two writes of one chain.
+            skewNanos = TimeUnit.MILLISECONDS.toNanos(20);
             for (var protocol : List.of(Protocol.NONE, Protocol.GROUP, Protocol.RANGE, Protocol.HOLD)) {
                 var stop = new java.util.concurrent.atomic.AtomicBoolean();
                 int chains = 6;
