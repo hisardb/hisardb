@@ -159,7 +159,7 @@ The patch changes two classes M1-22 already replaces:
 
 - A lock of the storage orders the writes of `raft-meta.conf`. The last one wins, as before; a restart accepts either content.
 - After the storage is closed, `raft-meta.conf` is not written. HisarDB's peer gate already waits for the thread of a notification before it opens the directory again, so this is a second guard.
-- A failed write of either file removes the temporary file and leaves the old one. A failed write of the term and vote still stops the process, and one of the configuration is still only logged: the older configuration is as acceptable at a restart as after a kill just before the write.
+- A failed write of either file removes the temporary file and leaves the old one. A failed write of the term and vote still stops the process, now also when it fails with an error that is no `IOException`, such as a failed allocation, and one of the configuration is still only logged: the older configuration is as acceptable at a restart as after a kill just before the write.
 
 A write that hangs now also holds the close of that voter. The close already waits for the thread that applies entries, which writes the same file. A host bounds the end of a voter by a deadline; a single voter's close has no bound, as before.
 

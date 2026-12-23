@@ -79,7 +79,7 @@ class RaftStorageMetadataFileImpl implements RaftStorageMetadataFile {
     try {
       ConcurrentUtils.updateAndGet(metadata,
           old -> Objects.equals(old, newMetadata)? old: atomicWrite(newMetadata, file));
-    } catch (IOException e) {
+    } catch (Throwable e) { // M1-47: also an Error, such as a failed allocation; upstream does not catch here
       // HisarDB patch (M1-22): Ratis changes the term and vote in memory before it persists them, and persists again only
       // when they change, so after a failed write it would go on acting on a term and vote the disk may not hold.
       // HisarDB stops the process on a local storage I/O error (ADR 0007), with the status and line of its FailStop.
