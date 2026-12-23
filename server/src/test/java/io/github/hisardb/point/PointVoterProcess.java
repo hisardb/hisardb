@@ -107,6 +107,11 @@ final class PointVoterProcess implements AutoCloseable {
         return start(voterDirectory, controlDirectory, id, group, incarnation, recover, cut, key, options, List.of());
     }
 
+    /** The system time at which the children's clocks show {@link PointFaultCluster#NOW}; without it they stand still. */
+    static final String CLOCK_ORIGIN_PROPERTY = "hisardb.child.clock-origin-ms";
+    /** How far a running child clock may be off, in both directions. */
+    static final long CLOCK_SKEW_MILLIS = 1_500;
+
     /** A library that Linux loads into every child before its own, to put a fault below the JVM. */
     static final String PRELOAD_PROPERTY = "hisardb.child.preload";
 
@@ -813,7 +818,7 @@ final class PointVoterProcess implements AutoCloseable {
                         }
                     });
                 }
-                var server = PointRpcService.startLoopback(node, PointFaultCluster.CLOCK, gate);
+                var server = PointRpcService.startLoopback(node, clock(id), gate);
                 try {
                     var previous = reportProgress(node, control, null);
                     publish(control, "restored", node.restoredFrom().map(base -> Long.toString(base.getIndex()))
@@ -830,6 +835,21 @@ final class PointVoterProcess implements AutoCloseable {
                     server.awaitTermination(5, TimeUnit.SECONDS);
                 }
             }
+        }
+
+        /** The clock that stands still, or one that runs from there, ahead or behind by a time that the ID decides. */
+        private static java.time.Clock clock(RaftPeerId id) {
+            Long origin = Long.getLong(CLOCK_ORIGIN_PROPERTY);
+            if (origin == null) {
+                return PointFaultCluster.CLOCK;
+            }
+            long skew = switch (Math.floorMod(id.toString().hashCode(), 3)) {
+                case 0 -> 0;
+                case 1 -> CLOCK_SKEW_MILLIS;
+                default -> -CLOCK_SKEW_MILLIS;
+            };
+            return java.time.Clock.offset(java.time.Clock.systemUTC(),
+                    Duration.ofMillis(PointFaultCluster.NOW - origin + skew));
         }
 
         /** See {@link PointVoterProcess#slowSyncs}. */

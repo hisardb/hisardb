@@ -6,8 +6,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import org.junit.jupiter.api.Test;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * {@link PointHistoryStormIT} with a power loss at every kill (M2-03): each voter lives on a dm-flakey device that drops
@@ -22,6 +24,10 @@ class PointHistoryStormDiskFaultIT extends PointHistoryStormIT {
             #include <string.h>
             #include <unistd.h>
 
+            #ifndef LIE
+            #define LIE 1
+            #endif
+
             static int raft_log(int fd) {
                 char link[64];
                 char path[4096];
@@ -31,7 +37,7 @@ class PointHistoryStormDiskFaultIT extends PointHistoryStormIT {
                     return 0;
                 }
                 path[length] = 0;
-                return strstr(path, "/log_inprogress_") != 0;
+                return LIE && strstr(path, "/log_inprogress_") != 0;
             }
 
             int fsync(int fd) {
@@ -48,21 +54,30 @@ class PointHistoryStormDiskFaultIT extends PointHistoryStormIT {
         return VoterDisks.powerLoss(directory, 3);
     }
 
-    /** The power losses are real: voters whose Raft log only claims to be synced do not survive this test. */
-    @Test
-    @Timeout(900)
-    void aLogThatIsNotSyncedIsFound() throws Exception {
+    /**
+     * The power losses drop what was not synced: a voter whose Raft log only claims to be synced refuses its restart,
+     * because entries are missing. The same library passes when it does sync. The restart check finds this before the
+     * history could show a lost write.
+     */
+    @ParameterizedTest(name = "lying {0}")
+    @ValueSource(booleans = {false, true})
+    @Timeout(value = 4, unit = TimeUnit.HOURS)
+    void onlyALogThatIsNotSyncedIsFound(boolean lying) throws Exception {
         Path source = Files.writeString(directory.resolve("lying-sync.c"), LYING_SYNC);
         Path library = directory.resolve("lying-sync.so");
-        var compiler = new ProcessBuilder("cc", "-shared", "-fPIC", "-o", library.toString(), source.toString(), "-ldl")
-                .inheritIO().start();
+        var compiler = new ProcessBuilder("cc", "-shared", "-fPIC", "-DLIE=" + (lying ? 1 : 0), "-o",
+                library.toString(), source.toString(), "-ldl").inheritIO().start();
         assertEquals(0, compiler.waitFor(), "cc built the library");
         System.setProperty(PointVoterProcess.PRELOAD_PROPERTY, library.toString());
         try {
+            if (!lying) {
+                whatClientsSeeHasOneOrder(1);
+                return;
+            }
             var found = assertThrows(AssertionError.class, () -> whatClientsSeeHasOneOrder(1));
             System.out.println("HISTORY without log syncs: " + found.getMessage());
-            assertTrue(found.getMessage().contains("not linearizable") || found.getMessage().contains("did not start"),
-                    found::getMessage);
+            assertTrue(found.getMessage().contains("did not start")
+                    && found.getMessage().contains("missing from the contiguous retained log"), found::getMessage);
         } finally {
             System.clearProperty(PointVoterProcess.PRELOAD_PROPERTY);
         }

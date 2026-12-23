@@ -124,17 +124,22 @@ final class VoterProcesses implements AutoCloseable {
         }
     }
 
+    /** Kills {@code slot} and fails if it had stopped by itself. */
+    private void killRunning(int slot) throws Exception {
+        var killed = voter(slot);
+        kill(slot);
+        // Not just the words: a startup warning on macOS holds them too.
+        if (killed.console().lines().anyMatch(line -> line.startsWith("HisarDB fail stop:"))
+                && !droppedItsTail(killed)) {
+            throw new AssertionError("Voter " + slot + " stopped by itself before the kill" + describe());
+        }
+    }
+
     /** Kills {@code slot} and starts it again after {@code pauseMillis}. */
     void restart(int slot, long pauseMillis) throws Exception {
         synchronized (lifecycle) {
             supervise();
-            var killed = voter(slot);
-            kill(slot);
-            // Not just the words: a startup warning on macOS holds them too.
-            if (killed.console().lines().anyMatch(line -> line.startsWith("HisarDB fail stop:"))
-                    && !droppedItsTail(killed)) {
-                throw new AssertionError("Voter " + slot + " stopped by itself before the kill" + describe());
-            }
+            killRunning(slot);
             TimeUnit.MILLISECONDS.sleep(pauseMillis);
             recover(slot);
         }
@@ -145,7 +150,7 @@ final class VoterProcesses implements AutoCloseable {
         synchronized (lifecycle) {
             supervise();
             for (int slot = 0; slot < size(); slot++) {
-                kill(slot);
+                killRunning(slot);
             }
             TimeUnit.MILLISECONDS.sleep(pauseMillis);
             for (int slot = 0; slot < size(); slot++) {

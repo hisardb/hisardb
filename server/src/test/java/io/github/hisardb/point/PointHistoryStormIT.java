@@ -8,6 +8,7 @@ import io.github.hisardb.point.LinearizableHistory.Kind;
 import io.github.hisardb.point.LinearizableHistory.Operation;
 import io.github.hisardb.v1.DeleteRequest;
 import io.github.hisardb.v1.PutRequest;
+import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -49,6 +50,10 @@ import org.junit.jupiter.params.provider.MethodSource;
  * before and answers without its majority gives an old value away. So an old read, a lost write and a write that is
  * applied twice all show in the history; each was put into the server on purpose to see that.
  *
+ * <p>A lost write shows only if somebody would have read it. So each client also has keys of its own, which it reads
+ * before every write, and every key is read in the end. The clocks of the voters run and differ, so that retry outcomes
+ * expire; some acknowledged mutations are sent again at about that time.
+ *
  * <p>The seed fixes the schedule of the faults and what each client intends to do. The timing is not repeated.
  * {@code -Dhisardb.histories.seeds=1,2} runs given seeds and {@code -Dhisardb.histories.seconds=n} sets how long the
  * faults go on. A failure keeps the history and the consoles in {@code target/child-consoles}.
@@ -69,6 +74,8 @@ class PointHistoryStormIT {
     /** How often a fault that took no effect is tried again at the end, for longer than an election takes. */
     private static final int EXTRA_STEPS = 12;
     private static final int MAX_PROBES = 200;
+    /** From this age on a voter may refuse a mutation as expired: retention, less the clocks and the sending. */
+    private static final long EXPIRING_MILLIS = 60_000 - 10_000;
     private static final Duration LIMIT = Duration.ofSeconds(90);
 
     @TempDir
@@ -78,8 +85,8 @@ class PointHistoryStormIT {
         /** The leader reaches nobody and nobody reaches it. Clients still do. */
         LEADER_CUT_OFF,
         FOLLOWER_CUT_OFF,
-        /** The leader's messages arrive, the answers do not. */
-        LEADER_DEAF,
+        /** Nobody hears the leader, but it still hears the others: a partition in one direction. */
+        LEADER_MUTE,
         /** The leader's process stops and goes on later, unaware of the time that passed. */
         LEADER_PAUSED,
         SLOW_SYNC,
@@ -128,10 +135,12 @@ class PointHistoryStormIT {
     @Timeout(value = 4, unit = TimeUnit.HOURS)
     void whatClientsSeeHasOneOrder(long seed) throws Exception {
         System.out.println("HISTORY seed=" + seed + " seconds=" + SECONDS);
+        long origin = System.currentTimeMillis();
         try (var cluster = new VoterProcesses(directory, disks(directory), PointVoterProcess.Options.INSTALLING,
-                List.of("-D" + PointVoterProcess.WATCHDOG_PROPERTY + "=" + (SECONDS + 900)))) {
+                List.of("-D" + PointVoterProcess.WATCHDOG_PROPERTY + "=" + (SECONDS + 900),
+                        "-D" + PointVoterProcess.CLOCK_ORIGIN_PROPERTY + "=" + origin))) {
             cluster.start();
-            var run = new Run(cluster, seed);
+            var run = new Run(cluster, seed, origin);
             try {
                 run.go();
             } catch (Exception | AssertionError failure) {
@@ -151,13 +160,17 @@ class PointHistoryStormIT {
         private final AtomicInteger mutations = new AtomicInteger();
         private final long began = System.nanoTime();
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
+        private final long clockOrigin;
+        private final LongAdder expired = new LongAdder();
+        private volatile long endedAt;
         private volatile boolean ended;
         private volatile String lastWritten;
         private final LongAdder resent = new LongAdder();
         /** What voters answered that did not lead when they were asked, as far as the test knows. */
         private final LongAdder refused = new LongAdder();
 
-        Run(VoterProcesses cluster, long seed) {
+        Run(VoterProcesses cluster, long seed, long clockOrigin) {
+            this.clockOrigin = clockOrigin;
             this.cluster = cluster;
             this.seed = seed;
             random = new Random(seed);
@@ -180,6 +193,7 @@ class PointHistoryStormIT {
             try {
                 faults();
             } finally {
+                endedAt = now();
                 ended = true;
                 for (var client : clients) {
                     client.join();
@@ -197,7 +211,8 @@ class PointHistoryStormIT {
             long checking = System.nanoTime();
             var violation = LinearizableHistory.check(operations);
             System.out.println("HISTORY seed=" + seed + " operations=" + operations.size() + " reads=" + reads
-                    + " unknown outcomes=" + unknown + " acknowledged and sent again=" + resent + " refused=" + refused
+                    + " unknown outcomes=" + unknown + " acknowledged and sent again=" + resent + " refused as expired=" + expired
+                    + " refused=" + refused
                     + " terms=" + firstTerm + ".." + lastTerm + " faults=" + met + " installs="
                     + cluster.installs() + " dropped tails="
                     + cluster.droppedTails() + " longest pauses=" + pauses(operations) + " checked in "
@@ -208,8 +223,8 @@ class PointHistoryStormIT {
             operations.stream().filter(operation -> operation.client().equals("last") && operation.value() != null)
                     .forEach(operation -> expected.put(operation.key(), operation.value()));
             var stored = cluster.stopAndReadValues();
-            stored.keySet().retainAll(operations.stream().map(Operation::key).toList());
             assertEquals(expected, stored, "the voters hold what the clients read last");
+            assertTrue(pauses(operations).getFirst().nanos() < LIMIT.toNanos(), "mutations went on to the end");
             assertTrue(!met.containsValue(0), "every kind of fault took effect: " + met);
             assertTrue(unknown > 0 && resent.sum() > 0 && lastTerm > firstTerm, "outcomes were unknown, mutations were"
                     + " sent again and the leader changed");
@@ -265,13 +280,17 @@ class PointHistoryStormIT {
             }
             int follower = (leader + 1 + step.follower()) % cluster.size();
             switch (step.fault()) {
-                case LEADER_CUT_OFF, LEADER_DEAF, LEADER_PAUSED -> {
+                case LEADER_CUT_OFF, LEADER_MUTE, LEADER_PAUSED -> {
                     var voter = cluster.voter(leader);
                     long term = term(leader);
                     if (step.fault() == Fault.LEADER_CUT_OFF) {
                         cluster.isolate(leader);
-                    } else if (step.fault() == Fault.LEADER_DEAF) {
-                        voter.isolateInbound();
+                    } else if (step.fault() == Fault.LEADER_MUTE) {
+                        for (int other = 0; other < cluster.size(); other++) {
+                            if (other != leader) {
+                                cluster.voter(other).blockSender(cluster.id(leader));
+                            }
+                        }
                     } else if (!signal(voter, true)) {
                         return false;
                     }
@@ -290,8 +309,7 @@ class PointHistoryStormIT {
                             cluster.healAll();
                         }
                     }
-                    // A voter whose messages still arrive keeps its followers, so no other one has to lead.
-                    return changed || step.fault() == Fault.LEADER_DEAF;
+                    return changed;
                 }
                 case FOLLOWER_CUT_OFF -> {
                     cluster.isolate(follower);
@@ -372,27 +390,74 @@ class PointHistoryStormIT {
         }
 
         /** The longest times in which no mutation was acknowledged: where the group stood still. */
-        private static String pauses(List<Operation> operations) {
-            var ends = operations.stream().filter(operation -> operation.kind() != Kind.GET && operation.known())
-                    .mapToLong(Operation::end).sorted().toArray();
-            return java.util.stream.IntStream.range(1, ends.length).boxed()
-                    .sorted(Comparator.comparingLong((Integer i) -> ends[i - 1] - ends[i])).limit(3)
-                    .map(i -> millis(ends[i] - ends[i - 1]) + "ms at " + millis(ends[i - 1]) + "ms").toList().toString();
+        private List<Pause> pauses(List<Operation> operations) {
+            // The start and the end of the run count as well: a group that stops acknowledging for good must show.
+            var ends = LongStream.concat(LongStream.of(0, endedAt), operations.stream()
+                    .filter(operation -> operation.kind() != Kind.GET && operation.known()).mapToLong(Operation::end)
+                    .filter(end -> end < endedAt)).sorted().toArray();
+            return java.util.stream.IntStream.range(1, ends.length)
+                    .mapToObj(i -> new Pause(ends[i - 1], ends[i] - ends[i - 1]))
+                    .sorted(Comparator.comparingLong(Pause::nanos).reversed()).limit(3).toList();
+        }
+
+        private record Pause(long at, long nanos) {
+            @Override
+            public String toString() {
+                return millis(nanos) + "ms at " + millis(at) + "ms";
+            }
         }
 
         private long now() {
             return System.nanoTime() - began;
         }
 
+        /** What the clock of a voter without skew shows now. Mutation IDs carry it. */
+        private long clockMillis() {
+            return PointFaultCluster.NOW + System.currentTimeMillis() - clockOrigin;
+        }
+
+        /**
+         * Fails unless {@code voter} may answer so. A voter that does not lead, stops or restarts is unavailable, or a
+         * request outlasts its deadline. Any other answer is a fault, unless the voter dies: then the connection may
+         * end in any way.
+         */
+        private void requireUsual(PointVoterProcess voter, StatusRuntimeException answer, long ageMillis) {
+            refused.increment();
+            var code = answer.getStatus().getCode();
+            if (code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED) {
+                return;
+            }
+            if (code == Status.Code.FAILED_PRECONDITION && ageMillis > EXPIRING_MILLIS) {
+                expired.increment();
+                return;
+            }
+            for (int i = 0; i < 100 && voter.isAlive(); i++) {
+                try {
+                    TimeUnit.MILLISECONDS.sleep(30);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (voter.isAlive()) {
+                throw new AssertionError("A running voter answered " + answer.getStatus() + " " + answer.getTrailers()
+                        + " to a request of age " + ageMillis + "ms at " + millis(now()) + "ms", answer);
+            }
+        }
+
         private boolean read(String client, String key, int slot) {
             long start = now();
+            var voter = cluster.voter(slot);
             try {
-                var answer = cluster.voter(slot).stub().withDeadlineAfter(2, TimeUnit.SECONDS)
+                var answer = voter.stub().withDeadlineAfter(2, TimeUnit.SECONDS)
                         .get(PointFaultCluster.get(ByteString.copyFromUtf8(key)));
                 history.add(new Operation(key, Kind.GET, answer.hasValue() ? answer.getValue().toStringUtf8() : null,
                         start, now(), client));
                 return true;
-            } catch (StatusRuntimeException | IllegalStateException unanswered) {
+            } catch (StatusRuntimeException unanswered) {
+                requireUsual(voter, unanswered, 0);
+                return false;
+            } catch (IllegalStateException starting) {
                 refused.increment();
                 return false;
             }
@@ -409,18 +474,29 @@ class PointHistoryStormIT {
                         continue;
                     }
                     long start = now();
+                    var voter = cluster.voter(slot);
                     try {
-                        var answer = cluster.voter(slot).futureStub().withDeadlineAfter(2, TimeUnit.SECONDS)
+                        var answer = voter.futureStub().withDeadlineAfter(2, TimeUnit.SECONDS)
                                 .get(PointFaultCluster.get(ByteString.copyFromUtf8(key)));
                         answer.addListener(() -> {
                             if (answer.state() == Future.State.SUCCESS) {
                                 var found = answer.resultNow();
                                 history.add(new Operation(key, Kind.GET, found.hasValue()
                                         ? found.getValue().toStringUtf8() : null, start, now(), "p" + slot));
-                            } else {
-                                refused.increment();
+                                open.release();
+                                return;
                             }
-                            open.release();
+                            // Not on this thread, which belongs to gRPC.
+                            Thread.ofVirtual().start(() -> {
+                                try {
+                                    requireUsual(voter, Status.fromThrowable(answer.exceptionNow())
+                                            .asRuntimeException(), 0);
+                                } catch (Throwable failed) {
+                                    failure.compareAndSet(null, failed);
+                                } finally {
+                                    open.release();
+                                }
+                            });
                         }, Runnable::run);
                     } catch (IllegalStateException starting) {
                         refused.increment();
@@ -434,18 +510,22 @@ class PointHistoryStormIT {
             }
         }
 
-        private record Mutation(PutRequest put, DeleteRequest delete) {}
+        private record Mutation(PutRequest put, DeleteRequest delete, long madeAt) {}
 
         private boolean send(Mutation mutation, int slot) {
+            var voter = cluster.voter(slot);
             try {
-                var stub = cluster.voter(slot).stub().withDeadlineAfter(2, TimeUnit.SECONDS);
+                var stub = voter.stub().withDeadlineAfter(2, TimeUnit.SECONDS);
                 if (mutation.put() != null) {
                     stub.put(mutation.put());
                 } else {
                     stub.delete(mutation.delete());
                 }
                 return true;
-            } catch (StatusRuntimeException | IllegalStateException unanswered) {
+            } catch (StatusRuntimeException unanswered) {
+                requireUsual(voter, unanswered, millis(now() - mutation.madeAt()));
+                return false;
+            } catch (IllegalStateException starting) {
                 refused.increment();
                 return false;
             }
@@ -456,6 +536,8 @@ class PointHistoryStormIT {
             private final Random random;
             private int asked;
             private final ArrayDeque<Mutation> acknowledged = new ArrayDeque<>();
+            /** Acknowledged mutations that wait until their outcome is about to expire. */
+            private final ArrayDeque<Mutation> aging = new ArrayDeque<>();
 
             Client(String name, Random random) {
                 this.name = name;
@@ -468,8 +550,19 @@ class PointHistoryStormIT {
                 try {
                     while (!ended) {
                         String key = "h" + now() / KEY_LIFE_NANOS + "-" + random.nextInt(KEYS);
-                        int choice = random.nextInt(100);
-                        if (choice < 45) {
+                        int choice = random.nextInt(130);
+                        if (choice >= 100) {
+                            // Nobody else writes this key, and no value of it is replaced before it was read.
+                            String own = "own-" + name + "-" + now() / KEY_LIFE_NANOS / 10;
+                            boolean seen = read(name, own, asked);
+                            while (!seen && !ended) {
+                                another();
+                                seen = read(name, own, asked);
+                            }
+                            if (seen) {
+                                mutate(own, choice >= 127);
+                            }
+                        } else if (choice < 45) {
                             // One in three goes to any voter: one that led before may still believe that it leads.
                             int slot = random.nextInt(3) == 0 ? random.nextInt(cluster.size()) : asked;
                             if (!read(name, key, slot) && slot == asked) {
@@ -477,6 +570,10 @@ class PointHistoryStormIT {
                             }
                         } else {
                             mutate(key, choice >= 90);
+                        }
+                        if (!aging.isEmpty() && millis(now() - aging.getFirst().madeAt()) > 57_000 + random.nextInt(8_000)
+                                && send(aging.removeFirst(), asked)) {
+                            resent.increment();
                         }
                         if (acknowledged.size() > 5 && random.nextInt(4) == 0) {
                             // The answer does not matter: it was acknowledged long ago and must not take effect again.
@@ -493,20 +590,20 @@ class PointHistoryStormIT {
             private void mutate(String key, boolean delete) throws InterruptedException {
                 int id = mutations.incrementAndGet();
                 var bytes = ByteString.copyFromUtf8(key);
-                var mutationId = PointFaultCluster.uuidV7(PointFaultCluster.NOW, id);
+                long start = now();
+                var mutationId = PointFaultCluster.uuidV7(clockMillis(), id);
                 String value = delete ? null : name + "-" + id;
                 var mutation = delete ? new Mutation(null, DeleteRequest.newBuilder().setKey(bytes)
-                        .setClusterIncarnation(cluster.incarnation()).setMutationId(mutationId).build())
+                        .setClusterIncarnation(cluster.incarnation()).setMutationId(mutationId).build(), start)
                         : new Mutation(PutRequest.newBuilder().setKey(bytes).setValue(ByteString.copyFromUtf8(value))
-                                .setClusterIncarnation(cluster.incarnation()).setMutationId(mutationId).build(), null);
+                                .setClusterIncarnation(cluster.incarnation()).setMutationId(mutationId).build(), null, start);
                 int attempts = random.nextInt(4) == 0 ? 1 : 40;
-                long start = now();
                 long end = LinearizableHistory.UNKNOWN;
                 for (int i = 0; i < attempts && end == LinearizableHistory.UNKNOWN; i++) {
                     if (send(mutation, asked)) {
                         end = now();
                         lastWritten = key;
-                        acknowledged.add(mutation);
+                        (random.nextInt(20) == 0 ? aging : acknowledged).add(mutation);
                     } else {
                         another();
                     }
