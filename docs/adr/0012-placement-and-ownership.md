@@ -34,4 +34,9 @@
 
 ## The limits 12 and 48
 
-PLACEHOLDER_LIMITS
+Measured on Linux with a modeled disk for each of three nodes, because the runner has only one real disk ([numbers and limits](../research/2026-12-23-m2-placement.md#voters-per-node-on-separate-disks)):
+
+- **12** gives the highest write rate on fast disks (2,651 and 3,115 puts a second with 240 writers) and as much as 4 voters on slow ones.
+- **48** works: every voter starts, no put fails and no voter stops. It writes about half as much as 12 on fast disks and a quarter less on slow ones. Part of that comes from the four processors that all three nodes share.
+
+Not measured: real separate disks, and 48 voters with full stores. The shared limits of decision 4 have to hold the memory of the latter.

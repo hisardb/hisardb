@@ -663,6 +663,10 @@ A process that runs voters calls `recover` when `voter-genesis` exists and `star
 
 **Limits.** A voter that an older build created and that died in its first start is still refused; its directory has to be removed by hand. Ratis only logs a failed write of `raft-meta.conf`; the file of the first start then stays, and a restart accepts it.
 
+## A lost voter cannot be replaced
+
+The three voters of a group are fixed. A voter whose disk is lost for good stays out: it cannot start again with an empty disk, and no other voter can take its place. The group goes on with two voters and stops serving if one of them fails ([known limit](../research/2026-12-22-m1-guarantees.md#known-limit-a-lost-voter-cannot-be-replaced)). Replacement is the milestone [M2B](../ROADMAP.md).
+
 ## Several voters in one process
 
 `RatisPointHost` holds one voter for each Raft group behind one peer endpoint (M2-00, [ADR 0003](../adr/0003-follower-checkpoint-install.md) decision 6). Each voter has its own directory, Raft log, store and checkpoints. The host has no routing and no client endpoint yet; those belong to M2-01. A single voter with a server of its own (`RatisPointNode.start` and `recover`) works as before.
