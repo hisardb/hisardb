@@ -703,11 +703,13 @@ A keyspace map divides the keys into ranges and gives each to one Raft group ([A
 
 **The map** is a YAML file (`KeyspaceMapFile`) with the cluster incarnation, an epoch, and for each range its bounds, group ID, three voters and preferred leader. A bound is `utf8:` and text or `hex:` and bytes. The deployment gives the SHA-256 digest of the canonical form separately, and a node whose file does not match does not start. A gap, an overlap, a wrong order, a group or a voter twice, an unknown field and more than 48 voters on a node are refused. The map does not change during the life of a cluster.
 
-**Ownership.** Every voter keeps the epoch, the digest, its group and its range. It refuses to start with another map, also at the same epoch. The leader checks the key before it proposes, and every voter checks map, group and range again when it applies. A committed command that fails this is a broken invariant and fences the voter before any effect.
+**Ownership.** Every voter keeps the epoch, the digest, its group and its range. It refuses to start with another map, also at the same epoch. The leader checks the key before it proposes, and every voter checks map, group and range again when it applies. A committed command that fails this is a broken invariant: it has no effect and stops the process.
+
+**The first start.** With a map, the leader of a new group proposes the bootstrap only after both other voters have confirmed the same map and group. A group with a voter that is down or has another map therefore does not begin. Independently of this, no voter stores an entry of another map or of a node without one: it refuses the message and logs an error once. A host takes only the voters that its map names.
 
 **Client endpoint.** `RatisPointHost.serveLoopback` opens one endpoint for all groups of the node. It does not forward: a request for a group that is led elsewhere gets `UNAVAILABLE` with a hint, and the [other answers](../specifications/point-api.md#deadlines-results-and-sdk-retries) are typed. A scan must stay inside one range until M2-02. Each group has its own page slots: 64 divided by the voters of the node, at least 2 and at most 16.
 
-**Preferred leaders.** After 60 s a healthy leader hands over to the voter that the map prefers, if that voter serves, has applied everything committed, has a low debt and enough space, and syncs in at most 30 ms or twice the leader's time. The writes of that group wait for at most 7 s and usually much less. Its open scans have to start again. The wait doubles with each attempt up to an hour and starts small again after two quiet hours. A handover at the debt bound goes first.
+**Preferred leaders.** After 60 s a healthy leader hands over to the voter that the map prefers, if that voter serves, has applied everything committed, has a low debt and enough space, and syncs in at most 30 ms or twice the leader's time. Meanwhile the group refuses every request, Gets included, with `LEADERSHIP_MOVING`: for at most about 8 s and usually much less. Its open scans have to start again. The wait doubles with each attempt up to an hour and starts small again after two quiet hours. A handover at the debt bound goes first.
 
 **Shared limits of a process:**
 
@@ -719,7 +721,7 @@ A keyspace map divides the keys into ranges and gives each to one Raft group ([A
 | `hisardb.point.process.checkpoints` | 2 | Checkpoints that are hashed and published at once |
 | `hisardb.point.preferred-leader.after-ms` | 60000 | How long another voter leads before it looks; 0 turns it off |
 
-One compaction step, one image fetch and one handover to a preferred leader run at a time. The space reserve and the headroom count once for each voter: with the defaults 12 voters need 24 GiB of free space and 48 need 96 GiB.
+One compaction step, one image fetch for an install, one for a rebuild at the start, and one handover to a preferred leader run at a time. Images that arrive claim the space that they will use, and no compaction step runs beside them, so that no two voters count on the same free bytes. An image waits for a step that already runs. A voter that waits for the fetch of another one ends its attempt when the term moves, because a new leader may need it for a majority. A checkpoint that waits more than 30 s for those of other voters is logged. The turns go in order, so on a node with 48 busy voters a group can wait for about two minutes and may hand over its leadership at its debt bound meanwhile. Limits of these rules: a node that restarts far below its reserve does not count the space that a slow replay of another voter still needs, and a voter whose compaction found another one under way asks again only at its next space sample that wants room, after 30 s. The space reserve and the headroom count once for each voter: with the defaults 12 voters need 24 GiB of free space and 48 need 96 GiB.
 
 **Tests.**
 
@@ -727,9 +729,11 @@ One compaction step, one image fetch and one handover to a preferred leader run 
 | --- | --- |
 | The division of the keys, the canonical digest, and files that are refused | `KeyspaceMapTest`, `KeyspaceMapFileTest` |
 | Commands and images of another map or group; formats without a map stay byte for byte | `OwnershipTest`, `PointPlacementIT` |
-| A voter with another map, live and at a restart; an install of an image of a range | `PointPlacementIT` |
+| A voter with another map or without one, as leader and as follower, at the first start, live and at a restart; an install and a rebuild from an image of a range | `PointPlacementIT` |
 | Every key through every node; stale routes; a retry that follows the leader; scan tokens | `PointRoutingIT` |
-| 48 voters; memory of their stores under writes; the order of the turns | `ProcessLimitsTest` |
+| 48 voters; memory of their stores under writes; the order of the turns; claims of free space | `ProcessLimitsTest` |
+| Two checkpoints at a time on a running host, while others wait and a waiting and a publishing voter restart | `PointSharedLimitsIT` |
+| An install that waits for the fetch of another voter ends with the term | `FollowerInstallTest` |
 | Leaders spread, come back after a restart, and stay away from a node that is slow or low on space | `PointPreferredLeaderIT` |
 | A group whose apply, lock or log stands still, on the shared endpoint | `PointStalledApplyIT` |
 | Three processes, four groups, clients through every node, seven kinds of faults at random; histories checked for linearizability; no write in a group without a quorum while the others go on | `PlacementHistoryStormIT` |

@@ -6,12 +6,12 @@
 
 1. **Ordered ranges.** The key space is divided into half-open intervals in unsigned byte order. They cover it without a gap or an overlap, and each belongs to one Raft group. HisarDB never changes a key to spread load. Keys that grow in order therefore all go to the last range, and the documentation for applications says so.
 2. **Groups on a node.** A node holds 12 voters by default and at most 48. It refuses to start with more. The number of groups is chosen when the cluster is created. On three nodes with three copies the default means 12 groups.
-3. **A fixed map in M2.** The map from ranges to groups, voters and preferred leaders does not change during the life of a cluster. It has an epoch and a digest over its canonical form. Every request between nodes, every command in a Raft log and the persisted identity of every voter carry them.
+3. **A fixed map in M2.** The map from ranges to groups, voters and preferred leaders does not change during the life of a cluster. It has an epoch and a digest over its canonical form. Every command in a Raft log and the persisted identity of every voter carry them. *(Amended while implementing M2-01: the accepted text also said "every request between nodes". [Below](#how-the-decisions-are-implemented-m2-01-december-23-2026) is what takes its place.)*
 4. **One RocksDB for each group,** as in M1. The process shares one block cache, one limit for memtables, one view of the free space of a volume, and limits for the checkpoints, compaction steps and installs that run at once.
 
 ## What must hold
 
-- A mutation is applied only by the group whose range holds its key. The owner checks cluster, epoch, digest and range before it proposes, and every voter checks them again when it applies. A committed command that fails this check is a broken invariant, and the voter is fenced before any effect.
+- A mutation is applied only by the group whose range holds its key. The owner checks cluster, epoch, digest and range before it proposes, and every voter checks them again when it applies. A committed command that fails this check is a broken invariant: it has no effect, and the process stops.
 - A voter that was created with one map never serves with another one, also at the same epoch.
 - The map comes with the deployment, and its digest is given separately. A node whose map does not match the digest does not start.
 - A stale or wrong route gets an error that names the epoch. It never leads to a write in another group.
@@ -35,10 +35,11 @@
 ## How the decisions are implemented (M2-01, December 23, 2026)
 
 - **Identity.** A voter of a mapped cluster persists epoch, digest, group and range with its genesis and in every checkpoint image, and its commands carry epoch, digest and group. A cluster without a map keeps its files and its log format byte for byte.
+- **Messages between nodes.** Raft messages carry only the group ID, because Ratis has no place for more. Instead a voter looks at the format, map and group of every command before it stores the entry, and takes none of another map. A leader with another map, or with none, therefore never gets a majority. In addition every voter confirms its map to the leader before the group begins, so that the mistake shows at the start and names the node. Status requests and image transfers between voters carry the identity. A map that changes (M2B) needs the epoch in Raft messages or another proof, and that is part of its design.
 - **Routing.** A node has one client endpoint for all its groups. It serves a request with its own voter or refuses it with a [typed reason](../specifications/point-api.md#deadlines-results-and-sdk-retries). It never forwards one, so a client needs the addresses of the nodes.
 - **Memory.** The block cache is one for all voters. The memtables and the Raft log cache are divided evenly. A common memtable limit of RocksDB would let the full memtables of idle groups make a busy one flush at every write.
 - **Space.** All voters of a node share a volume, so the reserve `R` and the headroom `H` of [ADR 0006](0006-storage-failure-restart-and-disk-full.md) count once for each voter. With the defaults of 1 GiB each, 12 voters need 24 GiB of free space to take Puts and 48 need 96 GiB.
-- **Turns.** Two checkpoints, one compaction step, one image fetch and one planned change of a leader run at a time in a process, in the order of asking. An interrupted or closed voter leaves the queue.
+- **Turns.** Two checkpoints, one compaction step, one image fetch for an install, one for a rebuild and one planned change of a leader run at a time in a process. All but the compaction steps go in the order of asking; a voter that finds a compaction step running tries again later. An interrupted or closed voter leaves the queue, and so does an install whose term has passed.
 - **Preferred leaders.** A healthy leader that is not the preferred one hands over after 60 seconds, if the preferred voter qualifies as for a [handover at the debt bound](0009-checkpoint-off-the-apply-path.md#amendment-hand-over-the-leadership-at-the-bound-m1-15-december-22-2026) and its syncs take at most 30 ms or twice the leader's. The wait doubles with each attempt up to an hour. The group's scan views are lost, as with every change of the leader.
 
 ## The limits 12 and 48
