@@ -18,6 +18,8 @@ Six of Ratis 3.2.1's classes are replaced ([README](../../ratis-patch/README.md)
 | A queued write can contradict committed entries | M1-36 | `RaftServerImpl` | [Drafted](2026-12-23-ratis-queued-append-truncates-committed-jira-draft.md), not filed |
 | An answer during an install names an entry the leader has not, and the voter stays behind | M1-41 | `RaftServerImpl` | [Drafted](2026-12-23-ratis-answer-during-install-jira-draft.md), not filed |
 
+One more fault was found after this decision, on December 23, 2026: parallel or failed writes leave `raft-meta.conf` or `raft-meta` unreadable, and the voter refuses every restart (M1-47; `RaftStorageImpl`, `RaftStorageMetadataFileImpl`; [drafted](2026-12-23-ratis-metadata-file-writes-jira-draft.md), not filed).
+
 HisarDB also works around the unsynced log at a start ([RATIS-2889](https://issues.apache.org/jira/browse/RATIS-2889), M1-19 to M1-31) without a patch.
 
 At least four of these nine faults can lose an acknowledged write or a vote in the wrong combination of failures (the skipped entries of M1-05, M1-22, M1-25, M1-36). M1-36 was found by reading, not by a test. More of this kind may remain, most likely around installs and restarts, where M1's last faults came from.
