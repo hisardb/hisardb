@@ -276,20 +276,30 @@ class PointRaftLogStartupSyncDiskFaultIT {
     }
 
     /** Waits until the follower's last log index equals the leader's, so that the next entry is the leader's Put. */
+    /** Ratis may append a metadata entry a little after a write, so the common last index has to stay for 500 ms. */
     private static void awaitSameLastIndex(PointVoterProcess follower, PointVoterProcess leader) throws Exception {
         var last = Pattern.compile("last=\\(t:\\d+, i:(-?\\d+)\\)");
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         String states = "";
+        String common = "";
+        int same = 0;
         while (System.nanoTime() < deadline) {
             var mine = last.matcher(follower.raftState());
             var theirs = last.matcher(leader.raftState());
             if (mine.find() && theirs.find() && mine.group(1).equals(theirs.group(1))) {
-                return;
+                same = mine.group(1).equals(common) ? same + 1 : 0;
+                common = mine.group(1);
+                if (same == 5) {
+                    return;
+                }
+            } else {
+                same = 0;
+                common = "";
             }
             states = follower.raftState() + " / " + leader.raftState();
             TimeUnit.MILLISECONDS.sleep(100);
         }
-        fail("The follower's log never reached the leader's last index: " + states);
+        fail("The follower's log never settled at the leader's last index: " + states);
     }
 
     /** Waits until the voter's Raft state reports its log flushed through {@code index}. */

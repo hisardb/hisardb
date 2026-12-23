@@ -122,6 +122,13 @@ class ValueCompactorTest {
             }
         }
 
+        /** The levels below level 0 that hold values. */
+        long sortedLevels() {
+            return db.getLiveFilesMetaData().stream()
+                    .filter(file -> new String(file.columnFamilyName(), StandardCharsets.US_ASCII).equals("values"))
+                    .map(org.rocksdb.LiveFileMetaData::level).filter(level -> level > 0).distinct().count();
+        }
+
         /** Replaces the image, which holds the tables that a step replaced. */
         void image() throws Exception {
             try (var checkpoint = Checkpoint.create(db)) {
@@ -377,10 +384,7 @@ class ValueCompactorTest {
     @ValueSource(ints = {10, 50})
     void stepsOfAThreeLevelStoreFitIntoTheHeadroom(int every) throws Exception {
         try (var store = threeLevels(every)) {
-            var levels = store.db.getLiveFilesMetaData().stream()
-                    .filter(file -> new String(file.columnFamilyName(), StandardCharsets.US_ASCII).equals("values"))
-                    .map(org.rocksdb.LiveFileMetaData::level).filter(level -> level > 0).distinct().count();
-            assertTrue(levels >= 3, "levels: " + levels);
+            assertTrue(store.sortedLevels() >= 3, "levels: " + store.sortedLevels());
             assertEquals(Outcome.NOTHING_LEFT, store.compactAll(HEADROOM - 1).outcome());
             store.assertNearLiveSize();
         }
@@ -739,6 +743,18 @@ class ValueCompactorTest {
             store.delete(key);
         }
         store.image();
+        store.settle();
+        // How much RocksDB leaves in the highest of the three levels depends on the timing of its compactions: from
+        // half a megabyte to nothing at all. New values for keys that are not deleted fill it again.
+        for (int key = 1; store.sortedLevels() < 3; key++) {
+            assertTrue(key < 6 * KIB, "a store of three levels: " + store.sortedLevels());
+            if (key % every != 0) {
+                store.put(key, 4 * KIB);
+            }
+            if (key % 64 == 0) {
+                store.settle();
+            }
+        }
         store.settle();
         store.image();
         return store;
