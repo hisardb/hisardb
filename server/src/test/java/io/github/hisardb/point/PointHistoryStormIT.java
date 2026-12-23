@@ -319,16 +319,14 @@ class PointHistoryStormIT {
                     return changed;
                 }
                 case FOLLOWER_CUT_OFF -> {
-                    cluster.isolate(follower);
+                    var voter = cluster.voter(follower);
+                    voter.refusedMessage();
                     int before = history.size();
-                    // What was on its way may still arrive.
-                    long settle = Math.min(100, step.millis() / 2);
-                    TimeUnit.MILLISECONDS.sleep(settle);
-                    long flushed = flushed(follower);
-                    TimeUnit.MILLISECONDS.sleep(step.millis() - settle);
-                    boolean stood = flushed >= 0 && flushed(follower) == flushed;
+                    cluster.isolate(follower);
+                    TimeUnit.MILLISECONDS.sleep(step.millis());
                     cluster.healAll();
-                    return stood && history.size() > before;
+                    // Its log may still grow meanwhile, by what it had received before.
+                    return voter.refusedMessage() && history.size() > before;
                 }
                 case SLOW_SYNC -> {
                     var voter = cluster.voter(step.follower() == 0 ? leader : follower);
@@ -371,14 +369,6 @@ class PointHistoryStormIT {
                     throw failed;
                 }
                 return false;
-            }
-        }
-
-        private long flushed(int slot) {
-            try {
-                return cluster.voter(slot).progress().flushed();
-            } catch (IOException | RuntimeException starting) {
-                return -1;
             }
         }
 

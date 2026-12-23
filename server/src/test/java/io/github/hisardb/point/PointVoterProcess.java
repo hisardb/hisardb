@@ -405,6 +405,11 @@ final class PointVoterProcess implements AutoCloseable {
         Files.writeString(control.resolve("stop"), "");
     }
 
+    /** Whether this child refused a message of a peer since the last call. */
+    boolean refusedMessage() throws IOException {
+        return Files.deleteIfExists(control.resolve("refused-message"));
+    }
+
     /** How many syncs and votes this child slowed down. */
     long slowedSyncs() throws IOException {
         Path log = control.resolve("slowed-syncs");
@@ -701,7 +706,15 @@ final class PointVoterProcess implements AutoCloseable {
             var allowed = new RatisPointNode.PeerMessageFilter() {
                 @Override
                 public boolean test(RaftPeerId sender, RaftPeerId receiver) {
-                    return !Files.exists(control.resolve("isolate")) && !Files.exists(control.resolve(senderFile(sender)));
+                    if (!Files.exists(control.resolve("isolate")) && !Files.exists(control.resolve(senderFile(sender)))) {
+                        return true;
+                    }
+                    try {
+                        Files.write(control.resolve("refused-message"), new byte[0]);
+                    } catch (IOException failure) {
+                        throw new UncheckedIOException(failure);
+                    }
+                    return false;
                 }
 
                 @Override
