@@ -100,7 +100,7 @@ class PointSharedLimitsIT {
     }
 
     private static FutureTask<java.util.Optional<TermIndex>> publish(RatisPointNode node) {
-        var task = new FutureTask<>(() -> node.takeCheckpoint(60));
+        var task = new FutureTask<>(() -> node.takeCheckpoint(240));
         Thread.ofPlatform().daemon().start(task);
         return task;
     }

@@ -94,9 +94,17 @@ case "$1" in
         device "$host" "$6" "$7" "${11:-0}"
         mounted "$host" "$work/groups-$groups/host-$host"
       done
-      java --enable-native-access=ALL-UNNAMED -Xmx5g -cp "$2" io.github.hisardb.point.NodeLossProbe \
-        "$work" "$groups" "$4" "$5" "${10}" "$8" "$9" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' \
-        | sed "s/^timeout/RESULT latency $6 us depth $7 values ${10} bytes MB\/s ${11:-0} timeout/"
+      # The warnings of Ratis go to a file. Its end is shown when a round fails.
+      if ! java --enable-native-access=ALL-UNNAMED -Xmx5g -Dhisardb.test.log.level=WARN -cp "$2" \
+          io.github.hisardb.point.NodeLossProbe "$work" "$groups" "$4" "$5" "${10}" "$8" "$9" \
+          2> "$RUNNER_TEMP/loss-$groups.log" \
+          | sed "s/^timeout/RESULT latency $6 us depth $7 values ${10} bytes MB\/s ${11:-0} timeout/"; then
+        cut -c1-600 "$RUNNER_TEMP/loss-$groups.log" | tail -n 400
+        exit 1
+      fi
+      echo "Broken append streams: $(grep -c 'keep nextIndex' "$RUNNER_TEMP/loss-$groups.log" || true)"
+      grep 'Failed appendEntries' "$RUNNER_TEMP/loss-$groups.log" | grep -o 'StatusRuntimeException.*' | cut -c1-160 \
+        | sort | uniq -c | sort -rn | head -n 10 || true
     done
     ;;
 esac

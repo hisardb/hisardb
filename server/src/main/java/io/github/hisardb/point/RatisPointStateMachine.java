@@ -280,6 +280,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 }
             }
             if (later) {
+                if (givenUp.getAsBoolean()) {
+                    throw new RatisPointNode.UnavailableException("The wait for a compaction was given up");
+                }
                 awaitCompaction(deadlineNanos);
                 continue;
             }
@@ -440,8 +443,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
             // The install checks the free space, which a step must not take meanwhile. No further one starts, and a
             // running one ends: canceling it would keep a voter that waits for space from ever compacting.
             while (compactionStepRuns) {
+                if (givenUp.getAsBoolean()) {
+                    throw new RatisPointNode.UnavailableException("The wait for a compaction step was given up");
+                }
                 try {
-                    snapshotLock.wait();
+                    snapshotLock.wait(50);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new IOException("Interrupted while waiting for a compaction step", interrupted);
@@ -458,6 +464,18 @@ final class RatisPointStateMachine extends BaseStateMachine {
     void pauseInstallAttempt() {
         synchronized (snapshotLock) {
             installAttempt = false;
+        }
+    }
+
+    /**
+     * Turns captures off again after {@link #pauseInstallAttempt}. Returns false if a publication or a compaction step is
+     * still under way, which {@link #beginInstallAttempt} then waits for.
+     */
+    boolean resumeInstallAttempt() {
+        synchronized (snapshotLock) {
+            installAttempt = true;
+            takeOutcomeLocked();
+            return pending == null && !compactionStepRuns;
         }
     }
 
@@ -804,19 +822,25 @@ final class RatisPointStateMachine extends BaseStateMachine {
         if (stepWouldWait()) {
             return ValueCompactor.Outcome.BUSY;
         }
-        long first;
-        ValueCompactor.Outcome outcome;
-        try (var space = limits.claimRest(room, 0)) {
-            first = space.bytes();
-            outcome = compactUnobstructed(first, false);
-        }
+        var first = new java.util.concurrent.atomic.AtomicLong();
+        var outcome = compactAsideImages(() -> first.updateAndGet(any -> room.getAsLong()), false);
         var last = outcome;
         while (last == ValueCompactor.Outcome.COMPACTED && !stepWouldWait()) {
-            try (var space = limits.claimRest(room, first / 2)) {
-                last = compactUnobstructed(space.bytes(), true);
-            }
+            last = compactAsideImages(() -> Math.max(0, room.getAsLong() - first.get() / 2), true);
         }
         return outcome;
+    }
+
+    /** One step, unless an image for a voter of this process arrives: both would count on the same free space. */
+    private ValueCompactor.Outcome compactAsideImages(java.util.function.LongSupplier room, boolean further) {
+        if (!limits.beginStep()) {
+            return ValueCompactor.Outcome.BUSY;
+        }
+        try {
+            return compactUnobstructed(room.getAsLong(), further);
+        } finally {
+            limits.endStep();
+        }
     }
 
     /**
@@ -1003,26 +1027,29 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private final java.util.concurrent.atomic.AtomicLong longestCheckpointWaitMillis =
             new java.util.concurrent.atomic.AtomicLong();
 
-    /** The longest time that a captured checkpoint of this voter waited for those of other voters. */
+    /** The longest time that a captured checkpoint waited for those of other voters, one that still waits included. */
     long longestCheckpointWaitMillis() {
         return longestCheckpointWaitMillis.get();
     }
 
     private Turns.Turn checkpointTurn(Publication publication) {
         long asked = System.nanoTime();
+        var logged = new java.util.concurrent.atomic.AtomicBoolean();
         try {
-            return limits.checkpoints().take(publication.cancelled()::get);
+            // Asked again and again while it waits, so that a wait without an end is seen too.
+            return limits.checkpoints().take(() -> {
+                long waited = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - asked);
+                longestCheckpointWaitMillis.accumulateAndGet(waited, Math::max);
+                if (waited > LONG_WAIT_MILLIS && !logged.getAndSet(true)) {
+                    LOG.log(System.Logger.Level.WARNING, "A checkpoint has waited " + waited + " ms for those of other"
+                            + " voters. The volume is slow or " + ProcessLimits.CHECKPOINTS_KEY + " is too low.");
+                }
+                return publication.cancelled().get();
+            });
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             publication.cancelled().set(true);
             return null;
-        } finally {
-            long waited = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - asked);
-            longestCheckpointWaitMillis.accumulateAndGet(waited, Math::max);
-            if (waited > LONG_WAIT_MILLIS) {
-                LOG.log(System.Logger.Level.WARNING, "A checkpoint waited " + waited + " ms for those of other voters."
-                        + " The volume is slow or " + ProcessLimits.CHECKPOINTS_KEY + " is too low.");
-            }
         }
     }
 
@@ -1486,7 +1513,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         return profile;
     }
 
-    synchronized boolean bootstrapApplied() {
+    boolean bootstrapApplied() {
         return bootstrapped;
     }
 
@@ -1740,7 +1767,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
-    synchronized boolean isFenced() {
+    /** Takes no lock: a voter whose apply stands still must be able to give up its place in a queue. */
+    boolean isFenced() {
         return failure != null;
     }
 

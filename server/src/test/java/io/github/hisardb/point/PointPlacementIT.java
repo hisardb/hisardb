@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -20,6 +21,8 @@ import org.apache.ratis.util.SizeInBytes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Two groups that divide the keys: A holds what lies below "m", B the rest (ADR 0012, M2-01c). */
 @Timeout(240)
@@ -41,7 +44,7 @@ class PointPlacementIT {
             cluster.put(B, "z", "in B", 4);
             int leader = cluster.awaitLeader(A, -1);
             var node = cluster.node(leader, A);
-            long flushed = node.logProgress().flushed();
+            long flushed = cluster.settled(node);
             for (var command : List.of(put(cluster, "m", 5), put(cluster, "z", 6),
                     new PointCommand.Delete(key("m"), cluster.incarnation,
                             PointFaultCluster.uuidV7(PointFaultCluster.NOW, 7), PointFaultCluster.NOW),
@@ -100,82 +103,101 @@ class PointPlacementIT {
         }
     }
 
-    /**
-     * A deployment that gave one node another map. Raft messages do not name the map, so that node could lead a group
-     * and have writes for a wrong range committed by voters that then refuse them. The group therefore does not begin.
-     */
+    /** A deployment that gave one node another map: the group does not begin, and the refusal names the node. */
     @Test
     void aGroupDoesNotBeginWhileAVoterHasAnotherMap() throws Exception {
         try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
             cluster.maps[2] = cluster.map("n");
-            for (int host = 0; host < HostCluster.HOSTS; host++) {
-                cluster.start(host);
+            startHosts(cluster);
+            lead(cluster, 0, A);
+            for (int leader : new int[] {0, 2}) {
+                lead(cluster, leader, A);
+                var others = leader == 2 ? "[point-0, point-1]" : "[point-2]";
+                cluster.await(() -> {
+                    var refused = refusal(cluster.node(leader, A).submit(bootstrap(cluster, leader, A)));
+                    return refused.contains("no confirmation from " + others);
+                }, "host " + leader + " finds the voters with another map");
             }
-            for (int host = 0; host < HostCluster.HOSTS; host++) {
-                cluster.awaitConfigured(host, A);
-                var node = cluster.node(host, A);
-                var bootstrap = new PointCommand.Bootstrap(cluster.incarnation, PointFaultCluster.NOW,
-                        node.clusterProfile());
-                var refused = assertThrows(ExecutionException.class,
-                        () -> node.submit(bootstrap).get(20, TimeUnit.SECONDS));
-                var others = host == 2 ? "[point-0, point-1]" : "[point-2]";
-                assertTrue(refused.getCause().getMessage().endsWith("no confirmation from " + others),
-                        refused.getCause().getMessage());
-            }
-            // Without a bootstrap nothing else is accepted, also by the voter with the other map when it leads.
-            cluster.await(() -> {
-                for (int host = 0; host < 2; host++) {
-                    if (cluster.node(host, A).isLeader()) {
-                        cluster.isolate(host, A);
-                        Thread.sleep(1_000);
-                        cluster.heal(host, A);
-                    }
-                }
-                return cluster.node(2, A).isLeader();
-            }, "the voter with the other map leads");
-            assertThrows(ExecutionException.class,
-                    () -> cluster.node(2, A).submit(put(cluster, "m", 1)).get(20, TimeUnit.SECONDS));
+            // Without a bootstrap nothing else is accepted, also by the voter with the other map while it leads.
+            refusal(cluster.node(2, A).submit(put(cluster, "m", 1)));
             assertEquals(List.of(), cluster.processStops);
         }
     }
 
-    /** Behind that check the voters still compare the map of each command, and stop before the first effect. */
-    @Test
-    void aVoterWithAnotherMapAppliesNothing() throws Exception {
+    /**
+     * A leader with another map, or without one, past the check of the bootstrap. No other voter takes its entries, so
+     * nothing that it proposes commits, and nobody stops. The voters with the right map begin the group without it.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void noVoterTakesTheEntriesOfAnotherMap(boolean withoutMap) throws Exception {
         try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
-            cluster.maps[2] = cluster.map("n");
+            cluster.maps[2] = withoutMap ? null : cluster.map("n");
+            startHosts(cluster);
+            lead(cluster, 2, A);
+            // Without a map the voter does not even ask.
+            var wrong = withoutMap ? cluster.node(2, A).submit(bootstrap(cluster, 2, A))
+                    : cluster.node(2, A).propose(bootstrap(cluster, 2, A));
+            refusal(wrong);
             for (int host = 0; host < HostCluster.HOSTS; host++) {
-                cluster.start(host);
+                assertFalse(cluster.node(host, A).machine().bootstrapApplied(), "host " + host);
             }
-            for (int group : new int[] {A, B}) {
-                cluster.await(() -> {
-                    for (int host = 0; host < 2; host++) {
-                        var node = cluster.node(host, group);
-                        try {
-                            node.propose(new PointCommand.Bootstrap(cluster.incarnation, PointFaultCluster.NOW,
-                                    node.clusterProfile())).get(1, TimeUnit.SECONDS);
-                            return true;
-                        } catch (ExecutionException | java.util.concurrent.TimeoutException notLeading) {
-                            // The other one may lead, or the third, which has to lose the role first.
-                        }
+
+            cluster.isolate(2, A);
+            cluster.await(() -> {
+                for (int host = 0; host < 2; host++) {
+                    if (cluster.node(host, A).isLeader()) {
+                        var begun = cluster.node(host, A).propose(bootstrap(cluster, host, A));
+                        return begun.handle((result, failure) -> failure == null).get(20, TimeUnit.SECONDS);
                     }
-                    if (cluster.node(2, group).isLeader()) {
-                        cluster.isolate(2, group);
-                        Thread.sleep(1_000);
-                        cluster.heal(2, group);
-                    }
-                    return false;
-                }, "a voter with the right map begins the group");
-                cluster.put(group, group == A ? "a" : "x", "1", 1 + group);
-                cluster.await(() -> !cluster.node(2, group).health().serving() && cluster.node(2, group).isFenced(),
-                        "the voter of group " + group + " is fenced");
-                var failure = String.valueOf(cluster.node(2, group).health().reason());
-                assertTrue(failure.contains("Committed point application failed"), failure);
-                cluster.put(group, group == A ? "b" : "y", "2", 10 + group);
+                }
+                return false;
+            }, "a voter with the right map begins the group");
+            cluster.put(A, "a", "1", 2);
+            cluster.heal(2, A);
+            Thread.sleep(2_000);
+            cluster.put(A, "b", "2", 3);
+            cluster.requireAll(A, new TreeMap<>(java.util.Map.of("a", "1", "b", "2")));
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                assertFalse(cluster.node(host, A).isFenced(), "host " + host);
             }
-            assertThrows(ExecutionException.class,
-                    () -> cluster.node(2, A).submit(new PointCommand.Get(key("a"))).get(20, TimeUnit.SECONDS));
+            assertFalse(cluster.node(2, A).machine().bootstrapApplied(), "it took none of theirs either");
+            assertEquals(List.of(), cluster.processStops);
         }
+    }
+
+    private static void startHosts(HostCluster cluster) throws Exception {
+        for (int host = 0; host < HostCluster.HOSTS; host++) {
+            cluster.start(host);
+        }
+        for (int host = 0; host < HostCluster.HOSTS; host++) {
+            cluster.awaitConfigured(host, A);
+        }
+    }
+
+    /** {@link HostCluster#lead} for a group that has not begun. */
+    private static void lead(HostCluster cluster, int wanted, int group) throws Exception {
+        cluster.await(() -> {
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                if (host != wanted && cluster.node(host, group).isLeader()) {
+                    cluster.isolate(host, group);
+                    Thread.sleep(1_000);
+                    cluster.heal(host, group);
+                }
+            }
+            return cluster.node(wanted, group).isLeader();
+        }, "host " + wanted + " leads");
+    }
+
+    private static PointCommand.Bootstrap bootstrap(HostCluster cluster, int host, int group) {
+        return new PointCommand.Bootstrap(cluster.incarnation, PointFaultCluster.NOW,
+                cluster.node(host, group).clusterProfile());
+    }
+
+    /** Why the operation failed. */
+    private static String refusal(java.util.concurrent.CompletableFuture<PointResult> operation) {
+        return String.valueOf(assertThrows(ExecutionException.class, () -> operation.get(20, TimeUnit.SECONDS))
+                .getCause().getMessage());
     }
 
     /** The host takes only the voters that the map gives it, with exactly the peers of the map. */

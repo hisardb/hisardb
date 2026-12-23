@@ -982,6 +982,37 @@ final class RatisPointStateMachineTest {
         }
     }
 
+    /** M2-01: the voters of a process compact one at a time, and not while an image for one of them arrives. */
+    @Test
+    void aCompactionStepDoesNotRunBesideThoseAndTheImagesOfOtherVoters() throws Exception {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION);
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            var limits = ProcessLimits.single();
+            machine.useLimits(limits);
+            machine.notifyConfigurationChanged(1, 0, RaftConfigurationProto.newBuilder()
+                    .addPeers(VOTER.getRaftPeerProto()).build());
+            machine.notifyTermIndexUpdated(1, 0);
+            machine.applyTransaction(transaction(machine, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100)))).join();
+            for (int index = 2; index <= 3; index++) {
+                machine.applyTransaction(transaction(machine, 1, index, PointCommandCodec.encode(new PointCommand.Put(
+                        ByteString.copyFromUtf8("k"), ByteString.copyFromUtf8("v" + index), INCARNATION,
+                        mutationId(100, index), 100)))).join();
+                assertEquals(index, snapshot(machine));
+            }
+            try (var other = limits.compactions().tryTake()) {
+                assertEquals(ValueCompactor.Outcome.BUSY, machine.compactDeletedValues(() -> Long.MAX_VALUE));
+            }
+            try (var image = limits.claim(() -> 10, 10)) {
+                assertEquals(ValueCompactor.Outcome.BUSY, machine.compactDeletedValues(() -> Long.MAX_VALUE));
+            }
+            assertEquals(0, machine.compactions());
+            assertEquals(ValueCompactor.Outcome.COMPACTED, machine.compactDeletedValues(() -> Long.MAX_VALUE));
+            assertTrue(limits.idle());
+        }
+    }
+
     /** ADR 0007: a step that fails on the storage stops the voter, and its outcome does not ask for another try. */
     @Test
     void aCompactionStepThatFailsOnTheStorageEndsTheSeries() throws Exception {

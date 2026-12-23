@@ -43,6 +43,8 @@ import org.apache.ratis.thirdparty.io.grpc.Status;
  * passes the {@link PeerGate} of the voter it names.
  */
 final class PeerServer implements AutoCloseable {
+    private static final System.Logger LOG = System.getLogger(PeerServer.class.getName());
+
     /** One instance of a voter. A voter that restarts in the same process gets a new member. */
     static final class Member {
         private final RaftGroupId groupId;
@@ -50,6 +52,8 @@ final class PeerServer implements AutoCloseable {
         private final CheckpointTransferService transfer;
         private final BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage;
         private final PeerGate gate;
+        /** Whether a refusal was logged: a leader sends the same entries again and again. */
+        private volatile boolean refused;
 
         Member(RaftGroupId groupId, RatisPointStateMachine machine, CheckpointTransferService transfer,
                 BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, boolean open) {
@@ -62,6 +66,33 @@ final class PeerServer implements AutoCloseable {
 
         PeerGate gate() {
             return gate;
+        }
+
+        /**
+         * Whether every command in {@code append} is one for this voter. Raft messages name only the group, so a leader
+         * with another map, without one or of an older build would otherwise have this voter store and acknowledge what
+         * it can never apply: the write would count as replicated, and the voters that got it would stop for good.
+         */
+        private boolean takes(AppendEntriesRequestProto append) {
+            for (var entry : append.getEntriesList()) {
+                if (!entry.hasStateMachineLogEntry()) {
+                    continue;
+                }
+                var data = entry.getStateMachineLogEntry().getLogData();
+                var head = data.substring(0, Math.min(data.size(), PointCommandCodec.HEAD_BYTES));
+                if (!PointCommandCodec.isFor(com.google.protobuf.ByteString.copyFrom(head.asReadOnlyByteBuffer()),
+                        machine.ownership())) {
+                    if (!refused) {
+                        refused = true;
+                        LOG.log(System.Logger.Level.ERROR, "Group " + groupId + ": refused entry " + entry.getIndex()
+                                + " of term " + entry.getTerm() + " from "
+                                + append.getServerRequest().getRequestorId().toStringUtf8()
+                                + ". That node has another keyspace map, none, or an incompatible build.");
+                    }
+                    return false;
+                }
+            }
+            return true;
         }
     }
 
@@ -294,6 +325,12 @@ final class PeerServer implements AutoCloseable {
                     var member = memberOf(header.groupId());
                     if (!allowed(member, message, RaftPeerId.valueOf(header.sender()))) {
                         reject(Status.UNAVAILABLE.withDescription("Raft peer path is unavailable"));
+                        return;
+                    }
+                    if (member != null && message instanceof AppendEntriesRequestProto append
+                            && !member.takes(append)) {
+                        reject(Status.FAILED_PRECONDITION.withDescription(
+                                "The entries belong to another keyspace map or format"));
                         return;
                     }
                     var named = member == null ? null : member.gate;

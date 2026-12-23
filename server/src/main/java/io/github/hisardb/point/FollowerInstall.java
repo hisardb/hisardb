@@ -327,34 +327,36 @@ final class FollowerInstall implements AutoCloseable {
 
     /** One try: fetch, verify, fence, publish. Returns the position that is now this follower's published base. */
     private TermIndex once(Attempt attempt) throws IOException, InterruptedException {
-        var own = ownBase(attempt);
-        if (own != null) {
-            return own;
-        }
-        CheckpointStage.Staged staged;
-        var turn = limits.fetches().tryTake();
-        if (turn == null) {
-            // Captures may run meanwhile, as between two tries.
-            machine.pauseInstallAttempt();
-            // A closing voter interrupts this thread.
-            turn = limits.fetches().take(() -> givenUp(attempt));
-            if (turn == null) {
-                throw new RatisPointNode.UnavailableException("The attempt ended while other voters fetched");
-            }
-            try {
-                own = ownBase(attempt);
-            } catch (IOException | RuntimeException | Error failure) {
-                turn.close();
-                throw failure;
-            }
-        }
-        try (var held = turn) {
+        boolean waited = false;
+        while (true) {
+            var own = ownBase(attempt);
             if (own != null) {
                 return own;
             }
-            staged = fetchFromLeader();
+            var turn = limits.fetches().tryTake();
+            if (turn == null) {
+                if (!waited) {
+                    // Captures may run meanwhile, as between two tries.
+                    machine.pauseInstallAttempt();
+                }
+                // A closing voter interrupts this thread.
+                turn = limits.fetches().take(() -> givenUp(attempt));
+            }
+            if (turn == null) {
+                throw new RatisPointNode.UnavailableException("The attempt ended while other voters fetched");
+            }
+            CheckpointStage.Staged staged;
+            try (var held = turn) {
+                // A capture that began meanwhile may wait for those of other voters. Not with the turn in hand: this
+                // voter then queues again, once and without another capture.
+                if (!machine.resumeInstallAttempt() || machine.getLastAppliedTermIndex().getIndex() >= needIndex) {
+                    waited = true;
+                    continue;
+                }
+                staged = fetchFromLeader();
+            }
+            return publishFetched(staged);
         }
-        return publishFetched(staged);
     }
 
     /** What an answer must cover. Only grows while an attempt runs. */

@@ -57,23 +57,21 @@ final class ProcessLimits implements AutoCloseable {
     private final Turns handovers = new Turns(1);
     /** The voters whose need was checked when they started and that did not end since. Guarded by this. */
     private final Set<RaftGroupId> admitted = new HashSet<>();
-    /** Free bytes that work under way will still use, and that nobody else may count on. Guarded by this. */
+    /** Free bytes that arriving images will still use, and that nobody else may count on. Guarded by this. */
     private long claimed;
+    /** Images that arrive or wait for a running compaction step. Guarded by this. */
+    private int images;
+    /** Whether a compaction step runs, which may use all the room it found. Guarded by this. */
+    private boolean stepRuns;
 
-    /** Free space that one piece of work will use. */
+    /** The free space that an arriving image will use. */
     final class Claim implements AutoCloseable {
         private long left;
+        private boolean ended;
 
         private Claim(long bytes) {
             left = bytes;
             claimed += bytes;
-        }
-
-        /** What is claimed and not used yet. */
-        long bytes() {
-            synchronized (ProcessLimits.this) {
-                return left;
-            }
         }
 
         /** {@code bytes} are written now, so the volume itself shows them. */
@@ -88,7 +86,13 @@ final class ProcessLimits implements AutoCloseable {
         /** Gives back what was not used. */
         @Override
         public void close() {
-            used(Long.MAX_VALUE);
+            synchronized (ProcessLimits.this) {
+                used(Long.MAX_VALUE);
+                if (!ended) {
+                    ended = true;
+                    images--;
+                }
+            }
         }
     }
 
@@ -188,26 +192,48 @@ final class ProcessLimits implements AutoCloseable {
     }
 
     /**
-     * Claims {@code bytes} of the free space {@code room}, which is read here, or returns null if other claims leave
-     * less. Two voters could otherwise both count on the same free bytes.
+     * Claims {@code bytes} of the free space {@code room} for an image, or returns null if other images leave less. Two
+     * voters could otherwise both count on the same free bytes. An image goes before compaction steps, as within one
+     * voter: a voter that installs takes no entries. So this waits for a running step and keeps further ones off.
      */
-    synchronized Claim claim(java.util.function.LongSupplier room, long bytes) {
-        return room.getAsLong() - claimed < bytes ? null : new Claim(bytes);
+    synchronized Claim claim(java.util.function.LongSupplier room, long bytes) throws InterruptedException {
+        images++;
+        boolean claims = false;
+        try {
+            while (stepRuns) {
+                wait();
+            }
+            claims = room.getAsLong() - claimed >= bytes;
+            return claims ? new Claim(bytes) : null;
+        } finally {
+            if (!claims) {
+                images--;
+            }
+        }
     }
 
-    /** Claims all of {@code room} that others left, except {@code spared} bytes. That can be nothing. */
-    synchronized Claim claimRest(java.util.function.LongSupplier room, long spared) {
-        return new Claim(Math.max(0, room.getAsLong() - claimed - spared));
+    /** Whether a compaction step may use the free space now. If so, {@link #endStep} must follow. */
+    synchronized boolean beginStep() {
+        if (stepRuns || images > 0) {
+            return false;
+        }
+        stepRuns = true;
+        return true;
+    }
+
+    synchronized void endStep() {
+        stepRuns = false;
+        notifyAll();
     }
 
     /** Whether no voter holds or waits for a turn or claims space. */
     boolean idle() {
         return checkpoints.idle() && compactions.idle() && fetches.idle() && rebuilds.idle()
-                && handovers.idle() && unclaimed();
+                && handovers.idle() && spaceIsFree();
     }
 
-    private synchronized boolean unclaimed() {
-        return claimed == 0;
+    private synchronized boolean spaceIsFree() {
+        return claimed == 0 && images == 0 && !stepRuns;
     }
 
     /** Only after every store has closed. */

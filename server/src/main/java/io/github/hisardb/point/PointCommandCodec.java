@@ -91,6 +91,26 @@ final class PointCommandCodec {
         };
     }
 
+    /** The bytes that {@link #isFor} reads at most. */
+    static final int HEAD_BYTES = Integer.BYTES + 2 + Ownership.STAMP_BYTES;
+
+    /**
+     * Whether a command that begins with {@code bytes} is written in the format, for the map and for the group of
+     * {@code ownership}. {@link #decode} compares the key as well.
+     */
+    static boolean isFor(ByteString bytes, Ownership ownership) {
+        int head = Integer.BYTES + 2;
+        if (bytes.size() < head || bytes.substring(0, Integer.BYTES).asReadOnlyByteBuffer().getInt() != MAGIC) {
+            return false;
+        }
+        int version = bytes.byteAt(Integer.BYTES);
+        if (ownership == null) {
+            return version == VERSION || version == VERSION_WITHOUT_PROFILE;
+        }
+        return version == VERSION_WITH_OWNERSHIP && bytes.size() >= head + Ownership.STAMP_BYTES
+                && bytes.substring(head, head + Ownership.STAMP_BYTES).equals(ownership.stamp());
+    }
+
     /** For a group without a keyspace map. */
     static PointCommand decode(ByteString bytes) {
         return decode(bytes, null);

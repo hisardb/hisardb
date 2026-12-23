@@ -79,6 +79,10 @@ final class HostCluster implements AutoCloseable {
         Arrays.fill(maps, bounds.isEmpty() ? null : map(bounds));
     }
 
+    private KeyspaceMap mapOf(int host) {
+        return maps.length == 0 ? null : maps[host];
+    }
+
     /** A map of epoch 1 that gives the groups the keys between {@code bounds}. Host {@code g % 3} should lead group g. */
     KeyspaceMap map(String... bounds) {
         return map(Arrays.stream(bounds).map(ByteString::copyFromUtf8).toList());
@@ -175,7 +179,8 @@ final class HostCluster implements AutoCloseable {
             }
             processStops.add(host + ": " + reason + " " + text);
         };
-        return maps.length == 0 ? RatisPointHost.open(hostRoot(host), id(host), port, groups.size(), tuning, stop)
+        return mapOf(host) == null
+                ? RatisPointHost.open(hostRoot(host), id(host), port, groups.size(), tuning, stop)
                 : RatisPointHost.open(hostRoot(host), id(host), port, maps[host], tuning, stop);
     }
 
@@ -183,7 +188,7 @@ final class HostCluster implements AutoCloseable {
         BiPredicate<RaftPeerId, RaftPeerId> connected = (sender, receiver) ->
                 !cut.contains(group + sender.toString()) && !cut.contains(group + receiver.toString());
         return new RatisPointHost.Voter(voterRoot(host, group), groups.get(group), incarnation,
-                maps.length == 0 ? null : Ownership.of(maps[host], groupId(group).getUuid()),
+                mapOf(host) == null ? null : Ownership.of(maps[host], groupId(group).getUuid()),
                 index -> logHooks.getOrDefault(group, i -> {}).accept(index), (term, index, command) -> {
                     var hook = applyHooks.get(group);
                     if (hook != null) {

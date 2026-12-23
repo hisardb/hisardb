@@ -1389,7 +1389,7 @@ final class RatisPointNode implements AutoCloseable {
 
     CompletableFuture<PointResult> submit(PointCommand command) {
         if (command instanceof PointCommand.Bootstrap && stateMachine.ownership() != null
-                && !stateMachine.bootstrapApplied()) {
+                && !stateMachine.bootstrapApplied() && leads()) {
             // A thread of its own, because it waits for the answers of the other voters.
             return CompletableFuture.runAsync(this::requireOneMap, task -> Thread.ofVirtual()
                     .name("point-bootstrap-check").start(task)).thenCompose(agreed -> propose(command));
@@ -1398,11 +1398,9 @@ final class RatisPointNode implements AutoCloseable {
     }
 
     /**
-     * Before a group of a mapped cluster begins, every voter must say that it has this map and this identity. Raft
-     * messages name only the group, so a voter with another map could otherwise lead the group and get writes for a
-     * wrong range committed by voters that would refuse them at the apply. A voter keeps its identity for good, and
-     * nothing is acknowledged before the bootstrap, so once is enough. All voters and not a majority: an entry that
-     * counts on the log of a voter that can never apply it has one copy less than it seems.
+     * Before a group of a mapped cluster begins, every voter must say that it has this map and this identity. A voter
+     * takes no entry of another map ({@link PeerServer.Member}), so a wrong one can do no damage, but the group would run
+     * with one copy less. This finds the mistake at the start and names the node.
      */
     private void requireOneMap() {
         try {
@@ -1415,6 +1413,15 @@ final class RatisPointNode implements AutoCloseable {
             }
         } catch (InterruptedException interrupted) {
             throw new java.util.concurrent.CompletionException(interrupted);
+        }
+    }
+
+    /** Whether this voter leads now. One that does not answers with the leader that it knows, without the check. */
+    private boolean leads() {
+        try {
+            return isLeader();
+        } catch (IOException closed) {
+            return false;
         }
     }
 

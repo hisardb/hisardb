@@ -267,7 +267,9 @@ jobs:
           javac -d "$RUNNER_TEMP/probe" -cp "server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
             server/src/test/java/io/github/hisardb/point/PointFaultCluster.java \
             server/src/test/java/io/github/hisardb/point/HostCluster.java \
-            server/src/test/java/io/github/hisardb/point/NodeLossProbe.java
+            server/src/test/java/io/github/hisardb/point/NodeLossProbe.java \
+            server/src/test/java/io/github/hisardb/testlog/ChildLogProvider.java
+          cp -r server/src/test/resources/META-INF "$RUNNER_TEMP/probe/"
       - name: Measure
         shell: bash
         env:

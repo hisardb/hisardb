@@ -206,6 +206,9 @@ final class CheckpointFetcher {
                 for (var file : manifest.files()) {
                     receiveFile(stream, file, data.resolve(file.name()), space);
                 }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new java.io.InterruptedIOException("Interrupted while waiting for a compaction step");
             }
             if (!stream.hasNext() || !stream.next().hasFooter()) {
                 throw new StorageErrors.TransferFailed(

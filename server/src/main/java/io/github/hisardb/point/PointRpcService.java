@@ -453,7 +453,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         return reply;
     }
 
-    private static RuntimeException requestFailure(Throwable failure) {
+    static RuntimeException requestFailure(Throwable failure) {
         while (failure instanceof CompletionException && failure.getCause() != null) {
             failure = failure.getCause();
         }

@@ -131,4 +131,28 @@ class OwnershipTest {
         }
         return new KeyspaceMap(INCARNATION, epoch, ranges);
     }
+
+    /** M2-01: what a voter looks at before it stores an entry. */
+    @Test
+    void theHeadTellsTheMapTheGroupAndTheFormat() {
+        var id = new java.util.UUID(1, 1);
+        var digest = ByteString.copyFrom(new byte[KeyspaceMap.DIGEST_BYTES]);
+        var own = new Ownership(1, digest, id, ByteString.EMPTY, null);
+        var others = new Ownership[] {null, new Ownership(2, digest, id, ByteString.EMPTY, null),
+                new Ownership(1, digest, new java.util.UUID(1, 2), ByteString.EMPTY, null)};
+        var command = new PointCommand.Get(ByteString.copyFromUtf8("k"));
+        var mine = PointCommandCodec.encode(command, own);
+        assertTrue(PointCommandCodec.isFor(mine, own));
+        for (var other : others) {
+            assertFalse(PointCommandCodec.isFor(mine, other));
+            assertFalse(PointCommandCodec.isFor(PointCommandCodec.encode(command, other), own));
+        }
+        var unmapped = PointCommandCodec.encode(command);
+        assertTrue(PointCommandCodec.isFor(unmapped, null));
+        for (int length = 0; length < 6; length++) {
+            assertFalse(PointCommandCodec.isFor(unmapped.substring(0, length), null));
+            assertFalse(PointCommandCodec.isFor(mine.substring(0, length), own));
+        }
+        assertFalse(PointCommandCodec.isFor(mine.substring(0, 6 + Ownership.STAMP_BYTES - 1), own));
+    }
 }

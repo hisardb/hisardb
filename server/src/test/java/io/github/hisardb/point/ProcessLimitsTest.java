@@ -176,28 +176,37 @@ class ProcessLimitsTest {
 
     /** An image that arrives and a compaction step must not both count on the same free bytes. */
     @Test
-    void twoVotersDoNotCountOnTheSameFreeSpace() {
+    void twoVotersDoNotCountOnTheSameFreeSpace() throws Exception {
         var limits = ProcessLimits.shared(2, new RaftProperties());
         try (limits) {
             var free = new java.util.concurrent.atomic.AtomicLong(100);
             try (var image = limits.claim(free::get, 70)) {
                 assertNull(limits.claim(free::get, 31));
-                try (var step = limits.claimRest(free::get, 0)) {
-                    assertEquals(30, step.bytes());
-                    assertNull(limits.claim(free::get, 1));
-                }
+                assertFalse(limits.beginStep(), "no compaction while an image arrives");
                 // 50 bytes of the image arrive: the volume shows them, and the claim shrinks with them.
                 free.set(50);
                 image.used(50);
-                try (var step = limits.claimRest(free::get, 10)) {
-                    assertEquals(20, step.bytes());
-                }
-                try (var step = limits.claimRest(free::get, 40)) {
-                    assertEquals(0, step.bytes(), "never less than nothing");
-                }
+                limits.claim(free::get, 30).close();
+                assertNull(limits.claim(free::get, 31));
                 assertFalse(limits.idle());
             }
             limits.claim(free::get, 50).close();
+            assertTrue(limits.idle());
+
+            // An image that comes while a step runs waits for it, and no further step starts before it.
+            assertTrue(limits.beginStep());
+            assertFalse(limits.beginStep());
+            var arrives = new java.util.concurrent.FutureTask<>(() -> limits.claim(free::get, 50));
+            var thread = Thread.ofPlatform().start(arrives);
+            while (thread.getState() != Thread.State.WAITING) {
+                Thread.sleep(1);
+            }
+            limits.endStep();
+            try (var image = arrives.get()) {
+                assertFalse(limits.beginStep());
+            }
+            assertTrue(limits.beginStep());
+            limits.endStep();
             assertTrue(limits.idle());
         }
     }

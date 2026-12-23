@@ -575,12 +575,13 @@ class PointFollowerInstallIT {
 
     /**
      * Whether the thread waits inside the state machine: blocked on a lock, or, since ADR 0009 decision A6, waiting for
-     * a pending publication without holding one.
+     * a pending publication without holding one. That wait looks from time to time whether the attempt is given up.
      */
     private static boolean blocked(String threadName) {
         return Thread.getAllStackTraces().entrySet().stream()
                 .anyMatch(e -> e.getKey().getName().equals(threadName)
-                        && (e.getKey().getState() == Thread.State.BLOCKED || e.getKey().getState() == Thread.State.WAITING)
+                        && java.util.EnumSet.of(Thread.State.BLOCKED, Thread.State.WAITING,
+                                Thread.State.TIMED_WAITING).contains(e.getKey().getState())
                         && java.util.Arrays.stream(e.getValue())
                                 .anyMatch(f -> f.getClassName().endsWith(".RatisPointStateMachine")));
     }
