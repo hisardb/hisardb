@@ -62,8 +62,8 @@ final class RocksPointStore implements AutoCloseable {
     private ClusterProfile pendingProfile;
     private CheckpointManifest.Identity checkpointIdentity;
     private byte[] pendingCheckpointBinding;
-    private IOException failure;
-    private boolean closed;
+    private volatile IOException failure;
+    private volatile boolean closed;
 
     private record State(long term, long index, long watermark, int outcomeCount) {}
 
@@ -749,12 +749,14 @@ final class RocksPointStore implements AutoCloseable {
         }
     }
 
-    synchronized void ensureHealthy() throws IOException {
+    /** Without the store's monitor, which an apply holds for its whole length. */
+    void ensureHealthy() throws IOException {
         if (closed) {
             throw new StorageErrors.Inactive("Point store is closed");
         }
-        if (failure != null) {
-            throw new StorageErrors.Inactive("Point store is fenced", failure);
+        var failed = failure;
+        if (failed != null) {
+            throw new StorageErrors.Inactive("Point store is fenced", failed);
         }
     }
 

@@ -54,7 +54,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile InstallObserver installObserver;
     private volatile FollowerInstall install;
     /** This voter's own switches (ADR 0003 decision 8); every voter of the cluster must run the committed ones. */
-    private ClusterProfile profile = ClusterProfile.REFERENCE;
+    private volatile ClusterProfile profile = ClusterProfile.REFERENCE;
     /** True from adoption until the reload has finished: nothing may apply, checkpoint or serve in between. */
     private volatile boolean installing;
     private volatile TermIndex pendingInstall;
@@ -62,9 +62,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile Runnable beforeApply = () -> {};
     /** The last entry whose apply was skipped for the present install, or -1. */
     private long lastSkipped = -1;
-    private IOException failure;
-    private boolean bootstrapped;
-    private boolean closing;
+    // Written under the monitor. Requests read these without it, because an apply holds it for its whole length
+    // (M1-39).
+    private volatile IOException failure;
+    private volatile boolean bootstrapped;
+    private volatile boolean closing;
     /** Set when the node closes itself, as opposed to Ratis closing a failed division. */
     private boolean orderlyClose;
     /** Set once the node has started: from then on a close that the node did not start fails stop (M1-04j). */
@@ -104,7 +106,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile boolean reloadDue;
     /** {@link #reinitialize} has not returned yet. */
     private boolean reloadRuns;
-    private boolean stopped;
+    private volatile boolean stopped;
     private volatile ScanRegistry scans;
 
     RatisPointStateMachine(RocksPointStore store, RaftGroup group, com.google.protobuf.ByteString incarnation) {
@@ -1051,7 +1053,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /** Fails when the machine is closing or fenced. Safe to call from any thread. */
-    synchronized void checkActive() throws IOException {
+    void checkActive() throws IOException {
         ensureActive();
     }
 
@@ -1074,7 +1076,12 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
-    synchronized void ensureReady() throws IOException {
+    /**
+     * Fails unless this voter serves. Without the monitor, so that a request never waits for a running apply: the
+     * answer can be out of date as soon as it is given, as it could once the monitor was released. A request that
+     * passes and then meets a fence ends through its proposal, or was applied before.
+     */
+    void ensureReady() throws IOException {
         ensureActive();
         if (!bootstrapped) {
             throw new RatisPointNode.UnavailableException("The committed point bootstrap has not been applied");
@@ -1088,10 +1095,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * Whether this node serves requests and, if not, why (ADR 0008 decision 3): a transient refusal, such as an install
      * or a close, or the reason of a fail stop that left the process running, as in-process tests do.
      */
-    synchronized RatisPointNode.Health health() {
-        if (failure != null) {
+    RatisPointNode.Health health() {
+        var failed = failure;
+        if (failed != null) {
             // A fail stop also marks an install as running, to block reloads: report the failure, not that.
-            return new RatisPointNode.Health(false, stopped, failure.getMessage());
+            return new RatisPointNode.Health(false, stopped, failed.getMessage());
         }
         try {
             ensureReady();
@@ -1101,12 +1109,16 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
-    synchronized void replyWhileReady(Runnable reply) throws IOException {
+    /**
+     * Runs {@code reply} if this voter serves. A fence that comes at the same time does not make the reply wrong: what
+     * it says was committed and applied before.
+     */
+    void replyWhileReady(Runnable reply) throws IOException {
         ensureReady();
         reply.run();
     }
 
-    synchronized void checkAdmission(PointCommand command) throws IOException {
+    void checkAdmission(PointCommand command) throws IOException {
         if (command instanceof PointCommand.Bootstrap bootstrap) {
             if (replayThroughIndex >= 0) {
                 ensureReady();
@@ -1125,20 +1137,32 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     private void ensureActive() throws IOException {
-        if (installing) {
-            throw new RatisPointNode.UnavailableException("A checkpoint is being installed");
+        while (true) {
+            if (installing) {
+                throw new RatisPointNode.UnavailableException("A checkpoint is being installed");
+            }
+            if (closing) {
+                throw new RatisPointNode.UnavailableException("The point node is closing");
+            }
+            var failed = failure;
+            if (failed != null) {
+                throw failed;
+            }
+            var checked = store;
+            try {
+                checked.ensureHealthy();
+                return;
+            } catch (IOException unhealthy) {
+                if (checked == store && !installing && !closing && failure == null) {
+                    throw unhealthy;
+                }
+                // An install replaced this store, or the reason for its end is known by now: look again.
+            }
         }
-        if (closing) {
-            throw new RatisPointNode.UnavailableException("The point node is closing");
-        }
-        if (failure != null) {
-            throw failure;
-        }
-        store.ensureHealthy();
     }
 
     @Override
-    public synchronized TransactionContext startTransaction(RaftClientRequest request) throws IOException {
+    public TransactionContext startTransaction(RaftClientRequest request) throws IOException {
         ensureActive();
         if (!(request.getMessage() instanceof LocalCommand)) {
             throw new StorageErrors.CheckFailed("Point commands require the local admission path");

@@ -39,6 +39,7 @@ final class HostCluster implements AutoCloseable {
     final List<String> processStops = new CopyOnWriteArrayList<>();
     private final Set<String> cut = ConcurrentHashMap.newKeySet();
     private final Map<Integer, LongConsumer> logHooks = new ConcurrentHashMap<>();
+    private final Map<Integer, RocksPointStore.BeforeWrite> applyHooks = new ConcurrentHashMap<>();
     private final Consumer<RaftProperties> tuning;
 
     HostCluster(Path directory, int groupCount, Consumer<RaftProperties> tuning) throws IOException {
@@ -65,6 +66,20 @@ final class HostCluster implements AutoCloseable {
     /** Runs on the log worker of every voter of {@code group} in this process. Set it before the voters start. */
     void onLogFlush(int group, LongConsumer hook) {
         logHooks.put(group, hook);
+    }
+
+    /** Runs inside the apply of every voter of {@code group} in this process, before its store writes. */
+    void onApply(int group, RocksPointStore.BeforeWrite hook) {
+        applyHooks.put(group, hook);
+    }
+
+    /** Moves the leadership of {@code group} to {@code host} by cutting off whoever leads instead. */
+    void lead(int group, int host) throws Exception {
+        for (int leader = awaitLeader(group, -1); leader != host; leader = awaitLeader(group, -1)) {
+            isolate(leader, group);
+            awaitLeader(group, leader);
+            heal(leader, group);
+        }
     }
 
     void startAll() throws Exception {
@@ -123,7 +138,12 @@ final class HostCluster implements AutoCloseable {
         BiPredicate<RaftPeerId, RaftPeerId> connected = (sender, receiver) ->
                 !cut.contains(group + sender.toString()) && !cut.contains(group + receiver.toString());
         return new RatisPointHost.Voter(voterRoot(host, group), groups.get(group), incarnation,
-                index -> logHooks.getOrDefault(group, i -> {}).accept(index), (term, index, command) -> {}, connected);
+                index -> logHooks.getOrDefault(group, i -> {}).accept(index), (term, index, command) -> {
+                    var hook = applyHooks.get(group);
+                    if (hook != null) {
+                        hook.beforeWrite(term, index, command);
+                    }
+                }, connected);
     }
 
     /** Cuts one host's voter of one group off from the group. The other groups keep their paths. */
