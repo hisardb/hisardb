@@ -16,7 +16,7 @@ The patched `SegmentedRaftLogWorker` also logs each segment roll with the time o
 
 The patched `TruncateLog` also renames a closed segment to `log_inprogress_<start>` before it cuts entries off it, replaces it by a synced copy of the entries it keeps, and syncs the directory after each step and each segment it deletes (M1-43). Upstream shortens the file in place and under its old name. A process that ends before the rename, or a power loss during the sync, then leaves a segment that no restart accepts.
 
-The patched `RaftStorageImpl` also writes `raft-meta.conf` from one thread at a time, and not after its close (M1-47). Upstream lets the thread that applies entries and the thread that answers an install notification write it at once, through the same temporary file. Their bytes can mix, and the voter then refuses every restart.
+The patched `RaftStorageImpl` also writes `raft-meta.conf` from one thread at a time, and not after its close (M1-47). Upstream lets the thread that applies entries and the thread that answers an install notification write it at once, through the same temporary file. Their bytes can mix, and the voter then refuses every restart. A failed write of this file or of `raft-meta` leaves the old file; upstream renames the partial one over it, which has the same effect.
 
 After an install, the patched `SegmentedRaftLogWorker` runs the queued log tasks before it moves to the installed position; upstream clears them, and the follower then waits for their futures for good. If the log ends above the installed position, the worker goes on after the log's end. If an entry written before the install is not flushed, the install fails and the server closes (M1-30).
 
@@ -48,6 +48,6 @@ for c in impl/LeaderElection raftlog/segmented/SegmentedRaftLogWorker storage/Ra
 done
 ```
 
-* Remove each patch once an upstream release fixes its defect and HisarDB moves to it: `RaftServerImpl` with RATIS-2877, RATIS-2878, RATIS-2644 and fixes of the M1-25 write order, the M1-36 check and the M1-41 answer, `SegmentedRaftLog` with RATIS-2879, `LeaderElection` with RATIS-2761 and RATIS-2891, and the three Raft storage classes with RATIS-2890 and fixes of the M1-43 truncation and of the M1-47 write order.
+* Remove each patch once an upstream release fixes its defect and HisarDB moves to it: `RaftServerImpl` with RATIS-2877, RATIS-2878, RATIS-2644 and fixes of the M1-25 write order, the M1-36 check and the M1-41 answer, `SegmentedRaftLog` with RATIS-2879, `LeaderElection` with RATIS-2761 and RATIS-2891, and the three Raft storage classes with RATIS-2890 and fixes of the M1-43 truncation and of the M1-47 writes.
 
 The source is under the Apache License 2.0, like the rest of Ratis; the unpacked jar keeps its `META-INF/LICENSE` and `META-INF/NOTICE`.

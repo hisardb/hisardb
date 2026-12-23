@@ -1,20 +1,32 @@
 --- a/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java
 +++ b/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java
-@@ -15,6 +15,13 @@
+@@ -15,17 +15,23 @@
   * See the License for the specific language governing permissions and
   * limitations under the License.
   */
 +/*
 + * Modified by the HisarDB project from Apache Ratis 3.2.1
 + * (ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java at tag ratis-3.2.1):
-+ * writeRaftConfiguration syncs the directory after the rename of raft-meta.conf, and one write follows the other (M1-47).
++ * writeRaftConfiguration syncs the directory after the rename of raft-meta.conf, one write follows the other,
++ * and a failed one leaves the old file (M1-47).
 + * Upstream report: RATIS-2890. The complete change is
 + * ratis-patch/RaftStorageImpl.patch; see ratis-patch/README.md.
 + */
  package org.apache.ratis.server.storage;
  
  import java.io.InputStream;
-@@ -42,6 +49,9 @@
+-import java.io.OutputStream;
+ import java.util.concurrent.atomic.AtomicReference;
+ import org.apache.ratis.proto.RaftProtos.LogEntryProto;
+ import org.apache.ratis.server.RaftConfiguration;
+ import org.apache.ratis.server.RaftServerConfigKeys.Log.CorruptionPolicy;
+ import org.apache.ratis.server.raftlog.LogProtoUtils;
+ import org.apache.ratis.server.storage.RaftStorageDirectoryImpl.StorageState;
+-import org.apache.ratis.util.AtomicFileOutputStream;
+ import org.apache.ratis.util.FileUtils;
+ import org.apache.ratis.util.JavaUtils;
+ import org.apache.ratis.util.SizeInBytes;
+@@ -42,6 +48,9 @@
    private final CorruptionPolicy logCorruptionPolicy;
    private volatile StorageState state = StorageState.UNINITIALIZED;
    private final MetaFile metaFile = new MetaFile();
@@ -24,19 +36,20 @@
  
    RaftStorageImpl(File dir, SizeInBytes freeSpaceMin, StartupOption option, CorruptionPolicy logCorruptionPolicy) {
      LOG.debug("newRaftStorage: {}, freeSpaceMin={}, option={}, logCorruptionPolicy={}",
-@@ -133,6 +143,11 @@
+@@ -133,6 +142,12 @@
  
    @Override
    public void close() throws IOException {
-+    // HisarDB patch (M1-47): the thread of an install notification is not joined by the close of the server. After the
-+    // unlock another storage may own the directory.
++    // HisarDB patch (M1-47): the close of the server does not join the thread of an install notification, and after the
++    // unlock another storage may own the directory. HisarDB's peer gate waits for that thread before it opens the
++    // directory again; this is a second guard.
 +    synchronized (configurationLock) {
 +      configurationClosed = true;
 +    }
      storageDir.unlock();
    }
  
-@@ -143,13 +158,36 @@
+@@ -143,13 +158,34 @@
  
    public void writeRaftConfiguration(LogEntryProto conf) {
      File confFile = storageDir.getMetaConfFile();
@@ -53,11 +66,9 @@
 +        return;
 +      }
 +      try {
-+        try (OutputStream fio = new AtomicFileOutputStream(confFile)) {
-+          conf.writeTo(fio);
-+        }
++        RaftStorageMetadataFileImpl.replace(confFile, conf.toByteArray());
 +        // HisarDB patch (M1-22): the rename of raft-meta.conf is durable only once the directory is synced. Errors stay
-+        // logged and ignored, as upstream does for this file.
++        // logged and ignored, as upstream does for this file. The old file stays, which a restart accepts as well.
 +        force(confFile.getAbsoluteFile().getParentFile());
 +      } catch (Exception e) {
 +        LOG.error("Failed writing configuration to file:" + confFile, e);
