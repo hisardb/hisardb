@@ -7,7 +7,8 @@
 # with a device for each host.
 #
 # The devices are null_blk disks in memory: a request takes LATENCY_US, and DEPTH requests run at once, so a device
-# completes at most DEPTH / LATENCY_US requests. They have a write cache, so a sync costs a flush as on a real disk.
+# completes at most DEPTH / LATENCY_US requests. Only written blocks take memory, so they can look large enough for the
+# space reserve of every voter. They have a write cache, so a sync costs a flush as on a real disk.
 set -euo pipefail
 
 sync_time() { # directory
@@ -22,7 +23,7 @@ sync_time() { # directory
 device() { # number latency_us depth
   local config=/sys/kernel/config/nullb/nullb$1
   sudo mkdir "$config"
-  for setting in size=3072 memory_backed=1 queue_mode=2 irqmode=2 submit_queues=1 cache_size=64 \
+  for setting in size=65536 memory_backed=1 queue_mode=2 irqmode=2 submit_queues=1 cache_size=64 \
       "completion_nsec=$(($2 * 1000))" "hw_queue_depth=$3"; do
     echo "${setting#*=}" | sudo tee "$config/${setting%%=*}" > /dev/null
   done
@@ -41,7 +42,7 @@ clear_devices() {
 }
 
 mounted() { # number directory
-  sudo mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 "/dev/nullb$1"
+  sudo mkfs.ext4 -q -N 65536 -J size=64 -E lazy_itable_init=0,lazy_journal_init=0 "/dev/nullb$1"
   mkdir -p "$2"
   sudo mount "/dev/nullb$1" "$2"
   sudo chown "$(id -u)" "$2"

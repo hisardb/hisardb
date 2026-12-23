@@ -105,7 +105,10 @@ public final class GroupCountProbe {
                                 own[count++] = System.nanoTime() - start;
                             }
                         } catch (Exception failure) {
-                            failed.incrementAndGet();
+                            if (failed.incrementAndGet() == 1) {
+                                System.out.println("groups " + groups + " first failure: " + failure);
+                            }
+                            java.util.concurrent.locks.LockSupport.parkNanos(50_000_000);
                         }
                     }
                     latencies[writer] = Arrays.copyOf(own, count);
