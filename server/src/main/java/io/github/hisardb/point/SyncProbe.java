@@ -29,7 +29,7 @@ final class SyncProbe implements AutoCloseable {
     static final long TOO_SLOW = Long.MAX_VALUE;
     static final String FILE = "sync-probe";
     /** One write can miss a disk that is slow only now and then. */
-    private static final int ROUNDS = 3;
+    static final int ROUNDS = 3;
 
     private final Path directory;
     private final Consumer<Throwable> onIoError;

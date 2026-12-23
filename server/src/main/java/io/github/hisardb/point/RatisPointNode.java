@@ -67,6 +67,16 @@ final class RatisPointNode implements AutoCloseable {
     static final SizeInBytes PENDING_BYTES = SizeInBytes.valueOf("24MB");
     static final int PENDING_ELEMENTS = 4_096;
     private static final long SUBMISSION_TIMEOUT_MILLIS = 5_000;
+    /**
+     * Other limits follow from the two election timeouts: {@link LeaderHandover}'s limit for a sync,
+     * {@link #SYNC_PROBE_LIMIT}, {@link #STATUS_DEADLINE}, the reminders of {@link FollowerInstall}, and the slow steps
+     * that the patched Ratis classes log. The last cannot refer to these, so {@code RatisPointNodePropertiesTest}
+     * compares them.
+     */
+    static final org.apache.ratis.util.TimeDuration ELECTION_TIMEOUT_MIN =
+            org.apache.ratis.util.TimeDuration.valueOf(500, TimeUnit.MILLISECONDS);
+    static final org.apache.ratis.util.TimeDuration ELECTION_TIMEOUT_MAX =
+            org.apache.ratis.util.TimeDuration.valueOf(1_000, TimeUnit.MILLISECONDS);
     private static final String RESTORE_PREFIX = "restore-";
 
     private final PeerServer peers;
@@ -1056,22 +1066,26 @@ final class RatisPointNode implements AutoCloseable {
         return Optional.ofNullable(handover);
     }
 
-    /** Test seam: replaces what the sync probe of this voter measured. */
     /** How often this voter handed the leadership to the preferred leader of its group. */
     long preferredReturns() {
         return handover == null ? 0 : handover.returns();
     }
 
+    /** Test seam: replaces what the sync probe of this voter measured. */
     void onSyncProbe(java.util.function.LongUnaryOperator seam) {
         syncProbe.onMeasured(seam);
     }
 
     /** How long a voter waits to apply what the asking leader had committed. */
     private static final long STATUS_APPLY_WAIT_NANOS = TimeUnit.SECONDS.toNanos(1);
-    /** A voter whose few small writes take longer than this in total counts as too slow to vote. */
-    private static final Duration SYNC_PROBE_LIMIT = Duration.ofMillis(1_500);
+    /**
+     * A voter whose few small writes take longer than this in total counts as too slow to vote. Each of them may take
+     * nearly the longest election timeout, so the total must leave room for all.
+     */
+    static final Duration SYNC_PROBE_LIMIT = Duration.ofMillis(
+            SyncProbe.ROUNDS * ELECTION_TIMEOUT_MAX.toLong(TimeUnit.MILLISECONDS) + 500);
     /** Longer than the two together. */
-    private static final Duration STATUS_DEADLINE = Duration.ofSeconds(3);
+    static final Duration STATUS_DEADLINE = SYNC_PROBE_LIMIT.plusNanos(STATUS_APPLY_WAIT_NANOS).plusMillis(500);
     /** The peer addresses of the other voters. Filled before the node is handed out. */
     private final java.util.Map<String, String> others = new java.util.concurrent.ConcurrentSkipListMap<>();
     private volatile CheckpointManifest.Identity identity;
@@ -1961,10 +1975,6 @@ final class RatisPointNode implements AutoCloseable {
         };
     }
 
-    static final org.apache.ratis.util.TimeDuration ELECTION_TIMEOUT_MIN =
-            org.apache.ratis.util.TimeDuration.valueOf(150, TimeUnit.MILLISECONDS);
-    static final org.apache.ratis.util.TimeDuration ELECTION_TIMEOUT_MAX =
-            org.apache.ratis.util.TimeDuration.valueOf(300, TimeUnit.MILLISECONDS);
     static final org.apache.ratis.util.TimeDuration REQUEST_TIMEOUT =
             org.apache.ratis.util.TimeDuration.valueOf(3, TimeUnit.SECONDS);
 
@@ -1974,8 +1984,8 @@ final class RatisPointNode implements AutoCloseable {
         GrpcConfigKeys.Server.setHost(properties, LOOPBACK);
         GrpcConfigKeys.Server.setPort(properties, port);
         GrpcConfigKeys.setMessageSizeMax(properties, RPC_MESSAGE_BYTES);
-        // M1-07: the Ratis 3.2.1 defaults, pinned so that an upgrade cannot change them unnoticed. They gave the fastest
-        // failover and no leader change under the measured fsync load (docs/research/2026-12-09-raft-timing-profile.md).
+        // M1-28: longer than the 150 to 300 ms of Ratis. With 48 voters on a node these gave a longer tail after the loss
+        // of a node and leader changes without a fault (docs/research/2026-12-09-raft-timing-profile.md).
         RaftServerConfigKeys.Rpc.setTimeoutMin(properties, ELECTION_TIMEOUT_MIN);
         RaftServerConfigKeys.Rpc.setTimeoutMax(properties, ELECTION_TIMEOUT_MAX);
         RaftServerConfigKeys.Rpc.setRequestTimeout(properties, REQUEST_TIMEOUT);

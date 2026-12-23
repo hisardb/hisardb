@@ -264,7 +264,8 @@ class PointLeaderHandoverIT {
             sick = cluster.peerId(leader).toString()::equals;
             var slow = new AtomicBoolean(true);
             for (var voter : cluster.nodes()) {
-                voter.onSyncProbe(measured -> slow.get() ? TimeUnit.MILLISECONDS.toNanos(400) : measured);
+                voter.onSyncProbe(measured -> slow.get()
+                        ? RatisPointNode.ELECTION_TIMEOUT_MAX.toLong(TimeUnit.NANOSECONDS) + 1 : measured);
             }
             var node = cluster.nodes().get(leader);
             try (var rpc = cluster.rpc(leader)) {

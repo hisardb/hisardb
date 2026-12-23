@@ -218,7 +218,8 @@ class PointPlacementIT {
             for (int host = 0; host < HostCluster.HOSTS; host++) {
                 if (host != wanted && cluster.node(host, group).isLeader()) {
                     cluster.isolate(host, group);
-                    Thread.sleep(1_000);
+                    // Longer than the longest election timeout, after which it steps down.
+                    Thread.sleep(2_000);
                     cluster.heal(host, group);
                 }
             }

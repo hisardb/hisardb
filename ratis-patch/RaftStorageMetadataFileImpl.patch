@@ -38,7 +38,7 @@
 +  // HisarDB patch (M1-24): Ratis writes the term and vote under the server's monitor, so a slow write delays votes and
 +  // role changes; one that takes at least a third of the shortest election timeout is logged.
 +  private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(RaftStorageMetadataFileImpl.class);
-+  private static final long SLOW_WRITE_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
++  private static final long SLOW_WRITE_NANOS = TimeUnit.MILLISECONDS.toNanos(500) / 3;
  
    private final File file;
    private final AtomicReference<RaftStorageMetadata> metadata = new AtomicReference<>();

@@ -19,12 +19,13 @@ import org.junit.jupiter.api.Test;
 class LeaderHandoverTest {
     private static final long MARK = 1_000;
     private static final long FAST = TimeUnit.MILLISECONDS.toNanos(5);
-    private static final long SLOW = TimeUnit.MILLISECONDS.toNanos(300);
+    private static final long SLOW =
+            RatisPointNode.ELECTION_TIMEOUT_MAX.toLong(TimeUnit.NANOSECONDS);
 
     private final Fake node = new Fake();
     private volatile long now;
     private final LeaderHandover handover = new LeaderHandover("a", 3, node, Duration.ofSeconds(60), MARK,
-            Duration.ofMillis(300), () -> now);
+            Duration.ofNanos(SLOW), () -> now);
 
     @Test
     void handsOverToTheVoterWithTheLowestDebtOnceHeldLongEnough() throws Exception {
@@ -124,7 +125,7 @@ class LeaderHandoverTest {
     @Test
     void anErrorDoesNotEndTheThread() throws Exception {
         node.error = new OutOfMemoryError("no thread");
-        var quick = new LeaderHandover("a", 3, node, Duration.ofMillis(20), MARK, Duration.ofMillis(300),
+        var quick = new LeaderHandover("a", 3, node, Duration.ofMillis(20), MARK, Duration.ofNanos(SLOW),
                 System::nanoTime);
         quick.start();
         try {
@@ -144,7 +145,7 @@ class LeaderHandoverTest {
 
     private LeaderHandover preferring(String voter, Turns turns) {
         node.held = -1;
-        return new LeaderHandover("a", 3, node, Duration.ofSeconds(60), MARK, Duration.ofMillis(300), () -> now,
+        return new LeaderHandover("a", 3, node, Duration.ofSeconds(60), MARK, Duration.ofNanos(SLOW), () -> now,
                 new LeaderHandover.Preference(voter, Duration.ofSeconds(60), turns));
     }
 

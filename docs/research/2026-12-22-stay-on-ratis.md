@@ -20,7 +20,7 @@ Six of Ratis 3.2.1's classes are replaced ([README](../../ratis-patch/README.md)
 
 One more fault was found after this decision, on December 23, 2026: parallel or failed writes leave `raft-meta.conf` or `raft-meta` unreadable, and the voter refuses every restart (M1-47; `RaftStorageImpl`, `RaftStorageMetadataFileImpl`; [drafted](2026-12-23-ratis-metadata-file-writes-jira-draft.md), not filed).
 
-A further one was found the same day: a lost answer can leave a group with two healthy voters standing still ([M1-48](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-heartbeat-reports-what-the-follower-holds-m1-48-proposed-december-23-2026-waiting-for-the-maintainer)). Its fix is one more change of a class that HisarDB already patches.
+A further one was found the same day: a lost answer can leave a group with two healthy voters standing still ([M1-48](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-heartbeat-reports-what-the-follower-holds-m1-48-approved-by-the-maintainer-on-december-23-2026)). Its fix is one more change of a class that HisarDB already patches.
 
 HisarDB also works around the unsynced log at a start ([RATIS-2889](https://issues.apache.org/jira/browse/RATIS-2889), M1-19 to M1-31) without a patch.
 

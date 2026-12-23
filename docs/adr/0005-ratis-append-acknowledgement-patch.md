@@ -147,7 +147,7 @@ A voter that stopped before the copy took the segment's place still holds the re
 
 Evidence: `PointLogTruncationCrashIT` stops a voter in a cluster of processes between the steps. Without the patch it refused the restart (`Closed Raft segment does not match its declared range or length`); with it, it starts and ends in the state of the others. `RaftLogTruncationTest` stops the log worker at each step and opens the log again. `PointLogTruncationCrashDiskFaultIT` and `RaftLogTruncationDiskFaultIT` do the same with a power loss, the latter also on XFS and on ext4 without a journal.
 
-### Amendment: whole Raft metadata files (M1-47; proposed December 23, 2026, waiting for the maintainer)
+### Amendment: whole Raft metadata files (M1-47; approved by the maintainer on December 23, 2026)
 
 Two threads of a voter write `raft-meta.conf`: the one that applies a configuration entry, and the one that answers a leader's install notification, which carries the leader's configuration. `RaftStorageImpl.writeRaftConfiguration` does not order them. Both open the same temporary file, `raft-meta.conf.tmp`, write it byte by byte and rename it. If they overlap, their bytes mix, and one of them gives the mixture its final name. The entry of a notification has no term, so the two contents differ in length, and the result does not parse.
 
@@ -167,7 +167,7 @@ A write that hangs now also holds the close of that voter. The close already wai
 
 Evidence: found by the history test for several groups of M2-01, in 2 of 6 runs with a restart of all voters after an install. A check of the file after every kill showed the mixture in a stopped voter: `127.0..1` and `poiin--1122` where the peers' addresses and names belong. With the lock, two runs with 192 such checks found no damaged file. `RaftConfigurationFileTest` lets two threads write 50 times, closes the storage during a write, and lets writes fail at a limit of the file size; every case fails without the patch. A real full volume was not tried. Upstream report: [drafted](../research/2026-12-23-ratis-metadata-file-writes-jira-draft.md), not filed; master has both faults (source).
 
-### Amendment: a heartbeat reports what the follower holds (M1-48; proposed December 23, 2026, waiting for the maintainer)
+### Amendment: a heartbeat reports what the follower holds (M1-48; approved by the maintainer on December 23, 2026)
 
 A leader sends each entry once and moves its next index past it. When the connection to a follower breaks, `GrpcLogAppender.resetClient` forgets the requests under way and keeps the next index, because the error names no request. If the follower had received the entries and only its answer was lost, nothing is sent again. The leader then learns that the follower holds them from the answer to a later entry, because upstream's answer to a heartbeat carries no match index.
 

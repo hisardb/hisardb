@@ -81,7 +81,7 @@ class SegmentedRaftLogWorker {
   static final TimeDuration ONE_SECOND = TimeDuration.valueOf(1, TimeUnit.SECONDS);
   // HisarDB patch (M1-24): a step of the log worker, or a wait to queue a task for it, that takes at least this long is
   // logged, so that a stall can be traced to the step that caused it: a third of the shortest election timeout.
-  private static final long SLOW_STEP_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
+  private static final long SLOW_STEP_NANOS = TimeUnit.MILLISECONDS.toNanos(500) / 3;
 
   private static final String CLASS_NAME = JavaUtils.getClassSimpleName(SegmentedRaftLogWorker.class);
   static final String RUN_WORKER = CLASS_NAME + ".runWorker";

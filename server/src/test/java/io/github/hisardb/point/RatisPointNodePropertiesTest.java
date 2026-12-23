@@ -49,20 +49,38 @@ class RatisPointNodePropertiesTest {
                 derive(p -> p.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, false))));
     }
 
-    /** M1-07: the reference profile pins the Ratis 3.2.1 timing defaults; a tuning may still change them. */
+    /** The profile that M1-28 measured. A tuning may still change it. */
     @Test
-    void theRaftTimingIsPinnedToTheMeasuredDefaults() {
+    void theRaftTimingIsPinnedToTheMeasuredProfile() {
         var properties = derive(p -> {});
-        assertEquals(RaftServerConfigKeys.Rpc.TIMEOUT_MIN_DEFAULT, RaftServerConfigKeys.Rpc.timeoutMin(properties));
-        assertEquals(RaftServerConfigKeys.Rpc.TIMEOUT_MAX_DEFAULT, RaftServerConfigKeys.Rpc.timeoutMax(properties));
         assertEquals(RaftServerConfigKeys.Rpc.REQUEST_TIMEOUT_DEFAULT,
                 RaftServerConfigKeys.Rpc.requestTimeout(properties));
-        assertEquals(150, RaftServerConfigKeys.Rpc.timeoutMin(properties).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
-        assertEquals(300, RaftServerConfigKeys.Rpc.timeoutMax(properties).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
+        assertEquals(500, RaftServerConfigKeys.Rpc.timeoutMin(properties).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
+        assertEquals(1000, RaftServerConfigKeys.Rpc.timeoutMax(properties).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
         assertEquals(3000,
                 RaftServerConfigKeys.Rpc.requestTimeout(properties).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
-        var tuned = derive(p -> p.set(RaftServerConfigKeys.Rpc.TIMEOUT_MIN_KEY, "1000ms"));
-        assertEquals(1000, RaftServerConfigKeys.Rpc.timeoutMin(tuned).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
+        var tuned = derive(p -> p.set(RaftServerConfigKeys.Rpc.TIMEOUT_MIN_KEY, "700ms"));
+        assertEquals(700, RaftServerConfigKeys.Rpc.timeoutMin(tuned).toLong(java.util.concurrent.TimeUnit.MILLISECONDS));
+        assertEquals(500, RaftServerConfigKeys.Rpc.firstElectionTimeoutMin(properties)
+                .toLong(java.util.concurrent.TimeUnit.MILLISECONDS), "the first election too");
+    }
+
+    /** The limits that follow from the election timeouts. */
+    @Test
+    void theLimitsFollowTheElectionTimeouts() throws Exception {
+        var unit = java.util.concurrent.TimeUnit.NANOSECONDS;
+        long shortest = RatisPointNode.ELECTION_TIMEOUT_MIN.toLong(unit);
+        long longest = RatisPointNode.ELECTION_TIMEOUT_MAX.toLong(unit);
+        // A voter whose every write is just fast enough to vote is not taken for a slow one.
+        assertTrue(RatisPointNode.SYNC_PROBE_LIMIT.toNanos() > SyncProbe.ROUNDS * longest);
+        assertTrue(RatisPointNode.STATUS_DEADLINE.compareTo(RatisPointNode.SYNC_PROBE_LIMIT.plusSeconds(1)) > 0);
+        for (var constant : java.util.Map.of(
+                "org.apache.ratis.server.raftlog.segmented.SegmentedRaftLogWorker", "SLOW_STEP_NANOS",
+                "org.apache.ratis.server.storage.RaftStorageMetadataFileImpl", "SLOW_WRITE_NANOS").entrySet()) {
+            var field = Class.forName(constant.getKey()).getDeclaredField(constant.getValue());
+            field.setAccessible(true);
+            assertEquals(shortest / 3, field.getLong(null), constant.getKey());
+        }
     }
 
     /** ADR 0003 decision 9: a tuning cannot bind peer traffic outside loopback or open another server. */

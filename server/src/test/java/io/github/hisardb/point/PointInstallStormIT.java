@@ -113,7 +113,7 @@ class PointInstallStormIT {
                 role = Role.THIRD;
             }
             faults.add(new Fault(kind, role, random.nextInt(400), 100 + random.nextInt(2_400),
-                    20 + random.nextInt(random.nextBoolean() ? 100 : 700)));
+                    20 + random.nextInt(random.nextBoolean() ? 100 : 1_500)));
         }
         Collections.shuffle(faults, random);
         boolean led = random.nextBoolean();

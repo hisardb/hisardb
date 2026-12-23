@@ -118,7 +118,7 @@ class PointHistoryStormIT {
         // Mostly short, so that an old leader meets its successor; some longer than an election and its retries.
         int millis = random.nextInt(3) == 0 ? 1_500 + random.nextInt(2_000) : 100 + random.nextInt(1_400);
         return new Step(random.nextInt(1_200), due.removeLast(), random.nextInt(2), millis,
-                20 + random.nextInt(300), random.nextInt(3) == 0);
+                20 + random.nextInt(1_200), random.nextInt(3) == 0);
     }
 
     static LongStream seeds() {

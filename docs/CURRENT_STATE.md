@@ -114,7 +114,7 @@
 
 **M1-08 follow-up Done:** the ADR 0006 dead follower test with the new defaults (`PointDeadFollowerSpaceIT`), the commit versus apply analysis in ADR 0003 (no base before the bootstrap), the loopback binding check after tuning, M1-10 (reuse CI results for the same commit, Ready after M1-07; the `ci.yml` restriction is lifted) and M1-11 (the image limit and the space rules, research and decision only). GitHub Actions runs on a limited minutes: push each commit once (`main` after local verification).
 
-**M1-07 Done** ([Raft timing](features/point-reference.md#raft-timing)): the reference profile keeps the Ratis defaults (election timeout 150 to 300 ms, request timeout 3 s), now pinned in code. Under 0 to 16 fsync loops no profile changed its leader, and the defaults fail over fastest. Linux and host-wide pauses were not measured.
+**M1-07 Done** ([Raft timing](features/point-reference.md#raft-timing)): the reference profile kept the Ratis defaults (election timeout 150 to 300 ms, request timeout 3 s), pinned in code. M1-28 changed the election timeout to 500 to 1000 ms. Under 0 to 16 fsync loops no profile changed its leader, and the defaults fail over fastest. Linux and host-wide pauses were not measured.
 
 **M1-10 Done** ([CI documentation](development/java-build.md#continuous-integration)): a push of a commit that an earlier push already verified reuses that run; a branch fast-forwarded to `main` is built once if the branch run succeeded first. Push the branch, wait for its CI, then fast-forward `main`.
 
@@ -205,9 +205,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2-01 is built on branch `m2-01b`** (December 23, 2026) and described in the [feature document](features/point-reference.md#several-groups-on-a-node). Its tests and measurements found two older faults of Ratis, which are fixed on the same branch: metadata files that a parallel or failed write damages (M1-47) and a group that stands still after a lost answer (M1-48).
 
-**Waits for the maintainer:** the ADR 0005 amendments of [M1-47](adr/0005-ratis-append-acknowledgement-patch.md#amendment-whole-raft-metadata-files-m1-47-proposed-december-23-2026-waiting-for-the-maintainer) and [M1-48](adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-heartbeat-reports-what-the-follower-holds-m1-48-proposed-december-23-2026-waiting-for-the-maintainer), and the [election timeout](research/2026-12-09-raft-timing-profile.md#loss-of-a-node-with-several-groups-m1-28-december-23-2026) of 500 to 1000 ms (M1-28).
+**Approved** (maintainer, December 23, 2026): the ADR 0005 amendments of [M1-47](adr/0005-ratis-append-acknowledgement-patch.md#amendment-whole-raft-metadata-files-m1-47-approved-by-the-maintainer-on-december-23-2026) and [M1-48](adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-heartbeat-reports-what-the-follower-holds-m1-48-approved-by-the-maintainer-on-december-23-2026), the change of ADR 0012 decision 3, and an [election timeout](research/2026-12-09-raft-timing-profile.md#loss-of-a-node-with-several-groups-m1-28-december-23-2026) of 500 to 1000 ms (M1-28) with the limits that follow from it. The free space that 12 voters need by default, 24 GiB, is to be reconsidered before M3 (M2-04).
 
-**Resume:** after the approval, bring `m2-01b` to `main` as a fast-forward, check its CI and disk fault runs, and mark M1-47, M1-48 and M2-01b to M2-01g Done. Then M2B-01 or M2-02. Independent Ready work is M1-49, [M1-46](BACKLOG.md) and [M1-44](BACKLOG.md).
+**Resume:** if `main` does not contain `m2-01b` yet, bring it there as a fast-forward once its CI, disk fault and local runs are clean, check the runs of `main`, and mark M1-28, M1-47, M1-48 and M2-01b to M2-01g Done. Then M2B-01 or M2-02. Independent Ready work is M2-04, M1-49, [M1-46](BACKLOG.md) and [M1-44](BACKLOG.md).
 
 **Waiting for the maintainer:** nothing.
 

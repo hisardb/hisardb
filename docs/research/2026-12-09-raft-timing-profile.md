@@ -2,6 +2,8 @@
 
 **Question.** Which election and request timeouts should the reference profile run? Two things must be weighed: how often the leader changes under storage stalls, and how long a failover takes. The [integration execution note](2026-12-07-integration-execution.md#the-original-unavailable) saw three leader changes during one run with four fsync loads on the disk. Each change followed a 0.59 to 0.91 s pause that every voter reported at the same time.
 
+**Decision since December 23, 2026: 500 to 1000 ms** (maintainer), after the [measurement with several groups on Linux](#loss-of-a-node-with-several-groups-m1-28-december-23-2026). The answer below was right for one group and stays as the record of M1-07.
+
 **Answer.** Keep the Ratis 3.2.1 defaults: election timeout 150 to 300 ms and request timeout 3 s. They are now pinned in `RatisPointNode.properties`, so that a Ratis upgrade cannot change them unnoticed. Under the fsync loads used here, no profile changed its leader. The defaults gave the shortest failover: about 0.25 to 0.45 s to a new leader and 0.35 to 0.6 s to the first committed write. The longer timeouts tested added 0.5 to 2 s to every failover, and they cannot absorb a pause of 0.6 to 0.9 s, which needs a timeout of about 1 s or more.
 
 ## Method
@@ -82,7 +84,7 @@ A third run with the syncs measured 647 ms at p99 and 2207 ms at most. Without t
 
 **Question.** What do the present 150 to 300 ms cost and save on Linux, with 1 MiB values and with many groups on a node, against longer election timeouts?
 
-**Answer.** Up to 12 groups with small values, the present timeout finds a new leader about 0.4 to 0.8 s sooner than 500 to 1000 ms. With 48 groups, or with values that keep the disk busy, it loses that lead on the faster disk model and has the longer tail: 10.4 s against 3.0 s at worst with 48 groups, with 32 leader changes that no fault caused. **Recommendation: 500 to 1000 ms.** 1000 to 2000 ms is slower everywhere and prevents nothing more. This changes the availability behavior, so it waits for the maintainer.
+**Answer.** Up to 12 groups with small values, the present timeout finds a new leader about 0.4 to 0.8 s sooner than 500 to 1000 ms. With 48 groups, or with values that keep the disk busy, it loses that lead on the faster disk model and has the longer tail: 10.4 s against 3.0 s at worst with 48 groups, with 32 leader changes that no fault caused. **Recommendation: 500 to 1000 ms.** 1000 to 2000 ms is slower everywhere and prevents nothing more. This changes the availability behavior; the maintainer approved it on December 23, 2026.
 
 **Method.** [NodeLossProbe](../../server/src/test/java/io/github/hisardb/point/NodeLossProbe.java), run by the [probe workflow](../../.github/workflows/research-probe.yml) (`NodeLossDisks`) on one runner: three hosts in one process, each on its own `null_blk` device with a modeled flush time and queue depth. In each round one host is cut off from all groups, and every group that it led is timed until another voter leads and until the first write there succeeds. "Without a fault" counts new terms in the 5 s before each cut. The writers wait for their answers, and with 1 MiB values they keep the modeled 40 MB/s busy. The request timeout stays at 3 s.
 
@@ -131,11 +133,12 @@ One of these 18 profiles had a single leader change without a fault, at 150 to 3
 
 ## Decision and what stays open
 
-- The reference profile keeps 150 to 300 ms and 3 s, set explicitly by `RatisPointNode.properties`. A tuning may still override them, which the probe and the tests rely on. `RatisPointNodePropertiesTest.theRaftTimingIsPinnedToTheMeasuredDefaults` checks the values. The documented availability behavior does not change.
+- The reference profile uses 500 to 1000 ms (M1-28; 150 to 300 ms before) and 3 s, set explicitly by `RatisPointNode.properties`. A tuning may still override them, which the probe and the tests rely on. `RatisPointNodePropertiesTest` checks the values and the limits that follow from them.
+- Of the values that follow from the election timeout, the limit for a sync at a handover, the time to measure one, the reminders of a waiting follower and the threshold for logging a slow storage step changed with it. The transfer itself keeps its 5 s: Ratis tells the target to stand at once, so no election timeout passes, and its vote and that of another voter take less than 1 s each. The 30 ms below which the preferred leader counts as healthy stay: they compare its disk with the leader's, not with an election.
 - Leader step-down and the other Ratis timing keys stay at their defaults and were not measured.
 - **Not covered:**
   - Linux. The original incident and this probe both ran on macOS. CI runners have other disks and other neighbors.
   - A real host-wide pause, such as CPU throttling or a power-saving state.
   - Voters on separate hosts, where network latency adds to the timeout budget. That belongs to M3-04 and the deployment (M3-01).
   - Leader changes under a host pause, counted with the pause monitor on.
-- **Revisit when** the deployment (M3) measures pauses or network latency close to the 150 ms minimum, or a Linux run shows leader changes under storage load.
+- **Revisit when** the deployment (M3) measures pauses or network latency close to the 500 ms minimum, or a Linux run shows leader changes under storage load.
