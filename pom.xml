@@ -27,6 +27,7 @@
         <ratis.thirdparty.version>1.0.10</ratis.thirdparty.version>
         <ratis.slf4j.version>2.0.7</ratis.slf4j.version>
         <rocksdb.version>9.10.0</rocksdb.version>
+        <snakeyaml.version>2.6</snakeyaml.version>
     </properties>
 
     <build>

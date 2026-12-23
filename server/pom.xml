@@ -57,6 +57,12 @@
             <version>${grpc.version}</version>
         </dependency>
         <dependency>
+            <!-- Reads the keyspace map and nothing else (ADR 0012). -->
+            <groupId>org.yaml</groupId>
+            <artifactId>snakeyaml</artifactId>
+            <version>${snakeyaml.version}</version>
+        </dependency>
+        <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
             <version>${junit.version}</version>
