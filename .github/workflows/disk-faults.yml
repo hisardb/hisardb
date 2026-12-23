@@ -137,7 +137,7 @@ jobs:
           HISTORY_SEEDS: ${{ inputs.history_seeds }}
         run: >-
           mvn -B -ntp -pl server -am clean verify
-          -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
+          -Dtest=none -Dhisardb.probe.seconds=5 -Dsurefire.failIfNoSpecifiedTests=false
           -Dit.test="$TESTS" -Dfailsafe.failIfNoSpecifiedTests=true
           "-Dhisardb.histories.seconds=$HISTORY_SECONDS" "-Dhisardb.histories.seeds=$HISTORY_SEEDS"
 
