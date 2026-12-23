@@ -262,18 +262,7 @@ class PointHostRestartIT {
             cluster.onLogFlush(A, index -> {
                 if (hang.get() && Thread.currentThread().getName().startsWith(follower.get())
                         && hung.compareAndSet(null, Thread.currentThread())) {
-                    // Like a stalled device: no interrupt ends it.
-                    boolean interrupted = false;
-                    while (release.getCount() > 0) {
-                        try {
-                            release.await();
-                        } catch (InterruptedException ignored) {
-                            interrupted = true;
-                        }
-                    }
-                    if (interrupted) {
-                        Thread.currentThread().interrupt();
-                    }
+                    awaitUninterruptibly(release);
                 }
             });
             cluster.startAll();
@@ -299,6 +288,40 @@ class PointHostRestartIT {
             assertTrue(cluster.hosts[host].node(cluster.groupId(A)).isEmpty(), "no second instance");
             assertThrows(IOException.class, () -> VoterGenesis.open(cluster.voterRoot(host, A), cluster.id(host),
                     cluster.groups.get(A), cluster.incarnation), "the directory stays owned");
+        } finally {
+            release.countDown();
+        }
+    }
+
+    /** The other voters may still serve while one of them closes, so the same rule holds there. */
+    @Test
+    @Timeout(120)
+    void aLogWorkerThatEndsTooLateInAHostsCloseStopsTheProcess() throws Exception {
+        var hang = new AtomicBoolean();
+        var release = new CountDownLatch(1);
+        try (var cluster = new HostCluster(directory, 1, properties -> {})) {
+            var hung = new AtomicReference<Thread>();
+            var follower = new AtomicReference<String>();
+            cluster.onLogFlush(A, index -> {
+                if (hang.get() && Thread.currentThread().getName().startsWith(follower.get())
+                        && hung.compareAndSet(null, Thread.currentThread())) {
+                    awaitUninterruptibly(release);
+                }
+            });
+            cluster.startAll();
+            int host = (cluster.awaitLeader(A, -1) + 1) % HostCluster.HOSTS;
+            follower.set(cluster.id(host) + "@");
+            hang.set(true);
+            cluster.put(A, "key", "value", 1);
+            cluster.await(() -> hung.get() != null, "a log worker hangs");
+            var old = cluster.node(host, A);
+            var closing = java.util.concurrent.CompletableFuture.supplyAsync(() -> assertThrows(IOException.class,
+                    cluster.hosts[host]::close));
+            cluster.await(() -> !old.logOpen(), "Ratis closes the log");
+            Thread.sleep(5_000);
+            release.countDown();
+            closing.get();
+            assertTrue(cluster.processStops.getFirst().contains("did not close"), cluster.processStops::toString);
         } finally {
             release.countDown();
         }
@@ -574,6 +597,21 @@ class PointHostRestartIT {
                 cluster.requireAll(group, written.get(group));
             }
             assertEquals(java.util.List.of(), cluster.processStops);
+        }
+    }
+
+    /** Like a stalled device: no interrupt ends it. */
+    private static void awaitUninterruptibly(CountDownLatch release) {
+        boolean interrupted = false;
+        while (release.getCount() > 0) {
+            try {
+                release.await();
+            } catch (InterruptedException ignored) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 }

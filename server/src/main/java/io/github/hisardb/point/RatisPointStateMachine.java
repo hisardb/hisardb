@@ -1654,12 +1654,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
      * it concerns the whole process, which then fails stop (ADR 0007).
      */
     synchronized void failStopDivision(String reason, Throwable cause) {
-        if (concernsProcess(cause)) {
+        if (concernsProcess(cause) || stopped && !retiring) {
+            // Also when the process stops already: this voter must not restart in it.
             failStop(reason, cause);
-            return;
-        }
-        if (stopped && !retiring) {
-            // The process stops already.
             return;
         }
         cancelPublication();

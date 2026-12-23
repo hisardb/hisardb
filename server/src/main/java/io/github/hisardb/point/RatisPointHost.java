@@ -299,7 +299,7 @@ final class RatisPointHost implements AutoCloseable {
                 }
                 LOG.log(System.Logger.Level.WARNING, "Restarting the voter of " + groupId() + ": " + reason, cause);
                 hook.at(groupId(), Step.FENCED);
-                bounded("hisardb-retire-", until -> ending.retire(until, instance.logOpenAt));
+                retire(ending, instance.logOpenAt);
                 hook.at(groupId(), Step.RELEASED);
                 recover();
             } catch (TimeoutException late) {
@@ -324,19 +324,19 @@ final class RatisPointHost implements AutoCloseable {
             return instance.node;
         }
 
-        /** Ends an instance on a thread of its own, because Ratis can wait for good. */
-        private void bounded(String name, Ending ending) throws Throwable {
+        /** Ends the old instance on a thread of its own, because Ratis can wait for good. */
+        private void retire(RatisPointNode ending, Long logOpenAt) throws Throwable {
             long until = System.nanoTime() + retireDeadline.toNanos();
             var failed = new java.util.concurrent.atomic.AtomicReference<Throwable>();
-            var worker = Thread.ofPlatform().daemon().name(name + groupId()).start(() -> {
+            var worker = Thread.ofPlatform().daemon().name("hisardb-retire-" + groupId()).start(() -> {
                 try {
-                    ending.end(until);
+                    ending.retire(until, logOpenAt);
                 } catch (Throwable failure) {
                     failed.set(failure);
                 }
             });
             if (!worker.join(retireDeadline)) {
-                var stuck = new TimeoutException("The voter still ends");
+                var stuck = new TimeoutException("The retirement still waits");
                 stuck.setStackTrace(worker.getStackTrace());
                 throw stuck;
             }
@@ -381,56 +381,52 @@ final class RatisPointHost implements AutoCloseable {
             }
         }
 
+        /**
+         * Closes the voter, after a restart under way. A voter whose end cannot be proven in time ends the process, as
+         * in a restart: the other voters may still serve.
+         */
         void close() throws IOException {
-            RatisPointNode ending;
-            synchronized (this) {
-                notifyAll();
-                boolean interrupted = false;
-                while (supervisor != null || state == State.STARTING) {
-                    try {
+            var closing = new java.util.concurrent.FutureTask<Void>(() -> {
+                RatisPointNode ending;
+                synchronized (this) {
+                    notifyAll();
+                    while (supervisor != null || state == State.STARTING) {
                         wait();
-                    } catch (InterruptedException e) {
-                        interrupted = true;
                     }
+                    state = State.CLOSED;
+                    ending = node;
+                    node = null;
                 }
-                if (interrupted) {
-                    Thread.currentThread().interrupt();
+                if (ending != null) {
+                    ending.close();
                 }
-                state = State.CLOSED;
-                ending = node;
-                node = null;
-            }
-            if (ending == null) {
-                return;
-            }
-            // Not on this thread: an interrupt would cut Ratis's waits short.
-            boolean interrupted = Thread.interrupted();
+                return null;
+            });
+            // Not on the caller's thread: an interrupt would cut Ratis's waits short.
+            Thread.ofPlatform().daemon().name("hisardb-close-" + groupId()).start(closing);
+            long until = System.nanoTime() + retireDeadline.toNanos();
+            boolean interrupted = false;
             try {
                 while (true) {
                     try {
-                        bounded("hisardb-close-", until -> ending.close());
+                        closing.get(until - System.nanoTime(), TimeUnit.NANOSECONDS);
                         return;
                     } catch (InterruptedException again) {
                         interrupted = true;
                     }
                 }
-            } catch (IOException | RuntimeException | Error failed) {
-                throw failed;
             } catch (TimeoutException late) {
                 processStop.stop("The voter of " + groupId() + " did not close within " + retireDeadline, late);
                 throw new IOException("The voter did not close", late);
-            } catch (Throwable failed) {
-                throw new IOException("The voter did not close", failed);
+            } catch (java.util.concurrent.ExecutionException failed) {
+                processStop.stop("The voter of " + groupId() + " did not close", failed.getCause());
+                throw new IOException("The voter did not close", failed.getCause());
             } finally {
                 if (interrupted) {
                     Thread.currentThread().interrupt();
                 }
             }
         }
-    }
-
-    private interface Ending {
-        void end(long until) throws Exception;
     }
 
     /** What one instance does once it must stop. An instance asks at most once for its own restart. */

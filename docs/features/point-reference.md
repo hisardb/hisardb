@@ -640,7 +640,7 @@ On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 wit
 
 If steps 1 to 3 take longer than 30 seconds, or Ratis cannot add the fresh division, the process ends with status 70. A recovery that fails for another reason is tried again after a pause of one second that doubles up to five minutes. `RatisPointHost.status` names the state, the number of restarts and of failed recoveries, and the last failure.
 
-An I/O error of the local storage, a Java `Error`, and every fail stop that does not come from an install still end the process, with all its voters.
+An I/O error of the local storage, a Java `Error`, and every fail stop that does not come from an install still end the process, with all its voters. While a voter already restarts, other failures than the first two only fence it, because the fresh instance checks everything again.
 
 **Evidence.**
 

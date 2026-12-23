@@ -1484,10 +1484,13 @@ final class RatisPointNode implements AutoCloseable {
     /** The orderly close of a voter whose server goes on. The directory stays owned unless nothing can write it. */
     private void leaveServer() throws IOException {
         try {
+            // The host bounds this close, so the watch needs no nearer end.
+            var logEnd = watchLogEnd(System.nanoTime() + Duration.ofDays(1).toNanos(), null);
             try (stateMachine; var watch = progressWatch) {
                 peers.remove(member);
             }
             requireEnded(System.nanoTime() + LAST_THREADS.toNanos());
+            requireLogEnd(logEnd);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted while the voter left its server", interrupted);
@@ -1513,17 +1516,7 @@ final class RatisPointNode implements AutoCloseable {
             }
             closed = true;
         }
-        var logEnd = new java.util.concurrent.FutureTask<Void>(new java.util.concurrent.Callable<>() {
-            private final LogWorkerEnd end = LogWorkerEnd.of(RatisPointNode.this::logOpen,
-                    PeerServer.memberId(server.getId(), groupId).toString(), logOpenAt);
-
-            @Override
-            public Void call() throws Exception {
-                end.await(until);
-                return null;
-            }
-        });
-        Thread.ofPlatform().daemon().name("hisardb-log-end-" + groupId).start(logEnd);
+        var logEnd = watchLogEnd(until, logOpenAt);
         // No new message, and no answer of this instance reaches a peer from here.
         member.gate().shut();
         progressWatch.close();
@@ -1543,12 +1536,28 @@ final class RatisPointNode implements AutoCloseable {
         // Ratis closed it already, unless its updater had ended before.
         stateMachine.close();
         requireEnded(until);
+        requireLogEnd(logEnd);
+        voterOwner.close();
+    }
+
+    /** Watches the end of the log worker from now on, before the division closes ({@link LogWorkerEnd}). */
+    private java.util.concurrent.Future<Void> watchLogEnd(long until, Long logOpenAt) throws IOException {
+        var end = LogWorkerEnd.of(this::logOpen, PeerServer.memberId(server.getId(), groupId).toString(), logOpenAt);
+        var watch = new java.util.concurrent.FutureTask<Void>(() -> {
+            end.await(until);
+            return null;
+        });
+        Thread.ofPlatform().daemon().name("hisardb-log-end-" + groupId).start(watch);
+        return watch;
+    }
+
+    private static void requireLogEnd(java.util.concurrent.Future<Void> watch) throws IOException,
+            InterruptedException {
         try {
-            logEnd.get();
+            watch.get();
         } catch (java.util.concurrent.ExecutionException failed) {
             throw new IOException("The end of the Raft log is not certain", failed.getCause());
         }
-        voterOwner.close();
     }
 
     /** Whether Ratis has not started to close the division's log. */
