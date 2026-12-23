@@ -215,7 +215,8 @@ class PointCheckpointIT {
                     return true;
                 }
             }, "the victim fences on the injected failure");
-            assertTrue(fenced.health().stopped(), "the failed application fails stop (ADR 0008)");
+            // The store refuses first; the voter stops as soon as the failure has left the store.
+            await(() -> fenced.health().stopped(), "the failed application fails stop (ADR 0008)");
             assertThrows(IOException.class, () -> fenced.takeCheckpoint(3), "a fenced voter reports no new base");
             Path image = soleImage(cluster.voterRoot(fencedSlot));
             // The polling above can publish a later base before the failure, for example after a metadata entry.
