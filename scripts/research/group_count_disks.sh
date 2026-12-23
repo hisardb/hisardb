@@ -5,6 +5,8 @@
 #   group_count_disks.sh measure CLASSPATH GROUPS WRITERS SECONDS LATENCY_US DEPTH
 # runs GroupCountProbe for each number of GROUPS (separated by commas) with all three hosts on one device, and again
 # with a device for each host.
+#   group_count_disks.sh loss CLASSPATH GROUPS WRITERS ROUNDS LATENCY_US DEPTH MIN_MS MAX_MS
+# runs NodeLossProbe with a device for each host and an election timeout from MIN_MS to MAX_MS (M1-28).
 #
 # The devices are null_blk disks in memory: a request takes LATENCY_US, and DEPTH requests run at once, so a device
 # completes at most DEPTH / LATENCY_US requests. Only written blocks take memory, so they can look large enough for the
@@ -79,6 +81,21 @@ case "$1" in
           "$work" "$groups" "$4" "$5" 128 "$devices" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' \
           | sed "s/^groups/RESULT $layout latency $6 us depth $7 groups/"
       done
+    done
+    ;;
+  loss)
+    sudo modprobe null_blk nr_devices=0
+    trap clear_devices EXIT
+    for groups in ${3//,/ }; do
+      work="$RUNNER_TEMP/loss-$groups"
+      clear_devices
+      for host in 0 1 2; do
+        device "$host" "$6" "$7"
+        mounted "$host" "$work/groups-$groups/host-$host"
+      done
+      java --enable-native-access=ALL-UNNAMED -Xmx5g -cp "$2" io.github.hisardb.point.NodeLossProbe \
+        "$work" "$groups" "$4" "$5" 128 "$8" "$9" 2>&1 | grep -v -e '^SLF4J' -e '^WARNING' \
+        | sed "s/^timeout/RESULT latency $6 us depth $7 timeout/"
     done
     ;;
 esac
