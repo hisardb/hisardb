@@ -18,7 +18,7 @@
 /*
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java at tag ratis-3.2.1):
- * writeRaftConfiguration syncs the directory after the rename of raft-meta.conf.
+ * writeRaftConfiguration syncs the directory after the rename of raft-meta.conf, and one write follows the other (M1-47).
  * Upstream report: RATIS-2890. The complete change is
  * ratis-patch/RaftStorageImpl.patch; see ratis-patch/README.md.
  */
@@ -49,6 +49,9 @@ public class RaftStorageImpl implements RaftStorage {
   private final CorruptionPolicy logCorruptionPolicy;
   private volatile StorageState state = StorageState.UNINITIALIZED;
   private final MetaFile metaFile = new MetaFile();
+  // HisarDB patch (M1-47): held while raft-meta.conf is written. Guards configurationClosed.
+  private final Object configurationLock = new Object();
+  private boolean configurationClosed;
 
   RaftStorageImpl(File dir, SizeInBytes freeSpaceMin, StartupOption option, CorruptionPolicy logCorruptionPolicy) {
     LOG.debug("newRaftStorage: {}, freeSpaceMin={}, option={}, logCorruptionPolicy={}",
@@ -140,6 +143,11 @@ public class RaftStorageImpl implements RaftStorage {
 
   @Override
   public void close() throws IOException {
+    // HisarDB patch (M1-47): the thread of an install notification is not joined by the close of the server. After the
+    // unlock another storage may own the directory.
+    synchronized (configurationLock) {
+      configurationClosed = true;
+    }
     storageDir.unlock();
   }
 
@@ -150,15 +158,24 @@ public class RaftStorageImpl implements RaftStorage {
 
   public void writeRaftConfiguration(LogEntryProto conf) {
     File confFile = storageDir.getMetaConfFile();
-    try {
-      try (OutputStream fio = new AtomicFileOutputStream(confFile)) {
-        conf.writeTo(fio);
+    // HisarDB patch (M1-47): the thread that applies entries and the one that answers an install notification both write
+    // this file, through the same temporary file. Upstream does not order them, so their bytes can mix, and the voter
+    // finds a file that it cannot read at its next start.
+    synchronized (configurationLock) {
+      if (configurationClosed) {
+        LOG.info("Not writing configuration to file {}: the storage is closed", confFile);
+        return;
       }
-      // HisarDB patch (M1-22): the rename of raft-meta.conf is durable only once the directory is synced. Errors stay
-      // logged and ignored, as upstream does for this file.
-      force(confFile.getAbsoluteFile().getParentFile());
-    } catch (Exception e) {
-      LOG.error("Failed writing configuration to file:" + confFile, e);
+      try {
+        try (OutputStream fio = new AtomicFileOutputStream(confFile)) {
+          conf.writeTo(fio);
+        }
+        // HisarDB patch (M1-22): the rename of raft-meta.conf is durable only once the directory is synced. Errors stay
+        // logged and ignored, as upstream does for this file.
+        force(confFile.getAbsoluteFile().getParentFile());
+      } catch (Exception e) {
+        LOG.error("Failed writing configuration to file:" + confFile, e);
+      }
     }
   }
 

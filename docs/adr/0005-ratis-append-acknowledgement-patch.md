@@ -147,6 +147,23 @@ A voter that stopped before the copy took the segment's place still holds the re
 
 Evidence: `PointLogTruncationCrashIT` stops a voter in a cluster of processes between the steps. Without the patch it refused the restart (`Closed Raft segment does not match its declared range or length`); with it, it starts and ends in the state of the others. `RaftLogTruncationTest` stops the log worker at each step and opens the log again. `PointLogTruncationCrashDiskFaultIT` and `RaftLogTruncationDiskFaultIT` do the same with a power loss, the latter also on XFS and on ext4 without a journal.
 
+### Amendment: one writer of the configuration file at a time (M1-47; proposed December 23, 2026, waiting for the maintainer)
+
+Two threads of a voter write `raft-meta.conf`: the one that applies a configuration entry, and the one that answers a leader's install notification, which carries the leader's configuration. `RaftStorageImpl.writeRaftConfiguration` does not order them. Both open the same temporary file, `raft-meta.conf.tmp`, write it byte by byte and rename it. If they overlap, their bytes mix, and one of them gives the mixture its final name. The entry of a notification has no term, so the two contents differ in length, and the result does not parse.
+
+The running voter does not read the file and shows nothing. Its next start does, and `RatisLogRecovery` refuses it (`Protocol message contained an invalid tag`). Every later start refuses as well, so the voter is gone until its directory is repaired by hand. No acknowledged write is lost while a majority remains, but this can happen to several voters independently, and nothing reports it before the restart. It needs an install and a new leader's first entry at about the same time, which is what follows the return of a voter after a purge.
+
+The patch changes a class M1-22 already replaces:
+
+- A lock of the storage orders the writes. The last one wins, as before; a restart accepts either content.
+- After the storage is closed, nothing is written. The close of the server does not wait for the thread of a notification, and after it another storage may own the directory.
+
+A write that hangs now also holds the close of that voter. The close already waits for the thread that applies entries, which writes the same file, and a host bounds the end of a voter by a deadline.
+
+**Alternatives.** A temporary file with a name of its own for each write: the bytes cannot mix, but a late write of a closed voter still replaces the file, and a kill leaves names that the restart check has to learn. Rebuilding an unreadable file from the fixed voter group at the start, without a patch: it would also accept a file that was damaged in another way, which today stops the voter.
+
+Evidence: found by the history test for several groups of M2-01, in 2 of 5 runs. A check of the file after every kill showed the mixture in a stopped voter: `127.0..1` and `poiin--1122` where the peers' addresses and names belong. `RaftConfigurationFileTest` lets two threads write 50 times; without the patch the file is unreadable, and a closed storage still writes. Upstream report: to be filed.
+
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).
