@@ -20,7 +20,8 @@
  * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java at tag
  * ratis-3.2.1): StartLogSegment, FinalizeLogSegment and TruncateLog sync the files they truncate and the directory
  * after they create, rename or delete a segment file, and a failed StartLogSegment or TruncateLog reports the log
- * failure instead of being ignored. The worker logs its slow steps and the time of each segment roll (M1-24).
+ * failure instead of being ignored. TruncateLog renames a closed segment to an open one before it shortens it (M1-43).
+ * The worker logs its slow steps and the time of each segment roll (M1-24).
  * After an install it runs the queued tasks instead of clearing them, and goes on after the log's end (M1-30).
  * Upstream report: RATIS-2890. The complete change is
  * ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
@@ -848,6 +849,9 @@ class SegmentedRaftLogWorker {
               "File %s to be deleted does not exist", delFile);
           final Path deleted = FileUtils.deleteFile(delFile);
           LOG.info("{}: Deleted RaftLog segment for {}: path={}", name, segments.getReason(), deleted);
+          // HisarDB patch (M1-22, M1-43): the segments go from the last one down, and a power loss must not undo a
+          // deletion next to a later one: the restart would refuse the gap, or the overlap with a later segment.
+          force(delFile.getAbsoluteFile().getParentFile(), "directory sync after the deletion");
           minStart = Math.min(minStart, del.getStartIndex());
         }
         if (segments.getToTruncate() == null) {
@@ -856,9 +860,18 @@ class SegmentedRaftLogWorker {
       }
 
       if (segments.getToTruncate() != null) {
-        final File fileToTruncate = segments.getToTruncate().getFile(storage);
+        File fileToTruncate = segments.getToTruncate().getFile(storage);
         Preconditions.assertTrue(fileToTruncate.exists(),
             "File %s to be truncated does not exist", fileToTruncate);
+        // HisarDB patch (M1-43): the name of a closed segment says where it ends, so a process that stopped between the
+        // truncation and the rename below left a segment that no restart accepts. An open segment may end anywhere.
+        if (!segments.getToTruncate().isOpen()) {
+          final File open = LogSegmentStartEnd.valueOf(segments.getToTruncate().getStartIndex()).getFile(storage);
+          Preconditions.assertTrue(!open.exists(), "Open segment file %s already exists", open);
+          FileUtils.move(fileToTruncate, open);
+          force(open.getAbsoluteFile().getParentFile(), "directory sync before the truncation");
+          fileToTruncate = open;
+        }
         FileUtils.truncateFile(fileToTruncate, segments.getToTruncate().getTargetLength());
         // HisarDB patch (M1-22): the truncation must be durable before any entry appended after it is acknowledged.
         force(fileToTruncate, "sync after the truncation");
@@ -871,15 +884,12 @@ class SegmentedRaftLogWorker {
         LOG.info("{}: Truncated log file {} to length {} and moved it to {}", name,
             fileToTruncate, segments.getToTruncate().getTargetLength(), dstFile);
 
+        // HisarDB patch (M1-22): the rename is durable only once the directory is synced. Without it a power loss could
+        // undo it next to a durable later segment, and the restart would refuse two open segments.
+        force(dstFile.getAbsoluteFile().getParentFile(), "directory sync after the truncation");
+
         // update lastWrittenIndex
         lastWrittenIndex = segments.getToTruncate().getNewEndIndex();
-      }
-      // HisarDB patch (M1-22): the deletions and the rename are durable only once the directory is synced. Without it a
-      // power loss could undo them next to a durable later segment, and the restart would refuse the overlapping log.
-      if (segments.getToTruncate() != null || (segments.getToDelete() != null && segments.getToDelete().length > 0)) {
-        final SegmentFileInfo changed = segments.getToTruncate() != null
-            ? segments.getToTruncate() : segments.getToDelete()[0];
-        force(changed.getFile(storage).getAbsoluteFile().getParentFile(), "directory sync after the truncation");
       }
 
       if (stateMachineFuture != null) {

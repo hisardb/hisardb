@@ -165,7 +165,7 @@ class PointRaftLogTruncationDiskFaultIT {
     }
 
     /** Every entry's term by index, across the segments in name order; fails on a repeated index. */
-    private static TreeMap<Long, Long> terms(Path current) throws IOException {
+    static TreeMap<Long, Long> terms(Path current) throws IOException {
         var terms = new TreeMap<Long, Long>();
         List<Path> segments;
         try (var files = Files.list(current)) {
