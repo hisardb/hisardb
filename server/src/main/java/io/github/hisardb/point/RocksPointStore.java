@@ -206,6 +206,20 @@ final class RocksPointStore implements AutoCloseable {
     }
 
     /**
+     * Creates an empty generation in {@code staging} and renames it to {@code directory} once it is complete and
+     * durable. RocksDB needs several files before a store can be read, and a later restart refuses a generation it
+     * cannot read, because it could have been a witness. A leftover staging directory is never read (M1-42).
+     */
+    static RocksPointStore create(Path directory, Path staging, ByteString incarnation, BeforeWrite beforeWrite)
+            throws IOException {
+        create(staging, incarnation, MAX_OUTCOMES, beforeWrite).close();
+        force(staging);
+        Files.move(staging, directory, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        force(directory.getParent());
+        return open(directory, incarnation, MAX_OUTCOMES, beforeWrite, false);
+    }
+
+    /**
      * The bytes a new writable generation takes before it holds any data, which a restart needs on top of what it replays
      * (M1-14). RocksDB preallocates the WAL in blocks of {@code 1.1 × write_buffer_size}, capped by
      * {@code max_total_wal_size} and {@code db_write_buffer_size} when they are set ({@code
@@ -268,11 +282,17 @@ final class RocksPointStore implements AutoCloseable {
             throw new IllegalArgumentException("Invalid point store genesis configuration");
         }
         Files.createDirectory(directory);
+        return open(directory, incarnation, outcomeBudget, beforeWrite, true);
+    }
+
+    /** Opens a generation without any state. With {@code missing} RocksDB creates it. */
+    private static RocksPointStore open(Path directory, ByteString incarnation, int outcomeBudget,
+            BeforeWrite beforeWrite, boolean missing) throws IOException {
         RocksDB.loadLibrary();
         var handles = new ArrayList<ColumnFamilyHandle>();
         RocksDB opened = null;
         var passes = new ValueCompactor.Passes(directory);
-        try (var options = writableOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)
+        try (var options = writableOptions().setCreateIfMissing(missing).setCreateMissingColumnFamilies(missing)
                 .setListeners(List.of(passes));
                 var familyOptions = familyOptions(); var valuesOptions = valuesOptions()) {
             var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),

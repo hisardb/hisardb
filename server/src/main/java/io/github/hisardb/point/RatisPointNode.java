@@ -215,6 +215,8 @@ final class RatisPointNode implements AutoCloseable {
             boolean unfinished = existing && FirstStart.unfinished(directory, group);
             if (unfinished) {
                 FirstStart.discard(directory);
+                StorageSpace.requireVolume(directory, storageReserve(raftProperties), storageHeadroom(raftProperties),
+                        true);
             }
             recovering = existing && !unfinished;
         } catch (IOException | RuntimeException | Error failure) {
@@ -282,13 +284,15 @@ final class RatisPointNode implements AutoCloseable {
                     throw new StorageErrors.CheckFailed("The published base changed during restart");
                 }
             } else {
-                store = RocksPointStore.create(generation, incarnation, beforeWrite);
+                store = recovering ? RocksPointStore.create(generation,
+                        directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), incarnation, beforeWrite)
+                        : RocksPointStore.create(generation, incarnation, beforeWrite);
                 // The new generation is a witness for what it applies from now on: its directory entry must survive a
                 // power loss. The restore path syncs it already.
                 StoreGenerations.syncDirectory(directory);
             }
             if (recovering) {
-                // A stop between the format and the mark leaves a voter that recovers without the mark.
+                // A stop between the format and the removal of the mark leaves the mark.
                 FirstStart.finished(directory);
             } else {
                 FirstStart.format(directory, group);

@@ -26,36 +26,51 @@ class PointFirstStartIT {
 
     /** Each kill follows the creation of one file of the first voter; the test prints what it left. */
     @ParameterizedTest
-    @ValueSource(strings = {"voter.lock", "voter-genesis", "raft", "checkpoints", "points", "points/CURRENT",
-            "raft/GROUP", "raft/GROUP/current/raft-meta.tmp", "raft/GROUP/current/raft-meta", "voter-started",
-            "raft/GROUP/in_use.lock", "raft/GROUP/current/log_inprogress_0", "raft/GROUP/current/raft-meta.conf"})
+    @ValueSource(strings = {"voter.lock", "voter-starting", "voter-genesis", "checkpoints", "points", "points/CURRENT",
+            "raft", "raft/GROUP", "raft/GROUP/current/raft-meta.conf", "raft/GROUP/current/raft-meta.tmp",
+            "raft/GROUP/current/raft-meta", "raft/GROUP/in_use.lock", "raft/GROUP/current/log_inprogress_0",
+            "raft/GROUP/current/raft-meta.conf+"})
     @Timeout(180)
     void aProcessKilledDuringItsFirstStartStartsAgain(String file) throws Exception {
-        killAndStartAgain(directory, file, null);
+        killAndStartAgain(directory, null, file);
+    }
+
+    /** The voter has no base yet, so its next start builds an empty store, and dies while it does. */
+    @ParameterizedTest
+    @ValueSource(strings = {"point-witnesses", "restore-*", "restore-*/LOG", "restore-*/MANIFEST-000001",
+            "restore-*/CURRENT", "restore-*/OPTIONS-000007", "points-replay-*/CURRENT", "points-replay-*/MANIFEST-000005",
+            "points-replay-*/000008.log"})
+    @Timeout(180)
+    void aProcessKilledDuringItsSecondStartStartsAgain(String file) throws Exception {
+        killAndStartAgain(directory, null, "raft/GROUP/current/raft-meta", file);
     }
 
     /** With a {@code filesystem} the third host has a device of its own, and the kill drops what was not synced. */
-    static void killAndStartAgain(Path directory, String file, String filesystem) throws Exception {
+    static void killAndStartAgain(Path directory, String filesystem, String... files) throws Exception {
         try (var cluster = new HostCluster(directory.resolve("cluster"), 2, HostCluster::installing);
                 var disk = filesystem == null ? null : DiskFaultDevice.create(directory.resolve("host-2.img"),
                         Files.createDirectories(cluster.hostRoot(2)), 1024, filesystem)) {
             cluster.start(0);
             cluster.start(1);
-            try (var child = PointHostProcess.start(cluster, 2, directory.resolve("first"), false,
-                    PointHostProcess.CREATED
-                            + file.replace("GROUP", cluster.groupId(0).getUuid().toString()))) {
-                assertEquals(PointHostProcess.Child.KILLED, child.awaitDeath(), child::consoleOrFailure);
+            for (int start = 0; start < files.length; start++) {
+                try (var child = PointHostProcess.start(cluster, 2, directory.resolve("start-" + start), start > 0,
+                        PointHostProcess.CREATED
+                                + files[start].replace("GROUP", cluster.groupId(0).getUuid().toString()))) {
+                    assertEquals(PointHostProcess.Child.KILLED, child.awaitDeath(), child::consoleOrFailure);
+                }
+                if (disk != null) {
+                    System.out.println("Power lost on " + filesystem + ", sectors dropped: "
+                            + disk.cut().droppedSectors());
+                }
+                System.out.println("Killed after " + files[start] + ": " + remnant(cluster, 0) + ", "
+                        + remnant(cluster, 1));
             }
-            if (disk != null) {
-                System.out.println("Power lost on " + filesystem + ", sectors dropped: " + disk.cut().droppedSectors());
-            }
-            System.out.println("Killed after " + file + ": " + remnant(cluster, 0) + ", " + remnant(cluster, 1));
             var written = List.of(new TreeMap<String, String>(), new TreeMap<String, String>());
             for (int group = 0; group < 2; group++) {
                 cluster.awaitLeader(group, -1);
                 cluster.fill(group, 1, 5, 50, written.get(group));
             }
-            try (var again = PointHostProcess.start(cluster, 2, directory.resolve("second"), true, "NEVER")) {
+            try (var again = PointHostProcess.start(cluster, 2, directory.resolve("last"), true, "NEVER")) {
                 again.awaitFile("ready");
                 for (int group = 0; group < 2; group++) {
                     // The vote of a voter whose log is empty does not count (point-reference.md).
@@ -74,13 +89,24 @@ class PointFirstStartIT {
 
     private static String remnant(HostCluster cluster, int group) throws IOException {
         Path voter = cluster.voterRoot(2, group);
-        Path current = current(cluster, 2, group);
-        return Files.notExists(voter) ? "nothing" : Files.notExists(voter.resolve(VoterGenesis.MANIFEST)) ? "no identity"
-                : Files.notExists(current.resolve("raft-meta")) ? "not formatted"
-                : Files.notExists(current.resolve("raft-meta.conf")) ? "not configured" : "configured";
+        if (Files.notExists(voter)) {
+            return "nothing";
+        }
+        String state = Files.notExists(voter.resolve(VoterGenesis.MANIFEST)) ? "no identity"
+                : Files.notExists(current(cluster, 2, group).resolve("raft-meta")) ? "not formatted"
+                : term(current(cluster, 2, group)) == 0 ? "not configured" : "configured";
+        try (var files = Files.list(voter)) {
+            return state + files.map(file -> file.getFileName().toString()).sorted().toList();
+        }
     }
 
-    /** Without a quorum no configuration is ever applied, so every restart meets a voter without its file. */
+    /** The term of the configuration file: zero until Ratis replaces the one that the first start wrote. */
+    private static long term(Path current) throws IOException {
+        return org.apache.ratis.proto.RaftProtos.LogEntryProto
+                .parseFrom(Files.readAllBytes(current.resolve("raft-meta.conf"))).getTerm();
+    }
+
+    /** Without a quorum no configuration is ever applied, so every restart meets the file of the first start. */
     @Test
     @Timeout(120)
     void aVoterThatNeverSawAQuorumRestarts() throws Exception {
@@ -92,8 +118,8 @@ class PointFirstStartIT {
                     cluster.recover(0);
                 }
                 long term = cluster.node(0, 0).division().getInfo().getCurrentTerm();
-                assertTrue(Files.exists(cluster.voterRoot(0, 0).resolve(FirstStart.STARTED)));
-                assertFalse(Files.exists(current(cluster, 0, 0).resolve("raft-meta.conf")));
+                assertFalse(Files.exists(cluster.voterRoot(0, 0).resolve(FirstStart.STARTING)));
+                assertEquals(0, term(current(cluster, 0, 0)), "never configured");
                 cluster.hosts[0].close();
                 cluster.hosts[0] = null;
                 assertTrue(RaftMeta.term(current(cluster, 0, 0)) >= term, "the term stays");
@@ -108,7 +134,7 @@ class PointFirstStartIT {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"raft-meta.conf", "raft-meta", "."})
+    @ValueSource(strings = {"raft-meta.conf", "raft-meta", ".", ".."})
     @Timeout(120)
     void aVoterThatLostAFileIsRefusedAndKeptAsItIs(String lost) throws Exception {
         try (var cluster = new HostCluster(directory, 1, properties -> {})) {
@@ -122,7 +148,7 @@ class PointFirstStartIT {
             Path target = current(cluster, 2, 0).resolve(lost).normalize();
             CheckpointStage.deleteTree(target);
             assertThrows(IOException.class, () -> cluster.recover(2));
-            assertTrue(Files.exists(cluster.voterRoot(2, 0).resolve(FirstStart.STARTED)));
+            assertTrue(Files.exists(cluster.voterRoot(2, 0).resolve(StoreGenerations.GENESIS)), "nothing is discarded");
             assertFalse(Files.exists(target), "nothing is made up for it");
             cluster.hosts[2].close();
             cluster.hosts[2] = null;
@@ -232,13 +258,16 @@ class PointFirstStartIT {
             Files.write(root.resolve(StoreGenerations.GENESIS).resolve("MANIFEST-000001"), new byte[] {1});
             assertTrue(FirstStart.unfinished(root, group));
 
-            for (var evidence : List.of(current.resolve("log_inprogress_0"), current.resolve("raft-meta.conf"),
+            for (var evidence : List.of(current.resolve("log_inprogress_0"),
                     current.resolve("raft-meta"), root.resolve("checkpoints").resolve(CheckpointPublisher.POINTER),
-                    root.resolve(WitnessLedger.FILE), root.resolve(FirstStart.STARTED))) {
+                    root.resolve(WitnessLedger.FILE), root.resolve("points-replay-1"))) {
                 Files.write(evidence, new byte[] {1});
                 assertFalse(FirstStart.unfinished(root, group), "a remnant of a voter that ran: " + evidence);
                 Files.delete(evidence);
             }
+            Files.delete(root.resolve(FirstStart.STARTING));
+            assertFalse(FirstStart.unfinished(root, group), "a voter that started once, or one from before the mark");
+            Files.createFile(root.resolve(FirstStart.STARTING));
 
             cluster.recover(0);
             cluster.start(1);

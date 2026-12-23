@@ -119,19 +119,12 @@ final class RatisLogRecovery {
         requireDirectory(current);
         long hardTerm = readHardTerm(current.resolve("raft-meta"), group);
         Path configurationFile = current.resolve("raft-meta.conf");
-        // Ratis writes the file when it applies the first configuration entry, before any other entry is applied. A voter
-        // that stopped before that has no applied position and no base either (M1-42).
-        boolean neverConfigured = Files.notExists(configurationFile, NOFOLLOW_LINKS) && witnesses.isEmpty()
-                && base == null && installed.isEmpty() && rebuilt == null;
-        LogEntryProto configuration = LogEntryProto.getDefaultInstance();
-        if (!neverConfigured) {
-            requireBoundedFile(configurationFile, MAX_CONFIGURATION_BYTES);
-            configuration = LogEntryProto.parseFrom(Files.readAllBytes(configurationFile));
-        }
+        requireBoundedFile(configurationFile, MAX_CONFIGURATION_BYTES);
+        LogEntryProto configuration = LogEntryProto.parseFrom(Files.readAllBytes(configurationFile));
         Set<RaftPeerProto> voters = group.getPeers().stream().map(RaftPeer::getRaftPeerProto)
                 .collect(Collectors.toUnmodifiableSet());
-        if (!neverConfigured && (!configuration.hasConfigurationEntry()
-                || !matchesFixedVoters(configuration.getConfigurationEntry(), voters))) {
+        if (!configuration.hasConfigurationEntry()
+                || !matchesFixedVoters(configuration.getConfigurationEntry(), voters)) {
             throw new StorageErrors.CheckFailed("Persisted Raft configuration differs from the fixed voter group");
         }
 
@@ -219,8 +212,8 @@ final class RatisLogRecovery {
         // Ratis 3.2.1 also persists the configuration that a leader's install notification carries, at every
         // answered notification. The leader builds that entry from its own configuration without a term, at the
         // index of its latest configuration entry, which after a leader change lies beyond this follower's log. Such
-        // a file says nothing about this follower's log; its voters were checked above. A file that was never written
-        // has no term either.
+        // a file says nothing about this follower's log; its voters were checked above. The file that
+        // FirstStart writes has no term either.
         boolean fromNotification = configuration.getTerm() == 0;
         if (!prefix.matchedConfiguration && !fromNotification) {
             // A purged configuration entry is acceptable only when the base already covers it. The persisted
@@ -494,7 +487,7 @@ final class RatisLogRecovery {
             }
             long term = Long.parseLong(state.getProperty("term"));
             String vote = state.getProperty("votedFor");
-            // Ratis formats its directory with term 0 and no vote. A voter that stopped before its first term has nothing
+            // FirstStart writes term 0 and no vote. A voter that stopped before its first term has nothing
             // else: the log check refuses any entry above this term, and any applied position without its entry (M1-42).
             if (term < 0 || (term == 0 && !vote.isEmpty()) || (!vote.isEmpty() && group.getPeers().stream()
                     .noneMatch(peer -> peer.getId().toString().equals(vote)))) {

@@ -17,7 +17,10 @@ import org.apache.ratis.util.ProtoUtils;
 final class PointHostProcess implements AutoCloseable {
     /** Dies this long after the voter was fenced, instead of at a step. */
     static final String AFTER = "AFTER-";
-    /** Dies as soon as this file exists in the directory of the first voter. */
+    /**
+     * Dies as soon as this file of the first voter exists, or with a final {@code +} once it has grown. A {@code *} may
+     * end the first part of the path.
+     */
     static final String CREATED = "CREATED-";
 
     private final Path control;
@@ -121,9 +124,24 @@ final class PointHostProcess implements AutoCloseable {
             var host = RatisPointHost.open(root, id, Integer.parseInt(address.substring(address.indexOf(':') + 1)),
                     PointHostProcess::following);
             if (dieAt.startsWith(CREATED)) {
-                var file = root.resolve("group-0").resolve(dieAt.substring(CREATED.length())).toFile();
+                String name = dieAt.substring(CREATED.length());
+                boolean grows = name.endsWith("+");
+                String[] path = (grows ? name.substring(0, name.length() - 1) : name).split("/", 2);
                 Thread.ofPlatform().daemon().start(() -> {
-                    while (!file.exists()) {
+                    java.io.File file = null;
+                    while (file == null) {
+                        String[] first = path[0].endsWith("*") ? root.resolve("group-0").toFile().list((parent, child) ->
+                                child.startsWith(path[0].substring(0, path[0].length() - 1))) : new String[] {path[0]};
+                        for (String directory : first == null ? new String[0] : first) {
+                            var candidate = root.resolve("group-0").resolve(directory)
+                                    .resolve(path.length > 1 ? path[1] : "").toFile();
+                            if (candidate.exists()) {
+                                file = candidate;
+                            }
+                        }
+                    }
+                    long length = file.length();
+                    while (grows && file.length() <= length) {
                         Thread.onSpinWait();
                     }
                     Runtime.getRuntime().halt(KILLED);

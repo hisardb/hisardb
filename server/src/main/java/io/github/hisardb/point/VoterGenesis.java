@@ -64,6 +64,11 @@ final class VoterGenesis implements AutoCloseable {
                 throw new java.nio.file.FileAlreadyExistsException(root.toString());
             }
             Files.deleteIfExists(root.resolve(STAGED_MANIFEST));
+            if (Files.notExists(root.resolve(FirstStart.STARTING), NOFOLLOW_LINKS)) {
+                Files.createFile(root.resolve(FirstStart.STARTING));
+            }
+            // The mark and the lock file must not be missing where the identity is not.
+            forceDirectory(root);
             owner.channel.force(true);
             publish(root, manifest);
             return owner;
@@ -77,7 +82,8 @@ final class VoterGenesis implements AutoCloseable {
     private static boolean neverPublished(Path root) throws IOException {
         try (var files = Files.list(root)) {
             return files.map(file -> file.getFileName().toString())
-                    .allMatch(name -> name.equals(LOCK_FILE) || name.equals(STAGED_MANIFEST));
+                    .allMatch(name -> name.equals(LOCK_FILE) || name.equals(STAGED_MANIFEST)
+                            || name.equals(FirstStart.STARTING));
         }
     }
 
@@ -91,6 +97,10 @@ final class VoterGenesis implements AutoCloseable {
         VoterGenesis owner = acquire(root);
         try {
             requireExactManifest(root.resolve(MANIFEST), expected);
+            // The process that published it may have died before its own syncs. A voter must not promise anything while
+            // a power loss could still take the name of its directory.
+            forceDirectory(root);
+            forceDirectory(root.getParent());
             return owner;
         } catch (IOException | RuntimeException | Error failure) {
             closeAfterFailure(owner, failure);

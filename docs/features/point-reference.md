@@ -83,7 +83,7 @@ mvn '-Dit.test=PointApplyFailureIT,PointLeadershipIT' verify
 
 The reference voter durably records its group, incarnation, local voter and exact fixed peer configuration in `voter-genesis`. An exclusive lock covers validation, Ratis startup, replay and shutdown. The manifest requires the configured identity to match. Voter directories from before the manifest was introduced require an independently validated migration. This profile provides no migration command.
 
-Recovery preflights the existing Ratis 3.2.1 term, vote, configuration and contiguous segmented log from index zero before invoking Ratis recovery. The [witness ledger](#witness-ledger-and-torn-store-wal-tails) and any old RocksDB generations, inspected read-only, give the last durable term/index positions. Each witnessed position must exist at the same term in the retained log. This rejects a suffix loss even at a valid record boundary when it contradicts the prior applied position. Evidence of missing metadata, gaps, corruption or a nonzero torn tail fences startup. An empty Raft directory is rejected before Ratis can initialize it. [Ratis storage recovery](https://raw.githubusercontent.com/apache/ratis/ratis-3.2.1/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java)
+Recovery preflights the existing Ratis 3.2.1 term, vote, configuration and contiguous segmented log from index zero before invoking Ratis recovery. The [witness ledger](#witness-ledger-and-torn-store-wal-tails) and any old RocksDB generations, inspected read-only, give the last durable term/index positions. Each witnessed position must exist at the same term in the retained log. This rejects a suffix loss even at a valid record boundary when it contradicts the prior applied position. Evidence of missing metadata, gaps, corruption or a nonzero torn tail fences startup. A voter that once started and has an empty Raft directory is rejected; one whose [first start](#a-first-start-that-was-cut-short) was cut short starts again. [Ratis storage recovery](https://raw.githubusercontent.com/apache/ratis/ratis-3.2.1/ratis-server/src/main/java/org/apache/ratis/server/storage/RaftStorageImpl.java)
 
 Ratis establishes commitment and supplies the ordered replay into a new `points-replay-*` RocksDB generation. The prior generation provides a position check only. The node waits for the existing committed bootstrap and the validated startup prefix before accepting point operations, and each Get still requires a new committed marker. If initial formation was interrupted before any bootstrap committed, this recovery path keeps the group fenced. After the check a restart retires the old generations ([below](#witness-ledger-and-torn-store-wal-tails)), so it needs space for one generation, not one per restart. Coordinated storage loss or rollback of the log and its witnesses, snapshot recovery, and device-level durability remain outside the verified profile.
 
@@ -627,6 +627,42 @@ Limits:
 
 On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 106 server unit and 66 integration tests. The same tests passed on Linux x86-64 in [CI run 47799011047](https://github.com/hisardb/hisardb/actions/runs/47799011047) for commit 818b9ea.
 
+## A first start that was cut short
+
+A voter whose process dies or loses power during its first start starts again by itself (M1-42). Before December 23, 2026 it stayed down until someone removed its directory.
+
+The first start works in this order, and each step is durable before the next:
+
+1. The mark `voter-starting` is written, then the identity `voter-genesis` is published. `start` accepts a directory that holds nothing but the lock file, the mark and an unpublished identity.
+2. The checkpoint directory and the store are created.
+3. The Raft directory is created with a `raft-meta.conf` that names the fixed voters and has no term, and last with a `raft-meta` that holds term 0 and no vote. HisarDB writes both. Ratis's own format syncs only the innermost directory, and Ratis writes `raft-meta.conf` only when it applies the first configuration entry.
+4. The mark is removed. Only then does Ratis start, so the voter cannot vote or acknowledge anything earlier.
+
+What `recover` finds decides what it does. It first syncs the voter's directory and the one above it.
+
+| State | Result |
+| --- | --- |
+| The mark, no `raft-meta`, and only what steps 1 to 3 leave | The voter has promised nothing. The remnants are deleted and the first start runs again, with the space check of a new voter |
+| The mark and `raft-meta` | The voter recovers like any other, and the mark goes |
+| No mark, and `raft-meta`, `raft-meta.conf` or a directory above them is missing | Files are lost. The start is refused and nothing is changed. This includes voters from before the mark existed |
+
+A process that runs voters calls `recover` when `voter-genesis` exists and `start` otherwise.
+
+**A restart without a base** replays the log into an empty store. RocksDB needs several files before a store can be read, and the next restart refuses a store that it cannot read, because the store could have been the witness of an applied entry. A voter that died while this store was created therefore never started again. The empty store is now built under a `restore-*` name and renamed when it is complete, as a store from a base already was.
+
+**A log segment without its header.** Ratis creates an open segment, preallocates it, then writes and syncs the header, and only then writes an entry. A voter of any age that dies between these steps leaves an open segment without a complete header. The restart check refused it; it now counts as empty if it is the last segment and holds only the beginning of the header and padding. Ratis then deletes it. Any other byte, or a closed segment without a header, is damage and refuses the start.
+
+| Case | Test |
+| --- | --- |
+| The process dies as soon as each of 13 files of the first start exists, and once when Ratis replaces `raft-meta.conf`. The voter starts again, and the group then commits without another voter | `PointFirstStartIT` |
+| The same at nine points of the second start, while the empty store is built and opened | `PointFirstStartIT` |
+| The same with a power loss that drops every write that was not synced | `PointFirstStartDiskFaultIT` (Linux) |
+| A voter restarts three times without ever seeing a quorum, and keeps its term | `PointFirstStartIT` |
+| A voter that lost `raft-meta`, `raft-meta.conf` or the directories that hold them is refused | `PointFirstStartIT` |
+| An empty segment, half a header, only padding, and half a header with padding are accepted; a damaged header, a byte after the padding and a closed segment without a header are refused | `PointFirstStartIT` |
+
+**Limits.** A voter that an older build created and that died in its first start is still refused; its directory has to be removed by hand. Ratis only logs a failed write of `raft-meta.conf`; the file of the first start then stays, and a restart accepts it.
+
 ## Several voters in one process
 
 `RatisPointHost` holds one voter for each Raft group behind one peer endpoint (M2-00, [ADR 0003](../adr/0003-follower-checkpoint-install.md) decision 6). Each voter has its own directory, Raft log, store and checkpoints. The host has no routing and no client endpoint yet; those belong to M2-01. A single voter with a server of its own (`RatisPointNode.start` and `recover`) works as before.
@@ -654,8 +690,6 @@ An I/O error of the local storage, a Java `Error`, and every fail stop that does
 | A recovery that fails is tried again; a division that Ratis cannot add stops the process; an I/O error or an `Error` stops the process, an I/O error also during a restart | `PointHostRestartIT` |
 | Two voters of one process restart at the same time; the host closes during a restart and during the pause before the next try; a voter that does not close stops the process | `PointHostRestartIT` |
 | The process dies at each step of the restart and at five moments after the fence. The next process recovers both groups. | `PointHostCrashIT` |
-
-**A voter without its first configuration.** Ratis writes `raft-meta.conf` when a voter applies its first configuration entry, and the restart check refuses a voter without that file. A new voter that dies before that cannot start again without help (found on December 23, 2026 by `PointHostCrashIT`; older than M2-00; M1-42).
 
 **Not covered:** a client request that waits for a voter while it restarts gets an error and has to be sent again. Power loss during the restart of one voter is not tested on its own; the fresh instance uses the restart path that the power-loss tests cover. Threads that groups share, such as the gRPC threads, are M1-39.
 

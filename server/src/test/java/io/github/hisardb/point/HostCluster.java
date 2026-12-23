@@ -82,13 +82,14 @@ final class HostCluster implements AutoCloseable {
     }
 
     /**
-     * Waits until the voter applied its first configuration entry. Ratis writes {@code raft-meta.conf} only then, and
-     * a restart refuses a voter without it (M1-42).
+     * Waits until the voter applied its first configuration entry. Only the file that Ratis then writes has a term
+     * ({@link FirstStart}). Before it the voter's log may be empty, and then its vote does not count.
      */
     void awaitConfigured(int host, int group) throws Exception {
         var file = voterRoot(host, group).resolve("raft").resolve(groupId(group).getUuid().toString())
                 .resolve("current").resolve("raft-meta.conf");
-        await(() -> java.nio.file.Files.exists(file), "voter " + host + " of group " + group + " is configured");
+        await(() -> org.apache.ratis.proto.RaftProtos.LogEntryProto.parseFrom(java.nio.file.Files.readAllBytes(file))
+                .getTerm() > 0, "voter " + host + " of group " + group + " is configured");
     }
 
     void start(int host) throws IOException {
