@@ -199,12 +199,14 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1-39 and M2-03 are done and on `main`** (December 23, 2026). A group whose apply or log stands still holds up neither its own requests nor other groups. The long linearizability test found no lost acknowledged write, no old read and no term with two leaders in 3.6 million operations. It found that mutations got slower with every retry outcome that had expired (M1-45, fixed and on `main`) ([note](research/2026-12-23-linearizability-test.md)).
 
-**Resume:** M2-01 once the maintainer has decided. Until then the independent Ready work is [M1-46](BACKLOG.md) and [M1-44](BACKLOG.md).
+**The placement is decided** (maintainer, December 23, 2026): [ADR 0012](adr/0012-placement-and-ownership.md). Ordered ranges, 12 voters on a node by default and 48 at most, a fixed map with an epoch and a digest, one RocksDB for each group with limits for the process. Replacing and adding voters is a milestone of its own between M2 and M3 ([M2B](ROADMAP.md)); until then a voter whose disk is lost for good cannot be replaced ([known limit](research/2026-12-22-m1-guarantees.md#known-limit-a-lost-voter-cannot-be-replaced)).
 
-**Waiting for the maintainer:**
-- [M2-01](BACKLOG.md): the [placement proposal](research/2026-12-23-m2-placement.md). No M2-01 code before the decision, which then becomes an ADR.
-- [M1-43](BACKLOG.md): a change of a patched Ratis class (amendment of ADR 0005).
+**M1-43 is done** (December 23, 2026): a voter that dies while Ratis cuts entries off its log starts again.
 
-**Open decisions.** Placement, cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
+**Resume:** M2-01, in the order of its parts in the [backlog](BACKLOG.md). Independent Ready work is [M1-46](BACKLOG.md) and [M1-44](BACKLOG.md).
+
+**Waiting for the maintainer:** nothing.
+
+**Open decisions.** Cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
 **Workflow availability.** All six project skills are available in `.agents/skills/`. For a fresh checkout, follow [harness setup](../HARNESS_SETUP.md) including hidden directories.

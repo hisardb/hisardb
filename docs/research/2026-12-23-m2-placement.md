@@ -54,6 +54,27 @@ No put failed and no voter stopped. The numbers for one voter include its share 
 
 An Apple M2 showed the same threads, files and memory for each voter (12.4, 13.5 and 12 MiB with 120 voters). Its rates are left out: a full sync there takes so long that it hides everything else.
 
+### Voters per node on separate disks
+
+The maintainer asked for a check of 12 and 48 with a disk for each node. The Linux runner has one real disk, so [`group_count_disks.sh`](../../scripts/research/group_count_disks.sh) models the disks with the kernel's `null_blk`: a device with a write cache that answers each request after a fixed time and takes a fixed number at once. In the layout "own disks" each of the three nodes has such a device, in "one disk" all three share one. The fast model answers after 500 µs and takes 32 requests at once, the slow one 700 µs and 2. ext4 needs several requests for each sync, so a synced write of 4 KiB takes 2.1 ms on the fast and 2.9 ms on the slow model.
+
+[Run 51370587718](https://github.com/hisardb/hisardb/actions/runs/51370587718), two samples of each, 240 writers in all, values of 128 bytes, 15 s. With three nodes and three copies the number of groups is the number of voters on a node. Puts per second, and p99 for own disks:
+
+| Voters on a node | Fast, own disks | Fast, one disk | p99, fast, own disks | Slow, own disks | Slow, one disk | p99, slow, own disks |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 | 2,148 / 2,209 | 2,092 / 2,156 | 150 / 141 ms | 353 / 490 | 192 / 182 | 740 / 724 ms |
+| 12 | 2,651 / 3,115 | 1,862 / 1,812 | 192 / 170 ms | 385 / 346 | 143 / 143 | 811 / 857 ms |
+| 24 | 2,056 / 2,738 | 1,225 / 1,321 | 229 / 195 ms | 307 / 311 | 111 / 106 | 882 / 899 ms |
+| 48 | 1,211 / 1,494 | 795 / 808 | 375 / 338 ms | 285 / 255 | 99 / 90 | 914 / 1,057 ms |
+
+- **12 holds as the default.** It has the highest rate on fast disks of their own. On slow ones it cannot be told from 4.
+- **48 holds as the limit.** All 144 voters start in 11 to 16 s, no put failed and no voter stopped. The price is about half the rate of 12 on fast disks and a quarter less on slow ones.
+- **Part of the price is the processor, not the disk.** The three nodes and the writers share four processors, and from 12 voters on the fast disks they use 3.8 to 3.9 of them. A node with processors of its own loses less; how much is not measured.
+- **The number of syncs explains the shape.** A device completes nearly the same number of flushes for 4 and for 48 voters (slow model: 670 and 510 to 570 a second). More groups share them, so each sync carries fewer entries. This confirms the inference above.
+- **Not covered:** a real disk for each node, full memtables and caches, installs and restarts of many voters at once.
+
+An earlier run is not valid: its devices of 3 GB were smaller than the space reserve of the voters ([run 51370141808](https://github.com/hisardb/hisardb/actions/runs/51370141808)).
+
 ### Bounds
 
 - **From below:** at least as many groups as nodes, so that every node can lead. Several per node, so that the loss of a node spreads its leaders over more than one other node.
@@ -63,7 +84,7 @@ An Apple M2 showed the same threads, files and memory for each voter (12.4, 13.5
 
 For comparison, YugabyteDB, which also gives each tablet its own RocksDB, speaks of tens of tablets for each virtual processor and hundreds for each node, and of tens to hundreds of GB as the largest good size of a tablet ([2022](https://www.yugabyte.com/blog/distributed-sql-sharding-how-many-tablets-size/)). Its RocksDB writes no WAL and its Raft is its own, so the numbers do not carry over.
 
-**Recommendation:** about 12 voters on a node as the default, and 48 as the limit that M2-01 tests and enforces. On three nodes with three copies that means 12 groups, four leaders on each node. It is where the probe was fastest, and it leaves room to move voters later. A cluster that expects to grow to more nodes can choose up to 48 and pays with write rate until then. Both numbers come from one small runner and need the test of M2-01 on separate disks.
+**Recommendation:** about 12 voters on a node as the default, and 48 as the limit that M2-01 tests and enforces. On three nodes with three copies that means 12 groups, four leaders on each node. It is where the probe was fastest, and it leaves room to move voters later. A cluster that expects to grow to more nodes can choose up to 48 and pays with write rate until then. Both numbers come from one small runner; modeled separate disks confirm them ([above](#voters-per-node-on-separate-disks)).
 
 **What would change this:** a common sync for the logs of several groups. Ratis 3.2.1 has none.
 
@@ -147,6 +168,6 @@ Scans across groups stay in M2-02.
 
 ## Limits of this note
 
-- The probe runs three nodes and the writers in one process on one disk. It shows how costs grow, not what a cluster reaches.
+- The probe runs three nodes and the writers in one process on one computer. The separate disks are models. It shows how costs grow, not what a cluster reaches.
 - The variants C and D were not built or measured. Their rows follow from how RocksDB and M1 work.
 - No workload of a real user exists yet.
