@@ -66,6 +66,12 @@ final class SnapshotCoordinator {
         /** Sends in order. If nothing can be sent, {@link #lost} follows, not from inside this call. */
         void send(UUID group, SnapshotRoundRequest.Builder message);
 
+        /**
+         * Sends in order to a node whose connection for the group has ended, over one only for these messages. Whether
+         * the node still leads the group does not matter, and nobody hears if they do not arrive.
+         */
+        void sendLast(UUID group, String node, List<SnapshotRoundRequest.Builder> messages);
+
         /** The node that leads the group as far as this node knows, or null. */
         String leader(UUID group);
 
@@ -929,10 +935,10 @@ final class SnapshotCoordinator {
         if (lane.letGo && lane.confirmed == null) {
             isSlow(group);
             if (lane.released) {
-                // The group may have opened the views, and only its answer is lost. Both, because the release can also
-                // still be under way there.
-                groups.send(group, cancel(lane.attempt));
-                groups.send(group, end(lane.views.values()));
+                // The group may have opened the views, and only its answer is lost. The cancellation comes first, because
+                // the release can also still be under way there. Not to the leader that this node believes in now: after
+                // a connection that broke it can be another one, although the views are still there.
+                groups.sendLast(group, lane.node, List.of(cancel(lane.attempt), end(lane.views.values())));
             }
             confirmed(round, lane, false);
         }

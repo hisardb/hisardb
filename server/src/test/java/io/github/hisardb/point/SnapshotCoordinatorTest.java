@@ -418,6 +418,12 @@ class SnapshotCoordinatorTest {
             }
 
             @Override
+            public void sendLast(java.util.UUID group, String node, List<SnapshotRoundRequest.Builder> messages) {
+                assertEquals("n0", node, "the node that pinned the group");
+                messages.forEach(message -> send(group, message));
+            }
+
+            @Override
             public String leader(java.util.UUID group) {
                 return "n0";
             }
@@ -456,8 +462,12 @@ class SnapshotCoordinatorTest {
                 case "no answer to the release" -> simulation.run(1_000);
                 case "the connection is lost" -> {
                     coordinator.lost(group, true);
-                    assertEquals(release.getAttempt(), sent.stream().filter(SnapshotRoundRequest::hasCancel).toList()
-                            .getLast().getCancel().getAttempt());
+                    // In this order: views that open after their end would stay.
+                    var steps = sent.stream().map(SnapshotRoundRequest::getStepCase).toList();
+                    int canceled = steps.indexOf(SnapshotRoundRequest.StepCase.CANCEL);
+                    assertTrue(canceled >= 0 && canceled < steps.indexOf(SnapshotRoundRequest.StepCase.END_VIEWS),
+                            steps.toString());
+                    assertEquals(release.getAttempt(), sent.get(canceled).getCancel().getAttempt());
                 }
                 case "not confirmed" -> coordinator.answer(group, "n0", SnapshotRoundAnswer.newBuilder().setEnded(
                         confirmed.setConfirmed(false).addTokens(ByteString.copyFromUtf8("token"))).build());
@@ -676,5 +686,19 @@ class SnapshotCoordinatorTest {
         });
         assertTrue(moves.complete >= 0.999 && moves.p99 <= 800, moves.toString());
         assertEquals(0, moves.orphans, moves.toString());
+    }
+
+    /** The leader stays and keeps its views, so only the coordinator can end those whose answer was lost. */
+    @Test
+    void aConnectionThatBreaksLeavesHardlyAView() {
+        var broken = load("connections break all the time", 3, 20, 4, simulation -> {
+            for (int cut = 1; cut < 700; cut++) {
+                int group = simulation.random.nextInt(12);
+                simulation.at(20 * cut, () -> simulation.groups[group].breaks());
+            }
+        });
+        assertTrue(broken.complete >= 0.9, broken.toString());
+        // A few stay because the message that ends them was lost too. Without that message it is six times as many.
+        assertTrue(broken.orphans <= 5 * RUNS, broken.toString());
     }
 }

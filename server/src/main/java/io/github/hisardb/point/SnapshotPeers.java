@@ -61,6 +61,8 @@ final class SnapshotPeers implements AutoCloseable {
             org.apache.ratis.thirdparty.io.grpc.Metadata.Key.of("hisardb-group-leader",
                     org.apache.ratis.thirdparty.io.grpc.Metadata.ASCII_STRING_MARSHALLER);
     private static final System.Logger LOG = System.getLogger(SnapshotPeers.class.getName());
+    /** For messages that nobody waits for. */
+    private static final Duration LAST = Duration.ofSeconds(5);
 
     private final KeyspaceMap map;
     private final String node;
@@ -318,6 +320,19 @@ final class SnapshotPeers implements AutoCloseable {
             }
             stream.call.sendMessage(message.setGroupId(HostRpcService.bytes(group)).setMapDigest(map.digest())
                     .setRequesterId(node).build().toByteArray());
+        }
+
+        @Override
+        public void sendLast(UUID group, String target, List<SnapshotRoundRequest.Builder> messages) {
+            var call = channel(target).newCall(ROUNDS_CALL, CallOptions.DEFAULT.withDeadlineAfter(LAST.toNanos(),
+                    TimeUnit.NANOSECONDS));
+            call.start(new ClientCall.Listener<>() {}, new Metadata());
+            call.request(1);
+            for (var message : messages) {
+                call.sendMessage(message.setGroupId(HostRpcService.bytes(group)).setMapDigest(map.digest())
+                        .setRequesterId(node).build().toByteArray());
+            }
+            call.halfClose();
         }
 
         @Override

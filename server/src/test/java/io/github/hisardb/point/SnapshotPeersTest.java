@@ -1,0 +1,188 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import com.google.protobuf.ByteString;
+import io.github.hisardb.placement.KeyspaceMap;
+import io.github.hisardb.v1.SnapshotRoundAnswer;
+import java.io.IOException;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.ratis.thirdparty.io.grpc.ForwardingServerCall;
+import org.apache.ratis.thirdparty.io.grpc.Metadata;
+import org.apache.ratis.thirdparty.io.grpc.Server;
+import org.apache.ratis.thirdparty.io.grpc.ServerCall;
+import org.apache.ratis.thirdparty.io.grpc.ServerCallHandler;
+import org.apache.ratis.thirdparty.io.grpc.ServerInterceptor;
+import org.apache.ratis.thirdparty.io.grpc.ServerInterceptors;
+import org.apache.ratis.thirdparty.io.grpc.Status;
+import org.apache.ratis.thirdparty.io.grpc.netty.NettyServerBuilder;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+/** The connections of a coordinator to a group that has no voter on the coordinator's node. */
+class SnapshotPeersTest {
+    private static final UUID GROUP = UUID.randomUUID();
+
+    private final LinkedBlockingQueue<String> steps = new LinkedBlockingQueue<>();
+
+    /**
+     * The leader opens the views, and the connection breaks before its answer. The coordinator then tries the next voter
+     * for its probes, but the views are at the leader and only there can they end.
+     */
+    @Test
+    @Timeout(60)
+    void theViewsOfALostAnswerEndAtTheNodeThatHasThem() throws Exception {
+        var map = new KeyspaceMap(PointFaultCluster.newIncarnation(), 1, List.of(new KeyspaceMap.Range(ByteString.EMPTY,
+                null, GROUP, List.of("leader", "follower", "other"), "leader")));
+        var addresses = new java.util.concurrent.ConcurrentHashMap<String, String>();
+        var peers = new AtomicReference<SnapshotPeers>();
+        var others = new AtomicReference<SnapshotPeers>();
+        var coordinating = new AtomicReference<SnapshotPeers>();
+        var breaks = new AtomicBoolean(true);
+        Server leader = serve(peers, breaks);
+        Server follower = serve(others, new AtomicBoolean());
+        Server own = serve(coordinating, new AtomicBoolean());
+        try {
+            addresses.put("leader", "127.0.0.1:" + leader.getPort());
+            addresses.put("follower", "127.0.0.1:" + follower.getPort());
+            addresses.put("other", "127.0.0.1:" + follower.getPort());
+            addresses.put("outside", "127.0.0.1:" + own.getPort());
+            peers.set(new SnapshotPeers(map, "leader", any -> Optional.of(new Voter("leader", true)), addresses));
+            others.set(new SnapshotPeers(map, "follower", any -> Optional.of(new Voter("follower", false)), addresses));
+            coordinating.set(new SnapshotPeers(map, "outside", any -> Optional.empty(), addresses));
+            var parts = Map.of(GROUP, new ScanQuery(null, null, 1));
+            coordinating.get().ask(coordinator -> coordinator.arrives(parts, 0, "", Duration.ofSeconds(5), false, any -> {}));
+
+            assertEquals("leader opens", steps.poll(20, TimeUnit.SECONDS));
+            assertEquals("leader cancels", steps.poll(20, TimeUnit.SECONDS));
+            assertEquals("leader ends 1", steps.poll(20, TimeUnit.SECONDS));
+        } finally {
+            for (var each : java.util.Arrays.asList(coordinating.get(), peers.get(), others.get())) {
+                if (each != null) {
+                    each.close();
+                }
+            }
+            for (var server : List.of(leader, follower, own)) {
+                server.shutdownNow();
+            }
+        }
+    }
+
+    /** With {@code breaks}, the first answer that would tell of views is lost together with its connection. */
+    private static Server serve(AtomicReference<SnapshotPeers> peers, AtomicBoolean breaks) throws IOException {
+        var service = SnapshotPeers.definition(peers::get);
+        return NettyServerBuilder.forAddress(new java.net.InetSocketAddress("127.0.0.1", 0))
+                .addService(ServerInterceptors.intercept(service, new ServerInterceptor() {
+                    @Override
+                    public <Q, A> ServerCall.Listener<Q> interceptCall(ServerCall<Q, A> call, Metadata headers,
+                            ServerCallHandler<Q, A> next) {
+                        return next.startCall(new ForwardingServerCall.SimpleForwardingServerCall<Q, A>(call) {
+                            private boolean broken;
+
+                            @Override
+                            public void sendMessage(A message) {
+                                if (broken) {
+                                    return;
+                                }
+                                if (hasViews((byte[]) message) && breaks.compareAndSet(true, false)) {
+                                    broken = true;
+                                    super.close(Status.UNAVAILABLE, new Metadata());
+                                    return;
+                                }
+                                super.sendMessage(message);
+                            }
+
+                            @Override
+                            public void close(Status status, Metadata trailers) {
+                                if (!broken) {
+                                    super.close(status, trailers);
+                                }
+                            }
+                        }, headers);
+                    }
+                })).build().start();
+    }
+
+    private static boolean hasViews(byte[] message) {
+        try {
+            return SnapshotRoundAnswer.parseFrom(message).hasEnded();
+        } catch (com.google.protobuf.InvalidProtocolBufferException other) {
+            return false;
+        }
+    }
+
+    /** Commits at once and says what happens to its views. */
+    private final class Voter implements RoundGroup {
+        private final String name;
+        private final boolean leads;
+
+        Voter(String name, boolean leads) {
+            this.name = name;
+            this.leads = leads;
+        }
+
+        @Override
+        public CompletableFuture<RatisPointNode.RoundPin> pinRound(ByteString attempt, RoundOrder order) {
+            return CompletableFuture.completedFuture(new RatisPointNode.RoundPin(true, askRound(order)));
+        }
+
+        @Override
+        public CompletableFuture<RatisPointNode.RoundEnd> releaseRound(ByteString attempt) {
+            return CompletableFuture.completedFuture(new RatisPointNode.RoundEnd(null, 0));
+        }
+
+        @Override
+        public long cancelRound(ByteString attempt) {
+            steps.add(name + " cancels");
+            return 0;
+        }
+
+        @Override
+        public List<ByteString> openViews(ByteString attempt, List<ScanRegistry.Part> parts) {
+            steps.add(name + " opens");
+            return parts.stream().map(ScanRegistry.Part::id).toList();
+        }
+
+        @Override
+        public void endViews(List<ByteString> ids) {
+            steps.add(name + " ends " + ids.size());
+        }
+
+        @Override
+        public AnswerHold.Standing askRound(RoundOrder order) {
+            return new AnswerHold.Standing(0, null, 0);
+        }
+
+        @Override
+        public void giveBackRound(RoundOrder order) {}
+
+        @Override
+        public boolean hasRoom() {
+            return true;
+        }
+
+        @Override
+        public CompletableFuture<Void> probeRound() {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public boolean servesRounds() {
+            return leads;
+        }
+
+        @Override
+        public String knownLeader() {
+            return "leader";
+        }
+    }
+}
