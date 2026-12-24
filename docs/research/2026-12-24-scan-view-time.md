@@ -1,6 +1,6 @@
 # How long a client may read the parts of a scan (M2-06)
 
-**Date:** December 24, 2026. **Status:** recommendation, waits for the maintainer. It must be settled before M2-02c.
+**Date:** December 24, 2026. **Status:** the maintainer accepted the recommendation on December 24, 2026, with one condition: scans that follow each other must not put off the return to the preferred leader for ever. The rules that apply are in [ADR 0013](../adr/0013-cross-group-snapshot.md#how-long-a-client-may-read-m2-06). Larger pages wait until M2-02 is complete (M2-07).
 
 **Question.** A scan over several groups pins all groups at one moment ([ADR 0013](../adr/0013-cross-group-snapshot.md)). All its parts must be read within 30 seconds of the pin, and nothing extends that time. How much can a client read in it? What does a longer time cost on the disk, and how can it be bounded?
 
@@ -92,7 +92,7 @@ Other systems use the same two mechanisms, as far as search excerpts of their do
 
 **What it does not solve.** A scan over several 100 GB does not fit into 10 minutes either, and a scan loses all its parts when one leader changes. The longer it runs, the likelier that is. Such exports need a way to continue after a leader change, which is not part of M2.
 
-**Separately:** up to 16,384 rows in a page, with the 2 MiB and the 250 ms of a page unchanged. It makes scans of small rows up to eight times as fast on a slow network. Before it is changed, its effect on the Gets and Puts of the group has to be measured. It does not have to be decided before M2-02c.
+**Separately:** up to 16,384 rows in a page, with the 2 MiB and the 250 ms of a page unchanged. It makes scans of small rows up to eight times as fast on a slow network. Before it is changed, its effect on the Gets and Puts of the group has to be measured. The maintainer put it off until after M2-02.
 
 **Checks if accepted** (M2-02c and M2-02d): a scan in key order over several groups that needs more than 30 seconds; a client that disappears; renewals that arrive late, twice or at a former leader; the limits of time, bytes and space, each with a client that keeps renewing; the peak of the table files under the byte limit on a real run; and a removed limit that a test must notice.
 

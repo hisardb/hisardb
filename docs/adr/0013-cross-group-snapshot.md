@@ -1,6 +1,6 @@
 # ADR 0013 | One snapshot over several groups: withheld replies and one coordinator
 
-**Status:** accepted by the maintainer on December 24, 2026, with the new call `OpenScan` (decision 6). For the acceptance measurement, separate processes on one machine with a delay made by the kernel are enough; a measurement on real machines follows in M3, before the first release ([M3-06](../BACKLOG.md)). **Open:** the time that a client has to read all parts (decision 6), which must be settled before M2-02c ([M2-06](../BACKLOG.md)). The maintainer had selected the protocol, withheld replies with shared snapshots, before and asked to see this design before any code. Evidence for the choice: [the experiment](../research/2026-12-24-cross-group-snapshot.md). An independent review, in three rounds, found no fault in the safety argument, but three ways in which coordinators could block scans, and a limit that shut a slow group out. Decisions 4 and 5 have the corrected rules. This ADR fills the open part of [ADR 0002](0002-ordered-keyspace-and-replication.md) decision 7.
+**Status:** accepted by the maintainer on December 24, 2026, with the new call `OpenScan` (decision 6). For the acceptance measurement, separate processes on one machine with a delay made by the kernel are enough; a measurement on real machines follows in M3, before the first release ([M3-06](../BACKLOG.md)). The time that a client has to read all parts ([decision 6](#how-long-a-client-may-read-m2-06)) was accepted on the same day, with a condition for the return to the preferred leader. The maintainer had selected the protocol, withheld replies with shared snapshots, before and asked to see this design before any code. Evidence for the choice: [the experiment](../research/2026-12-24-cross-group-snapshot.md). An independent review, in three rounds, found no fault in the safety argument, but three ways in which coordinators could block scans, and a limit that shut a slow group out. Decisions 4 and 5 have the corrected rules. This ADR fills the open part of [ADR 0002](0002-ordered-keyspace-and-replication.md) decision 7.
 
 ## What it gives
 
@@ -152,8 +152,25 @@ The limit is a timer. A process that stands still for longer also holds for long
 - A new call, `OpenScan`, takes the bounds and the page size. It can be sent to any node. The answer is a list of **parts** in key order: group, bounds, the node that holds the view, and a token.
 - The client reads each part with the present `Scan` and its token, in order or in parallel. The pages, tokens and errors stay as they are. A node still sends no client request on to another node; only the start is coordinated.
 - `Scan` with a start that reaches over several groups stays refused with `SCAN_CROSSES_GROUPS`. An old client would otherwise take an answer without rows for the end.
-- All parts have the 30 seconds of a view, counted from the pin. *Open:* a wide scan over many groups may not fit into them; the maintainer wants this solved before M2-02c ([M2-06](../BACKLOG.md)). [Measurement and recommendation](../research/2026-12-24-scan-view-time.md). If one part is lost, for example with its leader, the client starts the whole scan again. Rows it has already read belong to the old snapshot.
+- A view ends 30 seconds after the last sign of its client and at the latest 10 minutes after the pin; [below](#how-long-a-client-may-read-m2-06). If one part is lost, for example with its leader, the client starts the whole scan again. Rows it has already read belong to the old snapshot.
 - *Alternative:* the node that took the scan reads all parts and passes the rows on. The client is simpler, but every row crosses the network twice and one node carries the load. A client library can hide the parts.
+
+#### How long a client may read (M2-06)
+
+Accepted by the maintainer on December 24, 2026, after a [measurement](../research/2026-12-24-scan-view-time.md): 30 seconds from the pin are too short for a wide scan, and what a longer time costs on the disk follows the bytes written meanwhile. It replaces the fixed lease of [ADR 0004](0004-single-group-scan.md) decisions 8 and 9 for every view, also for a scan of one group. It is built in M2-02c.
+
+1. **A view ends 30 seconds after the last sign of its client.** A sign is a page of that part or the new call `RenewScan`, which carries the tokens of the parts that wait for their turn. The call commits nothing in Raft: the time only bounds resources, and the correctness of a page comes from the marker of that page.
+2. **At most 10 minutes from the pin**, configurable. No sign moves this end.
+3. **A limit in bytes for each node.** A view older than 30 seconds is *extended*. The bytes written since the oldest extended view of each group, added over the groups of the node, may be 4% of the volume, configurable. Above it the node ends its oldest extended views until it fits.
+4. **No extension without free space.** At the level Low the extended views end, at Critical all views end.
+5. **The first 30 seconds keep their rules.** A view that is ended early gives `SCAN_RESTART_REQUIRED` with a detail that names the limit. The 10 seconds after the last page stay too.
+6. **The return to the preferred leader waits for scans, but only once and for a fixed time.** The maintainer's condition: scans that follow each other must not put it off for ever. The leader fixes the moment at which the return is first possible in its term.
+   - It waits only for views that were pinned before this moment. A later view does not count, whatever its client does, and ends with the return.
+   - It waits no longer than the maximum age of a view from this moment, 10 minutes. Nothing moves this end: no new scan, no renewal, no preferred voter that does not qualify for a while, and no hold at the debt bound in between.
+   - There is one such wait in a term. If the return fails and is tried again, it does not wait for scans again.
+   - A handover at the debt bound never waits.
+
+A page has at most 1,024 rows until M2-02 is complete; a higher limit is a task of its own ([M2-07](../BACKLOG.md)).
 
 ### 7. What changes in storage and compatibility
 
@@ -211,7 +228,7 @@ Withholding acknowledgements to get one point in time over several volumes appea
 
 1. **M2-02a** The hold in one group: pin, release, limit, share, places; every answer goes through it. Built: [feature document](../features/point-reference.md#holding-the-answers-of-a-group).
 2. **M2-02b** The coordinator: rounds, collecting scans, numbers, a slow group, taking over.
-3. **M2-02c** `OpenScan`, tokens, shared views, examples for clients.
+3. **M2-02c** `OpenScan` and `RenewScan`, tokens, shared views, the time and the limits of a view, the wait before a return to the preferred leader, examples for clients.
 4. **M2-02d** Histories with faults, and the five broken servers.
 5. **M2-02e** The acceptance measurement.
 
