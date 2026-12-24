@@ -24,16 +24,19 @@ import io.grpc.Metadata;
 import io.grpc.Server;
 import io.grpc.ServerInterceptor;
 import io.grpc.Status;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -252,17 +255,29 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
         }
         var intervals = SnapshotPeers.parts(map, query);
         var search = peers.acquire(query, longest);
-        context.addListener(canceled -> search.cancel(false), Runnable::run);
+        var given = new AtomicReference<List<SnapshotRouter.Part>>();
+        Runnable takeBack = () -> {
+            var unknown = given.getAndSet(null);
+            if (unknown != null) {
+                peers.giveBack(unknown);
+            }
+        };
+        // Also while the answer is on its way out. If it had left before the client did, only the lease ends its views.
+        ((ServerCallStreamObserver<OpenScanResponse>) response).setOnCancelHandler(() -> {
+            search.cancel(false);
+            takeBack.run();
+        });
         search.whenComplete((parts, failure) -> context.run(() -> {
-            if (context.isCancelled()) {
-                if (failure == null) {
-                    // The client does not know them.
-                    peers.giveBack(parts);
+            if (failure != null) {
+                if (!context.isCancelled()) {
+                    response.onError(unavailable(failure));
                 }
                 return;
             }
-            if (failure != null) {
-                response.onError(unavailable(failure));
+            given.set(parts);
+            if (context.isCancelled()) {
+                // The client does not know them.
+                takeBack.run();
                 return;
             }
             for (var part : parts) {

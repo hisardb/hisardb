@@ -16,9 +16,14 @@ import io.github.hisardb.v1.Route;
 import io.github.hisardb.v1.ScanPart;
 import io.github.hisardb.v1.ScanRequest;
 import io.github.hisardb.v1.ScanStart;
+import io.grpc.ForwardingServerCall;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
+import io.grpc.Metadata;
 import io.grpc.Server;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.nio.file.Path;
@@ -107,14 +112,6 @@ class OpenScanIT {
                     .setMapDigest(ByteString.copyFromUtf8("another"))).build();
             assertEquals(HostRpcService.KEYSPACE_MAP_MISMATCH, reason(failure(clients, other)));
 
-            // A client that leaves gets no answer, and nothing stays behind.
-            for (int i = 0; i < 20; i++) {
-                var call = PointServiceGrpc.newFutureStub(clients.channels.get(i % 3)).openScan(request(null, null, 1));
-                Thread.sleep(3L * i);
-                call.cancel(true);
-            }
-            clean(cluster);
-
             for (int host = 0; host < 3; host++) {
                 cluster.isolate(host, 2);
             }
@@ -130,6 +127,55 @@ class OpenScanIT {
             }
             cluster.awaitLeader(2, -1);
             clean(cluster);
+        }
+    }
+
+    /** The lease is short, because an answer that left before its client did is lost, and only the lease ends its views. */
+    @Test
+    void aClientThatLeavesKeepsNothingForLongerThanALease() throws Exception {
+        try (var cluster = cluster(directory, properties -> properties.setLong(RatisPointNode.SCAN_LEASE_KEY, 5_000));
+                var clients = new Clients(cluster)) {
+            for (int i = 0; i < 100; i++) {
+                var call = PointServiceGrpc.newFutureStub(clients.channels.get(i % 3)).openScan(request(null, null, 1));
+                Thread.sleep(i % 40);
+                call.cancel(true);
+            }
+            clean(cluster);
+            close(clients, clients.stub(0).openScan(request(null, null, 1)));
+        }
+    }
+
+    @Test
+    void aClientThatLeavesWhileItsAnswerGoesOutKeepsNothing() throws Exception {
+        var sending = new CompletableFuture<Void>();
+        try (var cluster = cluster()) {
+            var server = cluster.hosts[0].serveLoopback(CLOCK, new ServerInterceptor() {
+                @Override
+                public <Q, A> ServerCall.Listener<Q> interceptCall(ServerCall<Q, A> call, Metadata headers,
+                        ServerCallHandler<Q, A> next) {
+                    return next.startCall(new ForwardingServerCall.SimpleForwardingServerCall<>(call) {
+                        @Override
+                        public void sendMessage(A message) {
+                            sending.complete(null);
+                            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                            while (!isCancelled() && System.nanoTime() < until) {
+                                Thread.onSpinWait();
+                            }
+                            super.sendMessage(message);
+                        }
+                    }, headers);
+                }
+            });
+            var channel = ManagedChannelBuilder.forAddress("127.0.0.1", server.getPort()).usePlaintext().build();
+            try {
+                var call = PointServiceGrpc.newFutureStub(channel).openScan(request(null, null, 1));
+                sending.get(20, TimeUnit.SECONDS);
+                assertTrue(call.cancel(true));
+                clean(cluster);
+            } finally {
+                channel.shutdownNow();
+                server.shutdownNow();
+            }
         }
     }
 
