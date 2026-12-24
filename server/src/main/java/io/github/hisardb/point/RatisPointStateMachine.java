@@ -1548,12 +1548,25 @@ final class RatisPointStateMachine extends BaseStateMachine {
         this.limits = limits;
     }
 
-    /** Notes the entries that a checkpoint would cover, and says whether the process needs one of this voter (M1-52). */
-    boolean logEntriesNeedCheckpoint() {
+    /**
+     * Notes the entries that a checkpoint would cover, and deposits a request as {@link #requestCheckpoint} does if the
+     * process needs one of this voter (M1-52).
+     */
+    boolean requestCheckpointForLogEntries() {
+        if (!logEntriesNeedCheckpoint()) {
+            return false;
+        }
+        // Again under the lock: a checkpoint can have started or ended meanwhile, and one more would cover little.
+        try (var _ = snapshotLock.hold()) {
+            return logEntriesNeedCheckpoint() && requestCheckpoint(true);
+        }
+    }
+
+    private boolean logEntriesNeedCheckpoint() {
         var base = published;
         long covered = base == null ? 0 : base.getIndex();
         long entries = Math.max(0, getLastAppliedTermIndex().getIndex() - covered);
-        return limits.logEntries().hold(this, entries) && entries > 0 && pending == null;
+        return limits.logEntries().hold(this, covered, entries) && pending == null;
     }
 
     /** The voter has ended, so its log takes no memory any more. */
