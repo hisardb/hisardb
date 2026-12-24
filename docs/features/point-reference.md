@@ -855,6 +855,8 @@ M2-02d checks what clients saw against the promise of [ADR 0013](../adr/0013-cro
 - **Slow paths** (`SlowPath`). On one machine all groups of a round are pinned within a millisecond, which is less than a write takes, and then a missing rule does no harm. So the messages between coordinator and leaders take up to 4 ms, one in six up to 60 ms and one in sixty up to 500 ms, which is longer than a hold may last. Without them three of the broken servers passed.
 - **Two coordinators.** Often one node does not reach another one for snapshots, so its scans go to a second coordinator that works beside the first.
 
+On macOS the test is skipped on a disk that syncs slowly, because a commit then takes longer than a round allows. It runs with `java.io.tmpdir` on a disk in memory and small storage limits (`-Dhisardb.point.storage.reserve-bytes=461373440 -Dhisardb.point.storage.headroom-bytes=67108864 -Dhisardb.point.replay-debt.max-bytes=67108864`). On Linux it always runs.
+
 **The rules.** Each of the five was taken out of the server once:
 
 | The server without | Found by |

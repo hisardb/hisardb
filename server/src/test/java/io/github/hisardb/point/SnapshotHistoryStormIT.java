@@ -15,7 +15,11 @@ import io.github.hisardb.v1.ScanRequest;
 import io.github.hisardb.v1.ScanResponse;
 import io.github.hisardb.v1.ScanStart;
 import io.grpc.StatusRuntimeException;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -34,6 +38,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -83,6 +88,7 @@ class SnapshotHistoryStormIT {
     @MethodSource("seeds")
     @Timeout(value = 4, unit = TimeUnit.HOURS)
     void everySnapshotIsOfOneMoment(long seed) throws Exception {
+        requireFastDisk();
         System.out.println("SNAPSHOTS seed=" + seed + " seconds=" + SECONDS);
         try (var run = new Run(directory, seed)) {
             try {
@@ -92,6 +98,40 @@ class SnapshotHistoryStormIT {
                         failure);
             }
         }
+    }
+
+    /**
+     * A round needs a commit in every group within 150 ms. The full sync of macOS takes about ten milliseconds when twelve
+     * voters write at once, and a commit then more than a round allows, so there is hardly a snapshot to check. Only
+     * macOS skips the test: elsewhere a slow disk must fail it, or nobody would notice.
+     */
+    private void requireFastDisk() throws Exception {
+        if (!System.getProperty("os.name").startsWith("Mac")) {
+            return;
+        }
+        var times = new ConcurrentLinkedQueue<Long>();
+        var writers = new ArrayList<Thread>();
+        for (int i = 0; i < PlacementProcesses.NODES * PlacementProcesses.LETTERS.length(); i++) {
+            var file = directory.resolve("sync-" + i);
+            writers.add(Thread.ofPlatform().start(() -> {
+                try (var out = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+                    for (int k = 0; k < 20; k++) {
+                        out.write(ByteBuffer.allocate(4096));
+                        long start = System.nanoTime();
+                        out.force(false);
+                        times.add(System.nanoTime() - start);
+                    }
+                } catch (IOException failed) {
+                    times.add(Long.MAX_VALUE);
+                }
+            }));
+        }
+        for (var writer : writers) {
+            writer.join();
+        }
+        long median = times.stream().sorted().skip(times.size() / 2).findFirst().orElseThrow();
+        Assumptions.assumeTrue(median < TimeUnit.MILLISECONDS.toNanos(3), () -> "A sync takes " + median / 1_000
+                + " us on this disk. Set java.io.tmpdir to a disk in memory to run this test on macOS");
     }
 
     /**
