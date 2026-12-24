@@ -220,6 +220,11 @@ class RaftLogTruncationTest {
     }
 
     static SegmentedRaftLog log(RaftStorage storage, BaseStateMachine machine) throws Exception {
+        return log(storage, machine, new RaftProperties());
+    }
+
+    static SegmentedRaftLog log(RaftStorage storage, BaseStateMachine machine, RaftProperties properties)
+            throws Exception {
         var server = (RaftServer.Division) Proxy.newProxyInstance(RaftLogTruncationTest.class.getClassLoader(),
                 new Class<?>[] {RaftServer.Division.class}, (proxy, method, arguments) -> switch (method.getName()) {
                     case "getStateMachine" -> machine;
@@ -231,7 +236,7 @@ class RaftLogTruncationTest {
                 .setMemberId(RaftGroupMemberId.valueOf(RaftPeerId.valueOf("test"), RaftGroupId.randomId()))
                 .setNotifyTruncatedLogEntry(entry -> {}).setGetTransactionContext((entry, create) -> null)
                 .setSubmitUpdateCommitEvent(() -> {}).setStateMachine(machine).setStorage(storage)
-                .setSnapshotIndexSupplier(() -> -1).setProperties(new RaftProperties()).setServer(server).build();
+                .setSnapshotIndexSupplier(() -> -1).setProperties(properties).setServer(server).build();
         log.open(-1, null);
         return log;
     }

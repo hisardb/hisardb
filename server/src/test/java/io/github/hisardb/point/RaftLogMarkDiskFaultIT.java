@@ -1,0 +1,345 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Random;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import org.apache.ratis.conf.RaftProperties;
+import org.apache.ratis.proto.RaftProtos.LogEntryProto;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.server.raftlog.segmented.LogMark;
+import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLog;
+import org.apache.ratis.statemachine.impl.BaseStateMachine;
+import org.apache.ratis.util.SizeInBytes;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * M1-51 on a real file system: entries that share a sync, and the mark behind them, with power losses and failed syncs.
+ * After each one the log goes through what the start of a voter does.
+ */
+@Timeout(600)
+class RaftLogMarkDiskFaultIT {
+    private static final int ROUNDS = 10;
+    private static final int MOST_WAITING = 200;
+
+    @TempDir
+    Path directory;
+
+    private DiskFaultDevice device(String filesystem, int megabytes) throws Exception {
+        DiskFaultDevice.requireAvailable();
+        Assumptions.assumeTrue(DiskFaultDevice.canMake(filesystem), "mkfs." + filesystem + " is not installed");
+        Path mount = Files.createDirectory(directory.resolve("disk"));
+        return DiskFaultDevice.create(directory.resolve("disk.img"), mount, megabytes, filesystem);
+    }
+
+    /**
+     * The power fails while entries are written, synced, marked and truncated. The start never refuses, and the log
+     * holds every entry whose write had completed, unless a later truncation dropped it.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"ext4", "xfs"})
+    void everyCompletedWriteSurvivesAPowerLossDuringSharedSyncs(String filesystem) throws Exception {
+        long seed = Long.getLong("hisardb.test.seed", System.nanoTime());
+        System.out.println("M1-51 power losses, " + filesystem + ", seed " + seed);
+        var random = new Random(seed);
+        try (var device = device(filesystem, 2_048)) {
+            Path raft = empty(directory.resolve("disk"));
+            device.sync();
+            var written = new Written();
+            int shared = 0;
+            try (var hold = device.holdWriteback()) {
+                for (int round = 0; round < ROUNDS; round++) {
+                    long required;
+                    long syncs;
+                    long first = written.last + 1;
+                    try (var storage = RaftLogTruncationTest.storage(raft)) {
+                        var machine = new Syncs();
+                        var log = log(storage, machine);
+                        try {
+                            var stop = new CountDownLatch(1);
+                            var writer = CompletableFuture.runAsync(() -> written.write(log, random, stop));
+                            TimeUnit.MILLISECONDS.sleep(100 + random.nextInt(400));
+                            // What completes until here was synced before the device drops anything.
+                            required = written.completed();
+                            syncs = machine.count;
+                            device.dropWrites();
+                            stop.countDown();
+                            writer.get(60, TimeUnit.SECONDS);
+                        } finally {
+                            log.close();
+                        }
+                    }
+                    device.cut();
+                    String before = LogMark.read(raft).toString();
+                    var end = RaftLogTruncationTest.start(raft).logEnd();
+                    long last = end == null ? -1 : end.index();
+                    System.out.printf("M1-51 %s round %d | from %d, completed %d, found %d, %d syncs | %s%n", filesystem,
+                            round, first, required, last, syncs, before);
+                    written.requireIn(raft, required, last);
+                    shared += syncs > 0 && required - first > 2 * syncs ? 1 : 0;
+                }
+            }
+            assertTrue(shared > 0, "entries shared syncs in at least one round");
+        }
+    }
+
+    /** M1-20 with the mark: after a failed sync the page cache shows entries, and a mark, that the device lacks. */
+    @ParameterizedTest
+    @ValueSource(strings = {"ext4", "xfs"})
+    void aFailedSyncOfTheLogThenARestartOnTheSameKernelThenAPowerLoss(String filesystem) throws Exception {
+        try (var device = device(filesystem, 512)) {
+            Path raft = empty(directory.resolve("disk"));
+            append(raft, 0, 19);
+            device.sync();
+            failSync(device, raft, 20);
+            restartAndCut(device, raft, 19);
+        }
+    }
+
+    /** The segments lie on another disk, which stays healthy, so only the sync of the mark fails. */
+    @ParameterizedTest
+    @ValueSource(strings = {"ext4", "xfs"})
+    void aFailedSyncOfTheMarkThenARestartOnTheSameKernelThenAPowerLoss(String filesystem) throws Exception {
+        try (var device = device(filesystem, 512)) {
+            Path raft = empty(directory.resolve("disk"));
+            Path elsewhere = Files.createDirectory(directory.resolve("segments"));
+            Path current = raft.resolve("current");
+            try (var files = Files.list(current)) {
+                for (Path file : files.toList()) {
+                    Files.move(file, elsewhere.resolve(file.getFileName()));
+                }
+            }
+            device.bind(elsewhere, current);
+            append(raft, 0, 19);
+            device.sync();
+            failSync(device, raft, 20);
+            restartAndCut(device, raft, 19);
+        }
+    }
+
+    /** Without room for a copy the open segment is shortened in place, and a power loss afterwards changes nothing. */
+    @ParameterizedTest
+    @ValueSource(strings = {"ext4", "xfs"})
+    void aTornEntryIsCutOnAFullVolume(String filesystem) throws Exception {
+        try (var device = device(filesystem, 512)) {
+            Path mount = directory.resolve("disk");
+            Path raft = empty(mount);
+            append(raft, 0, 60);
+            Path open;
+            try (var files = Files.newDirectoryStream(raft.resolve("current"), "log_inprogress_*")) {
+                open = files.iterator().next();
+            }
+            // The last entry lost its end, and the mark is the one from before its sync.
+            try (var channel = FileChannel.open(open, StandardOpenOption.WRITE)) {
+                channel.truncate(channel.size() - 1_000);
+                channel.force(true);
+            }
+            try (var mark = LogMark.open(raft)) {
+                mark.write(59, 1, LogMark.NO_TRUNCATION);
+            }
+            long torn = Files.size(open);
+            try (var filler = FileChannel.open(mount.resolve("filler"), StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.WRITE)) {
+                for (int size = 1 << 20; size >= 512; size /= 2) {
+                    var block = java.nio.ByteBuffer.allocate(size);
+                    try {
+                        while (true) {
+                            filler.write(block.clear());
+                        }
+                    } catch (IOException full) {
+                        assertEquals(StorageErrors.Kind.OUT_OF_SPACE, StorageErrors.classify(full));
+                    }
+                }
+                filler.force(true);
+            }
+            Path probe = mount.resolve("probe");
+            assertThrows(IOException.class, () -> Files.write(probe, new byte[(int) torn]), "no room for a copy");
+            Files.deleteIfExists(probe);
+            assertEquals(59, RaftLogTruncationTest.start(raft).logEnd().index());
+            assertTrue(Files.size(open) < torn, "the torn entry is gone");
+            device.cut();
+            assertEquals(59, RaftLogTruncationTest.start(raft).logEnd().index());
+            Files.delete(mount.resolve("filler"));
+            append(raft, 60, 61);
+            assertEquals(61, RaftLogTruncationTest.start(raft).logEnd().index());
+        }
+    }
+
+    private static void failSync(DiskFaultDevice device, Path raft, long index) throws Exception {
+        try (var storage = RaftLogTruncationTest.storage(raft)) {
+            var failed = new CountDownLatch(1);
+            var log = log(storage, new BaseStateMachine() {
+                @Override
+                public void notifyLogFailed(Throwable cause, LogEntryProto entry) {
+                    System.out.println("M1-51 the log failed: " + cause);
+                    failed.countDown();
+                }
+            });
+            device.failWrites();
+            try {
+                var write = log.appendEntry(RaftLogTruncationTest.entry(index, 1));
+                assertThrows(Exception.class, () -> write.get(30, TimeUnit.SECONDS));
+                assertTrue(failed.await(10, TimeUnit.SECONDS));
+                assertEquals(index - 1, log.getFlushIndex());
+            } finally {
+                try {
+                    log.close();
+                } catch (IOException | RuntimeException expected) {
+                    System.out.println("M1-51 closing the failed log: " + expected);
+                }
+                device.healWrites();
+            }
+        }
+        System.out.println("M1-51 the page cache shows " + LogMark.read(raft) + ", bytes that the device lacks: "
+                + DiskFaultDevice.bytesNotOnDevice(raft.resolve(LogMark.FILE_NAME)));
+    }
+
+    /** What the restarted voter counts as synced has to be on the device. */
+    private static void restartAndCut(DiskFaultDevice device, Path raft, long least) throws Exception {
+        var end = RaftLogTruncationTest.start(raft).logEnd();
+        assertTrue(end.index() >= least, end.toString());
+        try (var storage = RaftLogTruncationTest.storage(raft); var log = log(storage, new BaseStateMachine())) {
+            assertEquals(end.index(), log.getFlushIndex());
+        }
+        device.cut();
+        var mark = LogMark.read(raft);
+        assertTrue(mark.equal(), mark.toString());
+        assertEquals(end.index(), mark.first().index(), "the mark reached the device");
+        assertFalse(mark.first().truncating());
+        assertEquals(end, RaftLogTruncationTest.start(raft).logEnd());
+        append(raft, end.index() + 1, end.index() + 3);
+    }
+
+    private static Path empty(Path mount) throws Exception {
+        Path raft = RaftLogTruncationTest.groupDirectory(mount);
+        FirstStart.format(mount, RaftLogTruncationTest.GROUP);
+        Files.writeString(raft.resolve("current").resolve("raft-meta"), "term=1000000\nvotedFor=\n");
+        return raft;
+    }
+
+    private static void append(Path raft, long first, long last) throws Exception {
+        try (var storage = RaftLogTruncationTest.storage(raft); var log = log(storage, new BaseStateMachine())) {
+            for (long index = first; index <= last; index++) {
+                log.appendEntry(RaftLogTruncationTest.entry(index, 1)).get(30, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private static SegmentedRaftLog log(org.apache.ratis.server.storage.RaftStorage storage, BaseStateMachine machine)
+            throws Exception {
+        var properties = new RaftProperties();
+        RaftServerConfigKeys.Log.setForceSyncNum(properties, 128);
+        RaftServerConfigKeys.Log.setSegmentSizeMax(properties, SizeInBytes.valueOf("8MB"));
+        return RaftLogTruncationTest.log(storage, machine, properties);
+    }
+
+    /** Counts the syncs of the log. */
+    private static final class Syncs extends BaseStateMachine
+            implements org.apache.ratis.statemachine.StateMachine.DataApi {
+        private volatile long count;
+
+        @Override
+        public CompletableFuture<Void> flush(long index) {
+            count++;
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    /** The entries that the log was given last at each index, and which of them completed. */
+    private static final class Written {
+        private final TreeMap<Long, Long> terms = new TreeMap<>();
+        private long completed = -1;
+        private long last = -1;
+        private long term = 1;
+
+        synchronized long completed() {
+            return completed;
+        }
+
+        private synchronized void issued(List<LogEntryProto> batch) {
+            long first = batch.getFirst().getIndex();
+            terms.tailMap(first, true).clear();
+            completed = Math.min(completed, first - 1);
+            batch.forEach(entry -> terms.put(entry.getIndex(), entry.getTerm()));
+            last = batch.getLast().getIndex();
+        }
+
+        private synchronized void complete(long index, long itsTerm) {
+            if (Long.valueOf(itsTerm).equals(terms.get(index))) {
+                completed = Math.max(completed, index);
+            }
+        }
+
+        void write(SegmentedRaftLog log, Random random, CountDownLatch stop) {
+            var waiting = new Semaphore(MOST_WAITING);
+            try {
+                while (stop.getCount() > 0) {
+                    long first = last + 1;
+                    if (first > 10 && random.nextInt(40) == 0) {
+                        first -= 1 + random.nextInt(10);
+                        term++;
+                    }
+                    var batch = new ArrayList<LogEntryProto>();
+                    int count = 1 + random.nextInt(8);
+                    for (int i = 0; i < count; i++) {
+                        batch.add(RaftLogTruncationTest.entry(first + i, term));
+                    }
+                    while (!waiting.tryAcquire(count, 100, TimeUnit.MILLISECONDS)) {
+                        if (stop.getCount() == 0) {
+                            return;
+                        }
+                    }
+                    issued(batch);
+                    long itsTerm = term;
+                    long end = batch.getLast().getIndex();
+                    log.append(batch).getLast().whenComplete((index, failure) -> {
+                        if (failure == null) {
+                            complete(end, itsTerm);
+                        }
+                        waiting.release(count);
+                    });
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        /** Compares the log after a power loss, and goes on from what it holds. */
+        void requireIn(Path raft, long required, long found) throws Exception {
+            assertTrue(found >= required, "completed up to " + required + ", found up to " + found);
+            try (var storage = RaftLogTruncationTest.storage(raft); var log = log(storage, new BaseStateMachine())) {
+                long[] wrong = java.util.stream.LongStream.rangeClosed(0, required).filter(index -> {
+                    var entry = log.getTermIndex(index);
+                    return entry == null || entry.getTerm() != terms.get(index);
+                }).toArray();
+                assertEquals("[]", Arrays.toString(wrong), "every completed entry has its term");
+                terms.clear();
+                for (long index = 0; index <= found; index++) {
+                    terms.put(index, log.getTermIndex(index).getTerm());
+                }
+            }
+            last = found;
+            completed = found;
+            term++;
+        }
+    }
+}
