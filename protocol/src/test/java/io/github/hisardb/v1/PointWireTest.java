@@ -85,10 +85,11 @@ class PointWireTest {
     }
 
     @Test
-    void serviceExposesFiveUnaryMethods() {
+    void serviceExposesUnaryMethodsOnly() {
         var methods = PointServiceGrpc.getServiceDescriptor().getMethods();
         assertEquals(List.of("hisardb.v1.PointService/CloseScan", "hisardb.v1.PointService/Delete",
-                        "hisardb.v1.PointService/Get", "hisardb.v1.PointService/Put", "hisardb.v1.PointService/Scan"),
+                        "hisardb.v1.PointService/Get", "hisardb.v1.PointService/OpenScan",
+                        "hisardb.v1.PointService/Put", "hisardb.v1.PointService/Scan"),
                 methods.stream().map(method -> method.getFullMethodName()).sorted().toList());
         assertTrue(methods.stream().allMatch(method -> method.getType() == MethodType.UNARY));
     }
