@@ -50,3 +50,18 @@ Measured on Linux with a modeled disk for each of three nodes, because the runne
 - **48** works: every voter starts, no put fails and no voter stops. It writes about half as much as 12 on fast disks and a quarter less on slow ones. Part of that comes from the four processors that all three nodes share.
 
 Not measured: real separate disks, and 48 voters with full stores. The shared limits of decision 4 have to hold the memory of the latter.
+
+## Proposed amendment: a limit for the log entries of a process (M1-52)
+
+**Status:** proposed on December 25, 2026. It needs the maintainer's approval.
+
+Ratis keeps about 160 bytes for every entry of a log, also for one whose content is not in memory. A log is cut only after a checkpoint, and the trigger of 400,000 entries counts one group. A node with 12 groups of small values therefore passed 1 GB of live heap within 20 minutes, with pauses of several seconds.
+
+1. **One limit for all voters of a process:** 1,000,000 entries that a checkpoint could remove (`hisardb.point.process.log-entries`). Above it, the voters with the most entries take a checkpoint, only as many as cover the excess. The trigger of 400,000 entries for each group stays.
+2. **The log cache of a process** falls from 512 to 256 MiB. A log segment takes a quarter of a voter's share, from 1 to 32 MiB, because Ratis cannot evict the open one.
+
+**Consequences.** The heap no longer grows with the time since the last checkpoint. Many busy groups take checkpoints more often than before. A node that was away for a short time needs an install more often, because there is still no window of old entries after a checkpoint ([ADR 0003](0003-follower-checkpoint-install.md) decision 7): 11 of 288 returns of a group in the measurement, against none without the limit. The guarantees do not change.
+
+The limit does not cover entries that are committed and not applied yet, nor a voter whose checkpoints keep failing.
+
+[Measurement and alternatives](../research/2026-12-25-log-memory-bound.md).
