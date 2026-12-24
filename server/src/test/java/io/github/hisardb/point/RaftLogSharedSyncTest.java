@@ -164,9 +164,65 @@ class RaftLogSharedSyncTest {
             assertTrue(closing.join(java.time.Duration.ofSeconds(20)));
             assertThrows(ExecutionException.class, () -> writes.get(0).get(1, TimeUnit.SECONDS));
             assertThrows(ExecutionException.class, () -> writes.get(1).get(1, TimeUnit.SECONDS));
+            assertThrows(ExecutionException.class, () -> writes.get(2).get(1, TimeUnit.SECONDS), "still queued");
+            assertThrows(Exception.class, () -> log.appendEntry(entry(4, 1, 100)).get(5, TimeUnit.SECONDS));
             assertEquals(0, marked());
             assertEquals(0, flushes.reports, "an orderly close is no failure of the log");
         }
+    }
+
+    /**
+     * Ratis closes the log when a client's write on a leader fails, once for each write and on the thread that fails it.
+     * That must not hold the end of the worker, which a voter that retires waits for.
+     */
+    @Test
+    void theWorkerOfALeaderEndsAtOnceWithWritesThatWait() throws Exception {
+        try (var storage = storage()) {
+            var log = log(storage);
+            flushes.hold();
+            log.append(1, client(false));
+            assertEquals(0, flushes.next());
+            flushes.data = new CompletableFuture<>();
+            for (int i = 1; i < 60; i++) {
+                log.append(1, client(i == 40));
+            }
+            flushes.release(10);
+            var worker = Thread.getAllStackTraces().keySet().stream()
+                    .filter(thread -> thread.getName().contains("SegmentedRaftLogWorker")).toList();
+            assertEquals(1, worker.size(), worker.toString());
+            long started = System.nanoTime();
+            var closing = Thread.ofPlatform().start(() -> {
+                try {
+                    log.close();
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+            TimeUnit.MILLISECONDS.sleep(500);
+            flushes.data.complete(null);
+            assertTrue(worker.getFirst().join(java.time.Duration.ofSeconds(30)));
+            assertTrue(closing.join(java.time.Duration.ofSeconds(30)));
+            long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            assertTrue(millis < 2_500, "the worker and the close ended after " + millis + " ms");
+            assertEquals(0, flushes.reports);
+        }
+    }
+
+    /** What a leader appends for a client. */
+    private static org.apache.ratis.statemachine.TransactionContext client(boolean data) {
+        return (org.apache.ratis.statemachine.TransactionContext) Proxy.newProxyInstance(
+                RaftLogSharedSyncTest.class.getClassLoader(),
+                new Class<?>[] {org.apache.ratis.statemachine.TransactionContext.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "preAppendTransaction" -> proxy;
+                    case "initLogEntry" -> {
+                        var entry = data ? withData((Long) arguments[1]) : entry((Long) arguments[1], 1, 100);
+                        yield entry.toBuilder().setStateMachineLogEntry(entry.getStateMachineLogEntry().toBuilder()
+                                .setClientId(org.apache.ratis.protocol.ClientId.randomId().toByteString())
+                                .setCallId((Long) arguments[1])).build();
+                    }
+                    default -> null;
+                });
     }
 
     private static LogEntryProto withData(long index) {

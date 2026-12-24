@@ -72,6 +72,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -200,6 +201,8 @@ class SegmentedRaftLogWorker {
   /** HisarDB patch (M1-30): the worker's loop has ended, for whatever reason. */
   private volatile boolean ended;
   private final ExecutorService workerThreadExecutor;
+  private volatile Thread workerThread; // HisarDB patch (M1-51)
+  private final AtomicBoolean closed = new AtomicBoolean(); // HisarDB patch (M1-51)
   private final RaftStorage storage;
   @SuppressWarnings({"squid:S3077"}) // Suppress volatile for generic type
   private volatile SegmentedRaftLogOutputStream out;
@@ -319,8 +322,17 @@ class SegmentedRaftLogWorker {
   void close() {
     this.running = false;
     Optional.ofNullable(flushExecutor).ifPresent(ExecutorService::shutdown);
-    ConcurrentUtils.shutdownAndWait(TimeDuration.ONE_SECOND.multiply(3),
-        workerThreadExecutor, timeout -> LOG.warn("{}: shutdown timeout in " + timeout, name));
+    // HisarDB patch (M1-51): a failed write of a leader closes the log from its callback, which may run on the worker's
+    // own thread and once for each write. Upstream then waits 3 s each time for the thread that it runs on.
+    if (Thread.currentThread() == workerThread) {
+      workerThreadExecutor.shutdown();
+    } else {
+      ConcurrentUtils.shutdownAndWait(TimeDuration.ONE_SECOND.multiply(3),
+          workerThreadExecutor, timeout -> LOG.warn("{}: shutdown timeout in " + timeout, name));
+    }
+    if (!closed.compareAndSet(false, true)) {
+      return;
+    }
     IOUtils.cleanup(LOG, out, mark);
     PlatformDependent.freeDirectBuffer(writeBuffer);
     LOG.info("{} close()", name);
@@ -434,6 +446,9 @@ class SegmentedRaftLogWorker {
     // HisarDB patch (M1-24): the caller holds the server's monitor and the log's write lock while the queue is full.
     logIfSlow("wait to queue", task, offered);
     task.startTimerOnEnqueue(raftLogMetrics.getEnqueuedTimer());
+    if (ended) { // HisarDB patch (M1-51): the worker may have emptied the queue before this task
+      abandonQueued(new RaftLogIOException(name + " had ended before " + task));
+    }
     return task;
   }
 
@@ -446,6 +461,7 @@ class SegmentedRaftLogWorker {
    * server open and the worker "alive": no queued task ever completed, and an install waited for them for good.
    */
   private void runUntilEnd() {
+    workerThread = Thread.currentThread();
     try {
       run();
     } catch (Throwable t) {
@@ -453,10 +469,27 @@ class SegmentedRaftLogWorker {
       throw t;
     } finally {
       ended = true;
-      writeTasks.abandonAll(new RaftLogIOException(name + " ended before it synced this write"));
+      final RaftLogIOException unsynced = new RaftLogIOException(name + " ended before it synced this write");
+      writeTasks.abandonAll(unsynced);
+      abandonQueued(unsynced);
       if (running) {
         closeServerAsync();
       }
+    }
+  }
+
+  /** HisarDB patch (M1-51): nothing runs the tasks that are still queued. Upstream leaves whoever waits for them. */
+  private void abandonQueued(IOException e) {
+    try {
+      for (Task task; (task = queue.poll(TimeDuration.ZERO)) != null; ) {
+        if (task instanceof WriteLog) {
+          ((WriteLog) task).abandoned(e);
+        } else {
+          task.getFuture().completeExceptionally(e);
+        }
+      }
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
     }
   }
 

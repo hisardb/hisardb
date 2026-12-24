@@ -66,6 +66,7 @@ class RaftLogMarkDiskFaultIT {
             device.sync();
             var written = new Written();
             int shared = 0;
+            int torn = 0;
             try (var hold = device.holdWriteback()) {
                 for (int round = 0; round < ROUNDS; round++) {
                     long required;
@@ -92,16 +93,22 @@ class RaftLogMarkDiskFaultIT {
                         }
                     }
                     device.cut();
-                    String before = LogMark.read(raft).toString();
+                    var mark = LogMark.read(raft);
+                    assertTrue(mark.readable() && mark.first().index() >= required && mark.second().index() >= required,
+                            "completed up to " + required + ", marked " + mark);
+                    // Few power losses tear an entry here, so most rounds do it on purpose.
+                    String tail = round % 3 == 0 ? "as it is" : tear(raft, mark);
+                    torn += tail.equals("as it is") ? 0 : 1;
                     var end = RaftLogTruncationTest.start(raft).logEnd();
                     long last = end == null ? -1 : end.index();
-                    System.out.printf("M1-51 %s round %d | from %d, completed %d, found %d, %d syncs | %s%n", filesystem,
-                            round, first, required, last, syncs, before);
+                    System.out.printf("M1-51 %s round %d | from %d, completed %d, found %d, %d syncs, tail %s | %s%n",
+                            filesystem, round, first, required, last, syncs, tail, mark);
                     written.requireIn(raft, required, last);
                     shared += syncs > 0 && required - first > 2 * syncs ? 1 : 0;
                 }
             }
             assertTrue(shared > 0, "entries shared syncs in at least one round");
+            assertTrue(torn > 0, "the start cut a torn entry in at least one round");
         }
     }
 
@@ -179,12 +186,39 @@ class RaftLogMarkDiskFaultIT {
             Files.deleteIfExists(probe);
             assertEquals(59, RaftLogTruncationTest.start(raft).logEnd().index());
             assertTrue(Files.size(open) < torn, "the torn entry is gone");
+            long shorter = Files.size(open);
             device.cut();
+            assertEquals(shorter, Files.size(open), "the cut is on the device");
             assertEquals(59, RaftLogTruncationTest.start(raft).logEnd().index());
             Files.delete(mount.resolve("filler"));
             append(raft, 60, 61);
             assertEquals(61, RaftLogTruncationTest.start(raft).logEnd().index());
         }
+    }
+
+    /** Leaves half an entry behind the last one, unless the start could not cut it or the power loss tore one. */
+    private static String tear(Path raft, LogMark.Copies mark) throws Exception {
+        if (!mark.equal() || mark.first().truncating()) {
+            return "as it is";
+        }
+        try (var files = Files.newDirectoryStream(raft.resolve("current"), "log_inprogress_*")) {
+            for (Path open : files) {
+                long end;
+                try {
+                    end = LogMarks.end(open, Integer.MAX_VALUE);
+                } catch (IOException | RuntimeException damaged) {
+                    return "torn by the power loss";
+                }
+                byte[] half = new byte[5_000];
+                Arrays.fill(half, (byte) 0x7F);
+                try (var channel = FileChannel.open(open, StandardOpenOption.WRITE)) {
+                    channel.write(java.nio.ByteBuffer.wrap(half), end);
+                    channel.force(true);
+                }
+                return "torn on purpose";
+            }
+        }
+        return "as it is";
     }
 
     private static void failSync(DiskFaultDevice device, Path raft, long index) throws Exception {
@@ -287,17 +321,25 @@ class RaftLogMarkDiskFaultIT {
         private long completed = -1;
         private long last = -1;
         private long term = 1;
+        /** Nothing up to here is truncated anymore. */
+        private long floor = -1;
 
         synchronized long completed() {
+            floor = completed;
             return completed;
         }
 
-        private synchronized void issued(List<LogEntryProto> batch) {
+        /** Returns false if the batch would truncate what must be found after the power loss. */
+        private synchronized boolean issued(List<LogEntryProto> batch) {
             long first = batch.getFirst().getIndex();
+            if (first <= floor) {
+                return false;
+            }
             terms.tailMap(first, true).clear();
             completed = Math.min(completed, first - 1);
             batch.forEach(entry -> terms.put(entry.getIndex(), entry.getTerm()));
             last = batch.getLast().getIndex();
+            return true;
         }
 
         private synchronized void complete(long index, long itsTerm) {
@@ -325,7 +367,10 @@ class RaftLogMarkDiskFaultIT {
                             return;
                         }
                     }
-                    issued(batch);
+                    if (!issued(batch)) {
+                        waiting.release(count);
+                        continue;
+                    }
                     long itsTerm = term;
                     long end = batch.getLast().getIndex();
                     log.append(batch).getLast().whenComplete((index, failure) -> {
