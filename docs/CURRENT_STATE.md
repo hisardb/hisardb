@@ -211,12 +211,12 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1-44 is done** (December 24, 2026): a voter with a server of its own frees its directory only once Ratis closed the division.
 
-**The acquisition experiment of M2-02 is done** (December 24, 2026): [note](research/2026-12-24-cross-group-snapshot.md). It recommends withheld replies with shared snapshots; the protocol is not selected.
+**M1-46 is done** (December 24, 2026): a scan page over deleted values ends by time, so a page can be empty without being the last one, and a replayed page can end elsewhere. The maintainer accepted the changed contract. The 250 ms are not a strict upper bound; [ADR 0004](adr/0004-single-group-scan.md) decision 7 names what is not bounded and the remaining risk.
 
-**Resume:** M2-02, once the maintainer has selected the protocol. First action then: an ADR with the conditions and limits that the note lists, before any code. Independent Ready work is M2B-01 (the design of the membership change), M2-04, M1-49 and M1-50 (elections on a slow disk).
+**The protocol of M2-02 is selected** (maintainer, December 24, 2026): withheld replies with shared snapshots (shared HOLD in the [note](research/2026-12-24-cross-group-snapshot.md)). The maintainer wants to see the design before any code, with two priorities: coordinators on several nodes must not collide, for which a random wait alone is not enough; and the acceptance measurement uses separate processes, real network delay and more than four groups. The patent question must be settled before the first release and does not stop development.
 
-**Waiting for the maintainer:** the protocol of M2-02, and the changed scan contract of [M1-46](BACKLOG.md) (a page can be empty without being the last one; a replayed page can end elsewhere). M1-46 is built and verified on the branch `m1-46b`.
+**Resume:** M2-02: write the design as a proposed ADR, have it reviewed independently and bring it to the maintainer. No code before the approval. Independent Ready work is M2B-01 (the design of the membership change), M2-04, M1-49 and M1-50 (elections on a slow disk).
 
-**Open decisions.** Cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
+**Open decisions.** Cursor lifetime, retry parameters, deployment dependency pins and the design of the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
 **Workflow availability.** All six project skills are available in `.agents/skills/`. For a fresh checkout, follow [harness setup](../HARNESS_SETUP.md) including hidden directories.

@@ -7,7 +7,7 @@ Every example below is copied from [`ScanUsageExampleIT`](../../server/src/test/
 ## What a scan guarantees
 
 - A start of a non-empty interval commits a marker and pins a view: the committed state of the group at that marker. An empty interval (equal bounds) is answered at once with an empty final page. Every page of the scan reads that view, so later writes do not appear in it.
-- Each page has at most the `limit` rows of the start and at most 2 MiB. The absence of a `continuation` token ends the scan. A page with a token can hold fewer rows, or none: a page can end by time, usually in less than half a second, before it knows whether another row follows. This happens mostly over many deleted values or many values written after the start of the scan. Never take an empty page for the end.
+- Each page has at most the `limit` rows of the start and at most 2 MiB. The absence of a `continuation` token ends the scan. A page with a token can hold fewer rows, or none: a page can end by time, usually in less than half a second but without a guaranteed limit, before it knows whether another row follows. This happens mostly over many deleted values or many values written after the start of the scan. Never take an empty page for the end.
 - A token is opaque, works only on the process that issued it, and only while its view lives. A view ends after 30 seconds (its lease, never renewed), on CloseScan, at once when the first page is the last, 10 seconds after a later terminal page (within the lease), or earlier when the leader changes, its storage space runs out, or the process restarts. A token whose view has ended is rejected with `SCAN_RESTART_REQUIRED`.
 - A scan changes no data. Its retries need no identity, and the same request may be sent again.
 
