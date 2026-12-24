@@ -104,7 +104,7 @@ final class ScanRegistry implements AutoCloseable {
     private static final class Shared {
         PinnedSnapshots pins;
         PinnedSnapshots.Pin pin;
-        /** Counts the captures of this registry. Two rounds that share groups have the same order in each of them. */
+        /** Counts the captures of this registry. The lower one is the older one. */
         long order;
         int users = 1;
     }
@@ -245,7 +245,7 @@ final class ScanRegistry implements AutoCloseable {
     synchronized boolean hasRoom() {
         expireLocked();
         return !full(true) || pins() >= maxPins && oldestFinished() != null && unfinished() < MAX_VIEWS
-                || youngestThatGivesWay() != null;
+                || youngestThatGivesWay(true) != null;
     }
 
     private boolean full(boolean views) {
@@ -262,7 +262,7 @@ final class ScanRegistry implements AutoCloseable {
             if (pins() >= maxPins && evictFinished()) {
                 continue;
             }
-            var youngest = youngestThatGivesWay();
+            var youngest = youngestThatGivesWay(views);
             if (youngest == null) {
                 throw new CapacityExhausted();
             }
@@ -274,11 +274,18 @@ final class ScanRegistry implements AutoCloseable {
      * The snapshot that a new scan may take the place of: the youngest one that has outlived the first lease. The older
      * half of the places never gives way. If the oldest snapshot went instead, more long scans than places would end
      * each other shortly before their end, start again, and none would ever finish. A snapshot of the older half stays
-     * in it, because every new one is younger. The oldest scan of all is in the older half of each of its groups, so
-     * this also holds for scans over several groups, although each group decides for itself.
+     * in it, because every new one is younger.
+     *
+     * <p>This also holds for scans over several groups, although each group decides for itself. Take the time at which
+     * the last pin of a scan is known. No group of the scan is released before it. So a snapshot that is older than that
+     * of the scan in one of its groups belongs to a scan with an earlier such time, and the scans with the earliest times
+     * are in the older half of each of their groups.
+     *
+     * @param forViews whether the views have to fit too. If they would not, whatever gives way, then nothing does
      */
-    private Shared youngestThatGivesWay() {
+    private Shared youngestThatGivesWay(boolean forViews) {
         long now = nanos.getAsLong();
+        long staying = unfinished();
         var inOrder = views.values().stream().filter(view -> view.captured() && !view.finished)
                 .sorted(java.util.Comparator.comparingLong(view -> view.snapshot.order)).toList();
         Shared youngest = null;
@@ -287,12 +294,14 @@ final class ScanRegistry implements AutoCloseable {
         for (var view : inOrder) {
             if (view.snapshot != last) {
                 last = view.snapshot;
-                if (older++ >= maxPins / 2 && extended(view, now)) {
-                    youngest = view.snapshot;
-                }
+                older++;
+            }
+            if (older > maxPins / 2 && extended(view, now)) {
+                youngest = view.snapshot;
+                staying--;
             }
         }
-        return youngest;
+        return forViews && staying >= MAX_VIEWS ? null : youngest;
     }
 
     /** The views that count against {@link #MAX_VIEWS}. One whose last page was read gives way. */

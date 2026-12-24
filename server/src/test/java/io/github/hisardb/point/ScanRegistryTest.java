@@ -688,6 +688,43 @@ class ScanRegistryTest {
         }
     }
 
+    /** The scans of one round can have all views of the group. Nothing ends for a round that finds no room anyway. */
+    @Test
+    void aViewGivesWayForTheLimitOfViewsOnlyIfThatMakesRoom() throws Exception {
+        for (int spare : new int[] {0, 6}) {
+            try (var store = bootstrapped("points-" + spare)) {
+                var registry = new ScanRegistry(now::get, 8, ScanRegistry.LEASE, ScanRegistry.TERMINAL_HOLD,
+                        new AnswerHold(now::get, new HeldBytes(1_000), ignored -> {}));
+                var parts = new ArrayList<ScanRegistry.Part>();
+                for (int i = 0; i < ScanRegistry.MAX_VIEWS - spare; i++) {
+                    parts.add(new ScanRegistry.Part(id(1_000 + i), ALL));
+                }
+                confirmedRound(registry, store, id(1));
+                registry.split(id(1), parts);
+                var alone = new ArrayList<ByteString>();
+                for (int i = 0; i < 6; i++) {
+                    alone.add(view(registry, store, 2 + i));
+                }
+                for (int i = 0; i < 4; i++) {
+                    now.addAndGet(Duration.ofSeconds(10).toNanos());
+                    parts.forEach(part -> registry.sign(part.id()));
+                    alone.forEach(registry::sign);
+                }
+                if (spare == 0) {
+                    assertFalse(registry.hasRoom());
+                    assertThrows(ScanRegistry.CapacityExhausted.class,
+                            () -> registry.reserveRound(id(2), ROUND, TERM, store.generation()));
+                } else {
+                    assertTrue(registry.hasRoom());
+                    registry.reserveRound(id(2), ROUND, TERM, store.generation());
+                    assertEquals(ScanRegistry.End.SNAPSHOT_LIMIT, registry.ended(alone.removeLast()).orElseThrow());
+                }
+                alone.forEach(id -> assertTrue(registry.captured(id).isPresent()));
+                parts.forEach(part -> assertTrue(registry.captured(part.id()).isPresent()));
+            }
+        }
+    }
+
     private static final class LongScan {
         int from;
         int to;
@@ -718,6 +755,7 @@ class ScanRegistryTest {
                     clients.add(new LongScan());
                 }
                 var finished = new int[8];
+                var finishedByGroups = new int[4];
                 int displaced = 0;
                 int sinceStart = 0;
                 for (int second = 0; second < 8 * 600; second++) {
@@ -750,6 +788,7 @@ class ScanRegistryTest {
                                     displaced++;
                                 } else {
                                     finished[second / 600]++;
+                                    finishedByGroups[client.to - client.from]++;
                                 }
                             }
                         }
@@ -758,7 +797,12 @@ class ScanRegistryTest {
                     assertTrue(sinceStart <= 41, "a place is free again after 30 seconds, and a sign later");
                 }
                 System.out.println("LONG SCANS seed=" + seed + " finished in each 10 minutes="
-                        + java.util.Arrays.toString(finished) + " displaced=" + displaced);
+                        + java.util.Arrays.toString(finished) + " with one, two and three groups="
+                        + java.util.Arrays.toString(java.util.Arrays.copyOfRange(finishedByGroups, 1, 4)) + " displaced="
+                        + displaced);
+                for (int groups = 1; groups <= 3; groups++) {
+                    assertTrue(finishedByGroups[groups] > 0, "scans of " + groups + " groups finish too");
+                }
                 assertTrue(displaced > 200, "there are more scans than places: " + displaced);
                 for (int part : finished) {
                     // The older half of the places of one group, for at most eight minutes each.
