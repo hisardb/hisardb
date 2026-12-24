@@ -78,7 +78,9 @@ class RaftLogMarkDiskFaultIT {
                         var log = log(storage, machine);
                         try {
                             var stop = new CountDownLatch(1);
-                            var writer = CompletableFuture.runAsync(() -> written.write(log, random, stop));
+                            // A tail can be torn on purpose only if the power loss meets no truncation.
+                            boolean truncate = round % 2 == 0;
+                            var writer = CompletableFuture.runAsync(() -> written.write(log, random, truncate, stop));
                             for (int i = 0; machine.count == 0 && i < 10_000; i++) {
                                 TimeUnit.MILLISECONDS.sleep(1);
                             }
@@ -366,12 +368,12 @@ class RaftLogMarkDiskFaultIT {
             }
         }
 
-        void write(SegmentedRaftLog log, Random random, CountDownLatch stop) {
+        void write(SegmentedRaftLog log, Random random, boolean truncate, CountDownLatch stop) {
             var waiting = new Semaphore(MOST_WAITING);
             try {
                 while (stop.getCount() > 0) {
                     long first = last + 1;
-                    if (first > 10 && random.nextInt(40) == 0) {
+                    if (truncate && first > 10 && random.nextInt(40) == 0) {
                         first -= 1 + random.nextInt(10);
                         term++;
                     }
