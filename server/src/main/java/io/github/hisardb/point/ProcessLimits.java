@@ -40,7 +40,7 @@ final class ProcessLimits implements AutoCloseable {
 
     static final long DEFAULT_LOG_CACHE_BYTES = 256L << 20;
 
-    /** The entries that the logs of all voters may hold before those with many of them take a checkpoint. */
+    /** The entries that the logs of all voters may hold before those with the most of them take a checkpoint. */
     static final String LOG_ENTRIES_KEY = "hisardb.point.process.log-entries";
 
     static final long DEFAULT_LOG_ENTRIES = 1_000_000;
@@ -141,7 +141,7 @@ final class ProcessLimits implements AutoCloseable {
         long entries = positive(properties, LOG_ENTRIES_KEY, DEFAULT_LOG_ENTRIES);
         RocksDB.loadLibrary();
         return new ProcessLimits(voters, new StoreMemory(new LRUCache(cache, -1, false, 0.5), memtables / voters),
-                checkpoints, new LogEntries(entries, voters));
+                checkpoints, new LogEntries(entries));
     }
 
     /**

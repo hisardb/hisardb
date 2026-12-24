@@ -33,7 +33,7 @@ class PointHostLogEntriesIT {
             cluster.fill(2, 0, 40, 10, written.get(2));
             Thread.sleep(2_500); // The voters look once a second.
             for (int host = 0; host < HostCluster.HOSTS; host++) {
-                assertEquals(before[host][0], base(cluster.node(host, 0)), "far more than a share, but room is left");
+                assertEquals(before[host][0], base(cluster.node(host, 0)), "far more than the others, but room is left");
             }
             cluster.fill(1, 0, 300, 10, written.get(1));
             for (int host = 0; host < HostCluster.HOSTS; host++) {
@@ -41,7 +41,7 @@ class PointHostLogEntriesIT {
                 cluster.await(() -> cluster.hosts[h].limits().logEntries().total() <= limit
                         && (base(cluster.node(h, 0)) > before[h][0] || base(cluster.node(h, 1)) > before[h][1]),
                         "host " + h + " makes room");
-                assertEquals(before[h][2], base(cluster.node(h, 2)), "a voter below its share takes no checkpoint");
+                assertEquals(before[h][2], base(cluster.node(h, 2)), "a voter with few entries takes no checkpoint");
                 assertEquals(before[h][3], base(cluster.node(h, 3)), "an idle voter takes none");
             }
             for (int group = 0; group < 3; group++) {
