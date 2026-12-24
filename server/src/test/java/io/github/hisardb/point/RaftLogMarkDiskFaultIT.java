@@ -77,7 +77,10 @@ class RaftLogMarkDiskFaultIT {
                         try {
                             var stop = new CountDownLatch(1);
                             var writer = CompletableFuture.runAsync(() -> written.write(log, random, stop));
-                            TimeUnit.MILLISECONDS.sleep(100 + random.nextInt(400));
+                            for (int i = 0; machine.count == 0 && i < 10_000; i++) {
+                                TimeUnit.MILLISECONDS.sleep(1);
+                            }
+                            TimeUnit.MILLISECONDS.sleep(random.nextInt(400));
                             // What completes until here was synced before the device drops anything.
                             required = written.completed();
                             syncs = machine.count;
@@ -194,23 +197,37 @@ class RaftLogMarkDiskFaultIT {
                     failed.countDown();
                 }
             });
+            boolean healed = false;
             device.failWrites();
             try {
                 var write = log.appendEntry(RaftLogTruncationTest.entry(index, 1));
                 assertThrows(Exception.class, () -> write.get(30, TimeUnit.SECONDS));
                 assertTrue(failed.await(10, TimeUnit.SECONDS));
                 assertEquals(index - 1, log.getFlushIndex());
+                // A voter halts here and closes nothing. Closing the log while writes fail syncs metadata, and that
+                // stops the whole file system.
+                device.healWrites();
+                healed = true;
+                long lacking = DiskFaultDevice.bytesNotOnDevice(raft.resolve(LogMark.FILE_NAME));
+                try (var files = Files.newDirectoryStream(raft.resolve("current"), "log_inprogress_*")) {
+                    for (Path file : files) {
+                        lacking += DiskFaultDevice.bytesNotOnDevice(file);
+                    }
+                }
+                System.out.println("M1-51 the page cache shows " + LogMark.read(raft) + ", bytes that the device lacks: "
+                        + lacking);
+                assertTrue(lacking > 0, "the page cache shows what the device lacks");
             } finally {
+                if (!healed) {
+                    device.healWrites();
+                }
                 try {
                     log.close();
                 } catch (IOException | RuntimeException expected) {
                     System.out.println("M1-51 closing the failed log: " + expected);
                 }
-                device.healWrites();
             }
         }
-        System.out.println("M1-51 the page cache shows " + LogMark.read(raft) + ", bytes that the device lacks: "
-                + DiskFaultDevice.bytesNotOnDevice(raft.resolve(LogMark.FILE_NAME)));
     }
 
     /** What the restarted voter counts as synced has to be on the device. */
