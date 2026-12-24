@@ -66,6 +66,16 @@ The heap is that of one node after a full collection. Medians of the three machi
 - The price is an install where a node could have caught up from the log. With 250,000 entries that happened in about one of six returns, with 1,000,000 in one of 26.
 - Throughput was 3 to 5% lower at 1,000,000 and 6 to 10% lower at 250,000. The ranges overlap, so the size of this loss is uncertain.
 
+**Smaller segments with large values.** Closing a segment and starting the next one costs several syncs, so the review asked for this. Every group writes at full speed, 60,000 Puts of 128 bytes, 1,000 of 100 KB or 150 of 1 MB in all. Three machines, three rounds of each segment size on every machine in a changing order ([run 51667655957](https://github.com/hisardb/hisardb/actions/runs/51667655957)). Puts per second, the median of nine rounds, and in brackets the median difference from 32 MiB in the same round:
+
+| Value | 32 MiB | 4 MiB | 1 MiB |
+| --- | --- | --- | --- |
+| 128 bytes | 2,006 | 1,992 (−4.3%) | 1,824 (−3.1%) |
+| 100 KB | 325 | 325 (−2.9%) | 311 (−3.1%) |
+| 1 MB | 55 | 55 (−2.8%) | 52 (−3.9%) |
+
+Smaller segments cost 3 to 4% at most in the median. Single rounds differ by −26% to +61%, so even the sign is not certain. The p99 of 4 MiB is not worse than with 32 MiB beyond that noise. 4 MiB is what a node with 48 voters gets; this run had 12.
+
 **What it does not show**
 
 - **Large stores.** A group held at most 100,000 keys, about 15 MB. An install and a checkpoint of a large store cost more.
