@@ -2,7 +2,7 @@
 # The acceptance measurement of ADR 0013 (M2-02e) on one Linux machine: a process, a network and a disk for each node,
 # and a process and a network for the clients. Needs passwordless sudo.
 #   snapshot_acceptance.sh CLASSPATH MODE SECONDS NODES ROUND_TRIP_US MACHINE [NODE_OPTIONS]
-# MODE is load, faults or two (see SnapshotAcceptanceProbe). MACHINE is a label. Compare the CELL and FAULT lines with the
+# MODE is load, faults, two or heap (see SnapshotAcceptanceProbe). MACHINE is a label. Compare the CELL and FAULT lines with the
 # limits of the ADR with snapshot_acceptance.py.
 set -euo pipefail
 
@@ -53,6 +53,9 @@ for log in "$work"/gc-*.log; do
   grep -E 'Pause.*ms$' "$log" | awk '{ time = $NF; sub("ms", "", time); print time, $0 }' | sort -rn | sed -n 1,4p \
     | cut -d' ' -f2-
 done
+echo "RESULT the garbage collector of node 0 before its first full collection:"
+awk '{ lines[NR] = $0 } /Pause Full/ && !found { found = NR } END { for (i = found - 90; i <= found; i++) if (i > 0) print lines[i] }' \
+  "$work/gc-0.log" | cut -c1-170
 for console in "$work"/console-*.log; do
   echo "RESULT ${console##*/}: groups that took no part, and came back:"
   grep -B1 -E 'takes no part|takes part in snapshots again' "$console" | grep -v '^--' | sed -n 1,60p | cut -c1-220 || true

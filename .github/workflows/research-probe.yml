@@ -416,7 +416,7 @@ jobs:
           MACHINE: ${{ matrix.machine }}
           NODE_OPTIONS: ${{ inputs.node_options }}
         run: |
-          [[ "$SERIES" =~ ^(load|faults|two)\ [36]\ [0-9]+$ && "$SECONDS_EACH" =~ ^[0-9]+$ \
+          [[ "$SERIES" =~ ^(load|faults|two|heap)\ [36]\ [0-9]+$ && "$SECONDS_EACH" =~ ^[0-9]+$ \
             && "$NODE_OPTIONS" =~ ^[-+:=A-Za-z0-9\ ]*$ ]] \
             || { echo "Invalid inputs"; exit 1; }
           read -r mode nodes round_trip <<< "$SERIES"

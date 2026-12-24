@@ -141,6 +141,7 @@ public final class SnapshotAcceptanceProbe {
                 case "load" -> probe.load();
                 case "faults" -> probe.faults();
                 case "two" -> probe.two();
+                case "heap" -> probe.heap();
                 default -> throw new IllegalArgumentException(arguments[1]);
             }
         } catch (Throwable failed) {
@@ -916,6 +917,35 @@ public final class SnapshotAcceptanceProbe {
                 measure(new Setting(load.getKey() + "/one" + scans, load.getValue(), one, seconds, scans), true);
                 measure(new Setting(load.getKey() + "/all" + scans, load.getValue(), all(), seconds, scans), true);
             }
+        }
+    }
+
+    /** What fills the heap of a node under writes alone, and under writes with scans. */
+    private void heap() throws Exception {
+        for (var setting : List.of(new Setting("100/none", PUT_RATE, new int[0], 3 * seconds),
+                new Setting("100/all30", PUT_RATE, all(), 3 * seconds))) {
+            var clients = new Clients();
+            clients.start(setting);
+            Thread.sleep(TimeUnit.SECONDS.toMillis(setting.seconds()));
+            // With the garbage first. Only then does the second one collect it.
+            for (String live : List.of("-all", "")) {
+                var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "jcmd").toString(),
+                        Long.toString(nodes[0].pid), "GC.class_histogram"));
+                if (!live.isEmpty()) {
+                    command.add(live);
+                }
+                var process = new ProcessBuilder(command).redirectErrorStream(true).start();
+                try (var lines = new BufferedReader(new InputStreamReader(process.getInputStream(),
+                        StandardCharsets.UTF_8))) {
+                    int number = 0;
+                    for (String line = lines.readLine(); line != null; line = lines.readLine()) {
+                        if (number++ < 45 || line.startsWith("Total")) {
+                            System.out.println("HEAP " + setting.name() + (live.isEmpty() ? " live " : " all  ") + line);
+                        }
+                    }
+                }
+            }
+            clients.stop();
         }
     }
 
