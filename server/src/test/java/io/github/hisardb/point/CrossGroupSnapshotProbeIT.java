@@ -32,6 +32,7 @@ import org.junit.jupiter.api.io.TempDir;
  *       because it holds for another scan;
  *   <li>FREE: HOLD without the refusal. Two of its scans can contradict each other;
  *   <li>MIX: RANGE for {@link #MIX_ATTEMPTS} attempts, then HOLD. A hold refuses the markers of both.
+ *   <li>SHARED: HOLD, but the scans that one coordinator gets while it takes a snapshot wait and share the next one.
  * </ul>
  *
  * NONE takes the pins and checks nothing: it shows that the check of the histories finds a broken snapshot. The probe
@@ -46,7 +47,7 @@ class CrossGroupSnapshotProbeIT {
     private static final int SECONDS = Integer.getInteger("hisardb.probe.seconds", 5);
     private static final ByteString VALUE = ByteString.copyFrom(new byte[128]);
 
-    enum Protocol { OFF, NONE, GROUP, RANGE, FREE, HOLD, MIX }
+    enum Protocol { OFF, NONE, GROUP, RANGE, FREE, HOLD, MIX, SHARED }
 
     private static final int MIX_ATTEMPTS = 3;
     /** The row limit of a scan tells the ordered apply that its marker begins a hold. */
@@ -407,6 +408,7 @@ class CrossGroupSnapshotProbeIT {
         final List<Double> acquired = new ArrayList<>();
         final List<Double> windows = new ArrayList<>();
         final Map<String, Integer> reasons = new java.util.TreeMap<>();
+        double seconds;
         int scans;
         int attempts;
         int completed;
@@ -430,12 +432,16 @@ class CrossGroupSnapshotProbeIT {
     private Tally run(Load load, Protocol protocol, int seed, int scanners) throws Exception {
         var tally = new Tally();
         var threads = new ArrayList<Thread>();
-        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(SECONDS);
+        long start = System.nanoTime();
+        long end = start + TimeUnit.SECONDS.toNanos(SECONDS);
+        // The writes go on until the last scan has ended: a scan that waits for them to stop has not completed.
+        var scanning = new AtomicInteger(protocol == Protocol.OFF ? 0 : scanners);
+        java.util.function.BooleanSupplier loaded = () -> System.nanoTime() < end || scanning.get() > 0;
         for (int g : load.groups()) {
             for (int c = 0; c < load.clients(); c++) {
                 var random = new Random(seed * 1_000L + g * 100 + c);
                 threads.add(Thread.ofVirtual().start(() -> {
-                    while (System.nanoTime() < end) {
+                    while (loaded.getAsBoolean()) {
                         timed(() -> put(g, key(g, load.part(), random.nextInt(1_000)), VALUE), tally.writes, tally).join();
                     }
                 }));
@@ -445,7 +451,7 @@ class CrossGroupSnapshotProbeIT {
                 threads.add(Thread.ofVirtual().start(() -> {
                     long next = System.nanoTime();
                     var open = new ArrayList<CompletableFuture<?>>();
-                    while (next < end) {
+                    while (loaded.getAsBoolean()) {
                         next += (long) (-Math.log(1 - random.nextDouble()) / load.rate() * 1e9);
                         LockSupport.parkNanos(next - System.nanoTime());
                         open.add(timed(() -> put(g, key(g, load.part(), random.nextInt(1_000)), VALUE), tally.writes, tally));
@@ -459,7 +465,7 @@ class CrossGroupSnapshotProbeIT {
             int g = group;
             var random = new Random(seed * 77L + g);
             threads.add(Thread.ofVirtual().start(() -> {
-                while (System.nanoTime() < end) {
+                while (loaded.getAsBoolean()) {
                     timed(() -> read(g, key(g, "a", random.nextInt(1_000))), tally.reads, tally).join();
                     LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(20));
                 }
@@ -470,17 +476,75 @@ class CrossGroupSnapshotProbeIT {
             threads.add(Thread.ofPlatform().start(() -> {
                 try {
                     while (System.nanoTime() < end) {
-                        scan(protocol, load.scanned(), tally);
+                        scan(protocol, load.scanned(), tally, 0);
                     }
                 } catch (Exception failed) {
                     failed.printStackTrace(System.out);
+                } finally {
+                    scanning.decrementAndGet();
                 }
             }));
         }
         for (var thread : threads) {
             thread.join();
         }
+        tally.seconds = (System.nanoTime() - start) / 1e9;
         return tally;
+    }
+
+    /** The scans of one coordinator that wait for its next snapshot. */
+    private static final class Shared {
+        final java.util.concurrent.locks.ReentrantLock turn = new java.util.concurrent.locks.ReentrantLock(true);
+        CompletableFuture<List<Map<ByteString, ByteString>>> next;
+    }
+
+    private final Shared[] coordinators = {new Shared(), new Shared()};
+
+    private List<Map<ByteString, ByteString>> scan(Protocol protocol, int[] groups, Tally tally, int coordinator)
+            throws Exception {
+        if (protocol != Protocol.SHARED) {
+            return scan(protocol, groups, tally);
+        }
+        long began = System.nanoTime();
+        var shared = coordinators[coordinator];
+        CompletableFuture<List<Map<ByteString, ByteString>>> mine;
+        boolean first;
+        synchronized (shared) {
+            first = shared.next == null;
+            if (first) {
+                shared.next = new CompletableFuture<>();
+            }
+            mine = shared.next;
+        }
+        if (first) {
+            shared.turn.lock();
+            try {
+                // From now on a new scan waits for the next snapshot: this one may be older than its start.
+                synchronized (shared) {
+                    shared.next = null;
+                }
+                var inner = new Tally();
+                mine.complete(scan(Protocol.HOLD, groups, inner));
+                synchronized (tally) {
+                    tally.attempts += inner.attempts - inner.completed;
+                    inner.reasons.forEach((reason, count) -> tally.reasons.merge(reason, count, Integer::sum));
+                    tally.windows.addAll(inner.windows);
+                }
+            } finally {
+                mine.complete(null);
+                shared.turn.unlock();
+            }
+        }
+        var rows = mine.get();
+        synchronized (tally) {
+            tally.scans++;
+            if (rows != null) {
+                tally.attempts++;
+                tally.completed++;
+                tally.acquired.add((System.nanoTime() - began) / 1e6);
+            }
+        }
+        return rows;
     }
 
     /** One scan of up to {@link #most} attempts within one deadline. Refusals by a hold do not count as attempts. */
@@ -584,12 +648,12 @@ class CrossGroupSnapshotProbeIT {
         }
         var writes = millis(t.writes);
         var reads = millis(t.reads);
-        System.out.printf("CELL %-28s %-5s scans %4d failed %5.1f%% attempts-failed %5.1f%% window ms p50 %6.1f p99 %6.1f"
+        System.out.printf("CELL %-28s %-6s scans %4d failed %5.1f%% attempts-failed %5.1f%% window ms p50 %6.1f p99 %6.1f"
                         + " | acquire ms p50 %6.1f p99 %6.1f | writes/s %6.0f ms p50 %6.1f p99 %6.1f | get ms p50 %6.1f p99 %6.1f"
                         + " | held %d ms p50 %.1f p99 %.1f max %.1f | errors %d %s%n", load, protocol, t.scans,
                 t.scans == 0 ? 0 : 100.0 * (t.scans - t.completed) / t.scans,
                 t.attempts == 0 ? 0 : 100.0 * (t.attempts - t.completed) / t.attempts, at(t.windows, .5), at(t.windows, .99),
-                at(t.acquired, .5), at(t.acquired, .99), writes.size() / (double) SECONDS, at(writes, .5), at(writes, .99),
+                at(t.acquired, .5), at(t.acquired, .99), writes.size() / t.seconds, at(writes, .5), at(writes, .99),
                 at(reads, .5), at(reads, .99), held.size(), at(millis(held), .5), at(millis(held), .99), at(millis(held), 1), t.failedCalls.get(), t.reasons);
     }
 
@@ -660,8 +724,9 @@ class CrossGroupSnapshotProbeIT {
     }
 
     /**
-     * As many attempts as the deadline allows, with writes from 10 to 1,000 a second in each group and closed loops, one
-     * scan or eight at a time, and a coordinator that is near or 2 ms away.
+     * As many attempts as the deadline allows, with writes from 10 to 600 a second in each group and closed loops, one
+     * scan or eight at a time, and a coordinator that is near or 2 ms away. 1,000 a second are more than the machine of
+     * the test can write.
      */
     @Test
     void rates() throws Exception {
@@ -671,18 +736,20 @@ class CrossGroupSnapshotProbeIT {
             var closed = new Load("closed", all, "a", 16, 0, all);
             run(closed, Protocol.OFF, 99);
             var loads = new ArrayList<Load>();
-            for (int rate : new int[] {10, 100, 300, 1_000}) {
+            for (int rate : new int[] {10, 100, 300, 600}) {
                 loads.add(new Load(rate + "/s", all, "a", 0, rate, all));
             }
             loads.add(closed);
+            loads.add(new Load("1000/s", all, "a", 0, 1_000, all));
             int seed = 50;
             for (var load : loads) {
                 report(load.name(), Protocol.OFF, run(load, Protocol.OFF, seed));
-                for (long trip : new long[] {0, 2}) {
-                    for (int scanners : new int[] {1, 8}) {
+                boolean overload = load.rate() == 1_000;
+                for (long trip : overload ? new long[] {0} : new long[] {0, 2}) {
+                    for (int scanners : overload ? new int[] {1} : new int[] {1, 8}) {
                         roundTripNanos = TimeUnit.MILLISECONDS.toNanos(trip);
                         seed++;
-                        var protocols = new ArrayList<>(List.of(Protocol.RANGE, Protocol.HOLD, Protocol.MIX));
+                        var protocols = new ArrayList<>(List.of(Protocol.RANGE, Protocol.HOLD, Protocol.MIX, Protocol.SHARED));
                         // Not always the same one first.
                         java.util.Collections.rotate(protocols, seed);
                         for (var protocol : protocols) {
@@ -724,7 +791,8 @@ class CrossGroupSnapshotProbeIT {
             // Without it the pins of all groups lie closer together than two writes of one chain.
             skewNanos = TimeUnit.MILLISECONDS.toNanos(20);
             most = Integer.MAX_VALUE;
-            for (var protocol : List.of(Protocol.NONE, Protocol.RANGE, Protocol.FREE, Protocol.HOLD, Protocol.MIX)) {
+            for (var protocol : List.of(Protocol.NONE, Protocol.RANGE, Protocol.FREE, Protocol.HOLD, Protocol.MIX,
+                    Protocol.SHARED)) {
                 refuse = protocol != Protocol.FREE;
                 var stop = new java.util.concurrent.atomic.AtomicBoolean();
                 int chains = 6;
@@ -761,11 +829,12 @@ class CrossGroupSnapshotProbeIT {
                 long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(4L * SECONDS);
                 var scanners = new ArrayList<Thread>();
                 for (int s = 0; s < 4; s++) {
+                    int coordinator = s % 2;
                     scanners.add(Thread.ofPlatform().start(() -> {
                         try {
                             while (System.nanoTime() < end) {
                                 long began = System.nanoTime();
-                                var rows = scan(protocol, all, tally);
+                                var rows = scan(protocol, all, tally, coordinator);
                                 if (rows == null) {
                                     continue;
                                 }
@@ -814,7 +883,7 @@ class CrossGroupSnapshotProbeIT {
                 for (var one : sorted) {
                     stale += sorted.stream().anyMatch(other -> other.ended() < one.began() && !other.within(one)) ? 1 : 0;
                 }
-                System.out.printf("HISTORY %-5s snapshots %d broken %d contradictions %d older than an earlier one %d;"
+                System.out.printf("HISTORY %-6s snapshots %d broken %d contradictions %d older than an earlier one %d;"
                                 + " scans %d failed %.1f%%, longest chain %d %s%n", protocol, sorted.size() + broken.get(),
                         broken.get(), contradictions, stale, tally.scans,
                         100.0 * (tally.scans - tally.completed) / tally.scans, longest.get(), tally.reasons);
