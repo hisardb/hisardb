@@ -219,9 +219,11 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2-02a is done** (December 24, 2026; [feature document](features/point-reference.md#holding-the-answers-of-a-group)): one group holds its answers during a snapshot round. Nothing calls it yet.
 
+**M2-02b is done** (December 24, 2026; [feature document](features/point-reference.md#one-coordinator-for-snapshots-over-several-groups)): one coordinator takes the snapshots over several groups for all nodes. It is switched off, and no client can reach it before M2-02c.
+
 **M2-06 is decided** (maintainer, December 24, 2026): a view ends 30 seconds after the last sign of its client, at most 10 minutes after the pin, and earlier at a limit in bytes ([rules](adr/0013-cross-group-snapshot.md#how-long-a-client-may-read-m2-06)). Scans in a row must not put off the return to the preferred leader for ever. M2-02c builds it. Larger pages (M2-07) wait until after M2-02.
 
-**Resume:** M2-02b, the coordinator (ADR 0013 decisions 3 to 5). First read what the review of M2-02a left for it in the [backlog](BACKLOG.md). Independent Ready work is M2B-01 (the design of the membership change), M2-04, M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
+**Resume:** M2-02c, `OpenScan` and the time of a view (ADR 0013 decision 6), on the branches `m2-02c`, `m2-02c2` and `m2-02c3`. They are built and in review. Then M2-02d, the histories under faults. Independent Ready work is M2B-01 (the design of the membership change), M2-04, M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
 
 **Open decisions.** Cursor lifetime, retry parameters, deployment dependency pins and the design of the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
