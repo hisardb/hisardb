@@ -26,6 +26,7 @@ sudo modprobe sch_netem || {
 }
 # As a local SSD: a request takes 500 us, and 32 run at once.
 "$here/group_count_disks.sh" up "$nodes" 500 32 "$work"
+echo "RESULT disk of node 0: $(cat /sys/block/nullb0/queue/write_cache), forced writes $(cat /sys/block/nullb0/queue/fua)"
 # The clients have the network after those of the nodes.
 "$here/network_nodes.sh" up $((nodes + 1)) $((round_trip / 2)) $((round_trip / 20))
 for ((node = 0; node <= nodes; node++)); do

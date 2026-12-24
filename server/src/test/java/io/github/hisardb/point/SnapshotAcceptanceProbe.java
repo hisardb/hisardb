@@ -142,6 +142,7 @@ public final class SnapshotAcceptanceProbe {
                 case "faults" -> probe.faults();
                 case "two" -> probe.two();
                 case "heap" -> probe.heap();
+                case "puts" -> probe.puts();
                 default -> throw new IllegalArgumentException(arguments[1]);
             }
         } catch (Throwable failed) {
@@ -953,6 +954,13 @@ public final class SnapshotAcceptanceProbe {
     }
 
     /** Two coordinators that do not hear each other as such, but reach all groups. */
+    /** Only Puts and Gets, at three rates for each group (M1-51). */
+    private void puts() throws Exception {
+        for (int rate : new int[] {25, 50, 100}) {
+            measure(new Setting(rate + "/none", rate, new int[0], seconds), true);
+        }
+    }
+
     private void two() throws Exception {
         double puts = Math.min(PUT_RATE, half());
         measure(new Setting("two/none", puts, new int[0], seconds), true);
