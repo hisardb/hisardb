@@ -1,6 +1,6 @@
 # ADR 0013 | One snapshot over several groups: withheld replies and one coordinator
 
-**Status:** proposed (December 24, 2026). The maintainer selected the protocol, withheld replies with shared snapshots, on December 24, 2026, and asked to see this design before any code. Evidence for the choice: [the experiment](../research/2026-12-24-cross-group-snapshot.md). An independent review, in three rounds, found no fault in the safety argument, but three ways in which coordinators could block scans, and a limit that shut a slow group out. Decisions 4 and 5 have the corrected rules. This ADR fills the open part of [ADR 0002](0002-ordered-keyspace-and-replication.md) decision 7.
+**Status:** accepted by the maintainer on December 24, 2026, with the new call `OpenScan` (decision 6). For the acceptance measurement, separate processes on one machine with a delay made by the kernel are enough; a measurement on real machines follows in M3, before the first release ([M3-06](../BACKLOG.md)). **Open:** the time that a client has to read all parts (decision 6), which must be settled before M2-02c ([M2-06](../BACKLOG.md)). The maintainer had selected the protocol, withheld replies with shared snapshots, before and asked to see this design before any code. Evidence for the choice: [the experiment](../research/2026-12-24-cross-group-snapshot.md). An independent review, in three rounds, found no fault in the safety argument, but three ways in which coordinators could block scans, and a limit that shut a slow group out. Decisions 4 and 5 have the corrected rules. This ADR fills the open part of [ADR 0002](0002-ordered-keyspace-and-replication.md) decision 7.
 
 ## What it gives
 
@@ -39,7 +39,7 @@ A group is released once every scan of the round that reads it has all its pins 
 - **A held start of a scan gives its page slot back** and takes one again before it reads. Otherwise a few held starts would keep all later pages out, although pages do not wait. A group keeps at most 64 such starts; more are refused with `SCAN_CAPACITY_EXHAUSTED`.
 - **What does not wait:** answers to entries before the marker, pages of a view that was handed out earlier, the markers of rounds, and errors that say only that nothing was proposed or that the outcome is unknown. `STORAGE_SPACE_LOW` and `CHECKPOINT_BACKLOG` are such errors: they show how busy a node is, but nothing about keys or order.
 - **A leader that loses its role** first marks its hold as failed and then lets the answers go. The new leader holds nothing.
-- **A pin that comes too late does not hold.** The coordinator cancels what it no longer wants, and the leader takes no pin for a request that is older than the coordinator's wait. Otherwise a slow marker would begin a hold that nobody ends before the limit.
+- **A pin that comes too late does not hold.** The coordinator cancels what it no longer wants, also if the cancellation arrives before the request, and the leader takes no pin for a request that is older than the coordinator's wait. Otherwise a slow marker would begin a hold that nobody ends before the limit.
 - **Holding only the answers for keys of the scan is not allowed.** Other keys carry the order between the groups.
 - **Status and health** between nodes are not part of the order that clients may rely on. If one of them becomes public, it must not show applied positions or single keys.
 
@@ -135,7 +135,7 @@ All numbers are starting values. The acceptance measurement confirms or changes 
 | --- | --- | --- |
 | Length of one hold | 250 ms, set by the group's leader | The hold ends, the answers go out, the scans of the round that read the group fail and try again |
 | How long the coordinator waits for the pins | 150 ms | It gives up on the group that did not answer and releases the others |
-| Share of the time that a group holds, over 10 s | 25% | After a hold of *t* the group takes no pin for 3 *t*. This holds for every round, also for the one with the lowest number. The answer to the release says how long, and the coordinator plans the next round with it |
+| Share of the time that a group holds, over 10 s | 25% | After a hold of *t* the group takes no pin for 3 *t*, and never for more than three times the limit: a hold that lasts longer than its limit shows that the process stood still. This holds for every round, also for the one with the lowest number. The answer to the release says how long, and the coordinator plans the next round with it |
 | Answers kept back by a node | 64 MiB | The hold ends as at its limit |
 | Time for an acquisition with all attempts | 5 s, or the client's deadline | `UNAVAILABLE` with the reason `SCAN_SNAPSHOT_UNAVAILABLE`; the message names the group that failed last |
 | Snapshots | 64 for each group, as today | One round needs one in each group, however many scans share it |
@@ -152,7 +152,7 @@ The limit is a timer. A process that stands still for longer also holds for long
 - A new call, `OpenScan`, takes the bounds and the page size. It can be sent to any node. The answer is a list of **parts** in key order: group, bounds, the node that holds the view, and a token.
 - The client reads each part with the present `Scan` and its token, in order or in parallel. The pages, tokens and errors stay as they are. A node still sends no client request on to another node; only the start is coordinated.
 - `Scan` with a start that reaches over several groups stays refused with `SCAN_CROSSES_GROUPS`. An old client would otherwise take an answer without rows for the end.
-- All parts have the 30 seconds of a view, counted from the pin. If one part is lost, for example with its leader, the client starts the whole scan again. Rows it has already read belong to the old snapshot.
+- All parts have the 30 seconds of a view, counted from the pin. *Open:* a wide scan over many groups may not fit into them; the maintainer wants this solved before M2-02c ([M2-06](../BACKLOG.md)). If one part is lost, for example with its leader, the client starts the whole scan again. Rows it has already read belong to the old snapshot.
 - *Alternative:* the node that took the scan reads all parts and passes the rows on. The client is simpler, but every row crosses the network twice and one node carries the load. A client library can hide the parts.
 
 ### 7. What changes in storage and compatibility
@@ -193,7 +193,7 @@ Nothing in the state format or the log format. Both markers are the present `Sca
 
 If one of these fails, I bring the numbers back before the feature is switched on.
 
-**What this measurement does not show:** three real machines in a real network, with switches, lost packets and separate processors. The runner has four processors for all processes. Kernel delays are a real network path with an artificial distance.
+**What this measurement does not show:** three real machines in a real network, with switches, lost packets and separate processors. That is measured in M3 ([M3-06](../BACKLOG.md)). The runner has four processors for all processes. Kernel delays are a real network path with an artificial distance.
 
 ## Consequences
 
@@ -209,7 +209,7 @@ Withholding acknowledgements to get one point in time over several volumes appea
 
 ## Steps
 
-1. **M2-02a** The hold in one group: pin, release, limit, share, places; every answer goes through it.
+1. **M2-02a** The hold in one group: pin, release, limit, share, places; every answer goes through it. Built: [feature document](../features/point-reference.md#holding-the-answers-of-a-group).
 2. **M2-02b** The coordinator: rounds, collecting scans, numbers, a slow group, taking over.
 3. **M2-02c** `OpenScan`, tokens, shared views, examples for clients.
 4. **M2-02d** Histories with faults, and the five broken servers.

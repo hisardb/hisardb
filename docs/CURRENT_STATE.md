@@ -215,7 +215,7 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **The protocol of M2-02 is selected** (maintainer, December 24, 2026): withheld replies with shared snapshots (shared HOLD in the [note](research/2026-12-24-cross-group-snapshot.md)). The maintainer wants to see the design before any code, with two priorities: coordinators on several nodes must not collide, for which a random wait alone is not enough; and the acceptance measurement uses separate processes, real network delay and more than four groups. The patent question must be settled before the first release and does not stop development.
 
-**The design of M2-02 is proposed:** [ADR 0013](adr/0013-cross-group-snapshot.md), reviewed independently three times, with a model of its rules and two simulations of its coordinators. It waits for the maintainer.
+**The design of M2-02 is accepted** (maintainer, December 24, 2026), with `OpenScan`: [ADR 0013](adr/0013-cross-group-snapshot.md), reviewed independently three times, with a model of its rules and two simulations of its coordinators. Separate processes on one machine with a delay made by the kernel are enough for the acceptance measurement (M2-02e). A measurement on real machines follows in M3, before the first release (M3-06).
 
 **Resume:** after the approval start M2-02a (the hold in one group). No code before it. The maintainer has to say whether separate processes with network delay made by the kernel satisfy the acceptance measurement, or whether it needs separate machines. Independent Ready work is M2B-01 (the design of the membership change), M2-04, M1-49 and M1-50 (elections on a slow disk).
 

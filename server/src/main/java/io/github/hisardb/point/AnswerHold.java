@@ -30,7 +30,10 @@ final class AnswerHold {
     static final Duration PLACE = Duration.ofSeconds(1);
     /** When to ask again while the group holds or keeps its place for another round. */
     static final Duration ASK_AGAIN = Duration.ofMillis(10);
-    /** The pause after a hold, in lengths of that hold: the group holds at most a quarter of the time. */
+    /**
+     * The pause after a hold, in lengths of that hold: the group holds at most a quarter of the time. A hold that
+     * outlasts its limit does so because the whole process stood still, so the pause grows no further then.
+     */
     static final int PAUSE = 3;
     /** What a held answer uses besides its value, about. */
     static final long ANSWER_BYTES = 512;
@@ -106,7 +109,7 @@ final class AnswerHold {
             long now = nanos.getAsLong();
             ended = true;
             running = null;
-            freeAt = now + PAUSE * (now - began);
+            freeAt = now + PAUSE * Math.min(now - began, limitNanos);
             paused = true;
             holds++;
             heldNanos += now - began;
@@ -244,6 +247,11 @@ final class AnswerHold {
         } else {
             leave.run();
         }
+    }
+
+    /** How long the group still takes no pin after its last hold. */
+    synchronized long pauseNanos() {
+        return pauseLeft();
     }
 
     synchronized boolean holds() {

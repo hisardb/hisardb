@@ -115,6 +115,14 @@ class AnswerHoldTest {
     }
 
     @Test
+    void aProcessThatStoodStillDoesNotPauseForAsLong() {
+        assertTrue(begin("a", 1, 10));
+        advance(3_000);
+        assertFalse(hold.release(id("a"), true));
+        assertEquals(3 * AnswerHold.LIMIT.toNanos(), hold.pauseNanos());
+    }
+
+    @Test
     void aLateRequestDoesNotBeginAHold() {
         long received = now.get();
         advance(AnswerHold.PIN_WAIT.toMillis());

@@ -1299,9 +1299,9 @@ final class RatisPointNode implements AutoCloseable {
 
     /**
      * Pins this group for a round of a snapshot over several groups and holds its answers from then on (ADR 0013
-     * decisions 1 and 2). Exactly one of {@link #releaseRound} and {@link #cancelRound} must follow, also if this fails
-     * or its answer is late; the hold ends at its limit anyway. The answer has no pin if the group holds, pauses or
-     * keeps its place for another round.
+     * decisions 1 and 2). {@link #releaseRound} or {@link #cancelRound} must follow, also if this fails or its answer is
+     * late; the hold ends at its limit anyway. The answer has no pin if the group holds, pauses or keeps its place for
+     * another round.
      */
     CompletableFuture<RoundPin> pinRound(ByteString attempt, RoundOrder order) {
         try {
@@ -1320,24 +1320,39 @@ final class RatisPointNode implements AutoCloseable {
         });
     }
 
+    /** A round whose hold and term are proven, and how long the group still takes no other pin. */
+    record RoundEnd(ScanRegistry.Captured view, long pauseNanos) {}
+
     /**
-     * The round has all pins that its scans of this group need: lets the answers go at once and then commits a second
-     * marker, which proves that no other leader has answered since the pin. Completes with the view of the round only if
-     * the hold ran until now and that marker committed in the term of the pin on the same store generation. The caller
-     * must not send this before it knows all these pins.
+     * A scan of the round has all its pins: lets the answers go at once and then commits a second marker, which proves
+     * that no other leader has answered since the pin. Completes with the view of the round only if the hold ran until
+     * now and that marker committed in the term of the pin on the same store generation. If this fails, the pin is gone.
+     * The caller must not send this before it knows all pins of each scan that reads this group. If none of them got all
+     * its pins, it sends {@link #cancelRound}, and the group keeps its place for the next attempt.
      */
-    CompletableFuture<ScanRegistry.Captured> releaseRound(ByteString attempt) {
+    CompletableFuture<RoundEnd> releaseRound(ByteString attempt) {
         var view = scans.captured(attempt);
         if (!scans.releaseRound(attempt) || view.isEmpty()) {
             return CompletableFuture.failedFuture(new ScanRestartRequired(
                     "The group does not hold for this round any more"));
         }
-        return confirmScan(view.get());
+        return confirmScan(view.get()).handle((confirmed, failure) -> {
+            if (failure != null) {
+                // Unlike a page, a round does not try its marker again.
+                scans.cancelRound(attempt);
+                throw failure instanceof CompletionException wrapped ? wrapped : new CompletionException(failure);
+            }
+            return new RoundEnd(confirmed, scans.hold().pauseNanos());
+        });
     }
 
-    /** The round gives up its attempt: a hold ends, and a marker that applies later pins nothing. */
-    void cancelRound(ByteString attempt) {
+    /**
+     * The round gives up its attempt: a hold ends, and a marker or a request that comes later pins nothing. Also ends
+     * the view of a round that nobody reads any more. Returns how long the group still takes no other pin.
+     */
+    long cancelRound(ByteString attempt) {
         scans.cancelRound(attempt);
+        return scans.hold().pauseNanos();
     }
 
     /** Whether a round could pin now. Keeps the group's place for it, without a commit and without a hold. */
@@ -1585,7 +1600,8 @@ final class RatisPointNode implements AutoCloseable {
                 Runnable leave = failure != null ? () -> left.completeExceptionally(failure) : () -> left.complete(reply);
                 if (onHeld != null && failure == null && reply.isSuccess()
                         && reply.getMessage() instanceof RatisPointStateMachine.LocalResult decided) {
-                    scans.hold().answer(decided.index(), answerBytes(decided.result()), onHeld, leave);
+                    // The request stays in memory as long as its answer.
+                    scans.hold().answer(decided.index(), encoded.size() + answerBytes(decided.result()), onHeld, leave);
                 } else {
                     leave.run();
                 }

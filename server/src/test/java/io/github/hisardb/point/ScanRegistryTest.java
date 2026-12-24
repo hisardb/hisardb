@@ -414,6 +414,8 @@ class ScanRegistryTest {
                 assertFalse(hold.holds(), "loss " + loss);
                 assertNothingPinned(store, registry, id(1), "after loss " + loss);
                 assertFalse(registry.releaseRound(id(1)), "the release comes too late");
+                assertThrows(RatisPointNode.ScanRestartRequired.class,
+                        () -> registry.reserveRound(id(1), ROUND, TERM, store.generation()), "and ends the attempt");
                 now.addAndGet(4 * ScanRegistry.LEASE.toNanos());
             }
 
@@ -428,8 +430,19 @@ class ScanRegistryTest {
             assertTrue(registry.releaseRound(id(1)));
             assertFalse(hold.holds());
             assertTrue(registry.captured(id(1)).isPresent(), "the pin stays for the scans of the round");
-            assertFalse(registry.releaseRound(id(1)), "a second release does not count");
-            assertNothingPinned(store, registry, id(1), "after it");
+            assertTrue(registry.releaseRound(id(1)), "a repeated release changes nothing");
+            assertTrue(registry.captured(id(1)).isPresent());
+            registry.cancelRound(id(1));
+            assertNothingPinned(store, registry, id(1), "after the round");
+
+            registry.cancelRound(id(3));
+            assertThrows(RatisPointNode.ScanRestartRequired.class,
+                    () -> registry.reserveRound(id(3), ROUND, TERM, store.generation()), "canceled before it arrived");
+            for (int other = 0; other <= ScanRegistry.CANCELED; other++) {
+                registry.cancelRound(id(10 + other));
+            }
+            registry.reserveRound(id(10), ROUND, TERM, store.generation());
+            assertEquals(1, registry.size(), "only the last ones are remembered");
         }
     }
 

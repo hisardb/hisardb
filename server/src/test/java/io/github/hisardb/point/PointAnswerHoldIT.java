@@ -76,13 +76,15 @@ class PointAnswerHoldIT {
                     // One after the other: each one finds the slot only once the one before is held.
                     await(() -> node.scans().hold().counters().answers() == expected, "start " + start + " waits");
                 }
-                var end = rpc.stub().withDeadlineAfter(10, TimeUnit.SECONDS)
+                var older = rpc.stub().withDeadlineAfter(10, TimeUnit.SECONDS)
                         .scan(ScanRequest.newBuilder().setContinuation(page.getContinuation()).build());
-                assertEquals(key("b"), end.getRows(0).getKey(), "a page of an older view does not wait");
+                assertEquals(key("b"), older.getRows(0).getKey(), "a page of an older view does not wait");
                 Thread.sleep(300);
                 assertEquals(0, waiting.stream().filter(ListenableFuture::isDone).count());
 
-                var view = node.releaseRound(attempt).get(10, TimeUnit.SECONDS);
+                var end = node.releaseRound(attempt).get(10, TimeUnit.SECONDS);
+                var view = end.view();
+                assertTrue(end.pauseNanos() > 0, "the hold lasted longer than its second marker");
                 for (var answer : waiting) {
                     if (answer != conflict) {
                         answer.get(10, TimeUnit.SECONDS);
@@ -184,6 +186,14 @@ class PointAnswerHoldIT {
             var pin = node.pinRound(attempt, order(1));
             node.cancelRound(attempt);
             assertFalse(pin.get(10, TimeUnit.SECONDS).pinned());
+
+            // The cancellation came first: two messages have no order between them.
+            var overtaken = attempt();
+            node.cancelRound(overtaken);
+            var refused = assertThrows(ExecutionException.class,
+                    () -> node.pinRound(overtaken, order(1)).get(10, TimeUnit.SECONDS));
+            assertInstanceOf(RatisPointNode.ScanRestartRequired.class, refused.getCause());
+            assertEquals(0, markers(node, overtaken));
             assertEquals(0, node.scans().hold().counters().holds());
             assertEquals(0, node.liveSnapshots());
             assertNotHeld(node);
@@ -235,7 +245,7 @@ class PointAnswerHoldIT {
             var released = node.releaseRound(attempt);
             assertNotHeld(node);
             assertThrows(ExecutionException.class, () -> released.get(20, TimeUnit.SECONDS));
-            await(() -> node.liveSnapshots() == 0, "the pin ends with the leadership");
+            assertEquals(0, node.liveSnapshots(), "a round that fails leaves no pin");
         }
     }
 

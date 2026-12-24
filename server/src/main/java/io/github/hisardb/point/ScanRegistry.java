@@ -31,6 +31,8 @@ final class ScanRegistry implements AutoCloseable {
     static final int MAX_PINS = 64;
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration SWEEP = Duration.ofSeconds(1);
+    /** The canceled attempts that are remembered, the last ones. A round cancels at most one attempt in each group. */
+    static final int CANCELED = 1_024;
 
     /**
      * How long a view stays after its terminal continuation page: long enough to replay a lost terminal response after
@@ -46,6 +48,8 @@ final class ScanRegistry implements AutoCloseable {
     private final SecureRandom random = new SecureRandom();
     private final Map<ByteString, View> views = new HashMap<>();
     private final AnswerHold hold;
+    /** Attempts whose round gave up before their request for a pin arrived. */
+    private final java.util.LinkedHashSet<ByteString> canceled = new java.util.LinkedHashSet<>();
     private long releaseFailures;
     private ScheduledExecutorService sweeper;
     private boolean closed;
@@ -179,6 +183,9 @@ final class ScanRegistry implements AutoCloseable {
             throw new IllegalArgumentException("The ID of an attempt holds " + PointCommand.IDENTITY_BYTES + " bytes");
         }
         Objects.requireNonNull(round, "round");
+        if (canceled.remove(attempt)) {
+            throw new RatisPointNode.ScanRestartRequired("The round gave up this attempt before it began");
+        }
         requireRoom();
         if (views.containsKey(attempt)) {
             throw new IllegalArgumentException("The attempt has a pin already");
@@ -204,10 +211,13 @@ final class ScanRegistry implements AutoCloseable {
 
     /**
      * The round lets the group go. If its hold ran until now, the hold ends and the pin stays for the scans of the
-     * round. Otherwise the pin goes too, and this returns false.
+     * round. Otherwise the pin goes too, and this returns false. A repeated call has the same answer.
      */
     synchronized boolean releaseRound(ByteString attempt) {
         var view = views.get(attempt);
+        if (view != null && view.letGo) {
+            return true;
+        }
         if (view == null || view.round == null || !view.captured() || !hold.release(attempt, true)) {
             cancelRound(attempt);
             return false;
@@ -216,10 +226,18 @@ final class ScanRegistry implements AutoCloseable {
         return true;
     }
 
-    /** The round gives up the attempt, wherever it is. A marker that applies later pins and holds nothing. */
+    /**
+     * The round gives up the attempt, wherever it is. A marker that applies later pins and holds nothing, and neither
+     * does a request that this overtook on its way.
+     */
     synchronized void cancelRound(ByteString attempt) {
         var view = views.get(attempt);
-        if (view != null && view.round != null) {
+        if (view == null) {
+            canceled.add(attempt);
+            if (canceled.size() > CANCELED) {
+                canceled.removeFirst();
+            }
+        } else if (view.round != null) {
             releaseLocked(view);
         }
     }

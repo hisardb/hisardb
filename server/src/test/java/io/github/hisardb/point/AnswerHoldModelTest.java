@@ -46,7 +46,11 @@ class AnswerHoldModelTest {
         A_LEADER_CHANGE(new Case(2, new int[] {0}, new int[][] {{0, 1}}, new int[] {0, 1, 0},
                 new int[] {-1, 0, -1}, 0, false)),
         A_SHARED_ROUND(new Case(3, new int[] {0, 0}, new int[][] {{0, 1}, {1, 2}}, new int[] {0, 1, 2},
-                new int[] {-1, -1, -1}, -1, false));
+                new int[] {-1, -1, -1}, -1, false)),
+        TWO_ROUNDS_AND_A_LIMIT(new Case(2, new int[] {0, 1}, new int[][] {{0, 1}, {0, 1}}, new int[] {0, 1},
+                new int[] {-1, 0}, -1, true)),
+        TWO_ROUNDS_AND_A_LEADER_CHANGE(new Case(2, new int[] {0, 1}, new int[][] {{0, 1}, {0, 1}}, new int[] {0, 1},
+                new int[] {-1, 0}, 0, false));
 
         final Case value;
 
@@ -72,7 +76,7 @@ class AnswerHoldModelTest {
 
     @ParameterizedTest
     @EnumSource(Cases.class)
-    @Timeout(120)
+    @Timeout(300)
     void everyOrderOfTheStepsIsLinearizable(Cases name) {
         var search = new Search(name.value, EnumSet.noneOf(Rule.class));
         assertFalse(search.findsAFault(), search.fault);
@@ -82,7 +86,7 @@ class AnswerHoldModelTest {
 
     @ParameterizedTest
     @EnumSource(Rule.class)
-    @Timeout(120)
+    @Timeout(300)
     void everyRuleIsNeeded(Rule without) {
         var found = switch (without) {
             case ONE_HOLD_AT_A_TIME -> Cases.TWO_ROUNDS;
@@ -181,6 +185,9 @@ class AnswerHoldModelTest {
         /** 0 not sent, 1 sent, 2 applied, 3 answered. */
         final int[] writes;
         final boolean[] mayAnswer;
+        /** The index of a write, and the leader whose answer to it is on its way to the hold. */
+        final long[] index;
+        final Leader[] at;
         final Set<List<Integer>> before = new HashSet<>();
 
         World(Case small, Set<Rule> without) {
@@ -198,6 +205,8 @@ class AnswerHoldModelTest {
             scanEnded = new int[started.length];
             writes = new int[small.writes.length];
             mayAnswer = new boolean[writes.length];
+            index = new long[writes.length];
+            at = new Leader[writes.length];
         }
 
         List<Runnable> steps() {
@@ -265,7 +274,14 @@ class AnswerHoldModelTest {
                         writes[write] = 2;
                         int group = small.writes[write];
                         applied.get(group).add(write);
-                        leaders[group].hold.answer(nextIndex(group), 1, () -> {}, () -> mayAnswer[write] = true);
+                        index[write] = nextIndex(group);
+                        at[write] = leaders[group];
+                    });
+                } else if (writes[w] == 2 && at[w] != null && !mayAnswer[w]) {
+                    steps.add(() -> {
+                        var leader = at[write];
+                        at[write] = null;
+                        leader.hold.answer(index[write], 1, () -> {}, () -> mayAnswer[write] = true);
                     });
                 } else if (writes[w] == 2 && mayAnswer[w]) {
                     steps.add(() -> writes[write] = 3);
@@ -328,11 +344,13 @@ class AnswerHoldModelTest {
         private void release(int r, int g) {
             var pin = List.of(r, g);
             released.add(pin);
-            if (pins.get(pin) < 0) {
-                return;
-            }
             // The coordinator does not know of a new leader: it asks the one that pinned.
             var leader = pinTerm.get(pin) == term[g] ? leaders[g] : former[g];
+            if (pins.get(pin) < 0) {
+                leader.registry.cancelRound(attempt(r, g));
+                leader.deliverEnded();
+                return;
+            }
             boolean inTime = leader.registry.releaseRound(attempt(r, g));
             leader.deliverEnded();
             if (!inTime && !stolen.contains(pin) && !without.contains(Rule.LATE_RELEASE_FAILS)) {
@@ -420,6 +438,9 @@ class AnswerHoldModelTest {
             }
             // Maps and sets of small lists print in the order of their hashes, which is the same for equal content only
             // if they grew alike, so they are sorted.
+            for (int w = 0; w < writes.length; w++) {
+                holds.append(at[w] == null ? '-' : 'a');
+            }
             return holds + " " + applied + Arrays.toString(term) + Arrays.toString(started) + Arrays.toString(scanEnded)
                     + Arrays.toString(writes) + Arrays.toString(mayAnswer) + sorted(pins.entrySet())
                     + sorted(pinTerm.entrySet()) + sorted(released) + sorted(confirmed) + sorted(stolen) + sorted(before);
