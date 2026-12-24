@@ -40,13 +40,13 @@ final class ProcessLimits implements AutoCloseable {
 
     static final long DEFAULT_LOG_CACHE_BYTES = 256L << 20;
 
-    /** The entries that the logs of all voters may hold before those with the most of them take a checkpoint. */
+    /** The entries that the logs of all voters may hold before some of them take a checkpoint ({@link LogEntries}). */
     static final String LOG_ENTRIES_KEY = "hisardb.point.process.log-entries";
 
     static final long DEFAULT_LOG_ENTRIES = 1_000_000;
 
-    /** An open segment stays in memory as a whole, so it gets a part of the share. Below this, files change too often. */
-    static final long MIN_LOG_SEGMENT_BYTES = 1L << 20;
+    /** An open segment stays in memory as a whole, so it gets a part of the share. A new one costs several syncs. */
+    static final long MIN_LOG_SEGMENT_BYTES = 4L << 20;
 
     /** How many voters hash and publish a checkpoint at once. */
     static final String CHECKPOINTS_KEY = "hisardb.point.process.checkpoints";
@@ -141,12 +141,12 @@ final class ProcessLimits implements AutoCloseable {
         long entries = positive(properties, LOG_ENTRIES_KEY, DEFAULT_LOG_ENTRIES);
         RocksDB.loadLibrary();
         return new ProcessLimits(voters, new StoreMemory(new LRUCache(cache, -1, false, 0.5), memtables / voters),
-                checkpoints, new LogEntries(entries));
+                checkpoints, new LogEntries(entries, System::nanoTime));
     }
 
     /**
      * Sets each voter's share of the Raft log cache, which Ratis reads from the server's properties. Ratis cannot evict
-     * the open segment, so a segment takes at most a quarter of the share.
+     * the open segment, so a segment takes a quarter of the share, from {@link #MIN_LOG_SEGMENT_BYTES} to the default of Ratis.
      */
     static void divideLogCache(int voters, RaftProperties properties) {
         long share = positive(properties, LOG_CACHE_KEY, DEFAULT_LOG_CACHE_BYTES) / voters;

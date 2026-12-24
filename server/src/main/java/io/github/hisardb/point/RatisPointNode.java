@@ -1004,6 +1004,15 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return server.snapshotManagementAsync(request);
     }
 
+    private void report() {
+        try {
+            reportLoop();
+        } finally {
+            // Only this thread notes them, so nothing notes them again.
+            stateMachine.releaseLogEntries();
+        }
+    }
+
     /**
      * ADR 0009 decision A4: while a finished publication has not reached Ratis, asks again with growing spacing. Ratis
      * skips a request while the applied index minus the reported base is below its gap, so the request is repeated
@@ -1013,8 +1022,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         long spacing = REPORT_SPACING_MIN_NANOS;
         while (reporting) {
             checkDebtMark();
-            if (stateMachine.logEntriesNeedCheckpoint()) {
-                requestCheckpointQuietly();
+            if (stateMachine.requestCheckpointForLogEntries()) {
+                sendSnapshotRequest();
             }
             // The request waits while a try of an install keeps captures off, and lapses at Normal.
             if (recaptureRequested.get() && !stateMachine.installTryRunning()) {
@@ -1048,8 +1057,6 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.SECONDS.toNanos(1));
             }
         }
-        // Only this thread notes them, so nothing notes them again.
-        stateMachine.releaseLogEntries();
     }
 
     /**
@@ -1238,7 +1245,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     private static final long REPORT_SPACING_MAX_NANOS = TimeUnit.SECONDS.toNanos(2);
     private volatile boolean reporting = true;
     private final Thread reporter = Thread.ofPlatform().daemon().name("hisardb-checkpoint-report")
-            .unstarted(this::reportLoop);
+            .unstarted(this::report);
 
     Optional<PointCommand> commandAt(long index) throws IOException {
         var entry = server.getDivision(groupId).getRaftLog().get(index);
