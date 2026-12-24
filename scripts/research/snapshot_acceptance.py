@@ -86,14 +86,14 @@ for key in sorted(cells):
                   f"{r['open']['p99']:.0f} ms")
             attempts = max(node[6] for node in r["coordinators"])
             judge("Two coordinators: at most 5 attempts", where, machine, attempts <= 5, str(attempts))
-        if scans == "all" and load != "faults":
-            one = valid((round_trip, nodes, load + "/one")).get(machine)
+        if scans.startswith("all") and load != "faults":
+            one = valid((round_trip, nodes, load + "/one" + scans[3:])).get(machine)
             if one:
                 for p in ("p50", "p99"):
                     ratio = r["open"][p] / one["open"][p]
                     judge(f"Scans from all nodes: {p} at most 1.5 times that from one", where, machine, ratio <= 1.5,
                           f"{ratio:.2f}")
-        if scans in ("one", "all") and load in ("100", "half", "free"):
+        if scans[:3] in ("one", "all") and load in ("100", "half", "free"):
             none = valid((round_trip, nodes, load + "/none")).get(machine)
             if none:
                 for kind in ("put", "get"):

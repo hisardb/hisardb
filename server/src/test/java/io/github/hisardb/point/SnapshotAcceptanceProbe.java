@@ -237,6 +237,7 @@ public final class SnapshotAcceptanceProbe {
             command.addAll(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "--enable-native-access=ALL-UNNAMED"));
             command.addAll(List.of(System.getProperty("hisardb.acceptance.node-options", "-Xmx1g").split(" ")));
+            command.add("-Xlog:gc*:file=" + work.resolve("gc-" + number + ".log") + "::filecount=0");
             command.addAll(List.of("-cp", System.getProperty("java.class.path"), SnapshotAcceptanceNode.class.getName(),
                     work.resolve("node-" + number).resolve("data").toString(), mapFile.toString(),
                     HexFormat.of().formatHex(map.digest().toByteArray()), name(number), "18000"));
@@ -406,7 +407,15 @@ public final class SnapshotAcceptanceProbe {
         }
         until(60, "every key is written", () -> clients.puts.count() == GROUPS * KEYS);
         // The JVMs compile and the caches fill.
-        measure(new Setting("warm", -1, all(), 90), false);
+        double rate = 0;
+        for (int i = 0; i < 12; i++) {
+            double next = measure(new Setting("warm", -1, all(), 20), false).puts.count() / 20.0;
+            System.out.printf("WARM %.0f puts/s%n", next);
+            if (i >= 3 && next < 1.05 * rate) {
+                break;
+            }
+            rate = Math.max(rate, next);
+        }
     }
 
     private static int[] all() {
@@ -434,6 +443,9 @@ public final class SnapshotAcceptanceProbe {
         final AtomicInteger inFlight = new AtomicInteger();
         /** Of a snapshot of several groups: when it was asked for, when it was there or failed, and at which node. */
         final ConcurrentLinkedQueue<long[]> opened = new ConcurrentLinkedQueue<>();
+        /** The longest puts: when they were due in the cell, their time, both in milliseconds, and their group. */
+        final ConcurrentLinkedQueue<long[]> slowest = new ConcurrentLinkedQueue<>();
+        final long began = System.nanoTime();
         /** Only writes of this group are measured in {@link #slowPuts}. */
         volatile int slowGroup = -1;
         final Times slowPuts = new Times();
@@ -468,7 +480,7 @@ public final class SnapshotAcceptanceProbe {
                 } catch (StatusRuntimeException answer) {
                     failed(failures, answer);
                     lead(group, node, answer);
-                    pause(5);
+                    pause(10 + ThreadLocalRandom.current().nextInt(20));
                 }
             }
             if (!ended) {
@@ -482,7 +494,11 @@ public final class SnapshotAcceptanceProbe {
                     .setMutationId(PointFaultCluster.uuidV7(System.currentTimeMillis(), mutations.incrementAndGet()))
                     .setValue(ByteString.copyFrom(value)).build();
             if (atLeader(group, stub -> stub.put(request))) {
-                (group == slowGroup ? slowPuts : puts).add(System.nanoTime() - due);
+                long took = System.nanoTime() - due;
+                (group == slowGroup ? slowPuts : puts).add(took);
+                if (took > 250_000_000) {
+                    slowest.add(new long[] {(due - began) / 1_000_000, took / 1_000_000, group});
+                }
             }
         }
 
@@ -823,7 +839,14 @@ public final class SnapshotAcceptanceProbe {
             result.put("cpu", cpu(cpuBefore, cpuAfter));
             result.put("holds", holds.grown(1));
             result.put("holds_ran_out", holds.grown(2));
+            result.put("hold_ms", holds.grown(4) / 1e6 / Math.max(1, holds.grown(1)));
             result.put("hold_share", holds.share());
+            // How many writes took more than 250 ms, by the second of the cell and the group.
+            var slowest = new TreeMap<String, LongAdder>();
+            clients.slowest.forEach(put -> slowest.computeIfAbsent("%03d/%c".formatted(put[0] / 1_000,
+                    (char) ('a' + put[2])), any -> new LongAdder()).increment());
+            result.put("slow_puts", slowest.entrySet().stream().limit(40).<Object>map(entry -> entry.getKey() + ":"
+                    + entry.getValue()).toList());
             long[] after = waits();
             result.put("waits_10ms", IntStream.range(0, after.length).<Object>mapToObj(i -> after[i] - before[i]).toList());
             result.put("coordinators_before", coordinatorsBefore);
@@ -865,27 +888,35 @@ public final class SnapshotAcceptanceProbe {
 
     // Series
 
-    private void load() throws Exception {
-        measure(new Setting("free/none", -1, new int[0], seconds), true);
+    /** Half of what the cluster writes for each group and second, with writers that do not pause. */
+    private double half() throws Exception {
         var free = measure(new Setting("free/none", -1, new int[0], seconds), true);
-        double half = (double) free.puts.count() / seconds / GROUPS / 2;
+        return (double) free.puts.count() / seconds / GROUPS / 2;
+    }
+
+    private void load() throws Exception {
+        double half = half();
         int[] one = {1};
         for (var load : List.of(Map.entry("idle", 0.0), Map.entry("100", (double) PUT_RATE), Map.entry("half", half),
                 Map.entry("free", -1.0))) {
             if (load.getValue() > 0) {
                 measure(new Setting(load.getKey() + "/none", load.getValue(), new int[0], seconds), true);
             }
-            measure(new Setting(load.getKey() + "/one", load.getValue(), one, seconds), true);
-            measure(new Setting(load.getKey() + "/all", load.getValue(), all(), seconds), true);
+            // The scans alone keep about half of the four processors busy at the higher rate.
+            for (int scans : new int[] {SCAN_RATE / 3, SCAN_RATE}) {
+                measure(new Setting(load.getKey() + "/one" + scans, load.getValue(), one, seconds, scans), true);
+                measure(new Setting(load.getKey() + "/all" + scans, load.getValue(), all(), seconds, scans), true);
+            }
         }
     }
 
     /** Two coordinators that do not hear each other as such, but reach all groups. */
     private void two() throws Exception {
-        measure(new Setting("two/none", PUT_RATE, new int[0], seconds), true);
+        double puts = Math.min(PUT_RATE, half());
+        measure(new Setting("two/none", puts, new int[0], seconds), true);
         nodes[1].ask("deaf " + name(0));
         int[] both = {0, 1};
-        measure(new Setting("two/both", PUT_RATE, both, seconds, 40), true);
+        measure(new Setting("two/both", puts, both, seconds, 40), true);
         // Scans that wait at the first coordinator go on at the second one, while the first goes on with them too.
         var toggling = new java.util.concurrent.atomic.AtomicBoolean(true);
         var toggle = Thread.ofPlatform().daemon().start(() -> {
@@ -898,7 +929,7 @@ public final class SnapshotAcceptanceProbe {
                 pause(300);
             }
         });
-        measure(new Setting("two/moved", PUT_RATE, new int[] {0, 1, 2}, seconds, 40), true);
+        measure(new Setting("two/moved", puts, new int[] {0, 1, 2}, seconds, 40), true);
         toggling.set(false);
         toggle.join();
         nodes[2].ask("deaf");
@@ -906,13 +937,13 @@ public final class SnapshotAcceptanceProbe {
         for (var node : nodes) {
             node.ask("slow 65 " + id(5));
         }
-        measure(new Setting("two/slow", PUT_RATE, both, seconds, 40), true);
+        measure(new Setting("two/slow", puts, both, seconds, 40), true);
         for (var node : nodes) {
             node.ask("slow 0 " + id(5));
         }
         // The second coordinator dies again and again, with places in the groups.
         var clients = new Clients();
-        clients.start(new Setting("two/killed", PUT_RATE, new int[] {0, 2}, seconds, 40));
+        clients.start(new Setting("two/killed", puts, new int[] {0, 2}, seconds, 40));
         var second = new Clients();
         for (int i = 0; i < 4; i++) {
             nodes[1].ask("deaf " + name(0));
@@ -928,6 +959,8 @@ public final class SnapshotAcceptanceProbe {
         clients.stop();
         var result = labels();
         result.put("cell", "two/killed");
+        result.put("put", clients.puts.summary());
+        result.put("get", clients.gets.summary());
         result.put("valid", true);
         result.put("run", 1);
         result.put("open", clients.wide.summary());
@@ -961,8 +994,11 @@ public final class SnapshotAcceptanceProbe {
         root(node, "iptables " + change + " OUTPUT -o eth0" + (other < 0 ? "" : " -d" + address) + " -j DROP");
     }
 
+    private double faultPuts;
+
     private void faults() throws Exception {
-        measure(new Setting("faults/none", PUT_RATE, all(), seconds), true);
+        faultPuts = Math.min(PUT_RATE, half());
+        measure(new Setting("faults/all", faultPuts, all(), seconds), true);
         for (int round = 1; round <= 3; round++) {
             fault(round, "leader killed", 2, 2, () -> nodes[2].kill(), () -> start(2), 4_000, -1);
             fault(round, "coordinator killed", 0, 0, () -> nodes[0].kill(), () -> start(0), 4_000, -1);
@@ -991,7 +1027,7 @@ public final class SnapshotAcceptanceProbe {
         awaitPreferred();
         var clients = new Clients();
         clients.slowGroup = slowGroup;
-        clients.start(new Setting(name, PUT_RATE, IntStream.range(0, NODES).filter(node -> node != lost).toArray(), 0));
+        clients.start(new Setting(name, faultPuts, IntStream.range(0, NODES).filter(node -> node != lost).toArray(), 0));
         Thread.sleep(4_000);
         stalls.clear();
         var holds = new Holds();

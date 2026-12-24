@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # The acceptance measurement of ADR 0013 (M2-02e) on one Linux machine: a process, a network and a disk for each node,
 # and a process and a network for the clients. Needs passwordless sudo.
-#   snapshot_acceptance.sh CLASSPATH MODE SECONDS NODES ROUND_TRIP_US MACHINE
+#   snapshot_acceptance.sh CLASSPATH MODE SECONDS NODES ROUND_TRIP_US MACHINE [NODE_OPTIONS]
 # MODE is load, faults or two (see SnapshotAcceptanceProbe). MACHINE is a label. Compare the CELL and FAULT lines with the
 # limits of the ADR with snapshot_acceptance.py.
 set -euo pipefail
 
-classpath=$1 mode=$2 seconds=$3 nodes=$4 round_trip=$5 machine=$6
+classpath=$1 mode=$2 seconds=$3 nodes=$4 round_trip=$5 machine=$6 options=${7:-}
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/acceptance-XXXX")
 java=$(command -v java)
@@ -43,10 +43,15 @@ sudo ip netns exec "hisar$nodes" sudo -u "$USER" "$java" -Xmx1500m \
   "-Dhisardb.acceptance.prefix=sudo -n ip netns exec hisar%d sudo -n -u $USER" \
   "-Dhisardb.acceptance.root-prefix=sudo -n ip netns exec hisar%d" \
   "-Dhisardb.acceptance.labels=round_trip_us=$round_trip,machine=$machine" \
-  "-Dhisardb.acceptance.node-options=-Xmx$heap" \
+  "-Dhisardb.acceptance.node-options=-Xmx$heap${options:+ $options}" \
   -cp "$classpath" io.github.hisardb.point.SnapshotAcceptanceProbe "$work" "$mode" "$seconds" || status=$?
 free -m
 df -m "$work"/node-*
+for log in "$work"/gc-*.log; do
+  echo "RESULT ${log##*/}: $(grep -c 'Pause.*ms$' "$log" || true) pauses, the longest:"
+  grep -E 'Pause.*ms$' "$log" | awk '{ time = $NF; sub("ms", "", time); print time, $0 }' | sort -rn | head -n 4 \
+    | cut -d' ' -f2-
+done
 if ((status != 0)); then
   for console in "$work"/console-*.log; do
     echo "== $console"

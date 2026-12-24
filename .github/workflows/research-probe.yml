@@ -72,6 +72,10 @@ on:
         description: 'SnapshotAcceptance: a JSON list of "MODE NODES ROUND_TRIP_US", each with samples as the number of machines'
         default: '["load 3 2000"]'
         type: string
+      node_options:
+        description: 'SnapshotAcceptance: more options for the JVM of each node'
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -410,10 +414,12 @@ jobs:
           SERIES: ${{ matrix.series }}
           SECONDS_EACH: ${{ inputs.seconds }}
           MACHINE: ${{ matrix.machine }}
+          NODE_OPTIONS: ${{ inputs.node_options }}
         run: |
-          [[ "$SERIES" =~ ^(load|faults|two)\ [36]\ [0-9]+$ && "$SECONDS_EACH" =~ ^[0-9]+$ ]] \
+          [[ "$SERIES" =~ ^(load|faults|two)\ [36]\ [0-9]+$ && "$SECONDS_EACH" =~ ^[0-9]+$ \
+            && "$NODE_OPTIONS" =~ ^[-+:=A-Za-z0-9\ ]*$ ]] \
             || { echo "Invalid inputs"; exit 1; }
           read -r mode nodes round_trip <<< "$SERIES"
           scripts/research/snapshot_acceptance.sh \
             "$PWD/server/target/test-classes:$PWD/server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
-            "$mode" "$SECONDS_EACH" "$nodes" "$round_trip" "$MACHINE"
+            "$mode" "$SECONDS_EACH" "$nodes" "$round_trip" "$MACHINE" "$NODE_OPTIONS"
