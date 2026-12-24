@@ -897,8 +897,8 @@ public final class SnapshotAcceptanceProbe {
     private void load() throws Exception {
         double half = half();
         int[] one = {1};
-        for (var load : List.of(Map.entry("idle", 0.0), Map.entry("100", (double) PUT_RATE), Map.entry("half", half),
-                Map.entry("free", -1.0))) {
+        for (var load : List.of(Map.entry("idle", 0.0), Map.entry("25", PUT_RATE / 4.0),
+                Map.entry("100", (double) PUT_RATE), Map.entry("half", half), Map.entry("free", -1.0))) {
             if (load.getValue() > 0) {
                 measure(new Setting(load.getKey() + "/none", load.getValue(), new int[0], seconds), true);
             }

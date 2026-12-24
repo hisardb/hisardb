@@ -72,12 +72,12 @@ for key in sorted(cells):
         share = (opened - r.get("open_late", 0)) / max(1, opened + failed)
         # The limits are for loads up to half of what this machine could write.
         free = valid((round_trip, nodes, "free/none")).get(machine)
-        light = load in ("idle", "half") or load in ("100", "faults") and (
+        light = load in ("idle", "25", "half") or load in ("100", "faults") and (
             free is None or r["puts_per_s"] <= 0.55 * free["puts_per_s"])
         if scans != "none" and light:
             judge("99.9% of the scans complete within 5 s", where, machine, share >= 0.999, f"{100 * share:.2f}%")
             judge("p99 of the time to a snapshot at most 500 ms", where, machine, r["open"]["p99"] <= 500,
-                  f"{r['open']['p99']:.0f} ms")
+                  f"{r['open']['p99']:.0f} ms, processors {r.get('cpu', [0])[0]:.0f}% busy")
         if load == "two" and scans != "none":
             slow = scans == "slow"
             judge("Two coordinators: enough scans complete", where, machine, share >= (0.99 if slow else 0.999),
@@ -93,7 +93,7 @@ for key in sorted(cells):
                     ratio = r["open"][p] / one["open"][p]
                     judge(f"Scans from all nodes: {p} at most 1.5 times that from one", where, machine, ratio <= 1.5,
                           f"{ratio:.2f}")
-        if scans[:3] in ("one", "all") and load in ("100", "half", "free"):
+        if scans[:3] in ("one", "all") and load in ("25", "100", "half", "free"):
             none = valid((round_trip, nodes, load + "/none")).get(machine)
             if none:
                 for kind in ("put", "get"):

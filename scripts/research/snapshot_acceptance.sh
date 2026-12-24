@@ -35,15 +35,16 @@ for ((node = 0; node <= nodes; node++)); do
 done
 sudo ip netns exec "hisar$nodes" ping -q -c 50 -i 0.01 10.77.0.1 | sed -n 's/^rtt/RESULT ping/p'
 
-# Six nodes have half as many voters each.
-heap=$([[ $nodes == 6 ]] && echo 700m || echo 1200m)
+# The closed segments that Ratis keeps in memory may take 512 MiB by default. That is too much for the memory of this
+# machine: with a heap of 1200 MiB the nodes stood still for seconds while the garbage collector looked for room.
+heap=$([[ $nodes == 6 ]] && echo 1100m || echo 2g)
 status=0
 sudo ip netns exec "hisar$nodes" sudo -u "$USER" "$java" -Xmx1500m \
   "-Dhisardb.acceptance.nodes=$nodes" \
   "-Dhisardb.acceptance.prefix=sudo -n ip netns exec hisar%d sudo -n -u $USER" \
   "-Dhisardb.acceptance.root-prefix=sudo -n ip netns exec hisar%d" \
   "-Dhisardb.acceptance.labels=round_trip_us=$round_trip,machine=$machine" \
-  "-Dhisardb.acceptance.node-options=-Xmx$heap${options:+ $options}" \
+  "-Dhisardb.acceptance.node-options=-Xms$heap -Xmx$heap -Dhisardb.point.process.log-cache-bytes=134217728${options:+ $options}" \
   -cp "$classpath" io.github.hisardb.point.SnapshotAcceptanceProbe "$work" "$mode" "$seconds" || status=$?
 free -m
 df -m "$work"/node-*
