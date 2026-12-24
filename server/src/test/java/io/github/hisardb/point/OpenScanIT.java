@@ -145,6 +145,48 @@ class OpenScanIT {
         }
     }
 
+    /** One group cannot take part when the client leaves. A search that went on would find a snapshot soon after. */
+    @Test
+    void aClientThatLeavesEndsTheSearch() throws Exception {
+        try (var cluster = cluster(); var clients = new Clients(cluster)) {
+            close(clients, clients.stub(0).openScan(request(null, null, 1)));
+            for (int host = 0; host < 3; host++) {
+                cluster.isolate(host, 2);
+            }
+            var calls = new ArrayList<com.google.common.util.concurrent.ListenableFuture<OpenScanResponse>>();
+            for (int host = 0; host < 3; host++) {
+                calls.add(PointServiceGrpc.newFutureStub(clients.channels.get(host)).openScan(request(null, null, 1)));
+            }
+            cluster.await(() -> !idle(cluster), "a coordinator works on them");
+            long before = taken(cluster);
+            calls.forEach(call -> assertTrue(call.cancel(true)));
+            for (int host = 0; host < 3; host++) {
+                cluster.heal(host, 2);
+            }
+            Thread.sleep(SnapshotRouter.LONGEST);
+            assertEquals(before, taken(cluster), "a search went on");
+            clean(cluster);
+            close(clients, clients.stub(0).openScan(request(null, null, 1)));
+        }
+    }
+
+    private static long taken(HostCluster cluster) throws Exception {
+        long taken = 0;
+        for (var host : cluster.hosts) {
+            taken += host.snapshots().ask(SnapshotCoordinator::counters).taken();
+        }
+        return taken;
+    }
+
+    private static boolean idle(HostCluster cluster) throws Exception {
+        for (var host : cluster.hosts) {
+            if (!host.snapshots().ask(SnapshotCoordinator::idle)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     @Test
     void aClientThatLeavesWhileItsAnswerGoesOutKeepsNothing() throws Exception {
         var sending = new CompletableFuture<Void>();

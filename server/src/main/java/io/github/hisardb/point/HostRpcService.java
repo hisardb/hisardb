@@ -263,19 +263,21 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
             }
         };
         // Also while the answer is on its way out. If it had left before the client did, only the lease ends its views.
-        ((ServerCallStreamObserver<OpenScanResponse>) response).setOnCancelHandler(() -> {
+        var call = (ServerCallStreamObserver<OpenScanResponse>) response;
+        call.setOnCancelHandler(() -> {
             search.cancel(false);
             takeBack.run();
         });
         search.whenComplete((parts, failure) -> context.run(() -> {
             if (failure != null) {
-                if (!context.isCancelled()) {
+                if (!call.isCancelled()) {
                     response.onError(unavailable(failure));
                 }
                 return;
             }
             given.set(parts);
-            if (context.isCancelled()) {
+            // Not the context: gRPC cancels it after it has called the handler.
+            if (call.isCancelled()) {
                 // The client does not know them.
                 takeBack.run();
                 return;

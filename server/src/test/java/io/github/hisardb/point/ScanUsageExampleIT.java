@@ -10,7 +10,6 @@ import io.github.hisardb.v1.OpenScanRequest;
 import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutResponse;
 import io.github.hisardb.v1.RenewScanRequest;
-import io.github.hisardb.v1.RenewedScan;
 import io.github.hisardb.v1.ScanPart;
 import io.github.hisardb.v1.ScanRequest;
 import io.github.hisardb.v1.ScanResponse;
@@ -36,6 +35,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -45,6 +45,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -258,9 +259,10 @@ class ScanUsageExampleIT {
                 return rows;
             } finally {
                 renewal.cancel(false);
-                // One second for all of them. A view that this does not reach ends without renewals.
+                // One second for all of them. A view that this does not reach ends without renewals. The part that was
+                // read last comes last, because its node may be the one that does not answer.
                 var until = Deadline.after(1, TimeUnit.SECONDS);
-                for (ScanPart part : unread) {
+                for (ScanPart part : List.copyOf(unread).reversed()) {
                     try {
                         nodes.get(part.getNode()).withDeadline(until).closeScan(CloseScanRequest.newBuilder()
                                 .setContinuation(part.getToken()).build());
@@ -272,18 +274,19 @@ class ScanUsageExampleIT {
         }
     }
 
-    private static void renew(Map<String, PointServiceGrpc.PointServiceBlockingStub> nodes, Iterable<ScanPart> parts,
+    private static void renew(Map<String, PointServiceGrpc.PointServiceBlockingStub> nodes, Queue<ScanPart> unread,
             AtomicReference<String> lost) {
-        var requests = new HashMap<String, RenewScanRequest.Builder>();
-        for (ScanPart part : parts) {
-            requests.computeIfAbsent(part.getNode(), node -> RenewScanRequest.newBuilder())
-                    .addContinuations(part.getToken());
-        }
-        requests.forEach((node, request) -> {
+        unread.stream().collect(Collectors.groupingBy(ScanPart::getNode)).forEach((node, parts) -> {
+            var request = RenewScanRequest.newBuilder();
+            parts.forEach(part -> request.addContinuations(part.getToken()));
             try {
                 var answer = nodes.get(node).withDeadlineAfter(2, TimeUnit.SECONDS).renewScan(request.build());
-                answer.getScansList().stream().filter(RenewedScan::hasEnded).findFirst()
-                        .ifPresent(ended -> lost.set(ended.getEnded().getReason()));
+                for (int i = 0; i < parts.size(); i++) {
+                    // The reader may have finished a part meanwhile. Its view may end.
+                    if (answer.getScans(i).hasEnded() && unread.contains(parts.get(i))) {
+                        lost.set(answer.getScans(i).getEnded().getReason());
+                    }
+                }
             } catch (RuntimeException ignored) {
                 // The next renewal tries again. An exception that leaves this method would stop them all.
             }

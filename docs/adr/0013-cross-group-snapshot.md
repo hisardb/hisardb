@@ -168,6 +168,7 @@ Accepted by the maintainer on December 24, 2026, after a [measurement](../resear
    - It waits only for views that were pinned before this moment. A later view does not count, whatever its client does, and ends with the return.
    - It waits no longer than the maximum age of a view from this moment, 10 minutes. Nothing moves this end: no new scan, no renewal, no preferred voter that does not qualify for a while, and no hold at the debt bound in between.
    - There is one such wait in a term. If the return fails and is tried again, it does not wait for scans again.
+   - An election that the same node wins ends the views but does not move the end of the wait. Only a node that led nothing for as long as a return needs before its first try (one minute) starts anew. A group whose leadership goes from one other node to the next again and again has no bound from this rule.
    - A handover at the debt bound never waits.
 
 A page has at most 1,024 rows until M2-02 is complete; a higher limit is a task of its own ([M2-07](../BACKLOG.md)).
