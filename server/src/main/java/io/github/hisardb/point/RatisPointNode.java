@@ -1397,7 +1397,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     @Override
     public java.util.List<ByteString> openViews(ByteString attempt, java.util.List<ScanRegistry.Part> parts)
             throws IOException {
-        return scans.split(attempt, parts).stream().map(pages::begin).toList();
+        return scans.split(attempt, parts).stream().map(view -> view == null ? ByteString.EMPTY : pages.begin(view)).toList();
     }
 
     @Override

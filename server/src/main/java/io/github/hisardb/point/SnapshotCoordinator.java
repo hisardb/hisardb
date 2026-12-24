@@ -73,6 +73,9 @@ final class SnapshotCoordinator {
         void unreachable(UUID group);
     }
 
+    private static final Comparator<Scan> OLDEST_FIRST =
+            Comparator.comparingLong((Scan scan) -> scan.number).thenComparing(scan -> scan.numberedBy);
+
     /** What happened so far. */
     record Counters(long rounds, long attempts, long taken, long gaveUp, long sentOn, long unreachable) {}
 
@@ -182,6 +185,8 @@ final class SnapshotCoordinator {
     private final Supplier<ByteString> attemptIds;
     private final Map<UUID, Health> health = new HashMap<>();
     private final Map<UUID, Round> busy = new HashMap<>();
+    /** What a round that is just over keeps in its groups, until the next round takes it over or it is given back. */
+    private final Map<UUID, RoundOrder> places = new HashMap<>();
     /** In the order of their arrival. */
     private final Set<Scan> waiting = new LinkedHashSet<>();
     private int scans;
@@ -437,12 +442,12 @@ final class SnapshotCoordinator {
     }
 
     private void begin(List<Scan> together, Set<UUID> needed) {
-        var first = together.stream().min(Comparator.comparingLong((Scan scan) -> scan.number)
-                .thenComparing(scan -> scan.numberedBy)).orElseThrow();
+        var first = together.stream().min(OLDEST_FIRST).orElseThrow();
         var round = new Round(together, List.copyOf(inOrder(needed)), new RoundOrder(first.number, first.numberedBy, node, start));
         rounds++;
         together.forEach(waiting::remove);
         round.groups.forEach(group -> busy.put(group, round));
+        round.groups.forEach(group -> giveBackPlace(group, round.order));
         if (together.stream().anyMatch(scan -> scan.attempts > 0)) {
             ask(round);
         } else {
@@ -483,7 +488,7 @@ final class SnapshotCoordinator {
         }
         round.standings.put(group, standing.getWait().getNanos());
         if (standing.getWait().getFull()) {
-            isFull(round, group, standing.getWait().getNanos());
+            isFull(group, round.scans, standing.getWait().getNanos());
         } else {
             health.get(group).full = false;
         }
@@ -504,11 +509,11 @@ final class SnapshotCoordinator {
     }
 
     /** Keeps a group without room out of the rounds for a while. Scans that do not read it go on without it. */
-    private void isFull(Round round, UUID group, long nanos) {
+    private void isFull(UUID group, List<Scan> without, long nanos) {
         var state = health.get(group);
         state.full = true;
         state.fullUntil = loop.nanoTime() + nanos;
-        round.scans.stream().filter(scan -> scan.groups.contains(group)).forEach(scan -> scan.failedLast = group);
+        without.stream().filter(scan -> scan.groups.contains(group)).forEach(scan -> scan.failedLast = group);
         loop.after(Duration.ofNanos(nanos), this::planSoon);
     }
 
@@ -597,7 +602,8 @@ final class SnapshotCoordinator {
                 lane.released = readers.stream().anyMatch(round.pinned::get);
                 if (lane.released) {
                     var release = SnapshotRoundRequest.Release.newBuilder().setAttempt(lane.attempt);
-                    readers.stream().filter(round.pinned::get).forEach(scan -> {
+                    // The oldest first, because the group may not have room for all.
+                    readers.stream().filter(round.pinned::get).sorted(OLDEST_FIRST).forEach(scan -> {
                         var view = attemptIds.get();
                         lane.views.put(scan, view);
                         release.addViews(RoundMessages.encode(view, scan.parts.get(lane.group)));
@@ -647,7 +653,8 @@ final class SnapshotCoordinator {
         }
         for (var scan : round.scans) {
             if (!scan.over && Boolean.TRUE.equals(round.pinned.get(scan)) && scan.groups.stream()
-                    .allMatch(group -> Boolean.TRUE.equals(round.lanes.get(group).confirmed))) {
+                    .allMatch(group -> Boolean.TRUE.equals(round.lanes.get(group).confirmed)
+                            && round.lanes.get(group).tokens.containsKey(scan))) {
                 taken++;
                 scan.given = new LinkedHashMap<>();
                 scan.groups.forEach(group -> scan.given.put(group, round.lanes.get(group).views.get(scan)));
@@ -657,7 +664,7 @@ final class SnapshotCoordinator {
         }
         if (round.lanes.values().stream().allMatch(any -> any.confirmed != null)) {
             for (var any : round.lanes.values()) {
-                var unused = any.views.keySet().stream().filter(scan -> !round.served.contains(scan))
+                var unused = any.tokens.keySet().stream().filter(scan -> !round.served.contains(scan))
                         .map(any.views::get).toList();
                 if (any.confirmed && !unused.isEmpty()) {
                     groups.send(any.group, end(unused));
@@ -695,13 +702,21 @@ final class SnapshotCoordinator {
                 waiting.add(scan);
             }
         }
+        round.groups.forEach(group -> places.put(group, round.order));
         plan();
-        for (var group : round.groups) {
-            var next = busy.get(group);
-            if (next == null || !next.order.equals(round.order)) {
-                groups.send(group, SnapshotRoundRequest.newBuilder().setGiveBack(SnapshotRoundRequest.GiveBack.newBuilder()
-                        .setOrder(RoundMessages.encode(round.order))));
-            }
+        round.groups.forEach(group -> giveBackPlace(group, null));
+    }
+
+    /**
+     * Gives back what a round that is over may keep in a group, unless {@code next} has the same order and goes on with
+     * it. A round with another order does this before its first message. Otherwise the group would tell it to wait for
+     * the old place, and when that wait outlives its oldest scan, the round after it meets the same.
+     */
+    private void giveBackPlace(UUID group, RoundOrder next) {
+        var order = places.remove(group);
+        if (order != null && !order.equals(next)) {
+            groups.send(group, SnapshotRoundRequest.newBuilder().setGiveBack(SnapshotRoundRequest.GiveBack.newBuilder()
+                    .setOrder(RoundMessages.encode(order))));
         }
     }
 
@@ -808,7 +823,7 @@ final class SnapshotCoordinator {
                 hear(answer.getRefused().getWait().getHighestNumber());
                 if (lane != null && lane.pinned == null) {
                     if (answer.getRefused().getWait().getFull()) {
-                        isFull(busy.get(group), group, answer.getRefused().getWait().getNanos());
+                        isFull(group, busy.get(group).scans, answer.getRefused().getWait().getNanos());
                     }
                     meets(busy.get(group), group, answer.getRefused().getWait());
                     failed(busy.get(group), lane);
@@ -832,7 +847,13 @@ final class SnapshotCoordinator {
                     boolean complete = ended.getTokensCount() == lane.views.size();
                     int next = 0;
                     for (var scan : complete ? lane.views.keySet() : Set.<Scan>of()) {
-                        lane.tokens.put(scan, ended.getTokens(next++));
+                        var token = ended.getTokens(next++);
+                        if (!token.isEmpty()) {
+                            lane.tokens.put(scan, token);
+                        } else {
+                            // The group confirmed, but it has no room for the view of this scan.
+                            isFull(group, List.of(scan), AnswerHold.LIMIT.toNanos());
+                        }
                     }
                     confirmed(busy.get(group), lane, lane.released && ended.getConfirmed() && complete);
                 }

@@ -13,7 +13,10 @@ interface RoundGroup {
 
     long cancelRound(ByteString attempt);
 
-    /** Gives each scan of a confirmed round its own view. Returns their first tokens in the same order. */
+    /**
+     * Gives each scan of a confirmed round its own view. Returns their first tokens in the same order. The token is empty
+     * for a scan that has no view, because the group has no room for more.
+     */
     List<ByteString> openViews(ByteString attempt, List<ScanRegistry.Part> parts) throws IOException;
 
     void endViews(List<ByteString> ids);
