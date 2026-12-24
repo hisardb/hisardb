@@ -179,6 +179,22 @@ The patch changes the already patched `RaftServerImpl`: a successful answer to a
 
 Evidence: a probe with 12 groups, 1 MiB values and slow modeled disks stopped with a group in this state for two minutes: the follower held entry 79 on disk and answered every heartbeat, and the leader's match index for it was unknown ([run 51399616659](https://github.com/hisardb/hisardb/actions/runs/51399616659)). What cost that leader the answer was not recorded. `PointLostAppendReplyIT` breaks the connection between the write and the answer, for a leader in office and for the first entry of a new one. Without the patch the entry did not commit within 20 s; with it, it commits. The measurement, repeated with the patch, finished in all six profiles ([run 51403777649](https://github.com/hisardb/hisardb/actions/runs/51403777649)). The independent review found no unsafe case. It names one side effect, by source: a late answer to a heartbeat can now raise the next index while the leader builds a request, which upstream guards against only from 3.4.0 on ([RATIS-2821](https://issues.apache.org/jira/browse/RATIS-2821)). Answers to entries could always do that. The sender then starts again and the follower may answer an install it does not need; no entry is lost. Upstream report: [drafted](../research/2026-12-23-ratis-lost-append-reply-jira-draft.md), not filed; master has the same code (source).
 
+### Amendment: shared log syncs and the mark of what was synced (M1-51, M1-53; proposed)
+
+**Status: proposed, not implemented.** It needs the maintainer's approval.
+
+A voter syncs its log after every entry, and a follower writes the next request only after the sync of the previous one. A group on a slow disk therefore completes almost no write in time. If several entries share a sync, a power loss leaves more entries half written, and a voter with a damaged entry refuses to start. The maintainer's condition: it may start only if it can prove that it never acknowledged the damaged entry.
+
+1. **Mark.** After each sync of the log, and before `flushIndex` moves, the log worker writes the index and term of the last synced entry to a file of its own, twice, and syncs it. A damaged entry behind the mark was never acknowledged: the restart cuts the log there and starts. Everything else refuses, now also a log that ends before the mark, which today's check cannot see. The [research note](../research/2026-12-24-torn-log-batch.md) has the order for truncations, installs and starts, the full rule, and what the proof rests on.
+2. **Shared syncs.** Up to 128 entries or 4 MiB share a sync. Unsafe and asynchronous flushes stay forbidden.
+3. **Followers share too.** The next request may enter the log queue before the previous one is synced. Its reply still waits for its own sync. At most half of the log queue may wait this way.
+4. **The bound of a pending truncation moves into the log** (M1-53). `getFlushIndex()` never reports an entry at or above it, for a follower's replies and for a leader's own share, which has no such bound today. This replaces the bound of step 2 of the decision above and does not depend on the other points.
+5. **Failures.** A failed sync fails every write it covered. No write completes before its sync. A segment closes only when all of it is synced.
+
+**What it rests on.** A disk must keep what it reported as synced, as for Raft's term and vote. If one ignores flushes, a power loss can drop an acknowledged entry together with both copies of its mark, and no record on the same disk can show it.
+
+**Cost.** One more sync for each group of entries: about 4 ms for each Put at a light load on the Linux runner. A Put on a disk with 65 ms more per sync takes about 0.3 s, where today almost none completes within 1 s.
+
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).

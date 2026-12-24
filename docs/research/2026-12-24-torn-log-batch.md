@@ -121,7 +121,21 @@ Prototype on the branch `probe-group-sync`, not for `main`: up to 128 entries fo
 
 With followers as today, the mark takes away what shared syncs gained: on the Linux runner the group on the slow disk completed almost no Put within its deadline of 1 s, as without shared syncs.
 
-LINUX_TABLE
+**On the Linux runner** (three nodes, 12 groups, 2 ms round trip, a modeled SSD with 500 µs for each request, three machines each, one run per variant, medians over the cells; segments of 4 MiB and a checkpoint after 50,000 entries in all of them). Machines differ between runs, so small differences mean little.
+
+| | Today | Shared, no mark | Shared, mark | Shared by followers too, no mark | **Shared by followers too, mark** |
+| --- | --- | --- | --- | --- | --- |
+| Run | [51635310261](https://github.com/hisardb/hisardb/actions/runs/51635310261) | [51639910103](https://github.com/hisardb/hisardb/actions/runs/51639910103) | [51639914661](https://github.com/hisardb/hisardb/actions/runs/51639914661) | [51644421245](https://github.com/hisardb/hisardb/actions/runs/51644421245) | [51644425569](https://github.com/hisardb/hisardb/actions/runs/51644425569) |
+| Put at 300/s, median / p99 | 7 / 26 ms | 8 / 31 ms | 11 / 67 ms | 8 / 23 ms | **11 / 38 ms** |
+| Put at 1,200/s, median / p99 | 31 / 142 ms | 40 / 176 ms | 65 / 289 ms | 23 / 150 ms | **36 / 195 ms** |
+| Puts per second, closed loop | 1,790 | 1,582 | 1,367 | 2,166 | **2,065** |
+| Time to a snapshot at 1,200/s, p99 | 1.1 s | 1.5 s | 3.8 s | 0.9 s | **2.9 s** |
+| Group on a slow disk (65 ms more per sync): Puts completed in 40 s | see below | 2,048 to 4,126 | 0 to 8 | 1,511 to 3,884 | **2,716 to 4,053** |
+| The same, median Put | see below | 602 ms | – | 142 to 156 ms | **313 to 319 ms** |
+
+An earlier series without shared syncs, with the default segments, completed 8 to 9 Puts of the slow group in 40 s ([51624925669](https://github.com/hisardb/hisardb/actions/runs/51624925669)). A sync of the mark takes about as long as one of the entries: a median of 1.6 ms against 1.7 ms.
+
+So the mark costs about 4 ms for each Put at a light load, and snapshots across groups wait longer under a heavy one. Not tried: writing the mark with direct I/O and a forced write, which could save the second flush.
 
 ## Followers have to share a sync too
 
