@@ -120,6 +120,8 @@ final class PeerServer implements AutoCloseable {
     private final ConcurrentMap<RaftGroupId, Member> members = new ConcurrentHashMap<>();
     private final ClientId clientId = ClientId.randomId();
     private final boolean hosting;
+    /** The rounds of snapshots over several groups, or null if this endpoint does not offer them. */
+    private java.util.function.Supplier<SnapshotPeers> snapshots;
     private RaftServer server;
 
     private PeerServer(RaftPeerId localId, RaftProperties properties, boolean hosting) {
@@ -145,11 +147,18 @@ final class PeerServer implements AutoCloseable {
      */
     static PeerServer empty(RaftPeerId localId, RaftProperties properties, Path nothing, boolean transfer)
             throws IOException {
+        return empty(localId, properties, nothing, transfer, null);
+    }
+
+    /** With {@code snapshots} the endpoint also offers the rounds of snapshots over several groups. */
+    static PeerServer empty(RaftPeerId localId, RaftProperties properties, Path nothing, boolean transfer,
+            java.util.function.Supplier<SnapshotPeers> snapshots) throws IOException {
         if (java.nio.file.Files.exists(nothing, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             throw new StorageErrors.CheckFailed("The empty Raft storage directory must not exist: " + nothing);
         }
         RaftServerConfigKeys.setStorageDir(properties, List.of(nothing.toFile()));
         var peers = new PeerServer(localId, properties, true);
+        peers.snapshots = snapshots;
         peers.start(null, transfer, (sender, receiver) -> false);
         return peers;
     }
@@ -157,7 +166,10 @@ final class PeerServer implements AutoCloseable {
     private void start(RaftGroup group, boolean transfer, BiPredicate<RaftPeerId, RaftPeerId> unknownGroup) throws IOException {
         var parameters = new Parameters();
         GrpcConfigKeys.Server.setServicesCustomizer(parameters, (builder, services) -> {
-            var guarded = builder.intercept(new PeerProtocolOnly(transfer, unknownGroup));
+            var guarded = builder.intercept(new PeerProtocolOnly(transfer, snapshots != null, unknownGroup));
+            if (snapshots != null) {
+                guarded.addService(SnapshotPeers.definition(snapshots));
+            }
             return transfer ? guarded.addService(CheckpointTransferService.definition(this::transferOf)) : guarded;
         });
         var builder = RaftServer.newBuilder()
@@ -332,7 +344,7 @@ final class PeerServer implements AutoCloseable {
         }
     }
 
-    /** Admits the peer protocol and the checkpoint service only, through the gate of the voter a message names. */
+    /** Admits the peer protocol, the checkpoint service and the rounds of snapshots only, through the gate of the voter a message names. */
     private final class PeerProtocolOnly implements ServerInterceptor {
         private static final Set<String> METHODS = Set.of(
                 RaftServerProtocolServiceGrpc.getRequestVoteMethod().getFullMethodName(),
@@ -346,12 +358,16 @@ final class PeerServer implements AutoCloseable {
         private final Set<String> methods;
         private final BiPredicate<RaftPeerId, RaftPeerId> unknownGroup;
 
-        private PeerProtocolOnly(boolean checkpointTransfer, BiPredicate<RaftPeerId, RaftPeerId> unknownGroup) {
+        private PeerProtocolOnly(boolean checkpointTransfer, boolean snapshots, BiPredicate<RaftPeerId, RaftPeerId> unknownGroup) {
             this.unknownGroup = unknownGroup;
             var all = new HashSet<>(METHODS);
             if (checkpointTransfer) {
                 all.add(CheckpointTransferService.FETCH);
                 all.add(CheckpointTransferService.STATUS);
+            }
+            if (snapshots) {
+                all.add(SnapshotPeers.ROUNDS);
+                all.add(SnapshotPeers.ACQUIRE);
             }
             this.methods = Set.copyOf(all);
         }
@@ -462,7 +478,7 @@ final class PeerServer implements AutoCloseable {
         private static Header headerOf(Object message) {
             if (message instanceof byte[] raw) {
                 try {
-                    // A status request holds its sender and its group in the same fields.
+                    // Every request between nodes holds its sender and its group in the same fields.
                     var request = io.github.hisardb.v1.CheckpointFetchRequest.parseFrom(raw);
                     return new Header(request.getRequesterId(), request.getGroupId().toByteArray());
                 } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {

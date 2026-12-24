@@ -1,0 +1,181 @@
+syntax = "proto3";
+
+package hisardb.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "SnapshotRoundProto";
+option java_package = "io.github.hisardb.v1";
+
+// Internal peer protocol: snapshots of several groups (ADR 0013). It is framed by hand on the Ratis peer endpoint,
+// because Ratis shades its gRPC. It is not a client API.
+//
+// hisardb.v1.SnapshotRounds/Rounds: a stream between a coordinator and the leader of one group. Its messages stay in
+// order. When it ends, the leader cancels what the coordinator began and did not finish.
+// hisardb.v1.SnapshotRounds/Acquire: a node hands a scan to the coordinator, which answers until the scan is over.
+
+// The place of a round in the one order of all rounds.
+message SnapshotRoundOrder {
+  int64 number = 1;
+  // The node that gave the number.
+  string numbered_by = 2;
+  string coordinator = 3;
+  // The ID of the coordinator's start.
+  fixed64 start = 4;
+}
+
+message SnapshotRoundRequest {
+  // The peer endpoint reads group and requester from every message, as from CheckpointFetchRequest.
+  bytes group_id = 1;
+  bytes map_digest = 2;
+  string requester_id = 4;
+
+  oneof step {
+    Pin pin = 10;
+    // The round knows every pin that its scans need: ends the hold and confirms the term.
+    Release release = 11;
+    // Gives up an attempt, or ends the view of one that nobody reads.
+    Cancel cancel = 12;
+    // Asks whether the group could pin now, without a commit, and keeps a place for the round.
+    Ask ask = 13;
+    // The round ended or has another order now. It has no answer.
+    GiveBack give_back = 14;
+    // Commits a marker without a pin, to see how fast the group is.
+    Probe probe = 15;
+  }
+
+  message Pin {
+    bytes attempt = 1;
+    SnapshotRoundOrder order = 2;
+  }
+  message Release {
+    bytes attempt = 1;
+  }
+  message Cancel {
+    bytes attempt = 1;
+  }
+  message Ask {
+    int64 question = 1;
+    SnapshotRoundOrder order = 2;
+  }
+  message GiveBack {
+    SnapshotRoundOrder order = 1;
+  }
+  message Probe {
+    int64 probe = 1;
+  }
+}
+
+message SnapshotRoundAnswer {
+  oneof answer {
+    Pinned pinned = 1;
+    // The group holds, pauses or keeps its place for another round.
+    Refused refused = 2;
+    // The attempt has no pin for another reason.
+    Failed failed = 3;
+    // The answer to a release and to a cancellation.
+    Ended ended = 4;
+    Standing standing = 5;
+    // Sent at once, so that a slow group can be told from one that cannot be reached.
+    ProbeReceived probe_received = 6;
+    ProbeDone probe_done = 7;
+  }
+
+  message Pinned {
+    bytes attempt = 1;
+    int64 highest_number = 2;
+  }
+  message Refused {
+    bytes attempt = 1;
+    Wait wait = 2;
+  }
+  message Failed {
+    bytes attempt = 1;
+  }
+  message Ended {
+    bytes attempt = 1;
+    // The hold ran until the release and the second marker committed in the term of the pin.
+    bool confirmed = 2;
+    // How long the group still takes no pin.
+    int64 pause_nanos = 3;
+  }
+  message Standing {
+    int64 question = 1;
+    Wait wait = 2;
+  }
+  message Wait {
+    // When to ask again; 0 if the group is free.
+    int64 nanos = 1;
+    // The other round that the group holds or keeps its place for.
+    SnapshotRoundOrder kept_for = 2;
+    // The highest number the group has heard of.
+    int64 highest_number = 3;
+  }
+  message ProbeReceived {
+    int64 probe = 1;
+  }
+  message ProbeDone {
+    int64 probe = 1;
+    bool committed = 2;
+  }
+}
+
+message SnapshotAcquireRequest {
+  // The group whose leader is asked to coordinate.
+  bytes group_id = 1;
+  bytes map_digest = 2;
+  string requester_id = 4;
+  // The groups that the scan reads.
+  repeated bytes groups = 10;
+  // The number that an earlier coordinator gave the scan, or 0.
+  int64 number = 11;
+  string numbered_by = 12;
+  // How long the scan waits from now on.
+  int64 wait_nanos = 13;
+  // A coordinator sent the scan on to this one. That happens at most once.
+  bool sent_on = 14;
+}
+
+message SnapshotAcquireAnswer {
+  oneof answer {
+    // The first answer, sent at once.
+    Received received = 1;
+    // Sent every 100 ms.
+    Alive alive = 2;
+    Taken taken = 3;
+    // The coordinator cannot reach this group. Another one may.
+    Unreachable unreachable = 4;
+    // Another coordinator works on the same groups.
+    Elsewhere elsewhere = 5;
+    GaveUp gave_up = 6;
+  }
+
+  message Received {
+    int64 number = 1;
+    string numbered_by = 2;
+  }
+  message Alive {
+    // The group that failed last, if one did. The scan can end at its own node before the coordinator gives it up.
+    bytes group_id = 1;
+  }
+  message Taken {
+    repeated Part parts = 1;
+  }
+  // The snapshot of one group: the attempt names its view on the node that leads the group.
+  message Part {
+    bytes group_id = 1;
+    string node = 2;
+    bytes attempt = 3;
+  }
+  message Unreachable {
+    bytes group_id = 1;
+  }
+  message Elsewhere {
+    string node = 1;
+  }
+  message GaveUp {
+    // The group that failed last, if one did.
+    bytes group_id = 1;
+    // Too many scans wait at this coordinator.
+    bool full = 2;
+  }
+}

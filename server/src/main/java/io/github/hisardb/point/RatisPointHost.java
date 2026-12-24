@@ -52,6 +52,12 @@ final class RatisPointHost implements AutoCloseable {
      */
     static final String SETTLED_KEY = "hisardb.point.retire.settled-ms";
 
+    /**
+     * Whether the node takes part in snapshots over several groups (default off). Until they have passed their
+     * acceptance measurement nothing but tests turns this on (ADR 0013).
+     */
+    static final String SNAPSHOTS_KEY = "hisardb.point.snapshots.enabled";
+
     private static final System.Logger LOG = System.getLogger(RatisPointHost.class.getName());
 
     /** What a voter of this process does. */
@@ -117,12 +123,15 @@ final class RatisPointHost implements AutoCloseable {
     private final int scanPageLimit;
     private final boolean scanRpc;
     private final ConcurrentMap<RaftGroupId, Slot> slots = new ConcurrentHashMap<>();
+    /** Null unless {@link #SNAPSHOTS_KEY} is on. Holds null until {@link #startSnapshots}. */
+    private final java.util.concurrent.atomic.AtomicReference<SnapshotPeers> snapshots;
     private volatile Hook hook = (group, step) -> {};
     private volatile boolean closed;
 
     private RatisPointHost(RaftPeerId localId, Consumer<RaftProperties> tuning, FailStop processStop,
             Duration retireDeadline, long settledMillis, PeerServer peers, ProcessLimits limits, KeyspaceMap map,
-            int scanPageLimit, boolean scanRpc) {
+            int scanPageLimit, boolean scanRpc, java.util.concurrent.atomic.AtomicReference<SnapshotPeers> snapshots) {
+        this.snapshots = snapshots;
         this.localId = localId;
         this.tuning = tuning;
         this.processStop = processStop;
@@ -184,11 +193,14 @@ final class RatisPointHost implements AutoCloseable {
         if (deadline <= 0 || deadline > Duration.ofDays(1).toMillis()) {
             throw new IllegalArgumentException("The retirement deadline must be between 1 ms and one day");
         }
+        var snapshots = map == null || !properties.getBoolean(SNAPSHOTS_KEY, false) ? null
+                : new java.util.concurrent.atomic.AtomicReference<SnapshotPeers>();
         var limits = ProcessLimits.shared(voters, properties);
         PeerServer peers;
         try {
             peers = PeerServer.empty(localId, properties, nothing,
-                    properties.getBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true));
+                    properties.getBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true),
+                    snapshots == null ? null : snapshots::get);
         } catch (IOException | RuntimeException | Error failure) {
             limits.close();
             throw failure;
@@ -197,7 +209,25 @@ final class RatisPointHost implements AutoCloseable {
                 processStop == null ? RatisPointNode.failStop(properties) : processStop, Duration.ofMillis(deadline),
                 properties.getLong(SETTLED_KEY, CheckpointBackoff.MAX.toMillis()), peers, limits, map,
                 RatisPointNode.scanPageLimit(properties),
-                properties.getBoolean(RatisPointNode.SCAN_RPC_KEY, true));
+                properties.getBoolean(RatisPointNode.SCAN_RPC_KEY, true), snapshots);
+    }
+
+    /**
+     * Starts this node's part in snapshots over several groups. {@code addresses} names the peer endpoint of every node
+     * of the map, this one included, because a coordinator may need a group that has no voter here.
+     */
+    SnapshotPeers startSnapshots(java.util.Map<String, String> addresses) {
+        if (snapshots == null) {
+            throw new IllegalStateException("Snapshots over several groups need a keyspace map and " + SNAPSHOTS_KEY);
+        }
+        var started = new SnapshotPeers(map, id(), this::node, addresses);
+        synchronized (this) {
+            if (!closed && snapshots.compareAndSet(null, started)) {
+                return started;
+            }
+        }
+        started.close();
+        throw new IllegalStateException("The host is closed or takes part in snapshots already");
     }
 
     /** Creates a new voter. */
@@ -297,6 +327,9 @@ final class RatisPointHost implements AutoCloseable {
             }
             closed = true;
             ending = new ArrayList<>(slots.values());
+        }
+        if (snapshots != null && snapshots.get() != null) {
+            snapshots.get().close();
         }
         IOException failure = null;
         for (var slot : ending) {

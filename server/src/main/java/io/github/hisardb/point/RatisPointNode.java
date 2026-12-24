@@ -51,7 +51,7 @@ import org.apache.ratis.util.SizeInBytes;
  * Fixed-group reference node for a trusted local test environment.
  * Recovery replays a retained log from genesis into a new point store.
  */
-final class RatisPointNode implements AutoCloseable {
+final class RatisPointNode implements AutoCloseable, RoundGroup {
     private static final String LOOPBACK = "127.0.0.1";
     private static final SizeInBytes LOG_BATCH_BYTES = SizeInBytes.valueOf("4MB");
     private static final SizeInBytes RPC_MESSAGE_BYTES = SizeInBytes.valueOf("8MB");
@@ -1303,7 +1303,8 @@ final class RatisPointNode implements AutoCloseable {
      * late; the hold ends at its limit anyway. The answer has no pin if the group holds, pauses or keeps its place for
      * another round.
      */
-    CompletableFuture<RoundPin> pinRound(ByteString attempt, RoundOrder order) {
+    @Override
+    public CompletableFuture<RoundPin> pinRound(ByteString attempt, RoundOrder order) {
         try {
             stateMachine.ensureReady();
             scans.reserveRound(attempt, order, leadingTerm(), stateMachine.storeGeneration());
@@ -1331,7 +1332,8 @@ final class RatisPointNode implements AutoCloseable {
      * The caller must not send this before it knows all pins of each scan that reads this group. If none of them got all
      * its pins, it sends {@link #cancelRound}, and the group keeps its place for the next attempt.
      */
-    CompletableFuture<RoundEnd> releaseRound(ByteString attempt) {
+    @Override
+    public CompletableFuture<RoundEnd> releaseRound(ByteString attempt) {
         var release = scans.releaseRound(attempt).orElse(null);
         if (release == null) {
             return CompletableFuture.failedFuture(new ScanRestartRequired(
@@ -1355,21 +1357,52 @@ final class RatisPointNode implements AutoCloseable {
      * The round gives up its attempt: a hold ends, and a marker or a request that comes later pins nothing. Also ends
      * the view of a round that nobody reads any more. Returns how long the group still takes no other pin.
      */
-    long cancelRound(ByteString attempt) {
+    @Override
+    public long cancelRound(ByteString attempt) {
         scans.cancelRound(attempt);
         return scans.hold().pauseNanos();
     }
 
     /** Whether a round could pin now. Keeps the group's place for it, without a commit and without a hold. */
-    AnswerHold.Standing askRound(RoundOrder order) throws IOException {
+    @Override
+    public AnswerHold.Standing askRound(RoundOrder order) throws IOException {
         stateMachine.ensureReady();
         leadingTerm();
         return scans.hold().ask(order);
     }
 
     /** The round ended or has another order now. */
-    void giveBackRound(RoundOrder order) {
+    @Override
+    public void giveBackRound(RoundOrder order) {
         scans.hold().giveBack(order);
+    }
+
+    @Override
+    public CompletableFuture<Void> probeRound() {
+        byte[] nobody = new byte[PointCommand.IDENTITY_BYTES];
+        java.util.concurrent.ThreadLocalRandom.current().nextBytes(nobody);
+        // Without a reservation the marker pins nothing.
+        return propose(new PointCommand.ScanMarker(ByteString.copyFrom(nobody)), null).thenApply(applied -> null);
+    }
+
+    @Override
+    public boolean servesRounds() {
+        try {
+            stateMachine.ensureReady();
+            return isLeader();
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    @Override
+    public String knownLeader() {
+        try {
+            var leader = server.getDivision(groupId).getInfo().getLeaderId();
+            return leader == null ? null : leader.toString();
+        } catch (IOException | RuntimeException closed) {
+            return null;
+        }
     }
 
     private void acquired(ByteString scanId, CompletableFuture<ScanRegistry.Captured> result, Throwable failure) {
