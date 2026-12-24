@@ -40,7 +40,7 @@ At least four of these nine faults can lose an acknowledged write or a vote in t
 
 **Stay on 3.2.1 with the patches (A)**, with these conditions:
 
-1. **Report every fault upstream.** Done for all but M1-36, which waits for an answer to [RATIS-2901](https://issues.apache.org/jira/browse/RATIS-2901), and M1-43. Each accepted fix removes a patch.
+1. **Report every fault upstream.** Done for all but M1-36, which waits for an answer to [RATIS-2901](https://issues.apache.org/jira/browse/RATIS-2901), and M1-43, whose [draft](2026-12-24-ratis-truncation-stops-halfway-jira-draft.md) is ready. Each accepted fix removes a patch.
 2. **Upgrade once, when it pays:** to the first release that contains the fixes for RATIS-2877 and RATIS-2761, with the full CI, disk fault and randomized install suites, not to 3.3.x before that. Such a release removes only a part of the load: every fault above that it does not fix still needs its patch, ported to the new version.
 3. **Look at the decision again** if a further fault that can lose an acknowledged write needs a seventh class, if upstream rejects RATIS-2877 or RATIS-2890, or if M2's many groups per process need changes in Ratis's core. Then compare C and a permanent fork with a prototype, not on paper.
 

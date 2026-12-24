@@ -24,8 +24,7 @@ class Case:
 
 
 RULES = dict(
-    disjoint=True,        # a group holds for one round at a time; an older round ends the hold of a younger one
-    wound_fails=True,     # the round whose hold was ended that way fails for its scans of that group
+    disjoint=True,        # a group holds for one round at a time and refuses the marker of another one
     wait_all_pins=True,   # a hold ends only when every pin of each scan that uses the group is known
     confirm=True,         # a second marker commits in the term of the pin after the last pin
     join_before_pin=True, # a scan joins only a round that has not sent a marker yet
@@ -114,14 +113,11 @@ def explore(case, walks=0, seconds=40, **changed):
             for g in sorted({g for s in live for g in S[s][1]}):
                 holder = hold[g]
                 if (r, g) not in pins:
-                    # The first marker applies. The lower number is the older round.
-                    if holder and rule['disjoint'] and holder[0] < r:
+                    # The first marker applies. A refused round fails; another attempt would be another round.
+                    if holder and rule['disjoint']:
                         push(pin=tuple(sorted({**pins, (r, g): (-1, term[g])}.items())))
                     else:
-                        lost = pins
-                        if holder and rule['wound_fails'] and rule['disjoint']:
-                            lost = {**pins, (holder[0], g): (-1, term[g])}
-                        new = {**lost, (r, g): (len(applied[g]), term[g])}
+                        new = {**pins, (r, g): (len(applied[g]), term[g])}
                         push(pin=tuple(sorted(new.items())), hold=put(hold, g, (r, len(applied[g]))))
                     continue
                 if (r, g) in released:
@@ -148,7 +144,7 @@ def explore(case, walks=0, seconds=40, **changed):
                 elif not rule['confirm'] or all((r, g) in confirmed for g in groups):
                     push(ended=put(ended, s, 1))
         for g in range(G):
-            if case.expiry and hold[g] and hold[g][0] == rounds[-1]:
+            if case.expiry and hold[g]:
                 push(hold=put(hold, g, None))
             if case.leader_change == g and term[g] == 0:
                 # The new leader holds nothing, and it can answer whatever was applied.
@@ -191,7 +187,6 @@ WALKS = {
 }
 VARIANTS = {
     'several holds at once in a group': (dict(disjoint=False), 'two rounds, two groups'),
-    'an ended younger round still counts': (dict(wound_fails=False, late_fails=False), 'two rounds, two groups'),
     'a hold ends before all pins are known': (dict(wait_all_pins=False), 'two rounds, a client that writes to both groups'),
     'no second marker': (dict(confirm=False), 'one round, a leader change, writes in order'),
     'a scan joins a round that has pinned': (dict(join_before_pin=False), 'a round shared by two scans of other groups'),

@@ -1,6 +1,6 @@
 # Common snapshots over several groups: the acquisition experiment (M2-02)
 
-**Date:** December 24, 2026. **Status:** measured; the protocol is not selected. The maintainer decides.
+**Date:** December 24, 2026. **Status:** measured. The maintainer selected withheld replies with shared snapshots on December 24, 2026; the design is [ADR 0013](../adr/0013-cross-group-snapshot.md).
 
 ## Question
 
