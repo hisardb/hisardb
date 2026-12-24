@@ -19,15 +19,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * M2-02: how often a common snapshot over several groups can be taken while they are written, by three protocols that
- * all pin every group and then send every group a second committed marker:
+ * M2-02: how often a common snapshot over several groups can be taken while they are written, by several protocols. All
+ * of them pin every group by a committed marker and then send every group a second one:
  *
  * <ul>
  *   <li>GROUP, the validated double collect: the attempt fails if any mutation of a group was applied between its two
  *       markers;
- *   <li>RANGE, the same, but only a mutation of a key inside the scan counts;
+ *   <li>RANGE, the same, but only a mutation of a key inside the scan counts. With attempts until the deadline the
+ *       second round of an attempt is the first one of the next;
  *   <li>HOLD: from the first marker's apply on, the group answers no request until the second marker, or for at most
- *       {@link #HOLD}; the attempt fails only if a hold ended before its second marker.
+ *       {@link #HOLD}. The attempt fails if a hold ended before its second marker, or if a group refused the marker
+ *       because it holds for another scan;
+ *   <li>FREE: HOLD without the refusal. Two of its scans can contradict each other;
+ *   <li>MIX: RANGE for {@link #MIX_ATTEMPTS} attempts, then HOLD. A hold refuses the markers of both.
+ *   <li>SHARED: HOLD, but the scans that one coordinator gets while it takes a snapshot wait and share the next one.
  * </ul>
  *
  * NONE takes the pins and checks nothing: it shows that the check of the histories finds a broken snapshot. The probe
@@ -42,16 +47,26 @@ class CrossGroupSnapshotProbeIT {
     private static final int SECONDS = Integer.getInteger("hisardb.probe.seconds", 5);
     private static final ByteString VALUE = ByteString.copyFrom(new byte[128]);
 
-    enum Protocol { OFF, NONE, GROUP, RANGE, HOLD }
+    enum Protocol { OFF, NONE, GROUP, RANGE, FREE, HOLD, MIX, SHARED }
+
+    private static final int MIX_ATTEMPTS = 3;
+    /** The row limit of a scan tells the ordered apply that its marker begins a hold. */
+    private static final int HOLDS = 1_023;
 
     /** What the ordered apply of one group shows, by log index, so that every voter tells the same. */
-    private static final class Seen {
+    private final class Seen {
+        final int group;
+        /** Scans whose first marker met the hold of another scan. */
+        final java.util.Set<ByteString> refused = ConcurrentHashMap.newKeySet();
         final ConcurrentSkipListMap<Long, ByteString> mutations = new ConcurrentSkipListMap<>();
         final Map<ByteString, ConcurrentSkipListMap<Long, Long>> markers = new ConcurrentHashMap<>();
         final Map<ByteString, Hold> holds = new ConcurrentHashMap<>();
         /** How long replies waited for holds. */
         final ConcurrentLinkedQueue<Long> held = new ConcurrentLinkedQueue<>();
-        volatile Protocol protocol = Protocol.OFF;
+
+        Seen(int group) {
+            this.group = group;
+        }
 
         void applied(long index, PointCommand command) {
             if (command instanceof PointCommand.Mutation mutation) {
@@ -60,8 +75,12 @@ class CrossGroupSnapshotProbeIT {
                 var places = markers.computeIfAbsent(marker.scanId(), id -> new ConcurrentSkipListMap<>());
                 synchronized (places) {
                     // Whichever voter applies the first marker first.
-                    if (places.isEmpty() && protocol == Protocol.HOLD) {
-                        holds.put(marker.scanId(), new Hold());
+                    if (places.isEmpty()) {
+                        if (refuse && holds.values().stream().anyMatch(hold -> !hold.released.isDone())) {
+                            refused.add(marker.scanId());
+                        } else if (rowLimit(group, marker.scanId()) == HOLDS) {
+                            holds.put(marker.scanId(), new Hold());
+                        }
                     }
                     places.putIfAbsent(index, System.nanoTime());
                 }
@@ -91,6 +110,10 @@ class CrossGroupSnapshotProbeIT {
     }
 
     private final Seen[] seen = new Seen[GROUPS];
+    /** Whether a hold refuses the first marker of another scan. */
+    private volatile boolean refuse = true;
+    /** Attempts of a scan, or {@code Integer.MAX_VALUE} for as many as its deadline allows. */
+    private volatile int most = ATTEMPTS;
     private final AtomicInteger ids = new AtomicInteger();
     private final long started = System.nanoTime();
     private final int[] leaders = new int[GROUPS];
@@ -133,9 +156,40 @@ class CrossGroupSnapshotProbeIT {
         return ByteString.copyFromUtf8("g" + group + "-" + part + "-" + String.format("%04d", i));
     }
 
+    /** The row limit of a scan from its reservation, which exists before its marker is proposed; 0 if it is gone. */
+    private int rowLimit(int group, ByteString scanId) {
+        try {
+            for (int h = 0; h < HostCluster.HOSTS; h++) {
+                var node = cluster.node(h, group);
+                if (node == null) {
+                    continue;
+                }
+                var registry = node.scans();
+                var field = ScanRegistry.class.getDeclaredField("views");
+                field.setAccessible(true);
+                synchronized (registry) {
+                    var view = ((Map<?, ?>) field.get(registry)).get(scanId);
+                    if (view != null) {
+                        var query = view.getClass().getDeclaredField("query");
+                        query.setAccessible(true);
+                        return ((ScanQuery) query.get(view)).limit();
+                    }
+                }
+            }
+            return 0;
+        } catch (ReflectiveOperationException changed) {
+            throw new IllegalStateException(changed);
+        }
+    }
+
     /** The scan reads the keys {@code gN-a...} of each group it needs; {@code gN-z...} lie outside it. */
     private static ScanQuery query(int group) {
-        return new ScanQuery(ByteString.copyFromUtf8("g" + group + "-a"), ByteString.copyFromUtf8("g" + group + "-b"), 1_024);
+        return query(group, ScanQuery.MAX_ROWS);
+    }
+
+    private static ScanQuery query(int group, int limit) {
+        return new ScanQuery(ByteString.copyFromUtf8("g" + group + "-a"), ByteString.copyFromUtf8("g" + group + "-b"),
+                limit);
     }
 
     private CompletableFuture<PointResult> put(int group, ByteString key, ByteString value) {
@@ -162,10 +216,108 @@ class CrossGroupSnapshotProbeIT {
     /** One attempt's result: the views if it succeeded, or the reason. */
     private record Attempt(List<ScanRegistry.Captured> views, String reason, double window) {}
 
-    private Attempt attempt(Protocol protocol, int[] groups, long until) throws Exception {
-        for (int g : groups) {
-            seen[g].protocol = protocol;
+    private static boolean holds(Protocol protocol) {
+        return protocol == Protocol.HOLD || protocol == Protocol.FREE;
+    }
+
+    /** One round of markers. */
+    private final class Round {
+        final int[] groups;
+        final List<RatisPointNode> nodes;
+        final List<CompletableFuture<ScanRegistry.Captured>> opening = new ArrayList<>();
+        final List<ScanRegistry.Captured> views = new ArrayList<>();
+        String reason;
+
+        Round(int[] groups, long until) {
+            this.groups = groups;
+            this.nodes = Arrays.stream(groups).mapToObj(CrossGroupSnapshotProbeIT.this::node).toList();
+            for (int i = 0; i < groups.length; i++) {
+                var node = nodes.get(i);
+                int group = groups[i];
+                long skew = skewNanos == 0 ? 0 : java.util.concurrent.ThreadLocalRandom.current().nextLong(skewNanos);
+                opening.add(node == null ? CompletableFuture.failedFuture(new IllegalStateException("no instance"))
+                        : remote(skew, () -> node.openScan(query(group))));
+            }
+            try {
+                for (int i = 0; i < groups.length; i++) {
+                    views.add(opening.get(i).get(Math.max(1, until - System.nanoTime()), TimeUnit.NANOSECONDS));
+                    if (seen[groups[i]].refused.remove(views.get(i).scanId())) {
+                        reason = "busy";
+                    }
+                }
+            } catch (java.util.concurrent.TimeoutException late) {
+                reason = "deadline";
+            } catch (java.util.concurrent.ExecutionException failed) {
+                reason = "lost: " + failed.getCause().getClass().getSimpleName();
+            } catch (InterruptedException interrupted) {
+                throw new IllegalStateException(interrupted);
+            }
         }
+
+        void close() {
+            release(groups, nodes, opening);
+        }
+    }
+
+    /** RANGE with overlapping attempts: each round of markers ends one attempt and begins the next. */
+    private Attempt rolling(int[] groups, long until, int attempts, Tally tally) throws Exception {
+        Round before = null;
+        String reason = "changed";
+        for (int made = 0; made < attempts;) {
+            var now = new Round(groups, until);
+            if (now.reason != null) {
+                now.close();
+                if (before != null) {
+                    before.close();
+                    before = null;
+                }
+                if (!now.reason.equals("busy")) {
+                    return new Attempt(null, now.reason, 0);
+                }
+                made++;
+                tally.failed("busy", 0);
+                reason = "busy";
+                pause(made);
+                continue;
+            }
+            if (before != null) {
+                made++;
+                double window = 0;
+                boolean changed = false;
+                for (int i = 0; i < groups.length; i++) {
+                    var here = seen[groups[i]];
+                    var first = here.markers.get(before.views.get(i).scanId()).firstEntry();
+                    var second = here.markers.get(now.views.get(i).scanId()).firstEntry();
+                    window = Math.max(window, (second.getValue() - first.getValue()) / 1e6);
+                    changed |= here.mutations.subMap(first.getKey(), second.getKey()).values().stream()
+                            .anyMatch(query(groups[i])::contains)
+                            || before.views.get(i).term() != now.views.get(i).term()
+                            || !before.views.get(i).generation().equals(now.views.get(i).generation());
+                }
+                if (!changed) {
+                    now.close();
+                    return new Attempt(before.views, null, window);
+                }
+                before.close();
+                tally.failed("changed", window);
+                reason = "changed";
+            }
+            before = now;
+            between.run();
+        }
+        if (before != null) {
+            before.close();
+        }
+        return new Attempt(null, reason, 0);
+    }
+
+    /** Before another try after a refusal, so that two scans do not refuse each other for ever. */
+    private static void pause(int tries) {
+        LockSupport.parkNanos(java.util.concurrent.ThreadLocalRandom.current()
+                .nextLong(TimeUnit.MILLISECONDS.toNanos(1L << Math.min(4, tries))));
+    }
+
+    private Attempt attempt(Protocol protocol, int[] groups, long until) throws Exception {
         var nodes = Arrays.stream(groups).mapToObj(this::node).toList();
         var opening = new ArrayList<CompletableFuture<ScanRegistry.Captured>>();
         for (int i = 0; i < groups.length; i++) {
@@ -173,7 +325,7 @@ class CrossGroupSnapshotProbeIT {
             int group = groups[i];
             long skew = skewNanos == 0 ? 0 : java.util.concurrent.ThreadLocalRandom.current().nextLong(skewNanos);
             opening.add(node == null ? CompletableFuture.failedFuture(new IllegalStateException("no instance"))
-                    : remote(skew, () -> node.openScan(query(group))));
+                    : remote(skew, () -> node.openScan(query(group, holds(protocol) ? HOLDS : ScanQuery.MAX_ROWS))));
         }
         var views = new ArrayList<ScanRegistry.Captured>();
         String reason = null;
@@ -182,8 +334,15 @@ class CrossGroupSnapshotProbeIT {
             for (var one : opening) {
                 views.add(one.get(Math.max(1, until - System.nanoTime()), TimeUnit.NANOSECONDS));
             }
-            between.run();
-            if (protocol != Protocol.NONE) {
+            for (int i = 0; i < groups.length; i++) {
+                if (seen[groups[i]].refused.remove(views.get(i).scanId())) {
+                    reason = "busy";
+                }
+            }
+            if (reason == null) {
+                between.run();
+            }
+            if (protocol != Protocol.NONE && reason == null) {
                 var verifying = new ArrayList<CompletableFuture<ScanRegistry.Captured>>();
                 for (int i = 0; i < groups.length; i++) {
                     var node = nodes.get(i);
@@ -201,7 +360,7 @@ class CrossGroupSnapshotProbeIT {
                         reason = "changed";
                     } else if (protocol == Protocol.RANGE && changed.stream().anyMatch(query(groups[i])::contains)) {
                         reason = "changed";
-                    } else if (protocol == Protocol.HOLD && here.holds.get(id).released.isDone()) {
+                    } else if (holds(protocol) && here.holds.get(id).released.isDone()) {
                         reason = "hold ended";
                     }
                 }
@@ -249,10 +408,18 @@ class CrossGroupSnapshotProbeIT {
         final List<Double> acquired = new ArrayList<>();
         final List<Double> windows = new ArrayList<>();
         final Map<String, Integer> reasons = new java.util.TreeMap<>();
+        double seconds;
         int scans;
         int attempts;
-        int changed;
         int completed;
+
+        synchronized void failed(String reason, double window) {
+            attempts++;
+            reasons.merge(reason, 1, Integer::sum);
+            if (window > 0) {
+                windows.add(window);
+            }
+        }
     }
 
     /** Writers per group: closed loops of {@code clients} each, or an open loop of {@code rate} writes a second. */
@@ -265,13 +432,17 @@ class CrossGroupSnapshotProbeIT {
     private Tally run(Load load, Protocol protocol, int seed, int scanners) throws Exception {
         var tally = new Tally();
         var threads = new ArrayList<Thread>();
-        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(SECONDS);
+        long start = System.nanoTime();
+        long end = start + TimeUnit.SECONDS.toNanos(SECONDS);
+        // The writes go on until the last scan has ended: a scan that waits for them to stop has not completed.
+        var scanning = new AtomicInteger(protocol == Protocol.OFF ? 0 : scanners);
+        java.util.function.BooleanSupplier loaded = () -> System.nanoTime() < end || scanning.get() > 0;
         for (int g : load.groups()) {
             for (int c = 0; c < load.clients(); c++) {
                 var random = new Random(seed * 1_000L + g * 100 + c);
                 threads.add(Thread.ofVirtual().start(() -> {
-                    while (System.nanoTime() < end) {
-                        timed(put(g, key(g, load.part(), random.nextInt(1_000)), VALUE), tally.writes, tally).join();
+                    while (loaded.getAsBoolean()) {
+                        timed(() -> put(g, key(g, load.part(), random.nextInt(1_000)), VALUE), tally.writes, tally).join();
                     }
                 }));
             }
@@ -280,10 +451,10 @@ class CrossGroupSnapshotProbeIT {
                 threads.add(Thread.ofVirtual().start(() -> {
                     long next = System.nanoTime();
                     var open = new ArrayList<CompletableFuture<?>>();
-                    while (next < end) {
+                    while (loaded.getAsBoolean()) {
                         next += (long) (-Math.log(1 - random.nextDouble()) / load.rate() * 1e9);
                         LockSupport.parkNanos(next - System.nanoTime());
-                        open.add(timed(put(g, key(g, load.part(), random.nextInt(1_000)), VALUE), tally.writes, tally));
+                        open.add(timed(() -> put(g, key(g, load.part(), random.nextInt(1_000)), VALUE), tally.writes, tally));
                     }
                     open.forEach(CompletableFuture::join);
                 }));
@@ -294,8 +465,8 @@ class CrossGroupSnapshotProbeIT {
             int g = group;
             var random = new Random(seed * 77L + g);
             threads.add(Thread.ofVirtual().start(() -> {
-                while (System.nanoTime() < end) {
-                    timed(read(g, key(g, "a", random.nextInt(1_000))), tally.reads, tally).join();
+                while (loaded.getAsBoolean()) {
+                    timed(() -> read(g, key(g, "a", random.nextInt(1_000))), tally.reads, tally).join();
                     LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(20));
                 }
             }));
@@ -305,38 +476,110 @@ class CrossGroupSnapshotProbeIT {
             threads.add(Thread.ofPlatform().start(() -> {
                 try {
                     while (System.nanoTime() < end) {
-                        scan(protocol, load.scanned(), tally);
+                        scan(protocol, load.scanned(), tally, 0);
                     }
                 } catch (Exception failed) {
                     failed.printStackTrace(System.out);
+                } finally {
+                    scanning.decrementAndGet();
                 }
             }));
         }
         for (var thread : threads) {
             thread.join();
         }
+        tally.seconds = (System.nanoTime() - start) / 1e9;
         return tally;
     }
 
-    /** One scan of up to {@link #ATTEMPTS} attempts within one deadline. */
+    /** The scans of one coordinator that wait for its next snapshot. */
+    private static final class Shared {
+        final java.util.concurrent.locks.ReentrantLock turn = new java.util.concurrent.locks.ReentrantLock(true);
+        CompletableFuture<List<Map<ByteString, ByteString>>> next;
+    }
+
+    private final Shared[] coordinators = {new Shared(), new Shared()};
+
+    private List<Map<ByteString, ByteString>> scan(Protocol protocol, int[] groups, Tally tally, int coordinator)
+            throws Exception {
+        if (protocol != Protocol.SHARED) {
+            return scan(protocol, groups, tally);
+        }
+        long began = System.nanoTime();
+        var shared = coordinators[coordinator];
+        CompletableFuture<List<Map<ByteString, ByteString>>> mine;
+        boolean first;
+        synchronized (shared) {
+            first = shared.next == null;
+            if (first) {
+                shared.next = new CompletableFuture<>();
+            }
+            mine = shared.next;
+        }
+        if (first) {
+            shared.turn.lock();
+            try {
+                // From now on a new scan waits for the next snapshot: this one may be older than its start.
+                synchronized (shared) {
+                    shared.next = null;
+                }
+                var inner = new Tally();
+                mine.complete(scan(Protocol.HOLD, groups, inner));
+                synchronized (tally) {
+                    tally.attempts += inner.attempts - inner.completed;
+                    inner.reasons.forEach((reason, count) -> tally.reasons.merge(reason, count, Integer::sum));
+                    tally.windows.addAll(inner.windows);
+                }
+            } finally {
+                mine.complete(null);
+                shared.turn.unlock();
+            }
+        }
+        var rows = mine.get();
+        synchronized (tally) {
+            tally.scans++;
+            if (rows != null) {
+                tally.attempts++;
+                tally.completed++;
+                tally.acquired.add((System.nanoTime() - began) / 1e6);
+            }
+        }
+        return rows;
+    }
+
+    /** One scan of up to {@link #most} attempts within one deadline. Refusals by a hold do not count as attempts. */
     private List<Map<ByteString, ByteString>> scan(Protocol protocol, int[] groups, Tally tally) throws Exception {
         long began = System.nanoTime();
+        long until = began + DEADLINE;
         synchronized (tally) {
             tally.scans++;
         }
-        for (int i = 0; i < ATTEMPTS; i++) {
-            var attempt = attempt(protocol, groups, began + DEADLINE);
-            synchronized (tally) {
-                tally.attempts++;
-                if (attempt.reason() == null) {
+        int refusals = 0;
+        for (int i = 0; i < most && System.nanoTime() < until; i++) {
+            Attempt attempt;
+            if (protocol == Protocol.MIX) {
+                attempt = i == 0 ? rolling(groups, until, MIX_ATTEMPTS, tally) : attempt(Protocol.HOLD, groups, until);
+            } else if (protocol == Protocol.RANGE && most == Integer.MAX_VALUE) {
+                attempt = rolling(groups, until, most, tally);
+            } else {
+                attempt = attempt(protocol, groups, until);
+            }
+            if (attempt.reason() == null) {
+                synchronized (tally) {
+                    tally.attempts++;
                     tally.completed++;
                     tally.acquired.add((System.nanoTime() - began) / 1e6);
-                } else {
-                    tally.reasons.merge(attempt.reason(), 1, Integer::sum);
-                }
-                if (attempt.window() > 0) {
                     tally.windows.add(attempt.window());
                 }
+            } else if (protocol != Protocol.MIX || i > 0 || !List.of("busy", "changed").contains(attempt.reason())) {
+                tally.failed(attempt.reason(), attempt.window());
+            }
+            if (attempt.reason() != null && attempt.reason().equals("busy")) {
+                if (most != Integer.MAX_VALUE) {
+                    i--;
+                }
+                pause(++refusals);
+                continue;
             }
             if (attempt.reason() == null) {
                 var rows = new ArrayList<Map<ByteString, ByteString>>();
@@ -357,16 +600,28 @@ class CrossGroupSnapshotProbeIT {
                 return rows;
             }
             if (attempt.reason().startsWith("lost")) {
-                findLeaders();
+                // Within the deadline. A late answer still tells the next scan.
+                var found = CompletableFuture.runAsync(() -> {
+                    try {
+                        findLeaders();
+                    } catch (Exception none) {
+                        throw new IllegalStateException(none);
+                    }
+                });
+                try {
+                    found.get(Math.max(1, until - System.nanoTime()), TimeUnit.NANOSECONDS);
+                } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException late) {
+                    return null;
+                }
             }
         }
         return null;
     }
 
-    private static <T> CompletableFuture<Object> timed(CompletableFuture<T> call, ConcurrentLinkedQueue<Long> into,
-            Tally tally) {
+    private static <T> CompletableFuture<Object> timed(java.util.function.Supplier<CompletableFuture<T>> call,
+            ConcurrentLinkedQueue<Long> into, Tally tally) {
         long began = System.nanoTime();
-        return call.handle((result, failure) -> {
+        return call.get().handle((result, failure) -> {
             if (failure == null) {
                 into.add(System.nanoTime() - began);
             } else {
@@ -393,12 +648,12 @@ class CrossGroupSnapshotProbeIT {
         }
         var writes = millis(t.writes);
         var reads = millis(t.reads);
-        System.out.printf("CELL %-28s %-5s scans %4d failed %5.1f%% attempts-failed %5.1f%% window ms p50 %6.1f p99 %6.1f"
+        System.out.printf("CELL %-28s %-6s scans %4d failed %5.1f%% attempts-failed %5.1f%% window ms p50 %6.1f p99 %6.1f"
                         + " | acquire ms p50 %6.1f p99 %6.1f | writes/s %6.0f ms p50 %6.1f p99 %6.1f | get ms p50 %6.1f p99 %6.1f"
                         + " | held %d ms p50 %.1f p99 %.1f max %.1f | errors %d %s%n", load, protocol, t.scans,
                 t.scans == 0 ? 0 : 100.0 * (t.scans - t.completed) / t.scans,
                 t.attempts == 0 ? 0 : 100.0 * (t.attempts - t.completed) / t.attempts, at(t.windows, .5), at(t.windows, .99),
-                at(t.acquired, .5), at(t.acquired, .99), writes.size() / (double) SECONDS, at(writes, .5), at(writes, .99),
+                at(t.acquired, .5), at(t.acquired, .99), writes.size() / t.seconds, at(writes, .5), at(writes, .99),
                 at(reads, .5), at(reads, .99), held.size(), at(millis(held), .5), at(millis(held), .99), at(millis(held), 1), t.failedCalls.get(), t.reasons);
     }
 
@@ -408,7 +663,7 @@ class CrossGroupSnapshotProbeIT {
 
     private void withCluster(Body body) throws Exception {
         for (int g = 0; g < GROUPS; g++) {
-            seen[g] = new Seen();
+            seen[g] = new Seen(g);
         }
         try (var made = new HostCluster(directory, GROUPS, properties -> {}, "g1", "g2", "g3")) {
             cluster = made;
@@ -468,21 +723,36 @@ class CrossGroupSnapshotProbeIT {
         });
     }
 
-    /** A coordinator 2 ms away, and eight scans at a time. */
+    /**
+     * As many attempts as the deadline allows, with writes from 10 to 600 a second in each group and closed loops, one
+     * scan or eight at a time, and a coordinator that is near or 2 ms away. 1,000 a second are more than the machine of
+     * the test can write.
+     */
     @Test
-    void distance() throws Exception {
+    void rates() throws Exception {
         int[] all = {0, 1, 2, 3};
+        most = Integer.MAX_VALUE;
         withCluster(() -> {
-            var closed = new Load("all groups, closed", all, "a", 16, 0, all);
+            var closed = new Load("closed", all, "a", 16, 0, all);
             run(closed, Protocol.OFF, 99);
+            var loads = new ArrayList<Load>();
+            for (int rate : new int[] {10, 100, 300, 600}) {
+                loads.add(new Load(rate + "/s", all, "a", 0, rate, all));
+            }
+            loads.add(closed);
+            loads.add(new Load("1000/s", all, "a", 0, 1_000, all));
             int seed = 50;
-            for (var load : List.of(new Load("all groups, 10/s", all, "a", 0, 10, all),
-                    new Load("all groups, 100/s", all, "a", 0, 100, all), closed)) {
-                for (long trip : new long[] {0, 2}) {
-                    for (int scanners : new int[] {1, 8}) {
+            for (var load : loads) {
+                report(load.name(), Protocol.OFF, run(load, Protocol.OFF, seed));
+                boolean overload = load.rate() == 1_000;
+                for (long trip : overload ? new long[] {0} : new long[] {0, 2}) {
+                    for (int scanners : overload ? new int[] {1} : new int[] {1, 8}) {
                         roundTripNanos = TimeUnit.MILLISECONDS.toNanos(trip);
                         seed++;
-                        for (var protocol : List.of(Protocol.RANGE, Protocol.HOLD)) {
+                        var protocols = new ArrayList<>(List.of(Protocol.RANGE, Protocol.HOLD, Protocol.MIX, Protocol.SHARED));
+                        // Not always the same one first.
+                        java.util.Collections.rotate(protocols, seed);
+                        for (var protocol : protocols) {
                             report(load.name() + " " + trip + "ms x" + scanners, protocol,
                                     run(load, protocol, seed, scanners));
                         }
@@ -493,9 +763,26 @@ class CrossGroupSnapshotProbeIT {
         });
     }
 
+    /** A complete snapshot: how far each chain of writes goes in it, and when it was taken. */
+    private record Snapshot(long began, long ended, int[] tops) {
+        int sum() {
+            return Arrays.stream(tops).sum();
+        }
+
+        boolean within(Snapshot other) {
+            for (int c = 0; c < tops.length; c++) {
+                if (tops[c] > other.tops[c]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
     /**
      * Chains of writes that visit the groups in turn, each write only after the one before was acknowledged, or was seen
-     * by a read. A snapshot must hold a prefix of every chain.
+     * by a read. A snapshot must hold a prefix of every chain. Four scanners run at the same time: of two snapshots one
+     * must contain the other, and a snapshot must contain every one that ended before it began.
      */
     @Test
     void histories() throws Exception {
@@ -503,7 +790,10 @@ class CrossGroupSnapshotProbeIT {
         withCluster(() -> {
             // Without it the pins of all groups lie closer together than two writes of one chain.
             skewNanos = TimeUnit.MILLISECONDS.toNanos(20);
-            for (var protocol : List.of(Protocol.NONE, Protocol.GROUP, Protocol.RANGE, Protocol.HOLD)) {
+            most = Integer.MAX_VALUE;
+            for (var protocol : List.of(Protocol.NONE, Protocol.RANGE, Protocol.FREE, Protocol.HOLD, Protocol.MIX,
+                    Protocol.SHARED)) {
+                refuse = protocol != Protocol.FREE;
                 var stop = new java.util.concurrent.atomic.AtomicBoolean();
                 int chains = 6;
                 var threads = new ArrayList<Thread>();
@@ -534,38 +824,69 @@ class CrossGroupSnapshotProbeIT {
                     }));
                 }
                 var tally = new Tally();
-                int broken = 0;
-                int checked = 0;
-                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L * SECONDS);
-                while (System.nanoTime() < end) {
-                    var rows = scan(protocol, all, tally);
-                    if (rows == null) {
-                        continue;
-                    }
-                    checked++;
-                    boolean bad = false;
-                    for (int c = 0; c < chains; c++) {
-                        int chain = c + protocol.ordinal() * 100;
-                        int[] last = new int[GROUPS];
-                        for (int g = 0; g < GROUPS; g++) {
-                            var value = rows.get(g).get(key(g, "a-chain", chain));
-                            last[g] = value == null ? 0 : Integer.parseInt(value.toStringUtf8());
+                var broken = new AtomicInteger();
+                var snapshots = new ConcurrentLinkedQueue<Snapshot>();
+                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(4L * SECONDS);
+                var scanners = new ArrayList<Thread>();
+                for (int s = 0; s < 4; s++) {
+                    int coordinator = s % 2;
+                    scanners.add(Thread.ofPlatform().start(() -> {
+                        try {
+                            while (System.nanoTime() < end) {
+                                long began = System.nanoTime();
+                                var rows = scan(protocol, all, tally, coordinator);
+                                if (rows == null) {
+                                    continue;
+                                }
+                                long ended = System.nanoTime();
+                                boolean bad = false;
+                                var tops = new int[chains];
+                                for (int c = 0; c < chains; c++) {
+                                    int chain = c + protocol.ordinal() * 100;
+                                    int[] last = new int[GROUPS];
+                                    for (int g = 0; g < GROUPS; g++) {
+                                        var value = rows.get(g).get(key(g, "a-chain", chain));
+                                        last[g] = value == null ? 0 : Integer.parseInt(value.toStringUtf8());
+                                    }
+                                    int top = Arrays.stream(last).max().orElse(0);
+                                    tops[c] = top;
+                                    for (int n = Math.max(1, top - GROUPS + 1); n <= top; n++) {
+                                        // Every write up to the newest one must be in it.
+                                        bad |= last[(n + chain) % GROUPS] < n;
+                                    }
+                                }
+                                if (bad) {
+                                    broken.incrementAndGet();
+                                } else {
+                                    snapshots.add(new Snapshot(began, ended, tops));
+                                }
+                            }
+                        } catch (Exception failed) {
+                            failed.printStackTrace(System.out);
                         }
-                        int top = Arrays.stream(last).max().orElse(0);
-                        for (int n = Math.max(1, top - GROUPS + 1); n <= top; n++) {
-                            // Every write up to the newest one must be in it.
-                            bad |= last[(n + chain) % GROUPS] < n;
-                        }
-                    }
-                    broken += bad ? 1 : 0;
+                    }));
+                }
+                for (var scanner : scanners) {
+                    scanner.join();
                 }
                 stop.set(true);
                 for (var thread : threads) {
                     thread.join();
                 }
-                System.out.printf("HISTORY %-5s snapshots %d broken %d; scans %d failed %.1f%%, longest chain %d %s%n", protocol,
-                        checked, broken, tally.scans, 100.0 * (tally.scans - tally.completed) / tally.scans, longest.get(),
-                        tally.reasons);
+                // If neighbors in the order of their sums contain each other, all do.
+                var sorted = snapshots.stream().sorted(java.util.Comparator.comparingInt(Snapshot::sum)).toList();
+                int contradictions = 0;
+                for (int i = 1; i < sorted.size(); i++) {
+                    contradictions += sorted.get(i - 1).within(sorted.get(i)) ? 0 : 1;
+                }
+                int stale = 0;
+                for (var one : sorted) {
+                    stale += sorted.stream().anyMatch(other -> other.ended() < one.began() && !other.within(one)) ? 1 : 0;
+                }
+                System.out.printf("HISTORY %-6s snapshots %d broken %d contradictions %d older than an earlier one %d;"
+                                + " scans %d failed %.1f%%, longest chain %d %s%n", protocol, sorted.size() + broken.get(),
+                        broken.get(), contradictions, stale, tally.scans,
+                        100.0 * (tally.scans - tally.completed) / tally.scans, longest.get(), tally.reasons);
             }
         });
     }
@@ -575,7 +896,8 @@ class CrossGroupSnapshotProbeIT {
     void faults() throws Exception {
         int[] all = {0, 1, 2, 3};
         withCluster(() -> {
-            for (var protocol : List.of(Protocol.GROUP, Protocol.RANGE, Protocol.HOLD)) {
+            most = Integer.MAX_VALUE;
+            for (var protocol : List.of(Protocol.RANGE, Protocol.HOLD, Protocol.MIX)) {
                 var tally = new Tally();
                 between = () -> {
                     int before = seen[1].mutations.size();
@@ -584,7 +906,7 @@ class CrossGroupSnapshotProbeIT {
                         Thread.sleep(1);
                     }
                 };
-                for (int i = 0; i < 20; i++) {
+                for (int i = 0; i < 3; i++) {
                     scan(protocol, all, tally);
                 }
                 between = () -> {};
