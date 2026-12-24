@@ -56,6 +56,8 @@ final class ProcessLimits implements AutoCloseable {
     private final Turns rebuilds = new Turns(1);
     /** One, because the writes of a group wait while its leadership moves. */
     private final Turns handovers = new Turns(1);
+    /** The answers that rounds of snapshots over several groups keep back. */
+    private final HeldBytes heldAnswers = new HeldBytes(HeldBytes.MAX);
     /** The voters whose need was checked when they started and that did not end since. Guarded by this. */
     private final Set<RaftGroupId> admitted = new HashSet<>();
     /** Free bytes that arriving images will still use, and that nobody else may count on. Guarded by this. */
@@ -150,6 +152,10 @@ final class ProcessLimits implements AutoCloseable {
 
     StoreMemory memory() {
         return memory;
+    }
+
+    HeldBytes heldAnswers() {
+        return heldAnswers;
     }
 
     Turns checkpoints() {

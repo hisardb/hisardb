@@ -1336,7 +1336,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             }
             if (coveredByInstall(entry.getIndex())) {
                 // The base being installed already holds this entry. No client waits on a follower's apply.
-                return CompletableFuture.completedFuture(new LocalResult(PointResult.Ack.OK));
+                return CompletableFuture.completedFuture(new LocalResult(entry.getIndex(), PointResult.Ack.OK));
             }
             ensureActive();
             PointCommand command = decodeCommand(entry, ownership);
@@ -1345,8 +1345,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
             boolean leader = transaction.getServerRole() == org.apache.ratis.proto.RaftProtos.RaftPeerRole.LEADER;
             // Capture runs inside the store's apply, after the marker's progress is durable (ADR 0004 decision 3).
             PointResult result = applying.apply(entry.getTerm(), entry.getIndex(), command, registry == null ? null
-                    : (term, marker) -> registry.capture(marker.scanId(), term, leader, applying.generation(),
-                            applying.pins()));
+                    : (term, marker) -> registry.capture(marker.scanId(), term, entry.getIndex(), leader,
+                            applying.generation(), applying.pins()));
             syncAtReplayEnd(applying, entry.getIndex());
             updateLastAppliedTermIndex(entry.getTerm(), entry.getIndex());
             retireInstallRecord(entry.getIndex());
@@ -1358,7 +1358,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 // Last: requests read it without the monitor, and none may pass before the profile is checked.
                 bootstrapped = true;
             }
-            return CompletableFuture.completedFuture(new LocalResult(result));
+            return CompletableFuture.completedFuture(new LocalResult(entry.getIndex(), result));
         } catch (IOException | RuntimeException e) {
             return CompletableFuture.failedFuture(applyFailed("Committed point application failed", e));
         }
@@ -1454,7 +1454,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     /**
      * Ratis 3.2.1 calls this when this node learns of a new leader, itself included, but not when the leader it knows
      * becomes none ({@code ServerState.setLeader}); a step-down of this node reaches {@link #notifyNotLeader}. A view
-     * is bound to the term of its marker, so every view of this process ends.
+     * is bound to the term of its marker, so every view of this process ends, and with the pin of a round its hold.
      */
     @Override
     public void notifyLeaderChanged(org.apache.ratis.protocol.RaftGroupMemberId member,
@@ -2406,8 +2406,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
-    // Local submissions receive the result directly. Peer RPCs carry only log entries.
-    record LocalResult(PointResult result) implements Message {
+    // Local submissions receive the result directly. Peer RPCs carry only log entries. The index tells whether the
+    // answer belongs behind a running hold (ADR 0013).
+    record LocalResult(long index, PointResult result) implements Message {
         @Override
         public ByteString getContent() {
             return ByteString.EMPTY;

@@ -140,7 +140,7 @@ class ScanRegistryTest {
             var registry = registry(4);
             var nulls = new PinnedSnapshots(null, null, source(() -> null));
             var scanId = registry.reserve(ALL, TERM, store.generation());
-            assertFalse(registry.capture(scanId, TERM, true, store.generation(), nulls));
+            assertFalse(registry.capture(scanId, TERM, 3, true, store.generation(), nulls));
             assertEquals(0, registry.size(), "a null snapshot releases the reservation");
             assertEquals(0, nulls.pinned());
 
@@ -148,7 +148,7 @@ class ScanRegistryTest {
                 throw new IllegalStateException("Injected snapshot failure");
             }));
             var second = registry.reserve(ALL, TERM, store.generation());
-            assertFalse(registry.capture(second, TERM, true, store.generation(), throwing));
+            assertFalse(registry.capture(second, TERM, 3, true, store.generation(), throwing));
             assertEquals(0, registry.size());
 
             var third = registry.reserve(ALL, TERM, store.generation());
@@ -275,7 +275,7 @@ class ScanRegistryTest {
         assertEquals(0, store.pins().pinned(), "every snapshot was released before the database closed");
 
         var late = registry.reserve(ALL, TERM, store.generation());
-        assertFalse(registry.capture(late, TERM, true, store.generation(), store.pins()),
+        assertFalse(registry.capture(late, TERM, 3, true, store.generation(), store.pins()),
                 "a late marker cannot pin a closed generation");
         registry.release(kept);
         registry.release(borrowed);
@@ -393,6 +393,72 @@ class ScanRegistryTest {
         }
     }
 
+    /** ADR 0013 decision 2: whatever takes the pin of a round away before its release also ends the hold. */
+    @Test
+    void aRoundHoldsFromItsPinUntilItsReleaseOrTheLossOfThePin() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var hold = new AnswerHold(now::get, new HeldBytes(1_000), ignored -> {});
+            var registry = new ScanRegistry(now::get, 4, ScanRegistry.LEASE, ScanRegistry.TERMINAL_HOLD, hold);
+            var losses = List.<Runnable>of(() -> registry.cancelRound(id(1)), registry::releaseAll,
+                    () -> registry.releaseGeneration(store.generation()), () -> {
+                        hold.useLimit(ScanRegistry.LEASE.multipliedBy(2));
+                        now.addAndGet(ScanRegistry.LEASE.toNanos());
+                        registry.expire();
+                    });
+            for (int loss = 0; loss < losses.size(); loss++) {
+                registry.reserveRound(id(1), ROUND, TERM, store.generation());
+                assertFalse(hold.holds(), "a reservation holds nothing");
+                assertTrue(registry.capture(id(1), TERM, 7, true, store.generation(), store.pins()));
+                assertTrue(hold.holds());
+                losses.get(loss).run();
+                assertFalse(hold.holds(), "loss " + loss);
+                assertNothingPinned(store, registry, id(1), "after loss " + loss);
+                assertFalse(registry.releaseRound(id(1)), "the release comes too late");
+                now.addAndGet(4 * ScanRegistry.LEASE.toNanos());
+            }
+
+            registry.reserveRound(id(1), ROUND, TERM, store.generation());
+            assertThrows(IllegalArgumentException.class,
+                    () -> registry.reserveRound(id(1), ROUND, TERM, store.generation()), "one pin for one attempt");
+            assertTrue(registry.capture(id(1), TERM, 8, true, store.generation(), store.pins()));
+            registry.reserveRound(id(2), ROUND, TERM, store.generation());
+            assertFalse(registry.capture(id(2), TERM, 9, true, store.generation(), store.pins()));
+            assertNothingPinnedFor(registry, id(2));
+            assertTrue(hold.holds(), "the refused round did not end the hold of the other one");
+            assertTrue(registry.releaseRound(id(1)));
+            assertFalse(hold.holds());
+            assertTrue(registry.captured(id(1)).isPresent(), "the pin stays for the scans of the round");
+            assertFalse(registry.releaseRound(id(1)), "a second release does not count");
+            assertNothingPinned(store, registry, id(1), "after it");
+        }
+    }
+
+    @Test
+    void aRoundWithoutASnapshotOrOnAFormerLeaderHoldsNothing() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var hold = new AnswerHold(now::get, new HeldBytes(1_000), ignored -> {});
+            var registry = new ScanRegistry(now::get, 4, ScanRegistry.LEASE, ScanRegistry.TERMINAL_HOLD, hold);
+            registry.reserveRound(id(1), ROUND, TERM, store.generation());
+            assertFalse(registry.capture(id(1), TERM, 7, true, store.generation(),
+                    new PinnedSnapshots(null, null, source(() -> null))));
+            assertFalse(hold.holds());
+            registry.reserveRound(id(2), ROUND, TERM, store.generation());
+            assertFalse(registry.capture(id(2), TERM, 8, false, store.generation(), store.pins()));
+            registry.reserveRound(id(3), ROUND, TERM, store.generation());
+            assertFalse(registry.capture(id(3), TERM + 1, 9, true, store.generation(), store.pins()));
+            assertFalse(hold.holds());
+            assertEquals(0, registry.size());
+            assertThrows(IllegalArgumentException.class, () -> registry.reserveRound(
+                    ByteString.copyFromUtf8("short"), ROUND, TERM, store.generation()));
+        }
+    }
+
+    private static final RoundOrder ROUND = new RoundOrder(1, "n1", "n1", 1);
+
+    private static void assertNothingPinnedFor(ScanRegistry registry, ByteString attempt) {
+        assertTrue(registry.captured(attempt).isEmpty());
+    }
+
     private static void assertNothingPinned(RocksPointStore store, ScanRegistry registry, ByteString scanId,
             String path) throws IOException {
         assertEquals(0, store.liveSnapshots(), "no snapshot " + path);
@@ -411,7 +477,7 @@ class ScanRegistryTest {
     }
 
     private static RocksPointStore.AfterMarker capture(ScanRegistry registry, RocksPointStore store, boolean leader) {
-        return (term, marker) -> registry.capture(marker.scanId(), term, leader, store.generation(), store.pins());
+        return (term, marker) -> registry.capture(marker.scanId(), term, 0, leader, store.generation(), store.pins());
     }
 
     private static void put(RocksPointStore store, long index, String key, String value) throws IOException {

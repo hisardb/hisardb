@@ -741,7 +741,7 @@ class ScanPagesTest {
             throws IOException {
         var scanId = registry.reserve(query, TERM, store.generation());
         store.apply(TERM, ++index, new PointCommand.ScanMarker(scanId),
-                (term, marker) -> registry.capture(marker.scanId(), term, true, store.generation(), store.pins()));
+                (term, marker) -> registry.capture(marker.scanId(), term, 0, true, store.generation(), store.pins()));
         return registry.captured(scanId).orElseThrow();
     }
 

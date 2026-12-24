@@ -359,7 +359,7 @@ final class RatisPointNode implements AutoCloseable {
             machine.useCheckpointTrigger(RaftServerConfigKeys.Snapshot.autoTriggerThreshold(raftProperties));
             long submissionTimeout = submissionTimeout(raftProperties);
             scans = new ScanRegistry(System::nanoTime, ScanRegistry.MAX_PINS, scanLease(raftProperties),
-                    scanTerminalHold(raftProperties));
+                    scanTerminalHold(raftProperties), new AnswerHold(limits.heldAnswers()));
             machine.useScans(scans);
             var record = recovering ? InstallRecord.read(directory) : List.<PointRecoveryWitness.Position>of();
             for (var position : record) {
@@ -1250,25 +1250,20 @@ final class RatisPointNode implements AutoCloseable {
      * anyway.
      */
     CompletableFuture<ScanRegistry.Captured> openScan(ScanQuery query) {
-        return openScan(query, () -> {});
+        return openScan(query, () -> {}, () -> {});
     }
 
     /**
      * Like {@link #openScan(ScanQuery)}; {@code settled} runs once when the marker's submission has ended, or at once
      * if nothing was submitted. A cancelled acquisition completes before that, while its marker is still proposed.
+     * {@code held} runs before that if a round holds the group's answers, this one included (ADR 0013).
      */
-    CompletableFuture<ScanRegistry.Captured> openScan(ScanQuery query, Runnable settled) {
+    CompletableFuture<ScanRegistry.Captured> openScan(ScanQuery query, Runnable settled, Runnable held) {
         ByteString scanId;
-        long term;
         try {
             stateMachine.ensureReady();
             stateMachine.requireOwned(query);
-            var info = server.getDivision(groupId).getInfo();
-            term = info.getCurrentTerm();
-            if (!info.isLeader() || info.getCurrentTerm() != term) {
-                throw new UnavailableException("The local node is not the leader");
-            }
-            scanId = scans.reserve(query, term, stateMachine.storeGeneration());
+            scanId = scans.reserve(query, leadingTerm(), stateMachine.storeGeneration());
         } catch (IOException | RuntimeException failure) {
             settled.run();
             return CompletableFuture.failedFuture(failure);
@@ -1280,7 +1275,7 @@ final class RatisPointNode implements AutoCloseable {
                 scans.release(scanId);
             }
         });
-        submit(new PointCommand.ScanMarker(scanId)).whenComplete((applied, failure) -> {
+        propose(new PointCommand.ScanMarker(scanId), held).whenComplete((applied, failure) -> {
             try {
                 acquired(scanId, result, failure);
             } finally {
@@ -1288,6 +1283,73 @@ final class RatisPointNode implements AutoCloseable {
             }
         });
         return result;
+    }
+
+    private long leadingTerm() throws IOException {
+        var info = server.getDivision(groupId).getInfo();
+        long term = info.getCurrentTerm();
+        if (!info.isLeader() || info.getCurrentTerm() != term) {
+            throw new UnavailableException("The local node is not the leader");
+        }
+        return term;
+    }
+
+    /** The answer to the request of a round for a pin. Without a pin it says when to ask again. */
+    record RoundPin(boolean pinned, AnswerHold.Standing standing) {}
+
+    /**
+     * Pins this group for a round of a snapshot over several groups and holds its answers from then on (ADR 0013
+     * decisions 1 and 2). Exactly one of {@link #releaseRound} and {@link #cancelRound} must follow, also if this fails
+     * or its answer is late; the hold ends at its limit anyway. The answer has no pin if the group holds, pauses or
+     * keeps its place for another round.
+     */
+    CompletableFuture<RoundPin> pinRound(ByteString attempt, RoundOrder order) {
+        try {
+            stateMachine.ensureReady();
+            scans.reserveRound(attempt, order, leadingTerm(), stateMachine.storeGeneration());
+        } catch (IOException | RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+        scans.hold().ask(order);
+        return propose(new PointCommand.ScanMarker(attempt), null).handle((applied, failure) -> {
+            if (failure != null) {
+                scans.cancelRound(attempt);
+                throw failure instanceof CompletionException wrapped ? wrapped : new CompletionException(failure);
+            }
+            return new RoundPin(scans.captured(attempt).isPresent(), scans.hold().standing(order));
+        });
+    }
+
+    /**
+     * The round has all pins that its scans of this group need: lets the answers go at once and then commits a second
+     * marker, which proves that no other leader has answered since the pin. Completes with the view of the round only if
+     * the hold ran until now and that marker committed in the term of the pin on the same store generation. The caller
+     * must not send this before it knows all these pins.
+     */
+    CompletableFuture<ScanRegistry.Captured> releaseRound(ByteString attempt) {
+        var view = scans.captured(attempt);
+        if (!scans.releaseRound(attempt) || view.isEmpty()) {
+            return CompletableFuture.failedFuture(new ScanRestartRequired(
+                    "The group does not hold for this round any more"));
+        }
+        return confirmScan(view.get());
+    }
+
+    /** The round gives up its attempt: a hold ends, and a marker that applies later pins nothing. */
+    void cancelRound(ByteString attempt) {
+        scans.cancelRound(attempt);
+    }
+
+    /** Whether a round could pin now. Keeps the group's place for it, without a commit and without a hold. */
+    AnswerHold.Standing askRound(RoundOrder order) throws IOException {
+        stateMachine.ensureReady();
+        leadingTerm();
+        return scans.hold().ask(order);
+    }
+
+    /** The round ended or has another order now. */
+    void giveBackRound(RoundOrder order) {
+        scans.hold().giveBack(order);
     }
 
     private void acquired(ByteString scanId, CompletableFuture<ScanRegistry.Captured> result, Throwable failure) {
@@ -1367,7 +1429,8 @@ final class RatisPointNode implements AutoCloseable {
             return CompletableFuture.failedFuture(failure);
         }
         var result = new CompletableFuture<ScanRegistry.Captured>();
-        submit(new PointCommand.ScanMarker(view.scanId())).whenComplete((applied, failure) -> {
+        // Not held: the page belongs to a view that was handed out before.
+        propose(new PointCommand.ScanMarker(view.scanId()), null).whenComplete((applied, failure) -> {
             try {
                 if (failure != null) {
                     Throwable cause = failure instanceof CompletionException c && c.getCause() != null
@@ -1457,6 +1520,15 @@ final class RatisPointNode implements AutoCloseable {
 
     /** {@link #submit} without the check of a bootstrap, apart so that tests can reach the check at the apply. */
     CompletableFuture<PointResult> propose(PointCommand command) {
+        return propose(command, () -> {});
+    }
+
+    /**
+     * Every answer that the state machine decides leaves through here, so this is where a round holds it back (ADR 0013
+     * decision 2). {@code onHeld} runs if it waits. Only markers that show a client nothing new pass null and never
+     * wait. A failure says at most that the outcome is unknown, so it does not wait either.
+     */
+    private CompletableFuture<PointResult> propose(PointCommand command, Runnable onHeld) {
         try {
             var space = storage;
             var debt = replayDebt;
@@ -1508,12 +1580,26 @@ final class RatisPointNode implements AutoCloseable {
                 }
                 debt.settle();
             });
-            return settled
+            var left = new CompletableFuture<RaftClientReply>();
+            settled.whenComplete((reply, failure) -> {
+                Runnable leave = failure != null ? () -> left.completeExceptionally(failure) : () -> left.complete(reply);
+                if (onHeld != null && failure == null && reply.isSuccess()
+                        && reply.getMessage() instanceof RatisPointStateMachine.LocalResult decided) {
+                    scans.hold().answer(decided.index(), answerBytes(decided.result()), onHeld, leave);
+                } else {
+                    leave.run();
+                }
+            });
+            return left
                     .handle((reply, failure) -> complete(reply, failure, command))
                     .orTimeout(submissionTimeoutMillis, TimeUnit.MILLISECONDS);
         } catch (IOException | RuntimeException failure) {
             return CompletableFuture.failedFuture(failure);
         }
+    }
+
+    private static long answerBytes(PointResult result) {
+        return AnswerHold.ANSWER_BYTES + (result instanceof PointResult.Found found ? found.value().size() : 0);
     }
 
     /** Whether Ratis refused a request before appending it to its log (ADR 0009 decision C2 releases its reservation). */

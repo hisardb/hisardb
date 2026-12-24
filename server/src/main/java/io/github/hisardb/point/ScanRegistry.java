@@ -20,9 +20,12 @@ import java.util.function.LongSupplier;
  * marker is submitted, which charges the pin budget. The marker's apply moves it once to captured, with a pinned
  * snapshot, or the reservation is released. Every release returns the budget and the pin.
  *
- * <p>The monitor sits between the store monitor and the {@link PinnedSnapshots} monitor in the lock order: capture
- * takes it inside ordered apply, and it calls only into {@link PinnedSnapshots} while held. It never takes the
- * state-machine or store monitor and never waits.
+ * <p>A round of a snapshot over several groups reserves a pin in the same way (ADR 0013). Its capture also begins the
+ * {@link AnswerHold} of the group, and whatever takes the pin away before the round released the group ends that hold.
+ *
+ * <p>The monitor sits between the store monitor and the monitors of {@link PinnedSnapshots} and {@link AnswerHold} in
+ * the lock order: capture takes it inside ordered apply, and it calls only into these two while held. It never takes
+ * the state-machine or store monitor and never waits.
  */
 final class ScanRegistry implements AutoCloseable {
     static final int MAX_PINS = 64;
@@ -42,6 +45,7 @@ final class ScanRegistry implements AutoCloseable {
     private final long terminalHoldNanos;
     private final SecureRandom random = new SecureRandom();
     private final Map<ByteString, View> views = new HashMap<>();
+    private final AnswerHold hold;
     private long releaseFailures;
     private ScheduledExecutorService sweeper;
     private boolean closed;
@@ -58,6 +62,9 @@ final class ScanRegistry implements AutoCloseable {
         }
     }
 
+    /** A round pins the whole range of the group. */
+    private static final ScanQuery WHOLE_GROUP = new ScanQuery(null, null, ScanQuery.MAX_ROWS);
+
     /** What a captured view is bound to (ADR 0004 decision 4). */
     record Captured(ByteString scanId, ScanQuery query, long term, ByteString generation) {}
 
@@ -66,17 +73,25 @@ final class ScanRegistry implements AutoCloseable {
         final ScanQuery query;
         final long term;
         final ByteString generation;
+        /** The round that the pin belongs to and when it was asked for, or null for a scan of one group. */
+        final RoundOrder round;
+        final long received;
+        /** The round released the group in time. */
+        boolean letGo;
         long deadline;
         /** Its terminal continuation page was read; the view only waits for a replay. */
         boolean finished;
         PinnedSnapshots pins;
         PinnedSnapshots.Pin pin;
 
-        View(ByteString scanId, ScanQuery query, long term, ByteString generation, long deadline) {
+        View(ByteString scanId, ScanQuery query, long term, ByteString generation, RoundOrder round, long received,
+                long deadline) {
             this.scanId = scanId;
             this.query = query;
             this.term = term;
             this.generation = generation;
+            this.round = round;
+            this.received = received;
             this.deadline = deadline;
         }
 
@@ -98,6 +113,10 @@ final class ScanRegistry implements AutoCloseable {
     }
 
     ScanRegistry(LongSupplier nanos, int maxPins, Duration lease, Duration terminalHold) {
+        this(nanos, maxPins, lease, terminalHold, new AnswerHold(new HeldBytes(HeldBytes.MAX)));
+    }
+
+    ScanRegistry(LongSupplier nanos, int maxPins, Duration lease, Duration terminalHold, AnswerHold hold) {
         if (maxPins < 1 || lease.isNegative() || lease.isZero() || terminalHold.isNegative()) {
             throw new IllegalArgumentException("Invalid scan registry limits");
         }
@@ -105,6 +124,12 @@ final class ScanRegistry implements AutoCloseable {
         this.maxPins = maxPins;
         this.leaseNanos = lease.toNanos();
         this.terminalHoldNanos = terminalHold.toNanos();
+        this.hold = Objects.requireNonNull(hold, "hold");
+    }
+
+    /** What keeps the answers of this group back during a round. */
+    AnswerHold hold() {
+        return hold;
     }
 
     /** Expires leases on a timer as well as on access. Stopped by {@link #close()}. */
@@ -133,7 +158,35 @@ final class ScanRegistry implements AutoCloseable {
      */
     synchronized ByteString reserve(ScanQuery query, long term, ByteString generation) throws IOException {
         Objects.requireNonNull(query, "query");
-        Objects.requireNonNull(generation, "generation");
+        requireRoom();
+        ByteString scanId;
+        do {
+            byte[] bytes = new byte[PointCommand.IDENTITY_BYTES];
+            random.nextBytes(bytes);
+            scanId = ByteString.copyFrom(bytes);
+        } while (views.containsKey(scanId));
+        put(scanId, query, term, generation, null);
+        return scanId;
+    }
+
+    /**
+     * Reserves the pin of a round, like {@link #reserve}. The coordinator chooses the ID of the attempt, so that it can
+     * cancel it before it has an answer.
+     */
+    synchronized void reserveRound(ByteString attempt, RoundOrder round, long term, ByteString generation)
+            throws IOException {
+        if (attempt.size() != PointCommand.IDENTITY_BYTES) {
+            throw new IllegalArgumentException("The ID of an attempt holds " + PointCommand.IDENTITY_BYTES + " bytes");
+        }
+        Objects.requireNonNull(round, "round");
+        requireRoom();
+        if (views.containsKey(attempt)) {
+            throw new IllegalArgumentException("The attempt has a pin already");
+        }
+        put(attempt, WHOLE_GROUP, term, generation, round);
+    }
+
+    private void requireRoom() throws IOException {
         if (closed) {
             throw new RatisPointNode.UnavailableException("The point node is closing");
         }
@@ -141,14 +194,34 @@ final class ScanRegistry implements AutoCloseable {
         if (views.size() >= maxPins && !evictFinished()) {
             throw new CapacityExhausted();
         }
-        ByteString scanId;
-        do {
-            byte[] bytes = new byte[PointCommand.IDENTITY_BYTES];
-            random.nextBytes(bytes);
-            scanId = ByteString.copyFrom(bytes);
-        } while (views.containsKey(scanId));
-        views.put(scanId, new View(scanId, query, term, generation, nanos.getAsLong() + leaseNanos));
-        return scanId;
+    }
+
+    private void put(ByteString id, ScanQuery query, long term, ByteString generation, RoundOrder round) {
+        long now = nanos.getAsLong();
+        views.put(id, new View(id, query, term, Objects.requireNonNull(generation, "generation"), round, now,
+                now + leaseNanos));
+    }
+
+    /**
+     * The round lets the group go. If its hold ran until now, the hold ends and the pin stays for the scans of the
+     * round. Otherwise the pin goes too, and this returns false.
+     */
+    synchronized boolean releaseRound(ByteString attempt) {
+        var view = views.get(attempt);
+        if (view == null || view.round == null || !view.captured() || !hold.release(attempt, true)) {
+            cancelRound(attempt);
+            return false;
+        }
+        view.letGo = true;
+        return true;
+    }
+
+    /** The round gives up the attempt, wherever it is. A marker that applies later pins and holds nothing. */
+    synchronized void cancelRound(ByteString attempt) {
+        var view = views.get(attempt);
+        if (view != null && view.round != null) {
+            releaseLocked(view);
+        }
     }
 
     /**
@@ -156,8 +229,11 @@ final class ScanRegistry implements AutoCloseable {
      * only for a live reservation of this process whose term equals the marker entry's term and whose generation is
      * the applying store's, and only while this node applies as leader. A reservation that fails any of these checks
      * is released. Never throws: a failed capture fails only its scan, never the apply.
+     *
+     * <p>For a round the hold begins in this step too, for the entries after {@code index}. If the group cannot hold for
+     * it now, the round gets no pin.
      */
-    synchronized boolean capture(ByteString scanId, long entryTerm, boolean leader, ByteString generation,
+    synchronized boolean capture(ByteString scanId, long entryTerm, long index, boolean leader, ByteString generation,
             PinnedSnapshots pins) {
         var view = views.get(scanId);
         if (view == null || view.captured()) {
@@ -169,6 +245,10 @@ final class ScanRegistry implements AutoCloseable {
             return false;
         }
         try {
+            if (view.round != null && !hold.begin(scanId, view.round, view.received, index)) {
+                releaseLocked(view);
+                return false;
+            }
             view.pin = pins.pin();
             view.pins = pins;
             return true;
@@ -310,6 +390,10 @@ final class ScanRegistry implements AutoCloseable {
 
     private void releaseLocked(View view) {
         views.remove(view.scanId);
+        if (view.round != null && !view.letGo) {
+            // The scans of the round have failed, so nobody needs the hold any more.
+            hold.release(view.scanId, false);
+        }
         if (view.captured()) {
             try {
                 view.pins.release(view.pin);

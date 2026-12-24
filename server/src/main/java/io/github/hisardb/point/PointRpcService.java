@@ -31,7 +31,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -59,12 +58,8 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     /** The voter's instance that serves now. It is empty while the voter restarts, and another one after it. */
     private final Supplier<Optional<RatisPointNode>> nodes;
     private final Clock clock;
-    /**
-     * The scan requests served at once, each from its marker to its reply (M1-03e3). A request holds up to 2 MiB of
-     * rows and its serialized response, and each one proposes a Raft entry; one beyond the limit is refused before
-     * anything is proposed.
-     */
-    private final Semaphore pageSlots;
+    /** The scan requests served at once. One beyond the limit is refused before anything is proposed. */
+    private final PageSlots pageSlots;
     /** Reads pages off the Ratis reply threads; one thread per slot, so no read waits in a queue. */
     private final ExecutorService pageReaders;
 
@@ -75,7 +70,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         this.nodes = Objects.requireNonNull(nodes);
         this.routed = routed;
         this.clock = Objects.requireNonNull(clock);
-        this.pageSlots = new Semaphore(limit);
+        this.pageSlots = new PageSlots(limit);
         var readers = new java.util.concurrent.ThreadPoolExecutor(limit, limit, 60, java.util.concurrent.TimeUnit.SECONDS,
                 new java.util.concurrent.LinkedBlockingQueue<>(), task -> {
                     var thread = new Thread(task, "point-scan-page");
@@ -211,29 +206,31 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                         // An empty interval needs neither consensus nor a view.
                         page = CompletableFuture.completedFuture(new ScanPages.Page(List.of(), null));
                     } else {
-                        if (!pageSlots.tryAcquire()) {
+                        // The slot is held until the page is answered and the marker's submission has ended: a
+                        // cancelled start answers at once while its marker is still proposed.
+                        var slot = pageSlots.take(2);
+                        if (slot == null) {
                             response.onError(pagesBusy());
                             return;
                         }
-                        // The slot is held until the page is answered and the marker's submission has ended: a
-                        // cancelled start answers at once while its marker is still proposed.
-                        done = slotParts(2);
-                        var acquisition = node.openScan(query, done);
+                        done = slot::end;
+                        var acquisition = node.openScan(query, done, slot::release);
                         // A caller that leaves before the view is delivered gives its reservation back.
                         context.addListener(cancelled -> acquisition.cancel(false), Runnable::run);
-                        page = acquisition.thenApplyAsync(view -> read(node, () -> pages.first(view), view, true),
-                                pageReaders);
+                        page = acquisition.thenCompose(view -> slot.again().thenApplyAsync(
+                                mayRead -> read(node, () -> pages.first(view), view, true), pageReaders));
                     }
                 }
                 case CONTINUATION -> {
                     start = false;
                     var continuation = pages.resolve(request.getContinuation());
-                    if (!pageSlots.tryAcquire()) {
+                    var slot = pageSlots.take(1);
+                    if (slot == null) {
                         // The view stays: the same request can be retried.
                         response.onError(pagesBusy());
                         return;
                     }
-                    done = slotParts(1);
+                    done = slot::end;
                     page = node.confirmScan(continuation.view()).thenApplyAsync(
                             view -> read(node, () -> pages.next(continuation), view, false), pageReaders);
                 }
@@ -259,16 +256,6 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                 answered.run();
             }
         });
-    }
-
-    /** Releases one taken slot when it has run {@code parts} times. */
-    private Runnable slotParts(int parts) {
-        var left = new java.util.concurrent.atomic.AtomicInteger(parts);
-        return () -> {
-            if (left.decrementAndGet() == 0) {
-                pageSlots.release();
-            }
-        };
     }
 
     private static RuntimeException pagesBusy() {
