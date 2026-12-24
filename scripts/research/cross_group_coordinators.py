@@ -14,8 +14,7 @@ ordered  each node pins one group after the other in the order of the map and wa
 single   one node coordinates for all; scans that wait go together (the design)
 
 Usage: python3 scripts/research/cross_group_coordinators.py [seconds of simulated time]
-       python3 scripts/research/cross_group_coordinators.py two [seconds]
-The second form has two coordinators that never hear of each other, and one slow group.
+Several coordinators with all rules of the design: cross_group_two_coordinators.py
 """
 import heapq
 import multiprocessing
@@ -26,14 +25,12 @@ GROUPS = 12
 
 
 class Sim:
-    def __init__(self, rule, nodes, rate, one_way, share, seed, seconds, slow=0.0, jitter=True, spread=False):
+    def __init__(self, rule, nodes, rate, one_way, share, seed, seconds):
         self.rule, self.nodes, self.rate, self.one_way, self.share = rule, nodes, rate, one_way, share
-        self.slow, self.jitter, self.spread = slow, jitter, spread
         self.random = random.Random(seed)
         self.counter = [0] * nodes          # the highest number that a coordinator has heard of
         self.heard = [0] * GROUPS           # and a group
         self.kept = [None] * GROUPS         # the oldest number a group has heard of, and until when it keeps its place
-        self.tries = []
         self.end = seconds * 1000.0
         self.now, self.queue, self.serial = 0.0, [], 0
         self.holder = [None] * GROUPS       # the round a group holds for
@@ -51,13 +48,9 @@ class Sim:
 
     def message(self, a, b):
         """One way between two nodes; group g is led by node g modulo nodes."""
-        return 0.05 if a == b else self.one_way * (self.random.uniform(0.9, 1.3) if self.jitter else 1)
+        return 0.05 if a == b else self.one_way * self.random.uniform(0.9, 1.3)
 
-    def commit(self, g=None):
-        if g == GROUPS - 1 and self.slow:
-            return self.slow * (self.random.uniform(0.8, 1.2) if self.jitter else 1)
-        if not self.jitter:
-            return 2 * self.one_way + 1
+    def commit(self):
         # One round trip to a follower and a sync; now and then a slow sync.
         sync = self.random.lognormvariate(0.0, 0.5)
         return 2 * self.one_way + sync + (self.random.uniform(5, 30) if self.random.random() < 0.01 else 0)
@@ -88,10 +81,8 @@ class Sim:
             scans, self.waiting[node] = self.waiting[node], []
             wait = max(0.0, max(self.free_at) - self.now) if self.rule == 'single' else 0.0
             self.counter[node] += 1
-            # A round may read a part of the groups; the parts overlap.
-            first = self.random.randrange(GROUPS - 3) if self.spread else 0
-            groups = list(range(first, first + 4)) if self.spread else list(range(GROUPS))
-            self.running[node] = dict(node=node, scans=scans, ticket=(self.counter[node], node), tries=0, groups=groups)
+            self.running[node] = dict(node=node, scans=scans, ticket=(self.counter[node], node), tries=0,
+                                      groups=range(GROUPS))
             self.at(wait, self.attempt, self.running[node])
 
     def attempt(self, scan):
@@ -107,7 +98,7 @@ class Sim:
     def arrives(self, scan, g, attempt):
         if self.rule == 'ticket':
             self.keep(scan, g)
-        self.at(self.commit(g), self.pin, scan, g, attempt)
+        self.at(self.commit(), self.pin, scan, g, attempt)
 
     def keep(self, scan, g):
         self.heard[g] = max(self.heard[g], scan['ticket'][0])
@@ -194,8 +185,7 @@ class Sim:
             return
         for h in scan['groups']:
             self.at(self.message(scan['node'], h % self.nodes), self.release, scan, h, True)
-        self.tries.append(scan['tries'])
-        self.at(max(self.message(scan['node'], h % self.nodes) * 2 + self.commit(h) for h in scan['groups']),
+        self.at(max(self.message(scan['node'], h % self.nodes) * 2 + self.commit() for h in scan['groups']),
                 self.finish, scan)
 
     def release(self, scan, g, complete=False):
@@ -214,34 +204,15 @@ class Sim:
 
 
 def job(args):
-    rule, nodes, rate, one_way, share, seconds, *more = args
-    sim = Sim(rule, nodes, rate, one_way, share, 1, seconds, *more).run()
+    rule, nodes, rate, one_way, share, seconds = args
+    sim = Sim(rule, nodes, rate, one_way, share, 1, seconds).run()
     times = sorted(sim.latency) or [float('nan')]
     pick = lambda q: times[min(len(times) - 1, int(q * len(times)))]
     return args, (sim.arrived, len(sim.latency), pick(0.5), pick(0.99), times[-1],
-                  sim.refused / max(1, sim.attempts), max(sim.held) / sim.end, max(sim.tries, default=0))
-
-
-def two(seconds):
-    print('Two coordinators that hear of each other only through the groups, 50 scans a second at each, 5 ms one way')
-    print('| Rule | Groups of a scan | Commit in one group | Times vary | Scans done | Median / p99 / longest ms |'
-          ' Most attempts of a round | Refused | Time held |')
-    print('| --- | --- | --- | --- | --- | --- | --- | --- | --- |')
-    jobs = [(rule, 2, 50.0, 5.0, share, seconds, slow, jitter, spread) for spread in (False, True)
-            for slow in (0.0, 30.0, 100.0) for jitter in (False, True)
-            for rule, share in (('random', 1), ('ticket', 1), ('ticket', 0.25))]
-    with multiprocessing.Pool(3) as pool:
-        for args, (arrived, done, mid, high, most, refused, held, tries) in pool.imap(job, jobs):
-            rule, _, _, _, share, _, slow, jitter, spread = args
-            print(f"| {rule}{'' if share == 1 else ', at most 25% held'} | {'4 of 12' if spread else 'all'} |"
-                  f" {f'{slow:.0f} ms' if slow else 'as the others'} | {'yes' if jitter else 'no'} |"
-                  f' {done / max(1, arrived):.1%} | {mid:.0f} / {high:.0f} / {most:.0f} | {tries} | {refused:.0%} |'
-                  f' {held:.0%} |', flush=True)
+                  sim.refused / max(1, sim.attempts), max(sim.held) / sim.end)
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] == 'two':
-        return two(float(sys.argv[2]) if len(sys.argv) > 2 else 60)
     seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 60
     jobs = [(rule, nodes, 50.0, one_way, share, seconds)
             for one_way in (0.25, 1.0, 5.0)
@@ -251,7 +222,7 @@ def main():
     print('| One way | Nodes | Rule | Scans done | Median / p99 / longest ms | Refused attempts | Time held |')
     print('| --- | --- | --- | --- | --- | --- | --- |')
     with multiprocessing.Pool(3) as pool:
-        for (rule, nodes, _, one_way, share, *_), (arrived, done, mid, high, most, refused, held, _) in pool.imap(job, jobs):
+        for (rule, nodes, _, one_way, share, _), (arrived, done, mid, high, most, refused, held) in pool.imap(job, jobs):
             name = rule if share == 1 else f'{rule}, at most {share:.0%} held'
             print(f'| {one_way} ms | {nodes} | {name} | {done / max(1, arrived):.1%} | {mid:.0f} / {high:.0f} / {most:.0f} |'
                   f' {refused:.0%} | {held:.0%} |', flush=True)

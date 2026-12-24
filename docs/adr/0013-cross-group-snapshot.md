@@ -1,6 +1,6 @@
 # ADR 0013 | One snapshot over several groups: withheld replies and one coordinator
 
-**Status:** proposed (December 24, 2026). The maintainer selected the protocol, withheld replies with shared snapshots, on December 24, 2026, and asked to see this design before any code. Evidence for the choice: [the experiment](../research/2026-12-24-cross-group-snapshot.md). An independent review of the first draft found that its rule for two coordinators could keep both from ever finishing; decision 4 has the corrected rule. This ADR fills the open part of [ADR 0002](0002-ordered-keyspace-and-replication.md) decision 7.
+**Status:** proposed (December 24, 2026). The maintainer selected the protocol, withheld replies with shared snapshots, on December 24, 2026, and asked to see this design before any code. Evidence for the choice: [the experiment](../research/2026-12-24-cross-group-snapshot.md). An independent review, in two rounds, found no fault in the safety argument, but three ways in which coordinators could block scans. Decision 4 has the corrected rules. This ADR fills the open part of [ADR 0002](0002-ordered-keyspace-and-replication.md) decision 7.
 
 ## What it gives
 
@@ -80,15 +80,18 @@ So there is one order of everything that agrees with what each client saw and wi
 **Two at a time are possible,** for example when a leader changes or the network is cut in part. The result stays correct by decision 2. For progress there is a fixed rule that does not depend on chance:
 
 - A scan gets a **number** when its first coordinator takes it, and keeps it for all attempts, also when another coordinator goes on with it. The number is one higher than the highest that this coordinator has heard of; the ID of the node decides between equal numbers. A round has the lowest number of its scans. No clock is involved.
+- Rounds are **ordered** by this number, then by the coordinator that runs them and the ID of its start. So two rounds are never equal, even if a node has given its scan to a second coordinator while the first one goes on, or if a coordinator has started again and counts from the beginning.
 - Each group remembers the highest number it has heard of and tells it in every answer. So a coordinator that starts late catches up, and only a few later scans can get a lower number than a waiting one.
-- Each group **keeps a place** for the lowest number that has asked and not yet been served. Until then it pins for no higher number. It also refuses while it holds or pauses, for every number. It says how long.
-- A round that was refused in one group releases the others at once. Then it **asks** its groups, without a commit and without a hold, until all of them are free and keep its place. Only then does it send markers again.
-- A place is kept for 1 s after the last request for it, so a coordinator that died blocks nobody for longer. A scan gives its places back if one of its groups does not answer a question within 150 ms. So a round that cannot succeed does not keep others out.
+- A group has been **asked** by a question or by a marker. A round has been **served** when its release arrives in time.
+- Each group **keeps a place** for the lowest round that has asked and has not been served. Until then it pins for no higher one. It also refuses while it holds or pauses, for every round. It says how long.
+- When a round ends or its order changes, the coordinator **gives its places back** in every group that does not go on with the same order. Otherwise a scan that has long ended would keep its place.
+- A round that was refused in one group releases the others at once. Then it **asks** its groups, without a commit and without a hold, at least every 250 ms, until all of them are free and keep its place. Only then does it send markers again.
+- A place is kept for 1 s after the last request for it, so a coordinator that died blocks nobody for longer. A question needs no commit, so a group that does not answer one within 150 ms counts as not reachable. The round then gives its places back, and the scans of that group go to the next coordinator. So a round that cannot succeed does not keep others out.
 - A refusal names the other coordinator. The one whose group comes later in the map sends its scans to the other one, if it can reach it.
 
-*Why this ends:* the numbers have one order for all groups. The round with the lowest number is refused only for holds and pauses that run already, and both have limits. After that every group keeps its place, and no other round can pin in between.
+*Why this ends:* the numbers have one order for all groups. The lowest round is refused only for holds and pauses that run already, and both have limits. After that every group keeps its place, and no other round can pin in between.
 
-*What was wrong in the first draft:* a round carried its age, measured anew for each attempt, and an older round ended the hold of a younger one. An age that was measured later looks older. With one slow group two coordinators could end each other's holds until the deadline.
+*What the review found in the drafts:* first a round carried its age, measured anew for each attempt, and an older round ended the hold of a younger one. An age that was measured later looks older, so two coordinators could end each other's holds until the deadline. Then, with the numbers, a scan that had ended could still keep its place for a second, and two rounds with the same number could refuse each other again and again.
 
 **Why not something simpler.** A [simulation](../../scripts/research/cross_group_coordinators.py) with 12 groups, 50 scans a second at every node and a round trip of 2 ms between nodes. Its times are assumptions; only the comparison counts. The command is `python3 scripts/research/cross_group_coordinators.py 60`.
 
@@ -105,16 +108,21 @@ So there is one order of everything that agrees with what each client saw and wi
 - *One group after the other in a fixed order:* no refusals, but the first group holds while all others are pinned.
 - *Sharing one hold between coordinators in each group:* can work, but two rounds can each wait for a hold that the other keeps open. It needs a rule like the numbers as well and is harder to check.
 
-**Two coordinators that hear of each other only through the groups,** simulated with 50 scans a second at each, a round trip of 10 ms and the limit of 25% (`... cross_group_coordinators.py two 60`):
+**Several coordinators that hear of each other only through the groups:** a [second simulation](../../scripts/research/cross_group_two_coordinators.py) follows the rules above and the limits of decision 5. It has 20 scans a second at each coordinator, a round trip of 10 ms, commits of 12 ms, all times ±30%, and six runs for each case. With all rules every scan completed. Most cases also ran without the rule that they are about:
 
-| Groups of a scan | Commit in one of the groups | Median / p99 / longest | Most attempts of a round |
+| Case | With all rules: median / p99 / longest | Most attempts | Without one rule |
 | --- | --- | --- | --- |
-| all 12 | as the others | 358 / 558 / 678 ms | 2 |
-| all 12 | 100 ms | 1252 / 1745 / 1891 ms | 2 |
-| 4 of 12, which overlap | as the others | 221 / 425 / 517 ms | 3 |
-| 4 of 12, which overlap | 100 ms | 304 / 1199 / 1387 ms | 3 |
+| Two coordinators, all 12 groups | 300 / 580 / 672 ms | 3 | |
+| The same, one group commits in 100 ms | 1298 / 2632 / 3054 ms | 3 | |
+| Two coordinators, 4 of 12 groups | 283 / 558 / 695 ms | 4 | without asking first: p99 2190 ms, up to 112 attempts |
+| The same, one group commits in 100 ms | 950 / 2369 / 2796 ms | 3 | without asking first: 89% complete |
+| One coordinator, 4 of 12 groups | 146 / 262 / 378 ms | 3 | without giving places back: p99 1839 ms |
+| Three coordinators, one group commits in about 130 ms (scans of the other groups) | 555 / 2355 / 2709 ms | 3 | with a single probe of 150 ms: p99 3749 ms |
+| One of two coordinators dies | 305 / 1248 / 1543 ms | 4 | |
+| One of two coordinators does not reach one group | 285 / 1257 / 1778 ms | 4 | |
+| One scan at two coordinators, each near to another group | 102 / 120 / 122 ms | 2 | the same order for both: 99.5% complete, up to 86 attempts |
 
-Asking before the next attempt matters. Without it, in the same cell with overlapping scans, a round needed up to 89 attempts and half of the scans were not done at the end. The simulation has no lost messages, no coordinator that dies and no place that runs out.
+So two coordinators at once are slow, above all with a slow group, but nobody is left behind. One coordinator is the normal case. The simulation has no lost messages, no change of a group's leader and no coordinator that starts again.
 
 **The price:** the scan start depends on one more node, and a start costs one more round trip if it arrives elsewhere. The coordinator sends two small messages to each group in a round and reads no rows.
 
@@ -126,13 +134,13 @@ All numbers are starting values. The acceptance measurement confirms or changes 
 | --- | --- | --- |
 | Length of one hold | 250 ms, set by the group's leader | The hold ends, the answers go out, the scans of the round that read the group fail and try again |
 | How long the coordinator waits for the pins | 150 ms | It gives up on the group that did not answer and releases the others |
-| Share of the time that a group holds | 25% | After a hold of *t* the group takes no pin for 3 *t*. This holds for every round, also for the one with the lowest number. The answer to the release says how long, and the coordinator plans the next round with it |
+| Share of the time that a group holds, over each window of 10 s | 25% | After a hold of *t* the group takes no pin for 3 *t*. This holds for every round, also for the one with the lowest number. The answer to the release says how long, and the coordinator plans the next round with it |
 | Answers kept back by a node | 64 MiB | The hold ends as at its limit |
 | Time for an acquisition with all attempts | 5 s, or the client's deadline | `UNAVAILABLE` with the reason `SCAN_SNAPSHOT_UNAVAILABLE`; the message names the group that failed last |
 | Snapshots | 64 for each group, as today | One round needs one in each group, however many scans share it |
 | Views | 1,024 for each group | `SCAN_CAPACITY_EXHAUSTED` |
 
-**A group that stands still** costs the others one wait and not one for each attempt. If a group did not answer in time, the coordinator first sends it a request without a hold. That request commits a marker, as a pin does. The group comes back into rounds only after it has answered one **within the 150 ms**. An answer that comes later is not enough: a group that always needs 160 ms would otherwise hold the others up again and again and never finish. Until then, scans that need the group wait outside of any round, keep no places, and all others go on.
+**A group that stands still** costs the others one wait and not one for each attempt. If a group did not answer in time, the coordinator first sends it a request without a hold. That request commits a marker, as a pin does. The group comes back into rounds only after **three such requests in a row were answered within 75 ms**, half of the wait. A group that needs about 150 ms would otherwise pass a request now and then, and hold the others up again and again. Scans of a group that stays slower than that end at their deadline. Until then, scans that need the group wait outside of any round, keep no places, and all others go on.
 
 The limit is a timer. A process that stands still for longer also holds for longer. That is slow, but not wrong.
 
@@ -164,17 +172,19 @@ Nothing in the state format or the log format. Both markers are the present `Sca
 - **Network:** every node has its own network namespace, and the kernel delays every packet between them: Raft, clients and coordinator alike. Round trips of 0.5, 2 and 10 ms. This was tried on the Linux runner: TCP measured 0.54, 2.05 and 10.09 ms ([run 51528630017](https://github.com/hisardb/hisardb/actions/runs/51528630017), [script](../../scripts/research/network_nodes.sh)). The servers keep listening on loopback only, as [ADR 0003](0003-follower-checkpoint-install.md) requires until there is mutual TLS; the kernel redirects the connections.
 - **Groups:** 12 with three voters on three nodes, and one series with six nodes. A modeled disk for each node, as in M2-01a.
 - **Load:** none, 100 writes a second in each group, half of what the cluster can write, and writers without a pause. Scans from all nodes at once: over all groups, over 4 neighboring groups that overlap, and inside one group.
-- **Faults:** kill the leader of a group during a round, kill the coordinator, cut one node off, slow one disk down.
-- **Two coordinators:** one series in which two coordinators run all the time and cannot reach each other, but both reach all groups, without and with one slow group.
-- **Stalls of the machine:** the runner has few processors. A thread in every process measures how late it wakes up. If it was more than 50 ms late, the run does not count, is reported and is repeated. A cell without three valid runs is open, not passed.
+- **Faults:** kill the leader of a group during a round, kill the coordinator, cut one node off, cut only the way from the coordinator to one leader, slow one disk down.
+- **Two coordinators:** one series in which two coordinators run all the time and cannot reach each other, but both reach all groups, without and with one slow group. In it a scan is moved to the second coordinator while the first goes on, a coordinator is killed, and a place runs out.
+- **Pages and slow scans:** continuation pages run during the holds, and one group is so slow that a scan takes longer than 300 ms.
+- **Stalls of the machine:** the runner has few processors. A thread in every process measures how late it wakes up. If it was more than 50 ms late, the run does not count, is reported with its cause and is repeated. If HisarDB itself caused it, for example by sending many held answers at once, the run counts. A cell without three valid runs is open, not passed.
 - At least three machines for each cell. The numbers of each machine are reported, also the bad ones.
 
 | Question | It passes if |
 | --- | --- |
 | Do scans complete? | At least 99.9% within 5 s without faults, under every load up to half of the write capacity, from all nodes. The p99 of the time to a snapshot is at most 500 ms. With writers without a pause the numbers are reported |
 | Do scans from many nodes collide? | The median and the p99 of the time to a snapshot with scans from all nodes are at most 1.5 times those with the same number of scans from one node, with three and with six nodes |
-| Do two coordinators collide? | In the series with two coordinators every scan completes within 5 s, the p99 is at most 2 s, and no round needs more than 5 attempts |
-| What do the others pay? | The wait that a hold adds is measured for each request, and its whole distribution is reported. No group holds more than 25% of the time. The p99 of Put and of Get grows by at most one round trip plus the p99.9 of a commit without scans. The median alone would say nothing: at most a quarter of the requests waits at all |
+| Do two coordinators collide? | In the series with two coordinators every scan completes within 5 s, the p99 is at most 3 s (the simulation says 0.6 s, and 2.6 s with a slow group), and no scan needs more than 5 attempts |
+| Do the rules for the coordinator work? | With a cut between the coordinator and one leader, scans of that group still complete through another node. A slow scan alone never changes its coordinator. No page is refused because of a hold |
+| What do the others pay? | The wait that a hold adds is measured for each request, and its whole distribution is reported. No group holds more than 25% of any window of 10 s. The p99 of Put and of Get grows by at most one round trip plus the p99.9 of a commit without scans. The median alone would say nothing: at most a quarter of the requests waits at all |
 | What does a fault cost? | One wait of at most the limit plus 50 ms for the writers of other groups, and none in the next round for the same slow group. Scans complete again within 2 s after the groups have leaders |
 | Is anything left behind? | No pin, hold, place or view after the last scan has ended |
 
