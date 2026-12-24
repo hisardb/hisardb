@@ -58,6 +58,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     private static final SizeInBytes LOG_WRITE_BUFFER_BYTES = SizeInBytes.valueOf("8MB");
     private static final SizeInBytes LOG_QUEUE_BYTES = SizeInBytes.valueOf("32MB");
     private static final int LOG_QUEUE_ELEMENTS = 8_192;
+    /** Log entries that may share a sync (M1-51). The log worker also syncs once 4 MiB wait. */
+    private static final int LOG_SYNC_ENTRIES = 128;
     /**
      * What Ratis lets wait on a leader. Both stay below the limits of the log's queue: a request that finds the queue
      * full waits for it with its thread and Ratis's server lock, without a time limit, and with it every later request
@@ -267,6 +269,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             if (recovering) {
                 // First: what the log holds must be on the device before anything reads or counts it (M1-19).
                 RatisLogRecovery.syncRetained(log, group);
+                // Before a rebuild too: it checks the log and must not meet a batch that a power loss tore (M1-51).
+                RatisLogRecovery.cutTornTail(log, group, LOG_BATCH_BYTES);
                 removeStaleRestores(directory);
                 StoreGenerations.removeLeftovers(directory);
                 // The reserve of all voters stays free, as in an install: their levels all follow from it.
@@ -332,8 +336,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             // An I/O error while pruning fences the publisher (ADR 0007), and this start then stops here.
             publisher.current();
             if (accepted != null) {
-                // Only after the installed base is restored: the log below it is then redundant.
-                RatisLogRecovery.retire(accepted);
+                // Only after the installed base is restored: the log below it is then redundant. Ratis counts what the
+                // log holds as flushed, so the mark names its last entry first (M1-51).
+                RatisLogRecovery.settle(log, group, accepted);
             }
             checkpoints = LocalCheckpoints.over(publisher, store, identity);
             TermIndex restoredBase = base.map(b -> TermIndex.valueOf(b.term(), b.index())).orElse(null);
@@ -2296,7 +2301,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         RaftServerConfigKeys.Log.setUseMemory(properties, false);
         RaftServerConfigKeys.Log.setUnsafeFlushEnabled(properties, false);
         RaftServerConfigKeys.Log.setAsyncFlushEnabled(properties, false);
-        RaftServerConfigKeys.Log.setForceSyncNum(properties, 1);
+        RaftServerConfigKeys.Log.setForceSyncNum(properties, LOG_SYNC_ENTRIES);
         RaftServerConfigKeys.Log.setCorruptionPolicy(properties, RaftServerConfigKeys.Log.CorruptionPolicy.EXCEPTION);
         RaftServerConfigKeys.Log.setQueueByteLimit(properties, LOG_QUEUE_BYTES);
         RaftServerConfigKeys.Log.setQueueElementLimit(properties, LOG_QUEUE_ELEMENTS);
@@ -2320,10 +2325,11 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             throw new IllegalArgumentException("Chunked snapshot installation is not supported");
         }
         if (RaftServerConfigKeys.Log.unsafeFlushEnabled(properties) || RaftServerConfigKeys.Log.asyncFlushEnabled(properties)
-                || RaftServerConfigKeys.Log.forceSyncNum(properties) != 1) {
-            // Every log write is synced before the next task runs, so a failed sync fails stop before a segment is
-            // closed, and only an open segment can hold pages whose sync failed (M1-20). Not tunable.
-            throw new IllegalArgumentException("The Raft log must sync every write before the next one");
+                || RaftServerConfigKeys.Log.forceSyncNum(properties) != LOG_SYNC_ENTRIES) {
+            // The log worker syncs the writes that wait before any other task runs, so a failed sync fails stop before a
+            // segment is closed, and only an open segment can hold pages whose sync failed (M1-20). Not tunable.
+            throw new IllegalArgumentException("The Raft log must sync its writes before it counts them, at most "
+                    + LOG_SYNC_ENTRIES + " at once");
         }
         if (properties.get(RaftServerConfigKeys.Log.PURGE_UPTO_SNAPSHOT_INDEX_KEY) == null) {
             // Purging past a follower is safe only when the follower can install a checkpoint instead (ADR 0003

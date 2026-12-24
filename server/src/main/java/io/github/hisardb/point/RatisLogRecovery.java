@@ -24,6 +24,7 @@ import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto.Type;
 import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.server.RaftServerConfigKeys.Log.CorruptionPolicy;
+import org.apache.ratis.server.raftlog.segmented.LogMark;
 import org.apache.ratis.server.raftlog.segmented.LogSegment;
 import org.apache.ratis.server.raftlog.segmented.LogSegmentPath;
 import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLogFormat;
@@ -35,7 +36,8 @@ import org.apache.ratis.util.SizeInBytes;
 final class RatisLogRecovery {
     private static final Pattern SEGMENT = Pattern.compile("log_(?:inprogress_(\\d+)|(\\d+)-(\\d+))");
     private static final Set<String> GROUP_FILES = Set.of(RaftStorageDirectory.CURRENT_DIR_NAME,
-            RaftStorageDirectory.STATE_MACHINE_DIR_NAME, RaftStorageDirectory.TMP_DIR_NAME, "in_use.lock");
+            RaftStorageDirectory.STATE_MACHINE_DIR_NAME, RaftStorageDirectory.TMP_DIR_NAME, "in_use.lock",
+            LogMark.FILE_NAME);
     private static final long MAX_CONFIGURATION_BYTES = 1_048_576;
     private static final long MAX_METADATA_BYTES = 65_536;
 
@@ -67,8 +69,10 @@ final class RatisLogRecovery {
      * beyond the log, or if the log holds another term at the base, so that its entries from there on are uncommitted.
      * {@code matched} are the distinct witnesses that the retained log holds at their terms, by index: every witness
      * except those the base covers below the retained log, or up to the base when the base replaces the log.
+     * {@code logEnd} is the last entry of the log, or null if it holds none, and {@code base} the published base or null.
      */
-    record Accepted(long replayThroughIndex, List<Path> coveredSegments, List<PointRecoveryWitness.Position> matched) {
+    record Accepted(long replayThroughIndex, List<Path> coveredSegments, List<PointRecoveryWitness.Position> matched,
+            PointRecoveryWitness.Position logEnd, PointRecoveryWitness.Position base) {
         Accepted {
             coveredSegments = List.copyOf(coveredSegments);
             matched = List.copyOf(matched);
@@ -118,6 +122,13 @@ final class RatisLogRecovery {
         }
         requireNoSnapshot(groupDir, RaftStorageDirectory.STATE_MACHINE_DIR_NAME);
         requireNoSnapshot(groupDir, RaftStorageDirectory.TMP_DIR_NAME);
+        if (!Files.isRegularFile(groupDir.resolve(LogMark.FILE_NAME), NOFOLLOW_LINKS)) {
+            throw new StorageErrors.CheckFailed("The mark of the synced Raft log is missing");
+        }
+        LogMark.Copies mark = LogMark.read(groupDir);
+        if (!mark.readable()) {
+            throw new StorageErrors.CheckFailed("The mark of the synced Raft log is damaged: " + mark);
+        }
         Path raftLock = groupDir.resolve("in_use.lock");
         if (!Files.notExists(raftLock, NOFOLLOW_LINKS) && !Files.isRegularFile(raftLock, NOFOLLOW_LINKS)) {
             throw new StorageErrors.CheckFailed("Invalid Raft storage lock file");
@@ -151,6 +162,8 @@ final class RatisLogRecovery {
         }
         var prefix = new Prefix(hardTerm, configuration, voters, incarnation, ownership, pendingWitnesses,
                 installedBase ? base : null);
+        prefix.markedTerms.put(mark.first().index(), 0L);
+        prefix.markedTerms.put(mark.second().index(), 0L);
         long firstStart = 0;
         var segments = new ArrayList<Segment>();
         try (var entries = Files.newDirectoryStream(current)) {
@@ -189,6 +202,9 @@ final class RatisLogRecovery {
             throw failure.getCause();
         } catch (RuntimeException failure) {
             throw new StorageErrors.CheckFailed("Invalid retained Raft segment", failure);
+        }
+        for (var copy : List.of(mark.first(), mark.second())) {
+            requireReached(copy, prefix, segments.isEmpty(), base);
         }
         // A published base beyond the last retained entry: an install published it and the process stopped before
         // Ratis moved the log, or after Ratis purged the log but before new entries arrived. The base holds a
@@ -255,7 +271,32 @@ final class RatisLogRecovery {
         }
         var matched = witnesses.stream().filter(witness -> !coveredByBase.test(witness.index())).distinct()
                 .sorted(Comparator.comparingLong(PointRecoveryWitness.Position::index)).toList();
-        return new Accepted(fence, coveredSegments, matched);
+        return new Accepted(fence, coveredSegments, matched, prefix.lastEntry, base);
+    }
+
+    /**
+     * The log must hold everything up to the mark, or the base must cover it (M1-51). A log that ends before it lost
+     * entries that this voter may have acknowledged, even if nothing looks damaged: lost entries can read as unused
+     * space. Only a truncation that was under way explains a shorter log. It deletes whole segments and replaces a
+     * shortened one at once, so the last segment then ends right after its last entry. A segment that lost its tail
+     * still has its length.
+     *
+     * <p>Each copy of the mark is checked. If they differ, the power failed while the mark was written. The log was
+     * synced by then, and nothing in it is damaged here: {@link #cutTornTail} cuts only with equal copies, and the scan
+     * refuses any other damage.
+     */
+    private static void requireReached(LogMark.Value mark, Prefix prefix, boolean empty,
+            PointRecoveryWitness.Position base) throws StorageErrors.CheckFailed {
+        long index = mark.index();
+        boolean reached = index == -1 || (mark.term() != 0 && prefix.markedTerms.get(index) == mark.term())
+                || (base != null && (base.index() > index
+                        || (base.index() == index && (mark.term() == 0 || base.term() == mark.term()))));
+        boolean cutShort = mark.truncating() && (empty || prefix.endsExactly)
+                && (prefix.nextIndex - 1 >= mark.low() || (base != null && base.index() >= mark.low()));
+        if (!reached && !cutShort) {
+            throw new StorageErrors.CheckFailed("The retained Raft log ends at " + prefix.lastEntry
+                    + " and does not hold what was synced: " + mark + ", published base " + base);
+        }
     }
 
     /**
@@ -286,14 +327,173 @@ final class RatisLogRecovery {
      * a completed install, or belongs to an uncommitted tail that contradicts the base. Removal runs from the highest
      * segment down and syncs the directory after each one, so a stop or host crash in between leaves a shorter
      * contiguous prefix, which a later restart accepts and removes again.
+     *
+     * <p>Then it writes the mark for the last entry that the log or the base holds, always and in both copies: after a
+     * sync of the mark that failed, the page cache can show a mark that the device never received (M1-51). If the log
+     * reaches beyond the base that replaces it, the mark first says that everything behind the base may go.
      */
-    static void retire(Accepted accepted) throws IOException {
-        for (Path segment : accepted.coveredSegments()) {
-            Files.delete(segment);
-            try (var channel = FileChannel.open(segment.getParent(), READ)) {
-                channel.force(true);
+    static void settle(Path raft, RaftGroup group, Accepted accepted) throws IOException {
+        var end = accepted.logEnd();
+        var base = accepted.base();
+        try (var mark = LogMark.open(raft.resolve(group.getGroupId().getUuid().toString()))) {
+            if (!accepted.coveredSegments().isEmpty()) {
+                if (end != null && end.index() > base.index()) {
+                    mark.write(end.index(), end.term(), base.index());
+                } else {
+                    mark.write(base.index(), 0, LogMark.NO_TRUNCATION);
+                }
+                for (Path segment : accepted.coveredSegments()) {
+                    Files.delete(segment);
+                    force(segment.getParent());
+                }
+                end = null;
+            }
+            if (end != null && (base == null || end.index() >= base.index())) {
+                mark.write(end.index(), end.term(), LogMark.NO_TRUNCATION);
+            } else {
+                mark.write(base == null ? -1 : base.index(), 0, LogMark.NO_TRUNCATION);
             }
         }
+    }
+
+    /**
+     * Cuts the open segment before its first damaged entry, if that entry was provably never acknowledged (M1-51). A
+     * power loss during a sync can leave any part of the entries that the sync covered. The mark is synced after them and
+     * before the voter acknowledges any of them, so an entry behind the mark was not acknowledged. The proof needs both
+     * copies of the mark, equal and without a truncation under way. Everything else stays as it is, and {@link #verify}
+     * decides about it.
+     *
+     * <p>Only a wrong length, a wrong checksum, or bytes behind the end of the entries count as damage. An intact entry
+     * that contradicts the log does not, and an error while reading fails the start. Intact entries behind the damaged one
+     * go with it. {@link #syncRetained} must have run.
+     */
+    static void cutTornTail(Path raft, RaftGroup group, SizeInBytes maxEntrySize) throws IOException {
+        Path groupDir = raft.resolve(group.getGroupId().getUuid().toString());
+        Path current = groupDir.resolve(RaftStorageDirectory.CURRENT_DIR_NAME);
+        if (!Files.isRegularFile(groupDir.resolve(LogMark.FILE_NAME), NOFOLLOW_LINKS)) {
+            return;
+        }
+        LogMark.Copies mark = LogMark.read(groupDir);
+        if (!mark.equal() || mark.first().truncating()) {
+            return;
+        }
+        Path open = null;
+        long start = -1;
+        try (var entries = Files.newDirectoryStream(current)) {
+            for (Path file : entries) {
+                var matcher = SEGMENT.matcher(file.getFileName().toString());
+                if (matcher.matches() && matcher.group(1) != null) {
+                    if (open != null) {
+                        return;
+                    }
+                    open = file;
+                    start = Long.parseLong(matcher.group(1));
+                }
+            }
+        }
+        if (open == null) {
+            return;
+        }
+        var damage = firstDamage(open, start, maxEntrySize);
+        if (damage == null || damage.index() <= mark.first().index()) {
+            return;
+        }
+        LOG.log(System.Logger.Level.WARNING, "The Raft log segment " + open + " is damaged from entry " + damage.index()
+                + " on, at byte " + damage.offset() + ". This voter never acknowledged that entry: its last synced one is "
+                + mark.first().index() + " in term " + mark.first().term() + ". The log is cut there.");
+        shorten(open, damage.offset());
+        force(current);
+    }
+
+    /** The first entry of a segment that cannot be read, and where it starts. */
+    private record Damage(long index, long offset) {}
+
+    /** Null if the segment is undamaged, or if it is wrong in a way that no interrupted write explains. */
+    private static Damage firstDamage(Path segment, long start, SizeInBytes maxEntrySize) throws IOException {
+        long offset = SegmentedRaftLogFormat.getHeaderLength();
+        long index = start;
+        try (var input = new java.io.DataInputStream(new java.io.BufferedInputStream(Files.newInputStream(segment)))) {
+            byte[] header = input.readNBytes((int) offset);
+            if (SegmentedRaftLogFormat.matchHeader(header, 0, header.length) != offset) {
+                return null;
+            }
+            while (true) {
+                int first = input.read();
+                if (first < 0) {
+                    return null;
+                }
+                if (SegmentedRaftLogFormat.isTerminator((byte) first)) {
+                    return holdsOnlyPadding(input) ? null : new Damage(index, offset);
+                }
+                // An entry is its size as a varint, its bytes, and the checksum of both.
+                byte[] size = new byte[5];
+                size[0] = (byte) first;
+                int sizeBytes = 1;
+                long length = first & 0x7F;
+                while (size[sizeBytes - 1] < 0) {
+                    int next = sizeBytes == size.length ? -1 : input.read();
+                    if (next < 0) {
+                        return new Damage(index, offset);
+                    }
+                    length |= (long) (next & 0x7F) << (7 * sizeBytes);
+                    size[sizeBytes++] = (byte) next;
+                }
+                if (length > maxEntrySize.getSize()) {
+                    return new Damage(index, offset);
+                }
+                byte[] entry = input.readNBytes((int) length);
+                byte[] stored = input.readNBytes(Integer.BYTES);
+                var checksum = new java.util.zip.CRC32C();
+                checksum.update(size, 0, sizeBytes);
+                checksum.update(entry);
+                if (entry.length < length || stored.length < Integer.BYTES
+                        || java.nio.ByteBuffer.wrap(stored).getInt() != (int) checksum.getValue()) {
+                    return new Damage(index, offset);
+                }
+                try {
+                    if (LogEntryProto.parseFrom(entry).getIndex() != index) {
+                        return null;
+                    }
+                } catch (org.apache.ratis.thirdparty.com.google.protobuf.InvalidProtocolBufferException foreign) {
+                    return null;
+                }
+                offset += sizeBytes + length + Integer.BYTES;
+                index++;
+            }
+        }
+    }
+
+    private static boolean holdsOnlyPadding(java.io.InputStream input) throws IOException {
+        byte[] buffer = new byte[8192];
+        for (int read; (read = input.read(buffer)) != -1; ) {
+            if (!SegmentedRaftLogFormat.isTerminator(buffer, 0, read)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Replaces the segment by a synced copy of its first bytes. The caller syncs the directory. Without room for a copy
+     * the segment is shortened in place. A power loss can then leave damage only where it was, behind the mark, and the
+     * next start cuts it again.
+     */
+    private static void shorten(Path segment, long length) throws IOException {
+        Path copy = segment.resolveSibling(segment.getFileName() + COPY_SUFFIX);
+        try {
+            copyAndSync(segment, copy, length);
+        } catch (IOException failure) {
+            Files.deleteIfExists(copy);
+            if (StorageErrors.classify(failure) != StorageErrors.Kind.OUT_OF_SPACE) {
+                throw failure;
+            }
+            try (var channel = FileChannel.open(segment, java.nio.file.StandardOpenOption.WRITE)) {
+                channel.truncate(length);
+                channel.force(true);
+            }
+            return;
+        }
+        Files.move(copy, segment, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
     /**
@@ -306,9 +506,9 @@ final class RatisLogRecovery {
      *
      * <p>A sync alone is not enough after a sync that failed (M1-20). Linux marks the pages of a failed writeback clean
      * and keeps their content in the page cache, so a later sync on a new descriptor succeeds without writing them: a
-     * voter restarted on the same kernel would read entries the device never received and count them as flushed. With
-     * every write synced before the next task (pinned in {@link RatisPointNode#properties}), a failed sync fails stop
-     * before Ratis closes the segment, so only an open segment can hold such pages. A checkpoint install is
+     * voter restarted on the same kernel would read entries the device never received and count them as flushed. The
+     * writes that wait are synced before any other task (pinned in {@link RatisPointNode#properties}), and a failed sync
+     * fails stop before Ratis closes the segment, so only an open segment can hold such pages. A checkpoint install is
      * no exception (M1-30): the writes queued before it ends are synced or fail stop. Ratis then ignores a failure of
      * closing the segment that the base covers, but its entries are synced by then.
      *
@@ -368,7 +568,7 @@ final class RatisLogRecovery {
         // A leftover may be listed after its segment.
         Files.deleteIfExists(copy);
         try {
-            copyAndSync(file, copy);
+            copyAndSync(file, copy, Files.size(file));
         } catch (IOException failure) {
             try {
                 Files.deleteIfExists(copy);
@@ -398,15 +598,14 @@ final class RatisLogRecovery {
     }
 
     /**
-     * Reads and writes every byte. {@code Files.copy} and {@code transferTo} may let the filesystem share the blocks of
+     * Reads and writes the first {@code size} bytes. {@code Files.copy} and {@code transferTo} may let the filesystem share the blocks of
      * the source, which are the ones that cannot be trusted.
      */
-    private static void copyAndSync(Path file, Path copy) throws IOException {
+    private static void copyAndSync(Path file, Path copy, long size) throws IOException {
         try (var source = FileChannel.open(file, READ);
                 var target = FileChannel.open(copy, java.nio.file.StandardOpenOption.CREATE_NEW,
                         java.nio.file.StandardOpenOption.WRITE)) {
             var buffer = java.nio.ByteBuffer.allocate(COPY_CHUNK);
-            long size = source.size();
             for (long position = 0; position < size; position += buffer.limit()) {
                 buffer.clear().limit((int) Math.min(COPY_CHUNK, size - position));
                 readFully(source, buffer, position, file);
@@ -578,6 +777,11 @@ final class RatisLogRecovery {
         private long encodedBytes;
         private boolean matchedConfiguration;
         private boolean sawOpenSegment;
+        /** The term of the entry at each index that a copy of the mark names, or 0 without one (M1-51). */
+        private final Map<Long, Long> markedTerms = new HashMap<>();
+        private PointRecoveryWitness.Position lastEntry;
+        /** Whether the last segment holds an entry and ends right after its last one, without padding. */
+        private boolean endsExactly;
 
         private Prefix(long hardTerm, LogEntryProto configurationFile, Set<RaftPeerProto> voters,
                 com.google.protobuf.ByteString incarnation, Ownership ownership, Map<Long, Long> pendingWitnesses,
@@ -604,9 +808,11 @@ final class RatisLogRecovery {
             sawOpenSegment = segment.open();
             encodedBytes = SegmentedRaftLogFormat.getHeaderLength();
             Path file = segment.path();
+            endsExactly = false;
             if (!segment.header()) {
                 return;
             }
+            long before = nextIndex;
             // Not before the header was seen: matchLogSegment deletes an empty open segment.
             LogSegment.readSegmentFile(file.toFile(), LogSegmentPath.matchLogSegment(file).getStartEnd(), maxEntrySize,
                     CorruptionPolicy.EXCEPTION, null, this::accept);
@@ -615,6 +821,7 @@ final class RatisLogRecovery {
             } else if (nextIndex - 1 != segment.end() || Files.size(file) != encodedBytes) {
                 throw new StorageErrors.CheckFailed("Closed Raft segment does not match its declared range or length");
             }
+            endsExactly = nextIndex > before && Files.size(file) == encodedBytes;
         }
 
         private void accept(LogEntryProto entry) {
@@ -671,6 +878,8 @@ final class RatisLogRecovery {
                     default -> throw new StorageErrors.CheckFailed("Unrecognized retained Raft entry");
                 }
                 int payload = entry.getSerializedSize();
+                markedTerms.computeIfPresent(nextIndex, (index, none) -> entry.getTerm());
+                lastEntry = new PointRecoveryWitness.Position(entry.getTerm(), nextIndex);
                 encodedBytes += (long) payload + CodedOutputStream.computeUInt32SizeNoTag(payload) + Integer.BYTES;
                 nextIndex = Math.incrementExact(nextIndex);
                 lastTerm = entry.getTerm();

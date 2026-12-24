@@ -379,7 +379,9 @@ public final class SegmentedRaftLog extends RaftLogBase {
       fileLogWorker.beginTruncation(index);
       SegmentedRaftLogCache.TruncationSegments ts = cache.truncate(index);
       if (ts != null) {
-        Task task = fileLogWorker.truncate(ts, index);
+        // HisarDB patch (M1-51): read now, because the cache may hold a later truncation by the time this one runs.
+        final TermIndex last = cache.getLastTermIndex();
+        Task task = fileLogWorker.truncate(ts, index, last != null && last.getIndex() == index - 1 ? last.getTerm() : 0);
         return task.getFuture();
       }
       fileLogWorker.endTruncation(index);

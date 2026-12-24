@@ -90,7 +90,14 @@ class RatisPeerServiceHostingIT {
             return types.contains(GrpcServices.Type.SERVER) ? builder.addService(definition) : builder;
         });
         try (RaftServer server = RaftServer.newBuilder().setServerId(RaftPeerId.valueOf("solo")).setGroup(group)
-                .setStateMachineRegistry(id -> new BaseStateMachine()).setProperties(properties)
+                .setStateMachineRegistry(id -> new BaseStateMachine() {
+                    @Override
+                    public void initialize(RaftServer started, org.apache.ratis.protocol.RaftGroupId groupId,
+                            org.apache.ratis.server.storage.RaftStorage storage) throws IOException {
+                        super.initialize(started, groupId, storage);
+                        LogMarks.accept(storage.getStorageDir().getRoot().toPath(), -1);
+                    }
+                }).setProperties(properties)
                 .setParameters(parameters).build()) {
             server.start();
             var channel = ManagedChannelBuilder.forAddress("127.0.0.1", port).usePlaintext().build();

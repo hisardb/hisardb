@@ -29,7 +29,7 @@
          openSegmentFile);
    }
  
-@@ -363,11 +375,14 @@
+@@ -363,11 +375,16 @@
    protected CompletableFuture<Long> truncateImpl(long index) {
      checkLogState();
      try(AutoCloseableLock writeLock = writeLock()) {
@@ -37,7 +37,10 @@
 +      fileLogWorker.beginTruncation(index);
        SegmentedRaftLogCache.TruncationSegments ts = cache.truncate(index);
        if (ts != null) {
-         Task task = fileLogWorker.truncate(ts, index);
+-        Task task = fileLogWorker.truncate(ts, index);
++        // HisarDB patch (M1-51): read now, because the cache may hold a later truncation by the time this one runs.
++        final TermIndex last = cache.getLastTermIndex();
++        Task task = fileLogWorker.truncate(ts, index, last != null && last.getIndex() == index - 1 ? last.getTerm() : 0);
          return task.getFuture();
        }
 +      fileLogWorker.endTruncation(index);

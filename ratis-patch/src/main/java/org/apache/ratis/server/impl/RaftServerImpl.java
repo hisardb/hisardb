@@ -19,7 +19,8 @@
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java at tag ratis-3.2.1):
  * appendEntriesAsync acknowledges and commits only the durable, term-matching prefix of a request, and queues the write
- * of its entries in the same hold of the monitor that checked the request; a failed write does not fail later ones.
+ * of its entries in the same hold of the monitor that checked the request; a failed write does not fail later ones, and
+ * the next write waits only until the previous one is queued, not for its sync (M1-51).
  * Upstream reports: RATIS-2877 (the skipped-append acknowledgement) and RATIS-2878 (the commit index while a
  * truncation is pending). Backport: RATIS-2644 (NOT_LEADER when the term moved during the write).
  * The complete change is ratis-patch/RaftServerImpl.patch; see ratis-patch/README.md.
@@ -142,6 +143,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -270,6 +273,13 @@ class RaftServerImpl implements RaftServer.Division,
   private final ThreadGroup threadGroup;
 
   private final AtomicReference<CompletableFuture<Void>> appendLogFuture;
+  /** HisarDB patch (M1-51): completes when the last queued append is in the log's queue, or will never be. */
+  private CompletableFuture<Void> appendLogQueued = CompletableFuture.completedFuture(null);
+  /** HisarDB patch (M1-51): what the appends that wait for their sync may hold of the log's queue. */
+  private final long unsyncedAppendByteLimit;
+  private final int unsyncedAppendEntryLimit;
+  private final AtomicLong unsyncedAppendBytes = new AtomicLong();
+  private final AtomicInteger unsyncedAppendEntries = new AtomicInteger();
   private final NavigableIndices appendLogTermIndices = new NavigableIndices();
 
   RaftServerImpl(RaftGroup group, StateMachine stateMachine, RaftServerProxy proxy, RaftStorage.StartupOption option)
@@ -306,6 +316,9 @@ class RaftServerImpl implements RaftServer.Division,
     this.snapshotRequestHandler = new SnapshotManagementRequestHandler(this);
     this.snapshotInstallationHandler = new SnapshotInstallationHandler(this, properties);
     this.appendLogFuture = new AtomicReference<>(CompletableFuture.completedFuture(null));
+    // Half of the queue: a full one blocks whoever adds to it, and that is this server's monitor (M1-51).
+    this.unsyncedAppendByteLimit = RaftServerConfigKeys.Log.queueByteLimit(properties).getSize() / 2;
+    this.unsyncedAppendEntryLimit = RaftServerConfigKeys.Log.queueElementLimit(properties) / 2;
 
     this.serverExecutor = ConcurrentUtils.newThreadPoolWithMax(
         RaftServerConfigKeys.ThreadPool.serverCached(properties),
@@ -1717,6 +1730,11 @@ class RaftServerImpl implements RaftServer.Division,
    * <p>A write may wait long behind the flush of an earlier one, so it checks the term and the previous entry again, in
    * the same hold of the monitor in which its entries enter the log. A vote takes the monitor too and states the last
    * entry of the log: an entry of an older term enters the log before the vote and counts in it, or not at all.
+   *
+   * <p>HisarDB patch (M1-51): a write waits until the previous one is in the log's queue. Upstream waits for its sync, so
+   * that the entries of two requests never share one. The returned future still completes only after the sync, also for
+   * a request whose entries are all on their way already. If the appends that wait for a sync hold half of the log's
+   * queue, the next one waits for all of them.
    */
   private CompletableFuture<Void> appendLog(CompletableFuture<Void> ready, long term, TermIndex previous,
       List<LogEntryProto> entries) {
@@ -1725,12 +1743,50 @@ class RaftServerImpl implements RaftServer.Division,
       // index already exists, return the last future
       return appendLogFuture.get();
     }
-
-
     // HisarDB patch (M1-25): a failed write no longer fails every later one; the checks in writeToLog replace that.
-    return appendLogFuture.updateAndGet(f -> f.handle((v, e) -> null).thenCombine(ready, (v, r) -> null)
-            .thenComposeAsync(ignored -> writeToLog(term, previous, entries), serverExecutor))
-        .whenComplete((v, e) -> appendLogTermIndices.removeExisting(entriesTermIndices));
+    final CompletableFuture<Void> synced = appendLogFuture.get().handle((v, e) -> null);
+    final CompletableFuture<Void> written = new CompletableFuture<>();
+    final long bytes = entries.stream().mapToLong(LogEntryProto::getSerializedSize).sum();
+    appendLogQueued = appendLogQueued.handle((v, e) -> null).thenCombine(ready, (v, r) -> null)
+        .thenComposeAsync(ignored -> {
+          if (unsyncedAppendBytes.get() + bytes <= unsyncedAppendByteLimit
+              && unsyncedAppendEntries.get() + entries.size() <= unsyncedAppendEntryLimit) {
+            queueWrite(term, previous, entries, bytes, written);
+            return CompletableFuture.completedFuture(null);
+          }
+          return synced.thenRunAsync(() -> queueWrite(term, previous, entries, bytes, written), serverExecutor);
+        }, serverExecutor);
+    // The previous role did not end, or the executor is shut down: nothing was queued.
+    appendLogQueued.whenComplete((v, e) -> {
+      if (e != null) {
+        written.completeExceptionally(e);
+      }
+    });
+    final CompletableFuture<Void> last = synced.thenCombine(written, (v, w) -> null);
+    appendLogFuture.set(last);
+    return last.whenComplete((v, e) -> appendLogTermIndices.removeExisting(entriesTermIndices));
+  }
+
+  /** HisarDB patch (M1-51): puts the entries into the log's queue. The future completes after their sync. Never throws. */
+  private void queueWrite(long term, TermIndex previous, List<LogEntryProto> entries, long bytes,
+      CompletableFuture<Void> written) {
+    unsyncedAppendBytes.addAndGet(bytes);
+    unsyncedAppendEntries.addAndGet(entries.size());
+    CompletableFuture<Void> write;
+    try {
+      write = writeToLog(term, previous, entries);
+    } catch (Throwable t) {
+      write = JavaUtils.completeExceptionally(t);
+    }
+    write.whenComplete((v, e) -> {
+      unsyncedAppendBytes.addAndGet(-bytes);
+      unsyncedAppendEntries.addAndGet(-entries.size());
+      if (e != null) {
+        written.completeExceptionally(e);
+      } else {
+        written.complete(null);
+      }
+    });
   }
 
   private synchronized CompletableFuture<Void> writeToLog(long term, TermIndex previous, List<LogEntryProto> entries) {

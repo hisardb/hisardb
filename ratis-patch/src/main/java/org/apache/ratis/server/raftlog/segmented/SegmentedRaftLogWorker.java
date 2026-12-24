@@ -25,6 +25,8 @@
  * The worker logs its slow steps and the time of each segment roll (M1-24).
  * After an install it runs the queued tasks instead of clearing them, and goes on after the log's end (M1-30).
  * It reports no entry behind a pending truncation as flushed (M1-53).
+ * Entries that wait share a sync. A durable mark of the last synced entry is written before they count as flushed, no
+ * write completes before its sync, and a failed sync fails every write that it covered (M1-51).
  * Upstream report: RATIS-2890. The complete change is
  * ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
  */
@@ -89,6 +91,9 @@ class SegmentedRaftLogWorker {
   private static final String CLASS_NAME = JavaUtils.getClassSimpleName(SegmentedRaftLogWorker.class);
   static final String RUN_WORKER = CLASS_NAME + ".runWorker";
 
+  /** HisarDB patch (M1-51): the entries that wait are synced once they have this many bytes, or forceSyncNum is reached. */
+  static final long MAX_UNSYNCED_BYTES = 4 << 20;
+
   static class StateMachineDataPolicy {
     private final boolean sync;
     private final TimeDuration syncTimeout;
@@ -127,7 +132,7 @@ class SegmentedRaftLogWorker {
 
   static class WriteLogTasks {
     private final Queue<WriteLog> q = new LinkedList<>();
-    private volatile long index;
+    private volatile long index = RaftLog.INVALID_LOG_INDEX;
 
     void offerOrCompleteFuture(WriteLog writeLog) {
       if (writeLog.getEndIndex() <= index || !offer(writeLog)) {
@@ -141,6 +146,19 @@ class SegmentedRaftLogWorker {
       }
       q.offer(writeLog);
       return true;
+    }
+
+    /** HisarDB patch (M1-51): a write above the end of the log is not synced yet, whatever the log held before. */
+    synchronized void restartAt(long i) {
+      Preconditions.assertTrue(q.isEmpty(), "Writes wait for a sync");
+      index = i;
+    }
+
+    /** HisarDB patch (M1-51): the writes of a batch whose sync failed. Upstream leaves their futures open for good. */
+    synchronized void failAll(IOException e) {
+      for (WriteLog waiting; (waiting = q.poll()) != null; ) {
+        waiting.failed(e);
+      }
     }
 
     synchronized void updateIndex(long i) {
@@ -186,6 +204,12 @@ class SegmentedRaftLogWorker {
   private int pendingFlushNum = 0;
   /** the index of the last entry that has been written */
   private long lastWrittenIndex;
+  /** HisarDB patch (M1-51): the term of that entry, or 0 if the log does not hold it. */
+  private long lastWrittenTerm;
+  /** HisarDB patch (M1-51): the size of the entries that are written and not synced. */
+  private long unsyncedBytes;
+  /** HisarDB patch (M1-51): written by the worker thread only, once it runs. */
+  private LogMark mark;
   private volatile int flushBatchSize = 0;
   /** the largest index of the entry that has been flushed */
   private final RaftLogIndex flushIndex = new RaftLogIndex("flushIndex", 0);
@@ -251,9 +275,10 @@ class SegmentedRaftLogWorker {
     }
     this.unsafeFlush = RaftServerConfigKeys.Log.unsafeFlushEnabled(properties);
     this.asyncFlush = RaftServerConfigKeys.Log.asyncFlushEnabled(properties);
-    if (asyncFlush && unsafeFlush) {
-      throw new IllegalStateException("Cannot enable both " +  RaftServerConfigKeys.Log.UNSAFE_FLUSH_ENABLED_KEY +
-          " and " + RaftServerConfigKeys.Log.ASYNC_FLUSH_ENABLED_KEY);
+    if (asyncFlush || unsafeFlush) {
+      // HisarDB patch (M1-51): both count entries as flushed before the mark names them.
+      throw new IllegalArgumentException(RaftServerConfigKeys.Log.UNSAFE_FLUSH_ENABLED_KEY + " and "
+          + RaftServerConfigKeys.Log.ASYNC_FLUSH_ENABLED_KEY + " are not supported");
     }
     this.flushExecutor = (!asyncFlush && !unsafeFlush)? null
         : ConcurrentUtils.newSingleThreadExecutor(name + "-flush");
@@ -261,7 +286,16 @@ class SegmentedRaftLogWorker {
 
   void start(long latestIndex, long evictIndex, File openSegmentFile) throws IOException {
     LOG.trace("{} start(latestIndex={}, openSegmentFile={})", name, latestIndex, openSegmentFile);
+    // HisarDB patch (M1-51): the entries found here count as flushed, so the start has synced them and then written the
+    // mark. Whether the log may start is decided before Ratis opens it.
+    mark = LogMark.open(storage.getStorageDir().getRoot().toPath());
+    final LogMark.Value marked = mark.copies().first();
+    if (!mark.copies().equal() || marked.truncating() || marked.index() != latestIndex) {
+      throw new IOException(name + ": the log ends at " + latestIndex + " but its mark is " + mark.copies());
+    }
     lastWrittenIndex = latestIndex;
+    lastWrittenTerm = marked.term();
+    writeTasks.restartAt(latestIndex);
     flushIndex.setUnconditionally(latestIndex, infoIndexChange);
     safeCacheEvictIndex.setUnconditionally(evictIndex, infoIndexChange);
     if (openSegmentFile != null) {
@@ -276,7 +310,7 @@ class SegmentedRaftLogWorker {
     Optional.ofNullable(flushExecutor).ifPresent(ExecutorService::shutdown);
     ConcurrentUtils.shutdownAndWait(TimeDuration.ONE_SECOND.multiply(3),
         workerThreadExecutor, timeout -> LOG.warn("{}: shutdown timeout in " + timeout, name));
-    IOUtils.cleanup(LOG, out);
+    IOUtils.cleanup(LOG, out, mark);
     PlatformDependent.freeDirectBuffer(writeBuffer);
     LOG.info("{} close()", name);
   }
@@ -292,16 +326,25 @@ class SegmentedRaftLogWorker {
     // end above the snapshot, with entries accepted before the install. They stay in the file, so the next write must
     // follow them; with synchronous flushes the last of them was flushed before the marker ran.
     awaitQueuedTasks(lastSnapshotIndex);
-    lastWrittenIndex = Math.max(lastWrittenIndex, lastSnapshotIndex);
+    if (lastSnapshotIndex >= lastWrittenIndex) { // M1-51: the marker has written the mark for this
+      lastWrittenIndex = lastSnapshotIndex;
+      lastWrittenTerm = 0;
+    }
+    writeTasks.restartAt(lastWrittenIndex);
     flushIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
     safeCacheEvictIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
     pendingFlushNum = 0;
+    unsyncedBytes = 0;
   }
 
   /**
    * HisarDB patch (M1-30): marks a position in the queue. A task that failed before it fails it, as every later task. As
    * a second guard it checks that every written entry is flushed. That holds only for synchronous flushes, which leave
    * no entry unflushed when the next task is no write.
+   *
+   * <p>M1-51: it writes the mark for the installed base, on the worker's thread and before the flush index moves. The
+   * base is published by now. If it reaches the end of the log, the mark names it without a term: the log may hold
+   * another term there, and it goes.
    */
   private final class InstallMarker extends Task {
     private final long snapshotIndex;
@@ -316,6 +359,9 @@ class SegmentedRaftLogWorker {
       if (!asyncFlush && !unsafeFlush && flushed < lastWrittenIndex) {
         throw new IOException("Entries up to " + lastWrittenIndex + " are written but only those up to " + flushed
             + " are flushed");
+      }
+      if (snapshotIndex >= lastWrittenIndex) {
+        writeMark(snapshotIndex, 0, LogMark.NO_TRUNCATION);
       }
     }
 
@@ -413,8 +459,9 @@ class SegmentedRaftLogWorker {
 
     CodeInjectionForTesting.execute(RUN_WORKER, server == null ? null : server.getId(), null, queue);
     while (running) {
+      Task task = null;
       try {
-        Task task = queue.poll(ONE_SECOND);
+        task = queue.poll(ONE_SECOND);
         if (task != null) {
           task.stopTimerOnDequeue();
           try {
@@ -437,6 +484,7 @@ class SegmentedRaftLogWorker {
                   + " which is smaller than the lastWrittenIndex."
                   + " There should be a snapshot installed.", e);
             } else {
+              writeTasks.failAll(e); // HisarDB patch (M1-51)
               task.failed(e);
               if (logIOException == null) {
                 logIOException = new RaftLogIOException("Log already failed"
@@ -469,6 +517,11 @@ class SegmentedRaftLogWorker {
           if (logIOException == null) {
             logIOException = new RaftLogIOException("Log already failed", e);
           }
+          // HisarDB patch (M1-51): upstream leaves the task and the writes that wait for a sync open for good.
+          writeTasks.failAll(logIOException);
+          if (task != null) {
+            task.failed(logIOException);
+          }
           Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
         }
       }
@@ -478,7 +531,7 @@ class SegmentedRaftLogWorker {
   private boolean shouldFlush() {
     if (out == null) {
       return false;
-    } else if (pendingFlushNum >= forceSyncNum) {
+    } else if (pendingFlushNum >= forceSyncNum || unsyncedBytes >= MAX_UNSYNCED_BYTES) {
       return true;
     }
     return pendingFlushNum > 0 && !(queue.peek() instanceof WriteLog);
@@ -507,6 +560,7 @@ class SegmentedRaftLogWorker {
           if (!stateMachineDataPolicy.isSync()) {
             IOUtils.getFromFuture(f, () -> this + "-flushStateMachineData");
           }
+          writeMark(lastWrittenIndex, lastWrittenTerm, LogMark.NO_TRUNCATION); // HisarDB patch (M1-51)
           updateFlushedIndexIncreasingly();
         }
       }
@@ -536,6 +590,20 @@ class SegmentedRaftLogWorker {
     logIfSlow("flush", out, started);
   }
 
+  /** HisarDB patch (M1-51): everything that the mark names must be synced before. */
+  private void writeMark(long index, long term, long low) throws IOException {
+    final long started = System.nanoTime();
+    mark.write(index, term, low);
+    logIfSlow("mark", index, started);
+  }
+
+  /** HisarDB patch (M1-51): a step that closes a segment relies on the flush of the batch before it. */
+  private void requireAllFlushed(Task task) {
+    Preconditions.assertTrue(pendingFlushNum == 0 && flushIndex.get() == lastWrittenIndex,
+        () -> name + ": " + task + " runs while " + pendingFlushNum + " entries up to " + lastWrittenIndex
+            + " wait for a sync, flushed up to " + flushIndex.get());
+  }
+
   private void updateFlushedIndexIncreasingly() {
     updateFlushedIndexIncreasingly(lastWrittenIndex);
   }
@@ -548,6 +616,7 @@ class SegmentedRaftLogWorker {
 
   private void postUpdateFlushedIndex(int count) {
     pendingFlushNum = count;
+    unsyncedBytes = 0; // HisarDB patch (M1-51): every flush is synchronous and covers all that is written
     Optional.ofNullable(submitUpdateCommitEvent).ifPresent(Runnable::run);
   }
 
@@ -583,9 +652,10 @@ class SegmentedRaftLogWorker {
     pendingTruncations.remove((Object) index);
   }
 
-  Task truncate(TruncationSegments ts, long index) {
+  /** HisarDB patch (M1-51): lastTerm is the term of the entry before the index, or 0 if the log does not hold it. */
+  Task truncate(TruncationSegments ts, long index, long lastTerm) {
     LOG.info("{}: Truncating segments {}, start index {}", name, ts, index);
-    return addIOTask(new TruncateLog(ts, index));
+    return addIOTask(new TruncateLog(ts, index, lastTerm));
   }
 
   void closeLogSegment(LogSegment segmentToClose) {
@@ -688,6 +758,8 @@ class SegmentedRaftLogWorker {
           "lastWrittenIndex == %s, entry == %s", lastWrittenIndex, entry);
       out.write(entry);
       lastWrittenIndex = entry.getIndex();
+      lastWrittenTerm = entry.getTerm(); // HisarDB patch (M1-51)
+      unsyncedBytes += getSerializedSize();
       pendingFlushNum++;
       flushIfNecessary();
     }
@@ -721,6 +793,7 @@ class SegmentedRaftLogWorker {
 
     @Override
     public void execute() throws IOException {
+      requireAllFlushed(this); // HisarDB patch (M1-51)
       // HisarDB patch (M1-24): the roll is logged with the time of each step, from the request to roll on.
       final long started = System.nanoTime();
       freeSegmentedRaftLogOutputStream();
@@ -867,11 +940,13 @@ class SegmentedRaftLogWorker {
   private class TruncateLog extends Task {
     private final TruncationSegments segments;
     private final long index;
+    private final long lastTerm;
     private CompletableFuture<Void> stateMachineFuture = null;
 
-    TruncateLog(TruncationSegments ts, long index) {
+    TruncateLog(TruncationSegments ts, long index, long lastTerm) {
       this.segments = ts;
       this.index = index;
+      this.lastTerm = lastTerm;
       if (stateMachine != null) {
         // TruncateLog and WriteLog instance is created while taking a RaftLog write lock.
         // StateMachine call is made inside the constructor so that it is lock
@@ -884,6 +959,10 @@ class SegmentedRaftLogWorker {
 
     @Override
     void execute() throws IOException {
+      // HisarDB patch (M1-51): the mark first says that the entries from the index on may go. Without that, a restart
+      // could not tell a truncation that stopped halfway from entries that were lost.
+      requireAllFlushed(this);
+      writeMark(lastWrittenIndex, lastWrittenTerm, index - 1);
       freeSegmentedRaftLogOutputStream();
 
       if (segments.getToDelete() != null && segments.getToDelete().length > 0) {
@@ -945,6 +1024,12 @@ class SegmentedRaftLogWorker {
       if (stateMachineFuture != null) {
         IOUtils.getFromFuture(stateMachineFuture, () -> this + "-truncateStateMachineData");
       }
+      // HisarDB patch (M1-51)
+      Preconditions.assertTrue(lastWrittenIndex == index - 1,
+          () -> name + ": the log ends at " + lastWrittenIndex + " after " + this);
+      lastWrittenTerm = lastTerm;
+      writeMark(lastWrittenIndex, lastWrittenTerm, LogMark.NO_TRUNCATION);
+      writeTasks.restartAt(lastWrittenIndex);
       flushIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
       endTruncation(index);
       safeCacheEvictIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
