@@ -2296,7 +2296,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         RaftServerConfigKeys.Log.setUseMemory(properties, false);
         RaftServerConfigKeys.Log.setUnsafeFlushEnabled(properties, false);
         RaftServerConfigKeys.Log.setAsyncFlushEnabled(properties, false);
-        RaftServerConfigKeys.Log.setForceSyncNum(properties, 1);
+        RaftServerConfigKeys.Log.setForceSyncNum(properties, Integer.getInteger("proto.sync", 1));
         RaftServerConfigKeys.Log.setCorruptionPolicy(properties, RaftServerConfigKeys.Log.CorruptionPolicy.EXCEPTION);
         RaftServerConfigKeys.Log.setQueueByteLimit(properties, LOG_QUEUE_BYTES);
         RaftServerConfigKeys.Log.setQueueElementLimit(properties, LOG_QUEUE_ELEMENTS);
@@ -2320,7 +2320,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             throw new IllegalArgumentException("Chunked snapshot installation is not supported");
         }
         if (RaftServerConfigKeys.Log.unsafeFlushEnabled(properties) || RaftServerConfigKeys.Log.asyncFlushEnabled(properties)
-                || RaftServerConfigKeys.Log.forceSyncNum(properties) != 1) {
+                || RaftServerConfigKeys.Log.forceSyncNum(properties) != Integer.getInteger("proto.sync", 1)) {
             // Every log write is synced before the next task runs, so a failed sync fails stop before a segment is
             // closed, and only an open segment can hold pages whose sync failed (M1-20). Not tunable.
             throw new IllegalArgumentException("The Raft log must sync every write before the next one");
