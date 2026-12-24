@@ -1570,7 +1570,7 @@ final class RatisPointNode implements AutoCloseable {
     @Override
     public synchronized void close() throws IOException {
         if (closed) {
-            if (closeFailure != null) {
+            if (!released) {
                 throw stillLocked(closeFailure);
             }
             return;
@@ -1580,7 +1580,8 @@ final class RatisPointNode implements AutoCloseable {
         boolean interrupted = Thread.interrupted();
         try {
             closeOnce();
-        } catch (IOException failed) {
+            released = true;
+        } catch (IOException | RuntimeException | Error failed) {
             closeFailure = failed;
             throw failed;
         } finally {
@@ -1590,8 +1591,9 @@ final class RatisPointNode implements AutoCloseable {
         }
     }
 
-    /** Why the first close kept the directory. */
-    private IOException closeFailure;
+    /** Whether the first close freed the directory, and why not. */
+    private boolean released;
+    private Throwable closeFailure;
 
     private void closeOnce() throws IOException {
         var space = storage;
@@ -1646,7 +1648,7 @@ final class RatisPointNode implements AutoCloseable {
         }
     }
 
-    private static IOException stillLocked(Exception cause) {
+    private static IOException stillLocked(Throwable cause) {
         return new IOException("The voter did not close completely; its directory stays locked until this process ends",
                 cause);
     }
