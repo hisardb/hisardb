@@ -310,7 +310,9 @@ final class RatisLogRecovery {
         if (!reached && !cutShort) {
             throw new MarkNotReached("The retained Raft log ends at " + prefix.lastEntry
                     + " and does not hold what was synced: " + mark + ", published base " + base,
-                    mark.truncating() && (empty || prefix.endsExactly) ? mark.low() : index);
+                    mark.truncating() && (empty || prefix.endsExactly) ? mark.low()
+                            // The entry was replaced in a later term, so it never committed. A later base covers that.
+                            : base != null && base.index() == index && base.term() > mark.term() ? index + 1 : index);
         }
     }
 

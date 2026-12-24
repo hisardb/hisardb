@@ -283,7 +283,13 @@ class PointFollowerInstallIT {
         var gateFrom = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
         var entered = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CountDownLatch(1);
-        try (var cluster = start(cut -> {}, gates(gated, gateFrom, entered, release))) {
+        // A follower lets requests into its log before the earlier ones are synced, up to a quarter of the log's queue
+        // (M1-51). With a queue of four, only the first request enters it and the others wait outside, as they do behind
+        // a long queue.
+        try (var cluster = start(cut -> {}, gates(gated, gateFrom, entered, release), properties -> {
+            installing(properties);
+            org.apache.ratis.server.RaftServerConfigKeys.Log.setQueueElementLimit(properties, 4);
+        })) {
             try {
                 int leader = cluster.awaitLeader();
                 int lagging = (leader + 1) % PointFaultCluster.VOTERS;
@@ -643,6 +649,12 @@ class PointFollowerInstallIT {
 
     private PointFaultCluster start(CheckpointPublisher.Hook publisherHook,
             List<java.util.function.LongConsumer> beforeLogFlushes) throws IOException {
+        return start(publisherHook, beforeLogFlushes, PointFollowerInstallIT::installing);
+    }
+
+    private PointFaultCluster start(CheckpointPublisher.Hook publisherHook,
+            List<java.util.function.LongConsumer> beforeLogFlushes,
+            java.util.function.Consumer<org.apache.ratis.conf.RaftProperties> settings) throws IOException {
         var hooks = List.<RocksPointStore.BeforeWrite>of((t, i, c) -> {}, (t, i, c) -> {}, (t, i, c) -> {});
         return PointFaultCluster.start(directory, hooks, beforeLogFlushes, (sender, receiver) -> {
             int blocked = isolated.get();
@@ -651,7 +663,7 @@ class PointFollowerInstallIT {
             }
             var id = RaftPeerId.valueOf("point-" + blocked);
             return !sender.equals(id) && !receiver.equals(id);
-        }, PointFollowerInstallIT::installing, publisherHook);
+        }, settings, publisherHook);
     }
 
     /**

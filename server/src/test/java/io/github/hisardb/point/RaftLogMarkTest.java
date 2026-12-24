@@ -230,6 +230,9 @@ class RaftLogMarkTest {
         assertThrows(StorageErrors.CheckFailed.class, () -> accept(position(2, 7)), "entry 14 was acknowledged");
         assertThrows(StorageErrors.CheckFailed.class, () -> accept(position(3, 13)));
         assertEquals(position(3, 13), accept(position(3, 20)).logEnd());
+        assertEquals(14, assertThrows(RatisLogRecovery.MarkNotReached.class, () -> accept(position(3, 13))).needed());
+        assertEquals(15, assertThrows(RatisLogRecovery.MarkNotReached.class, () -> accept(position(4, 14))).needed(),
+                "another entry was committed there, so a later base helps");
 
         mark(20, 0, LogMark.NO_TRUNCATION);
         assertThrows(StorageErrors.CheckFailed.class, this::accept, "the base that the mark names is gone");

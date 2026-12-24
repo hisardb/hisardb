@@ -54,6 +54,8 @@ import org.apache.ratis.util.SizeInBytes;
 final class RatisPointNode implements AutoCloseable, RoundGroup {
     private static final String LOOPBACK = "127.0.0.1";
     private static final SizeInBytes LOG_BATCH_BYTES = SizeInBytes.valueOf("4MB");
+    /** A quarter of the log's queue: small entries of a single request must not fill it on a follower (M1-51). */
+    private static final int LOG_BATCH_ENTRIES = 2_048;
     private static final SizeInBytes RPC_MESSAGE_BYTES = SizeInBytes.valueOf("8MB");
     private static final SizeInBytes LOG_WRITE_BUFFER_BYTES = SizeInBytes.valueOf("8MB");
     private static final SizeInBytes LOG_QUEUE_BYTES = SizeInBytes.valueOf("32MB");
@@ -2310,6 +2312,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         RaftServerConfigKeys.Write.setElementLimit(properties, PENDING_ELEMENTS);
         RaftServerConfigKeys.Log.setWriteBufferSize(properties, LOG_WRITE_BUFFER_BYTES);
         RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, LOG_BATCH_BYTES);
+        RaftServerConfigKeys.Log.Appender.setBufferElementLimit(properties, LOG_BATCH_ENTRIES);
         RaftServerConfigKeys.Log.Appender.setInstallSnapshotEnabled(properties, false);
         // Ratis purges only up to an index that takeSnapshot returned, which happens after durable publication.
         // Its default gap and the whole-segment granularity bound the purge, and so do the commit indexes of known

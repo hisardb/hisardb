@@ -418,7 +418,7 @@ class PointRestartIT {
         byte[] marked = Files.readAllBytes(mark);
         var unreached = assertThrows(IOException.class, () -> RatisPointNode.recover(voter, peer.getId(), group,
                 incarnation));
-        assertTrue(unreached.getMessage().contains("mark"), unreached::toString);
+        assertTrue(unreached.getMessage().contains("does not hold what was synced"), unreached::toString);
         assertEquals(length, Files.size(logFile), "The rejected retained log was left untouched");
         // With a mark that names the shorter log, only what the store applied shows the loss.
         LogMarks.accept(current.getParent(), -1);
