@@ -363,7 +363,8 @@ class LeaderHandoverTest {
             var answers = node.answers;
             for (int second = 1; second < 600; second++) {
                 now += seconds(1);
-                if (second == 550) {
+                // For longer than a voter needs to be away before its leadership is a new one.
+                if (second == 500) {
                     node.answers = trouble.equals("not qualified") ? List.of() : answers;
                     // Too short for a handover to any voter.
                     node.held = trouble.startsWith("held") ? seconds(1) : -1;
@@ -385,7 +386,7 @@ class LeaderHandoverTest {
         }
     }
 
-    /** A return that fails is tried again without another wait. A new term has its own. */
+    /** A return that fails is tried again without another wait. */
     @Test
     void thereIsOneWaitForScansInATerm() throws Exception {
         node.moves = false;
@@ -414,6 +415,64 @@ class LeaderHandoverTest {
         assertEquals(Outcome.NOT_DUE, preferring.step(), "the voters are not asked at each look");
         now += 1;
         assertEquals(Outcome.PREFERRED, preferring.step());
+    }
+
+    /**
+     * Elections that this voter wins again end all views, and new scans start in the new term. The wait goes on, for
+     * them, but its end stays. With an election every nine minutes the return would else never come.
+     */
+    @Test
+    void anElectionThatTheSameVoterWinsDoesNotMoveTheEndOfTheWait() throws Exception {
+        var preferring = preferring("b");
+        preferring.step();
+        now += seconds(60);
+        node.views.add(now);
+        assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
+        long possible = now;
+        now += seconds(500);
+        assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
+        node.leads = false;
+        assertEquals(Outcome.NOT_DUE, preferring.step());
+        now += seconds(10);
+        node.leads = true;
+        node.term += 2;
+        node.views.clear();
+        assertEquals(Outcome.NOT_DUE, preferring.step());
+        now += seconds(60);
+        node.views.add(now);
+        assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step(), "the new scans count too");
+        now = possible + seconds(600) - 1;
+        assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
+        now += 1;
+        assertEquals(Outcome.PREFERRED, preferring.step());
+    }
+
+    /** A transfer can be reported as failed although the target leads. What this voter leads later is something new. */
+    @Test
+    void aLeadershipAfterThatOfAnotherVoterWaitsForItsOwnScans() throws Exception {
+        for (long away : List.of(59L, 60L)) {
+            node.leads = true;
+            node.term++;
+            node.moves = false;
+            node.views.clear();
+            var preferring = preferring("b");
+            preferring.step();
+            node.views.add(now);
+            now += seconds(60);
+            assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
+            now += seconds(600);
+            assertEquals(Outcome.STILL_LEADS, preferring.step());
+            node.leads = false;
+            preferring.step();
+            now += seconds(away);
+            node.leads = true;
+            node.term += 2;
+            preferring.step();
+            now += seconds(240);
+            node.views.add(now);
+            node.moves = true;
+            assertEquals(away < 60 ? Outcome.PREFERRED : Outcome.WAITS_FOR_SCANS, preferring.step(), away + " s away");
+        }
     }
 
     /** A target that asks for votes raises the term, and the old leader can win the next election. */

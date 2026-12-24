@@ -831,7 +831,8 @@ M2-02c2 builds the rules of [ADR 0013](../adr/0013-cross-group-snapshot.md#how-l
 
 - It waits for the views that were reserved up to this moment. Later ones do not count and end with the return. So scans that follow each other, or a client that renews for ever, do not put it off.
 - It waits at most the greatest age of a view, 10 minutes. Neither a preferred voter that does not qualify for a while nor a hold at the debt bound moves this end. When the wait is over, the voters are asked at once.
-- There is one such wait in a term, also when the return fails and is tried again. If the failed return raised the term, the next one does not wait again either. A handover at the debt bound never waits.
+- There is one such wait in a term, also when the return fails and is tried again. A handover at the debt bound never waits.
+- After an election that the same node wins, for example because a failed return raised the term, scans count again, but the end stays the first one. The node starts anew only after it did not lead for a minute.
 
 `PointPreferredLeaderIT` opens a scan every 200 ms on a leader whose preferred node came back, renews all of them and closes none. With a greatest age of 6 s the preferred node led again after 5.8 s; when the only scan was closed after 2 s, after 2.3 s. `LeaderHandoverTest` checks each rule, and each one taken out fails it.
 

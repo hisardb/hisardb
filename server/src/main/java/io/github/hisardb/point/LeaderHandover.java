@@ -145,14 +145,22 @@ final class LeaderHandover {
     private boolean looked;
     private long lookedAt;
     private boolean returned;
-    private boolean returnFailed;
     private long returnedAt;
     private long returnWaitNanos;
-    /** The last term in which the handover to the preferred leader was possible, and when it was for the first time. */
+    /** The last term in which the handover to the preferred leader was possible. */
     private long possibleIn = -1;
-    private long possibleAt;
+    /** When it was for the first time in that term. Scans that began later do not count. */
+    private long scansUntil;
     /** The wait for scans in that term is over. */
     private boolean waited;
+    /**
+     * When the handover was possible for the first time in this leadership, or null. No wait for scans goes on for
+     * longer than {@link Preference#scans} after it. An election that this voter wins again does not start a new
+     * leadership, or elections and scans together could put the return off for ever.
+     */
+    private Long possibleAt;
+    /** Since when this voter does not lead, or null. */
+    private Long awaySince;
 
     /**
      * @param voters how many voters the group has, this one included
@@ -247,14 +255,23 @@ final class LeaderHandover {
 
     private Outcome stepOnPreference() throws IOException, InterruptedException {
         long now = nanoTime.getAsLong();
+        long after = preference.after().toNanos();
         if (!leadsUnheld()) {
             led = false;
+            if (awaySince == null && !leads()) {
+                awaySince = now;
+            }
             return Outcome.NOT_DUE;
         }
+        if (awaySince != null && now - awaySince >= after) {
+            // Another voter led meanwhile.
+            possibleAt = null;
+        }
+        awaySince = null;
         long term = node.term();
         boolean wasPossible = possibleIn == term;
         if (wasPossible && !waited) {
-            if (now - possibleAt < preference.scans().toNanos() && node.scansFrom(possibleAt)) {
+            if (now - possibleAt < preference.scans().toNanos() && node.scansFrom(scansUntil)) {
                 return Outcome.WAITS_FOR_SCANS;
             }
             waited = true;
@@ -265,9 +282,9 @@ final class LeaderHandover {
             led = true;
             ledSince = now;
         }
-        long after = preference.after().toNanos();
         // A hold at the debt bound starts the first time again, but not after the handover was possible in this term.
-        if (!wasPossible && now - ledSince < after || looked && now - lookedAt < after || returned && now - returnedAt < returnWaitNanos) {
+        if (!wasPossible && now - ledSince < after || looked && now - lookedAt < after
+                || returned && now - returnedAt < returnWaitNanos) {
             return Outcome.NOT_DUE;
         }
         looked = true;
@@ -279,15 +296,16 @@ final class LeaderHandover {
         }
         long asked = nanoTime.getAsLong();
         if (!wasPossible) {
-            // A return that failed can have raised the term. It waited already.
-            boolean failedBefore = returnFailed && now - returnedAt <= 2 * PREFERRED_MAX.toNanos();
-            boolean waits = !failedBefore && node.scansFrom(asked);
+            long first = possibleAt == null ? asked : possibleAt;
+            boolean waits = asked - first < preference.scans().toNanos() && node.scansFrom(asked);
             possibleIn = term;
-            possibleAt = asked;
+            possibleAt = first;
+            scansUntil = asked;
             waited = !waits;
             if (!waited) {
                 LOG.log(System.Logger.Level.INFO, self + ": the preferred leader " + preference.voter()
-                        + " can take over. It waits for the scans that run now, at most " + preference.scans());
+                        + " can take over. It waits for the scans that run now, at most "
+                        + preference.scans().minusNanos(asked - first));
                 return lastAttempt = Outcome.WAITS_FOR_SCANS;
             }
         }
@@ -312,6 +330,14 @@ final class LeaderHandover {
     private boolean leadsUnheld() {
         try {
             return node.leads() && node.heldNanos() < 0;
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private boolean leads() {
+        try {
+            return node.leads();
         } catch (IOException | RuntimeException unavailable) {
             return false;
         }
@@ -351,11 +377,11 @@ final class LeaderHandover {
             boolean fresh = !returned || now - returnedAt > 2 * max;
             returnWaitNanos = Math.min(max, 2 * (fresh ? preference.after().toNanos() : returnWaitNanos));
             returned = true;
-            returnFailed = !moved;
             returnedAt = now;
         }
         if (moved) {
             returns++;
+            possibleAt = null;
             LOG.log(System.Logger.Level.INFO, self + ": handed the leadership to " + target
                     + ", which the keyspace map prefers");
             return Outcome.PREFERRED;
