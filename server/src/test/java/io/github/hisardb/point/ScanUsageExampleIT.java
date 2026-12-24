@@ -6,8 +6,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
 import io.github.hisardb.v1.CloseScanRequest;
+import io.github.hisardb.v1.OpenScanRequest;
 import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutResponse;
+import io.github.hisardb.v1.RenewScanRequest;
+import io.github.hisardb.v1.ScanPart;
 import io.github.hisardb.v1.ScanRequest;
 import io.github.hisardb.v1.ScanResponse;
 import io.github.hisardb.v1.ScanRow;
@@ -27,10 +30,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -43,7 +50,8 @@ import org.junit.jupiter.api.io.TempDir;
  * The scan usage examples of {@code docs/features/scan-usage.md} (M1-03e4). Each example lies between
  * {@code docs:start} and {@code docs:end} markers and uses only the generated bindings and gRPC; the guide must
  * show each one exactly, which {@link #theGuideShowsExactlyTheseExamples()} checks. The other tests run them against
- * three voters with the default configuration, in which scans are served.
+ * three voters with the default configuration, in which scans are served, or against four groups on three nodes with
+ * {@code hisardb.point.snapshots.enabled}.
  */
 class ScanUsageExampleIT {
     private static final Path GUIDE = Path.of("..", "docs", "features", "scan-usage.md");
@@ -179,6 +187,91 @@ class ScanUsageExampleIT {
     }
     // docs:end close
 
+    // docs:start snapshot
+    static final Metadata.Key<String> ENDED = Metadata.Key.of("hisardb-scan-ended", Metadata.ASCII_STRING_MARSHALLER);
+
+    /**
+     * Reads the keys in [lower, upper) of all groups as they were at one moment. {@code nodes} has a stub for each node
+     * ID. If a part is lost, the whole scan starts again, because a new view of one part would show another moment.
+     */
+    static List<ScanRow> readSnapshot(Map<String, PointServiceGrpc.PointServiceBlockingStub> nodes, ByteString lower,
+            ByteString upper, int pageRows, Instant deadline) throws InterruptedException {
+        var any = List.copyOf(nodes.values());
+        var request = OpenScanRequest.newBuilder().setStart(start(lower, upper, pageRows).getStart()).build();
+        for (int attempt = 0;; attempt++) {
+            try {
+                // Any node takes the request, so another one is asked after a failure.
+                var opened = any.get(attempt % any.size()).withDeadlineAfter(6, TimeUnit.SECONDS).openScan(request);
+                return readParts(nodes, opened.getPartsList(), deadline);
+            } catch (StatusRuntimeException failure) {
+                boolean retry = switch (failure.getStatus().getCode()) {
+                    case UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED -> true;
+                    default -> "SCAN_RESTART_REQUIRED".equals(reason(failure));
+                };
+                var trailers = failure.getTrailers();
+                String ended = trailers == null ? null : trailers.get(ENDED);
+                // The same scan would meet these limits again. Read a smaller range, or its parts side by side.
+                boolean tooLong = "MAX_AGE".equals(ended) || "WRITTEN_BYTES".equals(ended);
+                if (!retry || tooLong || Instant.now().plusMillis(200).isAfter(deadline)) {
+                    throw failure;
+                }
+                Thread.sleep(200);
+            }
+        }
+    }
+
+    /** Reads one part after the other and renews all that are not finished. */
+    private static List<ScanRow> readParts(Map<String, PointServiceGrpc.PointServiceBlockingStub> nodes,
+            List<ScanPart> parts, Instant deadline) throws InterruptedException {
+        var unread = new ConcurrentLinkedQueue<>(parts);
+        var rows = new ArrayList<ScanRow>();
+        try (var renewals = Executors.newSingleThreadScheduledExecutor()) {
+            // A view ends 30 seconds after the last page or renewal.
+            var renewal = renewals.scheduleWithFixedDelay(() -> renew(nodes, unread), 8, 8, TimeUnit.SECONDS);
+            try {
+                for (ScanPart part : parts) {
+                    var token = part.getToken();
+                    while (token != null) {
+                        // A node that does not answer for so long may have lost the view.
+                        var patience = Instant.now().plusSeconds(10);
+                        var page = page(nodes.get(part.getNode()), ScanRequest.newBuilder().setContinuation(token).build(),
+                                patience.isBefore(deadline) ? patience : deadline);
+                        rows.addAll(page.getRowsList());
+                        token = page.hasContinuation() ? page.getContinuation() : null;
+                    }
+                    unread.remove(part);
+                }
+                return rows;
+            } finally {
+                renewal.cancel(false);
+                unread.forEach(part -> {
+                    try {
+                        nodes.get(part.getNode()).withDeadlineAfter(1, TimeUnit.SECONDS).closeScan(CloseScanRequest
+                                .newBuilder().setContinuation(part.getToken()).build());
+                    } catch (StatusRuntimeException ignored) {
+                        // The view ends without renewals.
+                    }
+                });
+            }
+        }
+    }
+
+    private static void renew(Map<String, PointServiceGrpc.PointServiceBlockingStub> nodes, Iterable<ScanPart> parts) {
+        var requests = new HashMap<String, RenewScanRequest.Builder>();
+        for (ScanPart part : parts) {
+            requests.computeIfAbsent(part.getNode(), node -> RenewScanRequest.newBuilder())
+                    .addContinuations(part.getToken());
+        }
+        requests.forEach((node, request) -> {
+            try {
+                nodes.get(node).withDeadlineAfter(2, TimeUnit.SECONDS).renewScan(request.build());
+            } catch (StatusRuntimeException ignored) {
+                // The next renewal tries again. The page of a part whose view has ended says so.
+            }
+        });
+    }
+    // docs:end snapshot
+
     @Test
     @Timeout(120)
     void theExamplesReadCloseAndResumeOnThreeVoters() throws Exception {
@@ -275,6 +368,69 @@ class ScanUsageExampleIT {
         }
     }
 
+    /** The renewals of the example run every 8 seconds, and the views here end after 10. */
+    @Test
+    @Timeout(180)
+    void theSnapshotExampleReadsAllGroupsAndStartsAgainWhenAPartIsLost() throws Exception {
+        try (var cluster = OpenScanIT.cluster(directory, properties -> properties.setLong(RatisPointNode.SCAN_LEASE_KEY,
+                10_000)); var clients = new OpenScanIT.Clients(cluster)) {
+            var keys = new ArrayList<String>();
+            for (int group = 0; group < 4; group++) {
+                for (int row = 0; row < 3; row++) {
+                    cluster.put(group, group + "-" + row, "v", 10 * group + row + 1);
+                    keys.add(group + "-" + row);
+                }
+            }
+            var pages = new AtomicInteger();
+            var lost = new AtomicInteger();
+            var stubs = new HashMap<String, PointServiceGrpc.PointServiceBlockingStub>();
+            for (int host = 0; host < 3; host++) {
+                var stub = PointServiceGrpc.newBlockingStub(clients.channels.get(host));
+                stubs.put(cluster.id(host).toString(), stub.withInterceptors(beforeScans(() -> {
+                    int page = pages.incrementAndGet();
+                    if (page == 4) {
+                        // The first attempt loses every part that it has not read.
+                        for (int group = 0; group < 4; group++) {
+                            lost.addAndGet(cluster.node(cluster.awaitLeader(group, -1), group).scans().releaseAll());
+                        }
+                    } else if (page > 4) {
+                        // The last part waits for longer than a view stays without a sign.
+                        Thread.sleep(2_000);
+                    }
+                })));
+            }
+            var rows = readSnapshot(stubs, null, null, 2, Instant.now().plusSeconds(90));
+            assertEquals(keys, rows.stream().map(row -> row.getKey().toStringUtf8()).toList());
+            assertTrue(lost.get() > 0);
+            assertEquals(4 + 8, pages.get(), "the second attempt read every part once");
+
+            var narrow = readSnapshot(stubs, ByteString.copyFromUtf8("1-1"), ByteString.copyFromUtf8("2-1"), 2,
+                    Instant.now().plusSeconds(30));
+            assertEquals(List.of("1-1", "1-2", "2-0"), narrow.stream().map(row -> row.getKey().toStringUtf8()).toList());
+        }
+    }
+
+    private interface Step {
+        void run() throws Exception;
+    }
+
+    private static ClientInterceptor beforeScans(Step step) {
+        return new ClientInterceptor() {
+            @Override
+            public <Q, R> ClientCall<Q, R> interceptCall(MethodDescriptor<Q, R> method, CallOptions options,
+                    Channel next) {
+                if (method.getFullMethodName().equals(PointServiceGrpc.getScanMethod().getFullMethodName())) {
+                    try {
+                        step.run();
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                }
+                return next.newCall(method, options);
+            }
+        };
+    }
+
     /** The guide shows each example exactly, and no other Java code. */
     @Test
     void theGuideShowsExactlyTheseExamples() throws IOException {
@@ -291,7 +447,7 @@ class ScanUsageExampleIT {
         while (fenced.find()) {
             blocks.add(fenced.group(1));
         }
-        assertEquals(4, regions.size(), "the examples in this class");
+        assertEquals(5, regions.size(), "the examples in this class");
         assertEquals(regions, blocks, "the guide's Java blocks, in order");
     }
 

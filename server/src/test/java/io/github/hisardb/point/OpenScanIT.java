@@ -136,7 +136,7 @@ class OpenScanIT {
     /** ADR 0013, "How long a client may read": signs keep a scan, and each limit ends one that never stops. */
     @Test
     void aScanLivesOnTheSignsOfItsClientUntilALimitEndsIt() throws Exception {
-        try (var cluster = cluster(properties -> {
+        try (var cluster = cluster(directory, properties -> {
             properties.setLong(RatisPointNode.SCAN_LEASE_KEY, 3_000);
             properties.setLong(RatisPointNode.SCAN_MAX_AGE_KEY, 12_000);
             properties.setLong(RatisPointNode.SCAN_WRITTEN_KEY, 500_000);
@@ -254,10 +254,10 @@ class OpenScanIT {
     // Helpers
 
     private HostCluster cluster() throws Exception {
-        return cluster(properties -> {});
+        return cluster(directory, properties -> {});
     }
 
-    private HostCluster cluster(Consumer<RaftProperties> tuning) throws Exception {
+    static HostCluster cluster(Path directory, Consumer<RaftProperties> tuning) throws Exception {
         var cluster = new HostCluster(directory, GROUPS,
                 properties -> {
                     properties.setBoolean(RatisPointHost.SNAPSHOTS_KEY, true);
@@ -341,7 +341,7 @@ class OpenScanIT {
         assertEquals(List.of(), cluster.processStops);
     }
 
-    private static final class Clients implements AutoCloseable {
+    static final class Clients implements AutoCloseable {
         final List<Server> servers = new ArrayList<>();
         final List<ManagedChannel> channels = new ArrayList<>();
         private final HostCluster cluster;

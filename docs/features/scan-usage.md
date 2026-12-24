@@ -8,7 +8,7 @@ Every example below is copied from [`ScanUsageExampleIT`](../../server/src/test/
 
 - A start of a non-empty interval commits a marker and pins a view: the committed state of the group at that marker. An empty interval (equal bounds) is answered at once with an empty final page. Every page of the scan reads that view, so later writes do not appear in it.
 - Each page has at most the `limit` rows of the start and at most 2 MiB. The absence of a `continuation` token ends the scan. A page with a token can hold fewer rows, or none: a page can end by time, usually in less than half a second but without a guaranteed limit, before it knows whether another row follows. This happens mostly over many deleted values or many values written after the start of the scan. Never take an empty page for the end.
-- A token is opaque, works only on the process that issued it, and only while its view lives. A view ends after 30 seconds (its lease, never renewed), on CloseScan, at once when the first page is the last, 10 seconds after a later terminal page (within the lease), or earlier when the leader changes, its storage space runs out, or the process restarts. A token whose view has ended is rejected with `SCAN_RESTART_REQUIRED`.
+- A token is opaque, works only on the process that issued it, and only while its view lives. A view ends 30 seconds after the last sign of its client, which is a page or a `RenewScan` (its lease), but no later than 10 minutes after its start. It ends on CloseScan, at once when the first page is the last, 10 seconds after a later terminal page (within the lease), or earlier when the leader changes, a limit of its node is reached, or the process restarts. A token whose view has ended is rejected with `SCAN_RESTART_REQUIRED`.
 - A scan changes no data. Its retries need no identity, and the same request may be sent again.
 
 ## Reasons
@@ -150,5 +150,101 @@ static List<ScanRow> firstRows(PointServiceGrpc.PointServiceBlockingStub stub, B
         // The rows are already read, and the view ends with its lease anyway.
     }
     return first;
+}
+```
+
+## One moment over several groups
+
+`OpenScan` takes one snapshot of an interval that can reach over several groups. It is off until M2-02e has passed: the nodes offer it only with `hisardb.point.snapshots.enabled`, and answer `UNIMPLEMENTED` otherwise ([behavior](point-reference.md#scans-over-several-groups)).
+
+- Any node takes the call. The answer has one part for each group, in key order. A part names the node that holds its view, and only this node can read it.
+- All parts show the same moment, which lies between the request and the answer.
+- A view ends 30 seconds after the last page or renewal of its part. A client that reads the parts one after another sends `RenewScan` with the token of each part that waits. Any token of a part will do.
+- No renewal keeps a view longer than 10 minutes. It ends earlier if 4% of the volume of its node are written meanwhile, or if the node is short of space. The `hisardb-scan-ended` trailer of `SCAN_RESTART_REQUIRED` then says `NO_SIGN`, `MAX_AGE`, `WRITTEN_BYTES` or `LOW_SPACE`. After `MAX_AGE` and `WRITTEN_BYTES` the same scan would probably end the same way: read a smaller interval, or read the parts at the same time.
+- If a part is lost, start the whole scan again and drop the rows that were read. The example therefore returns the rows only at the end. A client that hands them on earlier must be able to take them back.
+- `SCAN_SNAPSHOT_UNAVAILABLE` means that the groups had no common moment in time, for example because one has no leader. Nothing is pinned. Try again after a pause.
+
+```java
+static final Metadata.Key<String> ENDED = Metadata.Key.of("hisardb-scan-ended", Metadata.ASCII_STRING_MARSHALLER);
+
+/**
+ * Reads the keys in [lower, upper) of all groups as they were at one moment. {@code nodes} has a stub for each node
+ * ID. If a part is lost, the whole scan starts again, because a new view of one part would show another moment.
+ */
+static List<ScanRow> readSnapshot(Map<String, PointServiceGrpc.PointServiceBlockingStub> nodes, ByteString lower,
+        ByteString upper, int pageRows, Instant deadline) throws InterruptedException {
+    var any = List.copyOf(nodes.values());
+    var request = OpenScanRequest.newBuilder().setStart(start(lower, upper, pageRows).getStart()).build();
+    for (int attempt = 0;; attempt++) {
+        try {
+            // Any node takes the request, so another one is asked after a failure.
+            var opened = any.get(attempt % any.size()).withDeadlineAfter(6, TimeUnit.SECONDS).openScan(request);
+            return readParts(nodes, opened.getPartsList(), deadline);
+        } catch (StatusRuntimeException failure) {
+            boolean retry = switch (failure.getStatus().getCode()) {
+                case UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED -> true;
+                default -> "SCAN_RESTART_REQUIRED".equals(reason(failure));
+            };
+            var trailers = failure.getTrailers();
+            String ended = trailers == null ? null : trailers.get(ENDED);
+            // The same scan would meet these limits again. Read a smaller range, or its parts side by side.
+            boolean tooLong = "MAX_AGE".equals(ended) || "WRITTEN_BYTES".equals(ended);
+            if (!retry || tooLong || Instant.now().plusMillis(200).isAfter(deadline)) {
+                throw failure;
+            }
+            Thread.sleep(200);
+        }
+    }
+}
+
+/** Reads one part after the other and renews all that are not finished. */
+private static List<ScanRow> readParts(Map<String, PointServiceGrpc.PointServiceBlockingStub> nodes,
+        List<ScanPart> parts, Instant deadline) throws InterruptedException {
+    var unread = new ConcurrentLinkedQueue<>(parts);
+    var rows = new ArrayList<ScanRow>();
+    try (var renewals = Executors.newSingleThreadScheduledExecutor()) {
+        // A view ends 30 seconds after the last page or renewal.
+        var renewal = renewals.scheduleWithFixedDelay(() -> renew(nodes, unread), 8, 8, TimeUnit.SECONDS);
+        try {
+            for (ScanPart part : parts) {
+                var token = part.getToken();
+                while (token != null) {
+                    // A node that does not answer for so long may have lost the view.
+                    var patience = Instant.now().plusSeconds(10);
+                    var page = page(nodes.get(part.getNode()), ScanRequest.newBuilder().setContinuation(token).build(),
+                            patience.isBefore(deadline) ? patience : deadline);
+                    rows.addAll(page.getRowsList());
+                    token = page.hasContinuation() ? page.getContinuation() : null;
+                }
+                unread.remove(part);
+            }
+            return rows;
+        } finally {
+            renewal.cancel(false);
+            unread.forEach(part -> {
+                try {
+                    nodes.get(part.getNode()).withDeadlineAfter(1, TimeUnit.SECONDS).closeScan(CloseScanRequest
+                            .newBuilder().setContinuation(part.getToken()).build());
+                } catch (StatusRuntimeException ignored) {
+                    // The view ends without renewals.
+                }
+            });
+        }
+    }
+}
+
+private static void renew(Map<String, PointServiceGrpc.PointServiceBlockingStub> nodes, Iterable<ScanPart> parts) {
+    var requests = new HashMap<String, RenewScanRequest.Builder>();
+    for (ScanPart part : parts) {
+        requests.computeIfAbsent(part.getNode(), node -> RenewScanRequest.newBuilder())
+                .addContinuations(part.getToken());
+    }
+    requests.forEach((node, request) -> {
+        try {
+            nodes.get(node).withDeadlineAfter(2, TimeUnit.SECONDS).renewScan(request.build());
+        } catch (StatusRuntimeException ignored) {
+            // The next renewal tries again. The page of a part whose view has ended says so.
+        }
+    });
 }
 ```
