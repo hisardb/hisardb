@@ -166,11 +166,23 @@ class PointInstallCrashIT {
             } else {
                 assertEquals(point.step(), awaitInstallStep(cluster, leader, victim));
             }
+            if (leaderChange) {
+                // Ratis starts the install first and writes the configuration of the notification after that, on
+                // another thread. The install stands still at its cut or step meanwhile.
+                long began = System.nanoTime();
+                await(() -> persistedConfiguration(victimRoot).getTerm() == 0,
+                        "Ratis persists the notification's configuration");
+                System.out.printf("The configuration was there %d ms after %s%n",
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began), point);
+                if (cluster.disks.cutsPower()) {
+                    // The sync of the directory follows the rename that was just seen.
+                    Thread.sleep(500);
+                }
+            }
             cluster.voter(victim).kill();
             cluster.disks.afterKill(victim);
 
-            var configuration = org.apache.ratis.proto.RaftProtos.LogEntryProto.parseFrom(
-                    Files.readAllBytes(logDirectory(victimRoot).resolve("raft-meta.conf")));
+            var configuration = persistedConfiguration(victimRoot);
             System.out.printf("Killed at %s: configuration file index %d term %d, segments %s%n", point,
                     configuration.getIndex(), configuration.getTerm(), segmentNames(victimRoot));
             if (leaderChange) {
@@ -670,6 +682,13 @@ class PointInstallCrashIT {
                 }
             }
         }
+    }
+
+    /** The configuration entry in {@code raft-meta.conf}. One from a notification has term 0. */
+    private static org.apache.ratis.proto.RaftProtos.LogEntryProto persistedConfiguration(Path voterRoot)
+            throws IOException {
+        return org.apache.ratis.proto.RaftProtos.LogEntryProto.parseFrom(
+                Files.readAllBytes(logDirectory(voterRoot).resolve("raft-meta.conf")));
     }
 
     private static Path logDirectory(Path voterRoot) throws IOException {
