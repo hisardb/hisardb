@@ -152,7 +152,7 @@ The limit is a timer. A process that stands still for longer also holds for long
 - A new call, `OpenScan`, takes the bounds and the page size. It can be sent to any node. The answer is a list of **parts** in key order: group, bounds, the node that holds the view, and a token.
 - The client reads each part with the present `Scan` and its token, in order or in parallel. The pages, tokens and errors stay as they are. A node still sends no client request on to another node; only the start is coordinated.
 - `Scan` with a start that reaches over several groups stays refused with `SCAN_CROSSES_GROUPS`. An old client would otherwise take an answer without rows for the end.
-- All parts have the 30 seconds of a view, counted from the pin. *Open:* a wide scan over many groups may not fit into them; the maintainer wants this solved before M2-02c ([M2-06](../BACKLOG.md)). If one part is lost, for example with its leader, the client starts the whole scan again. Rows it has already read belong to the old snapshot.
+- All parts have the 30 seconds of a view, counted from the pin. *Open:* a wide scan over many groups may not fit into them; the maintainer wants this solved before M2-02c ([M2-06](../BACKLOG.md)). [Measurement and recommendation](../research/2026-12-24-scan-view-time.md). If one part is lost, for example with its leader, the client starts the whole scan again. Rows it has already read belong to the old snapshot.
 - *Alternative:* the node that took the scan reads all parts and passes the rows on. The client is simpler, but every row crosses the network twice and one node carries the load. A client library can hide the parts.
 
 ### 7. What changes in storage and compatibility

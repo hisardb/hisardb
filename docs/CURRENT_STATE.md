@@ -217,7 +217,11 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **The design of M2-02 is accepted** (maintainer, December 24, 2026), with `OpenScan`: [ADR 0013](adr/0013-cross-group-snapshot.md), reviewed independently three times, with a model of its rules and two simulations of its coordinators. Separate processes on one machine with a delay made by the kernel are enough for the acceptance measurement (M2-02e). A measurement on real machines follows in M3, before the first release (M3-06).
 
-**Resume:** after the approval start M2-02a (the hold in one group). No code before it. The maintainer has to say whether separate processes with network delay made by the kernel satisfy the acceptance measurement, or whether it needs separate machines. Independent Ready work is M2B-01 (the design of the membership change), M2-04, M1-49 and M1-50 (elections on a slow disk).
+**M2-02a is built** on the branch `m2-02a` ([feature document](features/point-reference.md#holding-the-answers-of-a-group)): one group holds its answers during a snapshot round. Nothing calls it yet.
+
+**M2-06 waits for the maintainer:** 30 seconds are too short for a wide scan. The [note](research/2026-12-24-scan-view-time.md) recommends that a view ends 30 seconds after the last sign of its client, at most 10 minutes after the pin, and earlier if the bytes written meanwhile pass a limit. M2-02c must not start before the decision.
+
+**Resume:** M2-02b, the coordinator (ADR 0013 decisions 3 to 5). It does not depend on M2-06. First read what the review of M2-02a left for it in the [backlog](BACKLOG.md). Independent Ready work is M2B-01 (the design of the membership change), M2-04, M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
 
 **Open decisions.** Cursor lifetime, retry parameters, deployment dependency pins and the design of the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
