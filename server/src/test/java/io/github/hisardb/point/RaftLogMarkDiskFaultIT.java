@@ -67,6 +67,7 @@ class RaftLogMarkDiskFaultIT {
             var written = new Written();
             int shared = 0;
             int tornByPowerLoss = 0;
+            int tornOnPurpose = 0;
             try (var hold = device.holdWriteback()) {
                 for (int round = 0; round < ROUNDS; round++) {
                     long required;
@@ -96,15 +97,16 @@ class RaftLogMarkDiskFaultIT {
                     var mark = LogMark.read(raft);
                     assertTrue(mark.readable() && mark.first().index() >= required && mark.second().index() >= required,
                             "completed up to " + required + ", marked " + mark);
-                    // Few power losses tear an entry here, so most rounds do it on purpose.
+                    // No power loss tore an entry here so far, so every round but the first does it on purpose if it can.
                     long intact = lastIntact(raft);
-                    String tail = round % 3 == 0 ? "as it is" : tear(raft, mark);
+                    String tail = round == 0 ? "as it is" : tear(raft, mark);
                     tornByPowerLoss += tail.equals("torn by the power loss") ? 1 : 0;
                     var end = RaftLogTruncationTest.start(raft).logEnd();
                     long last = end == null ? -1 : end.index();
                     System.out.printf("M1-51 %s round %d | from %d, completed %d, found %d, %d syncs, tail %s | %s%n",
                             filesystem, round, first, required, last, syncs, tail, mark);
                     if (tail.equals("torn on purpose")) {
+                        tornOnPurpose++;
                         assertEquals(intact, last, "the start cut the torn entry and nothing else");
                     }
                     written.requireIn(raft, required, last);
@@ -112,7 +114,9 @@ class RaftLogMarkDiskFaultIT {
                 }
             }
             assertTrue(shared > 0, "entries shared syncs in at least one round");
-            System.out.println("M1-51 " + filesystem + ": " + tornByPowerLoss + " tails torn by a power loss");
+            System.out.println("M1-51 " + filesystem + ": " + tornByPowerLoss + " tails torn by a power loss, " + tornOnPurpose
+                    + " on purpose");
+            assertTrue(tornOnPurpose + tornByPowerLoss > 0, "the start cut a torn entry in at least one round");
         }
     }
 
