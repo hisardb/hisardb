@@ -217,7 +217,7 @@ class RaftLogMarkDiskFaultIT {
     /** Leaves half an entry behind the last one, unless the start could not cut it or the power loss tore one. */
     private static String tear(Path raft, LogMark.Copies mark) throws Exception {
         if (!mark.equal() || mark.first().truncating()) {
-            return "as it is";
+            return "of a truncation or a mark write";
         }
         try (var files = Files.newDirectoryStream(raft.resolve("current"), "log_inprogress_*")) {
             for (Path open : files) {
@@ -236,7 +236,7 @@ class RaftLogMarkDiskFaultIT {
                 return "torn on purpose";
             }
         }
-        return "as it is";
+        return "without an open segment";
     }
 
     private static void failSync(DiskFaultDevice device, Path raft, long index) throws Exception {
