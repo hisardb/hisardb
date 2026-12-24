@@ -222,7 +222,10 @@ class PointDeadFollowerSpaceIT {
             Files.walkFileTree(voterRoot.resolve("raft"), new SimpleFileVisitor<>() {
                 @Override
                 public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
-                    total[0] += attributes.size();
+                    // The mark of the synced log (M1-51) has a constant size and is no part of the log.
+                    if (!file.getFileName().toString().equals("log-mark")) {
+                        total[0] += attributes.size();
+                    }
                     return FileVisitResult.CONTINUE;
                 }
 
