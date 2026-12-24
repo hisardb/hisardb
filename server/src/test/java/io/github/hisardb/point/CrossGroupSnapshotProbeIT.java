@@ -33,6 +33,7 @@ import org.junit.jupiter.api.io.TempDir;
  *   <li>FREE: HOLD without the refusal. Two of its scans can contradict each other;
  *   <li>MIX: RANGE for {@link #MIX_ATTEMPTS} attempts, then HOLD. A hold refuses the markers of both.
  *   <li>SHARED: HOLD, but the scans that one coordinator gets while it takes a snapshot wait and share the next one.
+ *   <li>RSHARED: RANGE, shared in the same way.
  * </ul>
  *
  * NONE takes the pins and checks nothing: it shows that the check of the histories finds a broken snapshot. The probe
@@ -47,7 +48,7 @@ class CrossGroupSnapshotProbeIT {
     private static final int SECONDS = Integer.getInteger("hisardb.probe.seconds", 5);
     private static final ByteString VALUE = ByteString.copyFrom(new byte[128]);
 
-    enum Protocol { OFF, NONE, GROUP, RANGE, FREE, HOLD, MIX, SHARED }
+    enum Protocol { OFF, NONE, GROUP, RANGE, FREE, HOLD, MIX, SHARED, RSHARED }
 
     private static final int MIX_ATTEMPTS = 3;
     /** The row limit of a scan tells the ordered apply that its marker begins a hold. */
@@ -473,10 +474,11 @@ class CrossGroupSnapshotProbeIT {
         }
         Thread.sleep(300);
         for (int i = 0; protocol != Protocol.OFF && i < scanners; i++) {
+            int coordinator = i % spread;
             threads.add(Thread.ofPlatform().start(() -> {
                 try {
                     while (System.nanoTime() < end) {
-                        scan(protocol, load.scanned(), tally, 0);
+                        scan(protocol, load.scanned(), tally, coordinator);
                     }
                 } catch (Exception failed) {
                     failed.printStackTrace(System.out);
@@ -498,11 +500,14 @@ class CrossGroupSnapshotProbeIT {
         CompletableFuture<List<Map<ByteString, ByteString>>> next;
     }
 
+    /** Over how many coordinators the scans of a cell are spread. */
+    private int spread = 1;
+
     private final Shared[] coordinators = {new Shared(), new Shared()};
 
     private List<Map<ByteString, ByteString>> scan(Protocol protocol, int[] groups, Tally tally, int coordinator)
             throws Exception {
-        if (protocol != Protocol.SHARED) {
+        if (protocol != Protocol.SHARED && protocol != Protocol.RSHARED) {
             return scan(protocol, groups, tally);
         }
         long began = System.nanoTime();
@@ -524,7 +529,7 @@ class CrossGroupSnapshotProbeIT {
                     shared.next = null;
                 }
                 var inner = new Tally();
-                mine.complete(scan(Protocol.HOLD, groups, inner));
+                mine.complete(scan(protocol == Protocol.SHARED ? Protocol.HOLD : Protocol.RANGE, groups, inner, began));
                 synchronized (tally) {
                     tally.attempts += inner.attempts - inner.completed;
                     inner.reasons.forEach((reason, count) -> tally.reasons.merge(reason, count, Integer::sum));
@@ -549,7 +554,12 @@ class CrossGroupSnapshotProbeIT {
 
     /** One scan of up to {@link #most} attempts within one deadline. Refusals by a hold do not count as attempts. */
     private List<Map<ByteString, ByteString>> scan(Protocol protocol, int[] groups, Tally tally) throws Exception {
-        long began = System.nanoTime();
+        return scan(protocol, groups, tally, System.nanoTime());
+    }
+
+    /** The deadline counts from {@code began}: when the first scan that shares this snapshot asked for it. */
+    private List<Map<ByteString, ByteString>> scan(Protocol protocol, int[] groups, Tally tally, long began)
+            throws Exception {
         long until = began + DEADLINE;
         synchronized (tally) {
             tally.scans++;
@@ -648,7 +658,7 @@ class CrossGroupSnapshotProbeIT {
         }
         var writes = millis(t.writes);
         var reads = millis(t.reads);
-        System.out.printf("CELL %-28s %-6s scans %4d failed %5.1f%% attempts-failed %5.1f%% window ms p50 %6.1f p99 %6.1f"
+        System.out.printf("CELL %-28s %-7s scans %4d failed %5.1f%% attempts-failed %5.1f%% window ms p50 %6.1f p99 %6.1f"
                         + " | acquire ms p50 %6.1f p99 %6.1f | writes/s %6.0f ms p50 %6.1f p99 %6.1f | get ms p50 %6.1f p99 %6.1f"
                         + " | held %d ms p50 %.1f p99 %.1f max %.1f | errors %d %s%n", load, protocol, t.scans,
                 t.scans == 0 ? 0 : 100.0 * (t.scans - t.completed) / t.scans,
@@ -763,6 +773,41 @@ class CrossGroupSnapshotProbeIT {
         });
     }
 
+    /** Shared snapshots by both checks, with the scans in one coordinator and spread over two. */
+    @Test
+    void shared() throws Exception {
+        int[] all = {0, 1, 2, 3};
+        most = Integer.MAX_VALUE;
+        withCluster(() -> {
+            var closed = new Load("closed", all, "a", 16, 0, all);
+            run(closed, Protocol.OFF, 99);
+            var loads = new ArrayList<Load>();
+            for (int rate : new int[] {10, 100, 300, 600}) {
+                loads.add(new Load(rate + "/s", all, "a", 0, rate, all));
+            }
+            loads.add(closed);
+            int seed = 70;
+            for (var load : loads) {
+                report(load.name(), Protocol.OFF, run(load, Protocol.OFF, seed));
+                for (long trip : new long[] {0, 2}) {
+                    roundTripNanos = TimeUnit.MILLISECONDS.toNanos(trip);
+                    seed++;
+                    record Cell(Protocol protocol, int scanners, int coordinators) {}
+                    var cells = new ArrayList<>(List.of(new Cell(Protocol.RSHARED, 8, 1), new Cell(Protocol.SHARED, 8, 1),
+                            new Cell(Protocol.RSHARED, 8, 2), new Cell(Protocol.SHARED, 8, 2)));
+                    java.util.Collections.rotate(cells, seed);
+                    for (var cell : cells) {
+                        spread = cell.coordinators();
+                        report(load.name() + " " + trip + "ms x" + cell.scanners() + " c" + spread, cell.protocol(),
+                                run(load, cell.protocol(), seed, cell.scanners()));
+                    }
+                    spread = 1;
+                }
+            }
+            roundTripNanos = 0;
+        });
+    }
+
     /** A complete snapshot: how far each chain of writes goes in it, and when it was taken. */
     private record Snapshot(long began, long ended, int[] tops) {
         int sum() {
@@ -792,7 +837,7 @@ class CrossGroupSnapshotProbeIT {
             skewNanos = TimeUnit.MILLISECONDS.toNanos(20);
             most = Integer.MAX_VALUE;
             for (var protocol : List.of(Protocol.NONE, Protocol.RANGE, Protocol.FREE, Protocol.HOLD, Protocol.MIX,
-                    Protocol.SHARED)) {
+                    Protocol.SHARED, Protocol.RSHARED)) {
                 refuse = protocol != Protocol.FREE;
                 var stop = new java.util.concurrent.atomic.AtomicBoolean();
                 int chains = 6;
@@ -883,7 +928,7 @@ class CrossGroupSnapshotProbeIT {
                 for (var one : sorted) {
                     stale += sorted.stream().anyMatch(other -> other.ended() < one.began() && !other.within(one)) ? 1 : 0;
                 }
-                System.out.printf("HISTORY %-6s snapshots %d broken %d contradictions %d older than an earlier one %d;"
+                System.out.printf("HISTORY %-7s snapshots %d broken %d contradictions %d older than an earlier one %d;"
                                 + " scans %d failed %.1f%%, longest chain %d %s%n", protocol, sorted.size() + broken.get(),
                         broken.get(), contradictions, stale, tally.scans,
                         100.0 * (tally.scans - tally.completed) / tally.scans, longest.get(), tally.reasons);
