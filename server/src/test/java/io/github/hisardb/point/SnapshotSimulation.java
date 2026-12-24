@@ -36,8 +36,10 @@ final class SnapshotSimulation {
     /** The part by which times vary in both directions. */
     double jitter = 0.3;
     double oneWay = 5;
-    /** The share of commits that take 60 ms more. */
+    /** The share of messages between two nodes that take up to 400 ms more, longer than any hold. */
     double late;
+    /** Snapshots that are wrong. A future would swallow the error of a check. */
+    final List<String> wrong = new ArrayList<>();
     /** What a coordinator believes about who coordinates: null for the truth. */
     java.util.function.IntFunction<List<Integer>> coordinators;
     /** Node and group between which no message passes. */
@@ -111,7 +113,11 @@ final class SnapshotSimulation {
             scan.taken = failure == null ? now : -1;
             scan.failure = failure;
             if (failure == null) {
-                check(scan, parts);
+                try {
+                    check(scan, parts);
+                } catch (AssertionError found) {
+                    wrong.add(found.getMessage());
+                }
             }
         }));
         return scan;
@@ -133,6 +139,9 @@ final class SnapshotSimulation {
             if (pin == null || !part.node().equals(name(group.leader)) && group.changes == 0) {
                 throw new AssertionError("A part names a view that does not exist: " + part);
             }
+            if (!pin.confirmed) {
+                throw new AssertionError("No proof that the hold and the term of a part lasted: " + part);
+            }
             if (pin.at < scan.at) {
                 throw new AssertionError("The snapshot is older than its scan");
             }
@@ -143,7 +152,11 @@ final class SnapshotSimulation {
             throw new AssertionError("The snapshot has other groups than its scan");
         }
         if (lastPin > firstEnd) {
-            throw new AssertionError("No moment at which all groups held: last pin " + lastPin + ", first end " + firstEnd);
+            throw new AssertionError("No moment at which all groups held: last pin " + lastPin + ", first end " + firstEnd
+                    + ": " + parts.stream().map(part -> {
+                        var pin = groups[map.indexOf(part.group())].pins.get(part.attempt());
+                        return part.group() + " on " + part.node() + " " + pin.at + "-" + pin.ended;
+                    }).toList());
         }
     }
 
@@ -154,6 +167,8 @@ final class SnapshotSimulation {
     private static final class Pin {
         final double at;
         double ended = Double.MAX_VALUE;
+        /** The release came in time and its marker committed in the term of the pin. */
+        boolean confirmed;
 
         Pin(double at) {
             this.at = at;
@@ -218,7 +233,7 @@ final class SnapshotSimulation {
         }
 
         private double commit() {
-            return Math.max(frozenUntil - now, 0) + vary(commit) + (random.nextDouble() < late ? 60 : 0);
+            return Math.max(frozenUntil - now, 0) + vary(commit);
         }
 
         @Override
@@ -261,6 +276,7 @@ final class SnapshotSimulation {
                 if (term != changes || over.contains(attempt)) {
                     result.completeExceptionally(new RatisPointNode.ScanRestartRequired("the term changed"));
                 } else {
+                    pins.get(attempt).confirmed = true;
                     result.complete(new RatisPointNode.RoundEnd(null, hold.pauseNanos()));
                 }
             });
@@ -314,8 +330,10 @@ final class SnapshotSimulation {
     final class Node implements SnapshotCoordinator.Loop, SnapshotCoordinator.Groups, SnapshotRouter.Coordinators {
         final int number;
         boolean dead;
-        final SnapshotCoordinator coordinator;
-        final SnapshotRouter router;
+        /** The timers of an earlier start do nothing. */
+        private int starts;
+        SnapshotCoordinator coordinator;
+        SnapshotRouter router;
         private final Map<Integer, Stream> streams = new HashMap<>();
         private final Map<Integer, List<Consumer<Boolean>>> calls = new HashMap<>();
 
@@ -339,7 +357,7 @@ final class SnapshotSimulation {
                 answered = Math.max(answered, now + way(leader));
                 at(answered - now, () -> {
                     if (!over && !dead && !cutGroups.contains(List.of(number, group))) {
-                        coordinator.answer(map.get(group), answer);
+                        coordinator.answer(map.get(group), name(leader), answer);
                     }
                 });
             }
@@ -352,13 +370,22 @@ final class SnapshotSimulation {
 
         Node(int number) {
             this.number = number;
-            coordinator = new SnapshotCoordinator(name(number), number, map, this, this, () -> ByteString.copyFrom(
+            startsAgain();
+        }
+
+        /** The node loses its scans and rounds. Everybody notices when the connections end. */
+        void startsAgain() {
+            if (starts++ > 0) {
+                dies();
+                dead = false;
+            }
+            coordinator = new SnapshotCoordinator(name(number), 100L * starts + number, map, this, this, () -> ByteString.copyFrom(
                     ByteBuffer.allocate(16).putLong(0).putLong(++ids).array()));
             router = new SnapshotRouter(map, this, this);
         }
 
         double way(int other) {
-            return other == number ? vary(0.1) : vary(oneWay);
+            return other == number ? vary(0.1) : vary(oneWay) + (random.nextDouble() < late ? 400 * random.nextDouble() : 0);
         }
 
         @Override
@@ -368,8 +395,9 @@ final class SnapshotSimulation {
 
         @Override
         public void after(Duration delay, Runnable event) {
+            int start = starts;
             at(delay.toNanos() / 1e6, () -> {
-                if (!dead) {
+                if (!dead && start == starts) {
                     event.run();
                 }
             });
@@ -399,6 +427,7 @@ final class SnapshotSimulation {
                 }
             }
             calls.values().forEach(open -> open.forEach(lost -> at(vary(oneWay), () -> lost.accept(false))));
+            calls.clear();
         }
 
         @Override
@@ -434,10 +463,22 @@ final class SnapshotSimulation {
 
         @Override
         public Runnable ask(String target, SnapshotAcquireRequest.Builder request,
-                Consumer<SnapshotAcquireAnswer> answers, Consumer<Boolean> lost) {
+                Consumer<SnapshotAcquireAnswer> toAnswers, Consumer<Boolean> toLost) {
+            int start = starts;
+            Consumer<SnapshotAcquireAnswer> answers = answer -> {
+                if (start == starts) {
+                    toAnswers.accept(answer);
+                }
+            };
+            Consumer<Boolean> lost = reached -> {
+                if (start == starts) {
+                    toLost.accept(reached);
+                }
+            };
             var other = nodes[Integer.parseInt(target.substring(1))];
             var scan = new SnapshotCoordinator.Scan[1];
             var canceled = new boolean[1];
+            var asked = other.coordinator;
             var sent = new double[1];
             if (cutNodes.contains(List.of(number, other.number))) {
                 return () -> {};
@@ -460,7 +501,7 @@ final class SnapshotSimulation {
                 canceled[0] = true;
                 at(way(other.number), () -> {
                     if (scan[0] != null && !other.dead) {
-                        other.coordinator.cancel(scan[0]);
+                        asked.cancel(scan[0]);
                     }
                 });
             };

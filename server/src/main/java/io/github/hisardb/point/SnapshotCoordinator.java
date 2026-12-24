@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Takes snapshots over several groups for the scans of all nodes (ADR 0013 decisions 1, 4 and 5). Normally the node that
@@ -83,8 +84,6 @@ final class SnapshotCoordinator {
         private boolean maySendOn;
         private int attempts;
         private boolean over;
-        /** In the attempt that runs: null as long as it is open. */
-        private Boolean pinned;
         /** The coordinator that works on the same groups and comes first. */
         private String elsewhere;
         private UUID failedLast;
@@ -100,19 +99,23 @@ final class SnapshotCoordinator {
         }
     }
 
+    /** One round and its only attempt. What an attempt knows stays here: its scans can be in the next round soon. */
     private static final class Round {
         final List<Scan> scans;
-        final Set<UUID> groups;
+        /** In the order of the map. */
+        final List<UUID> groups;
         final RoundOrder order;
         /** The question that waits for answers, or 0. */
         long question;
         final Map<UUID, Long> standings = new HashMap<>();
         /** The attempt that runs, by group. Empty while the round asks. */
         final Map<UUID, Lane> lanes = new LinkedHashMap<>();
+        /** Whether a scan got all its pins. A scan that is missing here is open. */
+        final Map<Scan, Boolean> pinned = new HashMap<>();
         final Set<Scan> served = new HashSet<>();
         boolean closed;
 
-        Round(List<Scan> scans, Set<UUID> groups, RoundOrder order) {
+        Round(List<Scan> scans, List<UUID> groups, RoundOrder order) {
             this.scans = scans;
             this.groups = groups;
             this.order = order;
@@ -213,7 +216,7 @@ final class SnapshotCoordinator {
         if (wanted.isEmpty() || !health.keySet().containsAll(wanted)) {
             throw new IllegalArgumentException("A scan reads groups of the map");
         }
-        var scan = new Scan(Set.copyOf(wanted), loop.nanoTime() + wait.toNanos(), asker);
+        var scan = new Scan(inOrder(wanted), loop.nanoTime() + wait.toNanos(), asker);
         if (scans >= MAX_SCANS) {
             scan.over = true;
             asker.accept(SnapshotAcquireAnswer.newBuilder().setGaveUp(SnapshotAcquireAnswer.GaveUp.newBuilder()
@@ -237,6 +240,10 @@ final class SnapshotCoordinator {
         loop.after(ALIVE, () -> alive(scan));
         planSoon();
         return scan;
+    }
+
+    private Set<UUID> inOrder(Set<UUID> wanted) {
+        return map.stream().filter(wanted::contains).collect(Collectors.toCollection(LinkedHashSet::new));
     }
 
     /** The node that asked does not want the snapshot any more. */
@@ -376,7 +383,7 @@ final class SnapshotCoordinator {
     private void begin(List<Scan> together, Set<UUID> needed) {
         var first = together.stream().min(Comparator.comparingLong((Scan scan) -> scan.number)
                 .thenComparing(scan -> scan.numberedBy)).orElseThrow();
-        var round = new Round(together, Set.copyOf(needed), new RoundOrder(first.number, first.numberedBy, node, start));
+        var round = new Round(together, List.copyOf(inOrder(needed)), new RoundOrder(first.number, first.numberedBy, node, start));
         rounds++;
         together.forEach(waiting::remove);
         round.groups.forEach(group -> busy.put(group, round));
@@ -459,11 +466,7 @@ final class SnapshotCoordinator {
 
     private void pin(Round round) {
         attempts++;
-        round.lanes.clear();
-        for (var scan : round.scans) {
-            scan.attempts++;
-            scan.pinned = null;
-        }
+        round.scans.forEach(scan -> scan.attempts++);
         for (var group : round.groups) {
             var lane = new Lane(group, attemptIds.get());
             round.lanes.put(group, lane);
@@ -475,7 +478,8 @@ final class SnapshotCoordinator {
         var lanes = List.copyOf(round.lanes.values());
         loop.after(WAIT, () -> {
             for (var lane : lanes) {
-                if (lane.pinned == null) {
+                // Not one that was canceled before its answer: its round can be over.
+                if (lane.pinned == null && !lane.letGo) {
                     lane.late = true;
                     isSlow(lane.group);
                     failed(round, lane);
@@ -506,20 +510,20 @@ final class SnapshotCoordinator {
      */
     private void decide(Round round) {
         for (var scan : round.scans) {
-            if (scan.pinned == null) {
+            if (!round.pinned.containsKey(scan)) {
                 var pins = scan.groups.stream().map(group -> round.lanes.get(group).pinned).toList();
                 if (scan.over || pins.contains(Boolean.FALSE)) {
-                    scan.pinned = false;
+                    round.pinned.put(scan, false);
                 } else if (!pins.contains(null)) {
-                    scan.pinned = true;
+                    round.pinned.put(scan, true);
                 }
             }
         }
         for (var lane : round.lanes.values()) {
             var readers = round.scans.stream().filter(scan -> scan.groups.contains(lane.group)).toList();
-            if (!lane.letGo && readers.stream().allMatch(scan -> scan.pinned != null)) {
+            if (!lane.letGo && readers.stream().allMatch(round.pinned::containsKey)) {
                 lane.letGo = true;
-                lane.released = readers.stream().anyMatch(scan -> scan.pinned);
+                lane.released = readers.stream().anyMatch(round.pinned::get);
                 if (lane.released) {
                     groups.send(lane.group, SnapshotRoundRequest.newBuilder().setRelease(SnapshotRoundRequest.Release
                             .newBuilder().setAttempt(lane.attempt)));
@@ -560,7 +564,7 @@ final class SnapshotCoordinator {
                     .forEach(scan -> scan.failedLast = lane.group);
         }
         for (var scan : round.scans) {
-            if (!scan.over && Boolean.TRUE.equals(scan.pinned) && scan.groups.stream()
+            if (!scan.over && Boolean.TRUE.equals(round.pinned.get(scan)) && scan.groups.stream()
                     .allMatch(group -> Boolean.TRUE.equals(round.lanes.get(group).confirmed))) {
                 taken++;
                 finish(scan, SnapshotAcquireAnswer.newBuilder().setTaken(parts(round, scan)));
@@ -693,14 +697,15 @@ final class SnapshotCoordinator {
 
     // Answers
 
-    void answer(UUID group, SnapshotRoundAnswer answer) {
+    /** {@code from} is the node that sent it. Another one can lead the group by now, but the view is there. */
+    void answer(UUID group, String from, SnapshotRoundAnswer answer) {
         switch (answer.getAnswerCase()) {
             case PINNED -> {
                 highest = Math.max(highest, answer.getPinned().getHighestNumber());
                 var lane = lane(group, answer.getPinned().getAttempt());
                 if (lane != null && lane.pinned == null) {
                     lane.pinned = true;
-                    lane.node = groups.leader(group);
+                    lane.node = from;
                     decide(busy.get(group));
                 }
             }

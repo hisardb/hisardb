@@ -238,7 +238,7 @@ final class SnapshotPeers implements AutoCloseable {
                     heard.put(target, System.nanoTime());
                     // What an ended stream still brings belongs to attempts that its leader has canceled.
                     if (streams.get(group) == this) {
-                        coordinator.answer(group, answer);
+                        coordinator.answer(group, target, answer);
                     }
                 });
             }
