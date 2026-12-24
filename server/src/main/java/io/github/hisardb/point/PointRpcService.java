@@ -445,6 +445,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                     case MAX_AGE -> "it reached the greatest age of a scan";
                     case WRITTEN_BYTES -> "too many bytes were written on this node since it began";
                     case LOW_SPACE -> "this node is short of storage space";
+                    case SNAPSHOT_LIMIT -> "all snapshots of the group were in use, and it was one of the younger ones";
                 }).asRuntimeException(trailers);
             }
             case RatisPointNode.ScanRestartRequired ignored -> reason(Status.FAILED_PRECONDITION

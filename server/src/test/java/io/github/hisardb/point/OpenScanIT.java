@@ -289,13 +289,18 @@ class OpenScanIT {
                 write(cluster, 2, "2-0", "v".repeat(100_000));
             }
             boolean one = both.getParts(0).getNode().equals(both.getParts(1).getNode());
-            Thread.sleep(2_500);
+            // Goes on with its signs, or a slow machine would end the views for their silence.
+            for (int i = 0; i < 12; i++) {
+                Thread.sleep(200);
+                both.getPartsList().forEach(part -> renew(clients, part));
+            }
             if (one) {
                 assertTrue(both.getPartsList().stream().anyMatch(part ->
                         renew(clients, part).getEnded().getReason().equals("WRITTEN_BYTES")));
             }
             for (int i = 0; i < 6; i++) {
                 write(cluster, 1, "1-0", "v".repeat(100_000));
+                renew(clients, both.getParts(0));
             }
             cluster.await(() -> renew(clients, both.getParts(0)).getEnded().getReason().equals("WRITTEN_BYTES"),
                     "the group alone writes more than the limit");
@@ -306,6 +311,52 @@ class OpenScanIT {
             assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(StatusRuntimeException.class, () -> clients.stub(0)
                     .renewScan(RenewScanRequest.newBuilder().addContinuations(ByteString.copyFromUtf8("\001x")).build()))
                     .getStatus().getCode());
+            clean(cluster);
+        }
+    }
+
+    /**
+     * Clients keep every snapshot of a group. A scan over all groups takes the place of the youngest one, which hears
+     * why it ended, and the oldest scan is read to its end.
+     */
+    @Test
+    void aGroupWhoseSnapshotsAreAllKeptStillTakesANewScan() throws Exception {
+        try (var cluster = cluster(directory, properties -> properties.setLong(RatisPointNode.SCAN_LEASE_KEY, 5_000));
+                var clients = new Clients(cluster)) {
+            for (int group = 0; group < GROUPS; group++) {
+                write(cluster, group, group + "-0", "old");
+                write(cluster, group, group + "-1", "old");
+            }
+            var oldest = clients.stub(0).openScan(request(null, null, 1));
+            var group = oldest.getParts(1);
+            write(cluster, 1, "1-0", "new");
+            var kept = new ArrayList<ScanPart>();
+            for (int i = 1; i < ScanRegistry.MAX_PINS; i++) {
+                var page = clients.of(group).scan(ScanRequest.newBuilder().setStart(request("1", "2", 1).getStart())
+                        .build());
+                kept.add(group.toBuilder().setToken(page.getContinuation()).build());
+                if (i % 10 == 0) {
+                    oldest.getPartsList().forEach(part -> assertTrue(renew(clients, part).hasLive()));
+                    kept.forEach(part -> assertTrue(renew(clients, part).hasLive()));
+                }
+            }
+            long full = System.nanoTime();
+            while (System.nanoTime() - full < TimeUnit.MILLISECONDS.toNanos(5_500)) {
+                oldest.getPartsList().forEach(part -> assertTrue(renew(clients, part).hasLive()));
+                kept.forEach(part -> assertTrue(renew(clients, part).hasLive()));
+                Thread.sleep(300);
+            }
+
+            var opened = clients.stub(2).openScan(request(null, null, 1));
+            var last = kept.removeLast();
+            assertEquals("SNAPSHOT_LIMIT", renew(clients, last).getEnded().getReason());
+            ended(clients, last, "SNAPSHOT_LIMIT");
+            assertEquals(List.of("0-0=old", "0-1=old", "1-0=new", "1-1=old"), rows(clients, opened, 1).subList(0, 4));
+            kept.forEach(part -> assertTrue(renew(clients, part).hasLive()));
+            assertEquals(List.of("0-0=old", "0-1=old", "1-0=old", "1-1=old"), rows(clients, oldest, 1).subList(0, 4));
+            for (var part : kept) {
+                clients.of(part).closeScan(CloseScanRequest.newBuilder().setContinuation(part.getToken()).build());
+            }
             clean(cluster);
         }
     }
