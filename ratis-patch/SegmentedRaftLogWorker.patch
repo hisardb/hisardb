@@ -1,6 +1,6 @@
 --- a/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java
 +++ b/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java
-@@ -15,6 +15,18 @@
+@@ -15,6 +15,19 @@
   * See the License for the specific language governing permissions and
   * limitations under the License.
   */
@@ -13,16 +13,23 @@
 + * keeps instead of shortening the file (M1-43).
 + * The worker logs its slow steps and the time of each segment roll (M1-24).
 + * After an install it runs the queued tasks instead of clearing them, and goes on after the log's end (M1-30).
++ * It reports no entry behind a pending truncation as flushed (M1-53).
 + * Upstream report: RATIS-2890. The complete change is
 + * ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
 + */
  package org.apache.ratis.server.raftlog.segmented;
  
  import org.apache.ratis.metrics.Timekeeper;
-@@ -52,8 +64,10 @@
+@@ -48,12 +61,16 @@
+ import java.nio.ByteBuffer;
+ import java.nio.file.Path;
+ import java.util.LinkedList;
++import java.util.List;
+ import java.util.Objects;
  import java.util.Optional;
  import java.util.Queue;
  import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CopyOnWriteArrayList;
 +import java.util.concurrent.ExecutionException;
  import java.util.concurrent.ExecutorService;
  import java.util.concurrent.TimeUnit;
@@ -30,7 +37,7 @@
  import java.util.function.Consumer;
  import java.util.function.Supplier;
  
-@@ -65,6 +79,9 @@
+@@ -65,6 +82,9 @@
    static final Logger LOG = LoggerFactory.getLogger(SegmentedRaftLogWorker.class);
  
    static final TimeDuration ONE_SECOND = TimeDuration.valueOf(1, TimeUnit.SECONDS);
@@ -40,7 +47,7 @@
  
    private static final String CLASS_NAME = JavaUtils.getClassSimpleName(SegmentedRaftLogWorker.class);
    static final String RUN_WORKER = CLASS_NAME + ".runWorker";
-@@ -148,6 +165,8 @@
+@@ -148,6 +168,8 @@
    private final DataBlockingQueue<Task> queue;
    private final WriteLogTasks writeTasks = new WriteLogTasks();
    private volatile boolean running = true;
@@ -49,7 +56,19 @@
    private final ExecutorService workerThreadExecutor;
    private final RaftStorage storage;
    @SuppressWarnings({"squid:S3077"}) // Suppress volatile for generic type
-@@ -241,7 +260,7 @@
+@@ -167,6 +189,11 @@
+   private volatile int flushBatchSize = 0;
+   /** the largest index of the entry that has been flushed */
+   private final RaftLogIndex flushIndex = new RaftLogIndex("flushIndex", 0);
++  /**
++   * HisarDB patch (M1-53): the first index of every truncation that has changed the log's cache, or is about to, and
++   * whose task has not lowered {@link #flushIndex} yet. A failed one stays: its segment files are in an unknown state.
++   */
++  private final List<Long> pendingTruncations = new CopyOnWriteArrayList<>();
+   /** the index up to which cache can be evicted - max of snapshotIndex and
+    * largest index in a closed segment */
+   private final RaftLogIndex safeCacheEvictIndex = new RaftLogIndex("safeCacheEvictIndex", 0);
+@@ -241,7 +268,7 @@
        Preconditions.assertTrue(openSegmentFile.exists());
        allocateSegmentedRaftLogOutputStream(openSegmentFile, true);
      }
@@ -58,7 +77,7 @@
    }
  
    void close() {
-@@ -259,11 +278,66 @@
+@@ -259,11 +286,66 @@
     * worker's state accordingly.
     */
    void syncWithSnapshot(long lastSnapshotIndex) {
@@ -128,7 +147,7 @@
    }
  
    @Override
-@@ -276,6 +350,7 @@
+@@ -276,6 +358,7 @@
     */
    private Task addIOTask(Task task) {
      LOG.debug("{} adds IO task {}", name, task);
@@ -136,7 +155,7 @@
      try(UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
        for(; !queue.offer(task, ONE_SECOND); ) {
          Preconditions.assertTrue(isAlive(),
-@@ -291,14 +366,39 @@
+@@ -291,14 +374,39 @@
          Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
        }
      }
@@ -177,7 +196,7 @@
    private void run() {
      // if and when a log task encounters an exception
      RaftLogIOException logIOException = null;
-@@ -318,7 +418,13 @@
+@@ -318,7 +426,13 @@
                }
              }
            } catch (IOException e) {
@@ -192,7 +211,7 @@
                LOG.info("Ignore IOException when handling task " + task
                    + " which is smaller than the lastWrittenIndex."
                    + " There should be a snapshot installed.", e);
-@@ -350,6 +456,11 @@
+@@ -350,6 +464,11 @@
                Thread.currentThread().getName(), e);
          } else {
            LOG.error("{} hit exception", Thread.currentThread().getName(), e);
@@ -204,7 +223,7 @@
            Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
          }
        }
-@@ -410,9 +521,11 @@
+@@ -410,9 +529,11 @@
    }
  
    private void flushOutStream() throws IOException {
@@ -216,7 +235,26 @@
    }
  
    private void updateFlushedIndexIncreasingly() {
-@@ -580,6 +693,7 @@
+@@ -450,8 +571,18 @@
+ 
+   Task writeLogEntry(LogEntryProto entry, TransactionContext context) {
+     return addIOTask(new WriteLog(entry, context));
++  }
++
++  /** HisarDB patch (M1-53): called before the cache changes, so that no reader sees a new entry with the old index. */
++  void beginTruncation(long index) {
++    pendingTruncations.add(index);
+   }
+ 
++  /** HisarDB patch (M1-53): the truncation has lowered the flush index, or there was nothing to truncate. */
++  void endTruncation(long index) {
++    pendingTruncations.remove((Object) index);
++  }
++
+   Task truncate(TruncationSegments ts, long index) {
+     LOG.info("{}: Truncating segments {}, start index {}", name, ts, index);
+     return addIOTask(new TruncateLog(ts, index));
+@@ -580,6 +711,7 @@
    private class FinalizeLogSegment extends Task {
      private final long startIndex;
      private final long endIndex;
@@ -224,7 +262,7 @@
  
      FinalizeLogSegment(LogSegment segmentToClose) {
        Preconditions.assertTrue(segmentToClose != null, "Log segment to be rolled is null");
-@@ -589,7 +703,11 @@
+@@ -589,7 +721,11 @@
  
      @Override
      public void execute() throws IOException {
@@ -236,7 +274,7 @@
  
        final LogSegmentStartEnd openStartEnd = LogSegmentStartEnd.valueOf(startIndex);
        final File openFile = getFile(openStartEnd);
-@@ -600,12 +718,24 @@
+@@ -600,12 +736,24 @@
          final File dstFile = getFile(LogSegmentStartEnd.valueOf(startIndex, endIndex));
          Preconditions.assertTrue(!dstFile.exists());
  
@@ -261,13 +299,10 @@
        updateFlushedIndexIncreasingly();
        safeCacheEvictIndex.updateToMax(endIndex, traceIndexChange);
      }
-@@ -625,9 +755,57 @@
-     @Override
-     public String toString() {
-       return super.toString() + ": " + "startIndex=" + startIndex + " endIndex=" + endIndex;
-+    }
-+  }
-+
+@@ -628,6 +776,54 @@
+     }
+   }
+ 
 +  // HisarDB patch (M1-22): forces a file or a directory. A rename, creation or deletion is durable only once the
 +  // directory that names it is synced; fsync(2) on the file alone does not promise it. A slow force is logged (M1-24).
 +  private void force(File path, String step) throws IOException {
@@ -308,9 +343,9 @@
 +    final long nanos = System.nanoTime() - startNanos;
 +    if (nanos >= SLOW_STEP_NANOS) {
 +      LOG.warn("{}: slow {} of {}: {} ms ({} tasks queued)", name, step, target, millis(nanos), queue.getNumElements());
-     }
-   }
- 
++    }
++  }
++
 +  // HisarDB patch (M1-24)
 +  private static long millis(long nanos) {
 +    return TimeUnit.NANOSECONDS.toMillis(nanos);
@@ -319,7 +354,7 @@
    private class StartLogSegment extends Task {
      private final long newStartIndex;
  
-@@ -641,9 +819,14 @@
+@@ -641,9 +837,14 @@
        Preconditions.assertTrue(!openFile.exists(), "open file %s exists for %s",
            openFile, name);
        Preconditions.assertTrue(pendingFlushNum == 0);
@@ -334,7 +369,7 @@
        LOG.info("{}: created new log segment {}", name, openFile);
      }
  
-@@ -651,6 +834,16 @@
+@@ -651,14 +852,26 @@
      long getEndIndex() {
        return newStartIndex;
      }
@@ -351,7 +386,17 @@
    }
  
    private class TruncateLog extends Task {
-@@ -681,6 +874,9 @@
+     private final TruncationSegments segments;
++    private final long index;
+     private CompletableFuture<Void> stateMachineFuture = null;
+ 
+     TruncateLog(TruncationSegments ts, long index) {
+       this.segments = ts;
++      this.index = index;
+       if (stateMachine != null) {
+         // TruncateLog and WriteLog instance is created while taking a RaftLog write lock.
+         // StateMachine call is made inside the constructor so that it is lock
+@@ -681,6 +894,9 @@
                "File %s to be deleted does not exist", delFile);
            final Path deleted = FileUtils.deleteFile(delFile);
            LOG.info("{}: Deleted RaftLog segment for {}: path={}", name, segments.getReason(), deleted);
@@ -361,7 +406,7 @@
            minStart = Math.min(minStart, del.getStartIndex());
          }
          if (segments.getToTruncate() == null) {
-@@ -689,10 +885,26 @@
+@@ -689,10 +905,26 @@
        }
  
        if (segments.getToTruncate() != null) {
@@ -390,7 +435,7 @@
  
          // rename the file
          final File dstFile = segments.getToTruncate().getNewFile(storage);
-@@ -702,6 +914,10 @@
+@@ -702,6 +934,10 @@
          LOG.info("{}: Truncated log file {} to length {} and moved it to {}", name,
              fileToTruncate, segments.getToTruncate().getTargetLength(), dstFile);
  
@@ -401,7 +446,15 @@
          // update lastWrittenIndex
          lastWrittenIndex = segments.getToTruncate().getNewEndIndex();
        }
-@@ -724,7 +940,16 @@
+@@ -710,6 +946,7 @@
+         IOUtils.getFromFuture(stateMachineFuture, () -> this + "-truncateStateMachineData");
+       }
+       flushIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
++      endTruncation(index);
+       safeCacheEvictIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
+       postUpdateFlushedIndex(0);
+     }
+@@ -724,14 +961,31 @@
        return RaftLog.INVALID_LOG_INDEX;
      }
  
@@ -418,3 +471,19 @@
      public String toString() {
        return super.toString() + ": " + segments;
      }
+   }
+ 
++  /**
++   * HisarDB patch (M1-53): an entry behind a pending truncation is not flushed, even if the flush index has not fallen
++   * yet. The pending ones are read first: one that is gone by then has lowered the flush index.
++   */
+   long getFlushIndex() {
+-    return flushIndex.get();
++    long bound = Long.MAX_VALUE;
++    for (long truncation : pendingTruncations) {
++      bound = Math.min(bound, truncation - 1);
++    }
++    return Math.min(bound, flushIndex.get());
+   }
+ 
+   long getSafeCacheEvictIndex() {

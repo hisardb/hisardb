@@ -125,6 +125,8 @@ class RaftLogTruncationTest {
                 writes.getLast().get(10, TimeUnit.SECONDS);
             } else {
                 assertTrue(failed.await(10, TimeUnit.SECONDS), "the worker stops at the obstacle");
+                assertTrue(log.getFlushIndex() < stop.index, "nothing from " + stop.index
+                        + " on is flushed after a truncation that failed (M1-53): " + log.getFlushIndex());
             }
         }
     }

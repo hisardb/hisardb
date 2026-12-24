@@ -142,7 +142,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -271,11 +270,6 @@ class RaftServerImpl implements RaftServer.Division,
   private final ThreadGroup threadGroup;
 
   private final AtomicReference<CompletableFuture<Void>> appendLogFuture;
-  /**
-   * The first index of the log append in progress if that append overlaps the log, and so may truncate it; otherwise
-   * {@link Long#MAX_VALUE}. See {@link #durableMatchIndex}.
-   */
-  private final AtomicLong overlappingAppendStart = new AtomicLong(Long.MAX_VALUE);
   private final NavigableIndices appendLogTermIndices = new NavigableIndices();
 
   RaftServerImpl(RaftGroup group, StateMachine stateMachine, RaftServerProxy proxy, RaftStorage.StartupOption option)
@@ -1687,11 +1681,10 @@ class RaftServerImpl implements RaftServer.Division,
    * The highest index of the request (its previous entry, then its entries in order) that the log holds durably with
    * the same term, or {@link RaftLog#INVALID_LOG_INDEX} when not even the previous entry qualifies.
    *
-   * <p>An entry is durable when it is at or below the flush index and no append in progress may truncate it, or when it
-   * is covered by the snapshot. A truncation changes the log cache at once, but the flush index falls only when the log
-   * worker has truncated the segment file, and the replacing entries are written after that. Hence the bound of an
-   * overlapping append in progress, which is set before that append changes the cache: the terms are read first, so a
-   * term read from a range such an append changed is excluded by the bound read after it (RATIS-2878).
+   * <p>An entry is durable when it is at or below the flush index, or when it is covered by the snapshot. A truncation
+   * changes the log cache at once, and its file later. The log bounds the flush index from before the first until after
+   * the second (M1-53), and the terms are read first, so a term read from a range that a truncation changed is excluded
+   * by the flush index read after it (RATIS-2878).
    */
   private long durableMatchIndex(TermIndex previous, List<LogEntryProto> entries) {
     final RaftLog log = state.getLog();
@@ -1710,38 +1703,11 @@ class RaftServerImpl implements RaftServer.Division,
       matched = entry.getIndex();
     }
 
-    final long overlapping = overlappingAppendStart.get();
-    final long durable = Math.max(Math.min(log.getFlushIndex(), overlapping - 1), state.getSnapshotIndex());
+    final long durable = Math.max(log.getFlushIndex(), state.getSnapshotIndex());
     if (previous != null && previous.getIndex() > durable) {
       return RaftLog.INVALID_LOG_INDEX;
     }
     return Math.min(matched, durable);
-  }
-
-  /**
-   * Appends to the log; an append that overlaps the log bounds {@link #durableMatchIndex} until it completes. A failed
-   * one leaves the bound to the next append that writes an entry: the writes run one at a time and the log worker runs
-   * them in order, so a flushed entry proves that every truncation queued before it is done. An append whose entries
-   * the log already holds writes nothing, proves nothing and leaves the bound as it was.
-   */
-  private CompletableFuture<Void> appendToLog(List<LogEntryProto> entries) {
-    final RaftLog log = state.getLog();
-    final long first = entries.get(0).getIndex();
-    final TermIndex last = log.getLastEntryTermIndex();
-    final long bound = overlappingAppendStart.get();
-    if (last != null && first <= last.getIndex()) {
-      overlappingAppendStart.set(Math.min(bound, first));
-    }
-    final List<CompletableFuture<Long>> writes = log.append(entries);
-    if (writes.isEmpty()) {
-      overlappingAppendStart.set(bound);
-      return CompletableFuture.completedFuture(null);
-    }
-    return JavaUtils.allOf(writes).whenComplete((v, e) -> {
-      if (e == null) {
-        overlappingAppendStart.set(Long.MAX_VALUE);
-      }
-    });
   }
 
   /**
@@ -1791,7 +1757,7 @@ class RaftServerImpl implements RaftServer.Division,
             + " contradicts the log or the snapshot, which are committed up to " + settled));
       }
     }
-    final CompletableFuture<Void> written = appendToLog(entries);
+    final CompletableFuture<Void> written = JavaUtils.allOf(state.getLog().append(entries));
     // A configuration takes effect when its entry enters the log. Upstream sets it when it checks the request, which
     // would leave the configuration of a dropped write in effect.
     state.updateConfiguration(entries);
