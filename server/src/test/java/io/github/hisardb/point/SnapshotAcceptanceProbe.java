@@ -9,6 +9,7 @@ import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutRequest;
 import io.github.hisardb.v1.ScanPart;
 import io.github.hisardb.v1.ScanRequest;
+import io.github.hisardb.v1.ScanResponse;
 import io.github.hisardb.v1.ScanStart;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
@@ -405,7 +406,7 @@ public final class SnapshotAcceptanceProbe {
         }
         until(60, "every key is written", () -> clients.puts.count() == GROUPS * KEYS);
         // The JVMs compile and the caches fill.
-        measure(new Setting("warm", -1, all(), 25), false);
+        measure(new Setting("warm", -1, all(), 90), false);
     }
 
     private static int[] all() {
@@ -425,6 +426,8 @@ public final class SnapshotAcceptanceProbe {
         final LongAdder wideFailed = new LongAdder();
         final LongAdder singleFailed = new LongAdder();
         final LongAdder pages = new LongAdder();
+        final LongAdder pagesAgain = new LongAdder();
+        final LongAdder closesFailed = new LongAdder();
         final Map<String, LongAdder> pagesFailed = new ConcurrentHashMap<>();
         final Map<String, LongAdder> failures = new ConcurrentHashMap<>();
         final LongAdder lostRequests = new LongAdder();
@@ -522,8 +525,7 @@ public final class SnapshotAcceptanceProbe {
                 var holder = nodes[Integer.parseInt(part.getNode().substring(5))].stub;
                 try {
                     for (var token = part.getToken(); token != null;) {
-                        var page = holder.withDeadlineAfter(5, TimeUnit.SECONDS)
-                                .scan(ScanRequest.newBuilder().setContinuation(token).build());
+                        var page = page(holder, token);
                         pages.increment();
                         token = page.hasContinuation() ? page.getContinuation() : null;
                     }
@@ -532,10 +534,35 @@ public final class SnapshotAcceptanceProbe {
                     break;
                 }
             }
+            var closing = new ArrayList<com.google.common.util.concurrent.ListenableFuture<?>>();
             for (var part : parts) {
-                PointServiceGrpc.newFutureStub(nodes[Integer.parseInt(part.getNode().substring(5))].channel)
-                        .withDeadlineAfter(2, TimeUnit.SECONDS)
-                        .closeScan(CloseScanRequest.newBuilder().setContinuation(part.getToken()).build());
+                closing.add(PointServiceGrpc.newFutureStub(nodes[Integer.parseInt(part.getNode().substring(5))].channel)
+                        .withDeadlineAfter(5, TimeUnit.SECONDS)
+                        .closeScan(CloseScanRequest.newBuilder().setContinuation(part.getToken()).build()));
+            }
+            for (var close : closing) {
+                try {
+                    close.get();
+                } catch (Exception lost) {
+                    closesFailed.increment();
+                }
+            }
+        }
+
+        /** A group serves only a few pages at once. The client tries again then, as the documentation says. */
+        private ScanResponse page(PointServiceGrpc.PointServiceBlockingStub holder, ByteString token) {
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (true) {
+                try {
+                    return holder.withDeadlineAfter(5, TimeUnit.SECONDS)
+                            .scan(ScanRequest.newBuilder().setContinuation(token).build());
+                } catch (StatusRuntimeException answer) {
+                    if (answer.getStatus().getCode() != Status.Code.RESOURCE_EXHAUSTED || System.nanoTime() > until) {
+                        throw answer;
+                    }
+                    pagesAgain.increment();
+                    pause(10 + ThreadLocalRandom.current().nextInt(20));
+                }
             }
         }
 
@@ -727,6 +754,25 @@ public final class SnapshotAcceptanceProbe {
         return sum;
     }
 
+    /** The time of all processors since the start: user, nice, system, idle, waiting for a disk, interrupts, stolen. */
+    private static long[] cpu() throws IOException {
+        Path stat = Path.of("/proc/stat");
+        if (!Files.exists(stat)) {
+            return new long[8];
+        }
+        String[] words = Files.readAllLines(stat).getFirst().split(" +");
+        return IntStream.range(0, 8).mapToLong(i -> Long.parseLong(words[i + 1])).toArray();
+    }
+
+    /** In percent of all processors: busy, waiting for a disk, taken by other machines. */
+    private static List<Object> cpu(long[] before, long[] after) {
+        double all = Math.max(1, IntStream.range(0, 8).mapToLong(i -> after[i] - before[i]).sum());
+        double idle = after[3] - before[3];
+        double disk = after[4] - before[4];
+        double stolen = after[7] - before[7];
+        return List.of(100 * (all - idle - disk - stolen) / all, 100 * disk / all, 100 * stolen / all);
+    }
+
     /** Runs the clients for a while. Repeats the cell when the machine stood still, up to three times in all. */
     private Clients measure(Setting setting, boolean report) throws Exception {
         for (int run = 1;; run++) {
@@ -736,6 +782,7 @@ public final class SnapshotAcceptanceProbe {
             long terms = terms();
             long[] before = waits();
             var coordinatorsBefore = coordinators();
+            long[] cpuBefore = cpu();
             clients.start(setting);
             long began = System.nanoTime();
             while (System.nanoTime() - began < TimeUnit.SECONDS.toNanos(setting.seconds())) {
@@ -743,6 +790,7 @@ public final class SnapshotAcceptanceProbe {
                 Thread.sleep(SAMPLE_MILLIS);
             }
             long puts = clients.puts.count();
+            long[] cpuAfter = cpu();
             double elapsed = (System.nanoTime() - began) / 1e9;
             clients.stop();
             if (!report) {
@@ -767,9 +815,12 @@ public final class SnapshotAcceptanceProbe {
             result.put("open_one", clients.single.summary());
             result.put("open_one_failed", clients.singleFailed.sum());
             result.put("pages", clients.pages.sum());
+            result.put("pages_again", clients.pagesAgain.sum());
             result.put("pages_failed", counts(clients.pagesFailed));
+            result.put("closes_failed", clients.closesFailed.sum());
             result.put("failures", counts(clients.failures));
             result.put("lost", clients.lostRequests.sum());
+            result.put("cpu", cpu(cpuBefore, cpuAfter));
             result.put("holds", holds.grown(1));
             result.put("holds_ran_out", holds.grown(2));
             result.put("hold_share", holds.share());
