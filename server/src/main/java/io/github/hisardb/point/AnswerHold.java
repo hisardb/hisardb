@@ -249,9 +249,9 @@ final class AnswerHold {
         }
     }
 
-    /** How long the group still takes no pin after its last hold. */
+    /** How long the group still takes no pin after its last hold, or when to ask again if it holds by now. */
     synchronized long pauseNanos() {
-        return pauseLeft();
+        return Math.max(pauseLeft(), running != null ? ASK_AGAIN.toNanos() : 0);
     }
 
     synchronized boolean holds() {

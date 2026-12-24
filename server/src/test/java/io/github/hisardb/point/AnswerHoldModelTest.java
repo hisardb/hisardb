@@ -351,7 +351,7 @@ class AnswerHoldModelTest {
                 leader.deliverEnded();
                 return;
             }
-            boolean inTime = leader.registry.releaseRound(attempt(r, g));
+            boolean inTime = leader.registry.releaseRound(attempt(r, g)).isPresent();
             leader.deliverEnded();
             if (!inTime && !stolen.contains(pin) && !without.contains(Rule.LATE_RELEASE_FAILS)) {
                 pins.put(pin, -1);

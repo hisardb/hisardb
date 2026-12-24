@@ -1327,23 +1327,28 @@ final class RatisPointNode implements AutoCloseable {
      * A scan of the round has all its pins: lets the answers go at once and then commits a second marker, which proves
      * that no other leader has answered since the pin. Completes with the view of the round only if the hold ran until
      * now and that marker committed in the term of the pin on the same store generation. If this fails, the pin is gone.
+     * A repeated call commits nothing and has the result of the first.
      * The caller must not send this before it knows all pins of each scan that reads this group. If none of them got all
      * its pins, it sends {@link #cancelRound}, and the group keeps its place for the next attempt.
      */
     CompletableFuture<RoundEnd> releaseRound(ByteString attempt) {
-        var view = scans.captured(attempt);
-        if (!scans.releaseRound(attempt) || view.isEmpty()) {
+        var release = scans.releaseRound(attempt).orElse(null);
+        if (release == null) {
             return CompletableFuture.failedFuture(new ScanRestartRequired(
                     "The group does not hold for this round any more"));
         }
-        return confirmScan(view.get()).handle((confirmed, failure) -> {
-            if (failure != null) {
-                // Unlike a page, a round does not try its marker again.
-                scans.cancelRound(attempt);
-                throw failure instanceof CompletionException wrapped ? wrapped : new CompletionException(failure);
-            }
-            return new RoundEnd(confirmed, scans.hold().pauseNanos());
-        });
+        if (release.first()) {
+            confirmScan(release.view()).whenComplete((confirmed, failure) -> {
+                if (failure != null) {
+                    // Unlike a page, a round does not try its marker again.
+                    scans.cancelRound(attempt);
+                    release.confirmed().completeExceptionally(failure);
+                } else {
+                    release.confirmed().complete(confirmed);
+                }
+            });
+        }
+        return release.confirmed().thenApply(view -> new RoundEnd(view, scans.hold().pauseNanos()));
     }
 
     /**

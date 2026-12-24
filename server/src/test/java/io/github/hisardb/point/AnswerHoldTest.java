@@ -120,6 +120,10 @@ class AnswerHoldTest {
         advance(3_000);
         assertFalse(hold.release(id("a"), true));
         assertEquals(3 * AnswerHold.LIMIT.toNanos(), hold.pauseNanos());
+        advance(3 * AnswerHold.LIMIT.toMillis());
+        assertEquals(0, hold.pauseNanos());
+        assertTrue(begin("b", 2, 20));
+        assertEquals(AnswerHold.ASK_AGAIN.toNanos(), hold.pauseNanos(), "another round holds by now");
     }
 
     @Test

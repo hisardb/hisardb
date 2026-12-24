@@ -3,6 +3,7 @@ package io.github.hisardb.point;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -399,23 +400,24 @@ class ScanRegistryTest {
         try (var store = bootstrapped("points")) {
             var hold = new AnswerHold(now::get, new HeldBytes(1_000), ignored -> {});
             var registry = new ScanRegistry(now::get, 4, ScanRegistry.LEASE, ScanRegistry.TERMINAL_HOLD, hold);
-            var losses = List.<Runnable>of(() -> registry.cancelRound(id(1)), registry::releaseAll,
+            var losses = List.<Runnable>of(() -> registry.cancelRound(id(4)), registry::releaseAll,
                     () -> registry.releaseGeneration(store.generation()), () -> {
                         hold.useLimit(ScanRegistry.LEASE.multipliedBy(2));
                         now.addAndGet(ScanRegistry.LEASE.toNanos());
                         registry.expire();
                     });
             for (int loss = 0; loss < losses.size(); loss++) {
-                registry.reserveRound(id(1), ROUND, TERM, store.generation());
+                var attempt = id(4 + loss);
+                registry.reserveRound(attempt, ROUND, TERM, store.generation());
                 assertFalse(hold.holds(), "a reservation holds nothing");
-                assertTrue(registry.capture(id(1), TERM, 7, true, store.generation(), store.pins()));
+                assertTrue(registry.capture(attempt, TERM, 7, true, store.generation(), store.pins()));
                 assertTrue(hold.holds());
                 losses.get(loss).run();
                 assertFalse(hold.holds(), "loss " + loss);
-                assertNothingPinned(store, registry, id(1), "after loss " + loss);
-                assertFalse(registry.releaseRound(id(1)), "the release comes too late");
+                assertNothingPinned(store, registry, attempt, "after loss " + loss);
+                assertTrue(registry.releaseRound(attempt).isEmpty(), "the release comes too late");
                 assertThrows(RatisPointNode.ScanRestartRequired.class,
-                        () -> registry.reserveRound(id(1), ROUND, TERM, store.generation()), "and ends the attempt");
+                        () -> registry.reserveRound(attempt, ROUND, TERM, store.generation()), "and ends the attempt");
                 now.addAndGet(4 * ScanRegistry.LEASE.toNanos());
             }
 
@@ -427,18 +429,25 @@ class ScanRegistryTest {
             assertFalse(registry.capture(id(2), TERM, 9, true, store.generation(), store.pins()));
             assertNothingPinnedFor(registry, id(2));
             assertTrue(hold.holds(), "the refused round did not end the hold of the other one");
-            assertTrue(registry.releaseRound(id(1)));
+            var release = registry.releaseRound(id(1)).orElseThrow();
+            assertTrue(release.first());
             assertFalse(hold.holds());
             assertTrue(registry.captured(id(1)).isPresent(), "the pin stays for the scans of the round");
-            assertTrue(registry.releaseRound(id(1)), "a repeated release changes nothing");
+            var repeated = registry.releaseRound(id(1)).orElseThrow();
+            assertFalse(repeated.first(), "a repeated release commits no marker of its own");
+            assertSame(release.confirmed(), repeated.confirmed());
             assertTrue(registry.captured(id(1)).isPresent());
             registry.cancelRound(id(1));
             assertNothingPinned(store, registry, id(1), "after the round");
+            assertThrows(RatisPointNode.ScanRestartRequired.class,
+                    () -> registry.reserveRound(id(1), ROUND, TERM, store.generation()), "the same request again");
 
             registry.cancelRound(id(3));
-            assertThrows(RatisPointNode.ScanRestartRequired.class,
-                    () -> registry.reserveRound(id(3), ROUND, TERM, store.generation()), "canceled before it arrived");
-            for (int other = 0; other <= ScanRegistry.CANCELED; other++) {
+            for (int time = 0; time < 2; time++) {
+                assertThrows(RatisPointNode.ScanRestartRequired.class,
+                        () -> registry.reserveRound(id(3), ROUND, TERM, store.generation()), "canceled before it arrived");
+            }
+            for (int other = 0; other <= ScanRegistry.OVER; other++) {
                 registry.cancelRound(id(10 + other));
             }
             registry.reserveRound(id(10), ROUND, TERM, store.generation());

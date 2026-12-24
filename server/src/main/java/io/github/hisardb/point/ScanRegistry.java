@@ -6,10 +6,12 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -31,8 +33,8 @@ final class ScanRegistry implements AutoCloseable {
     static final int MAX_PINS = 64;
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration SWEEP = Duration.ofSeconds(1);
-    /** The canceled attempts that are remembered, the last ones. A round cancels at most one attempt in each group. */
-    static final int CANCELED = 1_024;
+    /** The attempts that are remembered as over, the last ones. A round has one attempt at a time in each group. */
+    static final int OVER = 1_024;
 
     /**
      * How long a view stays after its terminal continuation page: long enough to replay a lost terminal response after
@@ -48,8 +50,8 @@ final class ScanRegistry implements AutoCloseable {
     private final SecureRandom random = new SecureRandom();
     private final Map<ByteString, View> views = new HashMap<>();
     private final AnswerHold hold;
-    /** Attempts whose round gave up before their request for a pin arrived. */
-    private final java.util.LinkedHashSet<ByteString> canceled = new java.util.LinkedHashSet<>();
+    /** Attempts that are over, also those whose request for a pin has not arrived. No round uses an ID again. */
+    private final LinkedHashSet<ByteString> over = new LinkedHashSet<>();
     private long releaseFailures;
     private ScheduledExecutorService sweeper;
     private boolean closed;
@@ -80,8 +82,8 @@ final class ScanRegistry implements AutoCloseable {
         /** The round that the pin belongs to and when it was asked for, or null for a scan of one group. */
         final RoundOrder round;
         final long received;
-        /** The round released the group in time. */
-        boolean letGo;
+        /** Set once the round released the group in time: the one confirmation that all its releases wait for. */
+        CompletableFuture<Captured> confirmed;
         long deadline;
         /** Its terminal continuation page was read; the view only waits for a replay. */
         boolean finished;
@@ -183,8 +185,8 @@ final class ScanRegistry implements AutoCloseable {
             throw new IllegalArgumentException("The ID of an attempt holds " + PointCommand.IDENTITY_BYTES + " bytes");
         }
         Objects.requireNonNull(round, "round");
-        if (canceled.remove(attempt)) {
-            throw new RatisPointNode.ScanRestartRequired("The round gave up this attempt before it began");
+        if (over.contains(attempt)) {
+            throw new RatisPointNode.ScanRestartRequired("This attempt of the round is over");
         }
         requireRoom();
         if (views.containsKey(attempt)) {
@@ -209,21 +211,24 @@ final class ScanRegistry implements AutoCloseable {
                 now + leaseNanos));
     }
 
+    /** A round that was released in time. The caller that finds it {@code first} completes the confirmation. */
+    record Release(Captured view, CompletableFuture<Captured> confirmed, boolean first) {}
+
     /**
      * The round lets the group go. If its hold ran until now, the hold ends and the pin stays for the scans of the
-     * round. Otherwise the pin goes too, and this returns false. A repeated call has the same answer.
+     * round. Otherwise the pin goes too, and this returns nothing. A repeated call shares the confirmation of the first.
      */
-    synchronized boolean releaseRound(ByteString attempt) {
+    synchronized Optional<Release> releaseRound(ByteString attempt) {
         var view = views.get(attempt);
-        if (view != null && view.letGo) {
-            return true;
+        if (view != null && view.confirmed != null) {
+            return Optional.of(new Release(view.describe(), view.confirmed, false));
         }
         if (view == null || view.round == null || !view.captured() || !hold.release(attempt, true)) {
             cancelRound(attempt);
-            return false;
+            return Optional.empty();
         }
-        view.letGo = true;
-        return true;
+        view.confirmed = new CompletableFuture<>();
+        return Optional.of(new Release(view.describe(), view.confirmed, true));
     }
 
     /**
@@ -233,12 +238,16 @@ final class ScanRegistry implements AutoCloseable {
     synchronized void cancelRound(ByteString attempt) {
         var view = views.get(attempt);
         if (view == null) {
-            canceled.add(attempt);
-            if (canceled.size() > CANCELED) {
-                canceled.removeFirst();
-            }
+            remember(attempt);
         } else if (view.round != null) {
             releaseLocked(view);
+        }
+    }
+
+    private void remember(ByteString attempt) {
+        over.add(attempt);
+        if (over.size() > OVER) {
+            over.removeFirst();
         }
     }
 
@@ -408,9 +417,12 @@ final class ScanRegistry implements AutoCloseable {
 
     private void releaseLocked(View view) {
         views.remove(view.scanId);
-        if (view.round != null && !view.letGo) {
-            // The scans of the round have failed, so nobody needs the hold any more.
-            hold.release(view.scanId, false);
+        if (view.round != null) {
+            remember(view.scanId);
+            if (view.confirmed == null) {
+                // The scans of the round have failed, so nobody needs the hold any more.
+                hold.release(view.scanId, false);
+            }
         }
         if (view.captured()) {
             try {

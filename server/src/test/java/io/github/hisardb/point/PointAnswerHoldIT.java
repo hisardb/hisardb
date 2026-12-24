@@ -249,6 +249,22 @@ class PointAnswerHoldIT {
         }
     }
 
+    @Test
+    void aRepeatedReleaseHasTheResultOfTheFirst() throws Exception {
+        try (var cluster = start(properties -> {})) {
+            int leader = cluster.awaitLeader();
+            var node = cluster.nodes().get(leader);
+            node.scans().hold().useLimit(LONG);
+            var attempt = attempt();
+            assertTrue(node.pinRound(attempt, order(1)).get(10, TimeUnit.SECONDS).pinned());
+            assertEquals(attempt, node.releaseRound(attempt).get(10, TimeUnit.SECONDS).view().scanId());
+            // A marker of its own could not commit now, and its failure would take the view of the round.
+            isolated.set(leader);
+            assertEquals(attempt, node.releaseRound(attempt).get(1, TimeUnit.SECONDS).view().scanId());
+            assertTrue(node.scans().captured(attempt).isPresent());
+        }
+    }
+
     private static void assertNotHeld(RatisPointNode node) {
         assertFalse(node.scans().hold().holds());
     }

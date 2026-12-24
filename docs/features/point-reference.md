@@ -748,8 +748,8 @@ A snapshot over several groups needs one moment at which all of them are pinned 
 
 - **A round** calls `RatisPointNode.pinRound` with an ID for the attempt and its place in the order of all rounds (`RoundOrder`). The leader reserves a pin in the `ScanRegistry` and commits a `ScanMarker`. The apply step of the marker pins the snapshot and begins the hold (`AnswerHold`).
 - **What waits.** Every answer that the state machine decides leaves through `RatisPointNode.propose`: Put, Delete, Get, the result of a repeated mutation, a rejection and the start of a scan. The answer to an entry with a higher index than the marker waits while the hold runs. Pages of views that were handed out before, the markers of rounds and errors that say at most that the outcome is unknown do not wait.
-- **The end.** `releaseRound` ends the hold at once and then commits a second marker, which must commit in the term of the pin. It fails if the hold has ended before. A hold also ends after 250 ms, when the answers that a process keeps back exceed 64 MiB together with their requests, and with whatever takes its pin away: a lost leadership, a cancellation, the lease, a close. Held answers leave on a virtual thread, one for each hold.
-- **No pin** is given while the group holds or pauses, to a request older than 150 ms, to an attempt whose cancellation came first, or while the group keeps its place for a lower round. After a hold of *t* the group pauses for 3 *t*, at most 750 ms. `askRound` asks without a commit and keeps a place for one second, `giveBackRound` gives it back.
+- **The end.** `releaseRound` ends the hold at once and then commits a second marker, which must commit in the term of the pin. It fails if the hold has ended before, and then the pin is gone. A repeated release shares the marker and the result of the first. A hold also ends after 250 ms, when the answers that a process keeps back exceed 64 MiB together with their requests, and with whatever takes its pin away: a lost leadership, a cancellation, the lease, a close. Held answers leave on a virtual thread, one for each hold.
+- **No pin** is given while the group holds or pauses, to a request older than 150 ms, to an attempt that is over, also if its cancellation came first, or while the group keeps its place for a lower round. After a hold of *t* the group pauses for 3 *t*, at most 750 ms. `askRound` asks without a commit and keeps a place for one second, `giveBackRound` gives it back.
 - **Page slots.** A held start of a scan gives its slot back. When a hold ends, the starts take at most a quarter of the slots again, so that pages of other scans still find one. The 64 pins of a group also bound its held starts.
 
 **Tests.**
@@ -764,7 +764,7 @@ A snapshot over several groups needs one moment at which all of them are pinned 
 
 Six deliberate breakages each failed `PointAnswerHoldIT`: pages that wait, a start that keeps its slot, no second marker, a hold that outlives its pin, a late marker that holds, and rejections that do not wait.
 
-An independent review found no way to a wrong snapshot. It found that a cancellation which overtakes its request still led to a hold, that the byte limit did not count held Puts, and that the model test left out two cases with two rounds. All three are corrected.
+An independent review found no way to a wrong snapshot. It found that a cancellation which overtakes its request still led to a hold, that the byte limit did not count held Puts, and that the model test left out two cases with two rounds. Its second pass found that a repeated release could take the view of a round that had succeeded. All are corrected.
 
 **Not covered:** rounds over several real groups, histories of clients under faults (M2-02d) and what a hold costs the writers (M2-02e).
 
