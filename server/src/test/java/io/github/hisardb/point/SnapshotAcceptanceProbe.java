@@ -379,10 +379,16 @@ public final class SnapshotAcceptanceProbe {
     }
 
     private void awaitPreferred() throws Exception {
-        until(180, "every group is led by its preferred node", () -> {
-            var leading = leading(-1);
-            return IntStream.range(0, GROUPS).allMatch(g -> leading[g] == g % NODES);
-        });
+        long began = System.nanoTime();
+        try {
+            until(300, "every group is led by its preferred node", () -> {
+                var leading = leading(-1);
+                return IntStream.range(0, GROUPS).allMatch(g -> leading[g] == g % NODES);
+            });
+        } finally {
+            System.out.println("PREFERRED after " + (System.nanoTime() - began) / 1_000_000 + " ms: "
+                    + Arrays.toString(leading(-1)));
+        }
         IntStream.range(0, GROUPS).forEach(g -> leaders[g].set(g % NODES));
     }
 
@@ -472,7 +478,9 @@ public final class SnapshotAcceptanceProbe {
 
         private boolean atLeader(int group, Request request) {
             long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-            while (System.nanoTime() < until && !ended) {
+            // Longer pauses with each failure. Thousands of waiting writes that all ask again at once would keep the
+            // nodes busy with nothing else.
+            for (int pause = 20; System.nanoTime() < until && !ended; pause = Math.min(320, 2 * pause)) {
                 int node = leaders[group].get();
                 try {
                     request.to(nodes[node].stub.withDeadlineAfter(1, TimeUnit.SECONDS));
@@ -480,7 +488,7 @@ public final class SnapshotAcceptanceProbe {
                 } catch (StatusRuntimeException answer) {
                     failed(failures, answer);
                     lead(group, node, answer);
-                    pause(10 + ThreadLocalRandom.current().nextInt(20));
+                    pause(pause / 2 + ThreadLocalRandom.current().nextInt(pause));
                 }
             }
             if (!ended) {
@@ -793,6 +801,7 @@ public final class SnapshotAcceptanceProbe {
     private Clients measure(Setting setting, boolean report) throws Exception {
         for (int run = 1;; run++) {
             var clients = new Clients();
+            clients.slowGroup = setting.name().equals("two/slow") ? 5 : -1;
             var holds = new Holds();
             stalls.clear();
             long terms = terms();
@@ -1062,6 +1071,9 @@ public final class SnapshotAcceptanceProbe {
                 && open[0] >= from).mapToLong(open -> open[1]).min().orElse(-1);
         result.put("scans_again_ms", all < 0 || led < 0 ? -1L : (all - led) / 1_000_000);
         result.put("healed_ms", (healed - from) / 1_000_000);
+        long afterHealing = clients.opened.stream().filter(open -> open[2] == 1 && open[4] == GROUPS && open[1] >= healed)
+                .mapToLong(open -> open[1]).min().orElse(-1);
+        result.put("scans_healed_ms", afterHealing < 0 ? -1L : (afterHealing - healed) / 1_000_000);
         for (var part : List.of(Map.entry("during", new long[] {from, healed}),
                 Map.entry("after", new long[] {healed, Long.MAX_VALUE}))) {
             var of = clients.opened.stream().filter(open -> open[0] >= part.getValue()[0] && open[0] < part.getValue()[1])

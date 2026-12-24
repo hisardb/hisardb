@@ -50,8 +50,12 @@ free -m
 df -m "$work"/node-*
 for log in "$work"/gc-*.log; do
   echo "RESULT ${log##*/}: $(grep -c 'Pause.*ms$' "$log" || true) pauses, the longest:"
-  grep -E 'Pause.*ms$' "$log" | awk '{ time = $NF; sub("ms", "", time); print time, $0 }' | sort -rn | head -n 4 \
+  grep -E 'Pause.*ms$' "$log" | awk '{ time = $NF; sub("ms", "", time); print time, $0 }' | sort -rn | sed -n 1,4p \
     | cut -d' ' -f2-
+done
+for console in "$work"/console-*.log; do
+  echo "RESULT ${console##*/}: groups that took no part, and came back:"
+  grep -B1 -E 'takes no part|takes part in snapshots again' "$console" | grep -v '^--' | sed -n 1,60p | cut -c1-220 || true
 done
 if ((status != 0)); then
   for console in "$work"/console-*.log; do

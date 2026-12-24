@@ -82,6 +82,8 @@ for key in sorted(cells):
             slow = scans == "slow"
             judge("Two coordinators: enough scans complete", where, machine, share >= (0.99 if slow else 0.999),
                   f"{100 * share:.2f}%")
+            if slow:
+                print(f"Writes of the slow group, {where}, machine {machine}: {r.get('put_slow')}")
             judge("Two coordinators: p99", where, machine, r["open"]["p99"] <= (5000 if slow else 1000),
                   f"{r['open']['p99']:.0f} ms")
             attempts = max(node[6] for node in r["coordinators"])
@@ -108,21 +110,26 @@ for key in sorted(cells):
         judge("No page is refused", where, machine, not r.get("pages_failed"), str(r.get("pages_failed", {})))
 
 if faults:
-    print("\n| Round trip | Fault | Machine | Round | Leaders after | Scans again after | Failed during / after "
+    print("\n| Round trip | Fault | Machine | Round | Leaders after | Scans again after | After healing | Failed during / after "
           "| Longest during / after | Longest wait | Long holds | Stalls |")
-    print("| --- " * 11 + "|")
+    print("| --- " * 12 + "|")
 for key in sorted(faults):
     for r in sorted(faults[key], key=lambda r: (r["machine"], r["round"])):
         wait = longest_wait(r["waits_10ms"])
         print(f"| {key[0]:g} ms | {key[2]} | {r['machine']} | {r['round']} | {r['leaders_ms']} ms | {r['scans_again_ms']} ms "
-              f"| {r['open_failed_during']} / {r['open_failed_after']} | {r['open_max_during']} / {r['open_max_after']} ms "
+              f"| {r.get('scans_healed_ms', '-')} ms | {r['open_failed_during']} / {r['open_failed_after']} | {r['open_max_during']} / {r['open_max_after']} ms "
               f"| {wait} ms | {r['long_holds']} | {len(r['stalls'])} |")
         where = f"{key[0]:g} ms, {key[2]}, round {r['round']}"
         if any(int(re.search(r":(\d+)ms gc (\d+)", stall).group(1)) > 2 * int(stall.rsplit(" ", 1)[1])
                for stall in r["stalls"]):
             continue
         slow = key[2] == "slow group"
-        if not slow:
+        # Its leaders stay, but commit too slowly for a round (ADR 0013, decision 5), so the time counts from the healing.
+        if slow or key[2] == "slow disk":
+            healed = r.get("scans_healed_ms", -1)
+            judge("Scans complete again within 2 s after a slow disk or group is fast again", where, r["machine"],
+                  0 <= healed <= 2000, f"{healed} ms")
+        else:
             judge("Scans complete again within 2 s after the groups have leaders", where, r["machine"],
                   0 <= r["scans_again_ms"] <= 2000, f"{r['scans_again_ms']} ms")
         judge("A fault costs the writers one wait of at most 300 ms", where, r["machine"], wait <= 300, f"{wait} ms")
