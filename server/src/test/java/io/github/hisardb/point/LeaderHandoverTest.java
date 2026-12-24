@@ -400,7 +400,9 @@ class LeaderHandoverTest {
         assertEquals(Outcome.STILL_LEADS, preferring.step());
         // The preferred voter cannot take over at the end of a wait, and does later.
         node.term++;
-        now += seconds(240);
+        preferring = preferring("b");
+        preferring.step();
+        now += seconds(60);
         assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
         var answers = node.answers;
         node.answers = List.of();
@@ -433,7 +435,10 @@ class LeaderHandoverTest {
         now += seconds(240);
         assertEquals(Outcome.PREFERRED, preferring.step());
         // The next time this voter leads, scans count again.
+        assertEquals(Outcome.NOT_DUE, preferring.step());
+        node.leads = true;
         node.term += 2;
+        preferring.step();
         now += seconds(480);
         assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
     }
