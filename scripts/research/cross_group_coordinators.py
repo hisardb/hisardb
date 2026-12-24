@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Compares rules for coordinators that meet each other in cross-group snapshots (ADR 0013, M2-02). A simulation.
+
+Every node takes scans. It assumes the times of messages and commits; it measures no HisarDB. It answers one question:
+how does the time to a snapshot, and the share of the time that a group holds replies, grow with the number of nodes
+that take scans? Safety is not part of it (cross_group_hold_model.py).
+
+random   each node coordinates its own scans; a group that holds for another round refuses, and the round tries again
+         after a pause of random length that doubles up to a limit
+oldest   the same, but the older round ends the hold of the younger one, which tries again at once with its age
+ordered  each node pins one group after the other in the order of the map and waits in each for its turn
+single   one node coordinates for all; scans that wait go together (the design)
+
+Usage: python3 scripts/research/cross_group_coordinators.py [seconds of simulated time]
+"""
+import heapq
+import multiprocessing
+import random
+import statistics
+import sys
+
+GROUPS = 12
+
+
+class Sim:
+    def __init__(self, rule, nodes, rate, one_way, share, seed, seconds):
+        self.rule, self.nodes, self.rate, self.one_way, self.share = rule, nodes, rate, one_way, share
+        self.random = random.Random(seed)
+        self.end = seconds * 1000.0
+        self.now, self.queue, self.serial = 0.0, [], 0
+        self.holder = [None] * GROUPS       # the round a group holds for
+        self.held_since = [0.0] * GROUPS
+        self.free_at = [0.0] * GROUPS       # with a limit for the share, the next hold begins no earlier
+        self.line = [[] for _ in range(GROUPS)]
+        self.held = [0.0] * GROUPS
+        self.latency, self.attempts, self.refused, self.arrived = [], 0, 0, 0
+        self.waiting = [[] for _ in range(nodes)]
+        self.running = [None] * nodes
+
+    def at(self, delay, what, *args):
+        self.serial += 1
+        heapq.heappush(self.queue, (self.now + delay, self.serial, what, args))
+
+    def message(self, a, b):
+        """One way between two nodes; group g is led by node g modulo nodes."""
+        return 0.05 if a == b else self.one_way * self.random.uniform(0.9, 1.3)
+
+    def commit(self):
+        # One round trip to a follower and a sync; now and then a slow sync.
+        sync = self.random.lognormvariate(0.0, 0.5)
+        return 2 * self.one_way + sync + (self.random.uniform(5, 30) if self.random.random() < 0.01 else 0)
+
+    def run(self):
+        for node in range(self.nodes):
+            self.at(self.random.expovariate(self.rate / 1000.0), self.arrive, node)
+        while self.queue:
+            when, _, what, args = heapq.heappop(self.queue)
+            if when > self.end:
+                break
+            self.now = when
+            what(*args)
+        return self
+
+    def arrive(self, node):
+        self.arrived += 1
+        place = 0 if self.rule == 'single' else node
+        self.at(self.message(node, place) if place != node else 0, self.join, place, self.now)
+        self.at(self.random.expovariate(self.rate / 1000.0), self.arrive, node)
+
+    def join(self, place, since):
+        self.waiting[place].append(since)
+        self.begin(place)
+
+    def begin(self, node):
+        if self.running[node] is None and self.waiting[node]:
+            scans, self.waiting[node] = self.waiting[node], []
+            wait = max(0.0, max(self.free_at) - self.now) if self.rule == 'single' else 0.0
+            self.running[node] = dict(node=node, scans=scans, age=min(scans), tries=0)
+            self.at(wait, self.attempt, self.running[node])
+
+    def attempt(self, scan):
+        self.attempts += 1
+        scan['tries'] += 1
+        scan['pins'], scan['answers'], scan['lost'], scan['try'] = set(), 0, False, scan['tries']
+        for g in range(GROUPS) if self.rule != 'ordered' else (0,):
+            self.send_pin(scan, g)
+
+    def send_pin(self, scan, g):
+        self.at(self.message(scan['node'], g % self.nodes) + self.commit(), self.pin, scan, g, scan['tries'])
+
+    def pin(self, scan, g, attempt):
+        if attempt != scan['tries'] or scan.get('done'):
+            return
+        other = self.holder[g]
+        if other is not None and other is not scan or self.now < self.free_at[g]:
+            if self.rule == 'ordered':
+                self.line[g].append((scan, attempt))
+                if other is None:
+                    self.at(self.free_at[g] - self.now, self.next_in_line, g)
+                return
+            if self.rule == 'oldest' and other is not None and (scan['age'], scan['node']) < (other['age'], other['node']):
+                other['lost'] = True
+                other['pins'].discard(g)
+                self.let_go(g, pause=False)
+            else:
+                self.at(self.message(g % self.nodes, scan['node']), self.answer, scan, g, attempt, False)
+                return
+        self.holder[g], self.held_since[g] = scan, self.now
+        scan['pins'].add(g)
+        self.at(self.message(g % self.nodes, scan['node']), self.answer, scan, g, attempt, True)
+
+    def next_in_line(self, g):
+        if self.holder[g] is None and self.line[g] and self.now >= self.free_at[g]:
+            scan, attempt = self.line[g].pop(0)
+            self.pin(scan, g, attempt)
+
+    def let_go(self, g, pause=True):
+        if self.holder[g] is not None:
+            length = self.now - self.held_since[g]
+            self.held[g] += length
+            self.holder[g] = None
+            if pause and self.share < 1:
+                self.free_at[g] = self.now + length * (1 / self.share - 1)
+            if self.line[g]:
+                self.at(max(0.0, self.free_at[g] - self.now), self.next_in_line, g)
+
+    def answer(self, scan, g, attempt, pinned):
+        if attempt != scan['tries']:
+            return
+        scan['answers'] += 1
+        scan['lost'] |= not pinned
+        if self.rule == 'ordered' and g + 1 < GROUPS:
+            self.send_pin(scan, g + 1)
+        if scan['answers'] < GROUPS:
+            return
+        if scan['lost']:
+            # The groups it did pin hear of it, and it tries again.
+            self.refused += 1
+            for h in list(scan['pins']):
+                self.at(self.message(scan['node'], h % self.nodes), self.release, scan, h)
+            pause = self.random.uniform(0, min(200.0, 5.0 * 2 ** scan['tries'])) if self.rule == 'random' else 0.0
+            self.at(2 * self.one_way + pause, self.attempt, scan)
+            return
+        for h in range(GROUPS):
+            self.at(self.message(scan['node'], h % self.nodes), self.release, scan, h)
+        self.at(max(self.message(scan['node'], h % self.nodes) * 2 + self.commit() for h in range(GROUPS)),
+                self.finish, scan)
+
+    def release(self, scan, g):
+        if self.holder[g] is scan:
+            self.let_go(g)
+
+    def finish(self, scan):
+        node = scan['node']
+        scan['done'] = True
+        for since in scan['scans']:
+            self.latency.append(self.now - since + (self.one_way if self.rule == 'single' else 0))
+        self.running[node] = None
+        self.begin(node)
+
+
+def job(args):
+    rule, nodes, rate, one_way, share, seconds = args
+    sim = Sim(rule, nodes, rate, one_way, share, 1, seconds).run()
+    times = sorted(sim.latency) or [float('nan')]
+    pick = lambda q: times[min(len(times) - 1, int(q * len(times)))]
+    return args, (sim.arrived, len(sim.latency), pick(0.5), pick(0.99), times[-1],
+                  sim.refused / max(1, sim.attempts), max(sim.held) / sim.end)
+
+
+def main():
+    seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 20
+    jobs = [(rule, nodes, 50.0, one_way, share, seconds)
+            for one_way in (0.25, 1.0, 5.0)
+            for nodes in (1, 3, 6, 12)
+            for rule, share in (('random', 1), ('oldest', 1), ('ordered', 1), ('single', 1), ('single', 0.25))]
+    print(f'{GROUPS} groups, every scan reads all of them, 50 scans a second arrive at each node, {seconds:.0f} s')
+    print('| One way | Nodes | Rule | Scans done | Median / p99 / longest ms | Refused attempts | Time held |')
+    print('| --- | --- | --- | --- | --- | --- | --- |')
+    with multiprocessing.Pool(3) as pool:
+        for (rule, nodes, _, one_way, share, _), (arrived, done, mid, high, most, refused, held) in pool.imap(job, jobs):
+            name = rule if share == 1 else f'{rule}, at most {share:.0%} held'
+            print(f'| {one_way} ms | {nodes} | {name} | {done / max(1, arrived):.1%} | {mid:.0f} / {high:.0f} / {most:.0f} |'
+                  f' {refused:.0%} | {held:.0%} |', flush=True)
+
+
+if __name__ == '__main__':
+    main()
