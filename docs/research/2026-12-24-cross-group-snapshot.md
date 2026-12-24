@@ -8,8 +8,8 @@ A scan over several groups needs one snapshot of all of them. How often does tak
 
 ## Answer in short
 
-- **Double collect** (fail and retry when a key of the scan was written meanwhile) completed all but 2 of 70,854 scans with up to 300 writes per second to the scanned keys of each of four groups, if the scans of a coordinator share their snapshots. At 600 per second between none and all of the scans failed within 5 s, depending on the machine and the distance, and under heavy writes **every scan failed**, whatever the number of attempts.
-- **Withheld replies** (the groups keep their replies back for the few milliseconds until all of them are pinned), shared in the same way, failed none of 144,464 scans in the same cells. The price is paid by the other requests.
+- **Double collect** (fail and retry when a key of the scan was written meanwhile) completed all scans at 10 and 100 writes per second to the scanned keys of each of four groups, and all but 2 of 2,941 at 300, if the scans of a coordinator share their snapshots. At 600 per second between none and all of the scans failed within 5 s, depending on the machine and the distance, and under heavy writes **every scan failed**, whatever the number of attempts.
+- **Withheld replies** (the groups keep their replies back for the few milliseconds until all of them are pinned), shared in the same way, failed none of 144,464 scans in the same cells. On an overloaded machine it fails scans too. The price is paid by the other requests.
 - The first version of withheld replies was **wrong** for two scans at a time. An independent review found the fault, the experiment confirmed it, and a rule that repairs it was tested.
 
 ## Protocols
@@ -106,7 +106,7 @@ Linux runs (GitHub-hosted, x86-64, JDK 25), on the code of M1-46 before its fina
 | 600/s | 2 ms away | 100% | 100% | 0 |
 | closed, about 900 to 2,300/s | near or 2 ms away | 100% | 100% | 0 |
 
-Shared HOLD failed none of 144,464 scans in these cells.
+Shared HOLD failed none of 144,464 scans in these cells. Shared RANGE completed 45,251 scans at 10 writes per second, 22,662 at 100 and 2,939 of 2,941 at 300 (225 of them with 2 ms). Scans that share a snapshot fail together, so they are not independent samples: the 6.5% are 2 scans of 31, and the 89% are 8 scans of 9 and come from one or two snapshots.
 
 **Without sharing** (three machines, near coordinator). Eight scans stand for eight coordinators that know nothing of each other.
 
@@ -165,9 +165,9 @@ Median / p99 in ms, spans over the machines, eight scans at a time in one coordi
 | closed | near | Put | 8–13 / 20–52 | 7–12 / 18–86 | 8–12 / 18–53 |
 | | near | Get | 8–14 / 32–125 | 8–16 / 23–325 | 8–12 / 32–56 |
 
-- **HOLD adds about 1 ms** to a median Put or Get near the groups and 1 to 4 ms with the coordinator 2 ms away. The cost grows with the distance, because a hold lasts at least one round trip. The p99 values scatter too much between the machines for a statement.
+- **HOLD adds about 1 ms** to a median Put or Get near the groups, compared with shared RANGE, and 1 to 4 ms with the coordinator 2 ms away. At 10 writes per second it was 1 to 3 ms near the groups. The cost grows with the distance, because a hold lasts at least one round trip. The p99 values scatter too much between the machines for a statement. With two coordinators the median Put at 100 writes per second and 2 ms was 3.0 to 5.6 ms with shared HOLD and 1.7 to 2.0 ms with shared RANGE, and the highest p99 370 and 23 ms.
 - **Held replies** waited 1.2 to 3 ms at the median near the groups and 2.5 to 5 ms with 2 ms, up to 600 writes per second in each group; 4 to 9 ms in the closed cells. The longest wait with one coordinator was 318 ms. In the run without sharing single holds reached the limit of 500 ms in the closed cells.
-- **Throughput.** In the closed cells the groups wrote 4,197 to 7,283 per second in all without scans, 4,361 to 7,533 with shared HOLD and 3,734 to 7,743 with shared RANGE. A difference between them is not visible.
+- **Throughput.** In the closed cells the groups wrote 4,197 to 7,283 per second in all without scans, 4,361 to 7,533 with shared HOLD and 3,734 to 7,743 with shared RANGE. That shows no clear difference. On the fastest machine, however, HOLD wrote 17% less than RANGE with two near coordinators and 24% less with one that was 2 ms away; these are single cells.
 
 ### Correctness and failures
 
@@ -195,6 +195,7 @@ Median / p99 in ms, spans over the machines, eight scans at a time in one coordi
 - 4 groups. With more groups `W` and the hold grow with the slowest one. Not measured.
 - One group that is slow without being cut off makes the other groups of the scan hold their replies for as long, up to the limit. Only the cut was measured.
 - All scans that share a snapshot read the same groups. Scans of different groups in one coordinator would wait for each other or need larger snapshots, and they would share failures. Not measured.
+- Shared RANGE is measured a little too pessimistically: a waiting scan sits out the whole acquisition, although it could join at the next round of markers. That may reduce failures at 300 to 600 writes per second near the groups. It cannot help where every attempt failed.
 - In the run without sharing, load and protocol order can influence each other; the order was rotated, not random.
 - Single-group scans were not in the histories, and no leader changed during them.
 - The cost of the range check in a server was not measured, because the test made the check.
@@ -213,7 +214,7 @@ Holding acknowledgements to get one point in time over several volumes is known 
 
 | | Shared RANGE until the deadline | Shared HOLD | MVCC |
 | --- | --- | --- | --- |
-| Scans while their keys are written | completed nearly all up to 300 writes/s in each group, failed in part at 600/s and always under a closed load | completed all, also under the closed load | expected to complete (not measured) |
+| Scans while their keys are written | completed nearly all up to 300 writes/s in each group, failed in part at 600/s and always under a closed load | completed all, also under the closed load; on an overloaded machine it fails scans too | expected to complete (not measured) |
 | Time to a snapshot | grows with the writes: 5 ms to seconds | 4 to 31 ms at the median near the groups with one coordinator | not measured |
 | Cost for writes and reads | none beyond the markers | about 1 ms at the median near the groups, more with distance, and up to the limit when something stands still | a timestamp for each write, perhaps a wait; more storage |
 | A slow group | the scan fails or waits | also delays the replies of the scan's other groups, up to the limit (measured: 500 ms once per cut) | delays the read point |
