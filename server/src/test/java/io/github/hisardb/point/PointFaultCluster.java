@@ -159,7 +159,9 @@ final class PointFaultCluster implements AutoCloseable {
     }
 
     static int awaitBootstrap(List<RatisPointNode> nodes, ByteString incarnation, int excluded) throws Exception {
-        long until = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+        // On a disk that takes a second to sync a vote, elections fail again and again (M1-50). That is not what the
+        // callers test, so wait it out.
+        long until = System.nanoTime() + Duration.ofSeconds(45).toNanos();
         while (System.nanoTime() < until) {
             for (int slot = 0; slot < nodes.size(); slot++) {
                 if (slot == excluded) {
