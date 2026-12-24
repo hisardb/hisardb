@@ -239,6 +239,10 @@ final class SnapshotSimulation {
         private long index;
         /** No view fits in. */
         boolean full;
+        /** At most so many views, each for {@code lease} milliseconds because no client closes one. */
+        int maxViews = Integer.MAX_VALUE;
+        double lease = 30_000;
+        private final java.util.ArrayDeque<Double> leases = new java.util.ArrayDeque<>();
 
         Group(int number, int leader) {
             this.number = number;
@@ -385,8 +389,17 @@ final class SnapshotSimulation {
             }
             pin.settled = true;
             over.add(attempt);
-            parts.forEach(part -> views.put(part.id(), new View(pin, part.query().limit())));
-            return parts.stream().map(ScanRegistry.Part::id).toList();
+            var tokens = new ArrayList<ByteString>();
+            for (var part : parts) {
+                if (hasRoom()) {
+                    views.put(part.id(), new View(pin, part.query().limit()));
+                    leases.add(now + lease);
+                    tokens.add(part.id());
+                } else {
+                    tokens.add(ByteString.EMPTY);
+                }
+            }
+            return tokens;
         }
 
         @Override
@@ -401,7 +414,10 @@ final class SnapshotSimulation {
 
         @Override
         public boolean hasRoom() {
-            return !full;
+            while (!leases.isEmpty() && leases.peek() <= now) {
+                leases.remove();
+            }
+            return !full && leases.size() < maxViews;
         }
 
         @Override

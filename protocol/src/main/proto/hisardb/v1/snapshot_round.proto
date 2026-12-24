@@ -112,7 +112,8 @@ message SnapshotRoundAnswer {
     bool confirmed = 2;
     // How long the group still takes no pin.
     int64 pause_nanos = 3;
-    // In the order of the views in the release: a token that stands before the first row of each.
+    // In the order of the views in the release: a token that stands before the first row of each. It is
+    // empty for a view that the group had no room for.
     repeated bytes tokens = 4;
   }
   message Standing {

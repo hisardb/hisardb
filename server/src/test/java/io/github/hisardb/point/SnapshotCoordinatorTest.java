@@ -280,6 +280,41 @@ class SnapshotCoordinatorTest {
         assertTrue(scan.taken >= 0 && scan.took() <= 480, "took " + scan.took());
     }
 
+    /**
+     * Clients that close nothing ask for twice the views that a group has room for. The group goes on with as many scans
+     * as fit, the oldest first, and the others wait or end. Scans that do not read the group notice nothing.
+     */
+    @Test
+    void aGroupWithoutRoomForAllViewsOfARoundServesTheOldest() {
+        var simulation = new SnapshotSimulation(3, 6, 1);
+        simulation.groups[1].maxViews = 400;
+        simulation.groups[1].lease = 4_000;
+        for (int i = 0; i < 4_000; i++) {
+            simulation.scan(i * 5, i % 3, simulation.range(0, 3));
+        }
+        var others = new ArrayList<SnapshotSimulation.Asked>();
+        for (int i = 0; i < 100; i++) {
+            others.add(simulation.scan(i * 200, i % 3, simulation.range(2, 2)));
+        }
+        simulation.run(30_000);
+        var taken = new int[5];
+        for (var scan : simulation.asked) {
+            if (scan.taken >= 0 && !others.contains(scan)) {
+                taken[(int) Math.min(4, scan.taken / 4_000)]++;
+            } else if (scan.taken < 0) {
+                assertEquals(simulation.map.get(1), ((SnapshotRouter.SnapshotUnavailable) scan.failure).group(),
+                        "the failure names the group that is full");
+            }
+        }
+        System.out.println("SNAPSHOT COORDINATOR views taken in each lease: " + java.util.Arrays.toString(taken));
+        for (int count : taken) {
+            assertTrue(count >= 300, () -> "scans in each lease: " + java.util.Arrays.toString(taken));
+        }
+        double longest = others.stream().mapToDouble(SnapshotSimulation.Asked::took).max().orElseThrow();
+        assertTrue(others.stream().allMatch(scan -> scan.taken >= 0) && longest < 500, () -> "longest " + longest);
+        nothingLeft(simulation);
+    }
+
     /** What a fault of another node sends must not stop the scans after it. */
     @Test
     void aNumberWithoutASuccessorIsNotFollowed() {
@@ -347,7 +382,8 @@ class SnapshotCoordinatorTest {
     /** ADR 0013 decision 6: the views of a scan that does not get them end at once and not with their lease. */
     @Test
     void theViewsOfAScanThatDoesNotGetThemEnd() {
-        for (var end : List.of("canceled after the result", "no answer to the release", "no token for each view")) {
+        for (var end : List.of("canceled after the result", "no answer to the release", "no token for each view",
+                "not confirmed")) {
             var simulation = new SnapshotSimulation(1, 1, 1);
             var group = simulation.map.getFirst();
             var sent = new ArrayList<SnapshotRoundRequest>();
@@ -369,15 +405,58 @@ class SnapshotCoordinatorTest {
                     coordinator.cancel(scan);
                 }
                 case "no answer to the release" -> simulation.run(1_000);
+                case "not confirmed" -> coordinator.answer(group, "n0", SnapshotRoundAnswer.newBuilder().setEnded(
+                        confirmed.setConfirmed(false).addTokens(ByteString.copyFromUtf8("token"))).build());
                 default -> coordinator.answer(group, "n0", SnapshotRoundAnswer.newBuilder().setEnded(confirmed).build());
             }
             assertTrue(end.startsWith("canceled") || answers.stream().noneMatch(SnapshotAcquireAnswer::hasTaken), end);
-            if (!end.startsWith("no token")) {
+            if (end.equals("canceled after the result") || end.equals("no answer to the release")) {
                 assertEquals(List.of(release.getViews(0).getId()), sent.stream()
                         .filter(SnapshotRoundRequest::hasEndViews).flatMap(any -> any.getEndViews().getIdsList().stream())
                         .toList(), end);
             }
         }
+    }
+
+    /** A group with too little room gives the oldest scan its view and none to the other, which ends the rest of it. */
+    @Test
+    void aScanWithoutAViewWaitsAndTheOthersOfItsRoundGoOn() {
+        var simulation = new SnapshotSimulation(1, 2, 1);
+        var sent = new ArrayList<SnapshotRoundRequest>();
+        var oldest = new ArrayList<SnapshotAcquireAnswer>();
+        var second = new ArrayList<SnapshotAcquireAnswer>();
+        var coordinator = alone(simulation, sent);
+        // It arrives last, but another coordinator numbered it before.
+        coordinator.arrives(simulation.whole(0, 2), 5, "n0", SnapshotRouter.LONGEST, false, second::add);
+        coordinator.arrives(simulation.whole(0, 2), 4, "n0", SnapshotRouter.LONGEST, false, oldest::add);
+        simulation.run(1);
+        for (var pin : List.copyOf(sent)) {
+            coordinator.answer(SnapshotRouter.uuid(pin.getGroupId()), "n0", pinned(pin));
+        }
+        var releases = sent.stream().filter(SnapshotRoundRequest::hasRelease).toList();
+        assertEquals(2, releases.size());
+        var ended = SnapshotRoundAnswer.Ended.newBuilder().setConfirmed(true);
+        coordinator.answer(SnapshotRouter.uuid(releases.get(0).getGroupId()), "n0", SnapshotRoundAnswer.newBuilder()
+                .setEnded(ended.setAttempt(releases.get(0).getRelease().getAttempt()).clearTokens()
+                        .addTokens(ByteString.copyFromUtf8("oldest")).addTokens(ByteString.copyFromUtf8("second"))).build());
+        // A second answer to the same release changes nothing.
+        coordinator.answer(SnapshotRouter.uuid(releases.get(0).getGroupId()), "n0", SnapshotRoundAnswer.newBuilder()
+                .setEnded(ended.clone().clearTokens().addTokens(ByteString.copyFromUtf8("later"))
+                        .addTokens(ByteString.copyFromUtf8("later"))).build());
+        coordinator.answer(SnapshotRouter.uuid(releases.get(1).getGroupId()), "n0", SnapshotRoundAnswer.newBuilder()
+                .setEnded(ended.setAttempt(releases.get(1).getRelease().getAttempt()).clearTokens()
+                        .addTokens(ByteString.copyFromUtf8("oldest")).addTokens(ByteString.EMPTY)).build());
+        assertEquals(List.of("oldest", "oldest"), oldest.getLast().getTaken().getPartsList().stream()
+                .map(part -> part.getToken().toStringUtf8()).toList());
+        assertTrue(second.stream().noneMatch(SnapshotAcquireAnswer::hasTaken));
+        assertEquals(List.of(releases.get(0).getRelease().getViews(1).getId()), sent.stream()
+                .filter(SnapshotRoundRequest::hasEndViews).flatMap(any -> any.getEndViews().getIdsList().stream())
+                .toList(), "the view that the second scan has in the other group");
+        sent.clear();
+        simulation.run(200);
+        assertTrue(sent.stream().noneMatch(any -> any.hasAsk() || any.hasPin()), "the group is full for a while");
+        simulation.run(300);
+        assertEquals(2, sent.stream().filter(SnapshotRoundRequest::hasAsk).count(), () -> "" + sent);
     }
 
     @Test
@@ -423,6 +502,57 @@ class SnapshotCoordinatorTest {
             assertEquals(over ? part : List.of(), back);
             assertEquals(over ? 1 : 0, canceled.get(), "a result that arrived does not cancel its call");
             assertEquals(over ? null : part, over ? null : search.join());
+        }
+    }
+
+    /** A group would tell the new round to wait for the old place, and each scan that ends in that wait costs another. */
+    @Test
+    void aRoundGivesItsPlaceBackBeforeTheNextOneAsks() {
+        var simulation = new SnapshotSimulation(1, 2, 1);
+        var sent = new ArrayList<SnapshotRoundRequest>();
+        var coordinator = alone(simulation, sent);
+        var oldest = coordinator.arrives(simulation.whole(0, 2), 0, "", SnapshotRouter.LONGEST, false, answer -> {});
+        coordinator.arrives(simulation.whole(0, 2), 0, "", SnapshotRouter.LONGEST, false, answer -> {});
+        simulation.run(1);
+        for (var pin : sent.stream().filter(SnapshotRoundRequest::hasPin).toList()) {
+            coordinator.answer(SnapshotRouter.uuid(pin.getGroupId()), "n0", SnapshotRoundAnswer.newBuilder().setRefused(
+                    SnapshotRoundAnswer.Refused.newBuilder().setAttempt(pin.getPin().getAttempt())).build());
+            coordinator.answer(SnapshotRouter.uuid(pin.getGroupId()), "n0", ended(pin));
+        }
+        simulation.run(2);
+        var asked = sent.stream().filter(SnapshotRoundRequest::hasAsk).toList();
+        assertEquals(2, asked.size(), () -> "" + sent);
+        sent.clear();
+        // The same round asks again and keeps its places.
+        for (var question : asked) {
+            coordinator.answer(SnapshotRouter.uuid(question.getGroupId()), "n0", SnapshotRoundAnswer.newBuilder()
+                    .setStanding(SnapshotRoundAnswer.Standing.newBuilder().setQuestion(question.getAsk().getQuestion()))
+                    .build());
+        }
+        for (var pin : sent.stream().filter(SnapshotRoundRequest::hasPin).toList()) {
+            coordinator.answer(SnapshotRouter.uuid(pin.getGroupId()), "n0", SnapshotRoundAnswer.newBuilder().setRefused(
+                    SnapshotRoundAnswer.Refused.newBuilder().setAttempt(pin.getPin().getAttempt())).build());
+            coordinator.answer(SnapshotRouter.uuid(pin.getGroupId()), "n0", ended(pin));
+        }
+        simulation.run(3);
+        assertTrue(sent.stream().noneMatch(SnapshotRoundRequest::hasGiveBack), () -> "" + sent);
+        asked = sent.stream().filter(SnapshotRoundRequest::hasAsk).toList();
+        assertEquals(2, asked.size(), () -> "" + sent);
+        sent.clear();
+        coordinator.cancel(oldest);
+        for (var question : asked) {
+            coordinator.answer(SnapshotRouter.uuid(question.getGroupId()), "n0", SnapshotRoundAnswer.newBuilder()
+                    .setStanding(SnapshotRoundAnswer.Standing.newBuilder().setQuestion(question.getAsk().getQuestion())
+                            .setWait(SnapshotRoundAnswer.Wait.newBuilder().setNanos(10_000_000))).build());
+        }
+        simulation.run(100);
+        for (var question : asked) {
+            var steps = sent.stream().filter(message -> message.getGroupId().equals(question.getGroupId())).toList();
+            assertEquals(question.getAsk().getOrder(), steps.getFirst().getGiveBack().getOrder(), () -> "" + sent);
+            assertTrue(steps.get(1).hasAsk() && !steps.get(1).getAsk().getOrder().equals(question.getAsk().getOrder()),
+                    () -> "" + sent);
+            assertEquals(1, steps.stream().filter(step -> step.getGiveBack().getOrder().equals(question.getAsk()
+                    .getOrder())).count(), () -> "" + sent);
         }
     }
 

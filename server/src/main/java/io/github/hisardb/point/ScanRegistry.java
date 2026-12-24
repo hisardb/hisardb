@@ -198,6 +198,9 @@ final class ScanRegistry implements AutoCloseable {
             throw new RatisPointNode.ScanRestartRequired("This attempt of the round is over");
         }
         requireRoom();
+        if (views.size() >= MAX_VIEWS) {
+            throw new CapacityExhausted();
+        }
         if (views.containsKey(attempt)) {
             throw new IllegalArgumentException("The attempt has a pin already");
         }
@@ -207,7 +210,7 @@ final class ScanRegistry implements AutoCloseable {
     /** Whether a reservation would find room now. It takes none. */
     synchronized boolean hasRoom() {
         expireLocked();
-        return pins() < maxPins || oldestFinished() != null;
+        return views.size() < MAX_VIEWS && (pins() < maxPins || oldestFinished() != null);
     }
 
     private void requireRoom() throws IOException {
@@ -236,17 +239,14 @@ final class ScanRegistry implements AutoCloseable {
 
     /**
      * Replaces the view of a confirmed round by one for each of its scans. They share its snapshot and its lease, and
-     * each one ends by itself. Fails if the view has ended meanwhile, and then there are none.
+     * each one ends by itself. Fails if the view has ended meanwhile, and then there are none. Where the limit of views
+     * leaves too little room, the first parts have a view and the others are null.
      */
     synchronized List<Captured> split(ByteString attempt, List<Part> parts) throws IOException {
         var round = live(attempt);
         if (round == null || !round.captured() || round.confirmed == null || !round.confirmed.isDone()
                 || round.confirmed.isCompletedExceptionally()) {
             throw new RatisPointNode.ScanRestartRequired("The view of the round has ended");
-        }
-        if (views.size() + parts.size() > MAX_VIEWS) {
-            releaseLocked(round);
-            throw new CapacityExhausted();
         }
         var ids = new java.util.HashSet<ByteString>();
         for (var part : parts) {
@@ -256,7 +256,13 @@ final class ScanRegistry implements AutoCloseable {
             }
         }
         var made = new ArrayList<Captured>();
+        // The view of the round leaves.
+        int room = MAX_VIEWS - (views.size() - 1);
         for (var part : parts) {
+            if (made.size() >= room) {
+                made.add(null);
+                continue;
+            }
             var view = new View(part.id(), part.query(), round.term, round.generation, null, round.received,
                     round.deadline, round.snapshot);
             round.snapshot.users++;
@@ -473,7 +479,9 @@ final class ScanRegistry implements AutoCloseable {
     }
 
     private void releaseLocked(View view) {
-        views.remove(view.scanId);
+        if (!views.remove(view.scanId, view)) {
+            return;
+        }
         if (view.round != null) {
             remember(view.scanId);
             if (view.confirmed == null) {

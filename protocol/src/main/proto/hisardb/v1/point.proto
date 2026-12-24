@@ -13,8 +13,9 @@ service PointService {
   rpc Delete(DeleteRequest) returns (DeleteResponse);
   // Pages through one consistent view of an ordered key interval. Internal in M1 until scan budgets are set.
   rpc Scan(ScanRequest) returns (ScanResponse);
-  // Releases the view behind a continuation token. Closing an unknown or closed view succeeds.
+  // Takes one snapshot of an interval over all its groups. Returns a token for each group.
   rpc OpenScan(OpenScanRequest) returns (OpenScanResponse);
+  // Releases the view behind a continuation token. Closing an unknown or closed view succeeds.
   rpc CloseScan(CloseScanRequest) returns (CloseScanResponse);
 }
 
@@ -111,8 +112,8 @@ message OpenScanRequest {
 }
 
 message OpenScanResponse {
-  // In key order, without gaps. All parts show the same moment, which lies between the request and this response. An
-  // interval that holds no key has no parts.
+  // In key order, without gaps. All parts show the same moment, which lies between the request and this response.
+  // An empty interval, whose bounds are equal, has no parts.
   repeated ScanPart parts = 1;
   // The map that the groups belong to, for the routes of the requests that follow.
   uint64 map_epoch = 2;

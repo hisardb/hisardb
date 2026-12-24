@@ -473,6 +473,7 @@ class ScanRegistryTest {
             assertEquals(List.of(ALL, narrow), views.stream().map(ScanRegistry.Captured::query).toList());
             assertNothingPinnedFor(registry, id(1));
             assertEquals(1, store.liveSnapshots(), "one snapshot for both");
+            assertTrue(registry.hasRoom(), "the budget counts snapshots");
             registry.release(id(2));
             registry.release(id(2));
             assertEquals(1, store.liveSnapshots());
@@ -499,10 +500,57 @@ class ScanRegistryTest {
             assertTrue(registry.captured(id(3)).isPresent());
             registry.release(next);
 
-            now.addAndGet(ScanRegistry.LEASE.toNanos());
+            confirmedRound(registry, store, id(8));
+            registry.split(id(8), List.of(new ScanRegistry.Part(id(9), ALL)));
+            // The confirmation took a second of it.
+            now.addAndGet(ScanRegistry.LEASE.toNanos() - 1_000_000_000L);
             registry.expire();
             assertEquals(0, registry.size(), "the views end with the lease of their round");
             assertEquals(0, store.liveSnapshots());
+        }
+    }
+
+    @Test
+    void aGroupMakesNoMoreViewsThanItsLimit() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var registry = new ScanRegistry(now::get, 8, ScanRegistry.LEASE, ScanRegistry.TERMINAL_HOLD,
+                    new AnswerHold(now::get, new HeldBytes(1_000), ignored -> {}));
+            var many = new ArrayList<ScanRegistry.Part>();
+            for (int i = 0; i < ScanRegistry.MAX_VIEWS - 1; i++) {
+                many.add(new ScanRegistry.Part(id(1_000 + i), ALL));
+            }
+            confirmedRound(registry, store, id(1));
+            assertEquals(many.size(), registry.split(id(1), many).size());
+            assertTrue(registry.hasRoom());
+            confirmedRound(registry, store, id(2));
+            var views = registry.split(id(2), List.of(new ScanRegistry.Part(id(3), ALL), new ScanRegistry.Part(id(4), ALL),
+                    new ScanRegistry.Part(id(5), ALL)));
+            assertEquals(id(3), views.getFirst().scanId(), "the first one fits");
+            assertEquals(java.util.Arrays.asList(null, null), views.subList(1, 3));
+            assertEquals(ScanRegistry.MAX_VIEWS, registry.size());
+            assertFalse(registry.hasRoom());
+            assertThrows(ScanRegistry.CapacityExhausted.class,
+                    () -> registry.reserveRound(id(6), ROUND, TERM, store.generation()));
+            assertEquals(2, store.liveSnapshots());
+            registry.release(id(3));
+            assertEquals(1, store.liveSnapshots());
+            assertTrue(registry.hasRoom());
+            registry.releaseAll();
+            assertEquals(0, store.liveSnapshots());
+        }
+    }
+
+    /** ADR 0013 decision 4: without the second marker nobody knows that the node still led. */
+    @Test
+    void aRoundWhoseConfirmationFailedHasNoViews() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var registry = new ScanRegistry(now::get, 8, ScanRegistry.LEASE, ScanRegistry.TERMINAL_HOLD,
+                    new AnswerHold(now::get, new HeldBytes(1_000), ignored -> {}));
+            registry.reserveRound(id(1), ROUND, TERM, store.generation());
+            assertTrue(registry.capture(id(1), TERM, 8, true, store.generation(), store.pins()));
+            registry.releaseRound(id(1)).orElseThrow().confirmed().completeExceptionally(new java.io.IOException("lost"));
+            assertThrows(RatisPointNode.ScanRestartRequired.class,
+                    () -> registry.split(id(1), List.of(new ScanRegistry.Part(id(2), ALL))));
         }
     }
 
