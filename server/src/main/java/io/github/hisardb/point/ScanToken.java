@@ -14,9 +14,10 @@ import javax.crypto.spec.SecretKeySpec;
 
 /**
  * A continuation token (ADR 0004 decision 6). Big-endian layout of version 1: the version byte, the 16-byte scan ID,
- * the four-byte length and bytes of the exclusive last key (1 to 1024 bytes), then a 32-byte HMAC-SHA256. The MAC
+ * the four-byte length and bytes of the exclusive last key (at most 1024 bytes), then a 32-byte HMAC-SHA256. The MAC
  * covers a domain prefix, the version, the cluster incarnation, the store generation, the scan ID and the last key,
- * under a key that only the issuing process holds. Bounds and limits stay in that process's scan record.
+ * under a key that only the issuing process holds. An empty last key stands before the first row: the parts of a scan
+ * over several groups begin with such a token. Bounds and limits stay in that process's scan record.
  */
 record ScanToken(int version, ByteString scanId, ByteString lastKey, ByteString mac) {
     static final int VERSION = 1;
@@ -48,7 +49,7 @@ record ScanToken(int version, ByteString scanId, ByteString lastKey, ByteString 
     }
 
     ScanToken {
-        if (scanId == null || scanId.size() != PointCommand.IDENTITY_BYTES || lastKey == null || lastKey.isEmpty()
+        if (scanId == null || scanId.size() != PointCommand.IDENTITY_BYTES || lastKey == null
                 || lastKey.size() > PointCommand.MAX_KEY_BYTES || mac == null || mac.size() != MAC_BYTES) {
             throw new IllegalArgumentException("Invalid scan token fields");
         }
@@ -93,7 +94,7 @@ record ScanToken(int version, ByteString scanId, ByteString lastKey, ByteString 
             byte[] scanId = new byte[PointCommand.IDENTITY_BYTES];
             input.readFully(scanId);
             int length = input.readInt();
-            if (length < 1 || length > PointCommand.MAX_KEY_BYTES || length + MAC_BYTES != input.available()) {
+            if (length < 0 || length > PointCommand.MAX_KEY_BYTES || length + MAC_BYTES != input.available()) {
                 throw new Invalid(Rejection.MALFORMED, "Invalid scan token layout");
             }
             byte[] lastKey = new byte[length];

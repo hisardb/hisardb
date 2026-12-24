@@ -770,7 +770,7 @@ An independent review found no way to a wrong snapshot. It found that a cancella
 
 ## One coordinator for snapshots over several groups
 
-M2-02b takes the holds of several groups together into one snapshot ([ADR 0013](../adr/0013-cross-group-snapshot.md) decisions 3 to 5). **It is off:** `hisardb.point.snapshots.enabled` is `false` by default, and only then do the peer endpoints offer the two new methods. `RatisPointHost.startSnapshots` starts a node's part, and no client can reach it yet (M2-02c).
+M2-02b takes the holds of several groups together into one snapshot ([ADR 0013](../adr/0013-cross-group-snapshot.md) decisions 3 to 5). **It is off:** `hisardb.point.snapshots.enabled` is `false` by default, and only then do the peer endpoints offer the two new methods. `RatisPointHost.startSnapshots` starts a node's part, and [OpenScan](#scans-over-several-groups) is the call for clients.
 
 - **The search** (`SnapshotRouter`). The node at which a scan starts hands it to the node that leads the first group of the map (`SnapshotRounds/Acquire`). It asks the leader of the next group if there is no receipt within 200 ms or no sign of life for 300 ms, or if the coordinator says that it cannot reach a group. A coordinator that was silent is asked last for 5 s. After 5 s the scan fails with `SnapshotUnavailable`, which names the group that failed last.
 - **The coordinator** (`SnapshotCoordinator`) is a state machine on one thread. It takes waiting scans that need common groups in one round, and a group is in one round at a time. A group is released once every scan that reads it has all its pins or can no longer get them. A scan that failed keeps its number, and its next round asks the groups first, without a hold.
@@ -778,9 +778,9 @@ M2-02b takes the holds of several groups together into one snapshot ([ADR 0013](
 - **A group that is late** for a pin (150 ms) or a confirmation (250 ms) takes part again after three probes in a row that committed within 120 ms. Its scans wait, scans of other groups go on. A question that has no answer within 150 ms means that the group cannot be reached. A probe that was received and has no result is followed by another one after 1 s, because a leader can vanish without the end of its connection.
 - **A group without room** for another view (64 views, [Scan views](#scan-views)) says so to a pin and to a question. It stays out of the rounds for 250 ms, and then a waiting scan asks it first, so that the other groups do not hold for nothing.
 
-The result names one view for each group and the node that holds it. **Scans of one round share these views.** They end by their lease until M2-02c gives each scan its own end.
+The result names, for each group, the node that holds the view and a token that reads it. Scans of one round share the snapshot of a group, but each has a view of its own ([Scans over several groups](#scans-over-several-groups)).
 
-**Tests.** `SnapshotCoordinatorTest` runs the real router, coordinator, sessions and holds in virtual time. Its simulation checks each snapshot for a moment, after the start of the scan, at which all of its groups held, and for the proof of each part. The times of commits and messages in it are assumptions, so its latencies are no performance results. Twenty-two deliberate breakages of the coordinator and the router each failed it.
+**Tests.** `SnapshotCoordinatorTest` runs the real router, coordinator, sessions and holds in virtual time. Its simulation checks each snapshot for a moment, after the start of the scan, at which all of its groups held, and for the proof of each part. The times of commits and messages in it are assumptions, so its latencies are no performance results. Twenty-eight deliberate breakages of the coordinator and the router each failed it.
 
 An independent review found no way to a wrong snapshot. It found that a leader which vanished during a probe kept its group out for good, that a full group made the others hold for nothing, and that a number without a successor stopped a coordinator. The simulation could show none of them and now has a case for each.
 
@@ -790,6 +790,24 @@ An independent review found no way to a wrong snapshot. It found that a leader w
 | A coordinator that dies, starts again or cannot reach one group; a node that does not reach the coordinator; a group that stands still or has no room; leaders that change, or vanish without the end of a connection; messages that come after the end of a hold | `SnapshotCoordinatorTest` |
 | A stream that ends before the pin, after it, during the release and after it | `RoundSessionTest` |
 | Six groups on three nodes under a chain of writes: scans from every node, a node that stops, a connection that hangs, leaders that change, a group without a majority | `SnapshotRoundsIT` |
+
+## Scans over several groups
+
+`OpenScan` (M2-02c1, [ADR 0013](../adr/0013-cross-group-snapshot.md) decision 6) takes one snapshot of an interval, whichever groups it touches. **It is off** together with `hisardb.point.snapshots.enabled` and answers `UNIMPLEMENTED` then. The time and limits of a view (M2-02c2) are not built: every part must be read within 30 s of the pin.
+
+- **The call.** Any node takes it. It has the bounds and the page size of a `Scan` start and answers with parts in key order, without gaps. A part has the group, its interval, the node that holds its view and a token. An interval that holds no key has no parts.
+- **Reading.** The client sends `Scan` with the token as the continuation to the node of the part, for one part after the other or for several at once. Every page confirms the term, as for a scan of one group. The first page can be asked for again with the same token. `CloseScan` with any token of a part ends its view.
+- **Tokens.** The layout is the one of [ADR 0004](../adr/0004-single-group-scan.md). An empty last key stands before the first row; earlier builds refuse it as malformed.
+- **Own views.** The coordinator names a view for each scan in the release. The leader makes them from the snapshot of the round when the second marker has confirmed the term, and answers with their tokens. The snapshot stays until its last view ends. The limit of 64 counts snapshots, and a group has at most 4,096 views. A finished view makes room for a new scan only if nobody else reads its snapshot.
+- **Nobody's views.** The coordinator ends the views of a scan that got no result or was canceled after it. A node that gets a result for a search that is over, or for a client that has left, gives the views back. What is lost on the way ends with its lease.
+
+| Error | Meaning | What a client does |
+| --- | --- | --- |
+| `UNAVAILABLE`, `SCAN_SNAPSHOT_UNAVAILABLE` | No common snapshot in time (5 s, or the deadline of the call). `hisardb-failed-group` names the group that failed last. | Ask again after a pause, at any node |
+| `FAILED_PRECONDITION`, `KEYSPACE_MAP_MISMATCH` | The request names another map | Load the map again |
+| `SCAN_RESTART_REQUIRED` from `Scan` | The view of this part has ended | Start the whole scan again with `OpenScan`. A new view of one part alone would show another moment |
+
+**Tests.** `OpenScanIT` reads four groups on three nodes from every node while keys change after the snapshot, and checks the bounds of the parts, clients that leave, a group without a majority and a part whose leader changes. `ScanRegistryTest` checks the shared snapshot and its budget. `SnapshotCoordinatorTest` checks that a scan gets the view of its own query and that no view ends that its scan has. That check found an error in the first version: the search canceled its call when the result arrived, which could end the views just delivered.
 
 ## Purge profile with install
 

@@ -5,6 +5,7 @@ import io.github.hisardb.v1.SnapshotRoundAnswer;
 import io.github.hisardb.v1.SnapshotRoundRequest;
 import java.io.IOException;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executor;
@@ -46,11 +47,13 @@ final class RoundSession {
         }
         switch (request.getStepCase()) {
             case PIN -> pin(request.getPin().getAttempt(), RoundMessages.decode(request.getPin().getOrder()));
-            case RELEASE -> release(request.getRelease().getAttempt());
+            case RELEASE -> release(request.getRelease().getAttempt(), request.getRelease().getViewsList().stream()
+                    .map(RoundMessages::decode).toList());
+            case END_VIEWS -> group.endViews(request.getEndViews().getIdsList());
             case CANCEL -> {
                 var attempt = request.getCancel().getAttempt();
                 attempts.remove(attempt);
-                ended(attempt, false, group.cancelRound(attempt));
+                ended(attempt, false, group.cancelRound(attempt), List.of());
             }
             case ASK -> {
                 var order = RoundMessages.decode(request.getAsk().getOrder());
@@ -119,7 +122,7 @@ final class RoundSession {
         return false;
     }
 
-    private void release(ByteString attempt) {
+    private void release(ByteString attempt, List<ScanRegistry.Part> parts) {
         group.releaseRound(attempt).whenCompleteAsync((end, failure) -> {
             synchronized (this) {
                 attempts.remove(attempt);
@@ -127,17 +130,21 @@ final class RoundSession {
                     // Nobody will hear of this view.
                     group.cancelRound(attempt);
                 } else if (failure == null) {
-                    ended(attempt, true, end.pauseNanos());
+                    try {
+                        ended(attempt, true, end.pauseNanos(), group.openViews(attempt, parts));
+                    } catch (IOException | RuntimeException gone) {
+                        ended(attempt, false, group.cancelRound(attempt), List.of());
+                    }
                 } else {
-                    ended(attempt, false, group.cancelRound(attempt));
+                    ended(attempt, false, group.cancelRound(attempt), List.of());
                 }
             }
         }, executor);
     }
 
-    private void ended(ByteString attempt, boolean confirmed, long pauseNanos) {
+    private void ended(ByteString attempt, boolean confirmed, long pauseNanos, List<ByteString> tokens) {
         out.answer(SnapshotRoundAnswer.newBuilder().setEnded(SnapshotRoundAnswer.Ended.newBuilder().setAttempt(attempt)
-                .setConfirmed(confirmed).setPauseNanos(pauseNanos)).build());
+                .setConfirmed(confirmed).setPauseNanos(pauseNanos).addAllTokens(tokens)).build());
     }
 
     private void probe(long probe) {

@@ -16,14 +16,11 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -183,7 +180,7 @@ class SnapshotRoundsIT {
             for (int host = 0; host < 3; host++) {
                 cluster.isolate(host, stopped);
             }
-            var both = peers.get(1).acquire(groups(cluster, stopped - 1, 2), Duration.ofSeconds(3));
+            var both = peers.get(1).acquire(interval(stopped - 1, 2), Duration.ofSeconds(3));
             check(cluster, peers.get(1), 0, GROUPS - 1);
             var unavailable = assertThrows(ExecutionException.class, () -> both.get(10, TimeUnit.SECONDS));
             assertInstanceOf(SnapshotRouter.SnapshotUnavailable.class, unavailable.getCause());
@@ -217,9 +214,10 @@ class SnapshotRoundsIT {
         return peers;
     }
 
-    private static Set<UUID> groups(HostCluster cluster, int from, int count) {
-        return cluster.groups.subList(from, from + count).stream().map(group -> group.getGroupId().getUuid())
-                .collect(Collectors.toSet());
+    /** The keys of {@code count} groups. */
+    private static ScanQuery interval(int from, int count) {
+        return new ScanQuery(from == 0 ? null : ByteString.copyFromUtf8("" + from),
+                from + count == GROUPS ? null : ByteString.copyFromUtf8("" + (from + count)), 10);
     }
 
     private CompletableFuture<Void> chain(HostCluster cluster, AtomicBoolean ending) {
@@ -243,13 +241,13 @@ class SnapshotRoundsIT {
         }
     }
 
-    /** Takes one snapshot, compares it with the chain of writes and gives its views back later. */
+    /** Takes one snapshot, compares it with the chain of writes and gives its views back. */
     private void check(HostCluster cluster, SnapshotPeers node, int from, int count) throws Exception {
         int[] before;
         synchronized (written) {
             before = written.clone();
         }
-        var parts = node.acquire(groups(cluster, from, count), SnapshotRouter.LONGEST).get(20, TimeUnit.SECONDS);
+        var parts = node.acquire(interval(from, count), SnapshotRouter.LONGEST).get(20, TimeUnit.SECONDS);
         assertEquals(cluster.groups.subList(from, from + count).stream().map(group -> group.getGroupId().getUuid())
                 .toList(), parts.stream().map(SnapshotRouter.Part::group).toList(), "in the order of the map");
         var read = new ArrayList<Integer>();
@@ -260,9 +258,10 @@ class SnapshotRoundsIT {
                 host++;
             }
             var voter = cluster.node(host, from + i);
-            read.add(value(voter, part.attempt()));
-            // Scans of the same round share the view, so it stays until they have read it too.
-            CompletableFuture.delayedExecutor(3, TimeUnit.SECONDS).execute(() -> voter.scans().release(part.attempt()));
+            var view = voter.pages().resolve(part.token()).view();
+            read.add(value(voter, view.scanId()));
+            // Other scans of the round read the same snapshot and are not disturbed.
+            voter.scans().release(view.scanId());
         }
         for (int i = 0; i < count; i++) {
             assertTrue(read.get(i) >= before[from + i], "a snapshot has every write before its scan: " + read);

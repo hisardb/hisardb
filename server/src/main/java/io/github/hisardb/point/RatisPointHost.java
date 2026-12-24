@@ -212,6 +212,11 @@ final class RatisPointHost implements AutoCloseable {
                 properties.getBoolean(RatisPointNode.SCAN_RPC_KEY, true), snapshots);
     }
 
+    /** This node's part in snapshots over several groups, or null while it takes none. */
+    SnapshotPeers snapshots() {
+        return snapshots == null ? null : snapshots.get();
+    }
+
     /**
      * Starts this node's part in snapshots over several groups. {@code addresses} names the peer endpoint of every node
      * of the map, this one included, because a coordinator may need a group that has no voter here.

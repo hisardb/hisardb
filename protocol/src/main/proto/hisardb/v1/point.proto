@@ -14,6 +14,7 @@ service PointService {
   // Pages through one consistent view of an ordered key interval. Internal in M1 until scan budgets are set.
   rpc Scan(ScanRequest) returns (ScanResponse);
   // Releases the view behind a continuation token. Closing an unknown or closed view succeeds.
+  rpc OpenScan(OpenScanRequest) returns (OpenScanResponse);
   rpc CloseScan(CloseScanRequest) returns (CloseScanResponse);
 }
 
@@ -99,6 +100,34 @@ message ScanResponse {
   // Its absence ends the scan. A page with a continuation can hold fewer rows than the limit, or none: a page can
   // end by time, usually over many deleted values, before it knows whether another row follows.
   optional bytes continuation = 2;
+}
+
+// Takes one snapshot of an interval that can reach over several groups. Any node takes the request. The rows are read
+// with Scan and the token of each part, at the node of the part.
+message OpenScanRequest {
+  ScanStart start = 1;
+  // Names the map only. Its group is not looked at, because the scan can read several.
+  optional Route route = 2;
+}
+
+message OpenScanResponse {
+  // In key order, without gaps. All parts show the same moment, which lies between the request and this response. An
+  // interval that holds no key has no parts.
+  repeated ScanPart parts = 1;
+  // The map that the groups belong to, for the routes of the requests that follow.
+  uint64 map_epoch = 2;
+  bytes map_digest = 3;
+}
+
+message ScanPart {
+  bytes group_id = 1;
+  // The part of the interval in this group. Unset as in ScanStart.
+  optional bytes lower = 2;
+  optional bytes upper = 3;
+  // The ID of the node that holds the view. Only it can read the part.
+  string node = 4;
+  // The continuation of the first Scan request of this part.
+  bytes token = 5;
 }
 
 message CloseScanRequest {

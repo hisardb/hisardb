@@ -11,6 +11,7 @@ import io.github.hisardb.placement.KeyspaceMap;
 import io.github.hisardb.v1.CloseScanRequest;
 import io.github.hisardb.v1.DeleteRequest;
 import io.github.hisardb.v1.GetRequest;
+import io.github.hisardb.v1.OpenScanRequest;
 import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutRequest;
 import io.github.hisardb.v1.Route;
@@ -146,6 +147,10 @@ class PointRoutingIT {
                     seen.addAll(scan(clients, range, 1));
                 }
                 assertEquals(keys, seen);
+                // Snapshots over several groups are off by default.
+                var off = assertThrows(StatusRuntimeException.class, () -> clients.at(0).openScan(OpenScanRequest
+                        .newBuilder().setStart(ScanStart.newBuilder().setLimit(1)).build()));
+                assertEquals(Status.Code.UNIMPLEMENTED, off.getStatus().getCode());
                 clients.anywhere(stub -> stub.delete(DeleteRequest.newBuilder().setKey(keys.get(3))
                         .setClusterIncarnation(cluster.incarnation).setRoute(clients.route(keys.get(3)))
                         .setMutationId(PointFaultCluster.uuidV7(PointFaultCluster.NOW, 100)).build()));

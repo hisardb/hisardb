@@ -21,6 +21,7 @@ import java.io.InputStream;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -36,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 import org.apache.ratis.thirdparty.io.grpc.ServerServiceDefinition;
 import org.apache.ratis.thirdparty.io.grpc.stub.ServerCallStreamObserver;
 import org.apache.ratis.thirdparty.io.grpc.stub.ServerCalls;
@@ -130,23 +132,39 @@ final class SnapshotPeers implements AutoCloseable {
         after(Duration.ZERO, event);
     }
 
+    /** What an interval that holds a key reads of each group, in key order. */
+    static Map<UUID, ScanQuery> parts(KeyspaceMap map, ScanQuery query) {
+        var parts = new LinkedHashMap<UUID, ScanQuery>();
+        for (var range : map.ranges()) {
+            var lower = query.lower() == null || ScanQuery.ORDER.compare(range.lower(), query.lower()) > 0
+                    ? range.lower().isEmpty() ? null : range.lower() : query.lower();
+            var upper = query.upper() == null || range.upper() != null
+                    && ScanQuery.ORDER.compare(range.upper(), query.upper()) < 0 ? range.upper() : query.upper();
+            if (lower == null || upper == null || ScanQuery.ORDER.compare(lower, upper) < 0) {
+                parts.put(range.groupId(), new ScanQuery(lower, upper, query.limit()));
+            }
+        }
+        return parts;
+    }
+
     private final Set<CompletableFuture<?>> open = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     /**
-     * One pinned view for each of the groups, all of the same moment. They are on the nodes that the parts name, for as
-     * long as every view lasts. Fails with {@link SnapshotRouter.SnapshotUnavailable}.
+     * One pinned view for each group that the interval touches, all of the same moment. They are on the nodes that the
+     * parts name, for as long as every view lasts. Fails with {@link SnapshotRouter.SnapshotUnavailable}.
      */
-    CompletableFuture<List<SnapshotRouter.Part>> acquire(Set<UUID> groups, Duration longest) {
+    CompletableFuture<List<SnapshotRouter.Part>> acquire(ScanQuery query, Duration longest) {
         var result = new CompletableFuture<List<SnapshotRouter.Part>>();
         open.add(result);
         result.whenComplete((parts, failure) -> open.remove(result));
         run(() -> {
-            var search = router.acquire(groups, longest);
+            var search = router.acquire(parts(map, query).keySet(), query, longest);
             search.whenComplete((parts, failure) -> {
                 if (failure != null) {
                     result.completeExceptionally(failure);
-                } else {
-                    result.complete(parts);
+                } else if (!result.complete(parts)) {
+                    // Canceled in this moment.
+                    giveBack(parts);
                 }
             });
             result.whenComplete((parts, failure) -> search.cancel(false));
@@ -155,6 +173,11 @@ final class SnapshotPeers implements AutoCloseable {
             result.completeExceptionally(new SnapshotRouter.SnapshotUnavailable("The node is closing"));
         }
         return result;
+    }
+
+    /** Ends the views of a snapshot that nobody will read. What this does not reach ends with its lease. */
+    void giveBack(List<SnapshotRouter.Part> parts) {
+        run(() -> links.giveBack(parts));
     }
 
     /** Runs {@code question} on the coordinator's thread, for tests. */
@@ -296,6 +319,21 @@ final class SnapshotPeers implements AutoCloseable {
                 stream.call.cancel("The group did not answer", null);
                 leaders.wrong(group, stream.target);
                 silent(stream.target);
+            }
+        }
+
+        @Override
+        public void giveBack(List<SnapshotRouter.Part> parts) {
+            for (var part : parts) {
+                // After a change of the leader the views are gone.
+                if (part.node().equals(leaders.of(part.group()))) {
+                    try {
+                        send(part.group(), SnapshotRoundRequest.newBuilder().setEndViews(SnapshotRoundRequest.EndViews
+                                .newBuilder().addIds(ScanToken.decode(part.token()).scanId())));
+                    } catch (ScanToken.Invalid impossible) {
+                        throw new IllegalStateException("A leader sent a token that is none", impossible);
+                    }
+                }
             }
         }
 
@@ -558,12 +596,16 @@ final class SnapshotPeers implements AutoCloseable {
     /** Takes a scan that another node, or this one, hands to the coordinator here. */
     private void coordinate(byte[] encoded, ServerCallStreamObserver<byte[]> out) {
         SnapshotAcquireRequest request;
-        Set<UUID> groups = new HashSet<>();
+        Map<UUID, ScanQuery> parts;
         try {
             request = SnapshotAcquireRequest.parseFrom(encoded);
-            request.getGroupsList().forEach(group -> groups.add(map.range(SnapshotRouter.uuid(group)).groupId()));
-            if (groups.isEmpty() || request.getNumber() < 0 || request.getNumber() > RoundMessages.LARGEST_NUMBER) {
-                throw new IllegalArgumentException("No groups, or a number that no coordinator gives");
+            parts = parts(map, new ScanQuery(request.hasLower() ? request.getLower() : null,
+                    request.hasUpper() ? request.getUpper() : null, request.getLimit()));
+            // Both nodes have the same map, or the digest differs.
+            if (parts.isEmpty() || !request.getGroupsList().stream().map(SnapshotRouter::uuid)
+                    .collect(Collectors.toSet()).equals(parts.keySet())
+                    || request.getNumber() < 0 || request.getNumber() > RoundMessages.LARGEST_NUMBER) {
+                throw new IllegalArgumentException("No group, another map, or a number that no coordinator gives");
             }
         } catch (InvalidProtocolBufferException | RuntimeException malformed) {
             out.onError(org.apache.ratis.thirdparty.io.grpc.Status.INVALID_ARGUMENT.withDescription(
@@ -581,29 +623,39 @@ final class SnapshotPeers implements AutoCloseable {
         }
         var waiting = new java.util.concurrent.atomic.AtomicReference<SnapshotCoordinator.Scan>();
         var ended = new AtomicBoolean();
+        var answered = new AtomicBoolean();
         Runnable end = () -> run(() -> {
             ended.set(true);
             if (waiting.get() != null) {
                 coordinator.cancel(waiting.get());
             }
         });
+        // Also when the result was sent and did not arrive.
         out.setOnCancelHandler(end);
-        // The gate of a voter that restarts closes the call without canceling it.
-        out.setOnCloseHandler(end);
+        // The gate of a voter that restarts closes the call without canceling it. This also follows a result that
+        // arrived.
+        out.setOnCloseHandler(() -> {
+            if (!answered.get()) {
+                end.run();
+            }
+        });
         run(() -> {
             if (ended.get()) {
                 return;
             }
-            waiting.set(coordinator.arrives(groups, request.getNumber(), request.getNumberedBy(),
+            waiting.set(coordinator.arrives(parts, request.getNumber(), request.getNumberedBy(),
                     Duration.ofNanos(Math.clamp(request.getWaitNanos(), 1, SnapshotRouter.LONGEST.toNanos())),
                     request.getSentOn(), answer -> {
                         if (ended.get() || out.isCancelled()) {
                             return;
                         }
+                        boolean last = !answer.hasReceived() && !answer.hasAlive();
+                        if (last) {
+                            answered.set(true);
+                        }
                         send(out, answer);
-                        switch (answer.getAnswerCase()) {
-                            case RECEIVED, ALIVE -> {}
-                            default -> out.onCompleted();
+                        if (last) {
+                            out.onCompleted();
                         }
                     }));
         });

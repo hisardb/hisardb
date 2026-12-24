@@ -455,6 +455,68 @@ class ScanRegistryTest {
         }
     }
 
+    /** ADR 0013 decision 6: the scans of a round read one snapshot, and the end of one does not disturb the others. */
+    @Test
+    void theScansOfARoundShareASnapshotAndEndByThemselves() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var registry = new ScanRegistry(now::get, 2, ScanRegistry.LEASE, ScanRegistry.TERMINAL_HOLD,
+                    new AnswerHold(now::get, new HeldBytes(1_000), ignored -> {}));
+            put(store, 2, "a", "1");
+            confirmedRound(registry, store, id(1));
+            assertThrows(IllegalArgumentException.class, () -> registry.split(id(1), List.of(
+                    new ScanRegistry.Part(id(2), ALL), new ScanRegistry.Part(id(2), ALL))), "one ID for one view");
+            assertThrows(IllegalArgumentException.class, () -> registry.split(id(1), List.of(
+                    new ScanRegistry.Part(id(1), ALL))), "an ID that is in use");
+            var narrow = new ScanQuery(ByteString.copyFromUtf8("b"), null, 3);
+            var views = registry.split(id(1), List.of(new ScanRegistry.Part(id(2), ALL),
+                    new ScanRegistry.Part(id(3), narrow)));
+            assertEquals(List.of(ALL, narrow), views.stream().map(ScanRegistry.Captured::query).toList());
+            assertNothingPinnedFor(registry, id(1));
+            assertEquals(1, store.liveSnapshots(), "one snapshot for both");
+            registry.release(id(2));
+            registry.release(id(2));
+            assertEquals(1, store.liveSnapshots());
+            try (var borrow = registry.borrow(id(3))) {
+                var iterator = borrow.values();
+                iterator.seekToFirst();
+                assertTrue(iterator.isValid(), "the other scan still reads");
+            }
+            assertThrows(RatisPointNode.ScanRestartRequired.class,
+                    () -> registry.split(id(1), List.of(new ScanRegistry.Part(id(4), ALL))), "a round splits once");
+
+            // The budget counts snapshots. A finished scan does not make room while another one reads the snapshot.
+            confirmedRound(registry, store, id(5));
+            registry.split(id(5), List.of(new ScanRegistry.Part(id(6), ALL), new ScanRegistry.Part(id(7), ALL)));
+            assertEquals(3, registry.size());
+            registry.finish(id(6));
+            assertFalse(registry.hasRoom());
+            assertThrows(ScanRegistry.CapacityExhausted.class,
+                    () -> registry.reserve(ALL, TERM, store.generation()));
+            registry.finish(id(7));
+            assertTrue(registry.hasRoom());
+            var next = registry.reserve(ALL, TERM, store.generation());
+            assertEquals(1, store.liveSnapshots(), "both finished views gave way");
+            assertTrue(registry.captured(id(3)).isPresent());
+            registry.release(next);
+
+            now.addAndGet(ScanRegistry.LEASE.toNanos());
+            registry.expire();
+            assertEquals(0, registry.size(), "the views end with the lease of their round");
+            assertEquals(0, store.liveSnapshots());
+        }
+    }
+
+    private void confirmedRound(ScanRegistry registry, RocksPointStore store, ByteString attempt) throws Exception {
+        registry.reserveRound(attempt, ROUND, TERM, store.generation());
+        assertTrue(registry.capture(attempt, TERM, 8, true, store.generation(), store.pins()));
+        var release = registry.releaseRound(attempt).orElseThrow();
+        assertThrows(RatisPointNode.ScanRestartRequired.class,
+                () -> registry.split(attempt, List.of(new ScanRegistry.Part(id(99), ALL))), "not before the proof");
+        release.confirmed().complete(release.view());
+        // The pause after the hold.
+        now.addAndGet(1_000_000_000L);
+    }
+
     @Test
     void aRoundWithoutASnapshotOrOnAFormerLeaderHoldsNothing() throws Exception {
         try (var store = bootstrapped("points")) {

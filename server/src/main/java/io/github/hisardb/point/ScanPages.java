@@ -92,7 +92,7 @@ final class ScanPages {
         }
     }
 
-    /** A verified token of a live view: the scan continues after {@code lastKey}, a row or a deleted key. */
+    /** A verified token of a live view: the scan continues after {@code lastKey}, or begins if that is null. */
     record Continuation(ScanRegistry.Captured view, ByteString lastKey) {}
 
     /** A storage or invariant failure while reading a page. It was reported to the failure callback first. */
@@ -151,6 +151,11 @@ final class ScanPages {
         return page;
     }
 
+    /** The token that reads a view from its first row. */
+    ByteString begin(ScanRegistry.Captured view) {
+        return token(view, ByteString.EMPTY);
+    }
+
     /**
      * The page after {@code continuation.lastKey()}. A terminal continuation keeps the view for
      * {@link ScanRegistry#TERMINAL_HOLD} within its lease, unless it is closed or a new scan needs its pin, so a lost
@@ -185,6 +190,9 @@ final class ScanPages {
                 "The scan is not live on this process"));
         if (!decoded.verify(secret, incarnation, view.generation())) {
             throw new IllegalArgumentException("The scan token was not issued for this scan");
+        }
+        if (decoded.lastKey().isEmpty()) {
+            return new Continuation(view, null);
         }
         if (!view.query().contains(decoded.lastKey())) {
             throw new IllegalArgumentException("The scan token's last key lies outside the scan");

@@ -8,12 +8,16 @@ import io.github.hisardb.v1.DeleteRequest;
 import io.github.hisardb.v1.DeleteResponse;
 import io.github.hisardb.v1.GetRequest;
 import io.github.hisardb.v1.GetResponse;
+import io.github.hisardb.v1.OpenScanRequest;
+import io.github.hisardb.v1.OpenScanResponse;
 import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutRequest;
 import io.github.hisardb.v1.PutResponse;
 import io.github.hisardb.v1.Route;
+import io.github.hisardb.v1.ScanPart;
 import io.github.hisardb.v1.ScanRequest;
 import io.github.hisardb.v1.ScanResponse;
+import io.grpc.Context;
 import io.grpc.Metadata;
 import io.grpc.Server;
 import io.grpc.ServerInterceptor;
@@ -22,11 +26,14 @@ import io.grpc.stub.StreamObserver;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * The client endpoint of a node with several groups (ADR 0012, M2-01e). It gives a request to the local voter of the
@@ -48,17 +55,26 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
     static final String GROUP_NOT_ON_NODE = "GROUP_NOT_ON_NODE";
     /** The interval of a scan reaches over the range of one group. */
     static final String SCAN_CROSSES_GROUPS = "SCAN_CROSSES_GROUPS";
+    /** The groups of a scan had no common snapshot in time. Nothing is pinned for it. */
+    static final String SCAN_SNAPSHOT_UNAVAILABLE = "SCAN_SNAPSHOT_UNAVAILABLE";
+    /** The group that failed last, as a UUID, with {@link #SCAN_SNAPSHOT_UNAVAILABLE}. */
+    static final Metadata.Key<String> FAILED_GROUP = Metadata.Key.of("hisardb-failed-group",
+            Metadata.ASCII_STRING_MARSHALLER);
 
     /** The scan pages that all groups of a node serve at once, when each group may serve more than two. */
     private static final int SCAN_PAGES = 64;
+    /** What is left of a client's deadline for the answer to {@link #openScan}. */
+    private static final Duration ANSWER = Duration.ofMillis(50);
 
     private final KeyspaceMap map;
     private final Map<UUID, PointRpcService> groups = new HashMap<>();
     private final boolean scans;
+    private final Supplier<SnapshotPeers> snapshots;
 
     HostRpcService(RatisPointHost host, KeyspaceMap map, Clock clock, int scanPageLimit, boolean scans) {
         this.map = map;
         this.scans = scans;
+        this.snapshots = host::snapshots;
         // Each group has its own page slots and threads, so that a group that stalls does not hold those of the others.
         int pages = Math.min(scanPageLimit, Math.max(2, SCAN_PAGES / host.limits().voters()));
         for (var range : map.ranges()) {
@@ -141,7 +157,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
         return false;
     }
 
-    /** A scan stays in the range of one group until M2-02. */
+    /** A scan with a start stays in the range of one group. {@link #openScan} reaches over several. */
     @Override
     public void scan(ScanRequest request, StreamObserver<ScanResponse> response) {
         if (!scans) {
@@ -163,7 +179,8 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
                     if (!refused(route, null, response)) {
                         response.onError(Status.FAILED_PRECONDITION.withDescription("The scan reaches over the range of"
                                 + " group " + range.groupId() + " in map epoch " + map.epoch()
-                                + "; scan each range by itself").asRuntimeException(trailers(SCAN_CROSSES_GROUPS)));
+                                + "; OpenScan takes one snapshot of several groups")
+                        .asRuntimeException(trailers(SCAN_CROSSES_GROUPS)));
                     }
                     return;
                 }
@@ -191,6 +208,84 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
             default -> response.onError(Status.INVALID_ARGUMENT.withDescription(
                     "A scan request sets either start or continuation").asRuntimeException());
         }
+    }
+
+    /**
+     * Takes one snapshot of every group that the interval touches and answers with the parts to read (ADR 0013
+     * decision 6). A client that leaves before the answer ends the search and gives back what was pinned for it.
+     */
+    @Override
+    public void openScan(OpenScanRequest request, StreamObserver<OpenScanResponse> response) {
+        var peers = snapshots.get();
+        if (!scans || peers == null) {
+            super.openScan(request, response);
+            return;
+        }
+        ScanQuery query;
+        try {
+            query = ScanQuery.of(request.getStart());
+        } catch (IllegalArgumentException invalid) {
+            response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
+            return;
+        }
+        if (refused(request.hasRoute() ? request.getRoute() : null, null, response)) {
+            return;
+        }
+        var result = OpenScanResponse.newBuilder().setMapEpoch(map.epoch()).setMapDigest(map.digest());
+        if (query.empty()) {
+            response.onNext(result.build());
+            response.onCompleted();
+            return;
+        }
+        var context = Context.current();
+        var longest = SnapshotRouter.LONGEST;
+        if (context.getDeadline() != null) {
+            // The answer still needs its way to the client.
+            var left = Duration.ofNanos(context.getDeadline().timeRemaining(TimeUnit.NANOSECONDS)).minus(ANSWER);
+            longest = left.compareTo(longest) < 0 ? left : longest;
+        }
+        if (longest.isNegative() || longest.isZero()) {
+            response.onError(unavailable(new SnapshotRouter.SnapshotUnavailable("The deadline leaves no time")));
+            return;
+        }
+        var intervals = SnapshotPeers.parts(map, query);
+        var search = peers.acquire(query, longest);
+        context.addListener(canceled -> search.cancel(false), Runnable::run);
+        search.whenComplete((parts, failure) -> context.run(() -> {
+            if (context.isCancelled()) {
+                if (failure == null) {
+                    // The client does not know them.
+                    peers.giveBack(parts);
+                }
+                return;
+            }
+            if (failure != null) {
+                response.onError(unavailable(failure));
+                return;
+            }
+            for (var part : parts) {
+                var interval = intervals.get(part.group());
+                var answer = ScanPart.newBuilder().setGroupId(bytes(part.group())).setNode(part.node())
+                        .setToken(part.token());
+                if (interval.lower() != null) {
+                    answer.setLower(interval.lower());
+                }
+                if (interval.upper() != null) {
+                    answer.setUpper(interval.upper());
+                }
+                result.addParts(answer);
+            }
+            response.onNext(result.build());
+            response.onCompleted();
+        }));
+    }
+
+    private RuntimeException unavailable(Throwable failure) {
+        var trailers = trailers(SCAN_SNAPSHOT_UNAVAILABLE);
+        if (failure instanceof SnapshotRouter.SnapshotUnavailable known && known.group() != null) {
+            trailers.put(FAILED_GROUP, known.group().toString());
+        }
+        return Status.UNAVAILABLE.withDescription(failure.getMessage()).asRuntimeException(trailers);
     }
 
     @Override

@@ -5,6 +5,7 @@ import io.github.hisardb.v1.SnapshotAcquireAnswer;
 import io.github.hisardb.v1.SnapshotAcquireRequest;
 import io.github.hisardb.v1.SnapshotRoundAnswer;
 import io.github.hisardb.v1.SnapshotRoundRequest;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -26,6 +27,9 @@ import java.util.function.Consumer;
  * from a seed. It checks every snapshot that is taken: there must be a moment at which all of its groups held.
  */
 final class SnapshotSimulation {
+    private static final ScanQuery WHOLE = new ScanQuery(null, null, 10);
+    private int queries;
+
     private record Event(double at, long order, Runnable run) {}
 
     final Random random;
@@ -54,6 +58,8 @@ final class SnapshotSimulation {
 
     /** One scan and what became of it. */
     static final class Asked {
+        /** Another one for each scan, to tell their views apart. */
+        int limit;
         final double at;
         final int node;
         final Set<UUID> groups;
@@ -109,7 +115,10 @@ final class SnapshotSimulation {
     Asked scan(double delay, int node, Set<UUID> wanted) {
         var scan = new Asked(now + delay, node, wanted);
         asked.add(scan);
-        at(delay, () -> nodes[node].router.acquire(wanted, SnapshotRouter.LONGEST).whenComplete((parts, failure) -> {
+        scan.limit = 1 + queries++ % ScanQuery.MAX_ROWS;
+        var longest = SnapshotRouter.LONGEST;
+        var query = new ScanQuery(null, null, scan.limit);
+        at(delay, () -> nodes[node].router.acquire(wanted, query, longest).whenComplete((parts, failure) -> {
             scan.taken = failure == null ? now : -1;
             scan.failure = failure;
             if (failure == null) {
@@ -121,6 +130,10 @@ final class SnapshotSimulation {
             }
         }));
         return scan;
+    }
+
+    Map<UUID, ScanQuery> whole(int from, int count) {
+        return range(from, count).stream().collect(java.util.stream.Collectors.toMap(group -> group, group -> WHOLE));
     }
 
     Set<UUID> range(int from, int count) {
@@ -135,9 +148,16 @@ final class SnapshotSimulation {
         for (var part : parts) {
             found.add(part.group());
             var group = groups[map.indexOf(part.group())];
-            var pin = group.pins.get(part.attempt());
+            var view = group.views.get(part.token());
+            var pin = view == null || view.ended ? null : view.pin;
+            if (pin != null && view.limit != scan.limit) {
+                throw new AssertionError("A scan got the view of another query: " + part);
+            }
+            if (pin != null && view.got) {
+                throw new AssertionError("Two scans have the same view: " + part);
+            }
             if (pin != null) {
-                pin.settled = true;
+                view.got = true;
             }
             if (pin == null || !part.node().equals(name(group.leader)) && group.changes == 0) {
                 throw new AssertionError("A part names a view that does not exist: " + part);
@@ -157,16 +177,17 @@ final class SnapshotSimulation {
         if (lastPin > firstEnd) {
             throw new AssertionError("No moment at which all groups held: last pin " + lastPin + ", first end " + firstEnd
                     + ": " + parts.stream().map(part -> {
-                        var pin = groups[map.indexOf(part.group())].pins.get(part.attempt());
+                        var pin = groups[map.indexOf(part.group())].views.get(part.token()).pin;
                         return part.group() + " on " + part.node() + " " + pin.at + "-" + pin.ended;
                     }).toList());
         }
     }
 
-    /** Views that no scan got and nobody gave back. They would stay until their lease ends. */
+    /** Snapshots that only views without a scan keep and that nobody gave back. They stay until the lease ends. */
     long orphans() {
-        return java.util.Arrays.stream(groups).flatMap(group -> group.pins.values().stream())
-                .filter(pin -> pin.confirmed && !pin.settled).count();
+        return java.util.Arrays.stream(groups).mapToLong(group -> group.pins.values().stream()
+                .filter(pin -> pin.confirmed && !pin.settled).count() + group.views.values().stream()
+                        .filter(view -> !view.got && !view.ended).map(view -> view.pin).distinct().count()).sum();
     }
 
     static String name(int node) {
@@ -178,11 +199,24 @@ final class SnapshotSimulation {
         double ended = Double.MAX_VALUE;
         /** The release came in time and its marker committed in the term of the pin. */
         boolean confirmed;
-        /** Given back, or part of a snapshot that its scan got. */
+        /** Given back, or replaced by the views of its scans. */
         boolean settled;
 
         Pin(double at) {
             this.at = at;
+        }
+    }
+
+    /** The view of one scan. Its ID is its token here. */
+    private static final class View {
+        final Pin pin;
+        final int limit;
+        boolean got;
+        boolean ended;
+
+        View(Pin pin, int limit) {
+            this.pin = pin;
+            this.limit = limit;
         }
     }
 
@@ -195,6 +229,7 @@ final class SnapshotSimulation {
         /** Nothing commits until then. */
         double frozenUntil;
         final Map<ByteString, Pin> pins = new HashMap<>();
+        final Map<ByteString, View> views = new HashMap<>();
         /** Attempts between their request and their pin, with the time of the request. */
         private final Map<ByteString, Double> reserved = new HashMap<>();
         private final Set<ByteString> over = new HashSet<>();
@@ -340,6 +375,28 @@ final class SnapshotSimulation {
             var result = new CompletableFuture<Void>();
             at(commit(), () -> result.complete(null));
             return result;
+        }
+
+        @Override
+        public List<ByteString> openViews(ByteString attempt, List<ScanRegistry.Part> parts) throws IOException {
+            var pin = pins.get(attempt);
+            if (pin == null || !pin.confirmed || over.contains(attempt)) {
+                throw new RatisPointNode.ScanRestartRequired("The view of the round has ended");
+            }
+            pin.settled = true;
+            over.add(attempt);
+            parts.forEach(part -> views.put(part.id(), new View(pin, part.query().limit())));
+            return parts.stream().map(ScanRegistry.Part::id).toList();
+        }
+
+        @Override
+        public void endViews(List<ByteString> ids) {
+            ids.stream().map(views::get).filter(view -> view != null).forEach(view -> {
+                if (view.got) {
+                    wrong.add("A view ended that its scan had just got");
+                }
+                view.ended = true;
+            });
         }
 
         @Override
@@ -520,6 +577,12 @@ final class SnapshotSimulation {
         public void silent(String node) {}
 
         @Override
+        public void giveBack(List<SnapshotRouter.Part> parts) {
+            parts.forEach(part -> send(part.group(), SnapshotRoundRequest.newBuilder().setEndViews(
+                    SnapshotRoundRequest.EndViews.newBuilder().addIds(part.token()))));
+        }
+
+        @Override
         public Runnable ask(String target, SnapshotAcquireRequest.Builder request,
                 Consumer<SnapshotAcquireAnswer> toAnswers, Consumer<Boolean> toLost) {
             int start = starts;
@@ -546,8 +609,9 @@ final class SnapshotSimulation {
                 if (other.dead) {
                     at(way(other.number), () -> lost.accept(false));
                 } else if (!canceled[0]) {
-                    var wanted = new HashSet<UUID>();
-                    request.getGroupsList().forEach(id -> wanted.add(SnapshotRouter.uuid(id)));
+                    var wanted = new HashMap<UUID, ScanQuery>();
+                    request.getGroupsList().forEach(id -> wanted.put(SnapshotRouter.uuid(id),
+                            new ScanQuery(null, null, request.getLimit())));
                     asked[0] = other.coordinator;
                     scan[0] = asked[0].arrives(wanted, request.getNumber(), request.getNumberedBy(),
                             Duration.ofNanos(request.getWaitNanos()), request.getSentOn(), answer -> {

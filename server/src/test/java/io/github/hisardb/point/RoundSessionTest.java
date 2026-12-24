@@ -63,6 +63,19 @@ class RoundSessionTest {
         }
 
         @Override
+        public List<ByteString> openViews(ByteString attempt, List<ScanRegistry.Part> parts) throws IOException {
+            if (!room) {
+                throw new RatisPointNode.ScanRestartRequired("The view has ended");
+            }
+            return parts.stream().map(part -> part.id().concat(ByteString.copyFromUtf8(" token"))).toList();
+        }
+
+        @Override
+        public void endViews(List<ByteString> ids) {
+            steps.add("end " + ids.size());
+        }
+
+        @Override
         public boolean hasRoom() {
             return room;
         }
@@ -134,8 +147,23 @@ class RoundSessionTest {
         releases.get(ATTEMPT).complete(new RatisPointNode.RoundEnd(null, 5));
         assertTrue(answers.getLast().getEnded().getConfirmed());
         assertEquals(5, answers.getLast().getEnded().getPauseNanos());
+        assertEquals(List.of(ByteString.copyFromUtf8("one token"), ByteString.copyFromUtf8("two token")),
+                answers.getLast().getEnded().getTokensList());
         session.end();
         assertEquals(List.of("pin", "release", "give back"), steps);
+    }
+
+    @Test
+    void aReleaseWhoseViewsCannotBeMadeIsNotConfirmed() {
+        pin();
+        pins.get(ATTEMPT).complete(new RatisPointNode.RoundPin(true, new AnswerHold.Standing(0, null, 3)));
+        release();
+        room = false;
+        releases.get(ATTEMPT).complete(new RatisPointNode.RoundEnd(null, 5));
+        assertTrue(!answers.getLast().getEnded().getConfirmed());
+        assertEquals("cancel", steps.getLast());
+        take(SnapshotRoundRequest.newBuilder().setEndViews(SnapshotRoundRequest.EndViews.newBuilder().addIds(ATTEMPT)));
+        assertEquals("end 1", steps.getLast());
     }
 
     @Test
@@ -190,7 +218,9 @@ class RoundSessionTest {
     }
 
     private void release() {
-        take(SnapshotRoundRequest.newBuilder().setRelease(SnapshotRoundRequest.Release.newBuilder().setAttempt(ATTEMPT)));
+        take(SnapshotRoundRequest.newBuilder().setRelease(SnapshotRoundRequest.Release.newBuilder().setAttempt(ATTEMPT)
+                .addViews(SnapshotRoundRequest.View.newBuilder().setId(ByteString.copyFromUtf8("one")).setLimit(1))
+                .addViews(SnapshotRoundRequest.View.newBuilder().setId(ByteString.copyFromUtf8("two")).setLimit(1))));
     }
 
     private void take(SnapshotRoundRequest.Builder request) {

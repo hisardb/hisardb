@@ -1,7 +1,9 @@
 package io.github.hisardb.point;
 
+import com.google.protobuf.ByteString;
 import io.github.hisardb.v1.SnapshotRoundAnswer;
 import io.github.hisardb.v1.SnapshotRoundOrder;
+import io.github.hisardb.v1.SnapshotRoundRequest;
 
 /** Between the messages of a round and the values that the leader and the coordinator use. */
 final class RoundMessages {
@@ -24,6 +26,22 @@ final class RoundMessages {
             throw new IllegalArgumentException("The number of a round is too large");
         }
         return new RoundOrder(order.getNumber(), order.getNumberedBy(), order.getCoordinator(), order.getStart());
+    }
+
+    static SnapshotRoundRequest.View encode(ByteString id, ScanQuery query) {
+        var view = SnapshotRoundRequest.View.newBuilder().setId(id).setLimit(query.limit());
+        if (query.lower() != null) {
+            view.setLower(query.lower());
+        }
+        if (query.upper() != null) {
+            view.setUpper(query.upper());
+        }
+        return view.build();
+    }
+
+    static ScanRegistry.Part decode(SnapshotRoundRequest.View view) {
+        return new ScanRegistry.Part(view.getId(), new ScanQuery(view.hasLower() ? view.getLower() : null,
+                view.hasUpper() ? view.getUpper() : null, view.getLimit()));
     }
 
     static SnapshotRoundAnswer.Wait encode(AnswerHold.Standing standing) {

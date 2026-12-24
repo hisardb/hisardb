@@ -78,6 +78,8 @@ final class SnapshotCoordinator {
 
     /** One scan that waits for a snapshot. */
     static final class Scan {
+        /** What the scan reads of each group, in the order of the map. */
+        private final Map<UUID, ScanQuery> parts;
         private final Set<UUID> groups;
         private final long until;
         private final Consumer<SnapshotAcquireAnswer> asker;
@@ -89,9 +91,12 @@ final class SnapshotCoordinator {
         /** The coordinator that works on the same groups and comes first. */
         private String elsewhere;
         private UUID failedLast;
+        /** The view of each group in the result that was sent, or null. */
+        private Map<UUID, ByteString> given;
 
-        private Scan(Set<UUID> groups, long until, Consumer<SnapshotAcquireAnswer> asker) {
-            this.groups = groups;
+        private Scan(Map<UUID, ScanQuery> parts, long until, Consumer<SnapshotAcquireAnswer> asker) {
+            this.parts = parts;
+            this.groups = parts.keySet();
             this.until = until;
             this.asker = asker;
         }
@@ -139,6 +144,9 @@ final class SnapshotCoordinator {
         boolean released;
         /** Null until the group answered this. */
         Boolean confirmed;
+        /** The view of each scan that the release makes, and its first token once the group confirmed. */
+        final Map<Scan, ByteString> views = new LinkedHashMap<>();
+        final Map<Scan, ByteString> tokens = new HashMap<>();
 
         Lane(UUID group, ByteString attempt) {
             this.group = group;
@@ -190,7 +198,7 @@ final class SnapshotCoordinator {
     /**
      * @param map the groups in the order of the map
      * @param start tells two starts of this node apart
-     * @param attemptIds never the same ID twice
+     * @param attemptIds for attempts and views, never the same ID twice
      */
     SnapshotCoordinator(String node, long start, List<UUID> map, Groups groups, Loop loop,
             Supplier<ByteString> attemptIds) {
@@ -216,12 +224,12 @@ final class SnapshotCoordinator {
      * Takes a scan. {@code asker} hears at once that it was received, then regularly that it goes on, and at last one
      * result. {@code number} is what an earlier coordinator gave it, or 0.
      */
-    Scan arrives(Set<UUID> wanted, long number, String numberedBy, Duration wait, boolean wasSentOn,
+    Scan arrives(Map<UUID, ScanQuery> wanted, long number, String numberedBy, Duration wait, boolean wasSentOn,
             Consumer<SnapshotAcquireAnswer> asker) {
-        if (wanted.isEmpty() || !health.keySet().containsAll(wanted)) {
+        if (wanted.isEmpty() || !health.keySet().containsAll(wanted.keySet())) {
             throw new IllegalArgumentException("A scan reads groups of the map");
         }
-        var scan = new Scan(inOrder(wanted), loop.nanoTime() + wait.toNanos(), asker);
+        var scan = new Scan(inMapOrder(wanted), loop.nanoTime() + wait.toNanos(), asker);
         if (scans >= MAX_SCANS) {
             scan.over = true;
             tell(scan, SnapshotAcquireAnswer.newBuilder().setGaveUp(SnapshotAcquireAnswer.GaveUp.newBuilder()
@@ -247,12 +255,25 @@ final class SnapshotCoordinator {
         return scan;
     }
 
+    private Map<UUID, ScanQuery> inMapOrder(Map<UUID, ScanQuery> wanted) {
+        var parts = new LinkedHashMap<UUID, ScanQuery>();
+        inOrder(wanted.keySet()).forEach(group -> parts.put(group, wanted.get(group)));
+        return parts;
+    }
+
     private Set<UUID> inOrder(Set<UUID> wanted) {
         return map.stream().filter(wanted::contains).collect(Collectors.toCollection(LinkedHashSet::new));
     }
 
-    /** The node that asked does not want the snapshot any more. */
+    /**
+     * The node that asked does not want the snapshot any more. If the result was on its way, that node did not get it,
+     * and nobody else knows its views.
+     */
     void cancel(Scan scan) {
+        if (scan.given != null) {
+            scan.given.forEach((group, view) -> groups.send(group, end(List.of(view))));
+            scan.given = null;
+        }
         if (!scan.over) {
             over(scan);
             waiting.remove(scan);
@@ -575,8 +596,13 @@ final class SnapshotCoordinator {
                 lane.letGo = true;
                 lane.released = readers.stream().anyMatch(round.pinned::get);
                 if (lane.released) {
-                    groups.send(lane.group, SnapshotRoundRequest.newBuilder().setRelease(SnapshotRoundRequest.Release
-                            .newBuilder().setAttempt(lane.attempt)));
+                    var release = SnapshotRoundRequest.Release.newBuilder().setAttempt(lane.attempt);
+                    readers.stream().filter(round.pinned::get).forEach(scan -> {
+                        var view = attemptIds.get();
+                        lane.views.put(scan, view);
+                        release.addViews(RoundMessages.encode(view, scan.parts.get(lane.group)));
+                    });
+                    groups.send(lane.group, SnapshotRoundRequest.newBuilder().setRelease(release));
                 } else {
                     groups.send(lane.group, cancel(lane.attempt));
                 }
@@ -585,6 +611,7 @@ final class SnapshotCoordinator {
                         // A view that it confirms later is for nobody.
                         if (lane.released) {
                             groups.send(lane.group, cancel(lane.attempt));
+                            groups.send(lane.group, end(lane.views.values()));
                         }
                         isSlow(lane.group);
                         confirmed(round, lane, false);
@@ -604,6 +631,11 @@ final class SnapshotCoordinator {
         return SnapshotRoundRequest.newBuilder().setCancel(SnapshotRoundRequest.Cancel.newBuilder().setAttempt(attempt));
     }
 
+    private static SnapshotRoundRequest.Builder end(java.util.Collection<ByteString> views) {
+        return SnapshotRoundRequest.newBuilder()
+                .setEndViews(SnapshotRoundRequest.EndViews.newBuilder().addAllIds(views));
+    }
+
     private void confirmed(Round round, Lane lane, boolean confirmed) {
         if (lane.confirmed != null) {
             return;
@@ -617,14 +649,18 @@ final class SnapshotCoordinator {
             if (!scan.over && Boolean.TRUE.equals(round.pinned.get(scan)) && scan.groups.stream()
                     .allMatch(group -> Boolean.TRUE.equals(round.lanes.get(group).confirmed))) {
                 taken++;
+                scan.given = new LinkedHashMap<>();
+                scan.groups.forEach(group -> scan.given.put(group, round.lanes.get(group).views.get(scan)));
                 finish(scan, SnapshotAcquireAnswer.newBuilder().setTaken(parts(round, scan)));
                 round.served.add(scan);
             }
         }
         if (round.lanes.values().stream().allMatch(any -> any.confirmed != null)) {
             for (var any : round.lanes.values()) {
-                if (any.confirmed && round.served.stream().noneMatch(scan -> scan.groups.contains(any.group))) {
-                    groups.send(any.group, cancel(any.attempt));
+                var unused = any.views.keySet().stream().filter(scan -> !round.served.contains(scan))
+                        .map(any.views::get).toList();
+                if (any.confirmed && !unused.isEmpty()) {
+                    groups.send(any.group, end(unused));
                 }
             }
             close(round);
@@ -636,7 +672,7 @@ final class SnapshotCoordinator {
         for (var group : map) {
             if (scan.groups.contains(group)) {
                 result.addParts(SnapshotAcquireAnswer.Part.newBuilder().setGroupId(HostRpcService.bytes(group))
-                        .setNode(round.lanes.get(group).node).setAttempt(round.lanes.get(group).attempt));
+                        .setNode(round.lanes.get(group).node).setToken(round.lanes.get(group).tokens.get(scan)));
             }
         }
         return result;
@@ -791,8 +827,14 @@ final class SnapshotCoordinator {
                 state.pauses = ended.getPauseNanos() > 0;
                 state.freeAt = loop.nanoTime() + ended.getPauseNanos();
                 var lane = lane(group, ended.getAttempt());
-                if (lane != null && lane.letGo) {
-                    confirmed(busy.get(group), lane, lane.released && ended.getConfirmed());
+                if (lane != null && lane.letGo && lane.confirmed == null) {
+                    // One token for each view, or the answer is not one to this release.
+                    boolean complete = ended.getTokensCount() == lane.views.size();
+                    int next = 0;
+                    for (var scan : complete ? lane.views.keySet() : Set.<Scan>of()) {
+                        lane.tokens.put(scan, ended.getTokens(next++));
+                    }
+                    confirmed(busy.get(group), lane, lane.released && ended.getConfirmed() && complete);
                 }
             }
             case STANDING -> stands(group, answer.getStanding());

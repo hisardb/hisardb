@@ -51,10 +51,13 @@ final class SnapshotRouter {
 
         /** The node did not answer in time: the next call starts a new connection if this one is dead. */
         void silent(String node);
+
+        /** Ends the views of a snapshot that nobody will read. What this does not reach ends with its lease. */
+        void giveBack(List<Part> parts);
     }
 
-    /** One group of a snapshot: {@code attempt} names its view on {@code node}. */
-    record Part(UUID group, String node, ByteString attempt) {}
+    /** One group of a snapshot: {@code token} reads the scan's view on {@code node} from its first row. */
+    record Part(UUID group, String node, ByteString token) {}
 
     /** No snapshot of these groups could be taken in time. Nothing is pinned for the scan. */
     static final class SnapshotUnavailable extends IOException implements StorageErrors.Classified {
@@ -82,6 +85,7 @@ final class SnapshotRouter {
 
     private final class Search {
         final Set<UUID> groups;
+        final ScanQuery query;
         final long until;
         final CompletableFuture<List<Part>> result;
         /** The coordinators that this scan has given up in this turn. */
@@ -100,8 +104,9 @@ final class SnapshotRouter {
         /** The group that failed last, or null. It says more than what happened to a coordinator later. */
         UUID failedLast;
 
-        Search(Set<UUID> groups, long until, CompletableFuture<List<Part>> result) {
+        Search(Set<UUID> groups, ScanQuery query, long until, CompletableFuture<List<Part>> result) {
             this.groups = groups;
+            this.query = query;
             this.until = until;
             this.result = result;
         }
@@ -126,11 +131,12 @@ final class SnapshotRouter {
     }
 
     /**
-     * Completes with one pinned view for each group, all of the same moment, in the order of the map. The views last as
-     * long as every view. To cancel the future ends the search.
+     * Completes with one pinned view of the scan's interval for each group that it touches, all of the same moment and
+     * in the order of the map. The views last as long as every view. To cancel the future ends the search.
      */
-    CompletableFuture<List<Part>> acquire(Set<UUID> groups, Duration longest) {
-        var search = new Search(Set.copyOf(groups), loop.nanoTime() + longest.toNanos(), new CompletableFuture<>());
+    CompletableFuture<List<Part>> acquire(Set<UUID> groups, ScanQuery query, Duration longest) {
+        var search = new Search(Set.copyOf(groups), query, loop.nanoTime() + longest.toNanos(),
+                new CompletableFuture<>());
         search.result.whenComplete((parts, failure) -> loop.after(Duration.ZERO, () -> over(search)));
         loop.after(longest, () -> fail(search));
         ask(search);
@@ -176,11 +182,21 @@ final class SnapshotRouter {
         search.received = false;
         search.heard = loop.nanoTime();
         var request = SnapshotAcquireRequest.newBuilder().setGroupId(HostRpcService.bytes(group)).setNumber(search.number)
-                .setNumberedBy(search.numberedBy).setWaitNanos(search.until - loop.nanoTime()).setSentOn(search.sentOn);
+                .setNumberedBy(search.numberedBy).setWaitNanos(search.until - loop.nanoTime()).setSentOn(search.sentOn)
+                .setLimit(search.query.limit());
+        if (search.query.lower() != null) {
+            request.setLower(search.query.lower());
+        }
+        if (search.query.upper() != null) {
+            request.setUpper(search.query.upper());
+        }
         search.groups.forEach(wanted -> request.addGroups(HostRpcService.bytes(wanted)));
         search.cancel = coordinators.ask(node, request, answer -> {
             if (search.call == call && !over(search)) {
                 answer(search, node, answer);
+            } else if (answer.hasTaken()) {
+                // The search ended or went on to another coordinator while this was on its way.
+                coordinators.giveBack(parts(answer));
             }
         }, reached -> {
             if (search.call == call && !over(search)) {
@@ -254,8 +270,11 @@ final class SnapshotRouter {
             case ALIVE -> waits(search, answer.getAlive().getGroupId());
             case TAKEN -> {
                 search.call++;
-                search.result.complete(answer.getTaken().getPartsList().stream().map(part -> new Part(
-                        uuid(part.getGroupId()), part.getNode(), part.getAttempt())).toList());
+                // The call has done its work. The coordinator would take a cancel for a result that did not arrive.
+                search.cancel = () -> {};
+                if (!search.result.complete(parts(answer))) {
+                    coordinators.giveBack(parts(answer));
+                }
             }
             case UNREACHABLE -> {
                 waits(search, answer.getUnreachable().getGroupId());
@@ -279,6 +298,11 @@ final class SnapshotRouter {
             }
             case ANSWER_NOT_SET -> throw new IllegalArgumentException("An answer to a scan without content");
         }
+    }
+
+    private static List<Part> parts(SnapshotAcquireAnswer answer) {
+        return answer.getTaken().getPartsList().stream()
+                .map(part -> new Part(uuid(part.getGroupId()), part.getNode(), part.getToken())).toList();
     }
 
     private static void waits(Search search, ByteString failedLast) {

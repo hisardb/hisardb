@@ -31,6 +31,8 @@ import java.util.function.LongSupplier;
  */
 final class ScanRegistry implements AutoCloseable {
     static final int MAX_PINS = 64;
+    /** Views of the group. The scans of one round share a pin, so there can be more views than pins. */
+    static final int MAX_VIEWS = 4_096;
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration SWEEP = Duration.ofSeconds(1);
     /** The attempts that are remembered as over, the last ones. A round has one attempt at a time in each group. */
@@ -74,6 +76,13 @@ final class ScanRegistry implements AutoCloseable {
     /** What a captured view is bound to (ADR 0004 decision 4). */
     record Captured(ByteString scanId, ScanQuery query, long term, ByteString generation) {}
 
+    /** One pinned snapshot, or the budget for one. The last view that uses it releases it. */
+    private static final class Shared {
+        PinnedSnapshots pins;
+        PinnedSnapshots.Pin pin;
+        int users = 1;
+    }
+
     private static final class View {
         final ByteString scanId;
         final ScanQuery query;
@@ -87,11 +96,11 @@ final class ScanRegistry implements AutoCloseable {
         long deadline;
         /** Its terminal continuation page was read; the view only waits for a replay. */
         boolean finished;
-        PinnedSnapshots pins;
-        PinnedSnapshots.Pin pin;
+        final Shared snapshot;
 
         View(ByteString scanId, ScanQuery query, long term, ByteString generation, RoundOrder round, long received,
-                long deadline) {
+                long deadline, Shared snapshot) {
+            this.snapshot = snapshot;
             this.scanId = scanId;
             this.query = query;
             this.term = term;
@@ -102,7 +111,7 @@ final class ScanRegistry implements AutoCloseable {
         }
 
         boolean captured() {
-            return pin != null;
+            return snapshot.pin != null;
         }
 
         Captured describe() {
@@ -198,7 +207,7 @@ final class ScanRegistry implements AutoCloseable {
     /** Whether a reservation would find room now. It takes none. */
     synchronized boolean hasRoom() {
         expireLocked();
-        return views.size() < maxPins || views.values().stream().anyMatch(view -> view.finished);
+        return pins() < maxPins || oldestFinished() != null;
     }
 
     private void requireRoom() throws IOException {
@@ -206,15 +215,56 @@ final class ScanRegistry implements AutoCloseable {
             throw new RatisPointNode.UnavailableException("The point node is closing");
         }
         expireLocked();
-        if (views.size() >= maxPins && !evictFinished()) {
+        if (pins() >= maxPins && !evictFinished()) {
             throw new CapacityExhausted();
         }
+    }
+
+    /** Snapshots that are pinned or reserved. */
+    private long pins() {
+        return views.values().stream().map(view -> view.snapshot).distinct().count();
     }
 
     private void put(ByteString id, ScanQuery query, long term, ByteString generation, RoundOrder round) {
         long now = nanos.getAsLong();
         views.put(id, new View(id, query, term, Objects.requireNonNull(generation, "generation"), round, now,
-                now + leaseNanos));
+                now + leaseNanos, new Shared()));
+    }
+
+    /** What one scan reads of a round's snapshot. The coordinator chose the ID, so that it can end the view. */
+    record Part(ByteString id, ScanQuery query) {}
+
+    /**
+     * Replaces the view of a confirmed round by one for each of its scans. They share its snapshot and its lease, and
+     * each one ends by itself. Fails if the view has ended meanwhile, and then there are none.
+     */
+    synchronized List<Captured> split(ByteString attempt, List<Part> parts) throws IOException {
+        var round = live(attempt);
+        if (round == null || !round.captured() || round.confirmed == null || !round.confirmed.isDone()
+                || round.confirmed.isCompletedExceptionally()) {
+            throw new RatisPointNode.ScanRestartRequired("The view of the round has ended");
+        }
+        if (views.size() + parts.size() > MAX_VIEWS) {
+            releaseLocked(round);
+            throw new CapacityExhausted();
+        }
+        var ids = new java.util.HashSet<ByteString>();
+        for (var part : parts) {
+            if (part.id().size() != PointCommand.IDENTITY_BYTES || views.containsKey(part.id()) || !ids.add(part.id())) {
+                throw new IllegalArgumentException(
+                        "A view needs a new ID of " + PointCommand.IDENTITY_BYTES + " bytes");
+            }
+        }
+        var made = new ArrayList<Captured>();
+        for (var part : parts) {
+            var view = new View(part.id(), part.query(), round.term, round.generation, null, round.received,
+                    round.deadline, round.snapshot);
+            round.snapshot.users++;
+            views.put(part.id(), view);
+            made.add(view.describe());
+        }
+        releaseLocked(round);
+        return made;
     }
 
     /** A round that was released in time. The caller that finds it {@code first} completes the confirmation. */
@@ -282,8 +332,8 @@ final class ScanRegistry implements AutoCloseable {
                 releaseLocked(view);
                 return false;
             }
-            view.pin = pins.pin();
-            view.pins = pins;
+            view.snapshot.pin = pins.pin();
+            view.snapshot.pins = pins;
             return true;
         } catch (IOException | RuntimeException | LinkageError failure) {
             releaseLocked(view);
@@ -306,7 +356,7 @@ final class ScanRegistry implements AutoCloseable {
         if (view == null || !view.captured()) {
             throw new StorageErrors.CheckFailed("No captured view for this scan");
         }
-        return view.pins.borrow(view.pin);
+        return view.snapshot.pins.borrow(view.snapshot.pin);
     }
 
     /**
@@ -386,19 +436,20 @@ final class ScanRegistry implements AutoCloseable {
         return view;
     }
 
-    /** Releases the finished view whose hold ends first, if there is one. */
+    /** Releases the snapshot of finished views whose hold ends first, if there is one. */
     private boolean evictFinished() {
-        View oldest = null;
-        for (View view : views.values()) {
-            if (view.finished && (oldest == null || view.deadline - oldest.deadline < 0)) {
-                oldest = view;
-            }
-        }
-        if (oldest == null) {
-            return false;
-        }
-        releaseLocked(oldest);
-        return true;
+        var oldest = oldestFinished();
+        return oldest != null && releaseWhere(view -> view.snapshot == oldest) > 0;
+    }
+
+    /** The snapshot that only finished views use and that ends first, or null. */
+    private Shared oldestFinished() {
+        var ends = new HashMap<Shared, Long>();
+        views.values().stream().filter(view -> view.finished).forEach(view -> ends.merge(view.snapshot, view.deadline,
+                (one, other) -> one - other > 0 ? one : other));
+        views.values().stream().filter(view -> !view.finished).forEach(view -> ends.remove(view.snapshot));
+        return ends.entrySet().stream().min((one, other) -> Long.signum(one.getValue() - other.getValue()))
+                .map(Map.Entry::getKey).orElse(null);
     }
 
     private int expireLocked() {
@@ -430,9 +481,9 @@ final class ScanRegistry implements AutoCloseable {
                 hold.release(view.scanId, false);
             }
         }
-        if (view.captured()) {
+        if (--view.snapshot.users == 0 && view.captured()) {
             try {
-                view.pins.release(view.pin);
+                view.snapshot.pins.release(view.snapshot.pin);
             } catch (RuntimeException failure) {
                 // The budget is returned anyway; the generation's close still releases the snapshot.
                 releaseFailures++;

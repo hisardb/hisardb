@@ -59,11 +59,19 @@ class ScanTokenTest {
         assertEquals(ScanToken.Rejection.MALFORMED, rejection(new byte[0]));
         assertEquals(ScanToken.Rejection.MALFORMED, rejection(Arrays.copyOf(encoded, encoded.length - 1)));
         assertEquals(ScanToken.Rejection.MALFORMED, rejection(Arrays.copyOf(encoded, encoded.length + 1)));
-        byte[] zeroKey = HexFormat.of().parseHex("01" + "00".repeat(16) + "00000000" + "00".repeat(32));
-        assertEquals(ScanToken.Rejection.MALFORMED, rejection(zeroKey));
+        byte[] negativeLength = HexFormat.of().parseHex("01" + "00".repeat(16) + "ffffffff" + "00".repeat(32));
+        assertEquals(ScanToken.Rejection.MALFORMED, rejection(negativeLength));
         byte[] hugeLength = encoded.clone();
         hugeLength[17] = 0x7f;
         assertEquals(ScanToken.Rejection.MALFORMED, rejection(hugeLength));
+    }
+
+    @Test
+    void anEmptyLastKeyIsATokenOfItsOwn() throws Exception {
+        var begin = ScanToken.decode(ScanToken.issue(SECRET, INCARNATION, GENERATION, SCAN, ByteString.EMPTY));
+        assertTrue(begin.lastKey().isEmpty() && begin.verify(SECRET, INCARNATION, GENERATION));
+        var later = ScanToken.decode(ScanToken.issue(SECRET, INCARNATION, GENERATION, SCAN, hex("00")));
+        assertFalse(new ScanToken(1, SCAN, ByteString.EMPTY, later.mac()).verify(SECRET, INCARNATION, GENERATION));
     }
 
     @Test

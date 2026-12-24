@@ -2,6 +2,7 @@ package io.github.hisardb.point;
 
 import com.google.protobuf.ByteString;
 import java.io.IOException;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 /** What a round of a snapshot asks of one group's leader (ADR 0013). {@link RatisPointNode} describes the steps. */
@@ -11,6 +12,11 @@ interface RoundGroup {
     CompletableFuture<RatisPointNode.RoundEnd> releaseRound(ByteString attempt);
 
     long cancelRound(ByteString attempt);
+
+    /** Gives each scan of a confirmed round its own view. Returns their first tokens in the same order. */
+    List<ByteString> openViews(ByteString attempt, List<ScanRegistry.Part> parts) throws IOException;
+
+    void endViews(List<ByteString> ids);
 
     AnswerHold.Standing askRound(RoundOrder order) throws IOException;
 

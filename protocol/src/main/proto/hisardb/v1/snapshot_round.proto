@@ -41,6 +41,8 @@ message SnapshotRoundRequest {
     GiveBack give_back = 14;
     // Commits a marker without a pin, to see how fast the group is.
     Probe probe = 15;
+    // Ends views that a release made and that no scan got. It has no answer.
+    EndViews end_views = 16;
   }
 
   message Pin {
@@ -49,6 +51,19 @@ message SnapshotRoundRequest {
   }
   message Release {
     bytes attempt = 1;
+    // One for each scan that has all its pins. They share the snapshot of the round and end independently.
+    repeated View views = 2;
+  }
+  message View {
+    // Chosen by the coordinator, 16 random bytes.
+    bytes id = 1;
+    // The part of the scan's interval that lies in this group, as in ScanStart.
+    optional bytes lower = 2;
+    optional bytes upper = 3;
+    uint32 limit = 4;
+  }
+  message EndViews {
+    repeated bytes ids = 1;
   }
   message Cancel {
     bytes attempt = 1;
@@ -97,6 +112,8 @@ message SnapshotRoundAnswer {
     bool confirmed = 2;
     // How long the group still takes no pin.
     int64 pause_nanos = 3;
+    // In the order of the views in the release: a token that stands before the first row of each.
+    repeated bytes tokens = 4;
   }
   message Standing {
     int64 question = 1;
@@ -135,6 +152,10 @@ message SnapshotAcquireRequest {
   int64 wait_nanos = 13;
   // A coordinator sent the scan on to this one. That happens at most once.
   bool sent_on = 14;
+  // The interval of the scan and the rows of its pages, as in ScanStart.
+  optional bytes lower = 15;
+  optional bytes upper = 16;
+  uint32 limit = 17;
 }
 
 message SnapshotAcquireAnswer {
@@ -162,11 +183,11 @@ message SnapshotAcquireAnswer {
   message Taken {
     repeated Part parts = 1;
   }
-  // The snapshot of one group: the attempt names its view on the node that leads the group.
+  // The view of the scan in one group, on the node that leads the group.
   message Part {
     bytes group_id = 1;
     string node = 2;
-    bytes attempt = 3;
+    bytes token = 3;
   }
   message Unreachable {
     bytes group_id = 1;

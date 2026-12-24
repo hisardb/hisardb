@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
+import io.github.hisardb.v1.SnapshotAcquireAnswer;
+import io.github.hisardb.v1.SnapshotAcquireRequest;
 import io.github.hisardb.v1.SnapshotRoundAnswer;
 import io.github.hisardb.v1.SnapshotRoundRequest;
 import java.util.ArrayList;
@@ -142,7 +144,7 @@ class SnapshotCoordinatorTest {
             for (int node = 0; node < 2; node++) {
                 int at = node;
                 simulation.at(30 * simulation.random.nextDouble(), () -> simulation.nodes[at].coordinator.arrives(
-                        simulation.range(0, 2), 7, "n0", SnapshotRouter.LONGEST, false, answer -> {
+                        simulation.whole(0, 2), 7, "n0", SnapshotRouter.LONGEST, false, answer -> {
                             assertTrue(!answer.hasGaveUp() && !answer.hasUnreachable(), "seed " + run + ": " + answer);
                             taken[at] = answer.hasTaken() ? simulation.now() : taken[at];
                         }));
@@ -259,7 +261,7 @@ class SnapshotCoordinatorTest {
         simulation.groups[1].commit = 100;
         simulation.jitter = 0;
         var scan = new SnapshotCoordinator.Scan[1];
-        simulation.at(0, () -> scan[0] = simulation.nodes[0].coordinator.arrives(simulation.range(0, 2), 0, "",
+        simulation.at(0, () -> scan[0] = simulation.nodes[0].coordinator.arrives(simulation.whole(0, 2), 0, "",
                 SnapshotRouter.LONGEST, false, answer -> {}));
         simulation.run(40);
         assertTrue(!simulation.groups[0].free(), "the first group waits for the other");
@@ -296,22 +298,8 @@ class SnapshotCoordinatorTest {
     void anAnswerToAnEarlierAttemptIsNotUsed() {
         var simulation = new SnapshotSimulation(1, 2, 1);
         var sent = new ArrayList<SnapshotRoundRequest>();
-        var ids = new java.util.concurrent.atomic.AtomicInteger();
-        var coordinator = new SnapshotCoordinator("n0", 1, simulation.map, new SnapshotCoordinator.Groups() {
-            @Override
-            public void send(java.util.UUID group, SnapshotRoundRequest.Builder message) {
-                sent.add(message.setGroupId(HostRpcService.bytes(group)).build());
-            }
-
-            @Override
-            public String leader(java.util.UUID group) {
-                return "n0";
-            }
-
-            @Override
-            public void unreachable(java.util.UUID group) {}
-        }, simulation.nodes[0], () -> ByteString.copyFromUtf8("attempt " + ids.incrementAndGet()));
-        coordinator.arrives(simulation.range(0, 2), 0, "", SnapshotRouter.LONGEST, false, answer -> {});
+        var coordinator = alone(simulation, sent);
+        coordinator.arrives(simulation.whole(0, 2), 0, "", SnapshotRouter.LONGEST, false, answer -> {});
         simulation.run(1);
         var first = sent.stream().filter(SnapshotRoundRequest::hasPin).toList();
         assertEquals(2, first.size());
@@ -335,6 +323,107 @@ class SnapshotCoordinatorTest {
         assertEquals(List.of(), sent, "no group is released");
         coordinator.answer(simulation.map.get(1), "n0", pinned(second.get(1)));
         assertEquals(2, sent.stream().filter(SnapshotRoundRequest::hasRelease).count());
+    }
+
+    /** A coordinator whose messages only go to {@code sent}. */
+    private static SnapshotCoordinator alone(SnapshotSimulation simulation, List<SnapshotRoundRequest> sent) {
+        var ids = new java.util.concurrent.atomic.AtomicInteger();
+        return new SnapshotCoordinator("n0", 1, simulation.map, new SnapshotCoordinator.Groups() {
+            @Override
+            public void send(java.util.UUID group, SnapshotRoundRequest.Builder message) {
+                sent.add(message.setGroupId(HostRpcService.bytes(group)).build());
+            }
+
+            @Override
+            public String leader(java.util.UUID group) {
+                return "n0";
+            }
+
+            @Override
+            public void unreachable(java.util.UUID group) {}
+        }, simulation.nodes[0], () -> ByteString.copyFromUtf8("attempt " + ids.incrementAndGet()));
+    }
+
+    /** ADR 0013 decision 6: the views of a scan that does not get them end at once and not with their lease. */
+    @Test
+    void theViewsOfAScanThatDoesNotGetThemEnd() {
+        for (var end : List.of("canceled after the result", "no answer to the release", "no token for each view")) {
+            var simulation = new SnapshotSimulation(1, 1, 1);
+            var group = simulation.map.getFirst();
+            var sent = new ArrayList<SnapshotRoundRequest>();
+            var answers = new ArrayList<SnapshotAcquireAnswer>();
+            var coordinator = alone(simulation, sent);
+            var scan = coordinator.arrives(simulation.whole(0, 1), 0, "", SnapshotRouter.LONGEST, false, answers::add);
+            simulation.run(1);
+            coordinator.answer(group, "n0", pinned(sent.getLast()));
+            var release = sent.getLast().getRelease();
+            assertEquals(1, release.getViewsCount());
+            var confirmed = SnapshotRoundAnswer.Ended.newBuilder().setAttempt(release.getAttempt()).setConfirmed(true);
+            switch (end) {
+                case "canceled after the result" -> {
+                    coordinator.answer(group, "n0", SnapshotRoundAnswer.newBuilder().setEnded(confirmed
+                            .addTokens(ByteString.copyFromUtf8("token"))).build());
+                    assertEquals("token", answers.getLast().getTaken().getParts(0).getToken().toStringUtf8());
+                    assertTrue(sent.stream().noneMatch(SnapshotRoundRequest::hasEndViews));
+                    coordinator.cancel(scan);
+                    coordinator.cancel(scan);
+                }
+                case "no answer to the release" -> simulation.run(1_000);
+                default -> coordinator.answer(group, "n0", SnapshotRoundAnswer.newBuilder().setEnded(confirmed).build());
+            }
+            assertTrue(end.startsWith("canceled") || answers.stream().noneMatch(SnapshotAcquireAnswer::hasTaken), end);
+            if (!end.startsWith("no token")) {
+                assertEquals(List.of(release.getViews(0).getId()), sent.stream()
+                        .filter(SnapshotRoundRequest::hasEndViews).flatMap(any -> any.getEndViews().getIdsList().stream())
+                        .toList(), end);
+            }
+        }
+    }
+
+    @Test
+    void aResultForASearchThatIsOverIsGivenBack() {
+        for (boolean over : new boolean[] {false, true}) {
+            var simulation = new SnapshotSimulation(1, 1, 1);
+            var group = simulation.map.getFirst();
+            var results = new ArrayList<Consumer<SnapshotAcquireAnswer>>();
+            var back = new ArrayList<SnapshotRouter.Part>();
+            var canceled = new java.util.concurrent.atomic.AtomicInteger();
+            var router = new SnapshotRouter(simulation.map, new SnapshotRouter.Coordinators() {
+                @Override
+                public String leader(java.util.UUID any) {
+                    return "n0";
+                }
+
+                @Override
+                public Runnable ask(String node, SnapshotAcquireRequest.Builder request,
+                        Consumer<SnapshotAcquireAnswer> answers, Consumer<Boolean> lost) {
+                    results.add(answers);
+                    return canceled::incrementAndGet;
+                }
+
+                @Override
+                public void silent(String node) {}
+
+                @Override
+                public void giveBack(List<SnapshotRouter.Part> parts) {
+                    back.addAll(parts);
+                }
+            }, simulation.nodes[0]);
+            var search = router.acquire(simulation.range(0, 1), new ScanQuery(null, null, 1), SnapshotRouter.LONGEST);
+            simulation.run(1);
+            if (over) {
+                search.cancel(false);
+                simulation.run(2);
+            }
+            results.getFirst().accept(SnapshotAcquireAnswer.newBuilder().setTaken(SnapshotAcquireAnswer.Taken.newBuilder()
+                    .addParts(SnapshotAcquireAnswer.Part.newBuilder().setGroupId(HostRpcService.bytes(group))
+                            .setNode("n0"))).build());
+            simulation.run(3);
+            var part = List.of(new SnapshotRouter.Part(group, "n0", ByteString.EMPTY));
+            assertEquals(over ? part : List.of(), back);
+            assertEquals(over ? 1 : 0, canceled.get(), "a result that arrived does not cancel its call");
+            assertEquals(over ? null : part, over ? null : search.join());
+        }
     }
 
     private static SnapshotRoundAnswer ended(SnapshotRoundRequest pin) {

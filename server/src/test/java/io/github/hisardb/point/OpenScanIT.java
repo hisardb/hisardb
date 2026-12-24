@@ -1,0 +1,273 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.google.protobuf.ByteString;
+import io.github.hisardb.v1.CloseScanRequest;
+import io.github.hisardb.v1.OpenScanRequest;
+import io.github.hisardb.v1.OpenScanResponse;
+import io.github.hisardb.v1.PointServiceGrpc;
+import io.github.hisardb.v1.Route;
+import io.github.hisardb.v1.ScanPart;
+import io.github.hisardb.v1.ScanRequest;
+import io.github.hisardb.v1.ScanStart;
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.Server;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+/** A client that reads several groups of three nodes with OpenScan (ADR 0013 decision 6, M2-02c1). */
+@Timeout(180)
+class OpenScanIT {
+    private static final int GROUPS = 4;
+    private static final Clock CLOCK = Clock.fixed(Instant.ofEpochMilli(PointFaultCluster.NOW), ZoneOffset.UTC);
+
+    @TempDir
+    Path directory;
+
+    private int suffix;
+
+    @Test
+    void theRowsOfAllGroupsAreOfOneMomentInOrderAndPageByPage() throws Exception {
+        try (var cluster = cluster(); var clients = new Clients(cluster)) {
+            var expected = new ArrayList<String>();
+            for (int group = 0; group < GROUPS; group++) {
+                for (int row = 0; row < 5; row++) {
+                    write(cluster, group, group + "-" + row, "old");
+                    expected.add(group + "-" + row + "=old");
+                }
+            }
+            for (int host = 0; host < 3; host++) {
+                var opened = clients.stub(host).openScan(request(null, null, 2));
+                assertEquals(GROUPS, opened.getPartsCount());
+                assertEquals(cluster.maps[0].digest(), opened.getMapDigest());
+                // Written after the snapshot and before any row is read.
+                for (int group = 0; group < GROUPS; group++) {
+                    write(cluster, group, group + "-0", "new " + host);
+                    write(cluster, group, group + "-9", "new");
+                }
+                var others = clients.stub((host + 1) % 3).openScan(request(null, null, 100));
+                // The end of one scan leaves the views of the other ones.
+                others.getPartsList().forEach(part -> clients.of(part).closeScan(CloseScanRequest.newBuilder()
+                        .setContinuation(part.getToken()).build()));
+                assertEquals(expected, rows(clients, opened, 2), "from node " + host);
+                for (int group = 0; group < GROUPS; group++) {
+                    expected.set(expected.indexOf(group + "-0=" + (host == 0 ? "old" : "new " + (host - 1))),
+                            group + "-0=new " + host);
+                }
+                if (host == 0) {
+                    for (int group = GROUPS - 1; group >= 0; group--) {
+                        expected.add(5 * group + 5, group + "-9=new");
+                    }
+                }
+            }
+            // Bounds inside of groups. The parts say what they hold, without gaps.
+            var part = clients.stub(0).openScan(request("0-3", "2-2", 100));
+            assertEquals(List.of("0-3..1", "1..2", "2..2-2"), part.getPartsList().stream().map(any ->
+                    any.getLower().toStringUtf8() + ".." + any.getUpper().toStringUtf8()).toList());
+            assertEquals(expected.subList(expected.indexOf("0-3=old"), expected.indexOf("2-2=old")),
+                    rows(clients, part, 100));
+            // The first page can be asked for again.
+            var again = clients.stub(0).openScan(request("1", "2", 2));
+            var first = ScanRequest.newBuilder().setContinuation(again.getParts(0).getToken()).build();
+            var node = clients.of(again.getParts(0));
+            assertEquals(node.scan(first).getRowsList(), node.scan(first).getRowsList());
+            close(clients, again);
+            clean(cluster);
+        }
+    }
+
+    @Test
+    void requestsThatCannotBeServedPinNothing() throws Exception {
+        try (var cluster = cluster(); var clients = new Clients(cluster)) {
+            assertEquals(0, clients.stub(0).openScan(request("1", "1", 1)).getPartsCount());
+            assertEquals(Status.Code.INVALID_ARGUMENT, failure(clients, request("2", "1", 1)).getStatus().getCode());
+            assertEquals(Status.Code.INVALID_ARGUMENT, failure(clients, request("1", "3", 0)).getStatus().getCode());
+            var other = request(null, null, 1).toBuilder().setRoute(Route.newBuilder().setMapEpoch(1)
+                    .setMapDigest(ByteString.copyFromUtf8("another"))).build();
+            assertEquals(HostRpcService.KEYSPACE_MAP_MISMATCH, reason(failure(clients, other)));
+
+            // A client that leaves gets no answer, and nothing stays behind.
+            for (int i = 0; i < 20; i++) {
+                var call = PointServiceGrpc.newFutureStub(clients.channels.get(i % 3)).openScan(request(null, null, 1));
+                Thread.sleep(3L * i);
+                call.cancel(true);
+            }
+            clean(cluster);
+
+            for (int host = 0; host < 3; host++) {
+                cluster.isolate(host, 2);
+            }
+            var unavailable = assertThrows(StatusRuntimeException.class, () -> clients.stub(0)
+                    .withDeadlineAfter(4, TimeUnit.SECONDS).openScan(request(null, null, 1)));
+            assertEquals(Status.Code.UNAVAILABLE, unavailable.getStatus().getCode(), unavailable.toString());
+            assertEquals(HostRpcService.SCAN_SNAPSHOT_UNAVAILABLE, reason(unavailable));
+            assertEquals(cluster.groupId(2).getUuid().toString(),
+                    unavailable.getTrailers().get(HostRpcService.FAILED_GROUP));
+            close(clients, clients.stub(0).openScan(request("0", "2", 1)));
+            for (int host = 0; host < 3; host++) {
+                cluster.heal(host, 2);
+            }
+            cluster.awaitLeader(2, -1);
+            clean(cluster);
+        }
+    }
+
+    @Test
+    void aPartWhoseLeaderChangesNeedsANewScan() throws Exception {
+        try (var cluster = cluster(); var clients = new Clients(cluster)) {
+            for (int group = 0; group < GROUPS; group++) {
+                write(cluster, group, group + "-0", "1");
+            }
+            var opened = clients.stub(0).openScan(request(null, null, 1));
+            int leader = cluster.awaitLeader(1, -1);
+            cluster.lead(1, (leader + 1) % 3);
+            cluster.await(() -> !cluster.node(leader, 1).isLeader(), "the former leader knows");
+            for (int group = 0; group < GROUPS; group++) {
+                var part = opened.getParts(group);
+                var read = ScanRequest.newBuilder().setContinuation(part.getToken()).build();
+                if (group == 1) {
+                    var lost = assertThrows(StatusRuntimeException.class, () -> clients.of(part).scan(read));
+                    assertEquals(PointRpcService.SCAN_RESTART_REQUIRED, reason(lost));
+                } else {
+                    assertEquals(1, clients.of(part).scan(read).getRowsCount());
+                }
+            }
+            close(clients, opened);
+            assertEquals(GROUPS, rows(clients, clients.stub(2).openScan(request(null, null, 1)), 1).size());
+            clean(cluster);
+        }
+    }
+
+    // Helpers
+
+    private HostCluster cluster() throws Exception {
+        var cluster = new HostCluster(directory, GROUPS,
+                properties -> properties.setBoolean(RatisPointHost.SNAPSHOTS_KEY, true), "1", "2", "3");
+        cluster.startAll();
+        var addresses = new HashMap<String, String>();
+        cluster.peers.forEach(peer -> addresses.put(peer.getId().toString(), peer.getAddress()));
+        for (var host : cluster.hosts) {
+            host.startSnapshots(addresses);
+        }
+        return cluster;
+    }
+
+    private void write(HostCluster cluster, int group, String key, String value) throws Exception {
+        cluster.put(group, key, value, ++suffix);
+    }
+
+    private static OpenScanRequest request(String lower, String upper, int limit) {
+        var start = ScanStart.newBuilder().setLimit(limit);
+        if (lower != null) {
+            start.setLower(ByteString.copyFromUtf8(lower));
+        }
+        if (upper != null) {
+            start.setUpper(ByteString.copyFromUtf8(upper));
+        }
+        return OpenScanRequest.newBuilder().setStart(start).build();
+    }
+
+    /** Reads the parts side by side and returns their rows in key order. */
+    private static List<String> rows(Clients clients, OpenScanResponse opened, int limit) throws Exception {
+        var parts = new ArrayList<CompletableFuture<List<String>>>();
+        for (var part : opened.getPartsList()) {
+            parts.add(CompletableFuture.supplyAsync(() -> {
+                var rows = new ArrayList<String>();
+                var token = part.getToken();
+                while (true) {
+                    var page = clients.of(part).scan(ScanRequest.newBuilder().setContinuation(token).build());
+                    assertTrue(page.getRowsCount() <= limit);
+                    page.getRowsList().forEach(row -> rows.add(row.getKey().toStringUtf8() + "="
+                            + row.getValue().toStringUtf8()));
+                    if (!page.hasContinuation()) {
+                        clients.of(part).closeScan(CloseScanRequest.newBuilder().setContinuation(token).build());
+                        return rows;
+                    }
+                    token = page.getContinuation();
+                }
+            }, task -> Thread.ofVirtual().start(task)));
+        }
+        var rows = new ArrayList<String>();
+        for (var part : parts) {
+            rows.addAll(part.get(30, TimeUnit.SECONDS));
+        }
+        return rows;
+    }
+
+    private static void close(Clients clients, OpenScanResponse opened) {
+        opened.getPartsList().forEach(part -> clients.of(part).closeScan(CloseScanRequest.newBuilder()
+                .setContinuation(part.getToken()).build()));
+    }
+
+    private static StatusRuntimeException failure(Clients clients, OpenScanRequest request) {
+        return assertThrows(StatusRuntimeException.class, () -> clients.stub(1).openScan(request));
+    }
+
+    private static String reason(StatusRuntimeException failure) {
+        return failure.getTrailers().get(PointRpcService.REJECTION_REASON);
+    }
+
+    /** Sooner than a lease ends: nothing waits for it. */
+    private static void clean(HostCluster cluster) throws Exception {
+        long begin = System.nanoTime();
+        for (int host = 0; host < 3; host++) {
+            for (int group = 0; group < GROUPS; group++) {
+                var voter = cluster.node(host, group);
+                cluster.await(() -> voter.liveSnapshots() == 0 && voter.scans().size() == 0
+                        && !voter.scans().hold().holds(), "voter " + host + " of group " + group + " keeps nothing");
+            }
+        }
+        assertFalse(System.nanoTime() - begin > TimeUnit.SECONDS.toNanos(15), "views waited for their lease");
+        assertEquals(List.of(), cluster.processStops);
+    }
+
+    private static final class Clients implements AutoCloseable {
+        final List<Server> servers = new ArrayList<>();
+        final List<ManagedChannel> channels = new ArrayList<>();
+        private final HostCluster cluster;
+
+        Clients(HostCluster cluster) throws Exception {
+            this.cluster = cluster;
+            for (var host : cluster.hosts) {
+                servers.add(host.serveLoopback(CLOCK));
+                channels.add(ManagedChannelBuilder.forAddress("127.0.0.1", servers.getLast().getPort()).usePlaintext()
+                        .build());
+            }
+        }
+
+        PointServiceGrpc.PointServiceBlockingStub stub(int host) {
+            return PointServiceGrpc.newBlockingStub(channels.get(host)).withDeadlineAfter(20, TimeUnit.SECONDS);
+        }
+
+        PointServiceGrpc.PointServiceBlockingStub of(ScanPart part) {
+            int host = 0;
+            while (!cluster.id(host).toString().equals(part.getNode())) {
+                host++;
+            }
+            return stub(host);
+        }
+
+        @Override
+        public void close() {
+            channels.forEach(ManagedChannel::shutdownNow);
+            servers.forEach(Server::shutdownNow);
+        }
+    }
+}
