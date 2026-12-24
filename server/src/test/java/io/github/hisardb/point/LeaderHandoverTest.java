@@ -429,7 +429,7 @@ class LeaderHandoverTest {
         node.views.add(now);
         assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
         long possible = now;
-        now += seconds(500);
+        now += seconds(400);
         assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
         node.leads = false;
         assertEquals(Outcome.NOT_DUE, preferring.step());
@@ -437,6 +437,11 @@ class LeaderHandoverTest {
         node.leads = true;
         node.term += 2;
         node.views.clear();
+        // Held at the debt bound at once, for longer than a voter is away before its leadership is a new one.
+        node.held = seconds(1);
+        assertEquals(Outcome.NOT_DUE, preferring.step());
+        now += seconds(61);
+        node.held = -1;
         assertEquals(Outcome.NOT_DUE, preferring.step());
         now += seconds(60);
         node.views.add(now);
