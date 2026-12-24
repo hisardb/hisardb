@@ -215,8 +215,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # read ROWS VALUE_BYTES, or disk VALUE_BYTES QUARTERS_OF_THE_LIVE_DATA
-        part: ['read 20000 100', 'read 16000 1024', 'read 2000 16384', 'disk 4096 0,1', 'disk 4096 4', 'disk 4096 16']
+        # read ROWS VALUE_BYTES ROWS_OF_A_PAGE, or disk VALUE_BYTES QUARTERS_OF_THE_LIVE_DATA
+        part: ['read 20000 100 1_024', 'read 40000 100 16_384', 'read 10000 1024 1_024', 'read 2000 16384 1_024', 'disk 4096 0,1', 'disk 4096 4', 'disk 4096 16']
         sample: [1, 2]
     steps:
       - name: Check out the repository
@@ -230,7 +230,16 @@ jobs:
           java-version: '25'
           cache: maven
       - name: Build the server classes and the probes
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
         run: |
+          read -r kind _ _ page <<< "$PART"
+          if [[ "$kind" == read ]]; then
+            # An experiment with the row limit of a page; the server that is released keeps its own.
+            sed -i "s/MAX_ROWS = 1_024;/MAX_ROWS = $page;/" server/src/main/java/io/github/hisardb/point/ScanQuery.java
+            grep "MAX_ROWS = $page;" server/src/main/java/io/github/hisardb/point/ScanQuery.java
+          fi
           mvn -B -ntp -q -pl server -am compile dependency:build-classpath -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
           javac -d "$RUNNER_TEMP/probe" -cp "server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
             server/src/test/java/io/github/hisardb/point/PointFaultCluster.java \
@@ -248,7 +257,7 @@ jobs:
         env:
           PART: ${{ matrix.part }}
         run: |
-          read -r kind first second <<< "$PART"
+          read -r kind first second _ <<< "$PART"
           classpath="$RUNNER_TEMP/probe:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")"
           if [[ "$kind" == read ]]; then
             arguments=(io.github.hisardb.point.ScanReadRateProbe "$RUNNER_TEMP/read" 12 "$first" "$second" 8 24 0,2,10)

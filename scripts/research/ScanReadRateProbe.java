@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Research harness for the 30 seconds of a scan view (M2-02): how much can a client read in that time? A cluster of
  * three nodes and GROUPS groups in one process serves real pages over gRPC. A reader takes one group, reads it page by
- * page with the largest page (1,024 rows, 2 MiB) and starts again at its end, so the rate does not depend on how much
+ * page with the largest page (1,024 rows, 2 MiB; the workflow can build a server with another row limit) and starts again at its end, so the rate does not depend on how much
  * was loaded. The delays are added by the kernel to every packet of the loopback device, so clients, leaders and
  * followers are all one round trip apart.
  *
@@ -107,7 +107,7 @@ public final class ScanReadRateProbe {
             int group = r;
             threads.add(Thread.ofPlatform().start(() -> {
                 var stub = PointServiceGrpc.newBlockingStub(channels.get(leaders[group]));
-                var start = ScanStart.newBuilder().setLimit(1_024).setUpper(ByteString.copyFromUtf8(prefix(group) + "~"));
+                var start = ScanStart.newBuilder().setLimit(ScanQuery.MAX_ROWS).setUpper(ByteString.copyFromUtf8(prefix(group) + "~"));
                 if (group > 0) {
                     start.setLower(ByteString.copyFromUtf8(prefix(group)));
                 }
@@ -165,18 +165,12 @@ public final class ScanReadRateProbe {
 
     private static void load(HostCluster cluster, int group, int rows, int valueBytes, AtomicInteger suffixes) {
         try {
-            var node = cluster.node(cluster.awaitLeader(group, -1), group);
-            int inFlight = Math.max(1, Math.min(256, (4 << 20) / valueBytes));
+            int inFlight = Math.max(1, Math.min(256, (1 << 20) / valueBytes));
             var permits = new Semaphore(inFlight);
             var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
             for (int row = 0; row < rows; row++) {
                 permits.acquire();
-                put(node, cluster, group, row, valueBytes, suffixes).whenComplete((result, failed) -> {
-                    if (failed != null || result != PointResult.Ack.OK) {
-                        failure.compareAndSet(null, failed != null ? failed : new IllegalStateException("" + result));
-                    }
-                    permits.release();
-                });
+                loadRow(cluster, group, row, valueBytes, suffixes, 20, failure, permits);
             }
             permits.acquire(inFlight);
             if (failure.get() != null) {
@@ -187,6 +181,28 @@ public final class ScanReadRateProbe {
         } catch (Exception failed) {
             throw new IllegalStateException(failed);
         }
+    }
+
+    /** Twelve groups that load at once overload a small machine, so a row may need several attempts. */
+    private static void loadRow(HostCluster cluster, int group, int row, int valueBytes, AtomicInteger suffixes, int attempts,
+            java.util.concurrent.atomic.AtomicReference<Throwable> failure, Semaphore permits) {
+        CompletableFuture<PointResult> put;
+        try {
+            put = put(cluster.node(cluster.awaitLeader(group, -1), group), cluster, group, row, valueBytes, suffixes);
+        } catch (Exception failed) {
+            put = CompletableFuture.failedFuture(failed);
+        }
+        put.whenComplete((result, failed) -> {
+            if (failed == null && result == PointResult.Ack.OK) {
+                permits.release();
+            } else if (attempts > 1) {
+                CompletableFuture.delayedExecutor(500, TimeUnit.MILLISECONDS, task -> Thread.ofVirtual().start(task))
+                        .execute(() -> loadRow(cluster, group, row, valueBytes, suffixes, attempts - 1, failure, permits));
+            } else {
+                failure.compareAndSet(null, failed != null ? failed : new IllegalStateException("" + result));
+                permits.release();
+            }
+        });
     }
 
     private static CompletableFuture<PointResult> put(RatisPointNode node, HostCluster cluster, int group, int row,
