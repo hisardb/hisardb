@@ -209,9 +209,13 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1-28, M1-47, M1-48 and M2-01 are done** and on `main`. Check the CI and disk fault runs of `main` for the commit that brought them.
 
-**Resume:** M2-02 (common snapshots over several groups) or M2B-01 (the design of the membership change). First action for M2-02: run the [acquisition experiment](specifications/routing-and-scans.md#cross-group-acquisition-candidates). Independent Ready work is M2-04, M1-49, [M1-46](BACKLOG.md) and [M1-44](BACKLOG.md).
+**M1-44 is done** (December 24, 2026): a voter with a server of its own frees its directory only once Ratis closed the division.
 
-**Waiting for the maintainer:** nothing.
+**The acquisition experiment of M2-02 is done** (December 24, 2026): [note](research/2026-12-24-cross-group-snapshot.md). It recommends withheld replies with shared snapshots; the protocol is not selected.
+
+**Resume:** M2-02, once the maintainer has selected the protocol. First action then: an ADR with the conditions and limits that the note lists, before any code. Independent Ready work is M2B-01 (the design of the membership change), M2-04, M1-49 and M1-50 (elections on a slow disk).
+
+**Waiting for the maintainer:** the protocol of M2-02, and the changed scan contract of [M1-46](BACKLOG.md) (a page can be empty without being the last one; a replayed page can end elsewhere). M1-46 is built and verified on the branch `m1-46b`.
 
 **Open decisions.** Cursor lifetime, retry parameters, deployment dependency pins and the cross-group read protocol are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
