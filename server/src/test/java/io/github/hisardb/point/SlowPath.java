@@ -44,8 +44,9 @@ final class SlowPath {
             to.setTcpNoDelay(true);
             var bytes = new byte[64 << 10];
             for (int read = from.getInputStream().read(bytes); read >= 0; read = from.getInputStream().read(bytes)) {
-                // Most are short. A long one still leaves a round time to end well, or it would test nothing.
-                TimeUnit.MICROSECONDS.sleep(random.nextInt(6) == 0 ? random.nextInt(60_000) : random.nextInt(4_000));
+                // Most are short, or no round would end well. A few are longer than a hold may last.
+                int kind = random.nextInt(60);
+                TimeUnit.MICROSECONDS.sleep(random.nextInt(kind == 0 ? 500_000 : kind < 10 ? 60_000 : 4_000));
                 to.getOutputStream().write(bytes, 0, read);
             }
         } catch (IOException closed) {
