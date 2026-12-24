@@ -256,18 +256,24 @@ final class LeaderHandover {
     private Outcome stepOnPreference() throws IOException, InterruptedException {
         long now = nanoTime.getAsLong();
         long after = preference.after().toNanos();
-        if (!leadsUnheld()) {
+        if (!leads()) {
             led = false;
-            if (awaySince == null && !leads()) {
+            if (awaySince == null) {
                 awaySince = now;
             }
             return Outcome.NOT_DUE;
         }
+        // Before the hold, which is no time away.
         if (awaySince != null && now - awaySince >= after) {
             // Another voter led meanwhile.
             possibleAt = null;
+            possibleIn = -1;
         }
         awaySince = null;
+        if (!leadsUnheld()) {
+            led = false;
+            return Outcome.NOT_DUE;
+        }
         long term = node.term();
         boolean wasPossible = possibleIn == term;
         if (wasPossible && !waited) {

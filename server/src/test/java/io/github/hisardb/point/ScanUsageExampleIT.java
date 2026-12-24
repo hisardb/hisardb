@@ -19,7 +19,6 @@ import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ClientCall;
 import io.grpc.ClientInterceptor;
-import io.grpc.Deadline;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
@@ -259,16 +258,12 @@ class ScanUsageExampleIT {
                 return rows;
             } finally {
                 renewal.cancel(false);
-                // One second for all of them. A view that this does not reach ends without renewals. The part that was
-                // read last comes last, because its node may be the one that does not answer.
-                var until = Deadline.after(1, TimeUnit.SECONDS);
-                for (ScanPart part : List.copyOf(unread).reversed()) {
-                    try {
-                        nodes.get(part.getNode()).withDeadline(until).closeScan(CloseScanRequest.newBuilder()
-                                .setContinuation(part.getToken()).build());
-                    } catch (StatusRuntimeException ignored) {
-                        // Its node may be the reason why the scan ended.
-                    }
+                // All at once and without waiting, because a node that does not answer may be the reason why the scan
+                // ended. A view that this does not reach ends without renewals.
+                for (ScanPart part : unread) {
+                    PointServiceGrpc.newFutureStub(nodes.get(part.getNode()).getChannel())
+                            .withDeadlineAfter(1, TimeUnit.SECONDS)
+                            .closeScan(CloseScanRequest.newBuilder().setContinuation(part.getToken()).build());
                 }
             }
         }
