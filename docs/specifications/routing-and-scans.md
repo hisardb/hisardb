@@ -49,6 +49,8 @@ Order writes against a common read timestamp that respects completed writes. Bef
 
 Start the M2 experiment with double collect because it reuses the single-group pin and marker path. Use at least two independently replicated groups and the same ranges, deadlines, data, seeded write schedule and reference history for each run. Start with two attempts. Compare idle operation, writes outside the requested range's group set, a single participating hot group, sustained writes in every participating group and failover between rounds. Force one committed change between the rounds of every attempt to test bounded failure and zero leaked handles. Measure completion, abort reasons, retries, fanout, retained bytes and point and scan tail latency. If representative workloads cannot satisfy a declared completion requirement, keep cross-group scans gated while evaluating timestamped MVCC with the same reference histories and deadlines, including group lag and retention pressure. No performance result is established by this plan.
 
+**Result** (December 24, 2026): the [experiment](../research/2026-12-24-cross-group-snapshot.md) ran with a third candidate, withheld replies, which keeps the double round but holds the replies of the groups meanwhile instead of failing when a group was written. Double collect failed a third of the scans with 100 writes per second in each of four groups and nearly all of them under a closed write load; withheld replies failed none there. The protocol is not selected yet.
+
 ## Verification histories
 
 | Case | Required observation |
