@@ -172,6 +172,18 @@ final class SnapshotAcceptanceNode {
                 }
                 return String.join(" ", all);
             }
+            // GROUP=APPLIED,BASE,IMAGES for each voter.
+            case "logs" -> {
+                var all = new ArrayList<String>();
+                for (var group : own) {
+                    var node = host.node(group).orElse(null);
+                    if (node != null) {
+                        long[] log = node.logState();
+                        all.add(group + "=" + log[0] + "," + log[1] + "," + log[2]);
+                    }
+                }
+                return String.join(" ", all);
+            }
             // GROUP=HOLDS,RAN_OUT,ANSWERS,NANOS for each voter.
             case "holds" -> {
                 var all = new ArrayList<String>();

@@ -641,6 +641,12 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         }
     }
 
+    /** For the probe: the applied entry, the base and the published images. */
+    long[] logState() {
+        return new long[] {stateMachine.getLastAppliedTermIndex().getIndex(),
+                stateMachine.publishedBase().map(TermIndex::getIndex).orElse(-1L), stateMachine.imagesPublished()};
+    }
+
     private CheckpointTransferService transferService;
     private volatile Path voterRoot;
     private volatile StorageSpace storage;

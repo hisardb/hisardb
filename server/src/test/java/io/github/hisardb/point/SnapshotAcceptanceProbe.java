@@ -142,6 +142,7 @@ public final class SnapshotAcceptanceProbe {
                 case "faults" -> probe.faults();
                 case "two" -> probe.two();
                 case "heap" -> probe.heap();
+                case "memory" -> probe.memory();
                 default -> throw new IllegalArgumentException(arguments[1]);
             }
         } catch (Throwable failed) {
@@ -953,6 +954,121 @@ public final class SnapshotAcceptanceProbe {
     }
 
     /** Two coordinators that do not hear each other as such, but reach all groups. */
+    /** M1-52: what the logs take in memory, what checkpoints cost, and what a node that was away needs. */
+    private void memory() throws Exception {
+        int keys = 100_000; // for each group
+        memoryPhase("full speed", 6 * seconds, clients -> {
+            for (int w = 0; w < GROUPS * WRITERS; w++) {
+                int group = w % GROUPS;
+                clients.inFlight.incrementAndGet();
+                requests.execute(() -> {
+                    while (!clients.ended) {
+                        clients.put(group, ThreadLocalRandom.current().nextInt(keys), System.nanoTime());
+                    }
+                    clients.inFlight.decrementAndGet();
+                });
+            }
+        });
+        java.util.function.Consumer<Clients> steady = clients -> clients.paced(PUT_RATE * GROUPS,
+                due -> clients.put(ThreadLocalRandom.current().nextInt(GROUPS),
+                        ThreadLocalRandom.current().nextInt(keys), due));
+        memoryPhase("steady", 5 * seconds, steady);
+        for (int away : new int[] {20, 60}) {
+            for (int round = 0; round < 2; round++) {
+                var clients = new Clients();
+                steady.accept(clients);
+                Thread.sleep(5_000);
+                nodes[2].kill();
+                Thread.sleep(away * 1_000L);
+                long began = System.nanoTime();
+                start(2);
+                long started = System.nanoTime();
+                var first = words(nodes[2].ask("logs"));
+                long recovered = -1;
+                var installed = new java.util.HashSet<String>();
+                while (recovered < 0 && System.nanoTime() - began < 240_000_000_000L) {
+                    var mine = words(nodes[2].ask("logs"));
+                    var theirs = words(nodes[0].ask("logs"));
+                    boolean all = mine.size() == GROUPS;
+                    for (var log : mine.entrySet()) {
+                        all &= log.getValue()[0] >= theirs.get(log.getKey())[0] - 200;
+                        long[] before = first.get(log.getKey());
+                        if (before != null && log.getValue()[2] == 0 && log.getValue()[1] > before[1]) {
+                            installed.add(log.getKey());
+                        }
+                    }
+                    if (all) {
+                        recovered = System.nanoTime();
+                    }
+                    Thread.sleep(100);
+                }
+                Thread.sleep(5_000);
+                clients.stop();
+                var result = labels();
+                result.put("memory", "away " + away);
+                result.put("start_ms", (started - began) / 1_000_000);
+                result.put("caught_up_ms", recovered < 0 ? -1 : (recovered - began) / 1_000_000);
+                result.put("installs", installed.size());
+                result.put("put", clients.puts.summary());
+                System.out.println("MEMORY " + json(result));
+                awaitPreferred();
+            }
+        }
+        memoryPhase("end", seconds, steady);
+    }
+
+    private void memoryPhase(String name, int length, java.util.function.Consumer<Clients> load) throws Exception {
+        long terms = terms();
+        long images = images();
+        stalls.clear();
+        var clients = new Clients();
+        load.accept(clients);
+        long most = 0;
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(length);
+        while (System.nanoTime() < until) {
+            Thread.sleep(1_000);
+            long entries = 0;
+            for (long[] log : words(nodes[0].ask("logs")).values()) {
+                entries += log[0] - Math.max(0, log[1]);
+            }
+            most = Math.max(most, entries);
+        }
+        clients.stop();
+        var result = labels();
+        result.put("memory", name);
+        result.put("puts_per_s", clients.puts.count() / (double) length);
+        result.put("put", clients.puts.summary());
+        result.put("failures", counts(clients.failures));
+        result.put("terms", terms() - terms);
+        result.put("checkpoints", images() - images);
+        result.put("most_entries", most);
+        result.put("stalls", stalls.stream().filter(stall -> stall.late() > 200).count());
+        result.put("longest_stall", stalls.stream().mapToLong(Stall::late).max().orElse(0));
+        result.put("live_mb", live());
+        System.out.println("MEMORY " + json(result));
+    }
+
+    /** The images that all voters published. */
+    private long images() throws Exception {
+        long sum = 0;
+        for (var node : nodes) {
+            for (long[] log : words(node.ask("logs")).values()) {
+                sum += log[2];
+            }
+        }
+        return sum;
+    }
+
+    /** The live heap of node 0 in megabytes. It collects all garbage first. */
+    private long live() throws Exception {
+        var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "jcmd").toString(),
+                Long.toString(nodes[0].pid), "GC.class_histogram").redirectErrorStream(true).start();
+        try (var lines = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+            return lines.lines().filter(line -> line.startsWith("Total")).findFirst()
+                    .map(line -> Long.parseLong(line.trim().split("\\s+")[2]) >> 20).orElse(-1L);
+        }
+    }
+
     private void two() throws Exception {
         double puts = Math.min(PUT_RATE, half());
         measure(new Setting("two/none", puts, new int[0], seconds), true);
