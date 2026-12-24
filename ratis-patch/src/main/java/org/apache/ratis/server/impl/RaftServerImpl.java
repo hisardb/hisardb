@@ -1761,11 +1761,33 @@ class RaftServerImpl implements RaftServer.Division,
     }
 
 
+    if (PROTO_FOLLOWER) {
+      // Prototype, not for main (M1-51): the next write waits until this one is in the log's queue, not for its sync.
+      final CompletableFuture<Void> result = new CompletableFuture<>();
+      appendLogFuture.updateAndGet(f -> f.handle((v, e) -> null).thenCombine(ready, (v, r) -> null)
+          .thenRunAsync(() -> {
+            try {
+              writeToLog(term, previous, entries).whenComplete((v, e) -> {
+                if (e != null) {
+                  result.completeExceptionally(e);
+                } else {
+                  result.complete(null);
+                }
+              });
+            } catch (Throwable e) {
+              result.completeExceptionally(e);
+            }
+          }, serverExecutor));
+      return result.whenComplete((v, e) -> appendLogTermIndices.removeExisting(entriesTermIndices));
+    }
+
     // HisarDB patch (M1-25): a failed write no longer fails every later one; the checks in writeToLog replace that.
     return appendLogFuture.updateAndGet(f -> f.handle((v, e) -> null).thenCombine(ready, (v, r) -> null)
             .thenComposeAsync(ignored -> writeToLog(term, previous, entries), serverExecutor))
         .whenComplete((v, e) -> appendLogTermIndices.removeExisting(entriesTermIndices));
   }
+
+  private static final boolean PROTO_FOLLOWER = Boolean.getBoolean("proto.follower");
 
   private synchronized CompletableFuture<Void> writeToLog(long term, TermIndex previous, List<LogEntryProto> entries) {
     final long current = state.getCurrentTerm();
