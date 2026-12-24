@@ -1,9 +1,10 @@
 --- a/ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java
 +++ b/ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java
-@@ -15,6 +15,15 @@
+@@ -14,6 +14,15 @@
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
   * See the License for the specific language governing permissions and
   * limitations under the License.
-  */
++ */
 +/*
 + * Modified by the HisarDB project from Apache Ratis 3.2.1
 + * (ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java at tag ratis-3.2.1):
@@ -12,31 +13,10 @@
 + * Upstream reports: RATIS-2877 (the skipped-append acknowledgement) and RATIS-2878 (the commit index while a
 + * truncation is pending). Backport: RATIS-2644 (NOT_LEADER when the term moved during the write).
 + * The complete change is ratis-patch/RaftServerImpl.patch; see ratis-patch/README.md.
-+ */
+  */
  package org.apache.ratis.server.impl;
  
- import org.apache.ratis.client.impl.ClientProtoUtils;
-@@ -133,6 +142,7 @@
- import java.util.concurrent.ThreadLocalRandom;
- import java.util.concurrent.TimeUnit;
- import java.util.concurrent.atomic.AtomicBoolean;
-+import java.util.concurrent.atomic.AtomicLong;
- import java.util.concurrent.atomic.AtomicReference;
- import java.util.function.Function;
- import java.util.function.Supplier;
-@@ -261,6 +271,11 @@
-   private final ThreadGroup threadGroup;
- 
-   private final AtomicReference<CompletableFuture<Void>> appendLogFuture;
-+  /**
-+   * The first index of the log append in progress if that append overlaps the log, and so may truncate it; otherwise
-+   * {@link Long#MAX_VALUE}. See {@link #durableMatchIndex}.
-+   */
-+  private final AtomicLong overlappingAppendStart = new AtomicLong(Long.MAX_VALUE);
-   private final NavigableIndices appendLogTermIndices = new NavigableIndices();
- 
-   RaftServerImpl(RaftGroup group, StateMachine stateMachine, RaftServerProxy proxy, RaftStorage.StartupOption option)
-@@ -1570,6 +1585,7 @@
+@@ -1570,6 +1579,7 @@
      final Optional<FollowerState> followerState;
      final Timekeeper.Context timer = raftServerMetrics.getFollowerAppendEntryTimer(isHeartbeat).time();
      final CompletableFuture<Void> future;
@@ -44,7 +24,7 @@
      synchronized (this) {
        // Check life cycle state again to avoid the PAUSING/PAUSED state.
        assertLifeCycleState(LifeCycle.States.STARTING_OR_RUNNING);
-@@ -1609,11 +1625,13 @@
+@@ -1609,11 +1619,13 @@
          return future.thenApply(dummy -> reply);
        }
  
@@ -61,7 +41,7 @@
  
      proto.getCommitInfosList().forEach(commitInfoCache::update);
  
-@@ -1626,12 +1644,32 @@
+@@ -1626,12 +1638,32 @@
        }
      }
  
@@ -96,7 +76,7 @@
        final boolean updated = state.updateCommitIndex(commitIndex, currentTerm, false);
        if (updated) {
          updateCommitInfoCache();
-@@ -1645,7 +1683,77 @@
+@@ -1645,7 +1677,49 @@
        return reply;
      });
    }
@@ -105,11 +85,10 @@
 +   * The highest index of the request (its previous entry, then its entries in order) that the log holds durably with
 +   * the same term, or {@link RaftLog#INVALID_LOG_INDEX} when not even the previous entry qualifies.
 +   *
-+   * <p>An entry is durable when it is at or below the flush index and no append in progress may truncate it, or when it
-+   * is covered by the snapshot. A truncation changes the log cache at once, but the flush index falls only when the log
-+   * worker has truncated the segment file, and the replacing entries are written after that. Hence the bound of an
-+   * overlapping append in progress, which is set before that append changes the cache: the terms are read first, so a
-+   * term read from a range such an append changed is excluded by the bound read after it (RATIS-2878).
++   * <p>An entry is durable when it is at or below the flush index, or when it is covered by the snapshot. A truncation
++   * changes the log cache at once, and its file later. The log bounds the flush index from before the first until after
++   * the second (M1-53), and the terms are read first, so a term read from a range that a truncation changed is excluded
++   * by the flush index read after it (RATIS-2878).
 +   */
 +  private long durableMatchIndex(TermIndex previous, List<LogEntryProto> entries) {
 +    final RaftLog log = state.getLog();
@@ -128,38 +107,11 @@
 +      matched = entry.getIndex();
 +    }
 +
-+    final long overlapping = overlappingAppendStart.get();
-+    final long durable = Math.max(Math.min(log.getFlushIndex(), overlapping - 1), state.getSnapshotIndex());
++    final long durable = Math.max(log.getFlushIndex(), state.getSnapshotIndex());
 +    if (previous != null && previous.getIndex() > durable) {
 +      return RaftLog.INVALID_LOG_INDEX;
 +    }
 +    return Math.min(matched, durable);
-+  }
-+
-+  /**
-+   * Appends to the log; an append that overlaps the log bounds {@link #durableMatchIndex} until it completes. A failed
-+   * one leaves the bound to the next append that writes an entry: the writes run one at a time and the log worker runs
-+   * them in order, so a flushed entry proves that every truncation queued before it is done. An append whose entries
-+   * the log already holds writes nothing, proves nothing and leaves the bound as it was.
-+   */
-+  private CompletableFuture<Void> appendToLog(List<LogEntryProto> entries) {
-+    final RaftLog log = state.getLog();
-+    final long first = entries.get(0).getIndex();
-+    final TermIndex last = log.getLastEntryTermIndex();
-+    final long bound = overlappingAppendStart.get();
-+    if (last != null && first <= last.getIndex()) {
-+      overlappingAppendStart.set(Math.min(bound, first));
-+    }
-+    final List<CompletableFuture<Long>> writes = log.append(entries);
-+    if (writes.isEmpty()) {
-+      overlappingAppendStart.set(bound);
-+      return CompletableFuture.completedFuture(null);
-+    }
-+    return JavaUtils.allOf(writes).whenComplete((v, e) -> {
-+      if (e == null) {
-+        overlappingAppendStart.set(Long.MAX_VALUE);
-+      }
-+    });
 +  }
 +
 +  /**
@@ -175,7 +127,7 @@
      final List<ConsecutiveIndices> entriesTermIndices = ConsecutiveIndices.convert(entries);
      if (!appendLogTermIndices.append(entriesTermIndices)) {
        // index already exists, return the last future
-@@ -1653,17 +1761,53 @@
+@@ -1653,9 +1727,41 @@
      }
  
  
@@ -185,8 +137,8 @@
 +    return appendLogFuture.updateAndGet(f -> f.handle((v, e) -> null).thenCombine(ready, (v, r) -> null)
 +            .thenComposeAsync(ignored -> writeToLog(term, previous, entries), serverExecutor))
          .whenComplete((v, e) -> appendLogTermIndices.removeExisting(entriesTermIndices));
-   }
- 
++  }
++
 +  private synchronized CompletableFuture<Void> writeToLog(long term, TermIndex previous, List<LogEntryProto> entries) {
 +    final long current = state.getCurrentTerm();
 +    if (current != term) {
@@ -211,15 +163,15 @@
 +            + " contradicts the log or the snapshot, which are committed up to " + settled));
 +      }
 +    }
-+    final CompletableFuture<Void> written = appendToLog(entries);
++    final CompletableFuture<Void> written = JavaUtils.allOf(state.getLog().append(entries));
 +    // A configuration takes effect when its entry enters the log. Upstream sets it when it checks the request, which
 +    // would leave the configuration of a dropped write in effect.
 +    state.updateConfiguration(entries);
 +    return written;
-+  }
-+
+   }
+ 
    private long checkInconsistentAppendEntries(TermIndex previous, List<LogEntryProto> entries) {
-     // Check if a snapshot installation through state machine is in progress.
+@@ -1663,7 +1769,11 @@
      final long installSnapshot = snapshotInstallationHandler.getInProgressInstallSnapshotIndex();
      if (installSnapshot != RaftLog.INVALID_LOG_INDEX) {
        LOG.info("{}: Failed appendEntries as snapshot ({}) installation is in progress", getMemberId(), installSnapshot);

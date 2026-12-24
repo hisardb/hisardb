@@ -24,6 +24,7 @@
  * keeps instead of shortening the file (M1-43).
  * The worker logs its slow steps and the time of each segment roll (M1-24).
  * After an install it runs the queued tasks instead of clearing them, and goes on after the log's end (M1-30).
+ * It reports no entry behind a pending truncation as flushed (M1-53).
  * Upstream report: RATIS-2890. The complete change is
  * ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
  */
@@ -60,10 +61,12 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.LinkedList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -186,6 +189,11 @@ class SegmentedRaftLogWorker {
   private volatile int flushBatchSize = 0;
   /** the largest index of the entry that has been flushed */
   private final RaftLogIndex flushIndex = new RaftLogIndex("flushIndex", 0);
+  /**
+   * HisarDB patch (M1-53): the first index of every truncation that has changed the log's cache, or is about to, and
+   * whose task has not lowered {@link #flushIndex} yet. A failed one stays: its segment files are in an unknown state.
+   */
+  private final List<Long> pendingTruncations = new CopyOnWriteArrayList<>();
   /** the index up to which cache can be evicted - max of snapshotIndex and
    * largest index in a closed segment */
   private final RaftLogIndex safeCacheEvictIndex = new RaftLogIndex("safeCacheEvictIndex", 0);
@@ -565,6 +573,16 @@ class SegmentedRaftLogWorker {
     return addIOTask(new WriteLog(entry, context));
   }
 
+  /** HisarDB patch (M1-53): called before the cache changes, so that no reader sees a new entry with the old index. */
+  void beginTruncation(long index) {
+    pendingTruncations.add(index);
+  }
+
+  /** HisarDB patch (M1-53): the truncation has lowered the flush index, or there was nothing to truncate. */
+  void endTruncation(long index) {
+    pendingTruncations.remove((Object) index);
+  }
+
   Task truncate(TruncationSegments ts, long index) {
     LOG.info("{}: Truncating segments {}, start index {}", name, ts, index);
     return addIOTask(new TruncateLog(ts, index));
@@ -848,10 +866,12 @@ class SegmentedRaftLogWorker {
 
   private class TruncateLog extends Task {
     private final TruncationSegments segments;
+    private final long index;
     private CompletableFuture<Void> stateMachineFuture = null;
 
     TruncateLog(TruncationSegments ts, long index) {
       this.segments = ts;
+      this.index = index;
       if (stateMachine != null) {
         // TruncateLog and WriteLog instance is created while taking a RaftLog write lock.
         // StateMachine call is made inside the constructor so that it is lock
@@ -926,6 +946,7 @@ class SegmentedRaftLogWorker {
         IOUtils.getFromFuture(stateMachineFuture, () -> this + "-truncateStateMachineData");
       }
       flushIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
+      endTruncation(index);
       safeCacheEvictIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
       postUpdateFlushedIndex(0);
     }
@@ -955,8 +976,16 @@ class SegmentedRaftLogWorker {
     }
   }
 
+  /**
+   * HisarDB patch (M1-53): an entry behind a pending truncation is not flushed, even if the flush index has not fallen
+   * yet. The pending ones are read first: one that is gone by then has lowered the flush index.
+   */
   long getFlushIndex() {
-    return flushIndex.get();
+    long bound = Long.MAX_VALUE;
+    for (long truncation : pendingTruncations) {
+      bound = Math.min(bound, truncation - 1);
+    }
+    return Math.min(bound, flushIndex.get());
   }
 
   long getSafeCacheEvictIndex() {

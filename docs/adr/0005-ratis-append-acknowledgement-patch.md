@@ -17,7 +17,7 @@ Raft safety and every HisarDB point, recovery and scan guarantee rest on a voter
 Build `hisardb-ratis-server`, a reactor module that is the upstream `ratis-server-3.2.1.jar` with `RaftServerImpl` recompiled from the 3.2.1 source plus a change of about 70 lines ([RaftServerImpl.patch](../../ratis-patch/RaftServerImpl.patch)):
 
 1. After the append future of a request completes, the follower computes the highest index of the request, its previous entry first and then its entries in order, that the log holds with the same term.
-2. It bounds that index by what is durable. The bound is the flush index, lowered to just below the first index of an append in progress that overlaps the log (which may truncate it). The append is marked before it changes the cache and unmarked when it completes. The bound is never lower than the snapshot index.
+2. It bounds that index by what is durable. The bound is the flush index, lowered to just below the first index of an append in progress that overlaps the log (which may truncate it). The append is marked before it changes the cache and unmarked when it completes. (Since M1-53 the log itself keeps this bound; see the amendment.) The bound is never lower than the snapshot index.
 3. The reply's `matchIndex` is the bounded index, and `nextIndex` follows from it.
 4. The follower's commit index moves no further than the bounded index, for heartbeats too.
 
@@ -179,6 +179,18 @@ The patch changes the already patched `RaftServerImpl`: a successful answer to a
 
 Evidence: a probe with 12 groups, 1 MiB values and slow modeled disks stopped with a group in this state for two minutes: the follower held entry 79 on disk and answered every heartbeat, and the leader's match index for it was unknown ([run 51399616659](https://github.com/hisardb/hisardb/actions/runs/51399616659)). What cost that leader the answer was not recorded. `PointLostAppendReplyIT` breaks the connection between the write and the answer, for a leader in office and for the first entry of a new one. Without the patch the entry did not commit within 20 s; with it, it commits. The measurement, repeated with the patch, finished in all six profiles ([run 51403777649](https://github.com/hisardb/hisardb/actions/runs/51403777649)). The independent review found no unsafe case. It names one side effect, by source: a late answer to a heartbeat can now raise the next index while the leader builds a request, which upstream guards against only from 3.4.0 on ([RATIS-2821](https://issues.apache.org/jira/browse/RATIS-2821)). Answers to entries could always do that. The sender then starts again and the follower may answer an install it does not need; no entry is lost. Upstream report: [drafted](../research/2026-12-23-ratis-lost-append-reply-jira-draft.md), not filed; master has the same code (source).
 
+### Amendment: the log bounds the flush index during a truncation (M1-53; approved by the maintainer on December 24, 2026)
+
+A truncation changes the log's cache at once, and the flush index falls only when the log worker has truncated the files. Step 2 of the decision bounds a follower's replies in between. A leader counts its own share of a majority by the raw flush index, so a voter that wins an election while its log still truncates counted its first entries before they were written. With the answer of one follower it committed them with a single durable copy. A loss of power at that moment, or of that follower, could then lose an acknowledged write.
+
+A follower starts no election while it has an append in progress. But a vote request of a later term replaces the follower's state and with it that count, so a truncation that outlasts an election timeout is enough. A leader's request for an election starts one too.
+
+The bound now belongs to the log. `SegmentedRaftLog.truncateImpl` registers the first index of the truncation before it changes the cache, `TruncateLog` removes it after it has lowered the flush index, and `getFlushIndex()` never reports an entry at or above a registered one. A failed truncation stays registered. Followers and leaders read the same value, so the mark of an overlapping append in `RaftServerImpl` (step 2) is gone. The terms are still read before the flush index.
+
+**Alternatives.** Making the election wait for the truncation: that is a second rule in another class, and it delays an election on the slow disk that caused the wait. Bounding only the leader's share in `LeaderStateImpl` and `RaftLogBase`: two more patched classes for the same rule.
+
+Evidence: `RatisAppendAcknowledgementTest.aNewLeaderDoesNotCountAnEntryBehindAPendingTruncation` runs two real servers and holds a truncation, once with a vote request in between and once with a requested election. Before the change the new leader committed and applied entries 3 to 5, of which it had written none.
+
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).
@@ -199,7 +211,7 @@ Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-
 ## Consequences
 
 * The follower no longer acknowledges or commits an entry it does not hold durably with the leader's term. This holds in the four overlap cases and the pending-truncation case of the probe and the regression test.
-* While an overlapping append is in progress, heartbeats commit nothing at or above its first index. The mark clears only when that append completes successfully. An append that fails or never completes also stalls every later append of the upstream append chain, so the mark adds no new stall.
+* While a truncation is pending, neither a heartbeat nor a new leader commits anything at or above its first index (M1-53). A truncation that fails keeps this bound; its log worker has stopped and writes nothing more.
 * A failed log write does not stop the division in Ratis 3.2.1 (source): the log worker fails that task and every later one and calls `notifyLogFailed`, while the follower keeps answering heartbeats. HisarDB therefore fails stop on `notifyLogFailed`, as an ambiguous install does ([ADR 0003](0003-follower-checkpoint-install.md) decision 6), except during its own orderly close (maintainer decision, December 8, 2026). A real write error of a follower's and of a leader's log on Linux took this path and exited with status 70 (M1-04b, [run 48100580058](https://github.com/hisardb/hisardb/actions/runs/48100580058)).
 * Below a snapshot nothing changes. Ratis refuses a request that reaches at or below the snapshot or commit index before the append. The bound never drops below the snapshot index. `syncWithSnapshot` sets the flush index to an installed snapshot's index. A test covers a follower restored from a snapshot with an empty log, and the follower-install integration classes pass.
 * A skipped request is answered with a lower `matchIndex`. The leader keeps its optimistic next index, the follower's next request or heartbeat gets INCONSISTENCY, and the leader steps back to the acknowledged index. After a newer-term collision the follower walks back entry by entry until the leader resends from the divergence, which costs round trips but not safety. Neither path was measured in a running cluster.

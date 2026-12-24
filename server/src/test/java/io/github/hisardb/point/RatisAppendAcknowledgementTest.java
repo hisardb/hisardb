@@ -29,6 +29,7 @@ import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
 import org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto;
 import org.apache.ratis.proto.RaftProtos.RequestVoteRequestProto;
 import org.apache.ratis.proto.RaftProtos.RoleInfoProto;
+import org.apache.ratis.proto.RaftProtos.StartLeaderElectionRequestProto;
 import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
 import org.apache.ratis.proto.RaftProtos.TermIndexProto;
 import org.apache.ratis.protocol.ClientId;
@@ -54,6 +55,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A Ratis follower acknowledges and commits only entries it holds durably with the leader's terms (M1-05).
@@ -560,6 +562,83 @@ class RatisAppendAcknowledgementTest {
         }
         assertEquals(List.of("t1/0", "t2/1", "t2/2"), durableLog(properties, follower, group,
                 new HeldFlushStateMachine(), 0), "the log on disk after a restart");
+    }
+
+    /**
+     * A voter wins an election while its log still truncates (M1-53). The flush index falls only when the truncation
+     * ends, and the entry with which the leader starts its term lies below the old one. The leader must not count that
+     * entry as its own before it is written: with one follower it would be committed with a single durable copy.
+     *
+     * <p>A follower starts no election by itself while an append is in progress, and the append waits for the truncation.
+     * But a vote request of a later term makes it forget the appends in progress, and a leader can ask for an election.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @Timeout(90)
+    void aNewLeaderDoesNotCountAnEntryBehindAPendingTruncation(boolean requested, @TempDir Path directory)
+            throws Exception {
+        // The new leader's first entry follows what the append left in the log's cache.
+        long start = 5;
+        RaftPeer candidate = peer("candidate");
+        RaftPeer voter = peer("voter");
+        RaftPeer next = peer("next");
+        RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), candidate, voter, next);
+        RaftProperties properties = properties(directory.resolve("candidate"), candidate);
+        RaftProperties others = properties(directory.resolve("voter"), voter);
+        // Both follow as long as they hear from the leaders that the test plays, and then vote for another one.
+        for (var each : List.of(properties, others)) {
+            RaftServerConfigKeys.Rpc.setTimeoutMin(each, TimeDuration.valueOf(1, TimeUnit.SECONDS));
+            RaftServerConfigKeys.Rpc.setTimeoutMax(each, TimeDuration.valueOf(2, TimeUnit.SECONDS));
+        }
+        var stateMachine = new HeldFlushStateMachine();
+        try (RaftServer other = start(others, voter, group,
+                new HeldFlushStateMachine(), RaftStorage.StartupOption.FORMAT);
+                RaftServer server = start(properties, candidate, group, stateMachine,
+                        RaftStorage.StartupOption.FORMAT)) {
+            var division = server.getDivision(group.getGroupId());
+            RaftLog log = division.getRaftLog();
+            RaftLog othersLog = other.getDivision(group.getGroupId()).getRaftLog();
+            var old = appendWhenReady(server, request(group, voter, candidate, 1, 1, null, 0, 5, 0))
+                    .get(20, TimeUnit.SECONDS);
+            assertEquals(5, old.getMatchIndex(), "entries 0..5 of term 1 are durable");
+            // Ratis does not count the vote of a voter whose log is empty.
+            appendWhenReady(other, request(group, next, voter, 1, 1, null, 0, 2, 0)).get(20, TimeUnit.SECONDS);
+
+            stateMachine.holdTruncate = true;
+            server.appendEntriesAsync(request(group, next, candidate, 2, 2, termIndex(1, 2), 3, 4, 0));
+            assertTrue(stateMachine.truncateHeld.await(20, TimeUnit.SECONDS), "the log truncates at 3");
+            await(() -> hasTerm(log, 2, 4), "the entries of term 2 are in the log cache");
+            if (requested) {
+                assertTrue(server.startLeaderElection(StartLeaderElectionRequestProto.newBuilder()
+                        .setServerRequest(request(group, next, candidate, 3, 2, null, 1, 0, 0).getServerRequest())
+                        .setLeaderLastEntry(termIndex(2, 4)).build()).getServerReply().getSuccess());
+            } else {
+                assertFalse(server.requestVote(RequestVoteRequestProto.newBuilder()
+                        .setServerRequest(request(group, voter, candidate, 3, 3, null, 1, 0, 0).getServerRequest())
+                        .setCandidateTerm(3).setCandidateLastEntry(termIndex(1, 2)).build()).getServerReply()
+                        .getSuccess(), "the other voter's log is behind");
+            }
+            await(() -> division.getInfo().isLeader() && hasTerm(othersLog, division.getInfo().getCurrentTerm(), start)
+                    && othersLog.getFlushIndex() >= start, "the voter wins, and the other one holds its first entry");
+            assertTrue(hasTerm(log, division.getInfo().getCurrentTerm(), start), "that entry is in the leader's cache");
+            TimeUnit.MILLISECONDS.sleep(1_000);
+            assertTrue(log.getLastCommittedIndex() < 3, "the leader's own entries are not written, only one other voter "
+                    + "holds them, and still it committed up to " + log.getLastCommittedIndex());
+            assertTrue(stateMachine.getLastAppliedTermIndex().getIndex() < 3, "nothing from index 3 on is applied");
+            assertTrue(log.getFlushIndex() < 3, "nothing from index 3 on is flushed: " + log.getFlushIndex());
+
+            stateMachine.releaseTruncate.complete(null);
+            await(() -> log.getLastCommittedIndex() >= start, "it commits once its log is durable");
+            assertTrue(log.getFlushIndex() >= start);
+        }
+    }
+
+    private static void await(java.util.function.BooleanSupplier condition, String what) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (!condition.getAsBoolean()) {
+            assertTrue(System.nanoTime() < deadline, what);
+            TimeUnit.MILLISECONDS.sleep(10);
+        }
     }
 
     /** gRPC delivers the requests of two streams on two threads. */
