@@ -512,7 +512,49 @@ class SegmentedRaftLogWorker {
   }
 
   // Prototype, not for main (M1-51): a durable mark of the last synced entry, before anything counts it as flushed.
-  private static final boolean PROTO_MARK = Boolean.getBoolean("proto.mark");
+  private static final String PROTO_MARK_MODE = System.getProperty("proto.mark", "false"); // true, direct
+  private static final boolean PROTO_MARK = !PROTO_MARK_MODE.equals("false");
+  private static final boolean PROTO_DIRECT = PROTO_MARK_MODE.equals("direct");
+  private static final int DIRECT_BYTES = 4096;
+  private java.nio.channels.FileChannel directMark;
+  private ByteBuffer[] directBuffers;
+  private ExecutorService directSecond;
+
+  private void writeDirectCopy(int copy, long index) {
+    try {
+      final ByteBuffer b = directBuffers[copy];
+      b.clear();
+      b.putLong(0, index).putLong(8, System.nanoTime());
+      final int written = directMark.write(b, (long) copy * MARK_DISTANCE);
+      Preconditions.assertTrue(written == DIRECT_BYTES, "Wrote %s bytes of the mark", written);
+    } catch (IOException e) {
+      throw new java.io.UncheckedIOException(e);
+    }
+  }
+
+  /** Both copies at once, past the page cache. O_DSYNC lets the kernel force each write instead of a flush. */
+  private void writeDirectMark() throws IOException {
+    if (directMark == null) {
+      directMark = java.nio.channels.FileChannel.open(
+          storage.getStorageDir().getRoot().toPath().resolve("log-mark"), java.nio.file.StandardOpenOption.WRITE,
+          java.nio.file.StandardOpenOption.DSYNC, com.sun.nio.file.ExtendedOpenOption.DIRECT);
+      directBuffers = new ByteBuffer[2];
+      for (int i = 0; i < 2; i++) {
+        directBuffers[i] = ByteBuffer.allocateDirect(2 * DIRECT_BYTES).alignedSlice(DIRECT_BYTES).limit(DIRECT_BYTES)
+            .slice().alignedSlice(DIRECT_BYTES);
+      }
+      directSecond = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+        final Thread t = new Thread(r, name + "-mark");
+        t.setDaemon(true);
+        return t;
+      });
+    }
+    final long index = lastWrittenIndex;
+    final CompletableFuture<Void> second = CompletableFuture.runAsync(() -> writeDirectCopy(1, index), directSecond);
+    writeDirectCopy(0, index);
+    IOUtils.getFromFuture(second, () -> this + "-second mark");
+  }
+
   private static final int MARK_BYTES = 512;
   private static final int MARK_DISTANCE = 1 << 20;
   private java.nio.channels.FileChannel mark;
@@ -530,6 +572,10 @@ class SegmentedRaftLogWorker {
     if (stateMachine != null) {
       // The probe's delay of a slow disk sits here. The second sync has to pay it as well.
       IOUtils.getFromFuture(stateMachine.data().flush(lastWrittenIndex), () -> this + "-mark");
+    }
+    if (PROTO_DIRECT) {
+      writeDirectMark();
+      return;
     }
     for (int copy = 0; copy < 2; copy++) {
       markBuffer.clear();

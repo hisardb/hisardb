@@ -74,7 +74,7 @@ on:
         default: '["load 3 2000"]'
         type: string
       node_options:
-        description: 'SnapshotAcceptance: more options for the JVM of each node'
+        description: 'SnapshotAcceptance: more options for the JVM of each node. NAME=OPTIONS|NAME=OPTIONS runs each on every machine, in another order on each'
         default: ''
         type: string
 
@@ -389,12 +389,12 @@ jobs:
     if: inputs.probe == 'SnapshotAcceptance'
     name: Snapshot acceptance, ${{ matrix.series }}, machine ${{ matrix.machine }} (Linux x86-64, JDK 25)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         series: ${{ fromJSON(inputs.series) }}
-        machine: [1, 2, 3]
+        machine: [1, 2, 3, 4, 5, 6]
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -419,12 +419,26 @@ jobs:
           NODE_OPTIONS: ${{ inputs.node_options }}
         run: |
           [[ "$SERIES" =~ ^(load|faults|two|heap)\ [36]\ [0-9]+$ && "$SECONDS_EACH" =~ ^[0-9]+$ \
-            && "$NODE_OPTIONS" =~ ^[-+:=.A-Za-z0-9\ ]*$ ]] \
+            && "$NODE_OPTIONS" =~ ^[-+:=.A-Za-z0-9\ \|]*$ ]] \
             || { echo "Invalid inputs"; exit 1; }
           read -r mode nodes round_trip <<< "$SERIES"
-          scripts/research/snapshot_acceptance.sh \
-            "$PWD/server/target/test-classes:$PWD/server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
-            "$mode" "$SECONDS_EACH" "$nodes" "$round_trip" "$MACHINE" "$NODE_OPTIONS"
+          classpath="$PWD/server/target/test-classes:$PWD/server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")"
+          if [[ "$NODE_OPTIONS" != *"|"* ]]; then
+            scripts/research/snapshot_acceptance.sh "$classpath" "$mode" "$SECONDS_EACH" "$nodes" "$round_trip" \
+              "$MACHINE" "$NODE_OPTIONS"
+            exit
+          fi
+          IFS='|' read -r -a variants <<< "$NODE_OPTIONS"
+          # Three variants have six orders. Every machine takes another one.
+          orders=("0 1 2" "2 1 0" "1 2 0" "0 2 1" "2 0 1" "1 0 2")
+          failed=0
+          for i in ${orders[$(((MACHINE - 1) % 6))]}; do
+            [[ -n "${variants[$i]:-}" ]] || continue
+            echo "VARIANT ${variants[$i]%%=*}"
+            scripts/research/snapshot_acceptance.sh "$classpath" "$mode" "$SECONDS_EACH" "$nodes" "$round_trip" \
+              "$MACHINE" "${variants[$i]#*=}" || failed=1
+          done
+          exit "$failed"
 
   # What the mark of the last synced log entry costs by the way it is written (M1-51).
   mark-write:
