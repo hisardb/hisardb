@@ -58,13 +58,16 @@ abstract class PlacementProcesses implements AutoCloseable {
     final long began = System.nanoTime();
     long installs;
     private final int lifeSeconds;
-    private final String[] options;
 
-    /** Every process ends by itself after {@code lifeSeconds}. {@code options} go to its JVM. */
-    PlacementProcesses(Path directory, int lifeSeconds, String... options) throws Exception {
+    /** Options for the JVM of a node that starts now. */
+    List<String> options(int node) {
+        return List.of();
+    }
+
+    /** Every process ends by itself after {@code lifeSeconds}. */
+    PlacementProcesses(Path directory, int lifeSeconds) throws Exception {
         this.directory = directory;
         this.lifeSeconds = lifeSeconds;
-        this.options = options;
         var ranges = new ArrayList<KeyspaceMap.Range>();
         var ids = peers.stream().map(peer -> peer.getId().toString()).toList();
         for (int g = 0; g < LETTERS.length(); g++) {
@@ -128,7 +131,7 @@ abstract class PlacementProcesses implements AutoCloseable {
             Files.createFile(console);
         }
         var process = new PlacementNodeProcess(root(node), mapFile, map, peers, node, console, lifeSeconds,
-                options);
+                options(node));
         synchronized (everStarted) {
             everStarted.add(process);
         }

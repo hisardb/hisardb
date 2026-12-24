@@ -103,6 +103,8 @@ class SnapshotHistoryStormIT {
         private final ConcurrentLinkedQueue<Read> gets = new ConcurrentLinkedQueue<>();
         private final AtomicReferenceArray<String> lastWritten = new AtomicReferenceArray<>(WRITERS);
         private final AtomicInteger mutations = new AtomicInteger();
+        private final AtomicInteger deadPaths = new AtomicInteger();
+        private int deadPathFrom = -1;
         private final LongAdder noSnapshot = new LongAdder();
         private final LongAdder lostParts = new LongAdder();
         private final long[] coordinated = new long[NODES];
@@ -110,9 +112,31 @@ class SnapshotHistoryStormIT {
         private volatile boolean ended;
 
         Run(Path directory, long seed) throws Exception {
-            super(directory, SECONDS + 1_200, "-D" + PlacementNodeProcess.SNAPSHOTS + "=true");
+            super(directory, SECONDS + 1_200);
             this.seed = seed;
             random = new Random(seed);
+        }
+
+        /**
+         * Often one node does not reach another one for snapshots, until it starts again. If that one coordinates, the
+         * scans of the first go to a second coordinator, which works beside it for all that time and reaches the same
+         * groups. One dead path at a time, because a scan needs a node that reaches all of its groups.
+         */
+        @Override
+        List<String> options(int node) {
+            var options = new ArrayList<>(List.of("-D" + PlacementNodeProcess.SNAPSHOTS + "=true"));
+            synchronized (deadPaths) {
+                if (deadPathFrom < 0 || deadPathFrom == node) {
+                    boolean dead = deadPaths.incrementAndGet() % 3 != 0;
+                    deadPathFrom = dead ? node : -1;
+                    if (dead) {
+                        // At first the map's leader of group 0 coordinates, and that is node 0.
+                        int to = node == 0 ? 1 + deadPaths.get() % 2 : 0;
+                        options.add("-D" + PlacementNodeProcess.DEAD_PATH + "=" + peers.get(to).getId());
+                    }
+                }
+            }
+            return options;
         }
 
         private interface Work {
@@ -180,7 +204,7 @@ class SnapshotHistoryStormIT {
                     + writes.stream().filter(write -> write.end() == SnapshotHistory.UNKNOWN).count() + " scans="
                     + scans.size() + " of several groups=" + wide + " gets=" + gets.size() + " no snapshot=" + noSnapshot
                     + " lost parts=" + lostParts + " coordinated=" + Arrays.toString(coordinated) + " refused=" + refused
-                    + " faults=" + met + " longest time without a snapshot=" + pause() + "ms checked in "
+                    + " faults=" + met + " dead path from=" + deadPathFrom + " draws=" + deadPaths + " longest time without a snapshot=" + pause() + "ms checked in "
                     + millis(System.nanoTime() - started) + "ms");
             assertTrue(violation.isEmpty(), () -> violation.orElseThrow());
             oneLeaderPerTerm();

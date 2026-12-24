@@ -23,6 +23,8 @@ class SnapshotHistoryTest {
         assertTrue(ok(writes, read(5, 40, "a", 1, "b", 0)));
         assertTrue(ok(writes, read(5, 40, "a", 0, "b", 0)));
         assertTrue(!ok(writes, read(5, 40, "a", 0, "b", 1)), "it saw the second write and not the first");
+        assertTrue(SnapshotHistory.check(writes, List.of(read(5, 40, "a", 0, "b", 1), read(50, 60, "a", 1, "b", 1)))
+                .orElseThrow().lines().count() == 4, "it names the read and the two writes, and nothing that follows");
         // Neither one ended before the other began.
         assertTrue(ok(List.of(new Write("a", 1, 0, 25), new Write("b", 1, 20, 30)), read(5, 40, "a", 0, "b", 1)));
         assertTrue(ok(List.of(new Write("a", 1, 0, 20), new Write("b", 1, 20, 30)), read(5, 40, "a", 0, "b", 1)));

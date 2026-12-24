@@ -37,6 +37,8 @@ import org.apache.ratis.util.TimeDuration;
 final class PlacementNodeProcess implements AutoCloseable {
     /** An option for the JVM of a node: it takes part in snapshots over several groups. */
     static final String SNAPSHOTS = "hisardb.test.snapshots";
+    /** The ID of a node that this one does not reach for snapshots: it connects, and nobody answers. */
+    static final String DEAD_PATH = "hisardb.test.dead-path";
     private static final String ANSWER = "@@";
 
     private final Process process;
@@ -46,11 +48,11 @@ final class PlacementNodeProcess implements AutoCloseable {
     private volatile ManagedChannel channel;
 
     PlacementNodeProcess(Path root, Path mapFile, KeyspaceMap map, List<RaftPeer> peers, int node, Path console,
-            int seconds, String... options) throws Exception {
+            int seconds, List<String> options) throws Exception {
         this.console = console;
         var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "--enable-native-access=ALL-UNNAMED", "-Xmx512m"));
-        command.addAll(List.of(options));
+        command.addAll(options);
         command.addAll(List.of(
                 "-D" + io.github.hisardb.testlog.ChildLogProvider.LEVEL_PROPERTY + "=INFO", "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
@@ -230,7 +232,13 @@ final class PlacementNodeProcess implements AutoCloseable {
                 start.get();
             }
             if (Boolean.getBoolean(SNAPSHOTS)) {
-                host.startSnapshots(addresses);
+                var reached = new java.util.HashMap<>(addresses);
+                if (System.getProperty(DEAD_PATH) != null) {
+                    // Stays open for as long as the process runs.
+                    reached.put(System.getProperty(DEAD_PATH), "127.0.0.1:" + new java.net.ServerSocket(0, 50,
+                            java.net.InetAddress.getLoopbackAddress()).getLocalPort());
+                }
+                host.startSnapshots(reached);
             }
             var server = host.serveLoopback(Clock.systemUTC());
             System.out.println(ANSWER + server.getPort());

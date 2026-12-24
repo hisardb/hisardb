@@ -51,7 +51,7 @@ final class SnapshotHistory {
             Write last = null;
             for (var write : versions.values()) {
                 if (write.version() != (last == null ? 1 : last.version() + 1) || last != null
-                        && (last.end() == UNKNOWN || last.end() >= write.start())) {
+                        && (last.end() == UNKNOWN || last.end() > write.start())) {
                     throw new IllegalArgumentException("The write " + write + " did not wait for " + last);
                 }
                 last = write;
@@ -140,7 +140,7 @@ final class SnapshotHistory {
         }
     }
 
-    /** Takes away whatever has nothing before it. What is left at the end holds a cycle. */
+    /** Takes away whatever has nothing before it, then whatever has nothing after it. What is left holds a cycle. */
     private Optional<String> cycle() {
         int[] before = new int[after.size()];
         after.forEach(nodes -> nodes.forEach(node -> before[node]++));
@@ -161,6 +161,29 @@ final class SnapshotHistory {
         }
         if (left == 0) {
             return Optional.empty();
+        }
+        var earlier = new ArrayList<List<Integer>>();
+        after.forEach(any -> earlier.add(new ArrayList<>()));
+        int[] behind = new int[before.length];
+        for (int node = 0; node < before.length; node++) {
+            for (int next : before[node] > 0 ? after.get(node) : List.<Integer>of()) {
+                earlier.get(next).add(node);
+                behind[node]++;
+            }
+        }
+        for (int node = 0; node < before.length; node++) {
+            if (before[node] > 0 && behind[node] == 0) {
+                free.add(node);
+            }
+        }
+        while (!free.isEmpty()) {
+            int node = free.remove();
+            before[node] = 0;
+            for (int previous : earlier.get(node)) {
+                if (--behind[previous] == 0) {
+                    free.add(previous);
+                }
+            }
         }
         // The shortest one, so that somebody can read it. A few starts are enough.
         List<Integer> shortest = null;
