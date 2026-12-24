@@ -56,6 +56,9 @@ final class StorageSpace implements AutoCloseable {
         /** Releases the pinned scan views, whose snapshots hold back space. */
         void releaseViews();
 
+        /** Space is low: ends the views that are kept longer than their first time. */
+        default void releaseExtendedViews() {}
+
         /** Reading the free space failed with an I/O error of the local storage, which fails stop (ADR 0007). */
         default void probeFailed(Throwable failure) {}
 
@@ -173,6 +176,8 @@ final class StorageSpace implements AutoCloseable {
             if (now == Level.CRITICAL) {
                 runQuietly(() -> actions.cancelCompaction());
                 runQuietly(() -> actions.releaseViews());
+            } else {
+                runQuietly(() -> actions.releaseExtendedViews());
             }
         }
         return now;

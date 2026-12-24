@@ -927,6 +927,7 @@ final class RocksPointStore implements AutoCloseable {
 
     private void persist(WriteBatch batch, State next) throws RocksDBException {
         db.write(writes, batch);
+        pins.wrote(batch.getDataSize());
         state = next;
         if (pendingProfile != null) {
             storedProfile = pendingProfile;

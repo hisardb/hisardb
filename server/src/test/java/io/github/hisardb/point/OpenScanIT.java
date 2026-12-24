@@ -10,6 +10,8 @@ import io.github.hisardb.v1.CloseScanRequest;
 import io.github.hisardb.v1.OpenScanRequest;
 import io.github.hisardb.v1.OpenScanResponse;
 import io.github.hisardb.v1.PointServiceGrpc;
+import io.github.hisardb.v1.RenewScanRequest;
+import io.github.hisardb.v1.RenewedScan;
 import io.github.hisardb.v1.Route;
 import io.github.hisardb.v1.ScanPart;
 import io.github.hisardb.v1.ScanRequest;
@@ -28,6 +30,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import org.apache.ratis.conf.RaftProperties;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -129,6 +133,98 @@ class OpenScanIT {
         }
     }
 
+    /** ADR 0013, "How long a client may read": signs keep a scan, and each limit ends one that never stops. */
+    @Test
+    void aScanLivesOnTheSignsOfItsClientUntilALimitEndsIt() throws Exception {
+        try (var cluster = cluster(properties -> {
+            properties.setLong(RatisPointNode.SCAN_LEASE_KEY, 3_000);
+            properties.setLong(RatisPointNode.SCAN_MAX_AGE_KEY, 12_000);
+            properties.setLong(RatisPointNode.SCAN_WRITTEN_KEY, 500_000);
+        }); var clients = new Clients(cluster)) {
+            for (int group = 0; group < GROUPS; group++) {
+                for (int row = 0; row < 3; row++) {
+                    write(cluster, group, group + "-" + row, "old");
+                }
+            }
+            // One part after the other, for longer than two leases. The parts that wait are renewed.
+            var opened = clients.stub(0).openScan(request(null, null, 1));
+            var silent = clients.stub(1).openScan(request("0", "1", 1)).getParts(0);
+            write(cluster, 3, "3-0", "new");
+            long began = System.nanoTime();
+            var values = new ArrayList<String>();
+            for (var part : opened.getPartsList()) {
+                var token = part.getToken();
+                while (token != null) {
+                    var page = clients.of(part).scan(ScanRequest.newBuilder().setContinuation(token).build());
+                    page.getRowsList().forEach(row -> values.add(row.getValue().toStringUtf8()));
+                    token = page.hasContinuation() ? page.getContinuation() : null;
+                    Thread.sleep(600);
+                    for (var waiting : opened.getPartsList().subList(opened.getPartsList().indexOf(part) + 1, GROUPS)) {
+                        var live = renew(clients, waiting).getLive();
+                        assertTrue(live.getMillisWithoutSign() > 2_000 && live.getMillisWithoutSign() <= 3_000, "" + live);
+                        assertTrue(live.getMillisAtMost() <= 12_000, "" + live);
+                    }
+                }
+            }
+            assertTrue(System.nanoTime() - began > TimeUnit.SECONDS.toNanos(6));
+            assertEquals(java.util.Collections.nCopies(3 * GROUPS, "old"), values);
+            assertEquals("NO_SIGN", renew(clients, silent).getEnded().getReason());
+            ended(clients, silent, "NO_SIGN");
+
+            // A client that never stops. Nothing is written meanwhile, so its age ends it.
+            var endless = clients.stub(2).openScan(request("1", "2", 1)).getParts(0);
+            began = System.nanoTime();
+            while (renew(clients, endless).hasLive()) {
+                Thread.sleep(200);
+            }
+            long lived = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began);
+            assertTrue(lived > 10_000 && lived < 13_000, "it lived " + lived + " ms");
+            ended(clients, endless, "MAX_AGE");
+
+            // Two groups together write more than the limit. No group alone does.
+            var both = clients.stub(2).openScan(request("1", "3", 1));
+            for (int i = 0; i < 20; i++) {
+                Thread.sleep(200);
+                both.getPartsList().forEach(part -> assertTrue(renew(clients, part).hasLive()));
+            }
+            for (int i = 0; i < 3; i++) {
+                write(cluster, 1, "1-0", "v".repeat(100_000));
+                write(cluster, 2, "2-0", "v".repeat(100_000));
+            }
+            boolean one = both.getParts(0).getNode().equals(both.getParts(1).getNode());
+            Thread.sleep(2_500);
+            if (one) {
+                assertTrue(both.getPartsList().stream().anyMatch(part ->
+                        renew(clients, part).getEnded().getReason().equals("WRITTEN_BYTES")));
+            }
+            for (int i = 0; i < 6; i++) {
+                write(cluster, 1, "1-0", "v".repeat(100_000));
+            }
+            cluster.await(() -> renew(clients, both.getParts(0)).getEnded().getReason().equals("WRITTEN_BYTES"),
+                    "the group alone writes more than the limit");
+            ended(clients, both.getParts(0), "WRITTEN_BYTES");
+
+            assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(StatusRuntimeException.class, () -> clients.stub(0)
+                    .renewScan(RenewScanRequest.getDefaultInstance())).getStatus().getCode());
+            assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(StatusRuntimeException.class, () -> clients.stub(0)
+                    .renewScan(RenewScanRequest.newBuilder().addContinuations(ByteString.copyFromUtf8("\001x")).build()))
+                    .getStatus().getCode());
+            clean(cluster);
+        }
+    }
+
+    private static RenewedScan renew(Clients clients, ScanPart part) {
+        return clients.of(part).renewScan(RenewScanRequest.newBuilder().addContinuations(part.getToken()).build())
+                .getScans(0);
+    }
+
+    private static void ended(Clients clients, ScanPart part, String reason) {
+        var lost = assertThrows(StatusRuntimeException.class, () -> clients.of(part).scan(ScanRequest.newBuilder()
+                .setContinuation(part.getToken()).build()));
+        assertEquals(PointRpcService.SCAN_RESTART_REQUIRED, reason(lost));
+        assertEquals(reason, lost.getTrailers().get(PointRpcService.SCAN_ENDED));
+    }
+
     @Test
     void aPartWhoseLeaderChangesNeedsANewScan() throws Exception {
         try (var cluster = cluster(); var clients = new Clients(cluster)) {
@@ -158,8 +254,15 @@ class OpenScanIT {
     // Helpers
 
     private HostCluster cluster() throws Exception {
+        return cluster(properties -> {});
+    }
+
+    private HostCluster cluster(Consumer<RaftProperties> tuning) throws Exception {
         var cluster = new HostCluster(directory, GROUPS,
-                properties -> properties.setBoolean(RatisPointHost.SNAPSHOTS_KEY, true), "1", "2", "3");
+                properties -> {
+                    properties.setBoolean(RatisPointHost.SNAPSHOTS_KEY, true);
+                    tuning.accept(properties);
+                }, "1", "2", "3");
         cluster.startAll();
         var addresses = new HashMap<String, String>();
         cluster.peers.forEach(peer -> addresses.put(peer.getId().toString(), peer.getAddress()));

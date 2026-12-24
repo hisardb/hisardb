@@ -58,6 +58,7 @@ final class ProcessLimits implements AutoCloseable {
     private final Turns handovers = new Turns(1);
     /** The answers that rounds of snapshots over several groups keep back. */
     private final HeldBytes heldAnswers = new HeldBytes(HeldBytes.MAX);
+    private final ExtendedViews extendedViews = new ExtendedViews();
     /** The voters whose need was checked when they started and that did not end since. Guarded by this. */
     private final Set<RaftGroupId> admitted = new HashSet<>();
     /** Free bytes that arriving images will still use, and that nobody else may count on. Guarded by this. */
@@ -156,6 +157,11 @@ final class ProcessLimits implements AutoCloseable {
 
     HeldBytes heldAnswers() {
         return heldAnswers;
+    }
+
+    /** The scan views of all groups that only the signs of their clients keep. */
+    ExtendedViews extendedViews() {
+        return extendedViews;
     }
 
     Turns checkpoints() {

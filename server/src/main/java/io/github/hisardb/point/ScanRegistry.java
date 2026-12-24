@@ -33,10 +33,24 @@ final class ScanRegistry implements AutoCloseable {
     static final int MAX_PINS = 64;
     /** Views of the group. The scans of one round share a pin, so there can be more views than pins. */
     static final int MAX_VIEWS = 4_096;
+    /** How long a view stays after its reservation and after each sign of its client. */
     static final Duration LEASE = Duration.ofSeconds(30);
+    /** No sign keeps a view longer than this from its reservation. */
+    static final Duration MAX_AGE = Duration.ofMinutes(10);
     static final Duration SWEEP = Duration.ofSeconds(1);
     /** The attempts that are remembered as over, the last ones. A round has one attempt at a time in each group. */
     static final int OVER = 1_024;
+    /** The views whose end is remembered with its reason, the last ones. */
+    static final int ENDED = 1_024;
+
+    /** Why the registry ended a view that its client may still need. */
+    enum End { NO_SIGN, MAX_AGE, WRITTEN_BYTES, LOW_SPACE }
+
+    /** The oldest view that is kept longer than {@link #LEASE}: its age and the bytes written since its pin. */
+    record Extended(long age, long written, Object snapshot) {}
+
+    /** How long a view stays without another sign, and with any number of them. */
+    record Left(Duration withoutSign, Duration atMost) {}
 
     /**
      * How long a view stays after its terminal continuation page: long enough to replay a lost terminal response after
@@ -54,6 +68,15 @@ final class ScanRegistry implements AutoCloseable {
     private final AnswerHold hold;
     /** Attempts that are over, also those whose request for a pin has not arrived. No round uses an ID again. */
     private final LinkedHashSet<ByteString> over = new LinkedHashSet<>();
+    private final Map<ByteString, End> ended = new java.util.LinkedHashMap<>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<ByteString, End> eldest) {
+            return size() > ENDED;
+        }
+    };
+    private long maxAgeNanos;
+    /** Runs with each sweep, outside the monitor. */
+    private Runnable sweeps = () -> {};
     private long releaseFailures;
     private ScheduledExecutorService sweeper;
     private boolean closed;
@@ -139,7 +162,17 @@ final class ScanRegistry implements AutoCloseable {
         this.maxPins = maxPins;
         this.leaseNanos = lease.toNanos();
         this.terminalHoldNanos = terminalHold.toNanos();
+        this.maxAgeNanos = Math.max(leaseNanos, MAX_AGE.toNanos());
         this.hold = Objects.requireNonNull(hold, "hold");
+    }
+
+    /** Before the first reservation. {@code sweeps} runs about once a second and holds no lock of this registry. */
+    synchronized void useLimits(Duration maxAge, Runnable sweeps) {
+        if (maxAge.toNanos() < leaseNanos) {
+            throw new IllegalArgumentException("The greatest age of a scan view is shorter than its lease");
+        }
+        this.maxAgeNanos = maxAge.toNanos();
+        this.sweeps = Objects.requireNonNull(sweeps, "sweeps");
     }
 
     /** What keeps the answers of this group back during a round. */
@@ -161,6 +194,7 @@ final class ScanRegistry implements AutoCloseable {
         sweeper.scheduleWithFixedDelay(() -> {
             try {
                 expire();
+                sweeps.run();
             } catch (RuntimeException unexpected) {
                 countReleaseFailure();
             }
@@ -169,7 +203,7 @@ final class ScanRegistry implements AutoCloseable {
 
     /**
      * Reserves a pin for a scan that the caller is about to submit as leader of {@code term} on the store
-     * {@code generation}. The lease starts now and is not renewed. Returns the new random scan ID.
+     * {@code generation}. The lease starts now. Returns the new random scan ID.
      */
     synchronized ByteString reserve(ScanQuery query, long term, ByteString generation) throws IOException {
         Objects.requireNonNull(query, "query");
@@ -360,6 +394,73 @@ final class ScanRegistry implements AutoCloseable {
     }
 
     /**
+     * The client of a captured view needs it still: it stays for another lease, but not beyond its greatest age. A
+     * view whose last page was read keeps its end. Returns nothing if there is no such view.
+     */
+    synchronized Optional<Left> sign(ByteString scanId) {
+        var view = live(scanId);
+        if (view == null || !view.captured()) {
+            return Optional.empty();
+        }
+        long now = nanos.getAsLong();
+        long atMost = view.received + maxAgeNanos - now;
+        if (!view.finished) {
+            view.deadline = now + Math.min(leaseNanos, atMost);
+        }
+        return Optional.of(new Left(Duration.ofNanos(view.deadline - now),
+                Duration.ofNanos(view.finished ? view.deadline - now : atMost)));
+    }
+
+    /** Why this registry ended the view, if it did and still knows. */
+    synchronized Optional<End> ended(ByteString scanId) {
+        return Optional.ofNullable(ended.get(scanId));
+    }
+
+    /** The oldest captured view that has outlived the first lease. */
+    synchronized Optional<Extended> oldestExtended() {
+        expireLocked();
+        long now = nanos.getAsLong();
+        View oldest = null;
+        for (var view : views.values()) {
+            if (extended(view, now) && (oldest == null || view.received - oldest.received < 0)) {
+                oldest = view;
+            }
+        }
+        return Optional.ofNullable(oldest).map(view -> new Extended(now - view.received,
+                view.snapshot.pins.writtenSince(view.snapshot.pin), view.snapshot));
+    }
+
+    private boolean extended(View view, long now) {
+        return view.captured() && now - view.received > leaseNanos;
+    }
+
+    /** Ends the views of this snapshot because of the bytes written since its pin. */
+    synchronized void end(Extended oldest) {
+        endWhere(view -> view.snapshot == oldest.snapshot(), End.WRITTEN_BYTES);
+    }
+
+    /** Ends the views that have outlived the first lease, because space is low. */
+    synchronized void endExtended() {
+        long now = nanos.getAsLong();
+        endWhere(view -> extended(view, now), End.LOW_SPACE);
+    }
+
+    /** Ends everything because space is below the reserve. */
+    synchronized void endAll() {
+        endWhere(view -> true, End.LOW_SPACE);
+    }
+
+    private void endWhere(java.util.function.Predicate<View> condition, End reason) {
+        releaseWhere(view -> {
+            boolean ends = condition.test(view);
+            if (ends) {
+                ended.put(view.scanId, reason);
+            }
+            return ends;
+        });
+    }
+
+    /**
      * Records that the terminal continuation page of a captured view was read. The view then stays only for
      * {@link #TERMINAL_HOLD}, within its lease, so that the same token can replay a lost terminal response, and it is
      * the first to go when a new scan finds every pin in use. A replay calls this again; it never extends the hold.
@@ -427,10 +528,14 @@ final class ScanRegistry implements AutoCloseable {
         }
     }
 
+    synchronized boolean isClosed() {
+        return closed;
+    }
+
     private View live(ByteString scanId) {
         var view = views.get(scanId);
         if (view != null && expired(view, nanos.getAsLong())) {
-            releaseLocked(view);
+            expireOne(view);
             return null;
         }
         return view;
@@ -454,7 +559,16 @@ final class ScanRegistry implements AutoCloseable {
 
     private int expireLocked() {
         long now = nanos.getAsLong();
-        return releaseWhere(view -> expired(view, now));
+        var expired = views.values().stream().filter(view -> expired(view, now)).toList();
+        expired.forEach(this::expireOne);
+        return expired.size();
+    }
+
+    private void expireOne(View view) {
+        if (view.captured() && !view.finished) {
+            ended.put(view.scanId, view.deadline - view.received >= maxAgeNanos ? End.MAX_AGE : End.NO_SIGN);
+        }
+        releaseLocked(view);
     }
 
     private boolean expired(View view, long now) {

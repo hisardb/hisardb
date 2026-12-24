@@ -15,6 +15,7 @@ service PointService {
   rpc Scan(ScanRequest) returns (ScanResponse);
   // Releases the view behind a continuation token. Closing an unknown or closed view succeeds.
   rpc OpenScan(OpenScanRequest) returns (OpenScanResponse);
+  rpc RenewScan(RenewScanRequest) returns (RenewScanResponse);
   rpc CloseScan(CloseScanRequest) returns (CloseScanResponse);
 }
 
@@ -128,6 +129,38 @@ message ScanPart {
   string node = 4;
   // The continuation of the first Scan request of this part.
   bytes token = 5;
+}
+
+// Says that the client still needs views on this node, without reading a page. A view ends 30 seconds after the last
+// such sign or page, and 10 minutes after it was taken at the latest. It can end earlier if the node runs short of space.
+message RenewScanRequest {
+  // The token of each part or scan that waits, 1 to 1024. The last one that the client got for it.
+  repeated bytes continuations = 1;
+  // Names the map only, as in OpenScanRequest.
+  optional Route route = 2;
+}
+
+message RenewScanResponse {
+  // In the order of the request.
+  repeated RenewedScan scans = 1;
+}
+
+message RenewedScan {
+  message Live {
+    // The view ends after this time unless the client gives another sign.
+    uint32 millis_without_sign = 1;
+    // No sign keeps the view longer than this.
+    uint32 millis_at_most = 2;
+  }
+  message Ended {
+    // NO_SIGN, MAX_AGE, WRITTEN_BYTES, LOW_SPACE, or empty if this node does not know it. More can be added.
+    string reason = 1;
+  }
+  oneof view {
+    Live live = 1;
+    // The scan must start again.
+    Ended ended = 2;
+  }
 }
 
 message CloseScanRequest {

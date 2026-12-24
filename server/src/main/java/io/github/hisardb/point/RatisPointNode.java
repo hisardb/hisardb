@@ -360,6 +360,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             long submissionTimeout = submissionTimeout(raftProperties);
             scans = new ScanRegistry(System::nanoTime, ScanRegistry.MAX_PINS, scanLease(raftProperties),
                     scanTerminalHold(raftProperties), new AnswerHold(limits.heldAnswers()));
+            var views = scans;
+            long writtenLimit = scanWrittenLimit(raftProperties, directory);
+            scans.useLimits(scanMaxAge(raftProperties), () -> limits.extendedViews().enforce(writtenLimit));
             machine.useScans(scans);
             var record = recovering ? InstallRecord.read(directory) : List.<PointRecoveryWitness.Position>of();
             for (var position : record) {
@@ -405,6 +408,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             }
             var started = peers.server();
             started.getDivision(group.getGroupId());
+            limits.extendedViews().add(scans);
             scans.startSweeper();
             var node = new RatisPointNode(peers, member, group.getGroupId(), incarnation, machine, owner,
                     scans);
@@ -453,7 +457,12 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
 
                 @Override
                 public void releaseViews() {
-                    registry.releaseAll();
+                    registry.endAll();
+                }
+
+                @Override
+                public void releaseExtendedViews() {
+                    registry.endExtended();
                 }
 
                 @Override
@@ -1530,7 +1539,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     void requireScanTerm(ScanRegistry.Captured view) throws IOException {
         var info = server.getDivision(groupId).getInfo();
         if (scans.captured(view.scanId()).isEmpty()) {
-            throw new ScanRestartRequired("The scan view is no longer live");
+            throw new ScanRestartRequired("The scan view is no longer live", scans.ended(view.scanId()).orElse(null));
         }
         if (!info.isLeader() || info.getCurrentTerm() != view.term()
                 || !view.generation().equals(stateMachine.storeGeneration())) {
@@ -2022,7 +2031,16 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      */
     static final String SCAN_RPC_KEY = "hisardb.point.scan.rpc";
 
-    /** The absolute lease of a scan view in milliseconds (default 30 seconds). Internal, for tests. */
+    /** The greatest age of a scan view in milliseconds, whatever its client does (default 10 minutes). */
+    static final String SCAN_MAX_AGE_KEY = "hisardb.point.scan.max-age-ms";
+
+    /**
+     * The bytes that entries may write, in all groups of the process together, while scan views stay longer than their
+     * lease. 0, the default, stands for 4% of the volume.
+     */
+    static final String SCAN_WRITTEN_KEY = "hisardb.point.scan.written-bytes";
+
+    /** How long a scan view stays after a sign of its client, in milliseconds (default 30 seconds). For tests. */
     static final String SCAN_LEASE_KEY = "hisardb.point.scan.lease-ms";
 
     /** How long a view stays after its terminal continuation page, in milliseconds (default 10 s). Internal, for tests. */
@@ -2205,6 +2223,24 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return Duration.ofMillis(millis);
     }
 
+    private static Duration scanMaxAge(RaftProperties properties) {
+        long lease = scanLease(properties).toMillis();
+        long millis = properties.getLong(SCAN_MAX_AGE_KEY, Math.max(lease, ScanRegistry.MAX_AGE.toMillis()));
+        if (millis < lease || millis > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException(SCAN_MAX_AGE_KEY + " must be between the scan lease and one day");
+        }
+        return Duration.ofMillis(millis);
+    }
+
+    private static long scanWrittenLimit(RaftProperties properties, Path directory) throws IOException {
+        long bytes = properties.getLong(SCAN_WRITTEN_KEY, 0L);
+        if (bytes < 0) {
+            throw new IllegalArgumentException(SCAN_WRITTEN_KEY + " must not be negative");
+        }
+        return bytes > 0 ? bytes : java.nio.file.Files.getFileStore(directory).getTotalSpace() / 100
+                * ExtendedViews.DEFAULT_PERCENT;
+    }
+
     private static CheckpointBackoff checkpointBackoff(RaftProperties properties) {
         long initial = properties.getLong(CHECKPOINT_BACKOFF_KEY, CheckpointBackoff.INITIAL.toMillis());
         if (initial <= 0 || initial > Duration.ofDays(1).toMillis()) {
@@ -2351,8 +2387,20 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
 
     /** The scan must start again: its view is gone or was never captured (reason SCAN_RESTART_REQUIRED). */
     static final class ScanRestartRequired extends IOException implements StorageErrors.Classified {
+        private final ScanRegistry.End end;
+
         ScanRestartRequired(String message) {
-            super(message);
+            this(message, null);
+        }
+
+        ScanRestartRequired(String message, ScanRegistry.End end) {
+            super(end == null ? message : message + ": " + end);
+            this.end = end;
+        }
+
+        /** The limit that ended the view, or null if it was another reason or none is known. */
+        ScanRegistry.End end() {
+            return end;
         }
 
         @Override

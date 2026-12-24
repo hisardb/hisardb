@@ -11,6 +11,9 @@ import io.github.hisardb.v1.GetResponse;
 import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutRequest;
 import io.github.hisardb.v1.PutResponse;
+import io.github.hisardb.v1.RenewScanRequest;
+import io.github.hisardb.v1.RenewScanResponse;
+import io.github.hisardb.v1.RenewedScan;
 import io.github.hisardb.v1.ScanRequest;
 import io.github.hisardb.v1.ScanResponse;
 import io.grpc.Context;
@@ -44,12 +47,18 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     /** Reason trailer values of the scan RPCs (point API specification). */
     static final String SCAN_RESTART_REQUIRED = "SCAN_RESTART_REQUIRED";
     static final String SCAN_CAPACITY_EXHAUSTED = "SCAN_CAPACITY_EXHAUSTED";
+    /** The scans that one renewal names. */
+    static final int MAX_RENEWED = 1_024;
     static final String STORAGE_SPACE_LOW = "STORAGE_SPACE_LOW";
     /** ADR 0009 decision C2: the leader's replay debt is at its bound; nothing was proposed. */
     static final String CHECKPOINT_BACKLOG = "CHECKPOINT_BACKLOG";
     /** The leader hands over to the preferred one, which takes a few seconds at most. Nothing was proposed. */
     static final String LEADERSHIP_MOVING = "LEADERSHIP_MOVING";
     static final String SCAN_PAGE_CAPACITY_EXHAUSTED = "SCAN_PAGE_CAPACITY_EXHAUSTED";
+
+    /** The limit that ended the view of a scan, with {@link #SCAN_RESTART_REQUIRED}, if the node knows it. */
+    static final Metadata.Key<String> SCAN_ENDED =
+            Metadata.Key.of("hisardb-scan-ended", Metadata.ASCII_STRING_MARSHALLER);
 
     /** The ID of the node to ask instead, if this one knows it. It is a hint: that node may have lost its role since. */
     static final Metadata.Key<String> LEADER_HINT =
@@ -104,6 +113,72 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     /** Whether a live scan view of this group has the ID. */
     boolean hasView(ByteString scanId) {
         return nodes.get().map(node -> node.scans().captured(scanId).isPresent()).orElse(false);
+    }
+
+    /** Why this group ended a view, if it did and still knows. */
+    Optional<ScanRegistry.End> ended(ByteString scanId) {
+        return nodes.get().flatMap(node -> node.scans().ended(scanId));
+    }
+
+    /**
+     * Keeps the views of a client that reads other parts first (ADR 0013, "How long a client may read"). Commits
+     * nothing: the time of a view bounds resources only, and each page proves its term by itself.
+     */
+    @Override
+    public void renewScan(RenewScanRequest request, StreamObserver<RenewScanResponse> response) {
+        if (hasNoMap(request.hasRoute(), response)) {
+            return;
+        }
+        var node = serving(response);
+        if (node == null) {
+            return;
+        }
+        if (!node.scanRpcEnabled()) {
+            super.renewScan(request, response);
+            return;
+        }
+        renew(request, this::renewed, response);
+    }
+
+    static void renew(RenewScanRequest request, Function<ByteString, RenewedScan> renewal,
+            StreamObserver<RenewScanResponse> response) {
+        int count = request.getContinuationsCount();
+        if (count < 1 || count > MAX_RENEWED) {
+            response.onError(Status.INVALID_ARGUMENT.withDescription("A renewal names 1 to " + MAX_RENEWED + " scans")
+                    .asRuntimeException());
+            return;
+        }
+        RenewScanResponse result;
+        try {
+            result = RenewScanResponse.newBuilder().addAllScans(request.getContinuationsList().stream().map(renewal)
+                    .toList()).build();
+        } catch (IllegalArgumentException invalid) {
+            response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
+            return;
+        }
+        response.onNext(result);
+        response.onCompleted();
+    }
+
+    /** Renews the view of one token, or says why there is none. Throws for a token that nobody issued. */
+    RenewedScan renewed(ByteString token) {
+        var node = nodes.get().orElse(null);
+        if (node == null) {
+            return ended((ScanRegistry.End) null);
+        }
+        try {
+            var left = node.pages().renew(token);
+            return RenewedScan.newBuilder().setLive(RenewedScan.Live.newBuilder()
+                    .setMillisWithoutSign((int) left.withoutSign().toMillis())
+                    .setMillisAtMost((int) left.atMost().toMillis())).build();
+        } catch (RatisPointNode.ScanRestartRequired gone) {
+            return ended(gone.end());
+        }
+    }
+
+    static RenewedScan ended(ScanRegistry.End end) {
+        return RenewedScan.newBuilder().setEnded(RenewedScan.Ended.newBuilder().setReason(end == null ? "" : end.name()))
+                .build();
     }
 
     /** The instance to serve a request with, or null after an answer that there is none. */
@@ -224,6 +299,8 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                 case CONTINUATION -> {
                     start = false;
                     var continuation = pages.resolve(request.getContinuation());
+                    // Also when the page cannot be served now: the client is there.
+                    node.scans().sign(continuation.view().scanId());
                     var slot = pageSlots.take(1);
                     if (slot == null) {
                         // The view stays: the same request can be retried.
@@ -359,6 +436,17 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         return switch (failure) {
             case IllegalArgumentException invalid -> Status.INVALID_ARGUMENT.withDescription(invalid.getMessage())
                     .asRuntimeException();
+            case RatisPointNode.ScanRestartRequired restart when restart.end() != null -> {
+                var trailers = new Metadata();
+                trailers.put(REJECTION_REASON, SCAN_RESTART_REQUIRED);
+                trailers.put(SCAN_ENDED, restart.end().name());
+                yield Status.FAILED_PRECONDITION.withDescription("The scan must start again: " + switch (restart.end()) {
+                    case NO_SIGN -> "its client gave no sign for too long";
+                    case MAX_AGE -> "it reached the greatest age of a scan";
+                    case WRITTEN_BYTES -> "too many bytes were written on this node since it began";
+                    case LOW_SPACE -> "this node is short of storage space";
+                }).asRuntimeException(trailers);
+            }
             case RatisPointNode.ScanRestartRequired ignored -> reason(Status.FAILED_PRECONDITION
                     .withDescription("The scan must start again"), SCAN_RESTART_REQUIRED);
             case ScanRegistry.CapacityExhausted ignored -> reason(Status.RESOURCE_EXHAUSTED

@@ -29,6 +29,7 @@ class StorageSpaceTest {
     private final AtomicLong now = new AtomicLong();
     private final AtomicInteger checkpoints = new AtomicInteger();
     private final AtomicInteger releases = new AtomicInteger();
+    private final AtomicInteger extendedReleases = new AtomicInteger();
     private final AtomicInteger cancels = new AtomicInteger();
 
     private StorageSpace space(boolean admission) {
@@ -42,6 +43,11 @@ class StorageSpaceTest {
             @Override
             public void releaseViews() {
                 releases.incrementAndGet();
+            }
+
+            @Override
+            public void releaseExtendedViews() {
+                extendedReleases.incrementAndGet();
             }
 
             @Override
@@ -157,6 +163,7 @@ class StorageSpaceTest {
         space.sample();
         assertEquals(1, checkpoints.get(), "at most one request per spacing");
         assertEquals(0, releases.get(), "Low keeps the views");
+        assertEquals(2, extendedReleases.get(), "but not those that are kept longer");
         now.addAndGet(Duration.ofSeconds(30).toNanos());
         usable.set(R - 1);
         space.sample();

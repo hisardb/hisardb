@@ -37,6 +37,8 @@ final class PinnedSnapshots {
     private final Set<Pin> pins = new HashSet<>();
     private int borrowers;
     private boolean closed;
+    /** Bytes that entries wrote to this generation. Only the applying thread changes it, under the store monitor. */
+    private volatile long written;
 
     PinnedSnapshots(RocksDB db, ColumnFamilyHandle values) {
         this(db, values, new Source() {
@@ -61,11 +63,13 @@ final class PinnedSnapshots {
     /** One pinned snapshot. Released at most once, when it is released and no borrower holds it any more. */
     static final class Pin {
         private Snapshot snapshot;
+        private final long writtenBefore;
         private int borrowers;
         private boolean released;
 
-        private Pin(Snapshot snapshot) {
+        private Pin(Snapshot snapshot, long writtenBefore) {
             this.snapshot = snapshot;
+            this.writtenBefore = writtenBefore;
         }
     }
 
@@ -78,9 +82,19 @@ final class PinnedSnapshots {
         if (snapshot == null) {
             throw new StorageErrors.CheckFailed("RocksDB returned no snapshot");
         }
-        var pin = new Pin(snapshot);
+        var pin = new Pin(snapshot, written);
         pins.add(pin);
         return pin;
+    }
+
+    @SuppressWarnings("NonAtomicOperationOnVolatileField")
+    void wrote(long bytes) {
+        written += bytes;
+    }
+
+    /** The bytes that entries wrote since the pin. RocksDB keeps at most that much for it, before amplification. */
+    long writtenSince(Pin pin) {
+        return written - pin.writtenBefore;
     }
 
     /** Releases a pin now, or when its last borrower returns. Idempotent. */

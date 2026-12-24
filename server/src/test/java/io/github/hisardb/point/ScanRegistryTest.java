@@ -506,6 +506,128 @@ class ScanRegistryTest {
         }
     }
 
+    /** ADR 0013, "How long a client may read", rules 1, 2 and 5. */
+    @Test
+    void aSignKeepsAViewButNotBeyondItsGreatestAgeOrItsLastPage() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var registry = registry(8);
+            registry.useLimits(Duration.ofSeconds(100), () -> {});
+            assertThrows(IllegalArgumentException.class,
+                    () -> registry.useLimits(ScanRegistry.LEASE.minusNanos(1), () -> {}));
+            var kept = view(registry, store, 2);
+            var silent = view(registry, store, 3);
+            var finished = view(registry, store, 4);
+            assertTrue(registry.sign(id(1)).isEmpty(), "an unknown view");
+            var reserved = registry.reserve(ALL, TERM, store.generation());
+            assertTrue(registry.sign(reserved).isEmpty(), "nothing is pinned yet");
+            now.addAndGet(Duration.ofSeconds(25).toNanos());
+            assertEquals(new ScanRegistry.Left(ScanRegistry.LEASE, Duration.ofSeconds(75)), registry.sign(kept).orElseThrow());
+            registry.finish(finished);
+            assertEquals(Duration.ofSeconds(5), registry.sign(finished).orElseThrow().withoutSign(),
+                    "the last page was read");
+            now.addAndGet(Duration.ofSeconds(5).toNanos());
+            registry.expire();
+            assertTrue(registry.captured(kept).isPresent(), "older than one lease");
+            assertEquals(1, registry.size(), "the others ended as before");
+            assertEquals(ScanRegistry.End.NO_SIGN, registry.ended(silent).orElseThrow());
+            assertTrue(registry.ended(finished).isEmpty(), "a scan that was read to its end lost nothing");
+            for (int second = 30; second < 80; second += 10) {
+                now.addAndGet(Duration.ofSeconds(10).toNanos());
+                registry.sign(kept);
+            }
+            assertEquals(new ScanRegistry.Left(Duration.ofSeconds(20), Duration.ofSeconds(20)),
+                    registry.sign(kept).orElseThrow(), "no sign moves the last end");
+            now.addAndGet(Duration.ofSeconds(20).toNanos());
+            assertTrue(registry.sign(kept).isEmpty());
+            assertEquals(ScanRegistry.End.MAX_AGE, registry.ended(kept).orElseThrow());
+            assertEquals(0, store.liveSnapshots());
+
+            for (int i = 0; i < ScanRegistry.ENDED; i++) {
+                registry.reserve(ALL, TERM, store.generation());
+                registry.endAll();
+            }
+            assertTrue(registry.ended(kept).isEmpty(), "only the last ends are remembered");
+        }
+    }
+
+    /** Rules 4 and 5: low space ends only what is kept longer than its first lease. */
+    @Test
+    void lowSpaceEndsTheExtendedViewsAndCriticalSpaceAll() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var registry = registry(8);
+            var old = view(registry, store, 2);
+            now.addAndGet(ScanRegistry.LEASE.toNanos() / 2);
+            registry.sign(old);
+            var young = view(registry, store, 3);
+            now.addAndGet(ScanRegistry.LEASE.toNanos() / 2);
+            registry.endExtended();
+            assertEquals(2, registry.size(), "both are within their first lease");
+            now.addAndGet(1);
+            registry.endExtended();
+            assertEquals(ScanRegistry.End.LOW_SPACE, registry.ended(old).orElseThrow());
+            assertTrue(registry.captured(young).isPresent());
+            registry.endAll();
+            assertEquals(ScanRegistry.End.LOW_SPACE, registry.ended(young).orElseThrow());
+            assertEquals(0, store.liveSnapshots());
+        }
+    }
+
+    /** Rule 3: the bytes of all groups count together, and the oldest views go first. */
+    @Test
+    void aNodeEndsItsOldestExtendedViewsAboveItsLimitInBytes() throws Exception {
+        try (var busy = bootstrapped("busy"); var other = bootstrapped("other"); var quiet = bootstrapped("quiet")) {
+            var registries = List.of(registry(8), registry(8), registry(8));
+            var all = new ExtendedViews();
+            registries.forEach(all::add);
+            var quietest = view(registries.get(2), quiet, 2);
+            now.addAndGet(1);
+            var oldest = view(registries.get(0), busy, 2);
+            now.addAndGet(1);
+            var second = view(registries.get(1), other, 2);
+            var tenKilobytes = "v".repeat(10_000);
+            put(busy, 3, "a", tenKilobytes);
+            put(other, 3, "a", tenKilobytes);
+            now.addAndGet(1);
+            var young = view(registries.get(0), busy, 4);
+            put(busy, 5, "b", tenKilobytes);
+            all.enforce(1);
+            assertEquals(2, registries.get(0).size(), "within the first lease nothing counts");
+
+            now.addAndGet(ScanRegistry.LEASE.toNanos() / 2);
+            for (int i = 0; i < 3; i++) {
+                for (var view : List.of(quietest, oldest, second, young)) {
+                    registries.get(i).sign(view);
+                }
+            }
+            now.addAndGet(ScanRegistry.LEASE.toNanos() / 2 - 2);
+            all.enforce(1);
+            assertTrue(registries.get(2).captured(quietest).isPresent(), "nothing was written since its pin");
+            assertTrue(registries.get(0).captured(oldest).isPresent(), "still within its first lease");
+            now.addAndGet(4);
+            all.enforce(40_000);
+            assertEquals(4, registries.stream().mapToInt(ScanRegistry::size).sum(), "about 30,000 bytes were written");
+            all.enforce(25_000);
+            assertEquals(ScanRegistry.End.WRITTEN_BYTES, registries.get(0).ended(oldest).orElseThrow());
+            assertTrue(registries.get(0).captured(young).isPresent());
+            assertTrue(registries.get(1).captured(second).isPresent(), "20,000 bytes are left");
+            all.enforce(15_000);
+            assertEquals(ScanRegistry.End.WRITTEN_BYTES, registries.get(1).ended(second).orElseThrow());
+            assertTrue(registries.get(0).captured(young).isPresent());
+            all.enforce(0);
+            assertTrue(registries.get(0).captured(young).isEmpty());
+            assertTrue(registries.get(2).captured(quietest).isPresent(), "its end would free nothing");
+            registries.get(2).close();
+            all.enforce(0);
+        }
+    }
+
+    private ByteString view(ScanRegistry registry, RocksPointStore store, long index) throws IOException {
+        var scanId = registry.reserve(ALL, TERM, store.generation());
+        store.apply(TERM, index, new PointCommand.ScanMarker(scanId), capture(registry, store, true));
+        assertTrue(registry.captured(scanId).isPresent());
+        return scanId;
+    }
+
     private void confirmedRound(ScanRegistry registry, RocksPointStore store, ByteString attempt) throws Exception {
         registry.reserveRound(attempt, ROUND, TERM, store.generation());
         assertTrue(registry.capture(attempt, TERM, 8, true, store.generation(), store.pins()));

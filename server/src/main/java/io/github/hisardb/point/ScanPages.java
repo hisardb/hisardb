@@ -187,7 +187,7 @@ final class ScanPages {
             throw new IllegalArgumentException(invalid.getMessage());
         }
         var view = registry.captured(decoded.scanId()).orElseThrow(() -> new RatisPointNode.ScanRestartRequired(
-                "The scan is not live on this process"));
+                "The scan is not live on this process", registry.ended(decoded.scanId()).orElse(null)));
         if (!decoded.verify(secret, incarnation, view.generation())) {
             throw new IllegalArgumentException("The scan token was not issued for this scan");
         }
@@ -198,6 +198,13 @@ final class ScanPages {
             throw new IllegalArgumentException("The scan token's last key lies outside the scan");
         }
         return new Continuation(view, decoded.lastKey());
+    }
+
+    /** Checks a token as {@link #resolve} does and keeps its view for another lease. Reads nothing. */
+    ScanRegistry.Left renew(ByteString token) throws RatisPointNode.ScanRestartRequired {
+        var scanId = resolve(token).view().scanId();
+        return registry.sign(scanId).orElseThrow(() -> new RatisPointNode.ScanRestartRequired(
+                "The scan is not live on this process", registry.ended(scanId).orElse(null)));
     }
 
     /**
@@ -261,7 +268,8 @@ final class ScanPages {
         }
         // The lease may have ended, or the view been released by a leadership change, while the page was read.
         if (registry.captured(view.scanId()).isEmpty()) {
-            throw new RatisPointNode.ScanRestartRequired("The scan view ended while its page was read");
+            throw new RatisPointNode.ScanRestartRequired("The scan view ended while its page was read",
+                    registry.ended(view.scanId()).orElse(null));
         }
         return page;
     }

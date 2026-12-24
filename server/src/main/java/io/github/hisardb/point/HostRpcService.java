@@ -13,6 +13,8 @@ import io.github.hisardb.v1.OpenScanResponse;
 import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutRequest;
 import io.github.hisardb.v1.PutResponse;
+import io.github.hisardb.v1.RenewScanRequest;
+import io.github.hisardb.v1.RenewScanResponse;
 import io.github.hisardb.v1.Route;
 import io.github.hisardb.v1.ScanPart;
 import io.github.hisardb.v1.ScanRequest;
@@ -200,7 +202,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
                 }
                 if (owner == null) {
                     response.onError(PointRpcService.scanFailure(new RatisPointNode.ScanRestartRequired(
-                            "The scan is not live on this process")));
+                            "The scan is not live on this process", ended(request.getContinuation()))));
                     return;
                 }
                 groups.get(owner).scan(request, response);
@@ -286,6 +288,28 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
             trailers.put(FAILED_GROUP, known.group().toString());
         }
         return Status.UNAVAILABLE.withDescription(failure.getMessage()).asRuntimeException(trailers);
+    }
+
+    @Override
+    public void renewScan(RenewScanRequest request, StreamObserver<RenewScanResponse> response) {
+        if (!scans) {
+            super.renewScan(request, response);
+            return;
+        }
+        if (!refused(request.hasRoute() ? request.getRoute() : null, null, response)) {
+            PointRpcService.renew(request, token -> issuer(token).map(owner -> groups.get(owner).renewed(token))
+                    .orElseGet(() -> PointRpcService.ended(ended(token))), response);
+        }
+    }
+
+    /** Why the view of a token ended, or null if no group here knows. */
+    private ScanRegistry.End ended(ByteString token) {
+        try {
+            var scanId = ScanToken.decode(token).scanId();
+            return groups.values().stream().flatMap(group -> group.ended(scanId).stream()).findFirst().orElse(null);
+        } catch (ScanToken.Invalid unknown) {
+            return null;
+        }
     }
 
     @Override
