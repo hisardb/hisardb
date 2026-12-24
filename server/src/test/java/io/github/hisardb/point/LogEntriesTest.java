@@ -133,6 +133,19 @@ class LogEntriesTest {
         }
     }
 
+    @Test
+    void aVoterThatHeldNothingHasNoOldClaim() {
+        var entries = entries(1_000);
+        entries.hold("idle", 5, 0);
+        now += TimeUnit.HOURS.toNanos(8);
+        entries.hold("busy", 0, 990);
+        now += TimeUnit.SECONDS.toNanos(60);
+        entries.hold("idle", 5, 1);
+        now += TimeUnit.SECONDS.toNanos(10);
+        assertFalse(entries.hold("idle", 5, 20), "it began to write a moment ago");
+        assertTrue(entries.hold("busy", 0, 990));
+    }
+
     /** A voter that cannot take a checkpoint does not make the others give up the room that is theirs. */
     @Test
     void aVoterThatKeepsFailingLeavesTheOthersTheLimit() {

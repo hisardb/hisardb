@@ -42,7 +42,8 @@ final class LogEntries {
     synchronized boolean hold(Object voter, long base, long entries) {
         long now = nanoTime.getAsLong();
         var mine = voters.computeIfAbsent(voter, any -> new Held());
-        if (mine.base != base) {
+        // A voter that held nothing had no claim, however long that was.
+        if (mine.base != base || mine.entries == 0) {
             mine.base = base;
             mine.since = now;
         }

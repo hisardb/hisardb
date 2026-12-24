@@ -2,7 +2,7 @@
 
 **Question.** A node with many groups and small values fills its heap with the positions of log entries, until long collections cost its leaders their terms. Which bound keeps the heap level, and what does it cost?
 
-**Answer.** Count the entries that a checkpoint could remove, over all voters of the process. Above a limit, ask voters for a checkpoint, only as many as needed, first those that hold many entries for a long time. The proposed limit is 1,000,000 entries. With 12 groups of small values it kept the live heap near 320 to 540 MB, where today it passed 1 GB and kept growing. The throughput at full speed was 3 to 5% lower, which is within the noise of the measurement.
+**Answer.** Count the entries that a checkpoint could remove, over all voters of the process. Above a limit, ask voters for a checkpoint, only as many as needed, first those that hold many entries for a long time. The proposed limit is 1,000,000 entries. With 12 groups of small values it kept the live heap near 320 to 540 MB, where today it passed 1 GB and kept growing. The throughput at full speed was 3 to 5% lower in the median, but the ranges overlap, so the size of this loss is uncertain.
 
 ## Where the memory goes
 
@@ -21,7 +21,7 @@ Ratis keeps a record for every entry of a log, whether or not the entry itself i
 
 1. Every voter above an equal share. Groups with the same load then ask all at once.
 2. The voters with the most entries, until their entries cover the excess. The checkpoints spread out. But the independent review showed that a group which went idle with fewer entries than the busy one would never give its room back. In its model of 48 groups of which one stays busy, that one took a checkpoint every 56,000 entries for good, against 400,000 without a limit.
-3. The voters with the highest product of entries and time since their last base, until their entries cover the excess. This is the rule now. It is also the one that needs the fewest checkpoints for a given limit, if every group writes at a steady rate and a checkpoint costs the same for each. In the same situation the busy group takes one every 600,000 entries or more, so its own trigger comes first (`LogEntriesTest`).
+3. The voters with the highest product of entries and time since their last base, until their entries cover the excess. This is the rule now. It needs close to the fewest checkpoints for a given limit (within 3% in small models of the review), if every group writes at a steady rate and a checkpoint costs the same for each. In the same situation the busy group gets the room back step by step. In a model of the review its checkpoints first cover 70,000 entries and reach 400,000, its own trigger, after about 11 minutes. From then on the limit does not add any (`LogEntriesTest`).
 
 A voter whose checkpoint is late or fails still counts with what it holds, so the others are not asked in its place until they need more than the limit leaves them.
 
