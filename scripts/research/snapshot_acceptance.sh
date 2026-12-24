@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# The acceptance measurement of ADR 0013 (M2-02e) on one Linux machine: a process, a network and a disk for each node,
+# and a process and a network for the clients. Needs passwordless sudo.
+#   snapshot_acceptance.sh CLASSPATH MODE SECONDS NODES ROUND_TRIP_US MACHINE
+# MODE is load, faults or two (see SnapshotAcceptanceProbe). MACHINE is a label. Compare the CELL and FAULT lines with the
+# limits of the ADR with snapshot_acceptance.py.
+set -euo pipefail
+
+classpath=$1 mode=$2 seconds=$3 nodes=$4 round_trip=$5 machine=$6
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/acceptance-XXXX")
+java=$(command -v java)
+
+finish() {
+  "$here/network_nodes.sh" down $((nodes + 1)) || true
+  "$here/group_count_disks.sh" down "$nodes" || true
+}
+trap finish EXIT
+
+uname -r; nproc; free -m
+grep -m1 'model name' /proc/cpuinfo
+sudo modprobe sch_netem || {
+  sudo apt-get update -q > /dev/null
+  sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" > /dev/null
+  sudo modprobe sch_netem
+}
+# As a local SSD: a request takes 500 us, and 32 run at once.
+"$here/group_count_disks.sh" up "$nodes" 500 32 "$work"
+# The clients have the network after those of the nodes.
+"$here/network_nodes.sh" up $((nodes + 1)) $((round_trip / 2)) $((round_trip / 20))
+for ((node = 0; node <= nodes; node++)); do
+  # The endpoint for clients takes a free port. It must be one that the other networks send here.
+  sudo ip netns exec "hisar$node" sysctl -qw \
+    "net.ipv4.ip_local_port_range=$((20001 + 1000 * node)) $((20999 + 1000 * node))"
+done
+sudo ip netns exec "hisar$nodes" ping -q -c 50 -i 0.01 10.77.0.1 | sed -n 's/^rtt/RESULT ping/p'
+
+# Six nodes have half as many voters each.
+heap=$([[ $nodes == 6 ]] && echo 700m || echo 1200m)
+status=0
+sudo ip netns exec "hisar$nodes" sudo -u "$USER" "$java" -Xmx1500m \
+  "-Dhisardb.acceptance.nodes=$nodes" \
+  "-Dhisardb.acceptance.prefix=sudo -n ip netns exec hisar%d sudo -n -u $USER" \
+  "-Dhisardb.acceptance.root-prefix=sudo -n ip netns exec hisar%d" \
+  "-Dhisardb.acceptance.labels=round_trip_us=$round_trip,machine=$machine" \
+  "-Dhisardb.acceptance.node-options=-Xmx$heap" \
+  -cp "$classpath" io.github.hisardb.point.SnapshotAcceptanceProbe "$work" "$mode" "$seconds" || status=$?
+free -m
+df -m "$work"/node-*
+if ((status != 0)); then
+  for console in "$work"/console-*.log; do
+    echo "== $console"
+    tail -n 60 "$console" | cut -c1-400
+  done
+fi
+exit "$status"

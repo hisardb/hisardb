@@ -74,6 +74,7 @@ final class SnapshotPeers implements AutoCloseable {
     private final SnapshotCoordinator coordinator;
     private final SnapshotRouter router;
     private volatile boolean closed;
+    private volatile Set<String> deaf = Set.of();
 
     /**
      * @param voters this node's voter of a group, while it has one that runs
@@ -178,6 +179,14 @@ final class SnapshotPeers implements AutoCloseable {
     /** Ends the views of a snapshot that nobody will read. What this does not reach ends with its lease. */
     void giveBack(List<SnapshotRouter.Part> parts) {
         run(() -> links.giveBack(parts));
+    }
+
+    /**
+     * For tests: this node hears nothing more from these as coordinators, also for the scans that they have now. It
+     * still reaches the groups that they lead.
+     */
+    void hearNoCoordinator(Set<String> nodes) {
+        deaf = Set.copyOf(nodes);
     }
 
     /** Runs {@code question} on the coordinator's thread, for tests. */
@@ -366,8 +375,10 @@ final class SnapshotPeers implements AutoCloseable {
                     }
                     call.request(1);
                     run(() -> {
-                        heard.put(target, System.nanoTime());
-                        result.accept(answer);
+                        if (!deaf.contains(target)) {
+                            heard.put(target, System.nanoTime());
+                            result.accept(answer);
+                        }
                     });
                 }
 

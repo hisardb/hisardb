@@ -79,7 +79,7 @@ abstract class PlacementProcesses implements AutoCloseable {
         mapFile = Files.writeString(directory.resolve("map.yaml"), yaml(map));
     }
 
-    private static String yaml(KeyspaceMap map) {
+    static String yaml(KeyspaceMap map) {
         var text = new StringBuilder("version: 1\nincarnation: \""
                 + HexFormat.of().formatHex(map.incarnation().toByteArray()) + "\"\nepoch: " + map.epoch()
                 + "\nranges:\n");

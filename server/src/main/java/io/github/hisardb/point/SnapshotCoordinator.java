@@ -76,8 +76,9 @@ final class SnapshotCoordinator {
     private static final Comparator<Scan> OLDEST_FIRST =
             Comparator.comparingLong((Scan scan) -> scan.number).thenComparing(scan -> scan.numberedBy);
 
-    /** What happened so far. */
-    record Counters(long rounds, long attempts, long taken, long gaveUp, long sentOn, long unreachable) {}
+    /** What happened so far. {@code mostAttempts} is that of the scan that needed the most here. */
+    record Counters(long rounds, long attempts, long taken, long gaveUp, long sentOn, long unreachable,
+            long mostAttempts) {}
 
     /** One scan that waits for a snapshot. */
     static final class Scan {
@@ -199,6 +200,7 @@ final class SnapshotCoordinator {
     private long gaveUp;
     private long sentOn;
     private long unreachable;
+    private long mostAttempts;
 
     /**
      * @param map the groups in the order of the map
@@ -217,7 +219,7 @@ final class SnapshotCoordinator {
     }
 
     Counters counters() {
-        return new Counters(rounds, attempts, taken, gaveUp, sentOn, unreachable);
+        return new Counters(rounds, attempts, taken, gaveUp, sentOn, unreachable, mostAttempts);
     }
 
     /** Whether no scan waits and no round runs. */
@@ -557,7 +559,10 @@ final class SnapshotCoordinator {
 
     private void pin(Round round) {
         attempts++;
-        round.scans.forEach(scan -> scan.attempts++);
+        for (var scan : round.scans) {
+            scan.attempts++;
+            mostAttempts = Math.max(mostAttempts, scan.attempts);
+        }
         for (var group : round.groups) {
             var lane = new Lane(group, attemptIds.get());
             round.lanes.put(group, lane);

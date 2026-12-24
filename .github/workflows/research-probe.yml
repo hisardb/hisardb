@@ -30,6 +30,7 @@ on:
           - NodeLossDisks
           - NetworkCheck
           - ScanViewTime
+          - SnapshotAcceptance
       sizes:
         description: 'Comma-separated store sizes in MiB, or numbers of groups (GroupCountProbe)'
         default: '1024,4096'
@@ -67,6 +68,11 @@ on:
         default: '0'
         type: string
 
+      series:
+        description: 'SnapshotAcceptance: a JSON list of "MODE NODES ROUND_TRIP_US", each with samples as the number of machines'
+        default: '["load 3 2000"]'
+        type: string
+
 permissions:
   contents: read
 
@@ -74,6 +80,7 @@ jobs:
   checkpoint-cost:
     if: inputs.probe != 'UncheckedMountProbe' && inputs.probe != 'GroupCountDisks'
       && inputs.probe != 'NodeLossDisks' && inputs.probe != 'NetworkCheck' && inputs.probe != 'ScanViewTime'
+      && inputs.probe != 'SnapshotAcceptance'
     name: Checkpoint cost (Linux x86-64, JDK 25)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
@@ -368,3 +375,45 @@ jobs:
           scripts/research/group_count_disks.sh loss \
             "$RUNNER_TEMP/probe:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" "$SIZES" "$WRITERS" \
             "$SAMPLES" "$latency" "$depth" "$min" "$max" "$VALUE_BYTES" "$MB_PER_S"
+
+  # The acceptance measurement of ADR 0013 (M2-02e), for example with
+  #   gh workflow run research-probe.yml --ref <branch> -f probe=SnapshotAcceptance -f seconds=40 \
+  #     -f series='["load 3 500", "load 3 2000", "load 3 10000", "load 6 2000", "faults 3 2000", "two 3 2000"]'
+  snapshot-acceptance:
+    if: inputs.probe == 'SnapshotAcceptance'
+    name: Snapshot acceptance, ${{ matrix.series }}, machine ${{ matrix.machine }} (Linux x86-64, JDK 25)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        series: ${{ fromJSON(inputs.series) }}
+        machine: [1, 2, 3]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 25 and the Maven dependency cache
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Build the server and test classes
+        run: |
+          mvn -B -ntp -q -pl server -am test-compile dependency:build-classpath \
+            -Dmdep.outputFile="$RUNNER_TEMP/cp.txt" -Dmdep.includeScope=test
+      - name: Measure
+        shell: bash
+        env:
+          SERIES: ${{ matrix.series }}
+          SECONDS_EACH: ${{ inputs.seconds }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          [[ "$SERIES" =~ ^(load|faults|two)\ [36]\ [0-9]+$ && "$SECONDS_EACH" =~ ^[0-9]+$ ]] \
+            || { echo "Invalid inputs"; exit 1; }
+          read -r mode nodes round_trip <<< "$SERIES"
+          scripts/research/snapshot_acceptance.sh \
+            "$PWD/server/target/test-classes:$PWD/server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
+            "$mode" "$SECONDS_EACH" "$nodes" "$round_trip" "$MACHINE"

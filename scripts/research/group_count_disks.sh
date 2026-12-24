@@ -8,6 +8,9 @@
 #   group_count_disks.sh loss CLASSPATH GROUPS WRITERS ROUNDS LATENCY_US DEPTH MIN_MS MAX_MS VALUE_BYTES [MB_PER_S]
 # runs NodeLossProbe with a device for each host and an election timeout from MIN_MS to MAX_MS (M1-28). Large values
 # need MB_PER_S, a limit of each device: every written block stays in memory.
+#   group_count_disks.sh up NODES LATENCY_US DEPTH DIRECTORY
+#   group_count_disks.sh down NODES
+# mounts a device for each node at DIRECTORY/node-N, for snapshot_acceptance.sh. Space of deleted files is given back.
 #
 # The devices are null_blk disks in memory: a request takes LATENCY_US, and DEPTH requests run at once, so a device
 # completes at most DEPTH / LATENCY_US requests. Only written blocks take memory, so they can look large enough for the
@@ -23,11 +26,11 @@ sync_time() { # directory
   echo "RESULT $1: $(((ended - began) / 500000)) us for each synced 4 KiB write"
 }
 
-device() { # number latency_us depth [mb_per_s]
+device() { # number latency_us depth [mb_per_s [discard]]
   local config=/sys/kernel/config/nullb/nullb$1
   sudo mkdir "$config"
   for setting in size=131072 memory_backed=1 queue_mode=2 irqmode=2 submit_queues=1 cache_size=64 \
-      "completion_nsec=$(($2 * 1000))" "hw_queue_depth=$3" "mbps=${4:-0}"; do
+      "completion_nsec=$(($2 * 1000))" "hw_queue_depth=$3" "mbps=${4:-0}" "discard=${5:-0}"; do
     echo "${setting#*=}" | sudo tee "$config/${setting%%=*}" > /dev/null
   done
   echo 1 | sudo tee "$config/power" > /dev/null
@@ -35,7 +38,7 @@ device() { # number latency_us depth [mb_per_s]
 
 clear_devices() {
   local number
-  for number in 0 1 2; do
+  for ((number = 0; number < ${1:-3}; number++)); do
     sudo umount "/dev/nullb$number" 2>/dev/null || true
     if [[ -d /sys/kernel/config/nullb/nullb$number ]]; then
       echo 0 | sudo tee "/sys/kernel/config/nullb/nullb$number/power" > /dev/null
@@ -44,10 +47,10 @@ clear_devices() {
   done
 }
 
-mounted() { # number directory
+mounted() { # number directory [mount options]
   sudo mkfs.ext4 -q -N 65536 -J size=64 -E lazy_itable_init=0,lazy_journal_init=0 "/dev/nullb$1"
   mkdir -p "$2"
-  sudo mount "/dev/nullb$1" "$2"
+  sudo mount -o "${3:-defaults}" "/dev/nullb$1" "$2"
   sudo chown "$(id -u)" "$2"
 }
 
@@ -58,6 +61,15 @@ case "$1" in
     sync_time "$RUNNER_TEMP"
     sudo modprobe null_blk nr_devices=0 && echo "RESULT null_blk is available"
     ;;
+  up)
+    sudo modprobe null_blk nr_devices=0
+    for ((node = 0; node < $2; node++)); do
+      device "$node" "$3" "$4" 0 1
+      mounted "$node" "$5/node-$node" discard
+    done
+    sync_time "$5/node-0"
+    ;;
+  down) clear_devices "$2" ;;
   measure)
     sudo modprobe null_blk nr_devices=0
     trap clear_devices EXIT
