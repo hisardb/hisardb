@@ -1,6 +1,6 @@
 # When a restart may drop a damaged entry at the end of the Raft log (M1-51)
 
-**Status.** Design, proposed. Nothing of it is implemented on `main`. The maintainer decides before several entries share one sync.
+**Status.** Approved by the maintainer: the rule of the mark on December 24, 2026, and its implementation with a buffered mark on December 25, 2026. A direct write of the mark is deferred until a measurement on a real disk shows a gain. Implemented by M1-51 ([ADR 0005 amendment](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-shared-log-syncs-and-the-mark-of-what-was-synced-m1-51-approved-by-the-maintainer-on-december-25-2026)).
 
 **Question.** One sync for several log entries makes a group fast on a slow disk. A power loss during that sync can leave a hole between entries that were never acknowledged, and today the voter then refuses to start. When may it drop them and start?
 
@@ -26,7 +26,7 @@ This needs a disk that loses a write it reported as synced. A power loss alone d
 
 Every acknowledgement is bounded by `flushIndex` of `SegmentedRaftLogWorker`: the leader's own share of a majority (`LeaderStateImpl`, `RaftLogBase.updateCommitIndex`) and a follower's reply (`RaftServerImpl.durableMatchIndex`). The mark is synced after the entries and before `flushIndex` moves.
 
-One more bound is the published base: a follower also reports entries up to its snapshot index, and an install moves `flushIndex` up to the base. The base covers those entries. An install in a running voter keeps the log's entries above the base (M1-30), and they may be acknowledged. Its mark therefore names the last entry of the log or the base, whichever is higher, and never moves down.
+One more bound is the published base: a follower also reports entries up to its snapshot index, and an install moves `flushIndex` up to the base. The base covers those entries. An install in a running voter keeps the log's entries above the base (M1-30), and they may be acknowledged. Its mark therefore names the last entry of the log or the base, whichever is higher, and never moves down. If the log does not hold the entry that the mark names, the term in the mark is 0: then only the published base can cover it.
 
 A vote states the last entry in memory, which may not be synced. That acknowledges nothing: it only makes the voter stricter, and a leader needs its own flush before it commits.
 
@@ -135,7 +135,9 @@ With followers as today, the mark takes away what shared syncs gained: on the Li
 
 An earlier series without shared syncs, with the default segments, completed 8 to 9 Puts of the slow group in 40 s ([51624925669](https://github.com/hisardb/hisardb/actions/runs/51624925669)). A sync of the mark takes about as long as one of the entries: a median of 1.6 ms against 1.7 ms.
 
-So the mark costs about 4 ms for each Put at a light load, and snapshots across groups wait longer under a heavy one. ### Writing the mark past the page cache
+So the mark costs about 4 ms for each Put at a light load, and snapshots across groups wait longer under a heavy one.
+
+### Writing the mark past the page cache
 
 The maintainer asked how much a direct write saves before the mark is implemented. A buffered write and its sync cost the disk two writes and a flush of its whole cache. A file opened for direct and synchronous writes (`O_DIRECT` and `O_DSYNC`) lets Linux send each write as a forced one (FUA) instead, if the disk accepts that. The two copies can then go at the same time, from two threads.
 
@@ -168,6 +170,8 @@ So a direct mark pays only where the disk accepts forced writes, and that is als
 The mark itself takes 0.9 ms instead of 1.6 ms in the median. So the direct write takes back about half of what the mark adds to the median at 300 and 600 Puts per second. At 1,200 it leaves the median as it is and removes most of what the mark adds to the p99. Its price is about 4 to 5 points more processor time and a p99 that is some milliseconds higher at the two lower rates. No variant lost a leader. An earlier single round on six machines ([run 51654178931](https://github.com/hisardb/hisardb/actions/runs/51654178931)) was too noisy above 300 Puts per second to say anything.
 
 Not measured: a real disk with forced writes. The model gives every request the same 500 µs, whether it is forced or not.
+
+**Decision** (maintainer, December 25, 2026): the buffered mark. The direct write comes later if a real disk shows that it gains something. Both leave the same bytes, so it can be added without a new format.
 
 ## Followers have to share a sync too
 

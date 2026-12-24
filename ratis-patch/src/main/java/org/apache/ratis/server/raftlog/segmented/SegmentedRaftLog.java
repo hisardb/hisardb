@@ -19,7 +19,7 @@
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java at tag ratis-3.2.1):
  * openImpl lets the cache of every segment that is closed on disk at a restart be evicted, and truncateImpl tells the
- * worker of a truncation before it changes the cache (M1-53).
+ * worker of a truncation before it changes the cache (M1-53), with the term of the entry before it (M1-51).
  * Upstream report: RATIS-2879. The complete change is ratis-patch/SegmentedRaftLog.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.raftlog.segmented;
