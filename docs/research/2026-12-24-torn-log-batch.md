@@ -106,6 +106,34 @@ Two corrections came out of this:
 
 Not in the model: installs, purges, a first start, and loss of a file's name. The implementation needs tests for those.
 
+## Cost
+
+Prototype on the branch `probe-group-sync`, not for `main`: up to 128 entries for each sync, and a mark file after every sync. It has no restart logic.
+
+**On a slow disk** (Apple M2, three voters in one process, 65 ms added to every sync, marks included, 57 Puts per second for 8 s, one run each, all 456 Puts completed):
+
+| Followers | Mark | Median Put | p99 |
+| --- | --- | --- | --- |
+| As today | no | 624 ms | 734 ms |
+| As today | yes | 1,250 ms | 1,708 ms |
+| Share a sync | no | 137 ms | 177 ms |
+| Share a sync | yes | **297 ms** | **393 ms** |
+
+With followers as today, the mark takes away what shared syncs gained: on the Linux runner the group on the slow disk completed almost no Put within its deadline of 1 s, as without shared syncs.
+
+LINUX_TABLE
+
+## Followers have to share a sync too
+
+`RaftServerImpl.appendLog` starts to write a request only when the sync of the previous one has ended, as upstream does. A follower therefore never has two requests to sync together, and a Put waits for a row of syncs. The prototype lets the next request enter the log queue as soon as the previous one is in it. The reply still waits for the sync.
+
+The review drove a real follower with this prototype and found that it is **not correct as it stands**. An append that completes clears the bound of a later one that truncates. The follower then reported and applied an entry of the new term that it had not written. The correct form needs:
+
+1. **The bound inside the log.** A truncation registers its index before the log's cache changes and removes it after `flushIndex` has fallen; a failed one never removes it. `getFlushIndex()` never reports an entry at or above a pending truncation. This replaces the bound in `RaftServerImpl` and also covers a new leader's own share, which has no bound today ([M1-53](../BACKLOG.md)).
+2. **Two chains.** The next write waits for the previous one to be queued. A repeated request, and every error, follows the sync as today.
+3. **A limit.** Followers may have at most half of the log queue's bytes and entries waiting for a sync; beyond that they wait as today. A full queue blocks the server's monitor, and heartbeats and votes with it: the review saw both wait for more than 3 s.
+4. **The term of a mark** is taken when its task is queued. With two truncations waiting, the cache may already hold a later term.
+
 ## What the proof rests on
 
 - **A sector is written completely or not at all.** The mark is one sector. If this fails, a copy is unreadable and the voter refuses.
