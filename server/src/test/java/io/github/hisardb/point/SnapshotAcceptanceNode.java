@@ -93,7 +93,8 @@ final class SnapshotAcceptanceNode {
         var host = RatisPointHost.open(root, id, Integer.parseInt(own.substring(own.indexOf(':') + 1)), map, properties -> {
             properties.setBoolean(RatisPointHost.SNAPSHOTS_KEY, true);
             properties.setLong(RatisPointNode.PREFERRED_LEADER_AFTER_KEY, 5_000);
-            System.getProperties().stringPropertyNames().stream().filter(name -> name.startsWith("hisardb.point."))
+            System.getProperties().stringPropertyNames().stream().filter(name -> name.startsWith("hisardb.point.")
+                    || name.startsWith("raft.server."))
                     .forEach(name -> properties.set(name, System.getProperty(name)));
         }, null);
         // How much longer each write of a group's log takes, before its sync.
