@@ -171,6 +171,15 @@ class OpenScanIT {
             assertEquals("NO_SIGN", renew(clients, silent).getEnded().getReason());
             ended(clients, silent, "NO_SIGN");
 
+            // Each page is a sign too, also one that is asked for again.
+            var slow = clients.stub(1).openScan(request("0", "1", 1)).getParts(0);
+            for (int i = 0; i < 6; i++) {
+                assertEquals(1, clients.of(slow).scan(ScanRequest.newBuilder().setContinuation(slow.getToken()).build())
+                        .getRowsCount());
+                Thread.sleep(900);
+            }
+            assertTrue(renew(clients, slow).hasLive());
+
             // A client that never stops. Nothing is written meanwhile, so its age ends it.
             var endless = clients.stub(2).openScan(request("1", "2", 1)).getParts(0);
             began = System.nanoTime();

@@ -793,21 +793,46 @@ An independent review found no way to a wrong snapshot. It found that a leader w
 
 ## Scans over several groups
 
-`OpenScan` (M2-02c1, [ADR 0013](../adr/0013-cross-group-snapshot.md) decision 6) takes one snapshot of an interval, whichever groups it touches. **It is off** together with `hisardb.point.snapshots.enabled` and answers `UNIMPLEMENTED` then. The time and limits of a view (M2-02c2) are not built: every part must be read within 30 s of the pin.
+`OpenScan` (M2-02c1, [ADR 0013](../adr/0013-cross-group-snapshot.md) decision 6) takes one snapshot of an interval, whichever groups it touches. **It is off** together with `hisardb.point.snapshots.enabled` and answers `UNIMPLEMENTED` then.
 
-- **The call.** Any node takes it. It has the bounds and the page size of a `Scan` start and answers with parts in key order, without gaps. A part has the group, its interval, the node that holds its view and a token. An interval that holds no key has no parts.
+- **The call.** Any node takes it. It has the bounds and the page size of a `Scan` start and answers with parts in key order, without gaps. A part has the group, its interval, the node that holds its view and a token. An empty interval, whose bounds are equal, has no parts.
 - **Reading.** The client sends `Scan` with the token as the continuation to the node of the part, for one part after the other or for several at once. Every page confirms the term, as for a scan of one group. The first page can be asked for again with the same token. `CloseScan` with any token of a part ends its view.
 - **Tokens.** The layout is the one of [ADR 0004](../adr/0004-single-group-scan.md). An empty last key stands before the first row; earlier builds refuse it as malformed.
 - **Own views.** The coordinator names a view for each scan in the release. The leader makes them from the snapshot of the round when the second marker has confirmed the term, and answers with their tokens. The snapshot stays until its last view ends. The limit of 64 counts snapshots, and a group has at most 4,096 views. If a round has more scans than views fit in, the oldest scans get theirs and the others wait for the next round. A finished view makes room for a new scan only if nobody else reads its snapshot.
 - **Nobody's views.** The coordinator ends the views of a scan that got no result or was canceled after it. A node that gets a result for a search that is over, or for a client that has left, gives the views back. What is lost on the way ends with its lease.
+- **Renewal** (M2-02c2). `RenewScan` takes 1 to 1,024 tokens, any one of a part, at the node that issued them. It commits nothing and answers for each part with the time that is left, or with the reason why the view has ended. The [time of a view](#time-and-limits-of-a-scan-view) follows its signs.
 
 | Error | Meaning | What a client does |
 | --- | --- | --- |
 | `UNAVAILABLE`, `SCAN_SNAPSHOT_UNAVAILABLE` | No common snapshot in time (5 s, or the deadline of the call). `hisardb-failed-group` names the group that failed last. | Ask again after a pause, at any node |
 | `FAILED_PRECONDITION`, `KEYSPACE_MAP_MISMATCH` | The request names another map | Load the map again |
-| `SCAN_RESTART_REQUIRED` from `Scan` | The view of this part has ended | Start the whole scan again with `OpenScan`. A new view of one part alone would show another moment |
+| `SCAN_RESTART_REQUIRED` from `Scan` | The view of this part has ended. `hisardb-scan-ended` names the limit, if one ended it | Start the whole scan again with `OpenScan`. A new view of one part alone would show another moment |
 
 **Tests.** `OpenScanIT` reads four groups on three nodes from every node while keys change after the snapshot, and checks the bounds of the parts, clients that leave, a group without a majority and a part whose leader changes. `ScanRegistryTest` checks the shared snapshot and its budget. `SnapshotCoordinatorTest` checks that a scan gets the view of its own query and that no view ends that its scan has. That check found an error in the first version: the search canceled its call when the result arrived, which could end the views just delivered.
+
+## Time and limits of a scan view
+
+M2-02c2 builds the rules of [ADR 0013](../adr/0013-cross-group-snapshot.md#how-long-a-client-may-read-m2-06) for every scan view, also that of a scan of one group. A view that is older than 30 s is an *extended* view.
+
+| Limit | Reason in `hisardb-scan-ended` | Setting |
+| --- | --- | --- |
+| 30 s after the last sign of the client. A page and a `RenewScan` are signs, also a page that is repeated or refused for want of room | `NO_SIGN` | `hisardb.point.scan.lease-ms`, for tests |
+| 10 minutes after the reservation, whatever the client does | `MAX_AGE` | `hisardb.point.scan.max-age-ms`, from the lease to one day |
+| The bytes written since the pin of the oldest extended view of each group, added over the groups of the process: 4% of the volume. The oldest extended views end until the rest fits. Views of a group without a write since the pin stay, because their end would free nothing | `WRITTEN_BYTES` | `hisardb.point.scan.written-bytes`, 0 for the default |
+| Low space ends the extended views, and Critical all views | `LOW_SPACE` | [Space levels](../adr/0006-storage-failure-restart-and-disk-full.md) |
+
+- A view whose last page was read stays 10 s more and is not renewed. A new scan that finds every snapshot in use ends the oldest such view first.
+- Views of one round have one snapshot and end together at the limit of bytes.
+- The limits are checked about once a second and at every access. A group remembers the reason of its last 1,024 ends, and loses them at a restart. Then the trailer is missing.
+- A change of the leader ends the views at once, as before, without a reason in the trailer.
+
+`PinnedSpaceTest` rewrites a store of 8 MB again and again while a scan renews. The table files peaked at 21 MB without a scan, 23 MB with a limit of 4 MB and 38 MB without a limit (macOS, December 24, 2026).
+
+| Case | Test |
+| --- | --- |
+| Signs, the greatest age, the last page, both levels of space, the order in which views end and the sum over the groups | `ScanRegistryTest`, `StorageSpaceTest` |
+| Four parts read one after the other for longer than two leases; a client that is silent, that never stops, or that meets the limit of bytes; repeated pages; malformed renewals | `OpenScanIT` |
+| The client code of the guide with a lost part and a slow reader | `ScanUsageExampleIT` |
 
 ## Purge profile with install
 
@@ -1035,7 +1060,7 @@ M1-03d serves Scan and CloseScan on the leader ([ADR 0004](../adr/0004-single-gr
 
 - **Start.** `ScanQuery` validates the bounds and the limit. Equal bounds answer an empty final page without consensus. Otherwise the node reserves a pin, commits a `ScanMarker` and captures the view when the marker applies on the reserving process (M1-03b). The first page is read only after the successful Ratis reply, on a separate daemon pool instead of a Ratis or gRPC thread. A caller that leaves before the reply cancels the acquisition, which gives the reservation back; a first page with a token that is not delivered releases its view, since no client holds its token.
 - **Continuation.** The token is checked first (malformed or altered on a live view: invalid argument; unknown version or scan ID: restart required). The node then checks the view's term and generation, commits a fresh marker, checks them again after the reply and once more after the read. NotLeader, another term or another generation releases the view and requires a restart. A timeout or other transient failure in the same term keeps the view, so the same token can be retried while the lease lasts.
-- **Lease.** Every lookup of a view checks its lease, and the sweeper releases expired views. A page whose lease ends while it is read requires a restart. `hisardb.point.scan.lease-ms` overrides the 30-second lease for tests.
+- **Lease.** Every lookup of a view checks its lease, and the sweeper releases expired views. Since M2-02c2 each page renews it ([limits](#time-and-limits-of-a-scan-view)). A page whose lease ends while it is read requires a restart. `hisardb.point.scan.lease-ms` overrides the 30-second lease for tests.
 - **Close.** CloseScan releases the view of a token at once. It succeeds for an unknown, closed or expired view and for a token of another version or process.
 - **Failures.** A storage failure while a page is read answers `INTERNAL` with no rows, releases the view and fails stop the node ([permanent fences](#permanent-fences-fail-stop), M1-04i; M1-03c fenced it). A closed or busy component fails only the page.
 - **Submission timeout.** A local submission, a marker included, waits five seconds for its Ratis reply and then answers `DEADLINE_EXCEEDED`. The limit starts when Ratis has the request. No request waits for a running apply before that or before its reply: the checks read the voter's state without the lock that an apply holds (M1-39). So a request that meets a stalled apply ends in time, with an unknown outcome, and keeps no server thread. Ratis lets 4,096 requests or 24 MiB wait and refuses the rest with `UNAVAILABLE`. Both limits are below those of the Raft log's queue (8,192 entries, 32 MiB): a request that meets a full queue would wait for it without a time limit. That can still happen to a voter that becomes the leader while more than about 8 MiB of an earlier term wait in its queue; it lasts until the log goes on, or until the leader is stopped for making no progress. `hisardb.point.submission-timeout-ms` overrides it for tests.
