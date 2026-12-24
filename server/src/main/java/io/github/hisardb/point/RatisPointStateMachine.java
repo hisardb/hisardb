@@ -1563,9 +1563,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     private boolean logEntriesNeedCheckpoint() {
+        // The applied entry before the base: an install moves both, and a count that is too high would ask others.
+        long applied = getLastAppliedTermIndex().getIndex();
         var base = published;
         long covered = base == null ? 0 : base.getIndex();
-        long entries = Math.max(0, getLastAppliedTermIndex().getIndex() - covered);
+        long entries = Math.max(0, applied - covered);
         return limits.logEntries().hold(this, covered, entries) && pending == null;
     }
 
