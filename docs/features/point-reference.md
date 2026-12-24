@@ -818,19 +818,20 @@ M2-02c2 builds the rules of [ADR 0013](../adr/0013-cross-group-snapshot.md#how-l
 | --- | --- | --- |
 | 30 s after the last sign of the client. A page and a `RenewScan` are signs, also a page that is repeated or refused for want of room | `NO_SIGN` | `hisardb.point.scan.lease-ms`, for tests |
 | 10 minutes after the reservation, whatever the client does | `MAX_AGE` | `hisardb.point.scan.max-age-ms`, from the lease to one day |
-| The bytes written since the pin of the oldest extended view of each group, added over the groups of the process: 4% of the volume. The oldest extended views end until the rest fits. Views of a group without a write since the pin stay, because their end would free nothing | `WRITTEN_BYTES` | `hisardb.point.scan.written-bytes`, 0 for the default |
+| The bytes written since the pin of the oldest extended view of each group, added over the groups of the process: 4% of the volume. The oldest extended views end until the rest fits. Views of a group without a Put or Delete since the pin stay, because their end would free nothing. Pages of a scan do not count as writes | `WRITTEN_BYTES` | `hisardb.point.scan.written-bytes`, 0 for the default |
 | Low space ends the extended views, and Critical all views | `LOW_SPACE` | [Space levels](../adr/0006-storage-failure-restart-and-disk-full.md) |
 
 - A view whose last page was read stays 10 s more and is not renewed. A new scan that finds every snapshot in use ends the oldest such view first.
 - Views of one round have one snapshot and end together at the limit of bytes.
 - The limits are checked about once a second and at every access. A group remembers the reason of its last 1,024 ends, and loses them at a restart. Then the trailer is missing.
 - A change of the leader ends the views at once, as before, without a reason in the trailer.
+- **Known limit:** a group has at most 64 snapshots. Clients that renew can keep all of them for 10 minutes instead of 30 s, and the group then takes no new scan (`SCAN_CAPACITY_EXHAUSTED`), also none over several groups. The limits of bytes and space do not help if nothing is written.
 
 **The return to the preferred leader** (M2-02c3) ends the views of the group, so it waits for scans, but only for a fixed time. The leader notes when the preferred voter could take over for the first time in its term.
 
 - It waits for the views that were reserved up to this moment. Later ones do not count and end with the return. So scans that follow each other, or a client that renews for ever, do not put it off.
 - It waits at most the greatest age of a view, 10 minutes. Neither a preferred voter that does not qualify for a while nor a hold at the debt bound moves this end. When the wait is over, the voters are asked at once.
-- There is one such wait in a term, also when the return fails and is tried again. A handover at the debt bound never waits.
+- There is one such wait in a term, also when the return fails and is tried again. If the failed return raised the term, the next one does not wait again either. A handover at the debt bound never waits.
 
 `PointPreferredLeaderIT` opens a scan every 200 ms on a leader whose preferred node came back, renews all of them and closes none. With a greatest age of 6 s the preferred node led again after 5.8 s; when the only scan was closed after 2 s, after 2.3 s. `LeaderHandoverTest` checks each rule, and each one taken out fails it.
 

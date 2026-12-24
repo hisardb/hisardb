@@ -678,6 +678,10 @@ final class RocksPointStore implements AutoCloseable {
             stageProgress(batch, next);
             beforeWrite.beforeWrite(term, index, command);
             persist(batch, next);
+            if (command instanceof PointCommand.Mutation) {
+                // A marker replaces only the position, so a page that is read makes its own view cost nothing.
+                pins.wrote(batch.getDataSize());
+            }
             return application.result();
         } catch (RocksDBException | IOException | RuntimeException e) {
             throw fence("Point application failed at index " + index, e);
@@ -927,7 +931,6 @@ final class RocksPointStore implements AutoCloseable {
 
     private void persist(WriteBatch batch, State next) throws RocksDBException {
         db.write(writes, batch);
-        pins.wrote(batch.getDataSize());
         state = next;
         if (pendingProfile != null) {
             storedProfile = pendingProfile;

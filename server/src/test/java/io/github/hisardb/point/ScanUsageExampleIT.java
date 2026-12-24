@@ -10,6 +10,7 @@ import io.github.hisardb.v1.OpenScanRequest;
 import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutResponse;
 import io.github.hisardb.v1.RenewScanRequest;
+import io.github.hisardb.v1.RenewedScan;
 import io.github.hisardb.v1.ScanPart;
 import io.github.hisardb.v1.ScanRequest;
 import io.github.hisardb.v1.ScanResponse;
@@ -19,6 +20,7 @@ import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ClientCall;
 import io.grpc.ClientInterceptor;
+import io.grpc.Deadline;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
@@ -40,6 +42,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
@@ -201,7 +204,9 @@ class ScanUsageExampleIT {
         for (int attempt = 0;; attempt++) {
             try {
                 // Any node takes the request, so another one is asked after a failure.
-                var opened = any.get(attempt % any.size()).withDeadlineAfter(6, TimeUnit.SECONDS).openScan(request);
+                var opened = any.get(attempt % any.size()).withDeadlineAfter(
+                        Math.max(1, Math.min(6_000, Duration.between(Instant.now(), deadline).toMillis())),
+                        TimeUnit.MILLISECONDS).openScan(request);
                 return readParts(nodes, opened.getPartsList(), deadline);
             } catch (StatusRuntimeException failure) {
                 boolean retry = switch (failure.getStatus().getCode()) {
@@ -225,13 +230,22 @@ class ScanUsageExampleIT {
             List<ScanPart> parts, Instant deadline) throws InterruptedException {
         var unread = new ConcurrentLinkedQueue<>(parts);
         var rows = new ArrayList<ScanRow>();
+        // Set when a part that waits has lost its view. What was read so far is then of no use.
+        var lost = new AtomicReference<String>();
         try (var renewals = Executors.newSingleThreadScheduledExecutor()) {
             // A view ends 30 seconds after the last page or renewal.
-            var renewal = renewals.scheduleWithFixedDelay(() -> renew(nodes, unread), 8, 8, TimeUnit.SECONDS);
+            var renewal = renewals.scheduleWithFixedDelay(() -> renew(nodes, unread, lost), 8, 8, TimeUnit.SECONDS);
             try {
                 for (ScanPart part : parts) {
                     var token = part.getToken();
                     while (token != null) {
+                        if (lost.get() != null) {
+                            var why = new Metadata();
+                            why.put(REASON, "SCAN_RESTART_REQUIRED");
+                            why.put(ENDED, lost.get());
+                            throw Status.FAILED_PRECONDITION.withDescription("A part that waited has ended")
+                                    .asRuntimeException(why);
+                        }
                         // A node that does not answer for so long may have lost the view.
                         var patience = Instant.now().plusSeconds(10);
                         var page = page(nodes.get(part.getNode()), ScanRequest.newBuilder().setContinuation(token).build(),
@@ -244,19 +258,22 @@ class ScanUsageExampleIT {
                 return rows;
             } finally {
                 renewal.cancel(false);
-                unread.forEach(part -> {
+                // One second for all of them. A view that this does not reach ends without renewals.
+                var until = Deadline.after(1, TimeUnit.SECONDS);
+                for (ScanPart part : unread) {
                     try {
-                        nodes.get(part.getNode()).withDeadlineAfter(1, TimeUnit.SECONDS).closeScan(CloseScanRequest
-                                .newBuilder().setContinuation(part.getToken()).build());
+                        nodes.get(part.getNode()).withDeadline(until).closeScan(CloseScanRequest.newBuilder()
+                                .setContinuation(part.getToken()).build());
                     } catch (StatusRuntimeException ignored) {
-                        // The view ends without renewals.
+                        // Its node may be the reason why the scan ended.
                     }
-                });
+                }
             }
         }
     }
 
-    private static void renew(Map<String, PointServiceGrpc.PointServiceBlockingStub> nodes, Iterable<ScanPart> parts) {
+    private static void renew(Map<String, PointServiceGrpc.PointServiceBlockingStub> nodes, Iterable<ScanPart> parts,
+            AtomicReference<String> lost) {
         var requests = new HashMap<String, RenewScanRequest.Builder>();
         for (ScanPart part : parts) {
             requests.computeIfAbsent(part.getNode(), node -> RenewScanRequest.newBuilder())
@@ -264,9 +281,11 @@ class ScanUsageExampleIT {
         }
         requests.forEach((node, request) -> {
             try {
-                nodes.get(node).withDeadlineAfter(2, TimeUnit.SECONDS).renewScan(request.build());
-            } catch (StatusRuntimeException ignored) {
-                // The next renewal tries again. The page of a part whose view has ended says so.
+                var answer = nodes.get(node).withDeadlineAfter(2, TimeUnit.SECONDS).renewScan(request.build());
+                answer.getScansList().stream().filter(RenewedScan::hasEnded).findFirst()
+                        .ifPresent(ended -> lost.set(ended.getEnded().getReason()));
+            } catch (RuntimeException ignored) {
+                // The next renewal tries again. An exception that leaves this method would stop them all.
             }
         });
     }

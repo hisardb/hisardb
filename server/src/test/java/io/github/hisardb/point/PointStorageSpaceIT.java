@@ -187,6 +187,32 @@ class PointStorageSpaceIT {
         }
     }
 
+    /** ADR 0013, "How long a client may read", rules 4 and 5. */
+    @Test
+    @Timeout(90)
+    void lowSpaceEndsOnlyTheViewsThatTheirClientsKeepAndSaysWhy() throws Exception {
+        RocksPointStore.BeforeWrite noGate = (term, index, command) -> {};
+        try (var cluster = PointFaultCluster.start(directory, List.of(noGate, noGate, noGate), (s, r) -> true,
+                properties -> properties.setLong(RatisPointNode.SCAN_LEASE_KEY, 6_000))) {
+            var leader = cluster.nodes().get(cluster.awaitLeader());
+            leader.storage().useProbe(() -> PLENTY);
+            var kept = leader.openScan(new ScanQuery(null, null, 16)).get(10, TimeUnit.SECONDS).scanId();
+            for (int i = 0; i < 14; i++) {
+                TimeUnit.MILLISECONDS.sleep(500);
+                assertTrue(leader.scans().sign(kept).isPresent());
+            }
+            var fresh = leader.openScan(new ScanQuery(null, null, 16)).get(10, TimeUnit.SECONDS).scanId();
+            level(leader, R + H - 1, StorageSpace.Level.LOW);
+            await(() -> leader.scans().sign(kept).isEmpty(), "Low ends what is older than the first lease");
+            assertEquals(ScanRegistry.End.LOW_SPACE, leader.scans().ended(kept).orElseThrow());
+            assertTrue(leader.scans().sign(fresh).isPresent(), "the first lease is kept");
+            level(leader, R - 1, StorageSpace.Level.CRITICAL);
+            await(() -> leader.scans().sign(fresh).isEmpty(), "Critical ends every view");
+            assertEquals(ScanRegistry.End.LOW_SPACE, leader.scans().ended(fresh).orElseThrow());
+            assertEquals(0, leader.liveSnapshots());
+        }
+    }
+
     private static java.util.function.Consumer<org.apache.ratis.conf.RaftProperties> sizes(long reserve,
             long headroom) {
         return properties -> {

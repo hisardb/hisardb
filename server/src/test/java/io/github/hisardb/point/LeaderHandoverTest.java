@@ -414,6 +414,30 @@ class LeaderHandoverTest {
         assertEquals(Outcome.PREFERRED, preferring.step());
     }
 
+    /** A target that asks for votes raises the term, and the old leader can win the next election. */
+    @Test
+    void aReturnThatFailedAndRaisedTheTermDoesNotWaitAgain() throws Exception {
+        node.moves = false;
+        var preferring = preferring("b");
+        preferring.step();
+        node.views.add(now);
+        now += seconds(60);
+        assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
+        now += seconds(600);
+        assertEquals(Outcome.STILL_LEADS, preferring.step());
+        node.term++;
+        now += seconds(120);
+        assertEquals(Outcome.STILL_LEADS, preferring.step(), "the first scan still runs");
+        node.term++;
+        node.moves = true;
+        now += seconds(240);
+        assertEquals(Outcome.PREFERRED, preferring.step());
+        // The next time this voter leads, scans count again.
+        node.term += 2;
+        now += seconds(480);
+        assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
+    }
+
     /** At the debt bound the group accepts nothing, so no scan keeps its leader. */
     @Test
     void aHandoverAtTheDebtBoundDoesNotWaitForScans() throws Exception {

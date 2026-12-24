@@ -135,6 +135,16 @@ class RatisPointNodePropertiesTest {
     }
 
     @Test
+    void scansMayKeepFourPercentOfTheVolumeByDefault() throws Exception {
+        var directory = java.nio.file.Path.of(System.getProperty("java.io.tmpdir"));
+        long volume = java.nio.file.Files.getFileStore(directory).getTotalSpace();
+        var properties = new RaftProperties();
+        assertEquals(volume / 100 * 4, RatisPointNode.scanWrittenLimit(properties, directory));
+        properties.setLong(RatisPointNode.SCAN_WRITTEN_KEY, 5);
+        assertEquals(5, RatisPointNode.scanWrittenLimit(properties, directory));
+    }
+
+    @Test
     void anExplicitTestSettingIsKept() {
         assertTrue(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(
                 derive(p -> RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(p, true))));
