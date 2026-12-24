@@ -337,6 +337,55 @@ class SnapshotCoordinatorTest {
         assertEquals(2, sent.stream().filter(SnapshotRoundRequest::hasRelease).count());
     }
 
+    /** A group would tell the new round to wait for the old place, and each scan that ends in that wait costs another. */
+    @Test
+    void aRoundGivesItsPlaceBackBeforeTheNextOneAsks() {
+        var simulation = new SnapshotSimulation(1, 2, 1);
+        var sent = new ArrayList<SnapshotRoundRequest>();
+        var ids = new java.util.concurrent.atomic.AtomicInteger();
+        var coordinator = new SnapshotCoordinator("n0", 1, simulation.map, new SnapshotCoordinator.Groups() {
+            @Override
+            public void send(java.util.UUID group, SnapshotRoundRequest.Builder message) {
+                sent.add(message.setGroupId(HostRpcService.bytes(group)).build());
+            }
+
+            @Override
+            public String leader(java.util.UUID group) {
+                return "n0";
+            }
+
+            @Override
+            public void unreachable(java.util.UUID group) {}
+        }, simulation.nodes[0], () -> ByteString.copyFromUtf8("attempt " + ids.incrementAndGet()));
+        var oldest = coordinator.arrives(simulation.range(0, 2), 0, "", SnapshotRouter.LONGEST, false, answer -> {});
+        coordinator.arrives(simulation.range(0, 2), 0, "", SnapshotRouter.LONGEST, false, answer -> {});
+        simulation.run(1);
+        for (var pin : sent.stream().filter(SnapshotRoundRequest::hasPin).toList()) {
+            coordinator.answer(SnapshotRouter.uuid(pin.getGroupId()), "n0", SnapshotRoundAnswer.newBuilder().setRefused(
+                    SnapshotRoundAnswer.Refused.newBuilder().setAttempt(pin.getPin().getAttempt())).build());
+            coordinator.answer(SnapshotRouter.uuid(pin.getGroupId()), "n0", ended(pin));
+        }
+        simulation.run(2);
+        var asked = sent.stream().filter(SnapshotRoundRequest::hasAsk).toList();
+        assertEquals(2, asked.size(), () -> "" + sent);
+        sent.clear();
+        coordinator.cancel(oldest);
+        for (var question : asked) {
+            coordinator.answer(SnapshotRouter.uuid(question.getGroupId()), "n0", SnapshotRoundAnswer.newBuilder()
+                    .setStanding(SnapshotRoundAnswer.Standing.newBuilder().setQuestion(question.getAsk().getQuestion())
+                            .setWait(SnapshotRoundAnswer.Wait.newBuilder().setNanos(10_000_000))).build());
+        }
+        simulation.run(100);
+        for (var question : asked) {
+            var steps = sent.stream().filter(message -> message.getGroupId().equals(question.getGroupId())).toList();
+            assertEquals(question.getAsk().getOrder(), steps.getFirst().getGiveBack().getOrder(), () -> "" + sent);
+            assertTrue(steps.get(1).hasAsk() && !steps.get(1).getAsk().getOrder().equals(question.getAsk().getOrder()),
+                    () -> "" + sent);
+            assertEquals(1, steps.stream().filter(step -> step.getGiveBack().getOrder().equals(question.getAsk()
+                    .getOrder())).count(), () -> "" + sent);
+        }
+    }
+
     private static SnapshotRoundAnswer ended(SnapshotRoundRequest pin) {
         return SnapshotRoundAnswer.newBuilder().setEnded(SnapshotRoundAnswer.Ended.newBuilder()
                 .setAttempt(pin.getPin().getAttempt())).build();

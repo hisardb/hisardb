@@ -174,6 +174,8 @@ final class SnapshotCoordinator {
     private final Supplier<ByteString> attemptIds;
     private final Map<UUID, Health> health = new HashMap<>();
     private final Map<UUID, Round> busy = new HashMap<>();
+    /** What a round that is just over keeps in its groups, until the next round takes it over or it is given back. */
+    private final Map<UUID, RoundOrder> places = new HashMap<>();
     /** In the order of their arrival. */
     private final Set<Scan> waiting = new LinkedHashSet<>();
     private int scans;
@@ -422,6 +424,7 @@ final class SnapshotCoordinator {
         rounds++;
         together.forEach(waiting::remove);
         round.groups.forEach(group -> busy.put(group, round));
+        round.groups.forEach(group -> giveBackPlace(group, round.order));
         if (together.stream().anyMatch(scan -> scan.attempts > 0)) {
             ask(round);
         } else {
@@ -659,13 +662,21 @@ final class SnapshotCoordinator {
                 waiting.add(scan);
             }
         }
+        round.groups.forEach(group -> places.put(group, round.order));
         plan();
-        for (var group : round.groups) {
-            var next = busy.get(group);
-            if (next == null || !next.order.equals(round.order)) {
-                groups.send(group, SnapshotRoundRequest.newBuilder().setGiveBack(SnapshotRoundRequest.GiveBack.newBuilder()
-                        .setOrder(RoundMessages.encode(round.order))));
-            }
+        round.groups.forEach(group -> giveBackPlace(group, null));
+    }
+
+    /**
+     * Gives back what a round that is over may keep in a group, unless {@code next} has the same order and goes on with
+     * it. A round with another order does this before its first message. Otherwise the group would tell it to wait for
+     * the old place, and when that wait outlives its oldest scan, the round after it meets the same.
+     */
+    private void giveBackPlace(UUID group, RoundOrder next) {
+        var order = places.remove(group);
+        if (order != null && !order.equals(next)) {
+            groups.send(group, SnapshotRoundRequest.newBuilder().setGiveBack(SnapshotRoundRequest.GiveBack.newBuilder()
+                    .setOrder(RoundMessages.encode(order))));
         }
     }
 
