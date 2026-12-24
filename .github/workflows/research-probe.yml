@@ -418,7 +418,7 @@ jobs:
           MACHINE: ${{ matrix.machine }}
           NODE_OPTIONS: ${{ inputs.node_options }}
         run: |
-          [[ "$SERIES" =~ ^(load|faults|two|heap|memory)\ [36]\ [0-9]+$ && "$SECONDS_EACH" =~ ^[0-9]+$ \
+          [[ "$SERIES" =~ ^(load|faults|two|heap|memory|large)\ [36]\ [0-9]+$ && "$SECONDS_EACH" =~ ^[0-9]+$ \
             && "$NODE_OPTIONS" =~ ^[-+:=.A-Za-z0-9\ \|]*$ ]] \
             || { echo "Invalid inputs"; exit 1; }
           read -r mode nodes round_trip <<< "$SERIES"
@@ -432,11 +432,14 @@ jobs:
           # Three variants have six orders. Every machine takes another one.
           orders=("0 1 2" "2 1 0" "1 2 0" "0 2 1" "2 0 1" "1 0 2")
           failed=0
-          for i in ${orders[$(((MACHINE - 1) % 6))]}; do
-            [[ -n "${variants[$i]:-}" ]] || continue
-            echo "VARIANT ${variants[$i]%%=*}"
-            scripts/research/snapshot_acceptance.sh "$classpath" "$mode" "$SECONDS_EACH" "$nodes" "$round_trip" \
-              "$MACHINE" "${variants[$i]#*=}" || failed=1
+          rounds=$([[ $mode == large ]] && echo 3 || echo 1)
+          for ((round = 0; round < rounds; round++)); do
+            for i in ${orders[$(((MACHINE - 1 + 2 * round) % 6))]}; do
+              [[ -n "${variants[$i]:-}" ]] || continue
+              echo "VARIANT ${variants[$i]%%=*} round $round"
+              scripts/research/snapshot_acceptance.sh "$classpath" "$mode" "$SECONDS_EACH" "$nodes" "$round_trip" \
+                "$MACHINE" "${variants[$i]#*=}" || failed=1
+            done
           done
           exit "$failed"
 

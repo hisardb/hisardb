@@ -90,7 +90,7 @@ public final class SnapshotAcceptanceProbe {
     private final ExecutorService requests = Executors.newVirtualThreadPerTaskExecutor();
     private final AtomicInteger mutations = new AtomicInteger();
     private final ConcurrentLinkedQueue<Stall> stalls = new ConcurrentLinkedQueue<>();
-    private final byte[] value = new byte[128];
+    private volatile byte[] value = new byte[128];
 
     private record Stall(long at, String process, long late, long collected) {
         /** The process collected garbage for most of that time. Otherwise the machine is the likely cause. */
@@ -143,6 +143,7 @@ public final class SnapshotAcceptanceProbe {
                 case "two" -> probe.two();
                 case "heap" -> probe.heap();
                 case "memory" -> probe.memory();
+                case "large" -> probe.large();
                 default -> throw new IllegalArgumentException(arguments[1]);
             }
         } catch (Throwable failed) {
@@ -954,6 +955,34 @@ public final class SnapshotAcceptanceProbe {
     }
 
     /** Two coordinators that do not hear each other as such, but reach all groups. */
+    /** M1-52: what Puts cost with small log segments, by the size of the values. The disks are in memory, so few. */
+    private void large() throws Exception {
+        for (int[] cell : new int[][] {{128, 60_000, 8}, {100_000, 1_000, 2}, {1_000_000, 150, 2}}) {
+            value = new byte[cell[0]];
+            ThreadLocalRandom.current().nextBytes(value);
+            var left = new AtomicInteger(cell[1]);
+            var clients = new Clients();
+            long began = System.nanoTime();
+            for (int w = 0; w < GROUPS * cell[2]; w++) {
+                int group = w % GROUPS;
+                clients.inFlight.incrementAndGet();
+                requests.execute(() -> {
+                    while (left.getAndDecrement() > 0) {
+                        clients.put(group, ThreadLocalRandom.current().nextInt(10), System.nanoTime());
+                    }
+                    clients.inFlight.decrementAndGet();
+                });
+            }
+            until(300, "all are written", () -> clients.inFlight.get() == 0);
+            var result = labels();
+            result.put("large", cell[0]);
+            result.put("puts_per_s", clients.puts.count() * 1e9 / (System.nanoTime() - began));
+            result.put("put", clients.puts.summary());
+            result.put("failures", counts(clients.failures));
+            System.out.println("LARGE " + json(result));
+        }
+    }
+
     /** M1-52: what the logs take in memory, what checkpoints cost, and what a node that was away needs. */
     private void memory() throws Exception {
         int keys = 100_000; // for each group
