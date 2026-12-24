@@ -495,13 +495,73 @@ class SegmentedRaftLogWorker {
         } else if (asyncFlush) {
           asyncFlushOutStream(f);
         } else {
+          final long before = System.nanoTime();
           flushOutStream();
+          final long between = System.nanoTime();
+          if (PROTO_MARK) {
+            writeMark();
+          }
+          protoStat(before, between, System.nanoTime(), flushBatchSize);
           if (!stateMachineDataPolicy.isSync()) {
             IOUtils.getFromFuture(f, () -> this + "-flushStateMachineData");
           }
           updateFlushedIndexIncreasingly();
         }
       }
+    }
+  }
+
+  // Prototype, not for main (M1-51): a durable mark of the last synced entry, before anything counts it as flushed.
+  private static final boolean PROTO_MARK = Boolean.getBoolean("proto.mark");
+  private static final int MARK_BYTES = 512;
+  private static final int MARK_DISTANCE = 1 << 20;
+  private java.nio.channels.FileChannel mark;
+  private final ByteBuffer markBuffer = ByteBuffer.allocateDirect(MARK_BYTES);
+
+  private void writeMark() throws IOException {
+    if (mark == null) {
+      final Path file = storage.getStorageDir().getRoot().toPath().resolve("log-mark");
+      mark = java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.CREATE,
+          java.nio.file.StandardOpenOption.WRITE);
+      mark.write(ByteBuffer.allocateDirect(MARK_DISTANCE + 4096), 0);
+      mark.force(true);
+      force(file.toFile().getAbsoluteFile().getParentFile(), "directory sync after the mark");
+    }
+    if (stateMachine != null) {
+      // The probe's delay of a slow disk sits here. The second sync has to pay it as well.
+      IOUtils.getFromFuture(stateMachine.data().flush(lastWrittenIndex), () -> this + "-mark");
+    }
+    for (int copy = 0; copy < 2; copy++) {
+      markBuffer.clear();
+      markBuffer.putLong(lastWrittenIndex).putLong(System.nanoTime()).position(0);
+      while (markBuffer.hasRemaining()) {
+        mark.write(markBuffer, (long) copy * MARK_DISTANCE + markBuffer.position());
+      }
+    }
+    mark.force(false);
+  }
+
+  private static final java.util.List<long[]> PROTO_STATS = new java.util.ArrayList<>();
+  private static long protoPrinted = System.nanoTime();
+
+  private static void protoStat(long before, long between, long after, long entries) {
+    synchronized (PROTO_STATS) {
+      PROTO_STATS.add(new long[] {(between - before) / 1000, (after - between) / 1000, entries});
+      if (after - protoPrinted < 15_000_000_000L) {
+        return;
+      }
+      final StringBuilder b = new StringBuilder("SYNCSTAT ").append(PROTO_STATS.size()).append(" syncs in ")
+          .append((after - protoPrinted) / 1_000_000).append(" ms");
+      final String[] names = {"entries us", "mark us", "batch"};
+      for (int i = 0; i < 3; i++) {
+        final int column = i;
+        final long[] sorted = PROTO_STATS.stream().mapToLong(s -> s[column]).sorted().toArray();
+        b.append(", ").append(names[i]).append(" p50 ").append(sorted[sorted.length / 2]).append(" p99 ")
+            .append(sorted[sorted.length * 99 / 100]).append(" max ").append(sorted[sorted.length - 1]);
+      }
+      System.out.println(b);
+      PROTO_STATS.clear();
+      protoPrinted = after;
     }
   }
 

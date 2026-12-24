@@ -34,7 +34,7 @@ import org.apache.ratis.util.SizeInBytes;
 /** Checks the pinned Ratis 3.2.1 no-snapshot layout before RECOVER can change it. */
 final class RatisLogRecovery {
     private static final Pattern SEGMENT = Pattern.compile("log_(?:inprogress_(\\d+)|(\\d+)-(\\d+))");
-    private static final Set<String> GROUP_FILES = Set.of(RaftStorageDirectory.CURRENT_DIR_NAME,
+    private static final Set<String> GROUP_FILES = Set.of("log-mark", RaftStorageDirectory.CURRENT_DIR_NAME,
             RaftStorageDirectory.STATE_MACHINE_DIR_NAME, RaftStorageDirectory.TMP_DIR_NAME, "in_use.lock");
     private static final long MAX_CONFIGURATION_BYTES = 1_048_576;
     private static final long MAX_METADATA_BYTES = 65_536;
