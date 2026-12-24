@@ -1007,6 +1007,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         long spacing = REPORT_SPACING_MIN_NANOS;
         while (reporting) {
             checkDebtMark();
+            if (stateMachine.logEntriesNeedCheckpoint()) {
+                requestCheckpointQuietly();
+            }
             // The request waits while a try of an install keeps captures off, and lapses at Normal.
             if (recaptureRequested.get() && !stateMachine.installTryRunning()) {
                 recaptureRequested.set(false);
@@ -1039,6 +1042,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.SECONDS.toNanos(1));
             }
         }
+        // Only this thread notes them, so nothing notes them again.
+        stateMachine.releaseLogEntries();
     }
 
     /**

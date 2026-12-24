@@ -32,10 +32,21 @@ final class ProcessLimits implements AutoCloseable {
 
     static final long DEFAULT_MEMTABLE_BYTES = 512L << 20;
 
-    /** The bytes of closed Raft log segments that all voters keep in memory. The open segments come on top. */
+    /**
+     * The bytes of Raft log entries that all voters keep in memory, by their size on the disk. In the heap an entry takes
+     * about 300 bytes more than its key and value (M1-52).
+     */
     static final String LOG_CACHE_KEY = "hisardb.point.process.log-cache-bytes";
 
-    static final long DEFAULT_LOG_CACHE_BYTES = 512L << 20;
+    static final long DEFAULT_LOG_CACHE_BYTES = 256L << 20;
+
+    /** The entries that the logs of all voters may hold before those with many of them take a checkpoint. */
+    static final String LOG_ENTRIES_KEY = "hisardb.point.process.log-entries";
+
+    static final long DEFAULT_LOG_ENTRIES = 1_000_000;
+
+    /** An open segment stays in memory as a whole, so it gets a part of the share. Below this, files change too often. */
+    static final long MIN_LOG_SEGMENT_BYTES = 1L << 20;
 
     /** How many voters hash and publish a checkpoint at once. */
     static final String CHECKPOINTS_KEY = "hisardb.point.process.checkpoints";
@@ -59,6 +70,7 @@ final class ProcessLimits implements AutoCloseable {
     /** The answers that rounds of snapshots over several groups keep back. */
     private final HeldBytes heldAnswers = new HeldBytes(HeldBytes.MAX);
     private final ExtendedViews extendedViews = new ExtendedViews();
+    private final LogEntries logEntries;
     /** The voters whose need was checked when they started and that did not end since. Guarded by this. */
     private final Set<RaftGroupId> admitted = new HashSet<>();
     /** Free bytes that arriving images will still use, and that nobody else may count on. Guarded by this. */
@@ -100,15 +112,16 @@ final class ProcessLimits implements AutoCloseable {
         }
     }
 
-    private ProcessLimits(int voters, StoreMemory memory, int checkpoints) {
+    private ProcessLimits(int voters, StoreMemory memory, int checkpoints, LogEntries logEntries) {
         this.voters = voters;
+        this.logEntries = logEntries;
         this.memory = memory;
         this.checkpoints = new Turns(checkpoints);
     }
 
     /** For a voter that has the process for itself: nothing is divided, and RocksDB and Ratis keep their defaults. */
     static ProcessLimits single() {
-        return new ProcessLimits(1, StoreMemory.DEFAULTS, 1);
+        return new ProcessLimits(1, StoreMemory.DEFAULTS, 1, LogEntries.unlimited());
     }
 
     static ProcessLimits shared(int voters, RaftProperties properties) {
@@ -125,17 +138,25 @@ final class ProcessLimits implements AutoCloseable {
         if (checkpoints < 1) {
             throw new IllegalArgumentException(CHECKPOINTS_KEY + " must be positive");
         }
+        long entries = positive(properties, LOG_ENTRIES_KEY, DEFAULT_LOG_ENTRIES);
         RocksDB.loadLibrary();
         return new ProcessLimits(voters, new StoreMemory(new LRUCache(cache, -1, false, 0.5), memtables / voters),
-                checkpoints);
+                checkpoints, new LogEntries(entries, voters));
     }
 
-    /** Sets each voter's share of the Raft log cache, which Ratis reads from the server's properties. */
+    /**
+     * Sets each voter's share of the Raft log cache, which Ratis reads from the server's properties. Ratis cannot evict
+     * the open segment, so a segment takes at most a quarter of the share.
+     */
     static void divideLogCache(int voters, RaftProperties properties) {
         long share = positive(properties, LOG_CACHE_KEY, DEFAULT_LOG_CACHE_BYTES) / voters;
         if (properties.get(RaftServerConfigKeys.Log.SEGMENT_CACHE_SIZE_MAX_KEY) == null) {
             RaftServerConfigKeys.Log.setSegmentCacheSizeMax(properties, SizeInBytes.valueOf(Math.min(share,
                     RaftServerConfigKeys.Log.SEGMENT_CACHE_SIZE_MAX_DEFAULT.getSize())));
+        }
+        if (properties.get(RaftServerConfigKeys.Log.SEGMENT_SIZE_MAX_KEY) == null) {
+            RaftServerConfigKeys.Log.setSegmentSizeMax(properties, SizeInBytes.valueOf(Math.clamp(share / 4,
+                    MIN_LOG_SEGMENT_BYTES, RaftServerConfigKeys.Log.SEGMENT_SIZE_MAX_DEFAULT.getSize())));
         }
     }
 
@@ -162,6 +183,10 @@ final class ProcessLimits implements AutoCloseable {
     /** The scan views of all groups that only the signs of their clients keep. */
     ExtendedViews extendedViews() {
         return extendedViews;
+    }
+
+    LogEntries logEntries() {
+        return logEntries;
     }
 
     Turns checkpoints() {

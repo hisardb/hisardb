@@ -52,6 +52,8 @@ class ProcessLimitsTest {
         ProcessLimits.divideLogCache(48, properties);
         assertEquals(ProcessLimits.DEFAULT_LOG_CACHE_BYTES / 48,
                 RaftServerConfigKeys.Log.segmentCacheSizeMax(properties).getSize());
+        assertEquals(ProcessLimits.DEFAULT_LOG_CACHE_BYTES / 48 / 4,
+                RaftServerConfigKeys.Log.segmentSizeMax(properties).getSize(), "the open segment is a part of it");
         try (var limits = ProcessLimits.shared(48, properties)) {
             assertEquals(ProcessLimits.DEFAULT_MEMTABLE_BYTES / 48, limits.memory().memtableBytes());
         }
