@@ -181,7 +181,7 @@ Evidence: a probe with 12 groups, 1 MiB values and slow modeled disks stopped wi
 
 ### Amendment: shared log syncs and the mark of what was synced (M1-51, M1-53; proposed)
 
-**Status: proposed, not implemented.** It needs the maintainer's approval.
+**Status** (maintainer, December 24, 2026): point 4 (M1-53) is approved and comes first. The rule of the mark in point 1 is approved. Before it is implemented, a repeated measurement has to show how much a direct write lowers its cost. Points 2, 3 and 5 wait for that. None of it is implemented yet.
 
 A voter syncs its log after every entry, and a follower writes the next request only after the sync of the previous one. A group on a slow disk therefore completes almost no write in time. If several entries share a sync, a power loss leaves more entries half written, and a voter with a damaged entry refuses to start. The maintainer's condition: it may start only if it can prove that it never acknowledged the damaged entry.
 
