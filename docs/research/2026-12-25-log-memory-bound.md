@@ -2,7 +2,7 @@
 
 **Question.** A node with many groups and small values fills its heap with the positions of log entries, until long collections cost its leaders their terms. Which bound keeps the heap level, and what does it cost?
 
-**Answer.** Count the entries that a checkpoint could remove, over all voters of the process. Above a limit, ask voters for a checkpoint, only as many as needed, first those that hold many entries for a long time. The proposed limit is 1,000,000 entries. With 12 groups of small values it kept the live heap near 320 to 540 MB, where today it passed 1 GB and kept growing. The throughput at full speed was 3 to 5% lower in the median, but the ranges overlap, so the size of this loss is uncertain.
+**Answer.** Count the entries that a checkpoint could remove, over all voters of the process. Above a limit, ask voters for a checkpoint, only as many as needed, first those that hold many entries for a long time. The proposed limit is 1,000,000 entries. With 12 groups of small values and the final code it kept the live heap at 460 to 530 MB in the median of each phase, where today it reached 1.3 GB and kept growing. The throughput at full speed did not change beyond the noise: 5% higher in the median of this run, 3 to 5% lower in two earlier ones.
 
 ## Where the memory goes
 
@@ -33,8 +33,25 @@ The segment size also follows the share of the log cache now: a quarter of it, b
 
 - **Run 1** ([51655291703](https://github.com/hisardb/hisardb/actions/runs/51655291703), commit `20371f3`): the first rule. Log cache: 128 MiB for "none" and 250,000, 256 MiB for 1,000,000.
 - **Run 2** ([51656014013](https://github.com/hisardb/hisardb/actions/runs/51656014013), commit `03b69d2`): the second rule. Log cache: 512 MiB for "none", which is today's behavior, and 128 MiB for the two limits.
+- **Run 3** ([51668421988](https://github.com/hisardb/hisardb/actions/runs/51668421988), commit `b8fe13a`): the **final code**, with the third rule and the segment size that follows the cache. Log cache: 512 MiB for "none" and the proposed 256 MiB for the limits, here 1,000,000 and 500,000.
 
-The heap is that of one node after a full collection. Medians of the three machines, with the lowest and highest in brackets:
+Only run 3 measures what is proposed. Runs 1 and 2 used earlier rules, and other sizes of the cache and of the segments; they show how far the result depends on them.
+
+The heap is that of one node after a full collection. Medians of the three machines, with the lowest and highest in brackets. Run 3:
+
+| | No limit | **1,000,000** | 500,000 |
+| --- | --- | --- | --- |
+| Live heap at the end, MB | 1,309 [1,161–1,587] | **531 [503–593]** | 356 [355–368] |
+| Most entries of a node at the end, thousands | 3,729 | **997** | 502 |
+| Full collections because the heap was full, among the four longest pauses of each node, all machines | 20 | **2** | 4 |
+| Longest pause of a machine, s | 4.8 [2.9–5.0] | **0.7 [0.7–0.9]** | 0.6 [0.6–0.8] |
+| Puts per second at full speed | 2,431 [2,310–2,690] | **2,552 [2,413–2,672]** | 2,355 [2,234–2,600] |
+| Longest Put at full speed, ms | 321 [298–1,810] | **957 [956–1,251]** | 483 [380–1,235] |
+| p99 of a Put at 1,200 per second, ms | 114 [23–4,273] | **75 [28–88]** | 29 [22–58] |
+| Start of a node after 20 s away, s | 52 [39–58] | **35 [28–40]** | 26 [19–35] |
+| Groups that needed an install, of 144 returns | 0 | **2** | 7 |
+
+Runs 1 and 2:
 
 | | Run | No limit | 1,000,000 | 250,000 |
 | --- | --- | --- | --- | --- |
@@ -63,8 +80,9 @@ The heap is that of one node after a full collection. Medians of the three machi
 - Collections because of a full heap become rare. They also come right after a restart without a limit, when the node replays the log. The limit does not remove long pauses altogether.
 - A restart is faster, because there is less log to replay.
 - The first rule had long Puts at full speed when many groups took their checkpoints together. They did not appear with the second rule, but in run 2 the machines hardly reached the limit of 1,000,000 in that phase, so only the variant with 250,000 tests it there.
-- The price is an install where a node could have caught up from the log. With 250,000 entries that happened in about one of six returns, with 1,000,000 in one of 26.
-- Throughput was 3 to 5% lower at 1,000,000 and 6 to 10% lower at 250,000. The ranges overlap, so the size of this loss is uncertain.
+- The price is an install where a node could have caught up from the log. With 250,000 entries that happened in about one of six returns, with 500,000 in one of 20, and with 1,000,000 in 13 of 432 over the three runs.
+- Throughput at 1,000,000 was 5% and 3% lower in runs 1 and 2 and 5% higher in run 3. The ranges overlap each time, so no loss is shown. At 250,000 it was 6 to 10% lower.
+- The longest Put at full speed was higher with the limit in run 3, about 1 s against 0.3 s in the median. In run 2 it was not. The checkpoints that the limit adds in this phase are the likely reason; that was not checked.
 
 **Smaller segments with large values.** Closing a segment and starting the next one costs several syncs, so the review asked for this. Every group writes at full speed, 60,000 Puts of 128 bytes, 1,000 of 100 KB or 150 of 1 MB in all. Three machines, three rounds of each segment size on every machine in a changing order ([run 51667655957](https://github.com/hisardb/hisardb/actions/runs/51667655957)). Puts per second, the median of nine rounds, and in brackets the median difference from 32 MiB in the same round:
 
@@ -79,7 +97,6 @@ Smaller segments cost 3 to 4% at most in the median. Single rounds differ by −
 **What it does not show**
 
 - **Large stores.** A group held at most 100,000 keys, about 15 MB. An install and a checkpoint of a large store cost more.
-- **Another use of memory.** With the proposed cache of 256 MiB only run 1 measured the limit of 1,000,000: 409 to 539 MB in the median of each phase.
 - **A node that returns.** In every variant, today's included, some Puts waited for more than 20 s while a node came back. All three nodes and the clients share four processors here, and the node that starts replays at full speed. The limit does not cause it and does not remove it. M2-02e has to look at it with its unmet limits.
 - "Caught up" means that every group is within 200 entries of another node at one moment. Under load that can be missed by chance, so these times are not in the table.
 - **What the limit does not count.** Entries that are committed and not applied yet, because a checkpoint cannot remove them. And up to about two segments of each voter, the open one and the one with the base, because Ratis removes only whole closed segments. With the default sizes that is up to about 128 MiB of log with 12 voters and 384 MiB with 48.
