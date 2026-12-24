@@ -494,20 +494,31 @@ class PointBaseRebuildIT {
             try (var files = Files.newDirectoryStream(current, "log_inprogress_*")) {
                 open = files.iterator().next();
             }
-            long marked = org.apache.ratis.server.raftlog.segmented.LogMark.read(current.getParent()).first().index();
-            try (var channel = java.nio.channels.FileChannel.open(open, java.nio.file.StandardOpenOption.WRITE)) {
-                channel.truncate(LogMarks.end(open, synced ? 1 : Integer.MAX_VALUE));
-                if (!synced) {
+            long marked = -1;
+            if (synced) {
+                // The peers have a base that covers all this voter applied, and not all it synced.
+                int other = 3 - leader - victim;
+                awaitApplied(cluster.nodes().get(other), cluster.nodes().get(leader).logProgress().committed());
+                cluster.nodes().get(leader).takeCheckpoint(30).orElseThrow();
+                cluster.nodes().get(other).takeCheckpoint(30).orElseThrow();
+                try (var mark = org.apache.ratis.server.raftlog.segmented.LogMark.open(current.getParent())) {
+                    marked = cluster.nodes().get(leader).logProgress().committed() + 3;
+                    mark.write(marked, mark.copies().first().term(),
+                            org.apache.ratis.server.raftlog.segmented.LogMark.NO_TRUNCATION);
+                }
+            } else {
+                try (var channel = java.nio.channels.FileChannel.open(open, java.nio.file.StandardOpenOption.WRITE)) {
+                    channel.truncate(LogMarks.end(open, Integer.MAX_VALUE));
                     channel.write(java.nio.ByteBuffer.wrap(new byte[] {100, 1, 2, 3}), channel.size());
                 }
             }
-            write(cluster, leader, 900, 5);
+            write(cluster, leader, 900, 10);
             long committed = cluster.nodes().get(leader).logProgress().committed();
             var events = new CopyOnWriteArrayList<String>();
             try (var rebuilt = recover(cluster, victim, events::add, step -> {}, properties -> {})) {
                 long base = rebuilt.restoredFrom().orElseThrow().getIndex();
                 System.out.println("M1-51 rebuilt from " + base + ", marked " + marked + ": " + events);
-                assertTrue(!synced || base >= marked, base + " covers " + marked);
+                assertTrue(base >= marked, base + " covers " + marked);
                 assertEquals(synced, events.stream().anyMatch(line -> line.contains("does not hold what was synced")),
                         events.toString());
                 awaitApplied(rebuilt, committed);
