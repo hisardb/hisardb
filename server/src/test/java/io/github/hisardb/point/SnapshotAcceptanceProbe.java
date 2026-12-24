@@ -920,10 +920,13 @@ public final class SnapshotAcceptanceProbe {
         }
     }
 
-    /** What fills the heap of a node under writes alone, and under writes with scans. */
+    /** What fills the heap of a node under writes alone, and then again and again under writes with scans. */
     private void heap() throws Exception {
         for (var setting : List.of(new Setting("100/none", PUT_RATE, new int[0], 3 * seconds),
-                new Setting("100/all30", PUT_RATE, all(), 3 * seconds))) {
+                new Setting("100/all30-1", PUT_RATE, all(), 3 * seconds),
+                new Setting("100/all30-2", PUT_RATE, all(), 3 * seconds),
+                new Setting("100/all30-3", PUT_RATE, all(), 3 * seconds),
+                new Setting("100/all30-4", PUT_RATE, all(), 3 * seconds))) {
             var clients = new Clients();
             clients.start(setting);
             Thread.sleep(TimeUnit.SECONDS.toMillis(setting.seconds()));
