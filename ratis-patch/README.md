@@ -48,6 +48,6 @@ for c in impl/LeaderElection raftlog/segmented/SegmentedRaftLogWorker storage/Ra
 done
 ```
 
-* Remove each patch once an upstream release fixes its defect and HisarDB moves to it: `RaftServerImpl` with RATIS-2877, RATIS-2878, RATIS-2644 and fixes of the M1-25 write order, the M1-36 check, the M1-41 answer and the M1-48 heartbeat, `SegmentedRaftLog` with RATIS-2879, `LeaderElection` with RATIS-2761 and RATIS-2891, and the three Raft storage classes with RATIS-2890 and fixes of the M1-43 truncation and of the M1-47 writes.
+* Remove each patch once an upstream release fixes its defect and HisarDB moves to it: `RaftServerImpl` with RATIS-2877, RATIS-2878, RATIS-2644, RATIS-2901 (the M1-25 write order), RATIS-2904 (the M1-41 answer), RATIS-2903 (the M1-48 heartbeat) and a fix of the M1-36 check, `SegmentedRaftLog` with RATIS-2879, `LeaderElection` with RATIS-2761 and RATIS-2891, and the three Raft storage classes with RATIS-2890, RATIS-2902 (the writes that an install clears, M1-30), RATIS-2905 (the M1-47 writes) and a fix of the M1-43 truncation.
 
 The source is under the Apache License 2.0, like the rest of Ratis; the unpacked jar keeps its `META-INF/LICENSE` and `META-INF/NOTICE`.

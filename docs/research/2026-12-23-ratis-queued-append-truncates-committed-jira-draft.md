@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: a queued append can truncate entries that were committed after its check
 
-Status: **not filed**; filing it is the maintainer's step. Evidence: the M1-36 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-queued-write-below-the-committed-prefix-m1-36-approved-by-the-maintainer-on-december-22-2026). A search of the RATIS project on December 23, 2026 found no report of it. It is close to the [append order draft](2026-12-22-ratis-append-order-jira-draft.md): file that one first and link the two.
+Status: **not filed**, on purpose. The maintainer decides once [RATIS-2901](https://issues.apache.org/jira/browse/RATIS-2901) has an answer (December 24, 2026). Evidence: the M1-36 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-queued-write-below-the-committed-prefix-m1-36-approved-by-the-maintainer-on-december-22-2026). A search of the RATIS project on December 23, 2026 found no report of it. It is close to the [append order draft](2026-12-22-ratis-append-order-jira-draft.md): file that one first and link the two.
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Major (a follower's log can contradict its own snapshot; needs a rare order of events)
 

@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: a lost AppendEntries reply can stop a group
 
-Status: **not filed**; filing it is the maintainer's step. Evidence: the M1-48 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-heartbeat-reports-what-the-follower-holds-m1-48-approved-by-the-maintainer-on-december-23-2026). A search of the RATIS project for `keep nextIndex`, `resetClient nextIndex`, `heartbeat matchIndex` and `lost appendEntries reply` on December 23, 2026 found no report of it.
+Status: **filed** by the maintainer on December 23, 2026 (UTC) as [RATIS-2903](https://issues.apache.org/jira/browse/RATIS-2903); the filed issue is authoritative. Evidence: the M1-48 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-heartbeat-reports-what-the-follower-holds-m1-48-approved-by-the-maintainer-on-december-23-2026). A search of the RATIS project for `keep nextIndex`, `resetClient nextIndex`, `heartbeat matchIndex` and `lost appendEntries reply` on December 23, 2026 found no report of it.
 
 **Project:** RATIS · **Type:** Bug · **Component:** gRPC, server · **Priority (suggested):** Major (a group with a healthy majority stops)
 

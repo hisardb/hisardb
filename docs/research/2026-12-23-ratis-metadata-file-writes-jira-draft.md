@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: `raft-meta.conf` and `raft-meta` can be left unreadable
 
-Status: **not filed**; filing it is the maintainer's step. Evidence: the M1-47 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-whole-raft-metadata-files-m1-47-approved-by-the-maintainer-on-december-23-2026). A search of the RATIS project for `raft-meta` on December 23, 2026 found no open report of either cause.
+Status: **filed** by the maintainer on December 23, 2026 (UTC) as [RATIS-2905](https://issues.apache.org/jira/browse/RATIS-2905); the filed issue is authoritative. Evidence: the M1-47 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-whole-raft-metadata-files-m1-47-approved-by-the-maintainer-on-december-23-2026). A search of the RATIS project for `raft-meta` on December 23, 2026 found no open report of either cause.
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Major (the server cannot start again without a repair by hand)
 

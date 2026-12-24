@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: a follower can write log entries in another order than it checked them
 
-Status: **not filed**; filing it is the maintainer's step. Evidence: the [research note](2026-12-22-ratis-append-order.md) and the M1-25 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-the-order-of-a-followers-writes-m1-25-accepted-maintainer-approval-december-22-2026). A search of the RATIS project on December 22, 2026 found no report of it.
+Status: **filed** by the maintainer on December 23, 2026 (UTC) as [RATIS-2901](https://issues.apache.org/jira/browse/RATIS-2901); the filed issue is authoritative. Evidence: the [research note](2026-12-22-ratis-append-order.md) and the M1-25 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-the-order-of-a-followers-writes-m1-25-accepted-maintainer-approval-december-22-2026). A search of the RATIS project on December 22, 2026 found no report of it.
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Critical (a follower can lose an entry it has acknowledged; needs a request that stalls between two statements)
 

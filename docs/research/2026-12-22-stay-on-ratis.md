@@ -6,21 +6,21 @@
 
 Six of Ratis 3.2.1's classes are replaced ([README](../../ratis-patch/README.md), [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md)). Together the patches add 468 lines, comments and diagnostics included, and remove 29.
 
-| Fault in 3.2.1 | Task | Class | Upstream on December 22, 2026 |
+| Fault in 3.2.1 | Task | Class | Upstream (issue numbers as of December 24, 2026) |
 | --- | --- | --- | --- |
 | A follower acknowledges and commits entries it skipped | M1-05 | `RaftServerImpl` | [RATIS-2877](https://issues.apache.org/jira/browse/RATIS-2877), open |
 | A heartbeat commits past the durable log while a truncation waits | M1-05 | `RaftServerImpl` | [RATIS-2878](https://issues.apache.org/jira/browse/RATIS-2878), open |
 | A restart cannot evict the cache of closed segments | M1-12 | `SegmentedRaftLog` | [RATIS-2879](https://issues.apache.org/jira/browse/RATIS-2879), open |
 | Renames and creations in Raft storage are never synced | M1-22 | three storage classes | [RATIS-2890](https://issues.apache.org/jira/browse/RATIS-2890), open |
 | Elections run outside the server's lock | M1-23 | `LeaderElection` | [RATIS-2761](https://issues.apache.org/jira/browse/RATIS-2761), fixed for 3.4.0, not released; the rest is [RATIS-2891](https://issues.apache.org/jira/browse/RATIS-2891), open |
-| A follower's writes can run in another order than their checks | M1-25 | `RaftServerImpl` | One part is [RATIS-2644](https://issues.apache.org/jira/browse/RATIS-2644), fixed for 3.4.0, not released; the other two windows are [drafted](2026-12-22-ratis-append-order-jira-draft.md), not filed |
-| An install drops log writes that wait in the queue | M1-30 | `SegmentedRaftLogWorker` | [Drafted](2026-12-23-ratis-install-clears-queued-writes-jira-draft.md), not filed |
-| A queued write can contradict committed entries | M1-36 | `RaftServerImpl` | [Drafted](2026-12-23-ratis-queued-append-truncates-committed-jira-draft.md), not filed |
-| An answer during an install names an entry the leader has not, and the voter stays behind | M1-41 | `RaftServerImpl` | [Drafted](2026-12-23-ratis-answer-during-install-jira-draft.md), not filed |
+| A follower's writes can run in another order than their checks | M1-25 | `RaftServerImpl` | One part is [RATIS-2644](https://issues.apache.org/jira/browse/RATIS-2644), fixed for 3.4.0, not released; the other two windows are [RATIS-2901](https://issues.apache.org/jira/browse/RATIS-2901), open |
+| An install drops log writes that wait in the queue | M1-30 | `SegmentedRaftLogWorker` | [RATIS-2902](https://issues.apache.org/jira/browse/RATIS-2902), open |
+| A queued write can contradict committed entries | M1-36 | `RaftServerImpl` | [Drafted](2026-12-23-ratis-queued-append-truncates-committed-jira-draft.md); the maintainer decides on it once [RATIS-2901](https://issues.apache.org/jira/browse/RATIS-2901) has an answer |
+| An answer during an install names an entry the leader has not, and the voter stays behind | M1-41 | `RaftServerImpl` | [RATIS-2904](https://issues.apache.org/jira/browse/RATIS-2904), open |
 
-One more fault was found after this decision, on December 23, 2026: parallel or failed writes leave `raft-meta.conf` or `raft-meta` unreadable, and the voter refuses every restart (M1-47; `RaftStorageImpl`, `RaftStorageMetadataFileImpl`; [drafted](2026-12-23-ratis-metadata-file-writes-jira-draft.md), not filed).
+One more fault was found after this decision, on December 23, 2026: parallel or failed writes leave `raft-meta.conf` or `raft-meta` unreadable, and the voter refuses every restart (M1-47; `RaftStorageImpl`, `RaftStorageMetadataFileImpl`; [RATIS-2905](https://issues.apache.org/jira/browse/RATIS-2905), open).
 
-A further one was found the same day: a lost answer can leave a group with two healthy voters standing still ([M1-48](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-heartbeat-reports-what-the-follower-holds-m1-48-approved-by-the-maintainer-on-december-23-2026)). Its fix is one more change of a class that HisarDB already patches.
+A further one was found the same day: a lost answer can leave a group with two healthy voters standing still ([M1-48](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-heartbeat-reports-what-the-follower-holds-m1-48-approved-by-the-maintainer-on-december-23-2026)). Its fix is one more change of a class that HisarDB already patches. Upstream: [RATIS-2903](https://issues.apache.org/jira/browse/RATIS-2903), open.
 
 HisarDB also works around the unsynced log at a start ([RATIS-2889](https://issues.apache.org/jira/browse/RATIS-2889), M1-19 to M1-31) without a patch.
 
@@ -40,7 +40,7 @@ At least four of these nine faults can lose an acknowledged write or a vote in t
 
 **Stay on 3.2.1 with the patches (A)**, with these conditions:
 
-1. **Report every fault upstream.** M1-25, M1-30, M1-36 and M1-41 are drafted; filing them is the maintainer's step. Each accepted fix removes a patch.
+1. **Report every fault upstream.** Done for all but M1-36, which waits for an answer to [RATIS-2901](https://issues.apache.org/jira/browse/RATIS-2901), and M1-43. Each accepted fix removes a patch.
 2. **Upgrade once, when it pays:** to the first release that contains the fixes for RATIS-2877 and RATIS-2761, with the full CI, disk fault and randomized install suites, not to 3.3.x before that. Such a release removes only a part of the load: every fault above that it does not fix still needs its patch, ported to the new version.
 3. **Look at the decision again** if a further fault that can lose an acknowledged write needs a seventh class, if upstream rejects RATIS-2877 or RATIS-2890, or if M2's many groups per process need changes in Ratis's core. Then compare C and a permanent fork with a prototype, not on paper.
 

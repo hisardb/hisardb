@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: the answer during a snapshot install can name an index past the leader's log
 
-Status: **not filed**; filing it is the maintainer's step. Evidence: the [research note](2026-12-23-install-answer-past-the-leaders-log.md) and the M1-41 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-the-answer-during-an-install-m1-41-accepted-maintainer-approval-december-23-2026). A search of the RATIS project on December 23, 2026 found no report of it.
+Status: **filed** by the maintainer on December 23, 2026 (UTC) as [RATIS-2904](https://issues.apache.org/jira/browse/RATIS-2904); the filed issue is authoritative. Evidence: the [research note](2026-12-23-install-answer-past-the-leaders-log.md) and the M1-41 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-the-answer-during-an-install-m1-41-accepted-maintainer-approval-december-23-2026). A search of the RATIS project on December 23, 2026 found no report of it.
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Major (a follower stays behind until the leader's log grows past the wrong index)
 

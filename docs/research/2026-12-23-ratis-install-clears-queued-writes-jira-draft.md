@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: an installed snapshot clears queued log writes, and the follower never appends again
 
-Status: **not filed**; filing it is the maintainer's step. Evidence: the M1-30 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-queued-log-writes-at-an-install-m1-30-accepted-maintainer-approval-december-22-2026). A search of the RATIS project on December 23, 2026 found no report of it.
+Status: **filed** by the maintainer on December 23, 2026 (UTC) as [RATIS-2902](https://issues.apache.org/jira/browse/RATIS-2902); the filed issue is authoritative. Evidence: the M1-30 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-queued-log-writes-at-an-install-m1-30-accepted-maintainer-approval-december-22-2026). A search of the RATIS project on December 23, 2026 found no report of it.
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Critical (a follower stops replicating for good while it looks healthy)
 
