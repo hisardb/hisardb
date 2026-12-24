@@ -172,7 +172,7 @@ def main():
     seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 20
     jobs = [(rule, nodes, 50.0, one_way, share, seconds)
             for one_way in (0.25, 1.0, 5.0)
-            for nodes in (1, 3, 6, 12)
+            for nodes in (1, 2, 3, 6, 12)
             for rule, share in (('random', 1), ('oldest', 1), ('ordered', 1), ('single', 1), ('single', 0.25))]
     print(f'{GROUPS} groups, every scan reads all of them, 50 scans a second arrive at each node, {seconds:.0f} s')
     print('| One way | Nodes | Rule | Scans done | Median / p99 / longest ms | Refused attempts | Time held |')
