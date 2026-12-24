@@ -1,0 +1,392 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.IOException;
+import java.lang.reflect.Proxy;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.ratis.conf.RaftProperties;
+import org.apache.ratis.proto.RaftProtos.LogEntryProto;
+import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftGroupMemberId;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.RaftServer;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.apache.ratis.server.raftlog.segmented.LogMark;
+import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLog;
+import org.apache.ratis.server.storage.RaftStorage;
+import org.apache.ratis.statemachine.StateMachine;
+import org.apache.ratis.statemachine.impl.BaseStateMachine;
+import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
+import org.apache.ratis.util.CodeInjectionForTesting;
+import org.apache.ratis.util.SizeInBytes;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+/** The patched Ratis log syncs the entries that wait at once, and marks them before it counts them (M1-51). */
+@Timeout(60)
+class RaftLogSharedSyncTest {
+    private static final String RUN_WORKER = "SegmentedRaftLogWorker.runWorker";
+
+    @TempDir
+    Path directory;
+
+    private final Flushes flushes = new Flushes();
+    private final AtomicReference<Runnable> onFlushIndex = new AtomicReference<>(() -> {});
+
+    /** The writes that wait for a held worker, from the first entry of the log on. */
+    @Test
+    void waitingWritesShareASyncAndNoneCompletesBeforeIt() throws Exception {
+        try (var storage = storage(); var held = new HeldWorker(); var log = log(storage)) {
+            var writes = append(log, 0, 299, 1, 100);
+            flushes.hold();
+            held.release();
+            assertEquals(127, flushes.next());
+            TimeUnit.MILLISECONDS.sleep(200);
+            assertTrue(writes.stream().noneMatch(CompletableFuture::isDone), "no write completes before its sync");
+            assertEquals(-1, log.getFlushIndex());
+            assertEquals(-1, marked());
+            flushes.release(1);
+            assertEquals(255, flushes.next());
+            writes.get(127).get(10, TimeUnit.SECONDS);
+            assertFalse(writes.get(128).isDone());
+            assertEquals(127, log.getFlushIndex());
+            assertEquals(127, marked());
+            flushes.release(2);
+            assertEquals(299, flushes.next());
+            writes.getLast().get(10, TimeUnit.SECONDS);
+            assertEquals(299, marked());
+        }
+    }
+
+    @Test
+    void aSyncStartsOnceFourMebibytesWait() throws Exception {
+        try (var storage = storage(); var held = new HeldWorker(); var log = log(storage)) {
+            var writes = append(log, 0, 9, 1, 1 << 20);
+            held.release();
+            writes.getLast().get(20, TimeUnit.SECONDS);
+            assertEquals(List.of(3L, 7L, 9L), flushes.all());
+        }
+    }
+
+    /** Upstream completes a write that ends below an earlier end of the log as soon as it is written. */
+    @Test
+    void aWriteAfterATruncationWaitsForItsSync() throws Exception {
+        try (var storage = storage(); var log = log(storage)) {
+            append(log, 0, 5, 1, 100).getLast().get(10, TimeUnit.SECONDS);
+            flushes.clear();
+            flushes.holdTruncation();
+            var writes = log.append(List.of(entry(3, 2, 100), entry(4, 2, 100), entry(5, 2, 100)));
+            flushes.hold();
+            flushes.releaseTruncation();
+            assertEquals(5, flushes.next());
+            TimeUnit.MILLISECONDS.sleep(200);
+            // The first future is the one of the truncation.
+            assertEquals(List.of(true, false, false, false), writes.stream().map(CompletableFuture::isDone).toList());
+            assertEquals(2, log.getFlushIndex());
+            assertEquals(2, marked());
+            flushes.release(1);
+            writes.getLast().get(10, TimeUnit.SECONDS);
+            assertEquals(5, marked());
+        }
+    }
+
+    /** Upstream leaves the futures of all but the last write open. */
+    @Test
+    void aFailedSyncFailsEveryWriteThatItCovered() throws Exception {
+        try (var storage = storage(); var held = new HeldWorker(); var log = log(storage)) {
+            var writes = append(log, 0, 199, 1, 100);
+            flushes.failFrom(128);
+            held.release();
+            writes.get(127).get(10, TimeUnit.SECONDS);
+            for (int index = 128; index < 200; index++) {
+                var write = writes.get(index);
+                assertThrows(ExecutionException.class, () -> write.get(10, TimeUnit.SECONDS), "the write of " + index);
+            }
+            assertEquals(127, log.getFlushIndex());
+            assertEquals(127, marked());
+        }
+    }
+
+    /** The other writes of the batch get their answer even if the report of the failure fails. */
+    @Test
+    void aFailedReportOfAFailedSyncLeavesNoWriteOpen() throws Exception {
+        try (var storage = storage(); var held = new HeldWorker(); var log = log(storage)) {
+            var writes = append(log, 0, 19, 1, 100);
+            flushes.failFrom(0);
+            flushes.reportsFail = true;
+            held.release();
+            for (var write : writes) {
+                assertThrows(ExecutionException.class, () -> write.get(10, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    /** A log that closes between two writes of a batch syncs neither, and says so. */
+    @Test
+    void aWriteThatAClosedLogDoesNotSyncFails() throws Exception {
+        try (var storage = storage()) {
+            var log = log(storage);
+            flushes.hold();
+            var first = log.appendEntry(entry(0, 1, 100));
+            assertEquals(0, flushes.next());
+            // The worker then waits for the data of entry 2 while entry 1 waits for its sync.
+            flushes.data = new CompletableFuture<>();
+            var writes = log.append(List.of(entry(1, 1, 100), withData(2), entry(3, 1, 100)));
+            flushes.release(10);
+            first.get(10, TimeUnit.SECONDS);
+            var closing = Thread.ofPlatform().start(() -> {
+                try {
+                    log.close();
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+            TimeUnit.MILLISECONDS.sleep(500);
+            flushes.data.complete(null);
+            assertTrue(closing.join(java.time.Duration.ofSeconds(20)));
+            assertThrows(ExecutionException.class, () -> writes.get(0).get(1, TimeUnit.SECONDS));
+            assertThrows(ExecutionException.class, () -> writes.get(1).get(1, TimeUnit.SECONDS));
+            assertEquals(0, marked());
+            assertEquals(0, flushes.reports, "an orderly close is no failure of the log");
+        }
+    }
+
+    private static LogEntryProto withData(long index) {
+        return LogEntryProto.newBuilder().setTerm(1).setIndex(index).setStateMachineLogEntry(
+                StateMachineLogEntryProto.newBuilder().setLogData(ByteString.copyFrom(new byte[10]))
+                        .setStateMachineEntry(org.apache.ratis.proto.RaftProtos.StateMachineEntryProto.newBuilder()
+                                .setStateMachineData(ByteString.copyFrom(new byte[10])))).build();
+    }
+
+    /**
+     * Whatever is queued behind whatever: when the flush index moves, both copies of the mark name an entry at or above
+     * it, and an entry of the log.
+     */
+    @Test
+    void nothingCountsAsFlushedBeforeItsMark() throws Exception {
+        long seed = Long.getLong("hisardb.test.seed", System.nanoTime());
+        System.out.println("M1-51 shared syncs, seed " + seed);
+        var random = new Random(seed);
+        var written = ConcurrentHashMap.<Map.Entry<Long, Long>>newKeySet();
+        written.add(Map.entry(-1L, 0L));
+        var wrong = new AtomicReference<String>();
+        long next = 0;
+        long term = 1;
+        try (var storage = storage(); var log = log(storage)) {
+            onFlushIndex.set(() -> {
+                try {
+                    var mark = LogMark.read(directory.resolve("raft"));
+                    long flushed = log.getFlushIndex();
+                    if (!mark.equal() || mark.first().truncating() || mark.first().index() < flushed
+                            || !written.contains(Map.entry(mark.first().index(), mark.first().term()))) {
+                        wrong.compareAndSet(null, "flushed " + flushed + " with " + mark);
+                    }
+                } catch (IOException failure) {
+                    wrong.compareAndSet(null, failure.toString());
+                }
+            });
+            CompletableFuture<Long> last = CompletableFuture.completedFuture(null);
+            for (int step = 0; step < 400; step++) {
+                int count = 1 + random.nextInt(20);
+                if (next > 5 && random.nextInt(10) == 0) {
+                    next -= 1 + random.nextInt(5);
+                    term++;
+                } else if (random.nextInt(10) == 0) {
+                    term++;
+                }
+                var batch = new ArrayList<LogEntryProto>();
+                for (int i = 0; i < count; i++) {
+                    batch.add(entry(next, term, random.nextInt(3_000)));
+                    written.add(Map.entry(next++, term));
+                }
+                last = log.append(batch).getLast();
+                if (random.nextInt(20) == 0) {
+                    last.get(10, TimeUnit.SECONDS);
+                }
+            }
+            last.get(10, TimeUnit.SECONDS);
+            assertEquals(next - 1, log.getFlushIndex());
+            assertEquals(next - 1, marked());
+            assertEquals(null, wrong.get());
+        }
+        assertTrue(flushes.all().size() < next, "syncs were shared: " + flushes.all().size() + " for " + next);
+        try (var storage = storage(); var log = log(storage)) {
+            assertEquals(next - 1, log.getLastEntryTermIndex().getIndex());
+        }
+    }
+
+    private long marked() throws IOException {
+        var mark = LogMark.read(directory.resolve("raft"));
+        assertTrue(mark.equal(), mark.toString());
+        return mark.first().index();
+    }
+
+    private static List<CompletableFuture<Long>> append(SegmentedRaftLog log, long first, long last, long term,
+            int bytes) {
+        var writes = new ArrayList<CompletableFuture<Long>>();
+        for (long index = first; index <= last; index++) {
+            writes.add(log.appendEntry(entry(index, term, bytes)));
+        }
+        return writes;
+    }
+
+    private static LogEntryProto entry(long index, long term, int bytes) {
+        return LogEntryProto.newBuilder().setTerm(term).setIndex(index).setStateMachineLogEntry(
+                StateMachineLogEntryProto.newBuilder().setLogData(ByteString.copyFrom(new byte[bytes]))).build();
+    }
+
+    private RaftStorage storage() throws Exception {
+        Path raft = directory.resolve("raft");
+        var storage = RaftStorage.newBuilder().setDirectory(raft.toFile())
+                .setOption(java.nio.file.Files.exists(raft) ? RaftStorage.StartupOption.RECOVER
+                        : RaftStorage.StartupOption.FORMAT)
+                .setStorageFreeSpaceMin(SizeInBytes.ONE_MB).build();
+        storage.initialize();
+        return storage;
+    }
+
+    private SegmentedRaftLog log(RaftStorage storage) throws Exception {
+        var properties = new RaftProperties();
+        RaftServerConfigKeys.Log.setForceSyncNum(properties, 128);
+        var server = (RaftServer.Division) Proxy.newProxyInstance(RaftLogSharedSyncTest.class.getClassLoader(),
+                new Class<?>[] {RaftServer.Division.class}, (proxy, method, arguments) -> switch (method.getName()) {
+                    case "getStateMachine" -> flushes;
+                    case "getId" -> RaftPeerId.valueOf("test");
+                    case "close" -> null;
+                    default -> throw new UnsupportedOperationException(method.toString());
+                });
+        var log = SegmentedRaftLog.newBuilder()
+                .setMemberId(RaftGroupMemberId.valueOf(RaftPeerId.valueOf("test"), RaftGroupId.randomId()))
+                .setNotifyTruncatedLogEntry(entry -> {}).setGetTransactionContext((entry, create) -> null)
+                .setSubmitUpdateCommitEvent(() -> onFlushIndex.get().run()).setStateMachine(flushes).setStorage(storage)
+                .setSnapshotIndexSupplier(() -> -1).setProperties(properties).setServer(server).build();
+        LogMarks.accept(storage.getStorageDir().getRoot().toPath(), -1);
+        log.open(-1, null);
+        return log;
+    }
+
+    /** Keeps the log worker from its first task until released. */
+    private static final class HeldWorker implements AutoCloseable {
+        private final CountDownLatch released = new CountDownLatch(1);
+
+        HeldWorker() {
+            CodeInjectionForTesting.put(RUN_WORKER, (local, remote, arguments) -> {
+                try {
+                    released.await();
+                } catch (InterruptedException ended) {
+                    Thread.currentThread().interrupt();
+                }
+                return true;
+            });
+        }
+
+        void release() {
+            released.countDown();
+        }
+
+        @Override
+        public void close() {
+            released.countDown();
+            CodeInjectionForTesting.put(RUN_WORKER, (local, remote, arguments) -> true);
+        }
+    }
+
+    /** Sees each sync of the log right before it, and can hold or fail it. */
+    private static final class Flushes extends BaseStateMachine implements StateMachine.DataApi {
+        private final List<Long> all = new ArrayList<>();
+        private final LinkedBlockingQueue<Long> seen = new LinkedBlockingQueue<>();
+        private final Semaphore permits = new Semaphore(0);
+        private volatile boolean held;
+        private volatile long failFrom = Long.MAX_VALUE;
+        private volatile CompletableFuture<Void> truncation = CompletableFuture.completedFuture(null);
+
+        private volatile boolean reportsFail;
+        private volatile int reports;
+        private volatile CompletableFuture<Void> data = CompletableFuture.completedFuture(null);
+
+        @Override
+        public CompletableFuture<?> write(LogEntryProto entry, org.apache.ratis.statemachine.TransactionContext context) {
+            return data;
+        }
+
+        @Override
+        public void notifyLogFailed(Throwable cause, LogEntryProto entry) {
+            reports++;
+            if (reportsFail) {
+                throw new IllegalStateException("Injected failure of the report");
+            }
+        }
+
+        void hold() {
+            held = true;
+        }
+
+        void release(int count) {
+            permits.release(count);
+        }
+
+        void failFrom(long index) {
+            failFrom = index;
+        }
+
+        void holdTruncation() {
+            truncation = new CompletableFuture<>();
+        }
+
+        void releaseTruncation() {
+            truncation.complete(null);
+        }
+
+        long next() throws InterruptedException {
+            Long index = seen.poll(10, TimeUnit.SECONDS);
+            return index == null ? Long.MIN_VALUE : index;
+        }
+
+        synchronized void clear() {
+            all.clear();
+            seen.clear();
+        }
+
+        synchronized List<Long> all() {
+            return List.copyOf(all);
+        }
+
+        @Override
+        public CompletableFuture<Void> flush(long index) {
+            synchronized (this) {
+                all.add(index);
+                seen.add(index);
+            }
+            if (index >= failFrom) {
+                return CompletableFuture.failedFuture(new IOException("Injected failure of the sync up to " + index));
+            }
+            if (held) {
+                permits.acquireUninterruptibly();
+            }
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Void> truncate(long index) {
+            return truncation;
+        }
+    }
+}

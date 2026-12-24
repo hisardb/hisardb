@@ -16,6 +16,7 @@ import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.proto.RaftProtos.RaftConfigurationProto;
 import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftPeer;
+import org.apache.ratis.server.raftlog.segmented.LogMark;
 import org.apache.ratis.server.storage.RaftStorageDirectory;
 
 /**
@@ -55,7 +56,8 @@ final class FirstStart {
         Path raft = voterRoot.resolve("raft");
         Path groupDirectory = raft.resolve(group.getGroupId().getUuid().toString());
         return holdsOnly(raft, Set.of(groupDirectory.getFileName().toString()))
-                && holdsOnly(groupDirectory, Set.of("in_use.lock", RaftStorageDirectory.CURRENT_DIR_NAME))
+                && holdsOnly(groupDirectory,
+                        Set.of("in_use.lock", LogMark.FILE_NAME, RaftStorageDirectory.CURRENT_DIR_NAME))
                 && holdsOnly(groupDirectory.resolve(RaftStorageDirectory.CURRENT_DIR_NAME), 
                         Set.of("raft-meta.tmp", "raft-meta.conf", "raft-meta.conf.tmp"));
     }
@@ -90,6 +92,9 @@ final class FirstStart {
         Path raft = Files.createDirectory(voterRoot.resolve("raft"));
         Path groupDirectory = Files.createDirectory(raft.resolve(group.getGroupId().getUuid().toString()));
         Path current = Files.createDirectory(groupDirectory.resolve(RaftStorageDirectory.CURRENT_DIR_NAME));
+        // Durable before raft-meta has its name: from then on a missing mark is a loss (M1-51).
+        LogMark.create(groupDirectory);
+        StoreGenerations.syncDirectory(groupDirectory);
         // The voters are fixed, and the first entry of every log names them. Like the file that Ratis writes for an
         // install notification, this one has no term.
         var configuration = LogEntryProto.newBuilder().setConfigurationEntry(RaftConfigurationProto.newBuilder()

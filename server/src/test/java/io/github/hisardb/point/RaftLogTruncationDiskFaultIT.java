@@ -38,7 +38,7 @@ class RaftLogTruncationDiskFaultIT {
         Assumptions.assumeTrue(DiskFaultDevice.canMake(filesystem), "mkfs." + filesystem + " is not installed");
         Path mount = Files.createDirectory(directory.resolve("disk"));
         try (var device = DiskFaultDevice.create(directory.resolve("disk.img"), mount, 512, filesystem)) {
-            Path raft = mount.resolve("raft");
+            Path raft = RaftLogTruncationTest.groupDirectory(mount);
             RaftLogTruncationTest.write(raft);
             device.sync();
             try (var hold = device.holdWriteback()) {

@@ -194,6 +194,9 @@ final class BaseRebuild {
                         emit(settings, EVENT + "refused reason=io-error peer=" + peer.getId());
                         throw failure;
                     }
+                    if (failure instanceof RatisLogRecovery.MarkNotReached lost) {
+                        need = Math.max(need, lost.needed());
+                    }
                     String reason = String.valueOf(failure.getMessage());
                     reasons.put(peer.getId().toString(), reason);
                     emit(settings, EVENT + "peer-skipped peer=" + peer.getId() + " need=" + need
@@ -320,6 +323,10 @@ final class BaseRebuild {
                 RatisLogRecovery.verify(raft, group, identity.incarnation(), ownership, maxEntrySize, all, offered,
                         List.of(offered), offered);
             } catch (StorageErrors.CheckFailed refused) {
+                if (refused instanceof RatisLogRecovery.MarkNotReached lost && offered.index() < lost.needed()) {
+                    // The log lost entries that were synced (M1-51). A later base covers them.
+                    throw lost;
+                }
                 // Every witness lies at or below need and the offer at or above it, so the coverage and gap checks
                 // cannot depend on the offer: the voter's own log or witnesses are inconsistent.
                 throw new LocalRefusal(refused);

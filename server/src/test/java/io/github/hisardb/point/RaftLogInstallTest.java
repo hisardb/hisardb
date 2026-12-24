@@ -245,6 +245,7 @@ class RaftLogInstallTest {
             builder.setServer(server);
         }
         var log = builder.build();
+        LogMarks.accept(storage.getStorageDir().getRoot().toPath(), snapshot);
         log.open(snapshot, null);
         return log;
     }
