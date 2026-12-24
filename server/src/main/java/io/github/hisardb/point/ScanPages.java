@@ -45,7 +45,7 @@ final class ScanPages {
      * deleted values, of up to 1 MiB each.
      */
     static final long STEP = 500;
-    /** A page ends at the first look at the time after this. Only one that passes many deleted values needs so long. */
+    /** A page ends at the first look at the time after this. Usually only one over many deleted values needs so long. */
     static final Duration MAX_PAGE_TIME = Duration.ofMillis(250);
 
     /** A row as the iterator gives it, before it is copied into a page. */
@@ -154,8 +154,8 @@ final class ScanPages {
     /**
      * The page after {@code continuation.lastKey()}. A terminal continuation keeps the view for
      * {@link ScanRegistry#TERMINAL_HOLD} within its lease, unless it is closed or a new scan needs its pin, so a lost
-     * terminal response can be replayed with the same token. The replay returns the same page, unless a page over deleted
-     * values ends elsewhere this time; its own token then continues it while the view lasts.
+     * terminal response can be replayed with the same token. The replay returns the same page, unless one of
+     * the two ended by time; its own token then continues it while the view lasts.
      */
     Page next(Continuation continuation) throws IOException {
         var page = read(continuation.view(), continuation.lastKey());
