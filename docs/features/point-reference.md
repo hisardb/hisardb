@@ -782,7 +782,7 @@ The result names, for each group, the node that holds the view and a token that 
 
 **Tests.** `SnapshotCoordinatorTest` runs the real router, coordinator, sessions and holds in virtual time. Its simulation checks each snapshot for a moment, after the start of the scan, at which all of its groups held, and for the proof of each part. The times of commits and messages in it are assumptions, so its latencies are no performance results. Twenty-eight deliberate breakages of the coordinator and the router each failed it.
 
-An independent review found no way to a wrong snapshot. It found that a leader which vanished during a probe kept its group out for good, that a full group made the others hold for nothing, and that a number without a successor stopped a coordinator. The simulation could show none of them and now has a case for each.
+An independent review found no way to a wrong snapshot. It found that a leader which vanished during a probe kept its group out for good, that a full group made the others hold for nothing, and that a number without a successor stopped a coordinator. The simulation could show none of them and now has a case for each. A later pass found that a round whose oldest scan had expired gave its places back only after the next round had asked. The groups told the next round to wait for the old place, and under load no round pinned for almost 5 s. The places are now given back first.
 
 | Case | Test |
 | --- | --- |
