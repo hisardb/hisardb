@@ -22,9 +22,11 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -92,8 +94,16 @@ class SnapshotHistoryStormIT {
         }
     }
 
-    /** What a scan of the groups {@code from} to {@code to} returned. A key that is not there had no value. */
-    private record Scanned(String client, long start, long end, int from, int to, Map<String, Integer> versions) {}
+    /**
+     * What a scan returned of the groups that it read to the end. A key of them that is not there had no value. A scan
+     * that lost a part counts too: what it had read before is of one moment, or the server is wrong.
+     */
+    private record Scanned(String client, long start, long end, Set<Integer> groups, boolean complete,
+            Map<String, Integer> versions) {
+        boolean wide() {
+            return complete && groups.size() > 1;
+        }
+    }
 
     private static final class Run extends PlacementProcesses {
         private final long seed;
@@ -204,7 +214,7 @@ class SnapshotHistoryStormIT {
             var reads = reads();
             long started = System.nanoTime();
             var violation = SnapshotHistory.check(writes, reads);
-            long wide = scans.stream().filter(scan -> scan.to() - scan.from() > 1).count();
+            long wide = scans.stream().filter(Scanned::wide).count();
             System.out.println("SNAPSHOTS seed=" + seed + " writes=" + writes.size() + " unknown outcomes="
                     + writes.stream().filter(write -> write.end() == SnapshotHistory.UNKNOWN).count() + " scans="
                     + scans.size() + " of several groups=" + wide + " gets=" + gets.size() + " no snapshot=" + noSnapshot
@@ -232,7 +242,7 @@ class SnapshotHistoryStormIT {
                         break;
                     }
                     int group = group(write.key());
-                    if (group >= scan.from() && group < scan.to()) {
+                    if (scan.groups().contains(group)) {
                         versions.putIfAbsent(write.key(), 0);
                     }
                 }
@@ -242,8 +252,7 @@ class SnapshotHistoryStormIT {
         }
 
         private long pause() {
-            var ends = scans.stream().filter(scan -> scan.to() - scan.from() > 1).mapToLong(Scanned::end).sorted()
-                    .toArray();
+            var ends = scans.stream().filter(Scanned::wide).mapToLong(Scanned::end).sorted().toArray();
             return millis(IntStream.range(1, ends.length).mapToLong(i -> ends[i] - ends[i - 1]).max().orElse(-1));
         }
 
@@ -285,7 +294,8 @@ class SnapshotHistoryStormIT {
         /** Every group takes writes and gives snapshots again. */
         private void awaitSnapshots() throws Exception {
             long from = now();
-            until(() -> scans.stream().anyMatch(scan -> scan.start() >= from && scan.to() - scan.from() == LETTERS.length()),
+            until(() -> scans.stream().anyMatch(scan -> scan.start() >= from && scan.complete()
+                            && scan.groups().size() == LETTERS.length()),
                     "a scan of all groups is complete");
             for (int g = 0; g < LETTERS.length(); g++) {
                 int group = g;
@@ -383,6 +393,7 @@ class SnapshotHistoryStormIT {
             assertEquals(map.ranges().subList(from, to).stream().map(range -> HostRpcService.bytes(range.groupId()))
                     .toList(), parts.stream().map(ScanPart::getGroupId).toList(), "a part for each group");
             var versions = new HashMap<String, Integer>();
+            var read = new HashSet<Integer>();
             var left = new ArrayList<>(parts);
             Collections.shuffle(left, random);
             while (!left.isEmpty()) {
@@ -393,16 +404,22 @@ class SnapshotHistoryStormIT {
                 var holder = nodes.get(IntStream.range(0, NODES).filter(i -> peers.get(i).getId().toString()
                         .equals(part.getNode())).findFirst().orElseThrow());
                 try {
-                    rows(holder, part.getToken(), versions);
+                    var ofPart = new HashMap<String, Integer>();
+                    rows(holder, part.getToken(), ofPart);
+                    ofPart.forEach((key, version) -> assertEquals(null, versions.put(key, version), "parts overlap"));
+                    read.add(from + parts.indexOf(part));
                     left.removeLast();
                 } catch (StatusRuntimeException lost) {
                     requireRestart(holder, lost);
                     lostParts.increment();
                     left.forEach(this::close);
+                    if (!read.isEmpty()) {
+                        scans.add(new Scanned(client, start, end, read, false, versions));
+                    }
                     return false;
                 }
             }
-            scans.add(new Scanned(client, start, end, from, to, versions));
+            scans.add(new Scanned(client, start, end, read, true, versions));
             return true;
         }
 
@@ -448,7 +465,7 @@ class SnapshotHistoryStormIT {
                 if (page.hasContinuation()) {
                     rows(process, page.getContinuation(), versions);
                 }
-                scans.add(new Scanned(client, start, end, group, group + 1, versions));
+                scans.add(new Scanned(client, start, end, Set.of(group), true, versions));
             } catch (StatusRuntimeException lost) {
                 requireRestart(process, lost);
             }

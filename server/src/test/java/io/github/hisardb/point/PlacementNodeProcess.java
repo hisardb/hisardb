@@ -168,6 +168,9 @@ final class PlacementNodeProcess implements AutoCloseable {
     }
 
     static final class Child {
+        /** Accepts and never answers. The garbage collection would close it if nothing held it. */
+        private static java.net.ServerSocket nobody;
+
         public static void main(String[] arguments) {
             try {
                 run(arguments);
@@ -243,9 +246,8 @@ final class PlacementNodeProcess implements AutoCloseable {
                     }
                 }
                 if (System.getProperty(DEAD_PATH) != null) {
-                    // Stays open for as long as the process runs.
-                    reached.put(System.getProperty(DEAD_PATH), "127.0.0.1:" + new java.net.ServerSocket(0, 50,
-                            java.net.InetAddress.getLoopbackAddress()).getLocalPort());
+                    nobody = new java.net.ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress());
+                    reached.put(System.getProperty(DEAD_PATH), "127.0.0.1:" + nobody.getLocalPort());
                 }
                 host.startSnapshots(reached);
             }

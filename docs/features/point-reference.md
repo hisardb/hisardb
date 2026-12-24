@@ -766,7 +766,7 @@ Six deliberate breakages each failed `PointAnswerHoldIT`: pages that wait, a sta
 
 An independent review found no way to a wrong snapshot. It found that a cancellation which overtakes its request still led to a hold, that the byte limit did not count held Puts, and that the model test left out two cases with two rounds. Its second pass found that a repeated release could take the view of a round that had succeeded. All are corrected.
 
-**Not covered:** histories of clients under faults (M2-02d) and what a hold costs the writers (M2-02e).
+Histories of clients under faults are [below](#histories-of-snapshots-under-faults). **Not covered:** what a hold costs the writers (M2-02e).
 
 ## One coordinator for snapshots over several groups
 
@@ -843,6 +843,31 @@ M2-02c2 builds the rules of [ADR 0013](../adr/0013-cross-group-snapshot.md#how-l
 | Signs, the greatest age, the last page, both levels of space, the order in which views end and the sum over the groups | `ScanRegistryTest`, `StorageSpaceTest` |
 | Four parts read one after the other for longer than two leases; a client that is silent, that never stops, or that meets the limit of bytes; repeated pages; malformed renewals | `OpenScanIT` |
 | The client code of the guide with a lost part and a slow reader | `ScanUsageExampleIT` |
+
+## Histories of snapshots under faults
+
+M2-02d checks what clients saw against the promise of [ADR 0013](../adr/0013-cross-group-snapshot.md): every snapshot shows all of its groups at one moment between the request and the answer.
+
+**The checker** (`SnapshotHistory`). Each key has one writer, which numbers its writes and starts each one after the answer to the one before. So the order of the writes of a key is known. A read comes after the writes that it saw, before the next ones, and after everything that had ended when it began. There is an order for the whole history exactly if this graph has no cycle. A failure names a short cycle, such as two writes and the snapshot that saw only the second.
+
+**The load** (`SnapshotHistoryStormIT`). Three processes hold four groups. Six writers go from group to group, each write after the answer to the one before. Clients of every node read one or several groups with `OpenScan`, one group with `Scan` and single keys with `Get`. Meanwhile the coordinator or another node is killed or stands still, a node or the leader of a group is cut off, the coordinator does not hear one leader, or a group has no majority. A run fails if one of the eight kinds did not happen, if only one node coordinated, or if a hold, a view or work of a coordinator stays in the end for longer than the lease. A scan that loses a part is checked with the parts that it had read.
+
+- **Slow paths** (`SlowPath`). On one machine all groups of a round are pinned within a millisecond, which is less than a write takes, and then a missing rule does no harm. So the messages between coordinator and leaders take up to 4 ms, one in six up to 60 ms and one in sixty up to 500 ms, which is longer than a hold may last. Without them three of the broken servers passed.
+- **Two coordinators.** Often one node does not reach another one for snapshots, so its scans go to a second coordinator that works beside the first.
+
+**The rules.** Each of the five was taken out of the server once:
+
+| The server without | Found by |
+| --- | --- |
+| one hold at a time | `SnapshotHistoryStormIT` |
+| the wait for all pins | `SnapshotHistoryStormIT` |
+| the ban to join a round after its first marker | `SnapshotHistoryStormIT` |
+| the end of a round whose release comes late | `SnapshotCoordinatorTest`: a coordinator that stops for 300 ms between two pins, whose own wait of 150 ms does not see the stop. `SnapshotHistoryStormIT` found it only when the coordinator also waited for pins for a second, because its stops do not fall between two pins |
+| the second marker | `SnapshotLeaderChangeIT` |
+
+`SnapshotLeaderChangeIT` is the coordinator itself, with holds that have no limit. It pins one group, cuts its leader off, waits for the next leader, writes to both groups and pins the other one. The old leader still holds and does not know, so only the second marker refuses. Chance does not bring this about, because an election after a timeout takes longer than a hold may last.
+
+@@RUNS@@
 
 ## Purge profile with install
 

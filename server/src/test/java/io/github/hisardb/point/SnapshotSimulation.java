@@ -444,6 +444,10 @@ final class SnapshotSimulation {
         private int starts;
         SnapshotCoordinator coordinator;
         SnapshotRouter router;
+        /** The process stops for this long after it has sent the first pin of its first round. */
+        double stopsInPins;
+        private int pinsSent;
+        private double stoppedUntil;
         private final Map<Integer, Stream> streams = new HashMap<>();
         private final Map<Integer, List<Consumer<Boolean>>> calls = new HashMap<>();
 
@@ -469,7 +473,7 @@ final class SnapshotSimulation {
                 if (hangs) {
                     return;
                 }
-                answered = Math.max(answered, now + way(leader));
+                answered = Math.max(Math.max(answered, now + way(leader)), stoppedUntil);
                 at(answered - now, () -> {
                     if (!over && !dead && !cutGroups.contains(List.of(number, group))) {
                         coordinator.answer(map.get(group), name(leader), answer);
@@ -503,15 +507,20 @@ final class SnapshotSimulation {
             return other == number ? vary(0.1) : vary(oneWay) + (random.nextDouble() < late ? 400 * random.nextDouble() : 0);
         }
 
+        /** The moment at which what the node does now happens: the present, or the end of its stop. */
+        private double moment() {
+            return Math.max(now, stoppedUntil);
+        }
+
         @Override
         public long nanoTime() {
-            return (long) (now * 1e6);
+            return (long) (moment() * 1e6);
         }
 
         @Override
         public void after(Duration delay, Runnable event) {
             int start = starts;
-            at(delay.toNanos() / 1e6, () -> {
+            at(moment() - now + delay.toNanos() / 1e6, () -> {
                 if (!dead && start == starts) {
                     event.run();
                 }
@@ -565,7 +574,10 @@ final class SnapshotSimulation {
                 return;
             }
             var stream = streams.computeIfAbsent(group, Stream::new);
-            stream.sent = Math.max(stream.sent, now + way(stream.leader));
+            if (message.hasPin() && ++pinsSent == 2) {
+                stoppedUntil = now + stopsInPins;
+            }
+            stream.sent = Math.max(stream.sent, moment() + way(stream.leader));
             var built = message.build();
             at(stream.sent - now, () -> {
                 if (!stream.over && !stream.hangs && !cutGroups.contains(List.of(number, group))) {

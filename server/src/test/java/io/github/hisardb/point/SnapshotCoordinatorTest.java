@@ -156,6 +156,25 @@ class SnapshotCoordinatorTest {
         }
     }
 
+    /**
+     * The process of the coordinator stops after the first pin. It waits for the pins from the last one that it sent, so
+     * its own wait does not see that the first hold is over. Only the leader knows, and refuses the release.
+     */
+    @Test
+    void aCoordinatorThatStopsBetweenItsPinsTakesNoWrongSnapshot() {
+        for (int stop : new int[] {100, 200, 300, 500}) {
+            for (int seed = 0; seed < 100; seed++) {
+                var simulation = new SnapshotSimulation(3, 3, seed);
+                simulation.nodes[0].stopsInPins = stop;
+                simulation.scan(10, 0, simulation.range(0, 2));
+                simulation.run(10_000);
+                assertEquals(List.of(), simulation.wrong, stop + " ms, seed " + seed);
+                assertTrue(simulation.asked.getFirst().taken >= 0, "a later round succeeds, seed " + seed);
+                nothingLeft(simulation);
+            }
+        }
+    }
+
     /** A coordinator that starts again knows nothing of the rounds and numbers from before. */
     @Test
     void aCoordinatorThatStartsAgainServesItsScans() {
