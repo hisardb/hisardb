@@ -195,6 +195,12 @@ final class ScanRegistry implements AutoCloseable {
         put(attempt, WHOLE_GROUP, term, generation, round);
     }
 
+    /** Whether a reservation would find room now. It takes none. */
+    synchronized boolean hasRoom() {
+        expireLocked();
+        return views.size() < maxPins || views.values().stream().anyMatch(view -> view.finished);
+    }
+
     private void requireRoom() throws IOException {
         if (closed) {
             throw new RatisPointNode.UnavailableException("The point node is closing");

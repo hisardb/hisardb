@@ -136,6 +136,9 @@ final class SnapshotSimulation {
             found.add(part.group());
             var group = groups[map.indexOf(part.group())];
             var pin = group.pins.get(part.attempt());
+            if (pin != null) {
+                pin.settled = true;
+            }
             if (pin == null || !part.node().equals(name(group.leader)) && group.changes == 0) {
                 throw new AssertionError("A part names a view that does not exist: " + part);
             }
@@ -160,6 +163,12 @@ final class SnapshotSimulation {
         }
     }
 
+    /** Views that no scan got and nobody gave back. They would stay until their lease ends. */
+    long orphans() {
+        return java.util.Arrays.stream(groups).flatMap(group -> group.pins.values().stream())
+                .filter(pin -> pin.confirmed && !pin.settled).count();
+    }
+
     static String name(int node) {
         return "n" + node;
     }
@@ -169,6 +178,8 @@ final class SnapshotSimulation {
         double ended = Double.MAX_VALUE;
         /** The release came in time and its marker committed in the term of the pin. */
         boolean confirmed;
+        /** Given back, or part of a snapshot that its scan got. */
+        boolean settled;
 
         Pin(double at) {
             this.at = at;
@@ -191,6 +202,8 @@ final class SnapshotSimulation {
         private AnswerHold hold = hold();
         double heldFor;
         private long index;
+        /** No view fits in. */
+        boolean full;
 
         Group(int number, int leader) {
             this.number = number;
@@ -217,6 +230,22 @@ final class SnapshotSimulation {
 
         /** Another node leads: the old leader ends its hold, and the new one has none. */
         void moves(int next) {
+            takesOver(next);
+            for (var node : nodes) {
+                node.closed(number, true);
+            }
+        }
+
+        /** The machine of the leader is gone, but its connections do not end. The next leader is well. */
+        void vanishes(int next) {
+            for (var node : nodes) {
+                node.hangs(number);
+            }
+            frozenUntil = 0;
+            takesOver(next);
+        }
+
+        private void takesOver(int next) {
             changes++;
             if (holding != null) {
                 hold.release(holding, false);
@@ -227,9 +256,6 @@ final class SnapshotSimulation {
             hold = hold();
             holding = null;
             leader = next;
-            for (var node : nodes) {
-                node.closed(number, true);
-            }
         }
 
         private double commit() {
@@ -240,6 +266,9 @@ final class SnapshotSimulation {
         public CompletableFuture<RatisPointNode.RoundPin> pinRound(ByteString attempt, RoundOrder order) {
             if (over.contains(attempt)) {
                 return CompletableFuture.failedFuture(new RatisPointNode.ScanRestartRequired("over"));
+            }
+            if (full) {
+                return CompletableFuture.failedFuture(new ScanRegistry.CapacityExhausted());
             }
             reserved.put(attempt, now);
             hold.ask(order);
@@ -286,6 +315,9 @@ final class SnapshotSimulation {
         @Override
         public long cancelRound(ByteString attempt) {
             over.add(attempt);
+            if (pins.containsKey(attempt)) {
+                pins.get(attempt).settled = true;
+            }
             reserved.remove(attempt);
             if (hold.release(attempt, false)) {
                 ends(attempt);
@@ -308,6 +340,11 @@ final class SnapshotSimulation {
             var result = new CompletableFuture<Void>();
             at(commit(), () -> result.complete(null));
             return result;
+        }
+
+        @Override
+        public boolean hasRoom() {
+            return !full;
         }
 
         @Override
@@ -345,6 +382,8 @@ final class SnapshotSimulation {
             double sent;
             double answered;
             boolean over;
+            /** Nothing passes, and nobody is told. */
+            boolean hangs;
 
             Stream(int group) {
                 this.group = group;
@@ -354,6 +393,9 @@ final class SnapshotSimulation {
 
             @Override
             public void answer(SnapshotRoundAnswer answer) {
+                if (hangs) {
+                    return;
+                }
                 answered = Math.max(answered, now + way(leader));
                 at(answered - now, () -> {
                     if (!over && !dead && !cutGroups.contains(List.of(number, group))) {
@@ -403,6 +445,14 @@ final class SnapshotSimulation {
             });
         }
 
+        void hangs(int group) {
+            var stream = streams.get(group);
+            if (stream != null) {
+                stream.hangs = true;
+                stream.session.end();
+            }
+        }
+
         /** The way to a group ends. */
         void closed(int group, boolean reached) {
             var stream = streams.remove(group);
@@ -433,11 +483,19 @@ final class SnapshotSimulation {
         @Override
         public void send(UUID id, SnapshotRoundRequest.Builder message) {
             int group = map.indexOf(id);
+            var old = streams.get(group);
+            if (old != null && old.leader != groups[group].leader) {
+                // As SnapshotPeers does when it hears of another leader: this message is lost.
+                streams.remove(group);
+                old.over = true;
+                at(0, () -> coordinator.lost(id, true));
+                return;
+            }
             var stream = streams.computeIfAbsent(group, Stream::new);
             stream.sent = Math.max(stream.sent, now + way(stream.leader));
             var built = message.build();
             at(stream.sent - now, () -> {
-                if (!stream.over && !cutGroups.contains(List.of(number, group))) {
+                if (!stream.over && !stream.hangs && !cutGroups.contains(List.of(number, group))) {
                     stream.session.take(built);
                 }
             });
@@ -478,7 +536,7 @@ final class SnapshotSimulation {
             var other = nodes[Integer.parseInt(target.substring(1))];
             var scan = new SnapshotCoordinator.Scan[1];
             var canceled = new boolean[1];
-            var asked = other.coordinator;
+            var asked = new SnapshotCoordinator[1];
             var sent = new double[1];
             if (cutNodes.contains(List.of(number, other.number))) {
                 return () -> {};
@@ -490,7 +548,8 @@ final class SnapshotSimulation {
                 } else if (!canceled[0]) {
                     var wanted = new HashSet<UUID>();
                     request.getGroupsList().forEach(id -> wanted.add(SnapshotRouter.uuid(id)));
-                    scan[0] = other.coordinator.arrives(wanted, request.getNumber(), request.getNumberedBy(),
+                    asked[0] = other.coordinator;
+                    scan[0] = asked[0].arrives(wanted, request.getNumber(), request.getNumberedBy(),
                             Duration.ofNanos(request.getWaitNanos()), request.getSentOn(), answer -> {
                                 sent[0] = Math.max(sent[0], now + way(other.number));
                                 at(sent[0] - now, () -> answers.accept(answer));
@@ -501,7 +560,7 @@ final class SnapshotSimulation {
                 canceled[0] = true;
                 at(way(other.number), () -> {
                     if (scan[0] != null && !other.dead) {
-                        asked.cancel(scan[0]);
+                        asked[0].cancel(scan[0]);
                     }
                 });
             };

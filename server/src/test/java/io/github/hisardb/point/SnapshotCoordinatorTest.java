@@ -3,6 +3,9 @@ package io.github.hisardb.point;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.protobuf.ByteString;
+import io.github.hisardb.v1.SnapshotRoundAnswer;
+import io.github.hisardb.v1.SnapshotRoundRequest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
@@ -18,7 +21,8 @@ class SnapshotCoordinatorTest {
     /** Every node takes itself for the coordinator, as in a network that is cut between them. */
     private static final IntFunction<List<Integer>> EACH_ITSELF = List::of;
 
-    private record Result(double complete, double median, double p99, double longest, int scans, long rounds) {}
+    private record Result(double complete, double median, double p99, double longest, int scans, long rounds,
+            long orphans) {}
 
     /** Scans at every node of {@code askers}, about {@code rate} a second at each, over 4 neighbors or all 12 groups. */
     private static Result load(String name, int askers, double rate, int width, Consumer<SnapshotSimulation> setup) {
@@ -26,6 +30,7 @@ class SnapshotCoordinatorTest {
         int scans = 0;
         long holds = 0;
         long needed = 0;
+        long orphans = 0;
         for (int seed = 0; seed < RUNS; seed++) {
             var simulation = new SnapshotSimulation(3, 12, seed);
             setup.accept(simulation);
@@ -44,6 +49,7 @@ class SnapshotCoordinatorTest {
                 }
             }
             nothingLeft(simulation);
+            orphans += simulation.orphans();
             for (var node : simulation.nodes) {
                 needed += node.coordinator.counters().rounds();
             }
@@ -55,9 +61,9 @@ class SnapshotCoordinatorTest {
         }
         times.sort(null);
         var result = new Result((double) times.size() / scans, times.get(times.size() / 2),
-                times.get((int) (times.size() * 0.99)), times.getLast(), scans, needed);
-        System.out.printf("SNAPSHOT COORDINATOR %s: %d scans, %.2f%% complete, median %.0f p99 %.0f longest %.0f ms, %d rounds, %d holds%n", name,
-                scans, 100 * result.complete, result.median, result.p99, result.longest, needed, holds);
+                times.get((int) (times.size() * 0.99)), times.getLast(), scans, needed, orphans);
+        System.out.printf("SNAPSHOT COORDINATOR %s: %d scans, %.2f%% complete, median %.0f p99 %.0f longest %.0f ms, %d rounds, %d holds, %d orphans%n", name,
+                scans, 100 * result.complete, result.median, result.p99, result.longest, needed, holds, orphans);
         return result;
     }
 
@@ -80,6 +86,7 @@ class SnapshotCoordinatorTest {
         assertTrue(three.p99 <= 500, "p99 " + three.p99);
         assertTrue(three.median <= 1.5 * one.median && three.p99 <= 1.5 * one.p99, "scans of several nodes collide");
         assertEquals(1, load("all groups", 3, 20, 12, simulation -> {}).complete);
+        assertEquals(0, one.orphans + three.orphans, "a view that no scan got is given back");
     }
 
     @Test
@@ -96,6 +103,7 @@ class SnapshotCoordinatorTest {
             simulation.jitter = 0.1;
         });
         assertTrue(slow.complete >= 0.99, slow.toString());
+        assertEquals(0, wide.orphans + narrow.orphans + slow.orphans, "a view that no scan got is given back");
     }
 
     /** Two scans that need each other's groups start at two coordinators, up to 200 ms apart, in 2,000 orders. */
@@ -180,6 +188,125 @@ class SnapshotCoordinatorTest {
         assertTrue(silent.complete >= 0.999, silent.toString());
     }
 
+    /** The leader dies after it received a probe, and no connection tells of it. */
+    @Test
+    void aLeaderThatVanishesDuringAProbeIsReplaced() {
+        for (double vanishes : new double[] {250, 400, 700}) {
+            var simulation = new SnapshotSimulation(3, 3, 1);
+            simulation.groups[1].frozenUntil = 1_000;
+            simulation.at(vanishes, () -> simulation.groups[1].vanishes(2));
+            for (int i = 0; i < 100; i++) {
+                simulation.scan(100 * i, 0, simulation.range(0, 3));
+            }
+            simulation.run(20_000);
+            for (var scan : simulation.asked) {
+                assertTrue(scan.taken >= 0, "the scan at " + scan.at + ": " + scan.failure);
+                assertTrue(scan.at < 2_000 || scan.took() <= 500, "the scan at " + scan.at + " took " + scan.took());
+            }
+            nothingLeft(simulation);
+        }
+    }
+
+    @Test
+    void aGroupWithoutRoomForAViewCostsTheOthersLittle() {
+        long[] holds = new long[2];
+        for (int run = 0; run < 2; run++) {
+            var simulation = new SnapshotSimulation(3, 12, 1);
+            simulation.groups[11].full = run == 1;
+            for (int i = 0; i < 100; i++) {
+                simulation.scan(100 * i, i % 3, simulation.range(0, 3));
+                simulation.scan(100 * i, i % 3, simulation.range(run == 0 ? 3 : 9, 3));
+            }
+            simulation.at(10_000, () -> simulation.groups[11].full = false);
+            simulation.run(20_000);
+            for (var scan : simulation.asked) {
+                boolean reads = scan.groups.contains(simulation.map.get(11));
+                if (reads && scan.taken < 0) {
+                    assertEquals(simulation.map.get(11), ((SnapshotRouter.SnapshotUnavailable) scan.failure).group());
+                } else {
+                    assertTrue(reads || scan.took() <= 400, "a scan of other groups took " + scan.took());
+                    assertTrue(!reads || scan.taken <= 10_800, "taken at " + scan.taken + " once there is room");
+                }
+            }
+            assertTrue(run == 0 || simulation.asked.stream().anyMatch(scan -> scan.taken > 10_000
+                    && scan.groups.contains(simulation.map.get(11))));
+            holds[run] = simulation.groups[9].counters().holds();
+            long rounds = simulation.nodes[0].coordinator.counters().rounds();
+            assertTrue(rounds <= 300, "a full group is asked again only after its wait: " + rounds);
+            nothingLeft(simulation);
+        }
+        assertTrue(holds[1] <= 25, "the neighbors hold when there is room and not for each try: " + holds[1]);
+    }
+
+    /** What a fault of another node sends must not stop the scans after it. */
+    @Test
+    void aNumberWithoutASuccessorIsNotFollowed() {
+        var simulation = new SnapshotSimulation(2, 2, 1);
+        for (long number : new long[] {Long.MAX_VALUE, RoundMessages.LARGEST_NUMBER + 1, -1}) {
+            simulation.nodes[0].coordinator.answer(simulation.map.get(0), "n0", SnapshotRoundAnswer.newBuilder()
+                    .setPinned(SnapshotRoundAnswer.Pinned.newBuilder().setHighestNumber(number)).build());
+        }
+        var after = simulation.scan(600, 1, simulation.range(0, 2));
+        simulation.run(10_000);
+        assertTrue(after.taken >= 0, () -> "" + after.failure);
+    }
+
+    /** An answer to an attempt that is over must not count for the next one. */
+    @Test
+    void anAnswerToAnEarlierAttemptIsNotUsed() {
+        var simulation = new SnapshotSimulation(1, 2, 1);
+        var sent = new ArrayList<SnapshotRoundRequest>();
+        var ids = new java.util.concurrent.atomic.AtomicInteger();
+        var coordinator = new SnapshotCoordinator("n0", 1, simulation.map, new SnapshotCoordinator.Groups() {
+            @Override
+            public void send(java.util.UUID group, SnapshotRoundRequest.Builder message) {
+                sent.add(message.setGroupId(HostRpcService.bytes(group)).build());
+            }
+
+            @Override
+            public String leader(java.util.UUID group) {
+                return "n0";
+            }
+
+            @Override
+            public void unreachable(java.util.UUID group) {}
+        }, simulation.nodes[0], () -> ByteString.copyFromUtf8("attempt " + ids.incrementAndGet()));
+        coordinator.arrives(simulation.range(0, 2), 0, "", SnapshotRouter.LONGEST, false, answer -> {});
+        simulation.run(1);
+        var first = sent.stream().filter(SnapshotRoundRequest::hasPin).toList();
+        assertEquals(2, first.size());
+        coordinator.answer(simulation.map.get(0), "n0", SnapshotRoundAnswer.newBuilder().setRefused(SnapshotRoundAnswer
+                .Refused.newBuilder().setAttempt(first.get(0).getPin().getAttempt())).build());
+        coordinator.answer(simulation.map.get(1), "n0", ended(first.get(1)));
+        coordinator.answer(simulation.map.get(0), "n0", ended(first.get(0)));
+        simulation.run(2);
+        for (var question : List.copyOf(sent)) {
+            if (question.hasAsk()) {
+                coordinator.answer(SnapshotRouter.uuid(question.getGroupId()), "n0", SnapshotRoundAnswer.newBuilder()
+                        .setStanding(SnapshotRoundAnswer.Standing.newBuilder().setQuestion(question.getAsk()
+                                .getQuestion())).build());
+            }
+        }
+        var second = sent.stream().filter(SnapshotRoundRequest::hasPin).skip(2).toList();
+        assertEquals(2, second.size(), "the next attempt has begun: " + sent);
+        sent.clear();
+        coordinator.answer(simulation.map.get(0), "n0", pinned(second.get(0)));
+        coordinator.answer(simulation.map.get(1), "n0", pinned(first.get(1)));
+        assertEquals(List.of(), sent, "no group is released");
+        coordinator.answer(simulation.map.get(1), "n0", pinned(second.get(1)));
+        assertEquals(2, sent.stream().filter(SnapshotRoundRequest::hasRelease).count());
+    }
+
+    private static SnapshotRoundAnswer ended(SnapshotRoundRequest pin) {
+        return SnapshotRoundAnswer.newBuilder().setEnded(SnapshotRoundAnswer.Ended.newBuilder()
+                .setAttempt(pin.getPin().getAttempt())).build();
+    }
+
+    private static SnapshotRoundAnswer pinned(SnapshotRoundRequest pin) {
+        return SnapshotRoundAnswer.newBuilder().setPinned(SnapshotRoundAnswer.Pinned.newBuilder()
+                .setAttempt(pin.getPin().getAttempt()).setHighestNumber(1)).build();
+    }
+
     @Test
     void aGroupThatStandsStillDoesNotStopTheOthers() {
         var simulation = new SnapshotSimulation(3, 12, 1);
@@ -221,6 +348,8 @@ class SnapshotCoordinatorTest {
                         }
                     });
             assertTrue(late.complete >= 0.8, late.toString());
+            // A few stay because the message about them was lost with its stream.
+            assertTrue(late.orphans <= 6 * RUNS, late.toString());
         }
     }
 
@@ -233,5 +362,6 @@ class SnapshotCoordinatorTest {
             }
         });
         assertTrue(moves.complete >= 0.999 && moves.p99 <= 800, moves.toString());
+        assertTrue(moves.orphans <= 5 * RUNS, moves.toString());
     }
 }

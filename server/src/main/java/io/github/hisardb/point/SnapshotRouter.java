@@ -222,6 +222,7 @@ final class SnapshotRouter {
         long quiet = loop.nanoTime() - search.heard;
         long limit = (search.received ? SILENCE : RECEIPT).toNanos();
         if (quiet >= limit) {
+            coordinators.silent(node);
             leave(search, node, true, "node " + node + " did not answer");
         } else {
             loop.after(Duration.ofNanos(limit - quiet), () -> listen(search, node, call));
@@ -237,7 +238,6 @@ final class SnapshotRouter {
         search.left.add(node);
         if (isSilent) {
             silent.put(node, loop.nanoTime() + AVOID.toNanos());
-            coordinators.silent(node);
         }
         ask(search);
     }
@@ -271,6 +271,7 @@ final class SnapshotRouter {
                 search.call++;
                 var gaveUp = answer.getGaveUp();
                 waits(search, gaveUp.getGroupId());
+                // Another coordinator is not asked. Two of them at the same groups would be slower still.
                 if (gaveUp.getFull()) {
                     search.reason = "too many scans wait at node " + node;
                 }

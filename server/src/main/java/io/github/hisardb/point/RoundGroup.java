@@ -16,6 +16,9 @@ interface RoundGroup {
 
     void giveBackRound(RoundOrder order);
 
+    /** Whether the group has room for another view. */
+    boolean hasRoom();
+
     /** Commits a marker as a pin does, without a pin and without a hold. */
     CompletableFuture<Void> probeRound();
 

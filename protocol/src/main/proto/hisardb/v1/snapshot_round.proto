@@ -109,6 +109,8 @@ message SnapshotRoundAnswer {
     SnapshotRoundOrder kept_for = 2;
     // The highest number the group has heard of.
     int64 highest_number = 3;
+    // The group has no room for another view.
+    bool full = 4;
   }
   message ProbeReceived {
     int64 probe = 1;

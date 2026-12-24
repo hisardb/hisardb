@@ -5,6 +5,12 @@ import io.github.hisardb.v1.SnapshotRoundOrder;
 
 /** Between the messages of a round and the values that the leader and the coordinator use. */
 final class RoundMessages {
+    /**
+     * No number of a round comes near this. A larger one is a fault of the node that sent it, and would leave no higher
+     * number for the scans after it.
+     */
+    static final long LARGEST_NUMBER = 1L << 62;
+
     private RoundMessages() {}
 
     static SnapshotRoundOrder encode(RoundOrder order) {
@@ -13,6 +19,9 @@ final class RoundMessages {
     }
 
     static RoundOrder decode(SnapshotRoundOrder order) {
+        if (order.getNumber() > LARGEST_NUMBER) {
+            throw new IllegalArgumentException("The number of a round is too large");
+        }
         return new RoundOrder(order.getNumber(), order.getNumberedBy(), order.getCoordinator(), order.getStart());
     }
 

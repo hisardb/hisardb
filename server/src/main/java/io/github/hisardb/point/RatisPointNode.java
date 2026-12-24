@@ -1386,6 +1386,11 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     }
 
     @Override
+    public boolean hasRoom() {
+        return scans.hasRoom();
+    }
+
+    @Override
     public boolean servesRounds() {
         try {
             stateMachine.ensureReady();

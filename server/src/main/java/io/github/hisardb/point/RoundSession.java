@@ -58,7 +58,8 @@ final class RoundSession {
                     var standing = group.askRound(order);
                     places.add(order);
                     out.answer(SnapshotRoundAnswer.newBuilder().setStanding(SnapshotRoundAnswer.Standing.newBuilder()
-                            .setQuestion(request.getAsk().getQuestion()).setWait(RoundMessages.encode(standing))).build());
+                            .setQuestion(request.getAsk().getQuestion())
+                            .setWait(group.hasRoom() ? RoundMessages.encode(standing) : full())).build());
                 } catch (IOException | RuntimeException unavailable) {
                     notServing();
                 }
@@ -94,8 +95,7 @@ final class RoundSession {
                 } else if (isFull(failure)) {
                     // Views end by themselves, so the group is worth another question.
                     out.answer(SnapshotRoundAnswer.newBuilder().setRefused(SnapshotRoundAnswer.Refused.newBuilder()
-                            .setAttempt(attempt).setWait(SnapshotRoundAnswer.Wait.newBuilder()
-                                    .setNanos(AnswerHold.LIMIT.toNanos()))).build());
+                            .setAttempt(attempt).setWait(full())).build());
                 } else if (group.servesRounds()) {
                     out.answer(SnapshotRoundAnswer.newBuilder().setFailed(SnapshotRoundAnswer.Failed.newBuilder()
                             .setAttempt(attempt)).build());
@@ -104,6 +104,10 @@ final class RoundSession {
                 }
             }
         }, executor);
+    }
+
+    private static SnapshotRoundAnswer.Wait full() {
+        return SnapshotRoundAnswer.Wait.newBuilder().setNanos(AnswerHold.LIMIT.toNanos()).setFull(true).build();
     }
 
     private static boolean isFull(Throwable failure) {

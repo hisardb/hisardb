@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
@@ -26,6 +27,7 @@ class RoundSessionTest {
     private final List<SnapshotRoundAnswer> answers = new ArrayList<>();
     private final List<String> hints = new ArrayList<>();
     private boolean serves = true;
+    private boolean room = true;
 
     private final RoundSession session = new RoundSession(new RoundGroup() {
         @Override
@@ -58,6 +60,11 @@ class RoundSessionTest {
         @Override
         public void giveBackRound(RoundOrder order) {
             steps.add("give back");
+        }
+
+        @Override
+        public boolean hasRoom() {
+            return room;
         }
 
         @Override
@@ -154,6 +161,27 @@ class RoundSessionTest {
                 .setOrder(RoundMessages.encode(ORDER))));
         assertEquals(List.of("n2"), hints);
         assertEquals("give back", steps.getLast());
+    }
+
+    @Test
+    void aNumberWithoutASuccessorIsRefused() {
+        assertThrows(IllegalArgumentException.class, () -> take(SnapshotRoundRequest.newBuilder().setAsk(
+                SnapshotRoundRequest.Ask.newBuilder().setQuestion(1).setOrder(RoundMessages.encode(
+                        new RoundOrder(Long.MAX_VALUE, "n1", "n1", 9))))));
+        assertTrue(steps.isEmpty());
+    }
+
+    @Test
+    void aGroupWithoutRoomSaysSoToAPinAndToAQuestion() {
+        room = false;
+        pin();
+        pins.get(ATTEMPT).completeExceptionally(new java.util.concurrent.CompletionException(
+                new ScanRegistry.CapacityExhausted()));
+        assertTrue(answers.getFirst().getRefused().getWait().getFull());
+        take(SnapshotRoundRequest.newBuilder().setAsk(SnapshotRoundRequest.Ask.newBuilder().setQuestion(1)
+                .setOrder(RoundMessages.encode(ORDER))));
+        assertTrue(answers.getLast().getStanding().getWait().getFull());
+        assertTrue(answers.getLast().getStanding().getWait().getNanos() > 0);
     }
 
     private void pin() {

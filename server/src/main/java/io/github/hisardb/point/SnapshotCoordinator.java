@@ -43,6 +43,8 @@ final class SnapshotCoordinator {
     /** A slow group comes back after {@link #GOOD_PROBES} probes in a row that took at most this. */
     static final Duration GOOD = Duration.ofMillis(120);
     static final int GOOD_PROBES = 3;
+    /** A probe that was received and has no result after this time is followed by the next one. */
+    static final Duration PROBE_DONE = Duration.ofSeconds(1);
     /** The pause after a probe that failed at once. */
     static final Duration PROBE_AGAIN = Duration.ofMillis(50);
     /** How long a group that could not be reached is not tried again. */
@@ -157,6 +159,9 @@ final class SnapshotCoordinator {
         /** The pause after the last hold ends then. */
         boolean pauses;
         long freeAt;
+        /** The group had no room for a view when it last said so. It stays out of the rounds until then. */
+        boolean full;
+        long fullUntil;
     }
 
     private static final System.Logger LOG = System.getLogger(SnapshotCoordinator.class.getName());
@@ -219,13 +224,13 @@ final class SnapshotCoordinator {
         var scan = new Scan(inOrder(wanted), loop.nanoTime() + wait.toNanos(), asker);
         if (scans >= MAX_SCANS) {
             scan.over = true;
-            asker.accept(SnapshotAcquireAnswer.newBuilder().setGaveUp(SnapshotAcquireAnswer.GaveUp.newBuilder()
-                    .setFull(true)).build());
+            tell(scan, SnapshotAcquireAnswer.newBuilder().setGaveUp(SnapshotAcquireAnswer.GaveUp.newBuilder()
+                    .setFull(true)));
             return scan;
         }
         scans++;
         if (number > 0) {
-            highest = Math.max(highest, number);
+            hear(number);
             scan.number = number;
             scan.numberedBy = numberedBy;
         } else {
@@ -233,8 +238,8 @@ final class SnapshotCoordinator {
             scan.numberedBy = node;
         }
         scan.maySendOn = !wasSentOn;
-        asker.accept(SnapshotAcquireAnswer.newBuilder().setReceived(SnapshotAcquireAnswer.Received.newBuilder()
-                .setNumber(scan.number).setNumberedBy(scan.numberedBy)).build());
+        tell(scan, SnapshotAcquireAnswer.newBuilder().setReceived(SnapshotAcquireAnswer.Received.newBuilder()
+                .setNumber(scan.number).setNumberedBy(scan.numberedBy)));
         waiting.add(scan);
         loop.after(wait, () -> giveUp(scan));
         loop.after(ALIVE, () -> alive(scan));
@@ -251,6 +256,29 @@ final class SnapshotCoordinator {
         if (!scan.over) {
             over(scan);
             waiting.remove(scan);
+            leaves(scan);
+        }
+    }
+
+    /** Lets go at once of the groups that a round holds only for a scan that is over. */
+    private void leaves(Scan scan) {
+        scan.groups.stream().map(busy::get).filter(round -> round != null && round.scans.contains(scan)
+                && !round.lanes.isEmpty()).findFirst().ifPresent(this::decide);
+    }
+
+    /** An answer that cannot be sent must not stop the round that it belongs to. */
+    private void tell(Scan scan, SnapshotAcquireAnswer.Builder answer) {
+        try {
+            scan.asker.accept(answer.build());
+        } catch (RuntimeException gone) {
+            LOG.log(System.Logger.Level.WARNING, node + ": an answer about a snapshot could not be sent", gone);
+        }
+    }
+
+    /** Learns a number. One that is too large is a fault of the other node and is not followed. */
+    private void hear(long number) {
+        if (number <= RoundMessages.LARGEST_NUMBER) {
+            highest = Math.max(highest, number);
         }
     }
 
@@ -261,7 +289,7 @@ final class SnapshotCoordinator {
             if (failed != null) {
                 alive.setGroupId(HostRpcService.bytes(failed));
             }
-            scan.asker.accept(SnapshotAcquireAnswer.newBuilder().setAlive(alive).build());
+            tell(scan, SnapshotAcquireAnswer.newBuilder().setAlive(alive));
             loop.after(ALIVE, () -> alive(scan));
         }
     }
@@ -269,7 +297,8 @@ final class SnapshotCoordinator {
     /** The group that keeps a scan waiting, or null. A scan that got into no round waits for one that is out of them. */
     private UUID failedLast(Scan scan) {
         return scan.failedLast != null ? scan.failedLast
-                : scan.groups.stream().filter(group -> health.get(group).slow).findFirst().orElse(null);
+                : scan.groups.stream().filter(group -> health.get(group).slow || health.get(group).full).findFirst()
+                        .orElse(null);
     }
 
     private void giveUp(Scan scan) {
@@ -284,11 +313,12 @@ final class SnapshotCoordinator {
             result.setGroupId(HostRpcService.bytes(failed));
         }
         finish(scan, SnapshotAcquireAnswer.newBuilder().setGaveUp(result));
+        leaves(scan);
     }
 
     private void finish(Scan scan, SnapshotAcquireAnswer.Builder result) {
         over(scan);
-        scan.asker.accept(result.build());
+        tell(scan, result);
     }
 
     private void over(Scan scan) {
@@ -348,6 +378,7 @@ final class SnapshotCoordinator {
                         .newBuilder().setGroupId(HostRpcService.bytes(group))));
                 return false;
             }
+            well &= !state.full || state.fullUntil - loop.nanoTime() <= 0;
             if (state.slow) {
                 well = false;
                 if (state.probe == 0) {
@@ -426,13 +457,19 @@ final class SnapshotCoordinator {
             return;
         }
         round.standings.put(group, standing.getWait().getNanos());
+        if (standing.getWait().getFull()) {
+            isFull(round, group, standing.getWait().getNanos());
+        } else {
+            health.get(group).full = false;
+        }
         meets(round, group, standing.getWait());
         if (round.standings.size() < round.groups.size()) {
             return;
         }
         round.question = 0;
         long wait = round.standings.values().stream().mapToLong(Long::longValue).max().orElseThrow();
-        if (round.scans.stream().allMatch(scan -> scan.elsewhere != null)) {
+        if (round.scans.stream().allMatch(scan -> scan.elsewhere != null || scan.over)
+                || round.groups.stream().anyMatch(any -> health.get(any).full)) {
             close(round);
         } else if (wait > 0) {
             loop.after(Duration.ofNanos(Math.min(wait, ASK_AT_LEAST.toNanos())), () -> ask(round));
@@ -441,9 +478,18 @@ final class SnapshotCoordinator {
         }
     }
 
+    /** Keeps a group without room out of the rounds for a while. Scans that do not read it go on without it. */
+    private void isFull(Round round, UUID group, long nanos) {
+        var state = health.get(group);
+        state.full = true;
+        state.fullUntil = loop.nanoTime() + nanos;
+        round.scans.stream().filter(scan -> scan.groups.contains(group)).forEach(scan -> scan.failedLast = group);
+        loop.after(Duration.ofNanos(nanos), this::planSoon);
+    }
+
     /** Learns from a group that is kept for another round. */
     private void meets(Round round, UUID group, SnapshotRoundAnswer.Wait wait) {
-        highest = Math.max(highest, wait.getHighestNumber());
+        hear(wait.getHighestNumber());
         if (!wait.hasKeptFor()) {
             return;
         }
@@ -477,14 +523,14 @@ final class SnapshotCoordinator {
         }
         var lanes = List.copyOf(round.lanes.values());
         loop.after(WAIT, () -> {
-            for (var lane : lanes) {
-                // Not one that was canceled before its answer: its round can be over.
-                if (lane.pinned == null && !lane.letGo) {
-                    lane.late = true;
-                    isSlow(lane.group);
-                    failed(round, lane);
-                }
-            }
+            // Not one that was canceled before its answer: its round can be over.
+            var late = lanes.stream().filter(lane -> lane.pinned == null && !lane.letGo).toList();
+            // All of them first, because the failure of one can let the others go.
+            late.forEach(lane -> {
+                lane.late = true;
+                isSlow(lane.group);
+            });
+            late.stream().filter(lane -> lane.pinned == null).forEach(lane -> failed(round, lane));
         });
     }
 
@@ -656,6 +702,13 @@ final class SnapshotCoordinator {
                 isUnreachable(group);
             }
         });
+        // A leader can vanish after the receipt without the end of its connection. The next probe finds that out.
+        loop.after(PROBE_DONE, () -> {
+            if (state.probe == probe) {
+                state.good = 0;
+                probeIfNeeded(group);
+            }
+        });
     }
 
     private void probed(UUID group, SnapshotRoundAnswer.ProbeDone done) {
@@ -701,7 +754,8 @@ final class SnapshotCoordinator {
     void answer(UUID group, String from, SnapshotRoundAnswer answer) {
         switch (answer.getAnswerCase()) {
             case PINNED -> {
-                highest = Math.max(highest, answer.getPinned().getHighestNumber());
+                hear(answer.getPinned().getHighestNumber());
+                health.get(group).full = false;
                 var lane = lane(group, answer.getPinned().getAttempt());
                 if (lane != null && lane.pinned == null) {
                     lane.pinned = true;
@@ -711,8 +765,11 @@ final class SnapshotCoordinator {
             }
             case REFUSED -> {
                 var lane = lane(group, answer.getRefused().getAttempt());
-                highest = Math.max(highest, answer.getRefused().getWait().getHighestNumber());
+                hear(answer.getRefused().getWait().getHighestNumber());
                 if (lane != null && lane.pinned == null) {
+                    if (answer.getRefused().getWait().getFull()) {
+                        isFull(busy.get(group), group, answer.getRefused().getWait().getNanos());
+                    }
                     meets(busy.get(group), group, answer.getRefused().getWait());
                     failed(busy.get(group), lane);
                 }

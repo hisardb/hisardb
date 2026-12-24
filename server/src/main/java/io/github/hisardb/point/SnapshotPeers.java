@@ -33,6 +33,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.apache.ratis.thirdparty.io.grpc.ServerServiceDefinition;
@@ -247,7 +248,11 @@ final class SnapshotPeers implements AutoCloseable {
             public void onClose(Status status, Metadata trailers) {
                 run(() -> {
                     if (streams.remove(group, this)) {
-                        coordinator.lost(group, answered(group, target, trailers));
+                        boolean reached = answered(group, target, trailers);
+                        if (!reached) {
+                            leaders.wrong(group, target);
+                        }
+                        coordinator.lost(group, reached);
                     }
                 });
             }
@@ -285,14 +290,12 @@ final class SnapshotPeers implements AutoCloseable {
 
         @Override
         public void unreachable(UUID group) {
+            // Without a stream the connection has ended by itself, or no leader is known.
             var stream = streams.remove(group);
             if (stream != null) {
                 stream.call.cancel("The group did not answer", null);
-            }
-            String target = stream != null ? stream.target : leaders.of(group);
-            if (target != null) {
-                leaders.wrong(group, target);
-                silent(target);
+                leaders.wrong(group, stream.target);
+                silent(stream.target);
             }
         }
 
@@ -465,6 +468,8 @@ final class SnapshotPeers implements AutoCloseable {
         private final ServerCallStreamObserver<byte[]> out;
         private ByteString group;
         private volatile RoundSession session;
+        /** This side has ended the stream. */
+        private boolean refused;
 
         Incoming(java.util.function.Supplier<SnapshotPeers> peers, ServerCallStreamObserver<byte[]> out) {
             this.peers = peers;
@@ -476,6 +481,9 @@ final class SnapshotPeers implements AutoCloseable {
 
         @Override
         public void onNext(byte[] encoded) {
+            if (refused) {
+                return;
+            }
             SnapshotRoundRequest request;
             try {
                 request = SnapshotRoundRequest.parseFrom(encoded);
@@ -488,6 +496,7 @@ final class SnapshotPeers implements AutoCloseable {
                 var voter = known == null ? Optional.<RoundGroup>empty()
                         : known.voter(request.getGroupId(), request.getMapDigest(), request.getRequesterId());
                 if (voter.isEmpty()) {
+                    refused = true;
                     refuse(out);
                     return;
                 }
@@ -498,7 +507,11 @@ final class SnapshotPeers implements AutoCloseable {
                 invalid("A stream belongs to one group");
                 return;
             }
-            session.take(request);
+            try {
+                session.take(request);
+            } catch (IllegalArgumentException malformed) {
+                invalid(malformed.getMessage());
+            }
         }
 
         @Override
@@ -513,6 +526,7 @@ final class SnapshotPeers implements AutoCloseable {
         }
 
         private void invalid(String reason) {
+            refused = true;
             // First, so that no answer follows the error.
             end();
             out.onError(org.apache.ratis.thirdparty.io.grpc.Status.INVALID_ARGUMENT.withDescription(reason)
@@ -548,6 +562,9 @@ final class SnapshotPeers implements AutoCloseable {
         try {
             request = SnapshotAcquireRequest.parseFrom(encoded);
             request.getGroupsList().forEach(group -> groups.add(map.range(SnapshotRouter.uuid(group)).groupId()));
+            if (groups.isEmpty() || request.getNumber() < 0 || request.getNumber() > RoundMessages.LARGEST_NUMBER) {
+                throw new IllegalArgumentException("No groups, or a number that no coordinator gives");
+            }
         } catch (InvalidProtocolBufferException | RuntimeException malformed) {
             out.onError(org.apache.ratis.thirdparty.io.grpc.Status.INVALID_ARGUMENT.withDescription(
                     "Malformed request").asRuntimeException());
@@ -563,19 +580,24 @@ final class SnapshotPeers implements AutoCloseable {
             return;
         }
         var waiting = new java.util.concurrent.atomic.AtomicReference<SnapshotCoordinator.Scan>();
-        out.setOnCancelHandler(() -> run(() -> {
+        var ended = new AtomicBoolean();
+        Runnable end = () -> run(() -> {
+            ended.set(true);
             if (waiting.get() != null) {
                 coordinator.cancel(waiting.get());
             }
-        }));
+        });
+        out.setOnCancelHandler(end);
+        // The gate of a voter that restarts closes the call without canceling it.
+        out.setOnCloseHandler(end);
         run(() -> {
-            if (out.isCancelled()) {
+            if (ended.get()) {
                 return;
             }
             waiting.set(coordinator.arrives(groups, request.getNumber(), request.getNumberedBy(),
                     Duration.ofNanos(Math.clamp(request.getWaitNanos(), 1, SnapshotRouter.LONGEST.toNanos())),
                     request.getSentOn(), answer -> {
-                        if (out.isCancelled()) {
+                        if (ended.get() || out.isCancelled()) {
                             return;
                         }
                         send(out, answer);
