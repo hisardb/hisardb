@@ -433,6 +433,12 @@ final class ScanRegistry implements AutoCloseable {
         return Optional.ofNullable(ended.get(scanId));
     }
 
+    /** Whether a captured view stays that was reserved at {@code nanoTime} or before. */
+    synchronized boolean hasViewFrom(long nanoTime) {
+        expireLocked();
+        return views.values().stream().anyMatch(view -> view.captured() && view.received - nanoTime <= 0);
+    }
+
     /** The oldest captured view that has outlived the first lease. */
     synchronized Optional<Extended> oldestExtended() {
         expireLocked();

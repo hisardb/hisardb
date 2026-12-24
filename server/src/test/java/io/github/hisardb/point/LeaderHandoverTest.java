@@ -149,7 +149,7 @@ class LeaderHandoverTest {
         node.held = -1;
         return new LeaderHandover("a", 3, node, Duration.ofSeconds(60), MARK, Duration.ofNanos(SLOW), () -> now,
                 new LeaderHandover.Preference(voter, Duration.ofSeconds(60),
-                        Duration.ofNanos(SURE), turns));
+                        Duration.ofNanos(SURE), turns, Duration.ofMinutes(10)));
     }
 
     @Test
@@ -321,6 +321,111 @@ class LeaderHandoverTest {
         }
     }
 
+    /**
+     * The maintainer's condition for ADR 0013, rule 6: scans follow each other without a gap, and each one lasts as long
+     * as it may. The return waits for the first of them and for no other.
+     */
+    @Test
+    void theReturnWaitsForTheScansThatRunAndNotForLaterOnes() throws Exception {
+        var preferring = preferring("b");
+        preferring.step();
+        now += seconds(30);
+        long first = now;
+        node.views.add(first);
+        now += seconds(30);
+        assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
+        for (int second = 1; second < 40; second++) {
+            now += seconds(1);
+            node.views.add(now);
+            assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
+        }
+        assertEquals(List.of("ask 100"), node.calls, "the others are not asked while it waits");
+        now += 1;
+        node.views.remove(first);
+        assertEquals(Outcome.PREFERRED, preferring.step(), "at once, and 39 later scans still run");
+    }
+
+    /**
+     * Nothing moves the end of the wait: no view that never ends, no preferred voter that does not qualify for a while
+     * and no hold at the debt bound.
+     */
+    @Test
+    void theWaitForScansHasAFixedEnd() throws Exception {
+        for (var trouble : List.of("none", "not qualified", "held", "held until after the end")) {
+            node.leads = true;
+            node.term++;
+            node.views.clear();
+            var preferring = preferring("b");
+            preferring.step();
+            node.views.add(now);
+            now += seconds(60);
+            assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step(), trouble);
+            var answers = node.answers;
+            for (int second = 1; second < 600; second++) {
+                now += seconds(1);
+                if (second == 550) {
+                    node.answers = trouble.equals("not qualified") ? List.of() : answers;
+                    // Too short for a handover to any voter.
+                    node.held = trouble.startsWith("held") ? seconds(1) : -1;
+                } else if (second == 590) {
+                    node.answers = answers;
+                    node.held = trouble.endsWith("the end") ? seconds(2) : -1;
+                }
+                var outcome = preferring.step();
+                assertEquals(node.held >= 0 ? Outcome.NOT_DUE : Outcome.WAITS_FOR_SCANS, outcome,
+                        trouble + " after " + second + " s");
+            }
+            now += seconds(1);
+            if (trouble.endsWith("the end")) {
+                assertEquals(Outcome.NOT_DUE, preferring.step());
+                node.held = -1;
+                now += 1;
+            }
+            assertEquals(Outcome.PREFERRED, preferring.step(), trouble);
+        }
+    }
+
+    /** A return that fails is tried again without another wait. A new term has its own. */
+    @Test
+    void thereIsOneWaitForScansInATerm() throws Exception {
+        node.moves = false;
+        var preferring = preferring("b");
+        preferring.step();
+        node.views.add(now);
+        now += seconds(60);
+        assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
+        now += seconds(600);
+        assertEquals(Outcome.STILL_LEADS, preferring.step());
+        now += seconds(120);
+        assertEquals(Outcome.STILL_LEADS, preferring.step());
+        // The preferred voter cannot take over at the end of a wait, and does later.
+        node.term++;
+        now += seconds(240);
+        assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
+        var answers = node.answers;
+        node.answers = List.of();
+        now += seconds(600);
+        assertEquals(Outcome.NO_VOTER, preferring.step());
+        node.answers = answers;
+        node.moves = true;
+        now += seconds(60) - 1;
+        assertEquals(Outcome.NOT_DUE, preferring.step(), "the voters are not asked at each look");
+        now += 1;
+        assertEquals(Outcome.PREFERRED, preferring.step());
+    }
+
+    /** At the debt bound the group accepts nothing, so no scan keeps its leader. */
+    @Test
+    void aHandoverAtTheDebtBoundDoesNotWaitForScans() throws Exception {
+        var preferring = preferring("b");
+        preferring.step();
+        node.views.add(now);
+        now += seconds(60);
+        assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
+        node.held = seconds(60);
+        assertEquals(Outcome.HANDED_OVER, preferring.step());
+    }
+
     @Test
     void closeEndsTheThread() throws Exception {
         handover.start();
@@ -345,6 +450,9 @@ class LeaderHandoverTest {
         final List<String> calls = java.util.Collections.synchronizedList(new ArrayList<>());
         volatile long held = seconds(60);
         boolean leads = true;
+        long term = 7;
+        /** When each scan view was pinned. */
+        final java.util.Set<Long> views = new java.util.HashSet<>();
         boolean leadsAfterTransfer = true;
         boolean quiet = true;
         boolean moves = true;
@@ -363,6 +471,16 @@ class LeaderHandoverTest {
         @Override
         public boolean leads() {
             return leads;
+        }
+
+        @Override
+        public long term() {
+            return term;
+        }
+
+        @Override
+        public boolean scansFrom(long nanoTime) {
+            return views.stream().anyMatch(pinned -> pinned - nanoTime <= 0);
         }
 
         @Override

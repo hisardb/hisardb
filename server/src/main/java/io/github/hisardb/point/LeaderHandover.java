@@ -22,6 +22,10 @@ import java.util.stream.Stream;
  * Each time makes the wait before the next one twice as long, so a leadership that keeps coming back does not move
  * without end.
  *
+ * <p>A handover ends the scan views of the group. The one to the preferred leader is not urgent, so it waits for the
+ * scans that run when it is first possible (ADR 0013, "How long a client may read", rule 6). Scans that follow each
+ * other must not put it off for ever: no later view counts, the wait has a fixed end, and there is one in each term.
+ *
  * <p>The transfer is Ratis's own: the target starts an election and wins it only with a log that holds every committed
  * entry. The leader holds every proposal first, because an entry that reaches the other voters after the target was
  * asked costs the target their votes.
@@ -52,8 +56,9 @@ final class LeaderHandover {
      * @param after how long this voter leads first, and the least time between two looks
      * @param syncLimit the shortest election timeout: a vote that takes longer can come too late
      * @param turns one voter of a process hands over at a time, since the proposals of its group wait meanwhile
+     * @param scans the longest wait for the scans that run when the handover is first possible
      */
-    record Preference(String voter, Duration after, Duration syncLimit, Turns turns) {}
+    record Preference(String voter, Duration after, Duration syncLimit, Turns turns, Duration scans) {}
 
     /** What a voter answered. {@code debt} is negative when it does not bound its debt. */
     record Voter(String id, boolean serving, long debt, long applied, boolean spaceNormal, long syncNanos) {}
@@ -72,7 +77,9 @@ final class LeaderHandover {
         /** The transfer failed, and this voter no longer leads: the group elects a leader. */
         LOST,
         /** The preferred leader took over from a healthy one. */
-        PREFERRED
+        PREFERRED,
+        /** The preferred leader can take over, but scans that began before still run. */
+        WAITS_FOR_SCANS
     }
 
     /** Points at which a test can hold a handover. */
@@ -84,6 +91,11 @@ final class LeaderHandover {
         long heldNanos() throws IOException;
 
         boolean leads() throws IOException;
+
+        long term() throws IOException;
+
+        /** Whether a scan view stays that was reserved at {@code nanoTime} or before. */
+        boolean scansFrom(long nanoTime);
 
         long committed() throws IOException;
 
@@ -134,6 +146,11 @@ final class LeaderHandover {
     private boolean returned;
     private long returnedAt;
     private long returnWaitNanos;
+    /** The last term in which the handover to the preferred leader was possible, and when it was for the first time. */
+    private long possibleIn = -1;
+    private long possibleAt;
+    /** The wait for scans in that term is over. */
+    private boolean waited;
 
     /**
      * @param voters how many voters the group has, this one included
@@ -232,12 +249,23 @@ final class LeaderHandover {
             led = false;
             return Outcome.NOT_DUE;
         }
+        long term = node.term();
+        boolean wasPossible = possibleIn == term;
+        if (wasPossible && !waited) {
+            if (now - possibleAt < preference.scans().toNanos() && node.scansFrom(possibleAt)) {
+                return Outcome.WAITS_FOR_SCANS;
+            }
+            waited = true;
+            // At once, or the time between two looks would come on top of the longest wait.
+            looked = false;
+        }
         if (!led) {
             led = true;
             ledSince = now;
         }
         long after = preference.after().toNanos();
-        if (now - ledSince < after || looked && now - lookedAt < after || returned && now - returnedAt < returnWaitNanos) {
+        // A hold at the debt bound starts the first time again, but not after the handover was possible in this term.
+        if (!wasPossible && now - ledSince < after || looked && now - lookedAt < after || returned && now - returnedAt < returnWaitNanos) {
             return Outcome.NOT_DUE;
         }
         looked = true;
@@ -248,6 +276,16 @@ final class LeaderHandover {
             return lastAttempt = Outcome.NO_VOTER;
         }
         long asked = nanoTime.getAsLong();
+        if (!wasPossible) {
+            possibleIn = term;
+            possibleAt = asked;
+            waited = !node.scansFrom(asked);
+            if (!waited) {
+                LOG.log(System.Logger.Level.INFO, self + ": the preferred leader " + preference.voter()
+                        + " can take over. It waits for the scans that run now, at most " + preference.scans());
+                return lastAttempt = Outcome.WAITS_FOR_SCANS;
+            }
+        }
         try (var turn = preference.turns().take(() -> closed || !leadsUnheld())) {
             if (turn == null) {
                 return Outcome.NOT_DUE;

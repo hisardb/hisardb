@@ -1140,6 +1140,16 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         }
 
         @Override
+        public long term() throws IOException {
+            return currentTerm();
+        }
+
+        @Override
+        public boolean scansFrom(long nanoTime) {
+            return scans.hasViewFrom(nanoTime);
+        }
+
+        @Override
         public long committed() throws IOException {
             return logProgress().committed();
         }
@@ -2101,7 +2111,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return hosting == null || hosting.preferredLeader() == null || millis == 0 ? null
                 : new LeaderHandover.Preference(hosting.preferredLeader(), Duration.ofMillis(millis),
                         Duration.ofMillis(ELECTION_TIMEOUT_MIN.toLong(TimeUnit.MILLISECONDS)),
-                        hosting.limits().handovers());
+                        hosting.limits().handovers(), scanMaxAge(properties));
     }
 
     private static Duration handoverAfter(RaftProperties properties) {

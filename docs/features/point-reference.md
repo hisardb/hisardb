@@ -709,7 +709,7 @@ A keyspace map divides the keys into ranges and gives each to one Raft group ([A
 
 **Client endpoint.** `RatisPointHost.serveLoopback` opens one endpoint for all groups of the node. It does not forward: a request for a group that is led elsewhere gets `UNAVAILABLE` with a hint, and the [other answers](../specifications/point-api.md#deadlines-results-and-sdk-retries) are typed. A scan must stay inside one range until M2-02. Each group has its own page slots: 64 divided by the voters of the node, at least 2 and at most 16.
 
-**Preferred leaders.** After 60 s a healthy leader hands over to the voter that the map prefers, if that voter serves, has applied everything committed, has a low debt and enough space, and syncs in at most 30 ms or twice the leader's time. It and enough voters for a majority must also sync in less than the shortest election timeout, 500 ms, so that the first election succeeds. Meanwhile the group refuses every request, Gets included, with `LEADERSHIP_MOVING`: for at most about 8 s and usually much less. Its open scans have to start again. The wait doubles with each attempt up to an hour and starts small again after two quiet hours. A handover at the debt bound goes first.
+**Preferred leaders.** After 60 s a healthy leader hands over to the voter that the map prefers, if that voter serves, has applied everything committed, has a low debt and enough space, and syncs in at most 30 ms or twice the leader's time. It and enough voters for a majority must also sync in less than the shortest election timeout, 500 ms, so that the first election succeeds. Meanwhile the group refuses every request, Gets included, with `LEADERSHIP_MOVING`: for at most about 8 s and usually much less. Its open scans have to start again. The wait doubles with each attempt up to an hour and starts small again after two quiet hours. A handover at the debt bound goes first. Before it does, it waits for the [scans that run](#time-and-limits-of-a-scan-view).
 
 **Shared limits of a process:**
 
@@ -825,6 +825,14 @@ M2-02c2 builds the rules of [ADR 0013](../adr/0013-cross-group-snapshot.md#how-l
 - Views of one round have one snapshot and end together at the limit of bytes.
 - The limits are checked about once a second and at every access. A group remembers the reason of its last 1,024 ends, and loses them at a restart. Then the trailer is missing.
 - A change of the leader ends the views at once, as before, without a reason in the trailer.
+
+**The return to the preferred leader** (M2-02c3) ends the views of the group, so it waits for scans, but only for a fixed time. The leader notes when the preferred voter could take over for the first time in its term.
+
+- It waits for the views that were reserved up to this moment. Later ones do not count and end with the return. So scans that follow each other, or a client that renews for ever, do not put it off.
+- It waits at most the greatest age of a view, 10 minutes. Neither a preferred voter that does not qualify for a while nor a hold at the debt bound moves this end. When the wait is over, the voters are asked at once.
+- There is one such wait in a term, also when the return fails and is tried again. A handover at the debt bound never waits.
+
+`PointPreferredLeaderIT` opens a scan every 200 ms on a leader whose preferred node came back, renews all of them and closes none. With a greatest age of 6 s the preferred node led again after 5.8 s; when the only scan was closed after 2 s, after 2.3 s. `LeaderHandoverTest` checks each rule, and each one taken out fails it.
 
 `PinnedSpaceTest` rewrites a store of 8 MB again and again while a scan renews. The table files peaked at 21 MB without a scan, 23 MB with a limit of 4 MB and 38 MB without a limit (macOS, December 24, 2026).
 

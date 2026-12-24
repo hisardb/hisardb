@@ -524,6 +524,18 @@ class ScanRegistryTest {
             assertTrue(registry.sign(id(1)).isEmpty(), "an unknown view");
             var reserved = registry.reserve(ALL, TERM, store.generation());
             assertTrue(registry.sign(reserved).isEmpty(), "nothing is pinned yet");
+            registry.release(kept);
+            registry.release(silent);
+            registry.release(finished);
+            assertFalse(registry.hasViewFrom(now.get()), "a reservation is no view");
+            long before = now.get();
+            now.addAndGet(1);
+            kept = view(registry, store, 5);
+            silent = view(registry, store, 6);
+            finished = view(registry, store, 7);
+            assertFalse(registry.hasViewFrom(before));
+            assertTrue(registry.hasViewFrom(now.get()));
+            assertTrue(registry.hasViewFrom(now.get() + 1));
             now.addAndGet(Duration.ofSeconds(25).toNanos());
             assertEquals(new ScanRegistry.Left(ScanRegistry.LEASE, Duration.ofSeconds(75)), registry.sign(kept).orElseThrow());
             registry.finish(finished);
