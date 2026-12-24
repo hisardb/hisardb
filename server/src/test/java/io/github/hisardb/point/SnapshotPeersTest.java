@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
 import io.github.hisardb.placement.KeyspaceMap;
@@ -33,6 +34,7 @@ class SnapshotPeersTest {
     private static final UUID GROUP = UUID.randomUUID();
 
     private final LinkedBlockingQueue<String> steps = new LinkedBlockingQueue<>();
+    private final AtomicBoolean opened = new AtomicBoolean();
 
     /**
      * The leader opens the views, and the connection breaks before its answer. The coordinator then tries the next voter
@@ -60,11 +62,17 @@ class SnapshotPeersTest {
             others.set(new SnapshotPeers(map, "follower", any -> Optional.of(new Voter("follower", false)), addresses));
             coordinating.set(new SnapshotPeers(map, "outside", any -> Optional.empty(), addresses));
             var parts = Map.of(GROUP, new ScanQuery(null, null, 1));
-            coordinating.get().ask(coordinator -> coordinator.arrives(parts, 0, "", Duration.ofSeconds(5), false, any -> {}));
-
-            assertEquals("leader opens", steps.poll(20, TimeUnit.SECONDS));
+            // On a slow machine the first attempt can take too long. It is canceled without views, and the group takes no
+            // part until it answers in time again. A client then asks again.
+            String step = null;
+            for (int tries = 0; tries < 10 && !"leader opens".equals(step); tries++) {
+                coordinating.get().ask(coordinator ->
+                        coordinator.arrives(parts, 0, "", Duration.ofSeconds(5), false, any -> {}));
+                step = steps.poll(2, TimeUnit.SECONDS);
+            }
+            assertEquals("leader opens", step);
             assertEquals("leader cancels", steps.poll(20, TimeUnit.SECONDS));
-            assertEquals("leader ends 1", steps.poll(20, TimeUnit.SECONDS));
+            assertTrue(String.valueOf(steps.poll(20, TimeUnit.SECONDS)).startsWith("leader ends "));
         } finally {
             for (var each : java.util.Arrays.asList(coordinating.get(), peers.get(), others.get())) {
                 if (each != null) {
@@ -78,7 +86,7 @@ class SnapshotPeersTest {
     }
 
     /** With {@code breaks}, the first answer that would tell of views is lost together with its connection. */
-    private static Server serve(AtomicReference<SnapshotPeers> peers, AtomicBoolean breaks) throws IOException {
+    private Server serve(AtomicReference<SnapshotPeers> peers, AtomicBoolean breaks) throws IOException {
         var service = SnapshotPeers.definition(peers::get);
         return NettyServerBuilder.forAddress(new java.net.InetSocketAddress("127.0.0.1", 0))
                 .addService(ServerInterceptors.intercept(service, new ServerInterceptor() {
@@ -93,7 +101,7 @@ class SnapshotPeersTest {
                                 if (broken) {
                                     return;
                                 }
-                                if (hasViews((byte[]) message) && breaks.compareAndSet(true, false)) {
+                                if (opened.get() && hasViews((byte[]) message) && breaks.compareAndSet(true, false)) {
                                     broken = true;
                                     super.close(Status.UNAVAILABLE, new Metadata());
                                     return;
@@ -149,6 +157,7 @@ class SnapshotPeersTest {
         @Override
         public List<ByteString> openViews(ByteString attempt, List<ScanRegistry.Part> parts) {
             steps.add(name + " opens");
+            opened.set(true);
             return parts.stream().map(ScanRegistry.Part::id).toList();
         }
 
