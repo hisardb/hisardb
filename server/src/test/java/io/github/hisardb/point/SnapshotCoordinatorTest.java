@@ -430,7 +430,8 @@ class SnapshotCoordinatorTest {
     /** ADR 0013 decision 6: the views of a scan that does not get them end at once and not with their lease. */
     @Test
     void theViewsOfAScanThatDoesNotGetThemEnd() {
-        for (var end : List.of("canceled after the result", "no answer to the release", "no token for each view",
+        for (var end : List.of("canceled after the result", "no answer to the release", "the connection is lost",
+                "no token for each view",
                 "not confirmed")) {
             var simulation = new SnapshotSimulation(1, 1, 1);
             var group = simulation.map.getFirst();
@@ -453,12 +454,17 @@ class SnapshotCoordinatorTest {
                     coordinator.cancel(scan);
                 }
                 case "no answer to the release" -> simulation.run(1_000);
+                case "the connection is lost" -> {
+                    coordinator.lost(group, true);
+                    assertEquals(release.getAttempt(), sent.stream().filter(SnapshotRoundRequest::hasCancel).toList()
+                            .getLast().getCancel().getAttempt());
+                }
                 case "not confirmed" -> coordinator.answer(group, "n0", SnapshotRoundAnswer.newBuilder().setEnded(
                         confirmed.setConfirmed(false).addTokens(ByteString.copyFromUtf8("token"))).build());
                 default -> coordinator.answer(group, "n0", SnapshotRoundAnswer.newBuilder().setEnded(confirmed).build());
             }
             assertTrue(end.startsWith("canceled") || answers.stream().noneMatch(SnapshotAcquireAnswer::hasTaken), end);
-            if (end.equals("canceled after the result") || end.equals("no answer to the release")) {
+            if (List.of("canceled after the result", "no answer to the release", "the connection is lost").contains(end)) {
                 assertEquals(List.of(release.getViews(0).getId()), sent.stream()
                         .filter(SnapshotRoundRequest::hasEndViews).flatMap(any -> any.getEndViews().getIdsList().stream())
                         .toList(), end);
@@ -655,8 +661,8 @@ class SnapshotCoordinatorTest {
                         }
                     });
             assertTrue(late.complete >= 0.8, late.toString());
-            // A few stay because the message about them was lost with its stream.
-            assertTrue(late.orphans <= 6 * RUNS, late.toString());
+            // A few stay because the message about them was lost too.
+            assertTrue(late.orphans <= 2 * RUNS, late.toString());
         }
     }
 
@@ -669,6 +675,6 @@ class SnapshotCoordinatorTest {
             }
         });
         assertTrue(moves.complete >= 0.999 && moves.p99 <= 800, moves.toString());
-        assertTrue(moves.orphans <= 5 * RUNS, moves.toString());
+        assertEquals(0, moves.orphans, moves.toString());
     }
 }

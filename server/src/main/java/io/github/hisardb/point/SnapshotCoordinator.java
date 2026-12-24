@@ -928,6 +928,12 @@ final class SnapshotCoordinator {
         }
         if (lane.letGo && lane.confirmed == null) {
             isSlow(group);
+            if (lane.released) {
+                // The group may have opened the views, and only its answer is lost. Both, because the release can also
+                // still be under way there.
+                groups.send(group, cancel(lane.attempt));
+                groups.send(group, end(lane.views.values()));
+            }
             confirmed(round, lane, false);
         }
     }
