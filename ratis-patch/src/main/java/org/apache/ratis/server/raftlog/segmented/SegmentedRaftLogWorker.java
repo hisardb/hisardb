@@ -323,8 +323,9 @@ class SegmentedRaftLogWorker {
     this.running = false;
     Optional.ofNullable(flushExecutor).ifPresent(ExecutorService::shutdown);
     // HisarDB patch (M1-51): a failed write of a leader closes the log from its callback, which may run on the worker's
-    // own thread and once for each write. Upstream then waits 3 s each time for the thread that it runs on.
-    if (Thread.currentThread() == workerThread) {
+    // own thread and once for each write. Upstream then waits 3 s each time for the thread that it runs on. A worker that
+    // has ended uses no file and no buffer anymore, but its callbacks may wait for the log's lock that this caller holds.
+    if (ended || Thread.currentThread() == workerThread) {
       workerThreadExecutor.shutdown();
     } else {
       ConcurrentUtils.shutdownAndWait(TimeDuration.ONE_SECOND.multiply(3),
@@ -468,11 +469,12 @@ class SegmentedRaftLogWorker {
       LOG.error("{}: the log worker died", name, t);
       throw t;
     } finally {
+      final boolean died = running; // a write that is abandoned below may close the log
       ended = true;
       final RaftLogIOException unsynced = new RaftLogIOException(name + " ended before it synced this write");
       writeTasks.abandonAll(unsynced);
       abandonQueued(unsynced);
-      if (running) {
+      if (died) {
         closeServerAsync();
       }
     }

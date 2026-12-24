@@ -144,7 +144,7 @@
      }
      this.flushExecutor = (!asyncFlush && !unsafeFlush)? null
          : ConcurrentUtils.newSingleThreadExecutor(name + "-flush");
-@@ -234,22 +300,40 @@
+@@ -234,22 +300,41 @@
  
    void start(long latestIndex, long evictIndex, File openSegmentFile) throws IOException {
      LOG.trace("{} start(latestIndex={}, openSegmentFile={})", name, latestIndex, openSegmentFile);
@@ -175,8 +175,9 @@
 -        workerThreadExecutor, timeout -> LOG.warn("{}: shutdown timeout in " + timeout, name));
 -    IOUtils.cleanup(LOG, out);
 +    // HisarDB patch (M1-51): a failed write of a leader closes the log from its callback, which may run on the worker's
-+    // own thread and once for each write. Upstream then waits 3 s each time for the thread that it runs on.
-+    if (Thread.currentThread() == workerThread) {
++    // own thread and once for each write. Upstream then waits 3 s each time for the thread that it runs on. A worker that
++    // has ended uses no file and no buffer anymore, but its callbacks may wait for the log's lock that this caller holds.
++    if (ended || Thread.currentThread() == workerThread) {
 +      workerThreadExecutor.shutdown();
 +    } else {
 +      ConcurrentUtils.shutdownAndWait(TimeDuration.ONE_SECOND.multiply(3),
@@ -189,7 +190,7 @@
      PlatformDependent.freeDirectBuffer(writeBuffer);
      LOG.info("{} close()", name);
    }
-@@ -259,13 +343,80 @@
+@@ -259,13 +344,80 @@
     * worker's state accordingly.
     */
    void syncWithSnapshot(long lastSnapshotIndex) {
@@ -273,7 +274,7 @@
    @Override
    public String toString() {
      return name;
-@@ -276,6 +427,7 @@
+@@ -276,6 +428,7 @@
     */
    private Task addIOTask(Task task) {
      LOG.debug("{} adds IO task {}", name, task);
@@ -281,7 +282,7 @@
      try(UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
        for(; !queue.offer(task, ONE_SECOND); ) {
          Preconditions.assertTrue(isAlive(),
-@@ -291,22 +443,70 @@
+@@ -291,22 +444,71 @@
          Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
        }
      }
@@ -311,11 +312,12 @@
 +      LOG.error("{}: the log worker died", name, t);
 +      throw t;
 +    } finally {
++      final boolean died = running; // a write that is abandoned below may close the log
 +      ended = true;
 +      final RaftLogIOException unsynced = new RaftLogIOException(name + " ended before it synced this write");
 +      writeTasks.abandonAll(unsynced);
 +      abandonQueued(unsynced);
-+      if (running) {
++      if (died) {
 +        closeServerAsync();
 +      }
 +    }
@@ -354,7 +356,7 @@
          if (task != null) {
            task.stopTimerOnDequeue();
            try {
-@@ -318,11 +518,18 @@
+@@ -318,11 +520,18 @@
                }
              }
            } catch (IOException e) {
@@ -374,7 +376,7 @@
                task.failed(e);
                if (logIOException == null) {
                  logIOException = new RaftLogIOException("Log already failed"
-@@ -350,6 +557,16 @@
+@@ -350,6 +559,16 @@
                Thread.currentThread().getName(), e);
          } else {
            LOG.error("{} hit exception", Thread.currentThread().getName(), e);
@@ -391,7 +393,7 @@
            Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
          }
        }
-@@ -359,7 +576,7 @@
+@@ -359,7 +578,7 @@
    private boolean shouldFlush() {
      if (out == null) {
        return false;
@@ -400,7 +402,7 @@
        return true;
      }
      return pendingFlushNum > 0 && !(queue.peek() instanceof WriteLog);
-@@ -388,6 +605,7 @@
+@@ -388,6 +607,7 @@
            if (!stateMachineDataPolicy.isSync()) {
              IOUtils.getFromFuture(f, () -> this + "-flushStateMachineData");
            }
@@ -408,7 +410,7 @@
            updateFlushedIndexIncreasingly();
          }
        }
-@@ -410,11 +628,27 @@
+@@ -410,11 +630,27 @@
    }
  
    private void flushOutStream() throws IOException {
@@ -436,7 +438,7 @@
    private void updateFlushedIndexIncreasingly() {
      updateFlushedIndexIncreasingly(lastWrittenIndex);
    }
-@@ -427,6 +661,7 @@
+@@ -427,6 +663,7 @@
  
    private void postUpdateFlushedIndex(int count) {
      pendingFlushNum = count;
@@ -444,7 +446,7 @@
      Optional.ofNullable(submitUpdateCommitEvent).ifPresent(Runnable::run);
    }
  
-@@ -452,9 +687,20 @@
+@@ -452,9 +689,20 @@
      return addIOTask(new WriteLog(entry, context));
    }
  
@@ -467,7 +469,7 @@
    }
  
    void closeLogSegment(LogSegment segmentToClose) {
-@@ -526,7 +772,14 @@
+@@ -526,7 +774,14 @@
  
      @Override
      void failed(IOException e) {
@@ -483,7 +485,7 @@
        super.failed(e);
      }
  
-@@ -557,6 +810,8 @@
+@@ -557,6 +812,8 @@
            "lastWrittenIndex == %s, entry == %s", lastWrittenIndex, entry);
        out.write(entry);
        lastWrittenIndex = entry.getIndex();
@@ -492,7 +494,7 @@
        pendingFlushNum++;
        flushIfNecessary();
      }
-@@ -580,6 +835,7 @@
+@@ -580,6 +837,7 @@
    private class FinalizeLogSegment extends Task {
      private final long startIndex;
      private final long endIndex;
@@ -500,7 +502,7 @@
  
      FinalizeLogSegment(LogSegment segmentToClose) {
        Preconditions.assertTrue(segmentToClose != null, "Log segment to be rolled is null");
-@@ -589,7 +845,12 @@
+@@ -589,7 +847,12 @@
  
      @Override
      public void execute() throws IOException {
@@ -513,7 +515,7 @@
  
        final LogSegmentStartEnd openStartEnd = LogSegmentStartEnd.valueOf(startIndex);
        final File openFile = getFile(openStartEnd);
-@@ -600,12 +861,24 @@
+@@ -600,12 +863,24 @@
          final File dstFile = getFile(LogSegmentStartEnd.valueOf(startIndex, endIndex));
          Preconditions.assertTrue(!dstFile.exists());
  
@@ -538,10 +540,13 @@
        updateFlushedIndexIncreasingly();
        safeCacheEvictIndex.updateToMax(endIndex, traceIndexChange);
      }
-@@ -628,6 +901,54 @@
-     }
-   }
- 
+@@ -625,9 +900,57 @@
+     @Override
+     public String toString() {
+       return super.toString() + ": " + "startIndex=" + startIndex + " endIndex=" + endIndex;
++    }
++  }
++
 +  // HisarDB patch (M1-22): forces a file or a directory. A rename, creation or deletion is durable only once the
 +  // directory that names it is synced; fsync(2) on the file alone does not promise it. A slow force is logged (M1-24).
 +  private void force(File path, String step) throws IOException {
@@ -573,10 +578,10 @@
 +        }
 +      }
 +      out.force(true);
-+    }
+     }
 +    logIfSlow("copy of the kept entries", source, started);
-+  }
-+
+   }
+ 
 +  // HisarDB patch (M1-24)
 +  private void logIfSlow(String step, Object target, long startNanos) {
 +    final long nanos = System.nanoTime() - startNanos;
@@ -593,7 +598,7 @@
    private class StartLogSegment extends Task {
      private final long newStartIndex;
  
-@@ -641,9 +962,14 @@
+@@ -641,9 +964,14 @@
        Preconditions.assertTrue(!openFile.exists(), "open file %s exists for %s",
            openFile, name);
        Preconditions.assertTrue(pendingFlushNum == 0);
@@ -608,7 +613,7 @@
        LOG.info("{}: created new log segment {}", name, openFile);
      }
  
-@@ -651,14 +977,28 @@
+@@ -651,14 +979,28 @@
      long getEndIndex() {
        return newStartIndex;
      }
@@ -638,7 +643,7 @@
        if (stateMachine != null) {
          // TruncateLog and WriteLog instance is created while taking a RaftLog write lock.
          // StateMachine call is made inside the constructor so that it is lock
-@@ -671,6 +1011,10 @@
+@@ -671,6 +1013,10 @@
  
      @Override
      void execute() throws IOException {
@@ -649,7 +654,7 @@
        freeSegmentedRaftLogOutputStream();
  
        if (segments.getToDelete() != null && segments.getToDelete().length > 0) {
-@@ -681,6 +1025,9 @@
+@@ -681,6 +1027,9 @@
                "File %s to be deleted does not exist", delFile);
            final Path deleted = FileUtils.deleteFile(delFile);
            LOG.info("{}: Deleted RaftLog segment for {}: path={}", name, segments.getReason(), deleted);
@@ -659,7 +664,7 @@
            minStart = Math.min(minStart, del.getStartIndex());
          }
          if (segments.getToTruncate() == null) {
-@@ -689,10 +1036,26 @@
+@@ -689,10 +1038,26 @@
        }
  
        if (segments.getToTruncate() != null) {
@@ -688,7 +693,7 @@
  
          // rename the file
          final File dstFile = segments.getToTruncate().getNewFile(storage);
-@@ -702,6 +1065,10 @@
+@@ -702,6 +1067,10 @@
          LOG.info("{}: Truncated log file {} to length {} and moved it to {}", name,
              fileToTruncate, segments.getToTruncate().getTargetLength(), dstFile);
  
@@ -699,7 +704,7 @@
          // update lastWrittenIndex
          lastWrittenIndex = segments.getToTruncate().getNewEndIndex();
        }
-@@ -709,7 +1076,14 @@
+@@ -709,7 +1078,14 @@
        if (stateMachineFuture != null) {
          IOUtils.getFromFuture(stateMachineFuture, () -> this + "-truncateStateMachineData");
        }
@@ -714,7 +719,7 @@
        safeCacheEvictIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
        postUpdateFlushedIndex(0);
      }
-@@ -724,14 +1098,31 @@
+@@ -724,14 +1100,31 @@
        return RaftLog.INVALID_LOG_INDEX;
      }
  

@@ -66,7 +66,7 @@ class RaftLogMarkDiskFaultIT {
             device.sync();
             var written = new Written();
             int shared = 0;
-            int torn = 0;
+            int tornByPowerLoss = 0;
             try (var hold = device.holdWriteback()) {
                 for (int round = 0; round < ROUNDS; round++) {
                     long required;
@@ -97,18 +97,22 @@ class RaftLogMarkDiskFaultIT {
                     assertTrue(mark.readable() && mark.first().index() >= required && mark.second().index() >= required,
                             "completed up to " + required + ", marked " + mark);
                     // Few power losses tear an entry here, so most rounds do it on purpose.
+                    long intact = lastIntact(raft);
                     String tail = round % 3 == 0 ? "as it is" : tear(raft, mark);
-                    torn += tail.equals("as it is") ? 0 : 1;
+                    tornByPowerLoss += tail.equals("torn by the power loss") ? 1 : 0;
                     var end = RaftLogTruncationTest.start(raft).logEnd();
                     long last = end == null ? -1 : end.index();
                     System.out.printf("M1-51 %s round %d | from %d, completed %d, found %d, %d syncs, tail %s | %s%n",
                             filesystem, round, first, required, last, syncs, tail, mark);
+                    if (tail.equals("torn on purpose")) {
+                        assertEquals(intact, last, "the start cut the torn entry and nothing else");
+                    }
                     written.requireIn(raft, required, last);
                     shared += syncs > 0 && required - first > 2 * syncs ? 1 : 0;
                 }
             }
             assertTrue(shared > 0, "entries shared syncs in at least one round");
-            assertTrue(torn > 0, "the start cut a torn entry in at least one round");
+            System.out.println("M1-51 " + filesystem + ": " + tornByPowerLoss + " tails torn by a power loss");
         }
     }
 
@@ -193,6 +197,16 @@ class RaftLogMarkDiskFaultIT {
             Files.delete(mount.resolve("filler"));
             append(raft, 60, 61);
             assertEquals(61, RaftLogTruncationTest.start(raft).logEnd().index());
+        }
+    }
+
+    /** The last entry of a log that nothing damaged, or -1. */
+    private static long lastIntact(Path raft) {
+        try {
+            var last = LogMarks.lastEntry(raft);
+            return last == null ? -1 : last.getIndex();
+        } catch (IOException | RuntimeException damaged) {
+            return -1;
         }
     }
 
