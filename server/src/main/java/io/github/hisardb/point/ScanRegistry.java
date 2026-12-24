@@ -232,7 +232,7 @@ final class ScanRegistry implements AutoCloseable {
             throw new RatisPointNode.ScanRestartRequired("This attempt of the round is over");
         }
         requireRoom();
-        if (views.size() >= MAX_VIEWS) {
+        if (unfinished() >= MAX_VIEWS) {
             throw new CapacityExhausted();
         }
         if (views.containsKey(attempt)) {
@@ -244,7 +244,7 @@ final class ScanRegistry implements AutoCloseable {
     /** Whether a reservation would find room now. It takes none. */
     synchronized boolean hasRoom() {
         expireLocked();
-        return views.size() < MAX_VIEWS && (pins() < maxPins || oldestFinished() != null);
+        return unfinished() < MAX_VIEWS && (pins() < maxPins || oldestFinished() != null);
     }
 
     private void requireRoom() throws IOException {
@@ -255,6 +255,11 @@ final class ScanRegistry implements AutoCloseable {
         if (pins() >= maxPins && !evictFinished()) {
             throw new CapacityExhausted();
         }
+    }
+
+    /** The views that count against {@link #MAX_VIEWS}. One whose last page was read gives way. */
+    private long unfinished() {
+        return views.values().stream().filter(view -> !view.finished).count();
     }
 
     /** Snapshots that are pinned or reserved. */
@@ -290,7 +295,13 @@ final class ScanRegistry implements AutoCloseable {
             }
         }
         var made = new ArrayList<Captured>();
-        // The view of the round leaves.
+        // The view of the round leaves, and as many of those whose last page was read as needed.
+        int tooMany = views.size() - 1 + parts.size() - MAX_VIEWS;
+        if (tooMany > 0) {
+            views.values().stream().filter(view -> view.finished)
+                    .sorted((one, other) -> Long.signum(one.deadline - other.deadline)).limit(tooMany).toList()
+                    .forEach(this::releaseLocked);
+        }
         int room = MAX_VIEWS - (views.size() - 1);
         for (var part : parts) {
             if (made.size() >= room) {
