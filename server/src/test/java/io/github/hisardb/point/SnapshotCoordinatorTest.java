@@ -238,6 +238,46 @@ class SnapshotCoordinatorTest {
         assertTrue(holds[1] <= 25, "the neighbors hold when there is room and not for each try: " + holds[1]);
     }
 
+    @Test
+    void aFailureNamesTheGroupThatIsLateAndNotOneThatWasFull() {
+        var simulation = new SnapshotSimulation(1, 2, 1);
+        simulation.groups[0].full = true;
+        simulation.scan(0, 0, simulation.range(0, 1));
+        simulation.at(6_000, () -> {
+            simulation.groups[0].full = false;
+            simulation.groups[1].frozenUntil = 60_000;
+        });
+        simulation.scan(6_000, 0, simulation.range(1, 1));
+        var both = simulation.scan(6_500, 0, simulation.range(0, 2));
+        simulation.run(80_000);
+        assertEquals(simulation.map.get(1), ((SnapshotRouter.SnapshotUnavailable) both.failure).group());
+    }
+
+    @Test
+    void groupsAreFreeAsSoonAsNoScanNeedsThem() {
+        var simulation = new SnapshotSimulation(1, 2, 1);
+        simulation.groups[1].commit = 100;
+        simulation.jitter = 0;
+        var scan = new SnapshotCoordinator.Scan[1];
+        simulation.at(0, () -> scan[0] = simulation.nodes[0].coordinator.arrives(simulation.range(0, 2), 0, "",
+                SnapshotRouter.LONGEST, false, answer -> {}));
+        simulation.run(40);
+        assertTrue(!simulation.groups[0].free(), "the first group waits for the other");
+        simulation.nodes[0].coordinator.cancel(scan[0]);
+        simulation.run(41);
+        assertTrue(simulation.groups[0].free());
+    }
+
+    @Test
+    void twoLateGroupsCostOneWait() {
+        var simulation = new SnapshotSimulation(2, 2, 1);
+        // The first coordinator reaches neither group, so nobody answers its cancellations. The second one takes over.
+        simulation.cutGroups.addAll(List.of(List.of(0, 0), List.of(0, 1)));
+        var scan = simulation.scan(0, 1, simulation.range(0, 2));
+        simulation.run(8_000);
+        assertTrue(scan.taken >= 0 && scan.took() <= 480, "took " + scan.took());
+    }
+
     /** What a fault of another node sends must not stop the scans after it. */
     @Test
     void aNumberWithoutASuccessorIsNotFollowed() {

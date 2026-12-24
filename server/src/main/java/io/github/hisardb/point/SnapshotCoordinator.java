@@ -297,8 +297,12 @@ final class SnapshotCoordinator {
     /** The group that keeps a scan waiting, or null. A scan that got into no round waits for one that is out of them. */
     private UUID failedLast(Scan scan) {
         return scan.failedLast != null ? scan.failedLast
-                : scan.groups.stream().filter(group -> health.get(group).slow || health.get(group).full).findFirst()
-                        .orElse(null);
+                : scan.groups.stream().filter(group -> health.get(group).slow || hasNoRoom(health.get(group)))
+                        .findFirst().orElse(null);
+    }
+
+    private boolean hasNoRoom(Health state) {
+        return state.full && state.fullUntil - loop.nanoTime() > 0;
     }
 
     private void giveUp(Scan scan) {
@@ -378,7 +382,7 @@ final class SnapshotCoordinator {
                         .newBuilder().setGroupId(HostRpcService.bytes(group))));
                 return false;
             }
-            well &= !state.full || state.fullUntil - loop.nanoTime() <= 0;
+            well &= !hasNoRoom(state);
             if (state.slow) {
                 well = false;
                 if (state.probe == 0) {

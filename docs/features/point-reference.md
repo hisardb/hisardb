@@ -780,7 +780,7 @@ M2-02b takes the holds of several groups together into one snapshot ([ADR 0013](
 
 The result names one view for each group and the node that holds it. **Scans of one round share these views.** They end by their lease until M2-02c gives each scan its own end.
 
-**Tests.** `SnapshotCoordinatorTest` runs the real router, coordinator, sessions and holds in virtual time. Its simulation checks each snapshot for a moment, after the start of the scan, at which all of its groups held, and for the proof of each part. The times of commits and messages in it are assumptions, so its latencies are no performance results. Nineteen deliberate breakages of the coordinator and the router each failed it.
+**Tests.** `SnapshotCoordinatorTest` runs the real router, coordinator, sessions and holds in virtual time. Its simulation checks each snapshot for a moment, after the start of the scan, at which all of its groups held, and for the proof of each part. The times of commits and messages in it are assumptions, so its latencies are no performance results. Twenty-two deliberate breakages of the coordinator and the router each failed it.
 
 An independent review found no way to a wrong snapshot. It found that a leader which vanished during a probe kept its group out for good, that a full group made the others hold for nothing, and that a number without a successor stopped a coordinator. The simulation could show none of them and now has a case for each.
 

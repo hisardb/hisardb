@@ -7,7 +7,8 @@ import io.github.hisardb.v1.SnapshotRoundOrder;
 final class RoundMessages {
     /**
      * No number of a round comes near this. A larger one is a fault of the node that sent it, and would leave no higher
-     * number for the scans after it.
+     * number for the scans after it. A node that sends just this number on purpose can still do that: the nodes of a
+     * cluster trust each other here.
      */
     static final long LARGEST_NUMBER = 1L << 62;
 
