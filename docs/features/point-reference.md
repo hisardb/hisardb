@@ -744,7 +744,7 @@ One compaction step, one image fetch for an install, one for a rebuild at the st
 
 ## Holding the answers of a group
 
-A snapshot over several groups needs one moment at which all of them are pinned ([ADR 0013](../adr/0013-cross-group-snapshot.md)). Until then, no pinned group may let a client know what it applied after its pin. M2-02a builds this for one group. **Nothing calls it yet:** the coordinator is M2-02b, the client call M2-02c, and a scan over several groups is still refused.
+A snapshot over several groups needs one moment at which all of them are pinned ([ADR 0013](../adr/0013-cross-group-snapshot.md)). Until then, no pinned group may let a client know what it applied after its pin. M2-02a builds this for one group. The [coordinator](#one-coordinator-for-snapshots-over-several-groups) calls it. The client call is M2-02c, and until then a scan over several groups is still refused.
 
 - **A round** calls `RatisPointNode.pinRound` with an ID for the attempt and its place in the order of all rounds (`RoundOrder`). The leader reserves a pin in the `ScanRegistry` and commits a `ScanMarker`. The apply step of the marker pins the snapshot and begins the hold (`AnswerHold`).
 - **What waits.** Every answer that the state machine decides leaves through `RatisPointNode.propose`: Put, Delete, Get, the result of a repeated mutation, a rejection and the start of a scan. The answer to an entry with a higher index than the marker waits while the hold runs. Pages of views that were handed out before, the markers of rounds and errors that say at most that the outcome is unknown do not wait.
@@ -766,7 +766,27 @@ Six deliberate breakages each failed `PointAnswerHoldIT`: pages that wait, a sta
 
 An independent review found no way to a wrong snapshot. It found that a cancellation which overtakes its request still led to a hold, that the byte limit did not count held Puts, and that the model test left out two cases with two rounds. Its second pass found that a repeated release could take the view of a round that had succeeded. All are corrected.
 
-**Not covered:** rounds over several real groups, histories of clients under faults (M2-02d) and what a hold costs the writers (M2-02e).
+**Not covered:** histories of clients under faults (M2-02d) and what a hold costs the writers (M2-02e).
+
+## One coordinator for snapshots over several groups
+
+M2-02b takes the holds of several groups together into one snapshot ([ADR 0013](../adr/0013-cross-group-snapshot.md) decisions 3 to 5). **It is off:** `hisardb.point.snapshots.enabled` is `false` by default, and only then do the peer endpoints offer the two new methods. `RatisPointHost.startSnapshots` starts a node's part, and no client can reach it yet (M2-02c).
+
+- **The search** (`SnapshotRouter`). The node at which a scan starts hands it to the node that leads the first group of the map (`SnapshotRounds/Acquire`). It asks the leader of the next group if there is no receipt within 200 ms or no sign of life for 300 ms, or if the coordinator says that it cannot reach a group. A coordinator that was silent is asked last for 5 s. After 5 s the scan fails with `SnapshotUnavailable`, which names the group that failed last.
+- **The coordinator** (`SnapshotCoordinator`) is a state machine on one thread. It takes waiting scans that need common groups in one round, and a group is in one round at a time. A group is released once every scan that reads it has all its pins or can no longer get them. A scan that failed keeps its number, and its next round asks the groups first, without a hold.
+- **The leader's side** (`RoundSession`). Coordinator and leader have one ordered stream for each group (`SnapshotRounds/Rounds`). When it ends, the leader cancels what the coordinator began there and gives its places back. The stream passes the gate of the group's voter like every other peer call, and a node that does not lead the group ends it and names the leader it knows.
+- **A group that is late** for a pin (150 ms) or a confirmation (250 ms) takes part again after three probes in a row that committed within 120 ms. Its scans wait, scans of other groups go on. A question that has no answer within 150 ms means that the group cannot be reached.
+
+The result names one view for each group and the node that holds it. **Scans of one round share these views.** They end by their lease until M2-02c gives each scan its own end.
+
+**Tests.** `SnapshotCoordinatorTest` runs the real router, coordinator, sessions and holds in virtual time. Its simulation checks each snapshot for a moment, after the start of the scan, at which all of its groups held, and for the proof of each part. The times of commits and messages in it are assumptions, so its latencies are no performance results.
+
+| Case | Test |
+| --- | --- |
+| Scans at one and at three nodes; two and three coordinators that do not know of each other; two of them in 2,000 orders of their steps, also with a slow group; the same scan at two coordinators | `SnapshotCoordinatorTest` |
+| A coordinator that dies, starts again or cannot reach one group; a node that does not reach the coordinator; a group that stands still; leaders that change; messages that come after the end of a hold | `SnapshotCoordinatorTest` |
+| A stream that ends before the pin, after it, during the release and after it | `RoundSessionTest` |
+| Six groups on three nodes under a chain of writes: scans from every node, a node that stops, a connection that hangs, leaders that change, a group without a majority | `SnapshotRoundsIT` |
 
 ## Purge profile with install
 
