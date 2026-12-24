@@ -35,6 +35,8 @@ import org.apache.ratis.util.TimeDuration;
  * client endpoint. It takes commands on its standard input, one line each, and answers each with a line on its output.
  */
 final class PlacementNodeProcess implements AutoCloseable {
+    /** An option for the JVM of a node: it takes part in snapshots over several groups. */
+    static final String SNAPSHOTS = "hisardb.test.snapshots";
     private static final String ANSWER = "@@";
 
     private final Process process;
@@ -44,10 +46,12 @@ final class PlacementNodeProcess implements AutoCloseable {
     private volatile ManagedChannel channel;
 
     PlacementNodeProcess(Path root, Path mapFile, KeyspaceMap map, List<RaftPeer> peers, int node, Path console,
-            int seconds) throws Exception {
+            int seconds, String... options) throws Exception {
         this.console = console;
         var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "--enable-native-access=ALL-UNNAMED", "-Xmx512m",
+                "--enable-native-access=ALL-UNNAMED", "-Xmx512m"));
+        command.addAll(List.of(options));
+        command.addAll(List.of(
                 "-D" + io.github.hisardb.testlog.ChildLogProvider.LEVEL_PROPERTY + "=INFO", "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                 Child.class.getName(), root.toString(), mapFile.toString(),
@@ -113,6 +117,23 @@ final class PlacementNodeProcess implements AutoCloseable {
         return PointServiceGrpc.newBlockingStub(channel);
     }
 
+    /** As a virtual machine that stands still: no thread runs, and the connections stay open. */
+    void pause(long millis) throws Exception {
+        signal("STOP");
+        try {
+            TimeUnit.MILLISECONDS.sleep(millis);
+        } finally {
+            signal("CONT");
+        }
+    }
+
+    private void signal(String name) throws Exception {
+        int exit = new ProcessBuilder("kill", "-" + name, Long.toString(process.pid())).inheritIO().start().waitFor();
+        if (exit != 0) {
+            throw new IOException("kill -" + name + " ended with " + exit);
+        }
+    }
+
     boolean isAlive() {
         return process.isAlive();
     }
@@ -171,12 +192,22 @@ final class PlacementNodeProcess implements AutoCloseable {
                     properties -> {
                         HostCluster.installing(properties);
                         properties.setLong(RatisPointNode.PREFERRED_LEADER_AFTER_KEY, 3_000);
+                        if (Boolean.getBoolean(SNAPSHOTS)) {
+                            properties.setBoolean(RatisPointHost.SNAPSHOTS_KEY, true);
+                            properties.setLong(RatisPointNode.SCAN_LEASE_KEY, 5_000);
+                        }
+                        // For runs by hand, for example on a small volume.
+                        System.getProperties().stringPropertyNames().stream().filter(name ->
+                                name.startsWith("hisardb.point.")).forEach(name ->
+                                        properties.set(name, System.getProperty(name)));
                         // A vote is synced before it is sent. On macOS, where a full sync is slow, a group finds no leader
                         // with 150 to 300 ms while the other groups keep the disk busy. On Linux it does (M1-28).
                         RaftServerConfigKeys.Rpc.setTimeoutMin(properties, TimeDuration.valueOf(1, TimeUnit.SECONDS));
                         RaftServerConfigKeys.Rpc.setTimeoutMax(properties, TimeDuration.valueOf(2, TimeUnit.SECONDS));
                     }, null);
             Map<UUID, Set<String>> cut = new ConcurrentHashMap<>();
+            // Two nodes that do not hear each other, in every group.
+            Set<String> parted = ConcurrentHashMap.newKeySet();
             var starting = new ArrayList<java.util.concurrent.FutureTask<RatisPointNode>>();
             for (var range : map.ranges()) {
                 var group = RaftGroup.valueOf(RaftGroupId.valueOf(range.groupId()), range.voters().stream()
@@ -185,7 +216,9 @@ final class PlacementNodeProcess implements AutoCloseable {
                 var voter = new RatisPointHost.Voter(root.resolve(range.groupId().toString()), group, map.incarnation(),
                         Ownership.of(map, range.groupId()), index -> {}, (term, index, command) -> {},
                         (sender, receiver) -> !cut.get(range.groupId()).contains(sender.toString())
-                                && !cut.get(range.groupId()).contains(receiver.toString()));
+                                && !cut.get(range.groupId()).contains(receiver.toString())
+                                && !(parted.contains(sender.toString()) && parted.contains(receiver.toString())
+                                        && !sender.equals(receiver)));
                 // All at the same time, so that a node with many voters is not away for the sum of their starts.
                 var start = new java.util.concurrent.FutureTask<>(() ->
                         Files.exists(voter.directory().resolve(VoterGenesis.MANIFEST))
@@ -195,6 +228,9 @@ final class PlacementNodeProcess implements AutoCloseable {
             }
             for (var start : starting) {
                 start.get();
+            }
+            if (Boolean.getBoolean(SNAPSHOTS)) {
+                host.startSnapshots(addresses);
             }
             var server = host.serveLoopback(Clock.systemUTC());
             System.out.println(ANSWER + server.getPort());
@@ -207,6 +243,12 @@ final class PlacementNodeProcess implements AutoCloseable {
                         cut.put(UUID.fromString(words[1]), Set.of(java.util.Arrays.copyOfRange(words, 2, words.length)));
                         System.out.println(ANSWER + "ok");
                     }
+                    case "part" -> {
+                        parted.clear();
+                        parted.addAll(List.of(words).subList(1, words.length));
+                        System.out.println(ANSWER + "ok");
+                    }
+                    case "snapshots" -> System.out.println(ANSWER + snapshots(host, map));
                     case "bootstrap" -> {
                         String result = "ok";
                         try {
@@ -240,6 +282,16 @@ final class PlacementNodeProcess implements AutoCloseable {
             }
             // The test is gone.
             Runtime.getRuntime().halt(5);
+        }
+
+        /** Whether nothing of a snapshot is left here, and how many scans over several groups this node coordinated. */
+        private static String snapshots(RatisPointHost host, KeyspaceMap map) throws Exception {
+            boolean idle = host.snapshots().ask(SnapshotCoordinator::idle);
+            for (var range : map.ranges()) {
+                var node = host.node(range.groupId()).orElse(null);
+                idle &= node != null && !node.scans().hold().holds() && node.liveSnapshots() == 0;
+            }
+            return (idle ? 1 : 0) + " " + host.snapshots().ask(SnapshotCoordinator::counters).taken();
         }
 
         /** For each group in key order: leader or not, term, flushed, applied, reloads of an installed base. */

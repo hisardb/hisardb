@@ -1,0 +1,529 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.google.protobuf.ByteString;
+import io.github.hisardb.point.SnapshotHistory.Read;
+import io.github.hisardb.point.SnapshotHistory.Write;
+import io.github.hisardb.v1.CloseScanRequest;
+import io.github.hisardb.v1.GetRequest;
+import io.github.hisardb.v1.OpenScanRequest;
+import io.github.hisardb.v1.PutRequest;
+import io.github.hisardb.v1.ScanPart;
+import io.github.hisardb.v1.ScanRequest;
+import io.github.hisardb.v1.ScanResponse;
+import io.github.hisardb.v1.ScanStart;
+import io.grpc.StatusRuntimeException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+
+/**
+ * M2-02d: histories of snapshots over several groups under faults (ADR 0013, "How we check it"). Writers send chains of
+ * writes over the groups, each write after the answer to the one before. Clients of every node read one or several
+ * groups with OpenScan, one group with Scan and single keys with Get, while processes die or stand still and the network
+ * is cut. {@link SnapshotHistory} decides whether one order explains everything that the clients saw. In the end no
+ * node holds, pins or coordinates anything.
+ *
+ * <p>The seed fixes the schedule, not the timing. {@code -Dhisardb.histories.seeds} and
+ * {@code -Dhisardb.histories.seconds} work as for {@link PointHistoryStormIT}.
+ */
+class SnapshotHistoryStormIT {
+    private static final int SECONDS = Integer.getInteger("hisardb.histories.seconds", 60);
+    private static final int WRITERS = 6;
+    /** For each node: these start their scans there. */
+    private static final int SCANNERS = 2;
+
+    enum Fault {
+        /** The node that leads the first group and so coordinates the scans of all nodes. */
+        COORDINATOR_KILLED,
+        OTHER_NODE_KILLED,
+        /** For less than a hold, or for longer. Its clock goes on, so the holds of the others end meanwhile. */
+        COORDINATOR_STANDS_STILL,
+        OTHER_NODE_STANDS_STILL,
+        NODE_CUT_OFF,
+        GROUP_LEADER_CUT_OFF,
+        /** The coordinator and another node do not hear each other. The third one reaches both. */
+        COORDINATOR_PARTED_FROM_A_LEADER,
+        GROUP_WITHOUT_QUORUM
+    }
+
+    @TempDir
+    Path directory;
+
+    static LongStream seeds() {
+        String given = System.getProperty("hisardb.histories.seeds");
+        return given != null && !given.isBlank()
+                ? Arrays.stream(given.split(",")).mapToLong(seed -> Long.parseLong(seed.strip()))
+                : new Random().longs(1, 0, 1_000_000_000L);
+    }
+
+    @ParameterizedTest(name = "seed {0}")
+    @MethodSource("seeds")
+    @Timeout(value = 4, unit = TimeUnit.HOURS)
+    void everySnapshotIsOfOneMoment(long seed) throws Exception {
+        System.out.println("SNAPSHOTS seed=" + seed + " seconds=" + SECONDS);
+        try (var run = new Run(directory, seed)) {
+            try {
+                run.go();
+            } catch (Exception | AssertionError failure) {
+                throw new AssertionError("Seed " + seed + " failed; kept in " + run.keep() + ": " + failure.getMessage(),
+                        failure);
+            }
+        }
+    }
+
+    /** What a scan of the groups {@code from} to {@code to} returned. A key that is not there had no value. */
+    private record Scanned(String client, long start, long end, int from, int to, Map<String, Integer> versions) {}
+
+    private static final class Run extends PlacementProcesses {
+        private final long seed;
+        private final Random random;
+        private final ConcurrentLinkedQueue<Write> writes = new ConcurrentLinkedQueue<>();
+        private final ConcurrentLinkedQueue<Scanned> scans = new ConcurrentLinkedQueue<>();
+        private final ConcurrentLinkedQueue<Read> gets = new ConcurrentLinkedQueue<>();
+        private final AtomicReferenceArray<String> lastWritten = new AtomicReferenceArray<>(WRITERS);
+        private final AtomicInteger mutations = new AtomicInteger();
+        private final LongAdder noSnapshot = new LongAdder();
+        private final LongAdder lostParts = new LongAdder();
+        private final long[] coordinated = new long[NODES];
+        private final Map<Fault, Integer> met = new EnumMap<>(Fault.class);
+        private volatile boolean ended;
+
+        Run(Path directory, long seed) throws Exception {
+            super(directory, SECONDS + 1_200, "-D" + PlacementNodeProcess.SNAPSHOTS + "=true");
+            this.seed = seed;
+            random = new Random(seed);
+        }
+
+        private interface Work {
+            void run(Random random) throws Exception;
+        }
+
+        private void start(List<Thread> threads, String name, Work work) {
+            var own = new Random(random.nextLong());
+            threads.add(Thread.ofPlatform().daemon().name("snapshot-" + name).start(() -> {
+                try {
+                    while (!ended) {
+                        work.run(own);
+                    }
+                } catch (Throwable failed) {
+                    failure.compareAndSet(null, failed);
+                }
+            }));
+        }
+
+        void go() throws Exception {
+            startAll();
+            bootstrap();
+            var threads = new ArrayList<Thread>();
+            for (int i = 0; i < WRITERS; i++) {
+                start(threads, "writer-" + i, new Writer(i));
+            }
+            for (int i = 0; i < NODES * SCANNERS; i++) {
+                int node = i % NODES;
+                String name = "s" + i;
+                start(threads, "scanner-" + i, own -> scan(name, node, own));
+            }
+            for (int i = 0; i < NODES; i++) {
+                int node = i;
+                start(threads, "single-" + i, own -> scanOneGroup("o" + node, own));
+                start(threads, "reader-" + i, own -> get("g" + node, node, own));
+            }
+            try {
+                faults();
+            } finally {
+                ended = true;
+                for (var thread : threads) {
+                    thread.join();
+                }
+            }
+            throwFailure();
+            check();
+        }
+
+        private void check() throws Exception {
+            for (int node = 0; node < NODES; node++) {
+                int asked = node;
+                until(() -> scan("last", asked, 0, LETTERS.length(), new Random(seed)), "node " + node + " opens a scan");
+            }
+            for (int node = 0; node < NODES; node++) {
+                count(node, true);
+                int asked = node;
+                until(() -> nodes.get(asked).ask("snapshots").startsWith("1 "), "nothing of a snapshot is left on node "
+                        + node);
+            }
+            var reads = reads();
+            long started = System.nanoTime();
+            var violation = SnapshotHistory.check(writes, reads);
+            long wide = scans.stream().filter(scan -> scan.to() - scan.from() > 1).count();
+            System.out.println("SNAPSHOTS seed=" + seed + " writes=" + writes.size() + " unknown outcomes="
+                    + writes.stream().filter(write -> write.end() == SnapshotHistory.UNKNOWN).count() + " scans="
+                    + scans.size() + " of several groups=" + wide + " gets=" + gets.size() + " no snapshot=" + noSnapshot
+                    + " lost parts=" + lostParts + " coordinated=" + Arrays.toString(coordinated) + " refused=" + refused
+                    + " faults=" + met + " longest time without a snapshot=" + pause() + "ms checked in "
+                    + millis(System.nanoTime() - started) + "ms");
+            assertTrue(violation.isEmpty(), () -> violation.orElseThrow());
+            oneLeaderPerTerm();
+            assertTrue(met.keySet().containsAll(List.of(Fault.values())), "every kind of fault happened: " + met);
+            assertTrue(wide > 5L * SECONDS, "snapshots of several groups went on: " + wide);
+            assertTrue(Arrays.stream(coordinated).filter(taken -> taken > 0).count() > 1, "another node took over: "
+                    + Arrays.toString(coordinated));
+        }
+
+        /** With 0 for each key of the range that a scan did not find. Left out where the times say so already. */
+        private List<Read> reads() {
+            var firsts = writes.stream().filter(write -> write.version() == 1)
+                    .sorted(Comparator.comparingLong(Write::start)).toList();
+            var reads = new ArrayList<>(gets);
+            for (var scan : scans) {
+                var versions = new HashMap<>(scan.versions());
+                for (var write : firsts) {
+                    if (write.start() > scan.end()) {
+                        break;
+                    }
+                    int group = group(write.key());
+                    if (group >= scan.from() && group < scan.to()) {
+                        versions.putIfAbsent(write.key(), 0);
+                    }
+                }
+                reads.add(new Read(scan.client(), scan.start(), scan.end(), versions));
+            }
+            return reads;
+        }
+
+        private long pause() {
+            var ends = scans.stream().filter(scan -> scan.to() - scan.from() > 1).mapToLong(Scanned::end).sorted()
+                    .toArray();
+            return millis(IntStream.range(1, ends.length).mapToLong(i -> ends[i] - ends[i - 1]).max().orElse(-1));
+        }
+
+        /** Adds what a node coordinated since it started, before it is killed or at the end. */
+        private void count(int node, boolean required) throws Exception {
+            try {
+                coordinated[node] += Long.parseLong(nodes.get(node).ask("snapshots").split(" ")[1]);
+            } catch (Exception restarting) {
+                if (required) {
+                    throw restarting;
+                }
+            }
+        }
+
+        private void faults() throws Exception {
+            var due = new ArrayList<Fault>();
+            long until = began + TimeUnit.SECONDS.toNanos(SECONDS);
+            while (System.nanoTime() < until || !met.keySet().containsAll(List.of(Fault.values()))) {
+                assertTrue(System.nanoTime() < until + TimeUnit.SECONDS.toNanos(SECONDS + 5 * LIMIT_SECONDS),
+                        "every kind of fault happens: " + met);
+                if (due.isEmpty()) {
+                    due.addAll(List.of(Fault.values()));
+                    Collections.shuffle(due, random);
+                }
+                var fault = due.removeLast();
+                int group = random.nextInt(LETTERS.length());
+                awaitSnapshots();
+                TimeUnit.MILLISECONDS.sleep(random.nextInt(1_000));
+                throwFailure();
+                long from = now();
+                apply(fault, group, 200 + random.nextInt(1_500));
+                met.merge(fault, 1, Integer::sum);
+                System.out.println("SNAPSHOTS seed=" + seed + " " + fault + " group " + group + " from " + millis(from)
+                        + "ms to " + millis(now()) + "ms");
+            }
+            awaitSnapshots();
+        }
+
+        /** Every group takes writes and gives snapshots again. */
+        private void awaitSnapshots() throws Exception {
+            long from = now();
+            until(() -> scans.stream().anyMatch(scan -> scan.start() >= from && scan.to() - scan.from() == LETTERS.length()),
+                    "a scan of all groups is complete");
+            for (int g = 0; g < LETTERS.length(); g++) {
+                int group = g;
+                until(() -> writes.stream().anyMatch(write -> write.start() >= from && write.end() != SnapshotHistory.UNKNOWN
+                        && group(write.key()) == group), "group " + group + " acknowledges writes");
+            }
+        }
+
+        private void apply(Fault fault, int group, int pause) throws Exception {
+            int coordinator = leaderOf(0);
+            int other = (coordinator + 1 + random.nextInt(NODES - 1)) % NODES;
+            switch (fault) {
+                case COORDINATOR_KILLED -> {
+                    count(coordinator, false);
+                    restart(pause, coordinator);
+                }
+                case OTHER_NODE_KILLED -> {
+                    count(other, false);
+                    restart(pause, other);
+                }
+                case COORDINATOR_STANDS_STILL -> standStill(coordinator);
+                case OTHER_NODE_STANDS_STILL -> standStill(other);
+                case NODE_CUT_OFF -> {
+                    int node = random.nextInt(NODES);
+                    for (int g = 0; g < LETTERS.length(); g++) {
+                        cut(g, node);
+                    }
+                    TimeUnit.MILLISECONDS.sleep(1_500 + pause);
+                    for (int g = 0; g < LETTERS.length(); g++) {
+                        cut(g);
+                    }
+                }
+                case GROUP_LEADER_CUT_OFF -> {
+                    cut(group, leaderOf(group));
+                    TimeUnit.MILLISECONDS.sleep(1_500 + pause);
+                    cut(group);
+                }
+                case COORDINATOR_PARTED_FROM_A_LEADER -> {
+                    part(coordinator, other);
+                    TimeUnit.MILLISECONDS.sleep(2_000 + pause);
+                    part();
+                }
+                case GROUP_WITHOUT_QUORUM -> {
+                    int leader = leaderOf(group);
+                    cut(group, leader, (leader + 1) % NODES);
+                    TimeUnit.MILLISECONDS.sleep(1_500 + pause);
+                    cut(group);
+                }
+            }
+        }
+
+        /** Several times, because only some of the pauses fall into a round. The shortest election takes a second. */
+        private void standStill(int node) throws Exception {
+            for (int i = 0; i < 12; i++) {
+                nodes.get(node).pause(40 + random.nextInt(500));
+                TimeUnit.MILLISECONDS.sleep(50 + random.nextInt(200));
+            }
+        }
+
+        private void part(int... pair) throws Exception {
+            var command = new StringBuilder("part");
+            for (int node : pair) {
+                command.append(' ').append(peers.get(node).getId());
+            }
+            for (int node = 0; node < NODES; node++) {
+                assertEquals("ok", nodes.get(node).ask(command.toString()));
+            }
+        }
+
+        // Clients
+
+        private void scan(String client, int node, Random random) throws Exception {
+            int from = random.nextInt(LETTERS.length());
+            boolean all = random.nextInt(3) == 0;
+            scan(client, random.nextInt(10) == 0 ? random.nextInt(NODES) : node, all ? 0 : from,
+                    all ? LETTERS.length() : from + 1 + random.nextInt(LETTERS.length() - from), random);
+            TimeUnit.MILLISECONDS.sleep(random.nextInt(30));
+        }
+
+        /** The moment of a snapshot lies between the request and its answer, however late the rows are read. */
+        private boolean scan(String client, int node, int from, int to, Random random) throws Exception {
+            var process = nodes.get(node);
+            long start = now();
+            List<ScanPart> parts;
+            try {
+                parts = process.stub().withDeadlineAfter(7, TimeUnit.SECONDS).openScan(OpenScanRequest.newBuilder()
+                        .setStart(interval(from, to, 1 + random.nextInt(60))).build()).getPartsList();
+            } catch (StatusRuntimeException refused) {
+                requireUsual(process, refused, 0);
+                noSnapshot.increment();
+                TimeUnit.MILLISECONDS.sleep(20);
+                return false;
+            }
+            long end = now();
+            assertEquals(map.ranges().subList(from, to).stream().map(range -> HostRpcService.bytes(range.groupId()))
+                    .toList(), parts.stream().map(ScanPart::getGroupId).toList(), "a part for each group");
+            var versions = new HashMap<String, Integer>();
+            var left = new ArrayList<>(parts);
+            Collections.shuffle(left, random);
+            while (!left.isEmpty()) {
+                if (random.nextInt(4) == 0) {
+                    TimeUnit.MILLISECONDS.sleep(random.nextInt(150));
+                }
+                var part = left.getLast();
+                var holder = nodes.get(IntStream.range(0, NODES).filter(i -> peers.get(i).getId().toString()
+                        .equals(part.getNode())).findFirst().orElseThrow());
+                try {
+                    rows(holder, part.getToken(), versions);
+                    left.removeLast();
+                } catch (StatusRuntimeException lost) {
+                    requireRestart(holder, lost);
+                    lostParts.increment();
+                    left.forEach(this::close);
+                    return false;
+                }
+            }
+            scans.add(new Scanned(client, start, end, from, to, versions));
+            return true;
+        }
+
+        private void rows(PlacementNodeProcess holder, ByteString token, Map<String, Integer> into) {
+            while (token != null) {
+                var page = holder.stub().withDeadlineAfter(4, TimeUnit.SECONDS).scan(ScanRequest.newBuilder()
+                        .setContinuation(token).build());
+                add(page, into);
+                token = page.hasContinuation() ? page.getContinuation() : null;
+            }
+        }
+
+        private static void add(ScanResponse page, Map<String, Integer> into) {
+            page.getRowsList().forEach(row -> assertEquals(null, into.put(row.getKey().toStringUtf8(),
+                    version(row.getValue())), "a scan gives each key once"));
+        }
+
+        /** What this does not reach ends with its lease. */
+        private void close(ScanPart part) {
+            for (int i = 0; i < NODES; i++) {
+                if (peers.get(i).getId().toString().equals(part.getNode())) {
+                    try {
+                        nodes.get(i).stub().withDeadlineAfter(1, TimeUnit.SECONDS).closeScan(CloseScanRequest.newBuilder()
+                                .setContinuation(part.getToken()).build());
+                    } catch (StatusRuntimeException gone) {
+                        // The node is the reason why the scan ended.
+                    }
+                }
+            }
+        }
+
+        private void scanOneGroup(String client, Random random) throws Exception {
+            TimeUnit.MILLISECONDS.sleep(20 + random.nextInt(60));
+            int group = random.nextInt(LETTERS.length());
+            var process = nodes.get(leaderOf(group));
+            var versions = new HashMap<String, Integer>();
+            long start = now();
+            try {
+                var page = process.stub().withDeadlineAfter(3, TimeUnit.SECONDS).scan(ScanRequest.newBuilder()
+                        .setStart(interval(group, group + 1, 1 + random.nextInt(60))).build());
+                long end = now();
+                add(page, versions);
+                if (page.hasContinuation()) {
+                    rows(process, page.getContinuation(), versions);
+                }
+                scans.add(new Scanned(client, start, end, group, group + 1, versions));
+            } catch (StatusRuntimeException lost) {
+                requireRestart(process, lost);
+            }
+        }
+
+        /** A key that was just written. Its answer must not leave while the group holds. */
+        private void get(String client, int node, Random random) throws Exception {
+            TimeUnit.MILLISECONDS.sleep(random.nextInt(20));
+            String key = lastWritten.get(random.nextInt(WRITERS));
+            if (key == null) {
+                return;
+            }
+            int leader = random.nextInt(5) == 0 ? node : leading(group(key));
+            var process = nodes.get(leader);
+            long start = now();
+            try {
+                var answer = process.stub().withDeadlineAfter(2, TimeUnit.SECONDS).get(GetRequest.newBuilder()
+                        .setKey(bytes(key)).build());
+                gets.add(new Read(client, start, now(), Map.of(key, answer.hasValue() ? version(answer.getValue()) : 0)));
+            } catch (StatusRuntimeException unanswered) {
+                requireUsual(process, unanswered, 0);
+            }
+        }
+
+        /** The node that acknowledged the last write of a group, so that most requests need no search. */
+        private final AtomicInteger[] leading = IntStream.range(0, LETTERS.length()).mapToObj(g -> new AtomicInteger(g % NODES))
+                .toArray(AtomicInteger[]::new);
+
+        private int leading(int group) {
+            return leading[group].get();
+        }
+
+        /** One chain of writes over the groups. It has a key of its own in each of them. */
+        private final class Writer implements Work {
+            private final int name;
+            private final int[] versions = new int[LETTERS.length()];
+            private final int[] keys = new int[LETTERS.length()];
+
+            Writer(int name) {
+                this.name = name;
+            }
+
+            @Override
+            public void run(Random random) throws Exception {
+                int group = random.nextInt(LETTERS.length());
+                String key = LETTERS.charAt(group) + "-" + name + "-" + keys[group];
+                int version = ++versions[group];
+                long start = now();
+                var request = PutRequest.newBuilder().setKey(bytes(key)).setClusterIncarnation(map.incarnation())
+                        .setMutationId(PointFaultCluster.uuidV7(System.currentTimeMillis(), mutations.incrementAndGet()))
+                        .setValue(bytes(version + "-" + "v".repeat(random.nextInt(300)))).build();
+                // Some give up soon. Nobody knows then how the write ended, so its key has no later one.
+                long patience = TimeUnit.MILLISECONDS.toNanos(random.nextInt(4) == 0 ? 300 : 20_000);
+                int node = leading(group);
+                while (now() - start < patience && !ended) {
+                    var process = nodes.get(node);
+                    try {
+                        process.stub().withDeadlineAfter(2, TimeUnit.SECONDS).put(request);
+                        writes.add(new Write(key, version, start, now()));
+                        leading[group].set(node);
+                        lastWritten.set(name, key);
+                        return;
+                    } catch (StatusRuntimeException unanswered) {
+                        int hint = requireUsual(process, unanswered, millis(now() - start));
+                        node = hint >= 0 ? hint : random.nextInt(NODES);
+                        TimeUnit.MILLISECONDS.sleep(5 + random.nextInt(20));
+                    }
+                }
+                writes.add(new Write(key, version, start, SnapshotHistory.UNKNOWN));
+                keys[group]++;
+                versions[group] = 0;
+            }
+        }
+
+        private void requireRestart(PlacementNodeProcess process, StatusRuntimeException answer) throws Exception {
+            var trailers = answer.getTrailers();
+            if (trailers == null || !PointRpcService.SCAN_RESTART_REQUIRED.equals(trailers.get(
+                    PointRpcService.REJECTION_REASON))) {
+                requireUsual(process, answer, 0);
+            }
+        }
+
+        private static ScanStart interval(int from, int to, int limit) {
+            var start = ScanStart.newBuilder().setLimit(limit);
+            if (from > 0) {
+                start.setLower(bytes(LETTERS.substring(from, from + 1)));
+            }
+            if (to < LETTERS.length()) {
+                start.setUpper(bytes(LETTERS.substring(to, to + 1)));
+            }
+            return start.build();
+        }
+
+        private static int version(ByteString value) {
+            String text = value.toStringUtf8();
+            return Integer.parseInt(text.substring(0, text.indexOf('-')));
+        }
+
+        Path keep() throws Exception {
+            var lines = new ArrayList<String>();
+            writes.forEach(write -> lines.add(write.start() + " " + write));
+            scans.forEach(scan -> lines.add(scan.start() + " " + scan));
+            gets.forEach(get -> lines.add(get.start() + " " + get));
+            lines.sort(Comparator.comparingLong(line -> Long.parseLong(line.substring(0, line.indexOf(' ')))));
+            return keep("snapshots-" + seed, lines);
+        }
+    }
+}
