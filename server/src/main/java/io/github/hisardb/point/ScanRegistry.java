@@ -258,6 +258,10 @@ final class ScanRegistry implements AutoCloseable {
             throw new RatisPointNode.UnavailableException("The point node is closing");
         }
         expireLocked();
+        if (views && !hasRoom()) {
+            // Before anything gives way.
+            throw new CapacityExhausted();
+        }
         while (full(views)) {
             if (pins() >= maxPins && evictFinished()) {
                 continue;
@@ -279,7 +283,8 @@ final class ScanRegistry implements AutoCloseable {
      * <p>This also holds for scans over several groups, although each group decides for itself. Take the time at which
      * the last pin of a scan is known. No group of the scan is released before it. So a snapshot that is older than that
      * of the scan in one of its groups belongs to a scan with an earlier such time, and the scans with the earliest times
-     * are in the older half of each of their groups.
+     * are in the older half of each of their groups. A scan of one group needs no hold. If it is captured while a round
+     * holds the group, it can be one place further back.
      *
      * @param forViews whether the views have to fit too. If they would not, whatever gives way, then nothing does
      */
