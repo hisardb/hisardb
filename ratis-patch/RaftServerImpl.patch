@@ -44,9 +44,9 @@
      this.snapshotRequestHandler = new SnapshotManagementRequestHandler(this);
      this.snapshotInstallationHandler = new SnapshotInstallationHandler(this, properties);
      this.appendLogFuture = new AtomicReference<>(CompletableFuture.completedFuture(null));
-+    // Half of the queue: a full one blocks whoever adds to it, and that is this server's monitor (M1-51).
-+    this.unsyncedAppendByteLimit = RaftServerConfigKeys.Log.queueByteLimit(properties).getSize() / 2;
-+    this.unsyncedAppendEntryLimit = RaftServerConfigKeys.Log.queueElementLimit(properties) / 2;
++    // A quarter of the queue: a full one blocks whoever adds to it, and that is this server's monitor (M1-51).
++    this.unsyncedAppendByteLimit = RaftServerConfigKeys.Log.queueByteLimit(properties).getSize() / 4;
++    this.unsyncedAppendEntryLimit = RaftServerConfigKeys.Log.queueElementLimit(properties) / 4;
  
      this.serverExecutor = ConcurrentUtils.newThreadPoolWithMax(
          RaftServerConfigKeys.ThreadPool.serverCached(properties),
@@ -158,7 +158,7 @@
 +   *
 +   * <p>HisarDB patch (M1-51): a write waits until the previous one is in the log's queue. Upstream waits for its sync, so
 +   * that the entries of two requests never share one. The returned future still completes only after the sync, also for
-+   * a request whose entries are all on their way already. If the appends that wait for a sync hold half of the log's
++   * a request whose entries are all on their way already. If the appends that wait for a sync hold a quarter of the log's
 +   * queue, the next one waits for all of them.
 +   */
 +  private CompletableFuture<Void> appendLog(CompletableFuture<Void> ready, long term, TermIndex previous,

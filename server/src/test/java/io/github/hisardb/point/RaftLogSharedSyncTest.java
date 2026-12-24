@@ -125,6 +125,57 @@ class RaftLogSharedSyncTest {
         }
     }
 
+    /** The other writes of the batch get their answer even if the report of the failure fails. */
+    @Test
+    void aFailedReportOfAFailedSyncLeavesNoWriteOpen() throws Exception {
+        try (var storage = storage(); var held = new HeldWorker(); var log = log(storage)) {
+            var writes = append(log, 0, 19, 1, 100);
+            flushes.failFrom(0);
+            flushes.reportsFail = true;
+            held.release();
+            for (var write : writes) {
+                assertThrows(ExecutionException.class, () -> write.get(10, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    /** A log that closes between two writes of a batch syncs neither, and says so. */
+    @Test
+    void aWriteThatAClosedLogDoesNotSyncFails() throws Exception {
+        try (var storage = storage()) {
+            var log = log(storage);
+            flushes.hold();
+            var first = log.appendEntry(entry(0, 1, 100));
+            assertEquals(0, flushes.next());
+            // The worker then waits for the data of entry 2 while entry 1 waits for its sync.
+            flushes.data = new CompletableFuture<>();
+            var writes = log.append(List.of(entry(1, 1, 100), withData(2), entry(3, 1, 100)));
+            flushes.release(10);
+            first.get(10, TimeUnit.SECONDS);
+            var closing = Thread.ofPlatform().start(() -> {
+                try {
+                    log.close();
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+            TimeUnit.MILLISECONDS.sleep(500);
+            flushes.data.complete(null);
+            assertTrue(closing.join(java.time.Duration.ofSeconds(20)));
+            assertThrows(ExecutionException.class, () -> writes.get(0).get(1, TimeUnit.SECONDS));
+            assertThrows(ExecutionException.class, () -> writes.get(1).get(1, TimeUnit.SECONDS));
+            assertEquals(0, marked());
+            assertEquals(0, flushes.reports, "an orderly close is no failure of the log");
+        }
+    }
+
+    private static LogEntryProto withData(long index) {
+        return LogEntryProto.newBuilder().setTerm(1).setIndex(index).setStateMachineLogEntry(
+                StateMachineLogEntryProto.newBuilder().setLogData(ByteString.copyFrom(new byte[10]))
+                        .setStateMachineEntry(org.apache.ratis.proto.RaftProtos.StateMachineEntryProto.newBuilder()
+                                .setStateMachineData(ByteString.copyFrom(new byte[10])))).build();
+    }
+
     /**
      * Whatever is queued behind whatever: when the flush index moves, both copies of the mark name an entry at or above
      * it, and an entry of the log.
@@ -266,6 +317,23 @@ class RaftLogSharedSyncTest {
         private volatile boolean held;
         private volatile long failFrom = Long.MAX_VALUE;
         private volatile CompletableFuture<Void> truncation = CompletableFuture.completedFuture(null);
+
+        private volatile boolean reportsFail;
+        private volatile int reports;
+        private volatile CompletableFuture<Void> data = CompletableFuture.completedFuture(null);
+
+        @Override
+        public CompletableFuture<?> write(LogEntryProto entry, org.apache.ratis.statemachine.TransactionContext context) {
+            return data;
+        }
+
+        @Override
+        public void notifyLogFailed(Throwable cause, LogEntryProto entry) {
+            reports++;
+            if (reportsFail) {
+                throw new IllegalStateException("Injected failure of the report");
+            }
+        }
 
         void hold() {
             held = true;

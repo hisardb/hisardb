@@ -79,6 +79,20 @@ final class RatisLogRecovery {
         }
     }
 
+    /** Entries that were synced are gone. A base that reaches {@code needed} would cover the loss (M1-51). */
+    static final class MarkNotReached extends StorageErrors.CheckFailed {
+        private final long needed;
+
+        MarkNotReached(String message, long needed) {
+            super(message);
+            this.needed = needed;
+        }
+
+        long needed() {
+            return needed;
+        }
+    }
+
     /**
      * Like the variant above. {@code installed} are the positions of an {@link InstallRecord}: a base at exactly one
      * of them may lie beyond the end of the retained log or contradict its term there, because a follower install
@@ -294,8 +308,9 @@ final class RatisLogRecovery {
         boolean cutShort = mark.truncating() && (empty || prefix.endsExactly)
                 && (prefix.nextIndex - 1 >= mark.low() || (base != null && base.index() >= mark.low()));
         if (!reached && !cutShort) {
-            throw new StorageErrors.CheckFailed("The retained Raft log ends at " + prefix.lastEntry
-                    + " and does not hold what was synced: " + mark + ", published base " + base);
+            throw new MarkNotReached("The retained Raft log ends at " + prefix.lastEntry
+                    + " and does not hold what was synced: " + mark + ", published base " + base,
+                    mark.truncating() && (empty || prefix.endsExactly) ? mark.low() : index);
         }
     }
 

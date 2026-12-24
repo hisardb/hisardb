@@ -181,7 +181,7 @@ The review drove a real follower with this prototype and found that it is **not 
 
 1. **The bound inside the log.** A truncation registers its index before the log's cache changes and removes it after `flushIndex` has fallen; a failed one never removes it. `getFlushIndex()` never reports an entry at or above a pending truncation. This replaces the bound in `RaftServerImpl` and also covers a new leader's own share, which has no bound today ([M1-53](../BACKLOG.md)).
 2. **Two chains.** The next write waits for the previous one to be queued. A repeated request, and every error, follows the sync as today.
-3. **A limit.** Followers may have at most half of the log queue's bytes and entries waiting for a sync; beyond that they wait as today. A full queue blocks the server's monitor, and heartbeats and votes with it: the review saw both wait for more than 3 s.
+3. **A limit.** Followers may have at most half of the log queue's bytes and entries waiting for a sync; beyond that they wait as today. A full queue blocks the server's monitor, and heartbeats and votes with it: the review saw both wait for more than 3 s. The implementation allows a quarter: a follower that becomes leader still has its waiting entries in the queue, next to up to 24 MB of a leader's own requests in a queue of 32 MB.
 4. **The term of a mark** is taken when its task is queued. With two truncations waiting, the cache may already hold a later term.
 
 ## What the proof rests on

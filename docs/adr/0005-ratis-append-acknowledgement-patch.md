@@ -199,7 +199,7 @@ Before this change a voter synced its log after every entry, and a follower wrot
 
 1. **Mark.** After each sync of the log, and before `flushIndex` moves, the log worker writes the index and term of the last synced entry to a file of its own, twice, and syncs it. A damaged entry behind the mark was never acknowledged: the restart cuts the log there and starts. Everything else refuses, now also a log that ends before the mark, which the check could not see before. The [research note](../research/2026-12-24-torn-log-batch.md) has the order for truncations, installs and starts, the full rule, and what the proof rests on.
 2. **Shared syncs.** Up to 128 entries or 4 MiB share a sync. The patched log worker refuses Ratis's unsafe and asynchronous flushes, and `RatisPointNode` refuses another number.
-3. **Followers share too.** The next request may enter the log queue before the previous one is synced. Its reply still waits for its own sync. At most half of the log queue may wait this way.
+3. **Followers share too.** The next request may enter the log queue before the previous one is synced. Its reply still waits for its own sync. At most a quarter of the log queue may wait this way, so that what a new leader still has in the queue and what it then accepts fit in it together.
 4. **Failures.** A failed sync fails every write it covered. No write completes before its sync. A segment closes only when all of it is synced.
 
 **What it rests on.** A disk must keep what it reported as synced, as for Raft's term and vote. If one ignores flushes, a power loss can drop an acknowledged entry together with both copies of its mark, and no record on the same disk can show it.

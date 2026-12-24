@@ -157,7 +157,18 @@ class SegmentedRaftLogWorker {
     /** HisarDB patch (M1-51): the writes of a batch whose sync failed. Upstream leaves their futures open for good. */
     synchronized void failAll(IOException e) {
       for (WriteLog waiting; (waiting = q.poll()) != null; ) {
-        waiting.failed(e);
+        try {
+          waiting.failed(e);
+        } catch (RuntimeException report) {
+          LOG.error("Failed to report the failed write {}", waiting, report);
+        }
+      }
+    }
+
+    /** HisarDB patch (M1-51): the worker has ended, so nothing syncs these writes anymore. That is no log failure. */
+    synchronized void abandonAll(IOException e) {
+      for (WriteLog waiting; (waiting = q.poll()) != null; ) {
+        waiting.abandoned(e);
       }
     }
 
@@ -442,6 +453,7 @@ class SegmentedRaftLogWorker {
       throw t;
     } finally {
       ended = true;
+      writeTasks.abandonAll(new RaftLogIOException(name + " ended before it synced this write"));
       if (running) {
         closeServerAsync();
       }
@@ -727,7 +739,14 @@ class SegmentedRaftLogWorker {
 
     @Override
     void failed(IOException e) {
-      stateMachine.event().notifyLogFailed(e, entry);
+      try {
+        stateMachine.event().notifyLogFailed(e, entry);
+      } finally {
+        super.failed(e); // HisarDB patch (M1-51): whatever the notification does
+      }
+    }
+
+    void abandoned(IOException e) {
       super.failed(e);
     }
 

@@ -31,6 +31,19 @@ final class LogMarks {
         }
     }
 
+    /** The bytes that the header and the first {@code entries} entries of an open segment take, or all of its entries. */
+    static long end(Path openSegment, int entries) throws IOException {
+        var sizes = new java.util.ArrayList<Integer>();
+        LogSegment.readSegmentFile(openSegment.toFile(), LogSegmentPath.matchLogSegment(openSegment).getStartEnd(),
+                SizeInBytes.valueOf("8MB"), CorruptionPolicy.EXCEPTION, null, entry -> sizes.add(entry.getSerializedSize()));
+        long end = org.apache.ratis.server.raftlog.segmented.SegmentedRaftLogFormat.getHeaderLength();
+        for (int size : sizes.subList(0, Math.min(entries, sizes.size()))) {
+            end += org.apache.ratis.thirdparty.com.google.protobuf.CodedOutputStream.computeUInt32SizeNoTag(size) + size
+                    + Integer.BYTES;
+        }
+        return end;
+    }
+
     static TermIndex lastEntry(Path groupDirectory) throws IOException {
         var last = new AtomicReference<TermIndex>();
         try (var files = Files.list(groupDirectory.resolve("current"))) {

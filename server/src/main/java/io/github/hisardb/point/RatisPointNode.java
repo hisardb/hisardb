@@ -64,7 +64,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      * What Ratis lets wait on a leader. Both stay below the limits of the log's queue: a request that finds the queue
      * full waits for it with its thread and Ratis's server lock, without a time limit, and with it every later request
      * of the group (M1-39). At these limits a request is refused at once instead. The difference holds the framing of
-     * the entries and Ratis's own ones. It does not cover what a new leader still has in the queue from an earlier term.
+     * the entries and Ratis's own ones. What a new leader still has in the queue from its time as a follower, at most a
+     * quarter of the queue (M1-51), can use it up.
      */
     static final SizeInBytes PENDING_BYTES = SizeInBytes.valueOf("24MB");
     static final int PENDING_ELEMENTS = 4_096;
