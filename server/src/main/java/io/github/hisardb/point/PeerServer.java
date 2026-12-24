@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
@@ -58,6 +59,8 @@ final class PeerServer implements AutoCloseable {
         private volatile boolean refused;
         /** The division of the voter, once Ratis has built it. */
         private volatile RaftServer.Division division;
+        /** The division may exist, but asking for it was interrupted: its end cannot be proven. */
+        private volatile boolean unknown;
 
         Member(RaftGroup group, RatisPointStateMachine machine, CheckpointTransferService transfer,
                 BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage, boolean open) {
@@ -173,9 +176,22 @@ final class PeerServer implements AutoCloseable {
         server = builder.build();
         try {
             for (var member : members.values()) {
-                member.division = server.getDivision(member.groupId);
+                try {
+                    member.division = server.getDivision(member.groupId);
+                } catch (InterruptedIOException interrupted) {
+                    member.unknown = true;
+                } catch (IOException notBuilt) {
+                    // The start below meets the same failure and throws it. It has to run also then, because Ratis ends
+                    // the threads of a server only if it was started.
+                    LOG.log(System.Logger.Level.DEBUG, "Group " + member.groupId + " has no division", notBuilt);
+                }
             }
             server.start();
+            for (var member : members.values()) {
+                if (member.division == null) {
+                    member.division = server.getDivision(member.groupId);
+                }
+            }
         } catch (IOException | RuntimeException | Error failure) {
             try {
                 server.close();
@@ -293,6 +309,9 @@ final class PeerServer implements AutoCloseable {
         }
         // Without a division Ratis failed to build it: its log was never opened.
         var division = member.division;
+        if (division == null && member.unknown) {
+            throw new java.util.concurrent.TimeoutException("The division of the voter is not known");
+        }
         while (division != null && division.getInfo().getLifeCycleState() != LifeCycle.State.CLOSED) {
             if (System.nanoTime() - until >= 0) {
                 throw new java.util.concurrent.TimeoutException("Ratis has not closed the division: "

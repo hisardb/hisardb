@@ -209,7 +209,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1-28, M1-47, M1-48 and M2-01 are done** and on `main`. Check the CI and disk fault runs of `main` for the commit that brought them.
 
-**Resume:** M2-02 (common snapshots over several groups) or M2B-01 (the design of the membership change). First action for M2-02: run the [acquisition experiment](specifications/routing-and-scans.md#cross-group-acquisition-candidates). Independent Ready work is M2-04, M1-49, [M1-46](BACKLOG.md) and [M1-44](BACKLOG.md).
+**M1-44 is done** (December 24, 2026): a voter with a server of its own frees its directory only once Ratis closed the division.
+
+**Resume:** M2-02 (common snapshots over several groups) or M2B-01 (the design of the membership change). First action for M2-02: run the [acquisition experiment](specifications/routing-and-scans.md#cross-group-acquisition-candidates). Independent Ready work is M2-04, M1-49, M1-50 (elections on a slow disk) and [M1-46](BACKLOG.md).
 
 **Waiting for the maintainer:** nothing.
 
