@@ -14,15 +14,18 @@ import random
 import sys
 
 WAIT, LIMIT, PLACE, DEADLINE = 150.0, 250.0, 1000.0, 5000.0
+ASK_AGAIN = 10.0    # when a group holds for another round or keeps a place for it
+BACK = 120.0        # a slow group comes back after three answers in a row within this time
 RULES = frozenset({'give back', 'owner', 'ask', 'three probes'})
 
 
 class Sim:
-    def __init__(self, coordinators, commits, rules=RULES, seed=0, jitter=0.3, one_way=None, dies=None, cut=None):
+    def __init__(self, coordinators, commits, rules=RULES, seed=0, jitter=0.3, one_way=None, dies=None, cut=None, late=0.0, back=BACK):
         self.commits, self.rules, self.jitter = commits, rules, jitter
         self.random = random.Random(seed)
         self.one_way = one_way or (lambda c, g: 5.0)
         self.dies = dies                                # (time, coordinator)
+        self.late_commits, self.back = late, back      # the share of commits that take 60 ms more
         self.cut = cut                                  # (coordinator, group): no message passes
         self.now, self.queue, self.events = 0.0, [], 0
         self.holder = {g: None for g in commits}        # the attempt that a group holds for
@@ -45,6 +48,10 @@ class Sim:
 
     def vary(self, time):
         return time * self.random.uniform(1 - self.jitter, 1 + self.jitter)
+
+    def commit(self, g):
+        late = 60.0 if self.late_commits and self.random.random() < self.late_commits else 0.0
+        return self.vary(self.commits[g]) + late
 
     def alive(self, c):
         return not (self.dies and self.dies[1] == c and self.now >= self.dies[0])
@@ -167,9 +174,9 @@ class Sim:
         if self.cut == (c, g):
             self.at(WAIT, self.unreachable, c, g)       # not even the receipt of the probe is confirmed
             return
-        time = 2 * self.vary(self.one_way(c, g)) + self.vary(self.commits[g])
+        time = 2 * self.vary(self.one_way(c, g)) + self.commit(g)
         if 'three probes' in self.rules:
-            good = good + 1 if time <= WAIT / 2 else 0
+            good = good + 1 if time <= self.back else 0
             needed = 3
         else:
             good, needed = (1 if time <= WAIT else 0), 1
@@ -251,12 +258,12 @@ class Sim:
         self.keep(g, round_['order'])
         wait = max(0.0, self.free_at[g] - self.now)
         if self.holder[g] is not None or self.place[g][0] != round_['order']:
-            wait = max(wait, 5.0)
+            wait = max(wait, ASK_AGAIN)
         self.send(round_['c'], g, self.told, round_, answers, g, wait, self.highest[g])
 
     def marker(self, attempt, g):
         self.keep(g, attempt['round']['order'])
-        self.at(self.vary(self.commits[g]), self.applied, attempt, g, self.now)
+        self.at(self.commit(g), self.applied, attempt, g, self.now)
 
     def applied(self, attempt, g, received):
         if (attempt['id'], g) in self.canceled or self.now - received > WAIT:
@@ -287,7 +294,7 @@ class Sim:
                 self.give_back(g, attempt['round']['order'])
         else:
             self.canceled.add((attempt['id'], g))
-        self.at(self.vary(self.commits[g]) if complete else 0, self.send, attempt['round']['c'], g, self.confirmed,
+        self.at(self.commit(g) if complete else 0, self.send, attempt['round']['c'], g, self.confirmed,
                 attempt, g, in_time)
 
 
@@ -318,6 +325,8 @@ CASES = [
     ('two coordinators, all 12 groups', None, load, dict(coordinators=2, rate=20, groups=12)),
     ('two coordinators, all 12 groups, one commits in 100 ms', None, load,
      dict(coordinators=2, rate=20, groups=12, slow=100.0)),
+    ('the same, and 2% of the commits take 60 ms more', None, load,
+     dict(coordinators=2, rate=20, groups=12, slow=100.0, late=0.02)),
     ('two coordinators, 4 of 12 groups', 'ask', load, dict(coordinators=2, rate=20, groups=4)),
     ('two coordinators, 4 of 12 groups, one commits in 100 ms', 'ask', load,
      dict(coordinators=2, rate=20, groups=4, slow=100.0)),
@@ -336,7 +345,7 @@ def work(job):
     case, rules, seed = job
     name, _, function, more = CASES[case]
     sim = function(seed, rules, **more)
-    slow = more.get('slow', 0) > 100
+    slow = more.get('slow', 0) > 100 and 'late' not in more
     # Scans of a group that is too slow for a round cannot complete. They must not delay the others.
     scans = [s for s in sim.scans if not (slow and 11 in s['groups'])]
     return ([s['done'] - s['start'] for s in scans if s['done'] is not None], len(scans),
