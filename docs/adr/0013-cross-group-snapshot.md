@@ -230,7 +230,7 @@ Withholding acknowledgements to get one point in time over several volumes appea
 1. **M2-02a** The hold in one group: pin, release, limit, share, places; every answer goes through it. Built: [feature document](../features/point-reference.md#holding-the-answers-of-a-group).
 2. **M2-02b** The coordinator: rounds, collecting scans, numbers, a slow group, taking over. Built: [feature document](../features/point-reference.md#one-coordinator-for-snapshots-over-several-groups).
 3. **M2-02c** `OpenScan` and `RenewScan`, tokens, shared views, the time and the limits of a view, the wait before a return to the preferred leader, examples for clients. Built: [feature document](../features/point-reference.md#scans-over-several-groups).
-4. **M2-02d** Histories with faults, and the five broken servers.
+4. **M2-02d** Histories with faults, and the five broken servers. Built: [feature document](../features/point-reference.md#histories-of-snapshots-under-faults).
 5. **M2-02e** The acceptance measurement.
 
 Until d and e have passed, `OpenScan` is switched off and a scan over several groups is refused as today.

@@ -289,13 +289,18 @@ class OpenScanIT {
                 write(cluster, 2, "2-0", "v".repeat(100_000));
             }
             boolean one = both.getParts(0).getNode().equals(both.getParts(1).getNode());
-            Thread.sleep(2_500);
+            // Goes on with its signs, or a slow machine would end the views for their silence.
+            for (int i = 0; i < 12; i++) {
+                Thread.sleep(200);
+                both.getPartsList().forEach(part -> renew(clients, part));
+            }
             if (one) {
                 assertTrue(both.getPartsList().stream().anyMatch(part ->
                         renew(clients, part).getEnded().getReason().equals("WRITTEN_BYTES")));
             }
             for (int i = 0; i < 6; i++) {
                 write(cluster, 1, "1-0", "v".repeat(100_000));
+                renew(clients, both.getParts(0));
             }
             cluster.await(() -> renew(clients, both.getParts(0)).getEnded().getReason().equals("WRITTEN_BYTES"),
                     "the group alone writes more than the limit");
