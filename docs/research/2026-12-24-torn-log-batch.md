@@ -135,7 +135,24 @@ With followers as today, the mark takes away what shared syncs gained: on the Li
 
 An earlier series without shared syncs, with the default segments, completed 8 to 9 Puts of the slow group in 40 s ([51624925669](https://github.com/hisardb/hisardb/actions/runs/51624925669)). A sync of the mark takes about as long as one of the entries: a median of 1.6 ms against 1.7 ms.
 
-So the mark costs about 4 ms for each Put at a light load, and snapshots across groups wait longer under a heavy one. Not tried: writing the mark with direct I/O and a forced write, which could save the second flush.
+So the mark costs about 4 ms for each Put at a light load, and snapshots across groups wait longer under a heavy one. ### Writing the mark past the page cache
+
+The maintainer asked how much a direct write saves before the mark is implemented. A buffered write and its sync cost the disk two writes and a flush of its whole cache. A file opened for direct and synchronous writes (`O_DIRECT` and `O_DSYNC`) lets Linux send each write as a forced one (FUA) instead, if the disk accepts that. The two copies can then go at the same time, from two threads.
+
+[MarkWriteProbe](../../scripts/research/MarkWriteProbe.java), run by [mark_write.sh](../../scripts/research/mark_write.sh), does what a log worker does: write and sync 1 KiB of a log, then write the mark. Ten rounds of 300 steps on each of five machines, all variants in each round in a random order, with one log and with twelve at once ([run 51654175148](https://github.com/hisardb/hisardb/actions/runs/51654175148)). The modeled disks take 500 µs for a request. The table has the time of the mark in µs, the median over machines, and in brackets the lowest and highest of the 50 rounds. ext4 and XFS differ by less than 3%; the table shows ext4.
+
+| Disk | Logs | Buffered | Direct, one after the other | **Direct, both at once** | Difference |
+| --- | --- | --- | --- | --- | --- |
+| Write cache, forced writes (most NVMe disks) | 1 | 1,036 [1,030–1,051] | 1,034 [1,023–1,039] | **548 [521–676]** | −47% |
+| | 12 | 1,574 [1,556–1,597] | 1,049 [1,041–1,080] | **554 [548–606]** | −65% |
+| Write cache, only flushes | 1 | 1,036 [1,030–1,050] | 2,066 [2,049–2,078] | 1,582 [1,547–1,678] | +53% |
+| | 12 | 1,573 [1,555–1,596] | 3,134 [3,113–3,198] | 1,590 [1,582–1,648] | +1% |
+| No volatile write cache (protected disks, most cloud volumes) | 1 | 520 [517–530] | 1,033 [1,023–1,038] | 550 [520–646] | +6% |
+| | 12 | 524 [519–537] | 1,037 [1,022–1,048] | 540 [528–565] | +3% |
+
+The disk's own counters confirm the reason: a step with a buffered mark costs a single log two flushes, and with a direct one on the first disk only one. The disk of the runners has no volatile write cache as they report it, and there the direct mark saved nothing either (78 against 88 µs).
+
+So a direct mark pays only where the disk accepts forced writes, and that is also where the mark costs most. Linux tells which disk it is in `/sys/dev/block/<major>:<minor>/queue/fua`. The voter would take the direct write only if that says 1, and the buffered one everywhere else, also where the file system refuses direct writes. Both leave the same bytes and are durable before anything is acknowledged, so the rule of the restart does not change.
 
 ## Followers have to share a sync too
 
