@@ -26,66 +26,92 @@ This needs a disk that loses a write it reported as synced. A power loss alone d
 
 Every acknowledgement is bounded by `flushIndex` of `SegmentedRaftLogWorker`: the leader's own share of a majority (`LeaderStateImpl`, `RaftLogBase.updateCommitIndex`) and a follower's reply (`RaftServerImpl.durableMatchIndex`). The mark is synced after the entries and before `flushIndex` moves.
 
-Three places need a change so that this holds, all found by the review of shared syncs:
+One more bound is the published base: a follower also reports entries up to its snapshot index, and an install moves `flushIndex` up to the base. The base covers those entries. An install in a running voter keeps the log's entries above the base (M1-30), and they may be acknowledged. Its mark therefore names the last entry of the log or the base, whichever is higher, and never moves down.
+
+A vote states the last entry in memory, which may not be synced. That acknowledges nothing: it only makes the voter stricter, and a leader needs its own flush before it commits.
+
+Three places need a change so that the order holds everywhere, all found by the review of shared syncs:
 
 1. After a failed sync the earlier writes of the batch get no result. All of them must fail.
-2. After a truncation, and for the first entry of a new log, a write's future completes before its sync. `flushIndex` still bounds the reply, so nothing false was found, but the order must not depend on that.
-3. Closing a segment does not check that all of it is synced.
+2. After a truncation, and for the first entry of a new log, a write's future completes before its sync. `flushIndex` still bounds the reply, so no false acknowledgement was found, but the order must not depend on that.
+3. Closing a segment raises `flushIndex` without checking that all of it is synced.
 
 ## The mark
 
-A file of its own in the group's Raft directory holds two copies, 1 MiB apart, 512 bytes each: a format version, a sequence number, the index and term of the last synced entry, an optional *low* index for a truncation, and a checksum. Both copies are written and then synced together.
+A file of its own in the group's Raft directory holds two copies, 1 MiB apart, 512 bytes each: a format version, a sequence number, the index and term of the last synced entry, an optional *low* index for a truncation, and a checksum. Both copies are written in place and then synced together.
+
+The file is created once, at the first start, and never replaced. A replacement by a rename would leave an old file with two equal, readable, old copies. If the disk then lost the write of the directory, the old file would come back.
 
 | Moment | Order |
 | --- | --- |
 | Append | write entries, sync, write mark, sync, move `flushIndex` |
-| Truncation to entry *k* | mark (last, low = *k*), sync, replace the segment by its shortened copy, mark (*k*), sync, append |
-| Log dropped for an installed base | the same, with the base as *k* |
-| First start | the mark is created before Ratis opens the log |
-| Every start | after the checks and any cut, a new mark for the last entry replaces the file, before Ratis opens the log and counts those entries as flushed |
+| Truncation to entry *k* | mark (last, low = *k*), sync, delete and shorten segments, mark (*k*), sync, append |
+| Install in a running voter | mark (the higher of last entry and base), sync, move `flushIndex` |
+| Restart that drops the log for an installed base | as a truncation, with the base as *k*; the first mark comes before `RatisLogRecovery.retire` |
+| First start | the mark is created, both blocks are written and synced, and only then `raft-meta` gets its name |
+| Every start | sync the log, cut it if the rule allows, write a mark for the last entry, then open Ratis, which counts those entries as flushed |
+
+The cut comes right after the sync of the log. A rebuild of a damaged base checks the log too, and it must not meet a torn batch first. The cut needs only two equal copies without *low* and a first damaged index above the mark. Whether the log or the base reaches the mark is checked later, once the base is known: right after an install or a purge a torn first batch leaves a log without any whole entry.
+
+Overwriting in place is safe after a failed sync as long as the blocks were written and synced before (M1-20; M1-31 concerns blocks that the failed sync allocated). A start always writes both copies, even unchanged ones, because a page whose sync failed counts as clean. This was measured on ext4 only. XFS needs the test, and copy-on-write file systems are not covered.
+
+Only one worker may write the file. A worker that outlives its division would overwrite the mark of the next one, so the existing check that the old worker has ended becomes part of the proof.
+
+A full volume must not keep a voter from starting (M1-31). The mark needs no new space. A cut writes a shortened copy; without room for it, the segment is shortened in place. A power loss can then leave damage only behind the mark, which the next start cuts again.
 
 ## What a restart concludes
 
-The entries that the published base covers count as present.
+Entries that the published base covers count as present.
 
 | Copies of the mark | Log | Result |
 | --- | --- | --- |
 | Equal | reaches the mark, nothing damaged | Start |
 | Equal, no truncation under way | reaches the mark, damaged behind it | **Cut at the first damaged entry, then start** |
-| Equal, truncation under way | whole, or a shortened file that ends exactly at *k* | Start |
-| Both readable, but different | reaches both, nothing damaged | Start: the power failed while the mark was written, so the log was already synced |
-| Anything else: a copy missing or unreadable, a log that does not reach the mark, damage at or before the mark, damage in a closed segment, a read error, a contradiction in terms or votes | | **Refuse, as today** |
+| Equal, truncation under way | nothing damaged, and either whole, or the last file (the one with the highest start index) holds the last entry, which is *k* or later, and ends exactly there | Start |
+| Both readable, but different | nothing damaged, and acceptable for each copy by the first or the third row | Start: the power failed while the mark was written, so the log was already synced |
+| Anything else: a copy missing or unreadable, a log that does not reach the mark, damage at or before the mark, damage in a closed segment, a read error, a contradiction in terms or votes | | **Refuse** |
+
+A missing mark refuses too, even when the log looks undamaged; otherwise the gap described above would stay. No version of HisarDB has been released, so no migration is planned. A directory written before this change needs a new first start.
+
+An empty last file refuses while a truncation is under way: an open segment that lost everything reads the same. The review ran the real log worker through all eight stops of `RaftLogTruncationTest`; each time the last file ended exactly at its last entry.
 
 Only a wrong length, a wrong checksum or bytes after the end count as damage that can be cut. An entry that is readable and contradicts Raft's rules never does. Intact entries behind the first damaged one go with it: they lie behind the mark too.
 
 ## Check of every crash
 
-[`torn_batch_model.py`](../../scripts/research/torn_batch_model.py) runs one log worker over six short histories, three of them with a truncation. It cuts the power after every step with every subset of the unsynced sectors on the disk, then damages up to two sectors of the log and some copies of the mark, and restarts.
+[`torn_batch_model.py`](../../scripts/research/torn_batch_model.py) runs one log worker over nine short histories, six of them with a truncation and three of those over several segments. It stops the worker after every step with every subset of the unsynced sectors on the disk, damages up to two sectors of the log and some copies of the mark, restarts, stops again at every step of an accepted restart, and restarts once more.
 
 ```bash
 python3 scripts/research/torn_batch_model.py
 ```
 
-| Rule | Damaged copies of the mark | Restarts | Refused after a power loss alone | Acknowledged entry dropped |
-| --- | --- | --- | --- | --- |
-| Today | – | 6,957 | 152 | 23 |
-| Zeros mean a torn write (etcd) | – | 6,957 | 0 | 2,163 |
-| Mark in the same sync as the entries | 0 | 29,635 | 522 | 0 |
-| One copy of the mark | 1 | 59,285 | 0 | 4,232 |
-| Mark lowered only after a truncation | 0 | 10,962 | 12 | 0 |
-| **Proposed** | 0 | 11,857 | **0** | **0** |
-| **Proposed** | 1 | 59,285 | **0** | **0** |
-| Proposed | 2 | 106,713 | 0 | 4,232 |
+| Rule | Damaged copies of the mark | Restarts | Refused without damage | Acknowledged entry dropped | Superseded entry dropped |
+| --- | --- | --- | --- | --- | --- |
+| Today | – | 9,835 | 185 | 37 | 16 |
+| Zeros mean a torn write (etcd) | – | 9,835 | 0 | 3,272 | 192 |
+| Mark in the same sync as the entries | 0 | 36,843 | 751 | 0 | 0 |
+| One copy of the mark | 1 | 91,700 | 0 | 5,296 | 552 |
+| Only the target of a truncation accepted | 0 | 18,340 | 4 | 0 | 0 |
+| Target of a truncation marked first | 1 | 90,150 | 0 | 0 | 620 |
+| **Proposed** | 0 | 18,340 | **0** | **0** | **0** |
+| **Proposed** | 1 | 91,700 | **0** | **0** | **0** |
+| Proposed | 2 | 165,060 | 0 | 5,296 | 552 |
 
-The model corrected the first version of the rule, which dropped acknowledged entries in 4 and 68 restarts. It accepted a log that reached one of two different copies, and it did not tell a shortened segment from one whose tail was lost.
+A *superseded* entry was acknowledged to an old leader, and a leader of a newer term has ordered this voter to drop it. It can never be committed.
 
-The model has one segment and no install, no roll and no purge. The implementation needs tests for those.
+Two corrections came out of this:
+
+- The model showed that the first version of the rule dropped acknowledged entries. It accepted a log that reached one of two different copies, and it did not tell a shortened segment from one whose tail was lost.
+- The independent review showed that the second version refused an undamaged voter that was killed between the deletions of two segments. The review's simplest remedy marks the target first. It can drop superseded entries on a damaged disk: the proof would then be "can never be committed" rather than "never acknowledged". The proposed rule keeps the stricter proof.
+
+Not in the model: installs, purges, a first start, and loss of a file's name. The implementation needs tests for those.
 
 ## What the proof rests on
 
 - **A sector is written completely or not at all.** The mark is one sector. If this fails, a copy is unreadable and the voter refuses.
-- **A sync that succeeded put the data on the disk.** The rule tolerates damage to the log together with damage to one copy of the mark. It is wrong only if the entry and *both* copies are lost, and both copies show the same older value.
+- **A sync that succeeded put the data on the disk.** The rule tolerates damage to the log together with damage to one copy of the mark. It is wrong only if the entry and *both* copies are lost, and both copies show the same older value. The copies share one file, so lost metadata of that file can affect both.
 - **A disk that ignores flush commands can do exactly that in one power loss.** No record on the same disk can reveal it. Raft's term and vote depend on the same promise: such a disk can also forget a vote. The deployment guide has to require a disk that keeps what it reported as synced.
+- **The volume is not rolled back.** An older volume snapshot or backup brings back an older mark, as it brings back an older vote.
 
 ## Alternatives
 
@@ -96,3 +122,15 @@ The model has one segment and no install, no roll and no purge. The implementati
 | Mark in the same sync | No extra sync, but it cannot decide about the last batch, the only one in question. |
 | Ask the other voters | It answers whether an entry was committed, not whether this voter acknowledged it, and it needs a change to elections, because a voter with a hole must not vote as if its log were shorter. It could later repair a voter that refuses. |
 | Mark of a batch together with the entries of the next one | Under load one sync per batch, still two syncs until the acknowledgement. It needs the mark inside the segment, and a power loss could then tear both. A later step if the cost of the simple form matters. |
+
+## Tests for the implementation
+
+- Every stop inside a truncation (`RaftLogTruncationTest`), a drop for an installed base, a cut, and the first start, each with a mark, and a second stop during the recovery.
+- A torn batch together with a damaged base, with a full volume, and as the first batch after an install or a purge.
+- An install below acknowledged entries, then damage to one of them: refused.
+- A truncation under way whose open segment reads as zeros: refused.
+- A log worker that outlives its division does not write the mark.
+- A failed sync of the log, and of the mark, each followed by a restart on the same kernel and then a power cut, on ext4 and XFS.
+- Power cuts during batched writes on ext4 and XFS, with one voter and with all three.
+- A log whose last acknowledged entries read as zeros is refused.
+- Every sector of a real segment damaged in turn, at and behind the mark.
