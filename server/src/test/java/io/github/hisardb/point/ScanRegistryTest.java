@@ -532,9 +532,21 @@ class ScanRegistryTest {
             assertThrows(ScanRegistry.CapacityExhausted.class,
                     () -> registry.reserveRound(id(6), ROUND, TERM, store.generation()));
             assertEquals(2, store.liveSnapshots());
-            registry.release(id(3));
-            assertEquals(1, store.liveSnapshots());
+            // Views whose last page was read give way, the one that ends first before the others.
+            registry.finish(id(1_001));
+            now.addAndGet(1);
+            registry.finish(id(1_002));
+            registry.finish(id(1_003));
             assertTrue(registry.hasRoom());
+            confirmedRound(registry, store, id(6));
+            assertEquals(id(7), registry.split(id(6), List.of(new ScanRegistry.Part(id(7), ALL))).getFirst().scanId());
+            assertTrue(registry.captured(id(1_001)).isEmpty());
+            assertTrue(registry.captured(id(1_002)).isPresent());
+            assertEquals(ScanRegistry.MAX_VIEWS, registry.size());
+            assertEquals(3, store.liveSnapshots());
+            registry.release(id(3));
+            registry.release(id(7));
+            assertEquals(1, store.liveSnapshots());
             registry.releaseAll();
             assertEquals(0, store.liveSnapshots());
         }

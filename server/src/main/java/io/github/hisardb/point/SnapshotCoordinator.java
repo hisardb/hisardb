@@ -331,6 +331,15 @@ final class SnapshotCoordinator {
         return state.full && state.fullUntil - loop.nanoTime() > 0;
     }
 
+    /**
+     * Whether the group is full or was a moment ago. Two such groups say so at different times, and newer scans of one
+     * would take its room each time before an older scan of both finds both with room. A group that has room is not
+     * kept, so nobody waits for a group that he does not read.
+     */
+    private boolean wasFull(Health state) {
+        return state.full && state.fullUntil + AnswerHold.LIMIT.toNanos() - loop.nanoTime() > 0;
+    }
+
     private void giveUp(Scan scan) {
         if (scan.over) {
             return;
@@ -375,9 +384,15 @@ final class SnapshotCoordinator {
      */
     private void plan() {
         var ready = new ArrayList<Scan>();
-        for (var scan : List.copyOf(waiting)) {
+        // Groups that an older scan needs and that are not full just now. It waits for another one that is.
+        var kept = new HashSet<UUID>();
+        for (var scan : waiting.stream().sorted(OLDEST_FIRST).toList()) {
             if (canStart(scan)) {
-                ready.add(scan);
+                if (scan.groups.stream().noneMatch(kept::contains)) {
+                    ready.add(scan);
+                }
+            } else if (!scan.over && scan.groups.stream().anyMatch(group -> hasNoRoom(health.get(group)))) {
+                scan.groups.stream().filter(group -> wasFull(health.get(group))).forEach(kept::add);
             }
         }
         while (!ready.isEmpty()) {

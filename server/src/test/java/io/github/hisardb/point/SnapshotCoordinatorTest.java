@@ -315,6 +315,35 @@ class SnapshotCoordinatorTest {
         nothingLeft(simulation);
     }
 
+    /**
+     * Two full groups say so at different times. Scans of only one of them must not take its room each time before the
+     * older scans of both find both with room.
+     */
+    @Test
+    void aScanOfTwoFullGroupsIsNotPassedForEver() {
+        for (int nodes : new int[] {1, 3}) {
+            var simulation = new SnapshotSimulation(nodes, 6, nodes);
+            for (int group : new int[] {1, 2}) {
+                simulation.groups[group].maxViews = 400;
+                simulation.groups[group].lease = 4_000;
+            }
+            for (int i = 0; i < 3_300; i++) {
+                double at = i * 1_000 / 110.0;
+                simulation.scan(at, i % nodes, simulation.range(0, 2));
+                simulation.scan(at + 3, i % nodes, simulation.range(2, 2));
+            }
+            var wide = new ArrayList<SnapshotSimulation.Asked>();
+            for (int i = 50; i < 150; i++) {
+                wide.add(simulation.scan(i * 200 + 7, i % nodes, simulation.range(1, 2)));
+            }
+            simulation.run(40_000);
+            long taken = wide.stream().filter(scan -> scan.taken >= 0).count();
+            System.out.println("SNAPSHOT COORDINATOR scans of two full groups taken: " + taken + " of 100");
+            assertTrue(taken >= 20, () -> taken + " of 100 scans of both groups");
+            nothingLeft(simulation);
+        }
+    }
+
     /** What a fault of another node sends must not stop the scans after it. */
     @Test
     void aNumberWithoutASuccessorIsNotFollowed() {
