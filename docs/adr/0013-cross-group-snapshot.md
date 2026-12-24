@@ -138,7 +138,7 @@ All numbers are starting values. The acceptance measurement confirms or changes 
 | Share of the time that a group holds, over 10 s | 25% | After a hold of *t* the group takes no pin for 3 *t*, and never for more than three times the limit: a hold that lasts longer than its limit shows that the process stood still. This holds for every round, also for the one with the lowest number. The answer to the release says how long, and the coordinator plans the next round with it |
 | Answers kept back by a node | 64 MiB | The hold ends as at its limit |
 | Time for an acquisition with all attempts | 5 s, or the client's deadline | `UNAVAILABLE` with the reason `SCAN_SNAPSHOT_UNAVAILABLE`; the message names the group that failed last |
-| Snapshots | 64 for each group, as today | One round needs one in each group, however many scans share it |
+| Snapshots | 64 for each group, as today | One round needs one in each group, however many scans share it. If all are in use, the youngest one that is older than 30 seconds [gives way](#how-long-a-client-may-read-m2-06) |
 | Views | 1,024 for each group | `SCAN_CAPACITY_EXHAUSTED` |
 
 **A group that stands still** costs the others one wait and not one for each attempt. If a group did not answer in time, the coordinator first sends it a request without a hold. That request commits a marker, as a pin does. The group comes back into rounds only after **three such requests in a row were answered within 120 ms**. A group that needs about 150 ms would otherwise pass a request now and then, and hold the others up again and again. A much shorter limit would keep out a group that needs 100 ms and was late once. Until then, scans that need the group wait outside of any round, keep no places, and all others go on.
@@ -170,6 +170,12 @@ Accepted by the maintainer on December 24, 2026, after a [measurement](../resear
    - There is one such wait in a term. If the return fails and is tried again, it does not wait for scans again.
    - An election that the same node wins ends the views but does not move the end of the wait. Only a node that led nothing for as long as a return needs before its first try (one minute) starts anew. A group whose leadership goes from one other node to the next again and again has no bound from this rule.
    - A handover at the debt bound never waits.
+7. **A new scan can take the place of an extended view** (maintainer, December 24, 2026). If all snapshots of a group are in use, the *youngest* extended one ends, and its client hears why. The 32 oldest snapshots of the group never end for a new scan. The maintainer's condition: more long scans than places must not end each other in turn so that none finishes.
+   - The proposal was that the oldest gives way. That breaks the condition: it always ends the scan that is nearest to its end. In the test of M2-02c4 not one of 200 long scans finished in 80 minutes. The same happens if the youngest gives way but nothing is protected, because new scans then fill all places again and again.
+   - A snapshot only moves toward the older ones. Once among the 32 oldest it stays there until its scan ends or meets another limit, so these scans finish.
+   - Each group decides alone. Rounds that share groups are released one after the other in each of them, so the times of their releases order all rounds, and the first 32 of them are among the 32 oldest in each of their groups.
+   - Some scans always finish; a scan that lost its place and starts again has no promise. A place becomes free after about 30 seconds at the latest, not after 10 minutes. The price: clients can keep the 32 places for 10 minutes, and other long scans then share the rest.
+   - The limit of 4,096 views of a group follows the same rule, but the 32 oldest snapshots can hold all of these views. Then new scans over several groups wait until one of them ends.
 
 A page has at most 1,024 rows until M2-02 is complete; a higher limit is a task of its own ([M2-07](../BACKLOG.md)).
 

@@ -155,7 +155,8 @@ message RenewedScan {
     uint32 millis_at_most = 2;
   }
   message Ended {
-    // NO_SIGN, MAX_AGE, WRITTEN_BYTES, LOW_SPACE, or empty if this node does not know it. More can be added.
+    // NO_SIGN, MAX_AGE, WRITTEN_BYTES, LOW_SPACE, SNAPSHOT_LIMIT, or empty if this node does not know it. More can be
+    // added.
     string reason = 1;
   }
   oneof view {

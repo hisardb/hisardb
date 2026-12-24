@@ -646,6 +646,132 @@ class ScanRegistryTest {
         return scanId;
     }
 
+    /** A new scan takes the place of the youngest view that has had its 30 seconds. The older half never gives way. */
+    @Test
+    void aNewScanTakesThePlaceOfTheYoungestExtendedViewButNotOfTheOlderHalf() throws Exception {
+        try (var store = bootstrapped("points")) {
+            var registry = registry(4);
+            var ids = new ArrayList<ByteString>();
+            for (int i = 0; i < 4; i++) {
+                ids.add(view(registry, store, 2 + i));
+                now.addAndGet(1);
+            }
+            now.addAndGet(ScanRegistry.LEASE.toNanos() - 5);
+            ids.forEach(registry::sign);
+            assertFalse(registry.hasRoom(), "all of them have their first 30 seconds");
+            assertThrows(ScanRegistry.CapacityExhausted.class, () -> registry.reserve(ALL, TERM, store.generation()));
+            now.addAndGet(5);
+            assertTrue(registry.hasRoom());
+            assertEquals(4, store.liveSnapshots(), "a question ends nothing");
+            var first = view(registry, store, 6);
+            assertEquals(ScanRegistry.End.SNAPSHOT_LIMIT, registry.ended(ids.get(3)).orElseThrow());
+            registry.finish(ids.get(1));
+            var second = view(registry, store, 7);
+            assertTrue(registry.captured(ids.get(1)).isEmpty(), "a view that was read to its end goes first");
+            assertTrue(registry.ended(ids.get(1)).isEmpty());
+            assertTrue(registry.captured(ids.get(2)).isPresent());
+            assertFalse(registry.hasRoom(), "two of the older half and two new ones");
+            assertThrows(ScanRegistry.CapacityExhausted.class, () -> registry.reserve(ALL, TERM, store.generation()));
+            for (int seconds = 0; seconds <= 30; seconds += 10) {
+                List.of(ids.get(0), ids.get(2), first, second).forEach(id -> assertTrue(registry.sign(id).isPresent()));
+                now.addAndGet(Duration.ofSeconds(10).toNanos());
+            }
+            var third = view(registry, store, 8);
+            assertTrue(registry.captured(second).isEmpty());
+            var fourth = view(registry, store, 9);
+            assertTrue(registry.captured(first).isEmpty());
+            assertThrows(ScanRegistry.CapacityExhausted.class, () -> registry.reserve(ALL, TERM, store.generation()));
+            for (var id : List.of(ids.get(0), ids.get(2), third, fourth)) {
+                assertTrue(registry.captured(id).isPresent());
+            }
+            assertEquals(4, store.liveSnapshots());
+        }
+    }
+
+    private static final class LongScan {
+        int from;
+        int to;
+        long done;
+        /** One view for each group, or null while it waits for its start. */
+        List<ByteString> views;
+    }
+
+    /**
+     * The maintainer's condition: more long scans than places must not end each other in turn so that none finishes.
+     * 200 clients read 4 to 8 minutes long from one to three groups, sign every 10 seconds, and start again at once when
+     * they lose a view. Each scan has a snapshot of its own, which is the worst case.
+     */
+    @Test
+    void moreLongScansThanPlacesStillFinish() throws Exception {
+        for (int seed = 0; seed < 3; seed++) {
+            var random = new java.util.Random(seed);
+            var stores = new ArrayList<RocksPointStore>();
+            try {
+                var registries = new ArrayList<ScanRegistry>();
+                long[] index = {2, 2, 2};
+                for (int g = 0; g < 3; g++) {
+                    stores.add(bootstrapped("points-" + seed + "-" + g));
+                    registries.add(new ScanRegistry(now::get, ScanRegistry.MAX_PINS, ScanRegistry.LEASE));
+                }
+                var clients = new ArrayList<LongScan>();
+                for (int i = 0; i < 200; i++) {
+                    clients.add(new LongScan());
+                }
+                var finished = new int[8];
+                int displaced = 0;
+                int sinceStart = 0;
+                for (int second = 0; second < 8 * 600; second++) {
+                    now.addAndGet(Duration.ofSeconds(1).toNanos());
+                    boolean started = false;
+                    java.util.Collections.shuffle(clients, random);
+                    for (var client : clients) {
+                        if (client.views == null) {
+                            client.from = random.nextInt(3);
+                            client.to = client.from + 1 + random.nextInt(3 - client.from);
+                            if (registries.subList(client.from, client.to).stream().allMatch(ScanRegistry::hasRoom)) {
+                                client.views = new ArrayList<>();
+                                for (int g = client.from; g < client.to; g++) {
+                                    client.views.add(view(registries.get(g), stores.get(g), index[g]++));
+                                }
+                                client.done = now.get() + Duration.ofSeconds(240 + random.nextInt(240)).toNanos();
+                                started = true;
+                            }
+                        } else if (second % 10 == 0 || now.get() >= client.done) {
+                            boolean lost = false;
+                            for (int i = 0; i < client.views.size(); i++) {
+                                lost |= registries.get(client.from + i).sign(client.views.get(i)).isEmpty();
+                            }
+                            if (lost || now.get() >= client.done) {
+                                for (int i = 0; i < client.views.size(); i++) {
+                                    registries.get(client.from + i).release(client.views.get(i));
+                                }
+                                client.views = null;
+                                if (lost) {
+                                    displaced++;
+                                } else {
+                                    finished[second / 600]++;
+                                }
+                            }
+                        }
+                    }
+                    sinceStart = started ? 0 : sinceStart + 1;
+                    assertTrue(sinceStart <= 41, "a place is free again after 30 seconds, and a sign later");
+                }
+                System.out.println("LONG SCANS seed=" + seed + " finished in each 10 minutes="
+                        + java.util.Arrays.toString(finished) + " displaced=" + displaced);
+                assertTrue(displaced > 200, "there are more scans than places: " + displaced);
+                for (int part : finished) {
+                    // The older half of the places of one group, for at most eight minutes each.
+                    assertTrue(part >= 20, "scans finish all the time: " + java.util.Arrays.toString(finished));
+                }
+            } finally {
+                for (var store : stores) {
+                    store.close();
+                }
+            }
+        }
+    }
+
     @Test
     void aGroupMakesNoMoreViewsThanItsLimit() throws Exception {
         try (var store = bootstrapped("points")) {
