@@ -570,15 +570,14 @@ class RatisAppendAcknowledgementTest {
      * entry as its own before it is written: with one follower it would be committed with a single durable copy.
      *
      * <p>A follower starts no election by itself while an append is in progress, and the append waits for the truncation.
-     * But a vote request of a later term makes it forget the appends in progress, and a leader can ask for an election.
+     * But a vote request of a later term makes it forget the appends in progress. It also accepts a request to start an
+     * election, although a correct leader sends none before the voter has acknowledged its whole log.
      */
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     @Timeout(90)
     void aNewLeaderDoesNotCountAnEntryBehindAPendingTruncation(boolean requested, @TempDir Path directory)
             throws Exception {
-        // The new leader's first entry follows what the append left in the log's cache.
-        long start = 5;
         RaftPeer candidate = peer("candidate");
         RaftPeer voter = peer("voter");
         RaftPeer next = peer("next");
@@ -618,8 +617,11 @@ class RatisAppendAcknowledgementTest {
                         .setCandidateTerm(3).setCandidateLastEntry(termIndex(1, 2)).build()).getServerReply()
                         .getSuccess(), "the other voter's log is behind");
             }
-            await(() -> division.getInfo().isLeader() && hasTerm(othersLog, division.getInfo().getCurrentTerm(), start)
-                    && othersLog.getFlushIndex() >= start, "the voter wins, and the other one holds its first entry");
+            await(() -> division.getInfo().isLeader()
+                    && othersLog.getLastEntryTermIndex().getTerm() == division.getInfo().getCurrentTerm()
+                    && othersLog.getFlushIndex() == othersLog.getLastEntryTermIndex().getIndex(),
+                    "the voter wins, and the other one holds its first entry");
+            long start = othersLog.getFlushIndex();
             assertTrue(hasTerm(log, division.getInfo().getCurrentTerm(), start), "that entry is in the leader's cache");
             TimeUnit.MILLISECONDS.sleep(1_000);
             assertTrue(log.getLastCommittedIndex() < 3, "the leader's own entries are not written, only one other voter "
