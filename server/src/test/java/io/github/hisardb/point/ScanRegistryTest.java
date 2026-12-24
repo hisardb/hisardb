@@ -606,6 +606,8 @@ class ScanRegistryTest {
             now.addAndGet(1);
             var young = view(registries.get(0), busy, 4);
             put(busy, 5, "b", tenKilobytes);
+            // Each page of the quiet view commits a marker, which costs nothing on the disk.
+            quiet.apply(TERM, 3, new PointCommand.ScanMarker(id(99)));
             all.enforce(1);
             assertEquals(2, registries.get(0).size(), "within the first lease nothing counts");
 

@@ -2242,7 +2242,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return Duration.ofMillis(millis);
     }
 
-    private static long scanWrittenLimit(RaftProperties properties, Path directory) throws IOException {
+    static long scanWrittenLimit(RaftProperties properties, Path directory) throws IOException {
         long bytes = properties.getLong(SCAN_WRITTEN_KEY, 0L);
         if (bytes < 0) {
             throw new IllegalArgumentException(SCAN_WRITTEN_KEY + " must not be negative");

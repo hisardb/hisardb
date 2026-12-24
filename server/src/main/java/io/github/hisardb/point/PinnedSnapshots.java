@@ -37,7 +37,7 @@ final class PinnedSnapshots {
     private final Set<Pin> pins = new HashSet<>();
     private int borrowers;
     private boolean closed;
-    /** Bytes that entries wrote to this generation. Only the applying thread changes it, under the store monitor. */
+    /** Bytes that mutations wrote to this generation. Only the applying thread changes it, under the store monitor. */
     private volatile long written;
 
     PinnedSnapshots(RocksDB db, ColumnFamilyHandle values) {
@@ -92,7 +92,7 @@ final class PinnedSnapshots {
         written += bytes;
     }
 
-    /** The bytes that entries wrote since the pin. RocksDB keeps at most that much for it, before amplification. */
+    /** The bytes that mutations wrote since the pin. RocksDB keeps at most that much for it, before amplification. */
     long writtenSince(Pin pin) {
         return written - pin.writtenBefore;
     }

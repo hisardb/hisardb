@@ -400,7 +400,9 @@ class LeaderHandoverTest {
         assertEquals(Outcome.STILL_LEADS, preferring.step());
         // The preferred voter cannot take over at the end of a wait, and does later.
         node.term++;
-        now += seconds(240);
+        preferring = preferring("b");
+        preferring.step();
+        now += seconds(60);
         assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
         var answers = node.answers;
         node.answers = List.of();
@@ -412,6 +414,33 @@ class LeaderHandoverTest {
         assertEquals(Outcome.NOT_DUE, preferring.step(), "the voters are not asked at each look");
         now += 1;
         assertEquals(Outcome.PREFERRED, preferring.step());
+    }
+
+    /** A target that asks for votes raises the term, and the old leader can win the next election. */
+    @Test
+    void aReturnThatFailedAndRaisedTheTermDoesNotWaitAgain() throws Exception {
+        node.moves = false;
+        var preferring = preferring("b");
+        preferring.step();
+        node.views.add(now);
+        now += seconds(60);
+        assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
+        now += seconds(600);
+        assertEquals(Outcome.STILL_LEADS, preferring.step());
+        node.term++;
+        now += seconds(120);
+        assertEquals(Outcome.STILL_LEADS, preferring.step(), "the first scan still runs");
+        node.term++;
+        node.moves = true;
+        now += seconds(240);
+        assertEquals(Outcome.PREFERRED, preferring.step());
+        // The next time this voter leads, scans count again.
+        assertEquals(Outcome.NOT_DUE, preferring.step());
+        node.leads = true;
+        node.term += 2;
+        preferring.step();
+        now += seconds(480);
+        assertEquals(Outcome.WAITS_FOR_SCANS, preferring.step());
     }
 
     /** At the debt bound the group accepts nothing, so no scan keeps its leader. */

@@ -24,7 +24,8 @@ import java.util.stream.Stream;
  *
  * <p>A handover ends the scan views of the group. The one to the preferred leader is not urgent, so it waits for the
  * scans that run when it is first possible (ADR 0013, "How long a client may read", rule 6). Scans that follow each
- * other must not put it off for ever: no later view counts, the wait has a fixed end, and there is one in each term.
+ * other must not put it off for ever: no later view counts, the wait has a fixed end, and there is one in each term and
+ * none after a return that failed.
  *
  * <p>The transfer is Ratis's own: the target starts an election and wins it only with a log that holds every committed
  * entry. The leader holds every proposal first, because an entry that reaches the other voters after the target was
@@ -144,6 +145,7 @@ final class LeaderHandover {
     private boolean looked;
     private long lookedAt;
     private boolean returned;
+    private boolean returnFailed;
     private long returnedAt;
     private long returnWaitNanos;
     /** The last term in which the handover to the preferred leader was possible, and when it was for the first time. */
@@ -277,9 +279,12 @@ final class LeaderHandover {
         }
         long asked = nanoTime.getAsLong();
         if (!wasPossible) {
+            // A return that failed can have raised the term. It waited already.
+            boolean failedBefore = returnFailed && now - returnedAt <= 2 * PREFERRED_MAX.toNanos();
+            boolean waits = !failedBefore && node.scansFrom(asked);
             possibleIn = term;
             possibleAt = asked;
-            waited = !node.scansFrom(asked);
+            waited = !waits;
             if (!waited) {
                 LOG.log(System.Logger.Level.INFO, self + ": the preferred leader " + preference.voter()
                         + " can take over. It waits for the scans that run now, at most " + preference.scans());
@@ -327,7 +332,7 @@ final class LeaderHandover {
     }
 
     private Outcome movePreferred(long now, Voter target) throws IOException, InterruptedException {
-        boolean moved;
+        boolean moved = false;
         node.holdForPreferred();
         try {
             if (!node.awaitQuiet(QUIET_LIMIT)) {
@@ -346,6 +351,7 @@ final class LeaderHandover {
             boolean fresh = !returned || now - returnedAt > 2 * max;
             returnWaitNanos = Math.min(max, 2 * (fresh ? preference.after().toNanos() : returnWaitNanos));
             returned = true;
+            returnFailed = !moved;
             returnedAt = now;
         }
         if (moved) {
