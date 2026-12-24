@@ -189,7 +189,7 @@ The bound now belongs to the log. `SegmentedRaftLog.truncateImpl` registers the 
 
 **Alternatives.** Making the election wait for the truncation: that is a second rule in another class, and it delays an election on the slow disk that caused the wait. Bounding only the leader's share in `LeaderStateImpl` and `RaftLogBase`: two more patched classes for the same rule.
 
-Evidence: `RatisAppendAcknowledgementTest.aNewLeaderDoesNotCountAnEntryBehindAPendingTruncation` runs two real servers and holds a truncation, once with a vote request in between and once with a requested election. Before the change the new leader committed and applied entries 3 to 5, of which it had written none. An independent review found the change correct. Its stress test of the log read a replaced entry as flushed in 88,058 of 14.7 million reads before the change and in none of 8.5 million after it.
+Evidence: `RatisAppendAcknowledgementTest.aNewLeaderDoesNotCountAnEntryBehindAPendingTruncation` runs two real servers and holds a truncation, once with a vote request in between and once with a requested election. Before the change the new leader committed and applied entries 3 to 5, of which it had written none. The released Ratis 3.2.1 jar fails both cases in the same way ([report draft](../research/2026-12-24-ratis-leader-counts-truncated-entries-jira-draft.md)). An independent review found the change correct. Its stress test of the log read a replaced entry as flushed in 88,058 of 14.7 million reads before the change and in none of 8.5 million after it.
 
 ## Alternatives considered
 
