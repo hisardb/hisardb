@@ -592,7 +592,25 @@ class CrossGroupSnapshotProbeIT {
                         tally.completed, tally.attempts, tally.reasons);
                 var lost = new Tally();
                 var took = new ArrayList<Double>();
+                var others = new ConcurrentLinkedQueue<Long>();
                 for (int i = 0; i < 4; i++) {
+                    // Each of the other groups of the scan has one writer, which goes on after every answer. It writes
+                    // outside the scan, so that no protocol sees a change.
+                    var stop = new java.util.concurrent.atomic.AtomicBoolean();
+                    var writers = new ArrayList<Thread>();
+                    for (int group : new int[] {0, 1, 3}) {
+                        writers.add(Thread.ofPlatform().start(() -> {
+                            for (int n = 0; !stop.get(); n++) {
+                                long asked = System.nanoTime();
+                                try {
+                                    put(group, key(group, "z", n % 100), VALUE).get(10, TimeUnit.SECONDS);
+                                    others.add(System.nanoTime() - asked);
+                                } catch (Exception failed) {
+                                    System.out.println("  a write of group " + group + " failed: " + failed);
+                                }
+                            }
+                        }));
+                    }
                     int cut = leaders[2];
                     var once = new java.util.concurrent.atomic.AtomicBoolean();
                     between = () -> {
@@ -603,6 +621,10 @@ class CrossGroupSnapshotProbeIT {
                     long began = System.nanoTime();
                     boolean done = scan(protocol, all, lost) != null;
                     took.add((System.nanoTime() - began) / 1e6);
+                    stop.set(true);
+                    for (var writer : writers) {
+                        writer.join();
+                    }
                     between = () -> {};
                     cluster.heal(cut, 2);
                     findLeaders();
@@ -610,6 +632,10 @@ class CrossGroupSnapshotProbeIT {
                 }
                 System.out.printf("FAILOVER %-5s scans %d completed %d attempts %d %s%n", protocol, lost.scans,
                         lost.completed, lost.attempts, lost.reasons);
+                var waits = millis(others);
+                System.out.printf("OTHERS %-5s writes %d ms p50 %.1f p99 %.1f max %.1f, longer than 100 ms: %d%n", protocol,
+                        waits.size(), at(waits, .5), at(waits, .99), at(waits, 1),
+                        waits.stream().filter(ms -> ms > 100).count());
             }
         });
     }
