@@ -36,7 +36,8 @@ Only RocksDB's own checkpoint needs a frozen store, and the store monitor alread
 5. **The node decides when a checkpoint starts.** Ratis calls `takeSnapshot` for its own reasons. A call starts a capture only if no publication is pending, the applied index is above the published base, and one of these holds:
    - a checkpoint was requested: by the space levels, by `checkpointNow` or by an install;
    - the entry trigger (400,000 entries) has been reached since the published base;
-   - the replay debt is at or above the request mark (decision C3).
+   - the replay debt is at or above the request mark (decision C3);
+   - *(proposed with M1-52, not approved yet:)* the voters of the process hold more log entries than [their common limit](0012-placement-and-ownership.md#proposed-amendment-a-limit-for-the-log-entries-of-a-process-m1-52), and this voter is among those that have to make room. This request obeys the backoff, as the one of the space levels does.
 
    The existing conditions still apply: bootstrap applied, no install running, backoff ready unless requested.
 

@@ -1548,6 +1548,34 @@ final class RatisPointStateMachine extends BaseStateMachine {
         this.limits = limits;
     }
 
+    /**
+     * Notes the entries that a checkpoint would cover, and deposits a request as {@link #requestCheckpoint} does if the
+     * process needs one of this voter (M1-52).
+     */
+    boolean requestCheckpointForLogEntries() {
+        if (!logEntriesNeedCheckpoint()) {
+            return false;
+        }
+        // Again under the lock: a checkpoint can have started or ended meanwhile, and one more would cover little.
+        try (var _ = snapshotLock.hold()) {
+            return logEntriesNeedCheckpoint() && requestCheckpoint(true);
+        }
+    }
+
+    private boolean logEntriesNeedCheckpoint() {
+        // The applied entry before the base: an install moves both, and a count that is too high would ask others.
+        long applied = getLastAppliedTermIndex().getIndex();
+        var base = published;
+        long covered = base == null ? 0 : base.getIndex();
+        long entries = Math.max(0, applied - covered);
+        return limits.logEntries().hold(this, covered, entries) && pending == null;
+    }
+
+    /** The voter has ended, so its log takes no memory any more. */
+    void releaseLogEntries() {
+        limits.logEntries().release(this);
+    }
+
     /** Sets what the group owns in the keyspace map, or null without one. */
     void useOwnership(Ownership ownership) {
         this.ownership = ownership;
