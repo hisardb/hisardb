@@ -353,6 +353,101 @@ class PointFollowerInstallIT {
         }
     }
 
+    /**
+     * M1-51: a follower takes entries into its log behind a held sync, and the leader purges some of them. It must not
+     * count them before their sync. If they are lost, the follower installs a base; otherwise it needs none.
+     */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @Timeout(300)
+    void aFollowerWithUnsyncedEntriesThatTheLeaderPurgedGoesOn(boolean lost) throws Exception {
+        var gated = new AtomicInteger(-1);
+        var gateFrom = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        try (var cluster = start(cut -> {}, gates(gated, gateFrom, entered, release))) {
+            try {
+                int leader = cluster.awaitLeader();
+                int lagging = (leader + 1) % PointFaultCluster.VOTERS;
+                var node = cluster.nodes().get(leader);
+                var follower = cluster.nodes().get(lagging);
+                write(cluster, leader, 1, 5);
+                write(cluster, leader, 6, 3, 3500);
+                awaitApplied(follower, node.logProgress().committed());
+                await(() -> follower.logProgress().flushed() == node.logProgress().flushed(), "all is synced");
+                long before = follower.logProgress().flushed();
+                gateFrom.set(before + 1);
+                gated.set(lagging);
+                int next = 9;
+                while (segmentStarts(cluster.voterRoot(leader)).getLast() <= before + 1) {
+                    write(cluster, leader, next++, 1, 3500);
+                }
+                assertTrue(entered.await(30, TimeUnit.SECONDS), "the follower's log sync is held");
+                write(cluster, leader, next, 12, 100);
+                next += 12;
+                node.takeCheckpoint(30).orElseThrow();
+                await(() -> lowestSegmentStart(cluster.voterRoot(leader)) > before + 1,
+                        "the leader purges the held entry");
+                long end = node.logProgress().flushed();
+                await(() -> lastLogIndex(follower) == end, "the follower's log holds what is not synced");
+                // Several heartbeats, whose answers must not count the entries.
+                Thread.sleep(1000);
+                System.out.println("Unsynced after " + before + ": " + node.raftStateSummary());
+                assertEquals(before, follower.logProgress().flushed());
+                assertTrue(matches(node).contains(before), "nothing unsynced counts: " + node.raftStateSummary());
+
+                if (!lost) {
+                    release.countDown();
+                    await(() -> matches(node).stream().allMatch(match -> match >= end), "the entries count once synced");
+                    write(cluster, leader, next, 20);
+                    awaitApplied(follower, node.logProgress().committed());
+                    assertEquals(0, follower.reloadsStarted(), "no install");
+                    return;
+                }
+                Path group;
+                try (Stream<Path> groups = Files.list(cluster.voterRoot(lagging).resolve("raft"))) {
+                    group = groups.filter(Files::isDirectory).findFirst().orElseThrow();
+                }
+                Path markFile = group.resolve(org.apache.ratis.server.raftlog.segmented.LogMark.FILE_NAME);
+                byte[] mark = Files.readAllBytes(markFile);
+                isolated.set(lagging);
+                var closing = new java.util.concurrent.FutureTask<Void>(() -> {
+                    follower.close();
+                    return null;
+                });
+                Thread.ofPlatform().daemon().start(closing);
+                Thread.sleep(500);
+                release.countDown();
+                closing.get(60, TimeUnit.SECONDS);
+                isolated.set(-1);
+                // As after a power loss: the log and the mark end with what was synced.
+                long open = segmentStarts(cluster.voterRoot(lagging)).getLast();
+                assertTrue(open <= before, "the held entry lies in the segment that was open: " + open);
+                Path segment = group.resolve("current").resolve("log_inprogress_" + open);
+                try (var channel = java.nio.channels.FileChannel.open(segment,
+                        java.nio.file.StandardOpenOption.WRITE)) {
+                    channel.truncate(LogMarks.end(segment, (int) (before - open + 1)));
+                }
+                Files.write(markFile, mark);
+                assertEquals(before, LogMarks.lastEntry(group).getIndex());
+                try (var again = restart(cluster, lagging)) {
+                    write(cluster, leader, next, 20);
+                    awaitApplied(again, node.logProgress().committed());
+                    System.out.println("After the loss: " + again.raftStateSummary());
+                    assertTrue(again.publishedBase().orElseThrow().getIndex() > before, "it installed a base");
+                    assertTrue(again.health().serving(), again.health().toString());
+                }
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    private static List<Long> matches(RatisPointNode leader) throws IOException {
+        var match = java.util.regex.Pattern.compile("match=\\[([^\\]]*)]").matcher(leader.raftStateSummary());
+        return match.find() ? Stream.of(match.group(1).split(", ")).map(Long::valueOf).toList() : List.of();
+    }
+
     /** Holds the log syncs of the gated voter from the given entry on. */
     private static List<java.util.function.LongConsumer> gates(AtomicInteger gated,
             java.util.concurrent.atomic.AtomicLong from, java.util.concurrent.CountDownLatch entered,
