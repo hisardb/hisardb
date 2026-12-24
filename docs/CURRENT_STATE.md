@@ -217,7 +217,7 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **The design of M2-02 is accepted** (maintainer, December 24, 2026), with `OpenScan`: [ADR 0013](adr/0013-cross-group-snapshot.md), reviewed independently three times, with a model of its rules and two simulations of its coordinators. Separate processes on one machine with a delay made by the kernel are enough for the acceptance measurement (M2-02e). A measurement on real machines follows in M3, before the first release (M3-06).
 
-**M2-02a is built** on the branch `m2-02a` ([feature document](features/point-reference.md#holding-the-answers-of-a-group)): one group holds its answers during a snapshot round. Nothing calls it yet.
+**M2-02a is done** (December 24, 2026; [feature document](features/point-reference.md#holding-the-answers-of-a-group)): one group holds its answers during a snapshot round. Nothing calls it yet.
 
 **M2-06 is decided** (maintainer, December 24, 2026): a view ends 30 seconds after the last sign of its client, at most 10 minutes after the pin, and earlier at a limit in bytes ([rules](adr/0013-cross-group-snapshot.md#how-long-a-client-may-read-m2-06)). Scans in a row must not put off the return to the preferred leader for ever. M2-02c builds it. Larger pages (M2-07) wait until after M2-02.
 
