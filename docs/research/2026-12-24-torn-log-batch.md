@@ -154,6 +154,21 @@ The disk's own counters confirm the reason: a step with a buffered mark costs a 
 
 So a direct mark pays only where the disk accepts forced writes, and that is also where the mark costs most. Linux tells which disk it is in `/sys/dev/block/<major>:<minor>/queue/fua`. The voter would take the direct write only if that says 1, and the buffered one everywhere else, also where the file system refuses direct writes. Both leave the same bytes and are durable before anything is acknowledged, so the rule of the restart does not change.
 
+**What clients notice.** The same comparison in the cluster of M2-02e: three nodes, 12 groups, a round trip of 2 ms, and a modeled disk for each node with a write cache and forced writes, which is the best case for the direct write. Shared syncs are on in every variant. Six machines, and on each three rounds of all three variants in a changing order, 40 s for each rate ([run 51663272324](https://github.com/hisardb/hisardb/actions/runs/51663272324), prototype on the branch `probe-group-sync`, commit `4f30f57`). Times of a Put in ms, the median of the 18 rounds:
+
+| Puts per second | | No mark | Buffered mark | Direct mark | Direct against buffered: machines that were faster |
+| --- | --- | --- | --- | --- | --- |
+| 300 | median | 6.3 | 7.9 | 7.0 | 5 of 6 |
+| | p99 | 15.7 | 11.4 | 15.6 | 0 of 6 |
+| 600 | median | 6.6 | 8.5 | 7.5 | 6 of 6 |
+| | p99 | 13.2 | 15.0 | 17.0 | 1 of 6 |
+| 1,200 | median | 9.9 | 13.8 | 13.3 | 3 of 6 |
+| | p99 | 35.8 | 132.8 | 50.7 | 6 of 6 |
+
+The mark itself takes 0.9 ms instead of 1.6 ms in the median. So the direct write takes back about half of what the mark adds to the median at 300 and 600 Puts per second. At 1,200 it leaves the median as it is and removes most of what the mark adds to the p99. Its price is about 4 to 5 points more processor time and a p99 that is some milliseconds higher at the two lower rates. No variant lost a leader. An earlier single round on six machines ([run 51654178931](https://github.com/hisardb/hisardb/actions/runs/51654178931)) was too noisy above 300 Puts per second to say anything.
+
+Not measured: a real disk with forced writes. The model gives every request the same 500 µs, whether it is forced or not.
+
 ## Followers have to share a sync too
 
 `RaftServerImpl.appendLog` starts to write a request only when the sync of the previous one has ended, as upstream does. A follower therefore never has two requests to sync together, and a Put waits for a row of syncs. The prototype lets the next request enter the log queue as soon as the previous one is in it. The reply still waits for the sync.
