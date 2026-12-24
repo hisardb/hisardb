@@ -65,6 +65,18 @@ class SnapshotHistoryTest {
         assertThrows(IllegalArgumentException.class, () -> ok(List.of(new Write("a", 2, 0, 5))));
     }
 
+    @Test
+    void whatLiesBetweenTwoCyclesIsNotNamed() {
+        var writes = List.of(new Write("a", 1, 0, 10), new Write("b", 1, 1_000, 1_010));
+        var reads = new ArrayList<Read>();
+        for (int i = 0; i < 300; i++) {
+            reads.add(read(100 + i, 101 + i, "c", 0));
+        }
+        reads.add(read(20, 30, "a", 0));
+        reads.add(read(1_020, 1_030, "b", 0));
+        assertEquals(3, SnapshotHistory.check(writes, reads).orElseThrow().lines().count());
+    }
+
     /** Real orders are accepted, and moving one version of a late read back is found. */
     @Test
     void randomHistoriesWithAnOrderAreAcceptedAndBrokenOnesAreNot() {

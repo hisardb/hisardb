@@ -39,6 +39,8 @@ final class PlacementNodeProcess implements AutoCloseable {
     static final String SNAPSHOTS = "hisardb.test.snapshots";
     /** The ID of a node that this one does not reach for snapshots: it connects, and nobody answers. */
     static final String DEAD_PATH = "hisardb.test.dead-path";
+    /** A seed: what this node sends to the other ones for snapshots, and their answers, take the {@link SlowPath}. */
+    static final String SLOW_PATHS = "hisardb.test.slow-paths";
     private static final String ANSWER = "@@";
 
     private final Process process;
@@ -233,6 +235,13 @@ final class PlacementNodeProcess implements AutoCloseable {
             }
             if (Boolean.getBoolean(SNAPSHOTS)) {
                 var reached = new java.util.HashMap<>(addresses);
+                if (Long.getLong(SLOW_PATHS) != null) {
+                    for (var other : addresses.entrySet()) {
+                        if (!other.getKey().equals(id.toString())) {
+                            reached.put(other.getKey(), SlowPath.to(other.getValue(), Long.getLong(SLOW_PATHS)));
+                        }
+                    }
+                }
                 if (System.getProperty(DEAD_PATH) != null) {
                     // Stays open for as long as the process runs.
                     reached.put(System.getProperty(DEAD_PATH), "127.0.0.1:" + new java.net.ServerSocket(0, 50,

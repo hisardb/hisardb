@@ -105,6 +105,7 @@ class SnapshotHistoryStormIT {
         private final AtomicInteger mutations = new AtomicInteger();
         private final AtomicInteger deadPaths = new AtomicInteger();
         private int deadPathFrom = -1;
+        private int starts;
         private final LongAdder noSnapshot = new LongAdder();
         private final LongAdder lostParts = new LongAdder();
         private final long[] coordinated = new long[NODES];
@@ -120,12 +121,16 @@ class SnapshotHistoryStormIT {
         /**
          * Often one node does not reach another one for snapshots, until it starts again. If that one coordinates, the
          * scans of the first go to a second coordinator, which works beside it for all that time and reaches the same
-         * groups. One dead path at a time, because a scan needs a node that reaches all of its groups.
+         * groups. One dead path at a time, because a scan needs a node that reaches all of its groups. Most nodes reach
+         * the other ones on slow paths, so that the groups of a round are not pinned at the same time.
          */
         @Override
         List<String> options(int node) {
             var options = new ArrayList<>(List.of("-D" + PlacementNodeProcess.SNAPSHOTS + "=true"));
             synchronized (deadPaths) {
+                if (starts++ % 4 != 3) {
+                    options.add("-D" + PlacementNodeProcess.SLOW_PATHS + "=" + (seed + starts));
+                }
                 if (deadPathFrom < 0 || deadPathFrom == node) {
                     boolean dead = deadPaths.incrementAndGet() % 3 != 0;
                     deadPathFrom = dead ? node : -1;
@@ -204,8 +209,8 @@ class SnapshotHistoryStormIT {
                     + writes.stream().filter(write -> write.end() == SnapshotHistory.UNKNOWN).count() + " scans="
                     + scans.size() + " of several groups=" + wide + " gets=" + gets.size() + " no snapshot=" + noSnapshot
                     + " lost parts=" + lostParts + " coordinated=" + Arrays.toString(coordinated) + " refused=" + refused
-                    + " faults=" + met + " dead path from=" + deadPathFrom + " draws=" + deadPaths + " longest time without a snapshot=" + pause() + "ms checked in "
-                    + millis(System.nanoTime() - started) + "ms");
+                    + " faults=" + met + " dead path from=" + deadPathFrom + " draws=" + deadPaths
+                    + " longest time without a snapshot=" + pause() + "ms checked in " + millis(System.nanoTime() - started) + "ms");
             assertTrue(violation.isEmpty(), () -> violation.orElseThrow());
             oneLeaderPerTerm();
             assertTrue(met.keySet().containsAll(List.of(Fault.values())), "every kind of fault happened: " + met);

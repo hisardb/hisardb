@@ -4,11 +4,14 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 /**
@@ -185,21 +188,17 @@ final class SnapshotHistory {
                 }
             }
         }
-        // The shortest one, so that somebody can read it. A few starts are enough.
-        List<Integer> shortest = null;
-        int tried = 0;
-        for (int node = 0; node < before.length && tried < 200; node++) {
-            if (before[node] > 0 && operations.get(node) instanceof Read) {
-                tried++;
-                var found = cycleThrough(node, before);
-                if (found != null && (shortest == null || found.size() < shortest.size())) {
-                    shortest = found;
-                }
-            }
+        // Each node that is left has one before it, so the way back runs into a cycle.
+        var way = new LinkedHashSet<Integer>();
+        int at = IntStream.range(0, before.length).filter(node -> before[node] > 0).findFirst().orElseThrow();
+        while (way.add(at)) {
+            at = earlier.get(at).stream().filter(node -> before[node] > 0).findFirst().orElseThrow();
         }
-        if (shortest == null) {
-            return Optional.of("No order explains the history; " + left + " steps of it are left");
-        }
+        // A short one, so that somebody can read it: the shortest through some of the operations of the one found.
+        int first = at;
+        var shortest = way.stream().dropWhile(node -> node != first).filter(node -> operations.get(node) != null)
+                .limit(200).map(node -> cycleThrough(node, before)).min(Comparator.comparingInt(List::size))
+                .orElseThrow();
         var text = new StringBuilder("No order explains these operations. Each one must come before the next, and the last"
                 + " before the first:");
         shortest.stream().map(operations::get).flatMap(Stream::ofNullable).forEach(any -> text.append("\n  ").append(any));
@@ -224,6 +223,6 @@ final class SnapshotHistory {
                 }
             }
         }
-        return null;
+        throw new IllegalStateException("Not on a cycle: " + operations.get(start));
     }
 }
