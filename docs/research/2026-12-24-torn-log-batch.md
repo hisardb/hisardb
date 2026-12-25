@@ -1,6 +1,6 @@
 # When a restart may drop a damaged entry at the end of the Raft log (M1-51)
 
-**Status.** Design, proposed. Nothing of it is implemented on `main`. The maintainer decides before several entries share one sync.
+**Status.** Approved by the maintainer: the rule of the mark on December 24, 2026, and its implementation with a buffered mark on December 25, 2026. A direct write of the mark is deferred until a measurement on a real disk shows a gain. Implemented by M1-51 ([ADR 0005 amendment](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-shared-log-syncs-and-the-mark-of-what-was-synced-m1-51-approved-by-the-maintainer-on-december-25-2026)).
 
 **Question.** One sync for several log entries makes a group fast on a slow disk. A power loss during that sync can leave a hole between entries that were never acknowledged, and today the voter then refuses to start. When may it drop them and start?
 
@@ -26,7 +26,7 @@ This needs a disk that loses a write it reported as synced. A power loss alone d
 
 Every acknowledgement is bounded by `flushIndex` of `SegmentedRaftLogWorker`: the leader's own share of a majority (`LeaderStateImpl`, `RaftLogBase.updateCommitIndex`) and a follower's reply (`RaftServerImpl.durableMatchIndex`). The mark is synced after the entries and before `flushIndex` moves.
 
-One more bound is the published base: a follower also reports entries up to its snapshot index, and an install moves `flushIndex` up to the base. The base covers those entries. An install in a running voter keeps the log's entries above the base (M1-30), and they may be acknowledged. Its mark therefore names the last entry of the log or the base, whichever is higher, and never moves down.
+One more bound is the published base: a follower also reports entries up to its snapshot index, and an install moves `flushIndex` up to the base. The base covers those entries. An install in a running voter keeps the log's entries above the base (M1-30), and they may be acknowledged. Its mark therefore names the last entry of the log or the base, whichever is higher, and never moves down. If the log does not hold the entry that the mark names, the term in the mark is 0: then only the published base can cover it.
 
 A vote states the last entry in memory, which may not be synced. That acknowledges nothing: it only makes the voter stricter, and a leader needs its own flush before it commits.
 
@@ -135,7 +135,9 @@ With followers as today, the mark takes away what shared syncs gained: on the Li
 
 An earlier series without shared syncs, with the default segments, completed 8 to 9 Puts of the slow group in 40 s ([51624925669](https://github.com/hisardb/hisardb/actions/runs/51624925669)). A sync of the mark takes about as long as one of the entries: a median of 1.6 ms against 1.7 ms.
 
-So the mark costs about 4 ms for each Put at a light load, and snapshots across groups wait longer under a heavy one. ### Writing the mark past the page cache
+So the mark cost the prototype about 4 ms for each Put at a light load, and snapshots across groups wait longer under a heavy one.
+
+### Writing the mark past the page cache
 
 The maintainer asked how much a direct write saves before the mark is implemented. A buffered write and its sync cost the disk two writes and a flush of its whole cache. A file opened for direct and synchronous writes (`O_DIRECT` and `O_DSYNC`) lets Linux send each write as a forced one (FUA) instead, if the disk accepts that. The two copies can then go at the same time, from two threads.
 
@@ -169,6 +171,24 @@ The mark itself takes 0.9 ms instead of 1.6 ms in the median. So the direct writ
 
 Not measured: a real disk with forced writes. The model gives every request the same 500 µs, whether it is forced or not.
 
+**Decision** (maintainer, December 25, 2026): the buffered mark. The direct write comes later if a real disk shows that it gains something. Both leave the same bytes, so it can be added without a new format.
+
+### The final code in the cluster
+
+The load series of the [acceptance measurement](../../scripts/research/snapshot_acceptance.sh) (December 25, 2026): three nodes on one Linux runner with four processors, 2 ms between the nodes, 40 s for each cell, six machines for each side. Both sides hold the code of M2-02e and M1-53, and one of them M1-51 as well ([without](https://github.com/hisardb/hisardb/actions/runs/51686685904) it, [with](https://github.com/hisardb/hisardb/actions/runs/51686693979) it). Medians of the six machines:
+
+| Load | Without M1-51 | With M1-51 |
+| --- | --- | --- |
+| No limit: Puts per second | 2,143 | 2,706 |
+| No limit: Put p50 / p99 | 41 / 110 ms | 32 / 97 ms |
+| 1,200 Puts per second: Put p50 / p99 | 11 / 87 ms | 13 / 88 ms |
+| 300 Puts per second: Put p50 / p99 | 6 / 12 ms | 8 / 14 ms |
+| Cells in which a leader changed | 35 of 145 | 35 of 144 |
+
+- The mark costs about 2 ms for each Put at a light load here, and shared syncs carry about a quarter more Puts at full load.
+- The leader changes do not come from M1-51. In 22 of the 35 cells without it, and in 26 of the 35 with it, a node stood still for 450 ms or longer, nearly always in a full garbage collection. The heap of the Raft logs is the subject of M1-52. The runs of the table [above](#cost) had smaller segments and more frequent checkpoints, and leaders changed in at most 4 of 75 cells there. The other changes are not explained.
+- The machines of the runner differ, and the two sides did not run on the same ones.
+
 ## Followers have to share a sync too
 
 `RaftServerImpl.appendLog` starts to write a request only when the sync of the previous one has ended, as upstream does. A follower therefore never has two requests to sync together, and a Put waits for a row of syncs. The prototype lets the next request enter the log queue as soon as the previous one is in it. The reply still waits for the sync.
@@ -177,7 +197,7 @@ The review drove a real follower with this prototype and found that it is **not 
 
 1. **The bound inside the log.** A truncation registers its index before the log's cache changes and removes it after `flushIndex` has fallen; a failed one never removes it. `getFlushIndex()` never reports an entry at or above a pending truncation. This replaces the bound in `RaftServerImpl` and also covers a new leader's own share, which has no bound today ([M1-53](../BACKLOG.md)).
 2. **Two chains.** The next write waits for the previous one to be queued. A repeated request, and every error, follows the sync as today.
-3. **A limit.** Followers may have at most half of the log queue's bytes and entries waiting for a sync; beyond that they wait as today. A full queue blocks the server's monitor, and heartbeats and votes with it: the review saw both wait for more than 3 s.
+3. **A limit.** Followers may have at most half of the log queue's bytes and entries waiting for a sync; beyond that they wait as today. A full queue blocks the server's monitor, and heartbeats and votes with it: the review saw both wait for more than 3 s. The implementation allows a quarter: a follower that becomes leader still has its waiting entries in the queue, next to up to 24 MB of a leader's own requests in a queue of 32 MB.
 4. **The term of a mark** is taken when its task is queued. With two truncations waiting, the cache may already hold a later term.
 
 ## What the proof rests on

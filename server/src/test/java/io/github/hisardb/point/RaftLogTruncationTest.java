@@ -12,9 +12,12 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
+import org.apache.ratis.proto.RaftProtos.RaftConfigurationProto;
 import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
+import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftGroupMemberId;
+import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLog;
@@ -29,13 +32,19 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * M1-43: the patched Ratis log can be opened again wherever its worker stopped while it cut the tail off the log, and
- * then takes the entries that replace the tail. The log has the closed segments 0-4 and 5-9 and an open one from 10.
+ * then takes the entries that replace the tail. The log has the closed segments 0-4 and 5-9 and an open one from 10. The
+ * log is a voter's, and each time it opens again, it goes through what the start of a voter does (M1-51).
  */
 @Timeout(60)
 class RaftLogTruncationTest {
-    private static final long LAST = 14;
-    /** An entry that is larger than a block of the file system. */
-    private static final ByteString LARGE = ByteString.copyFrom(new byte[10_000]);
+    static final long LAST = 14;
+    static final RaftGroup GROUP = RaftGroup.valueOf(RaftGroupId.randomId(),
+            RaftPeer.newBuilder().setId("test").setAddress("127.0.0.1:1").build());
+    static final com.google.protobuf.ByteString INCARNATION = com.google.protobuf.ByteString.copyFrom(
+            new byte[] {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
+    /** An entry with it is larger than a block of the file system. */
+    private static final com.google.protobuf.ByteString LARGE = com.google.protobuf.ByteString.copyFromUtf8(
+            "value".repeat(2_000));
 
     /**
      * Where the truncation of the log at {@code index} stops, and the segments that this leaves. The worker stops at a
@@ -92,7 +101,7 @@ class RaftLogTruncationTest {
     @ParameterizedTest
     @EnumSource(Stop.class)
     void theLogOpensAgainWhereverTheTruncationStopped(Stop stop) throws Exception {
-        Path raft = directory.resolve("raft");
+        Path raft = groupDirectory(directory);
         write(raft);
         truncate(raft, stop);
         stop.remove(raft.resolve("current"));
@@ -100,8 +109,15 @@ class RaftLogTruncationTest {
         requireUsable(raft, stop);
     }
 
+    /** The Raft directory of the group for a voter in the given directory. The methods below take it. */
+    static Path groupDirectory(Path voter) {
+        return voter.resolve("raft").resolve(GROUP.getGroupId().getUuid().toString());
+    }
+
     static void write(Path raft) throws Exception {
-        try (var storage = storage(raft, RaftStorage.StartupOption.FORMAT);
+        FirstStart.format(raft.getParent().getParent(), GROUP);
+        Files.writeString(raft.resolve("current").resolve("raft-meta"), "term=9\nvotedFor=\n");
+        try (var storage = storage(raft);
                 var log = log(storage, new BaseStateMachine())) {
             for (long index = 0; index <= LAST; index++) {
                 log.appendEntry(entry(index, 1 + index / 5)).get(10, TimeUnit.SECONDS);
@@ -118,13 +134,15 @@ class RaftLogTruncationTest {
                 failed.countDown();
             }
         };
-        try (var storage = storage(raft, RaftStorage.StartupOption.RECOVER); var log = log(storage, machine)) {
+        try (var storage = storage(raft); var log = log(storage, machine)) {
             stop.place(raft.resolve("current"));
             var writes = log.append(List.of(entry(stop.index, 9)));
             if (stop.obstacle == null) {
                 writes.getLast().get(10, TimeUnit.SECONDS);
             } else {
                 assertTrue(failed.await(10, TimeUnit.SECONDS), "the worker stops at the obstacle");
+                assertTrue(log.getFlushIndex() < stop.index, "nothing from " + stop.index
+                        + " on is flushed after a truncation that failed (M1-53): " + log.getFlushIndex());
             }
         }
     }
@@ -139,7 +157,8 @@ class RaftLogTruncationTest {
 
     /** The entries before the index are all there, and the log takes the new entry at the index. */
     static void requireUsable(Path raft, Stop stop) throws Exception {
-        try (var storage = storage(raft, RaftStorage.StartupOption.RECOVER);
+        start(raft);
+        try (var storage = storage(raft);
                 var log = log(storage, new BaseStateMachine())) {
             requirePrefix(log, stop.index);
             if (stop.obstacle != null) {
@@ -151,7 +170,8 @@ class RaftLogTruncationTest {
             }
             log.appendEntry(entry(stop.index + 1, 9)).get(10, TimeUnit.SECONDS);
         }
-        try (var storage = storage(raft, RaftStorage.StartupOption.RECOVER);
+        start(raft);
+        try (var storage = storage(raft);
                 var log = log(storage, new BaseStateMachine())) {
             requirePrefix(log, stop.index);
             assertEquals(entry(stop.index, 9), log.get(stop.index));
@@ -170,19 +190,41 @@ class RaftLogTruncationTest {
         assertEquals(expected, actual);
     }
 
-    private static LogEntryProto entry(long index, long term) {
-        return LogEntryProto.newBuilder().setTerm(term).setIndex(index)
-                .setStateMachineLogEntry(StateMachineLogEntryProto.newBuilder().setLogData(LARGE)).build();
+    /** What the start of a voter does with its log before Ratis opens it. */
+    static RatisLogRecovery.Accepted start(Path raft) throws Exception {
+        RatisLogRecovery.syncRetained(raft.getParent(), GROUP);
+        RatisLogRecovery.cutTornTail(raft.getParent(), GROUP, SizeInBytes.valueOf("4MB"));
+        var accepted = RatisLogRecovery.verify(raft.getParent(), GROUP, INCARNATION, null, SizeInBytes.valueOf("4MB"),
+                List.of(), null, List.of(), null);
+        RatisLogRecovery.settle(raft.getParent(), GROUP, accepted);
+        return accepted;
     }
 
-    private static RaftStorage storage(Path raft, RaftStorage.StartupOption option) throws Exception {
-        var storage = RaftStorage.newBuilder().setDirectory(raft.toFile()).setOption(option)
+    static LogEntryProto entry(long index, long term) {
+        var entry = LogEntryProto.newBuilder().setTerm(term).setIndex(index);
+        if (index == 0) {
+            return entry.setConfigurationEntry(RaftConfigurationProto.newBuilder().addAllPeers(
+                    GROUP.getPeers().stream().map(RaftPeer::getRaftPeerProto).toList())).build();
+        }
+        var put = new PointCommand.Put(com.google.protobuf.ByteString.copyFromUtf8("key" + index), LARGE, INCARNATION,
+                PointFaultCluster.uuidV7(PointFaultCluster.NOW, (int) (term * 1_000 + index)), PointFaultCluster.NOW);
+        return entry.setStateMachineLogEntry(StateMachineLogEntryProto.newBuilder()
+                .setLogData(ByteString.copyFrom(PointCommandCodec.encode(put).toByteArray()))).build();
+    }
+
+    static RaftStorage storage(Path raft) throws Exception {
+        var storage = RaftStorage.newBuilder().setDirectory(raft.toFile()).setOption(RaftStorage.StartupOption.RECOVER)
                 .setStorageFreeSpaceMin(SizeInBytes.ONE_MB).build();
         storage.initialize();
         return storage;
     }
 
-    private static SegmentedRaftLog log(RaftStorage storage, BaseStateMachine machine) throws Exception {
+    static SegmentedRaftLog log(RaftStorage storage, BaseStateMachine machine) throws Exception {
+        return log(storage, machine, new RaftProperties());
+    }
+
+    static SegmentedRaftLog log(RaftStorage storage, BaseStateMachine machine, RaftProperties properties)
+            throws Exception {
         var server = (RaftServer.Division) Proxy.newProxyInstance(RaftLogTruncationTest.class.getClassLoader(),
                 new Class<?>[] {RaftServer.Division.class}, (proxy, method, arguments) -> switch (method.getName()) {
                     case "getStateMachine" -> machine;
@@ -194,7 +236,7 @@ class RaftLogTruncationTest {
                 .setMemberId(RaftGroupMemberId.valueOf(RaftPeerId.valueOf("test"), RaftGroupId.randomId()))
                 .setNotifyTruncatedLogEntry(entry -> {}).setGetTransactionContext((entry, create) -> null)
                 .setSubmitUpdateCommitEvent(() -> {}).setStateMachine(machine).setStorage(storage)
-                .setSnapshotIndexSupplier(() -> -1).setProperties(new RaftProperties()).setServer(server).build();
+                .setSnapshotIndexSupplier(() -> -1).setProperties(properties).setServer(server).build();
         log.open(-1, null);
         return log;
     }

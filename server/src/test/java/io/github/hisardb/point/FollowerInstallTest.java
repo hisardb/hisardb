@@ -358,6 +358,10 @@ class FollowerInstallTest {
             assertThrows(java.io.IOException.class, own.machine::reinitialize);
             String reason = stops.poll(10, java.util.concurrent.TimeUnit.SECONDS);
             assertEquals("Reopening from the installed base failed", reason);
+            // The retirement waits until Ratis has noted the failure, which it shows by closing the division.
+            assertThrows(java.util.concurrent.TimeoutException.class,
+                    () -> own.machine.awaitRefusedReload(() -> false, System.nanoTime()));
+            own.machine.awaitRefusedReload(() -> true, System.nanoTime());
         }
     }
 
@@ -372,6 +376,9 @@ class FollowerInstallTest {
             String reason = stops.poll(10, java.util.concurrent.TimeUnit.SECONDS);
             assertNotNull(reason);
             assertTrue(reason.contains("fenced or closed before Ratis consumed"), reason);
+            // An answer that Ratis consumes only now changes nothing: no reload is due.
+            assertThrows(IllegalStateException.class, own.machine::pause);
+            own.machine.awaitRefusedReload(() -> false, System.nanoTime());
             // A reload that Ratis starts anyway on the fenced node stops it too.
             assertThrows(java.io.IOException.class, own.machine::reinitialize);
             assertEquals("A reload started on a fenced node", stops.poll(10, java.util.concurrent.TimeUnit.SECONDS));

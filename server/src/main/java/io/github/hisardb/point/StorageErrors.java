@@ -66,7 +66,7 @@ final class StorageErrors {
     }
 
     /** A HisarDB check of content, identity, limits or invariants failed. */
-    static final class CheckFailed extends IOException implements Classified {
+    static class CheckFailed extends IOException implements Classified {
         CheckFailed(String message) {
             super(message);
         }

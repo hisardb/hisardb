@@ -29,6 +29,7 @@ import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
 import org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto;
 import org.apache.ratis.proto.RaftProtos.RequestVoteRequestProto;
 import org.apache.ratis.proto.RaftProtos.RoleInfoProto;
+import org.apache.ratis.proto.RaftProtos.StartLeaderElectionRequestProto;
 import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
 import org.apache.ratis.proto.RaftProtos.TermIndexProto;
 import org.apache.ratis.protocol.ClientId;
@@ -54,6 +55,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A Ratis follower acknowledges and commits only entries it holds durably with the leader's terms (M1-05).
@@ -404,7 +406,7 @@ class RatisAppendAcknowledgementTest {
 
     /**
      * A queued request must not replace entries that were committed after its check (M1-36). Request B passes the check
-     * and waits behind A's flush. The commit index then passes B's entry, which has another term than the follower's.
+     * and waits behind A's flush, because A holds the share of the log's queue that may wait for a sync (M1-51). The commit index then passes B's entry, which has another term than the follower's.
      * In a group, only an install does this; the leader here contradicts itself to get the same state without one.
      * Without the change, B truncates the committed entries.
      */
@@ -416,6 +418,7 @@ class RatisAppendAcknowledgementTest {
         RaftPeer next = peer("next");
         RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), follower, leader, next);
         RaftProperties properties = properties(directory, follower);
+        RaftServerConfigKeys.Log.setQueueElementLimit(properties, 2);
         var stateMachine = new HeldFlushStateMachine();
         try (RaftServer server = start(properties, follower, group, stateMachine, RaftStorage.StartupOption.FORMAT)) {
             RaftLog log = server.getDivision(group.getGroupId()).getRaftLog();
@@ -443,7 +446,7 @@ class RatisAppendAcknowledgementTest {
 
     /**
      * A vote states the last entry of the voter's log, so the voter must not add and acknowledge an old leader's entry
-     * after it (M1-25). Request B waits behind A's flush when the follower votes for the next leader, whose log ends
+     * after it (M1-25). Request B waits behind A's flush, for the same reason as above, when the follower votes for the next leader, whose log ends
      * where the follower's does. Unpatched, B is then written and acknowledged, and the old leader may commit an entry
      * that the next leader does not have.
      */
@@ -457,6 +460,7 @@ class RatisAppendAcknowledgementTest {
         RaftProperties properties = properties(directory, follower);
         // A follower votes for another server only after it has not heard from its leader for this long.
         RaftServerConfigKeys.Rpc.setTimeoutMin(properties, TimeDuration.valueOf(1, TimeUnit.SECONDS));
+        RaftServerConfigKeys.Log.setQueueElementLimit(properties, 2);
         var stateMachine = new HeldFlushStateMachine();
         try (RaftServer server = start(properties, follower, group, stateMachine, RaftStorage.StartupOption.FORMAT)) {
             stateMachine.holdNext = true;
@@ -493,6 +497,91 @@ class RatisAppendAcknowledgementTest {
             assertTrue(division.getRaftConf().getLogEntryIndex() < 3, "the dropped configuration is not in effect: "
                     + division.getRaftConf());
         }
+    }
+
+    /**
+     * The next requests enter the log while the first one syncs, so that their entries can share a sync (M1-51). None is
+     * acknowledged before its own sync. An entry that is in the log counts in a vote, although nothing acknowledged it.
+     */
+    @Test
+    @Timeout(60)
+    void laterAppendsEnterTheLogWhileTheFirstOneSyncs(@TempDir Path directory) throws Exception {
+        RaftPeer follower = peer("follower");
+        RaftPeer leader = peer("leader");
+        RaftPeer next = peer("next");
+        RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), follower, leader, next);
+        RaftProperties properties = properties(directory, follower);
+        RaftServerConfigKeys.Rpc.setTimeoutMin(properties, TimeDuration.valueOf(1, TimeUnit.SECONDS));
+        var stateMachine = new HeldFlushStateMachine();
+        try (RaftServer server = start(properties, follower, group, stateMachine, RaftStorage.StartupOption.FORMAT)) {
+            RaftLog log = server.getDivision(group.getGroupId()).getRaftLog();
+            stateMachine.holdNext = true;
+            var a = appendWhenReady(server, request(group, leader, follower, 1, 1, null, 0, 2, 5));
+            assertTrue(stateMachine.flushHeld.await(20, TimeUnit.SECONDS), "A reaches its flush");
+            var b = server.appendEntriesAsync(request(group, leader, follower, 2, 1, termIndex(1, 2), 3, 4, 5));
+            var c = server.appendEntriesAsync(request(group, leader, follower, 3, 1, termIndex(1, 4), 5, 5, 5));
+            var repeated = server.appendEntriesAsync(request(group, leader, follower, 4, 1, termIndex(1, 4), 5, 5, 5));
+            await(() -> hasTerm(log, 1, 5), "C is in the log while A syncs");
+            var heartbeat = server.appendEntriesAsync(request(group, leader, follower, 5, 1, termIndex(1, 5), 1, 0, 5))
+                    .get(20, TimeUnit.SECONDS);
+            assertEquals(-1, heartbeat.getMatchIndex(), "nothing is synced");
+            TimeUnit.MILLISECONDS.sleep(1200);
+            assertFalse(vote(server, group, next, follower, 2, termIndex(1, 4)), "the voter's log ends at index 5");
+            assertTrue(vote(server, group, next, follower, 3, termIndex(1, 5)));
+            for (var reply : List.of(a, b, c, repeated)) {
+                assertFalse(reply.isDone(), "no reply before the sync");
+            }
+            assertEquals(-1, log.getLastCommittedIndex());
+            stateMachine.release.complete(null);
+            for (var reply : List.of(a, b, c, repeated)) {
+                assertEquals(AppendResult.NOT_LEADER, reply.get(20, TimeUnit.SECONDS).getResult(), "the voter voted since");
+            }
+            var after = server.appendEntriesAsync(request(group, next, follower, 6, 3, termIndex(1, 5), 6, 6, 5))
+                    .get(20, TimeUnit.SECONDS);
+            assertEquals(6, after.getMatchIndex());
+        }
+        assertEquals(List.of("t1/0", "t1/1", "t1/2", "t1/3", "t1/4", "t1/5", "t3/6"), durableLog(properties, follower,
+                group, new HeldFlushStateMachine(), 0), "the log on disk after a restart");
+    }
+
+    /** Two leaders replace the tail while the first truncation still waits: each one bounds what counts as flushed. */
+    @Test
+    @Timeout(60)
+    void twoTruncationsCanWait(@TempDir Path directory) throws Exception {
+        RaftPeer follower = peer("follower");
+        RaftPeer second = peer("second");
+        RaftPeer third = peer("third");
+        RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), follower, second, third);
+        RaftProperties properties = properties(directory, follower);
+        var stateMachine = new HeldFlushStateMachine();
+        try (RaftServer server = start(properties, follower, group, stateMachine, RaftStorage.StartupOption.FORMAT)) {
+            RaftLog log = server.getDivision(group.getGroupId()).getRaftLog();
+            appendWhenReady(server, request(group, second, follower, 1, 1, null, 0, 5, 0)).get(20, TimeUnit.SECONDS);
+            stateMachine.holdTruncate = true;
+            var b = server.appendEntriesAsync(request(group, second, follower, 2, 2, termIndex(1, 2), 3, 5, 0));
+            assertTrue(stateMachine.truncateHeld.await(20, TimeUnit.SECONDS), "B truncates at 3");
+            await(() -> hasTerm(log, 2, 5), "B is in the log cache");
+            var c = server.appendEntriesAsync(request(group, third, follower, 3, 3, termIndex(2, 3), 4, 6, 0));
+            await(() -> hasTerm(log, 3, 6), "C is in the log cache");
+            assertTrue(log.getFlushIndex() < 3, "flushed up to " + log.getFlushIndex());
+            assertFalse(b.isDone() || c.isDone());
+            stateMachine.releaseTruncate.complete(null);
+            assertEquals(6, c.get(20, TimeUnit.SECONDS).getMatchIndex());
+            assertEquals(6, log.getFlushIndex());
+        }
+        assertEquals(List.of("t1/0", "t1/1", "t1/2", "t2/3", "t3/4", "t3/5", "t3/6"), durableLog(properties, follower,
+                group, new HeldFlushStateMachine(), 0), "the log on disk after a restart");
+    }
+
+    private static boolean vote(RaftServer server, RaftGroup group, RaftPeer candidate, RaftPeer voter, long term,
+            TermIndexProto last) throws IOException {
+        return server.requestVote(RequestVoteRequestProto.newBuilder()
+                .setServerRequest(RaftRpcRequestProto.newBuilder()
+                        .setRequestorId(candidate.getId().toByteString())
+                        .setReplyId(voter.getId().toByteString())
+                        .setRaftGroupId(RaftGroupIdProto.newBuilder().setId(group.getGroupId().toByteString()))
+                        .setCallId(term))
+                .setCandidateTerm(term).setCandidateLastEntry(last).build()).getServerReply().getSuccess();
     }
 
     /** A failed write fails the queued write that relies on it, and no later one (M1-25). */
@@ -562,6 +651,85 @@ class RatisAppendAcknowledgementTest {
                 new HeldFlushStateMachine(), 0), "the log on disk after a restart");
     }
 
+    /**
+     * A voter wins an election while its log still truncates (M1-53). The flush index falls only when the truncation
+     * ends, and the entry with which the leader starts its term lies below the old one. The leader must not count that
+     * entry as its own before it is written: with one follower it would be committed with a single durable copy.
+     *
+     * <p>A follower starts no election by itself while an append is in progress, and the append waits for the truncation.
+     * But a vote request of a later term makes it forget the appends in progress. It also accepts a request to start an
+     * election, although a correct leader sends none before the voter has acknowledged its whole log.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @Timeout(90)
+    void aNewLeaderDoesNotCountAnEntryBehindAPendingTruncation(boolean requested, @TempDir Path directory)
+            throws Exception {
+        RaftPeer candidate = peer("candidate");
+        RaftPeer voter = peer("voter");
+        RaftPeer next = peer("next");
+        RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), candidate, voter, next);
+        RaftProperties properties = properties(directory.resolve("candidate"), candidate);
+        RaftProperties others = properties(directory.resolve("voter"), voter);
+        // Both follow as long as they hear from the leaders that the test plays, and then vote for another one.
+        for (var each : List.of(properties, others)) {
+            RaftServerConfigKeys.Rpc.setTimeoutMin(each, TimeDuration.valueOf(1, TimeUnit.SECONDS));
+            RaftServerConfigKeys.Rpc.setTimeoutMax(each, TimeDuration.valueOf(2, TimeUnit.SECONDS));
+        }
+        var stateMachine = new HeldFlushStateMachine();
+        try (RaftServer other = start(others, voter, group,
+                new HeldFlushStateMachine(), RaftStorage.StartupOption.FORMAT);
+                RaftServer server = start(properties, candidate, group, stateMachine,
+                        RaftStorage.StartupOption.FORMAT)) {
+            var division = server.getDivision(group.getGroupId());
+            RaftLog log = division.getRaftLog();
+            RaftLog othersLog = other.getDivision(group.getGroupId()).getRaftLog();
+            var old = appendWhenReady(server, request(group, voter, candidate, 1, 1, null, 0, 5, 0))
+                    .get(20, TimeUnit.SECONDS);
+            assertEquals(5, old.getMatchIndex(), "entries 0..5 of term 1 are durable");
+            // Ratis does not count the vote of a voter whose log is empty.
+            appendWhenReady(other, request(group, next, voter, 1, 1, null, 0, 2, 0)).get(20, TimeUnit.SECONDS);
+
+            stateMachine.holdTruncate = true;
+            server.appendEntriesAsync(request(group, next, candidate, 2, 2, termIndex(1, 2), 3, 4, 0));
+            assertTrue(stateMachine.truncateHeld.await(20, TimeUnit.SECONDS), "the log truncates at 3");
+            await(() -> hasTerm(log, 2, 4), "the entries of term 2 are in the log cache");
+            if (requested) {
+                assertTrue(server.startLeaderElection(StartLeaderElectionRequestProto.newBuilder()
+                        .setServerRequest(request(group, next, candidate, 3, 2, null, 1, 0, 0).getServerRequest())
+                        .setLeaderLastEntry(termIndex(2, 4)).build()).getServerReply().getSuccess());
+            } else {
+                assertFalse(server.requestVote(RequestVoteRequestProto.newBuilder()
+                        .setServerRequest(request(group, voter, candidate, 3, 3, null, 1, 0, 0).getServerRequest())
+                        .setCandidateTerm(3).setCandidateLastEntry(termIndex(1, 2)).build()).getServerReply()
+                        .getSuccess(), "the other voter's log is behind");
+            }
+            await(() -> division.getInfo().isLeader()
+                    && othersLog.getLastEntryTermIndex().getTerm() == division.getInfo().getCurrentTerm()
+                    && othersLog.getFlushIndex() == othersLog.getLastEntryTermIndex().getIndex(),
+                    "the voter wins, and the other one holds its first entry");
+            long start = othersLog.getFlushIndex();
+            assertTrue(hasTerm(log, division.getInfo().getCurrentTerm(), start), "that entry is in the leader's cache");
+            TimeUnit.MILLISECONDS.sleep(1_000);
+            assertTrue(log.getLastCommittedIndex() < 3, "the leader's own entries are not written, only one other voter "
+                    + "holds them, and still it committed up to " + log.getLastCommittedIndex());
+            assertTrue(stateMachine.getLastAppliedTermIndex().getIndex() < 3, "nothing from index 3 on is applied");
+            assertTrue(log.getFlushIndex() < 3, "nothing from index 3 on is flushed: " + log.getFlushIndex());
+
+            stateMachine.releaseTruncate.complete(null);
+            await(() -> log.getLastCommittedIndex() >= start, "it commits once its log is durable");
+            assertTrue(log.getFlushIndex() >= start);
+        }
+    }
+
+    private static void await(java.util.function.BooleanSupplier condition, String what) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (!condition.getAsBoolean()) {
+            assertTrue(System.nanoTime() < deadline, what);
+            TimeUnit.MILLISECONDS.sleep(10);
+        }
+    }
+
     /** gRPC delivers the requests of two streams on two threads. */
     private static CompletableFuture<AppendEntriesReplyProto> onItsOwnThread(RaftServer server,
             AppendEntriesRequestProto request) {
@@ -613,8 +781,19 @@ class RatisAppendAcknowledgementTest {
         return TermIndexProto.newBuilder().setTerm(term).setIndex(index).build();
     }
 
+    /** Ratis initializes the state machine right before it opens the log. */
+    private static class MarkedStateMachine extends BaseStateMachine {
+        @Override
+        public void initialize(RaftServer server, RaftGroupId groupId, RaftStorage storage) throws IOException {
+            super.initialize(server, groupId, storage);
+            var snapshot = getLatestSnapshot();
+            LogMarks.accept(storage.getStorageDir().getRoot().toPath(),
+                    snapshot == null ? -1 : snapshot.getTermIndex().getIndex());
+        }
+    }
+
     /** Holds the next log flush, or the next log truncation, until released, and can fail the append of one entry. */
-    private static final class HeldFlushStateMachine extends BaseStateMachine implements StateMachine.DataApi {
+    private static final class HeldFlushStateMachine extends MarkedStateMachine implements StateMachine.DataApi {
         private final CountDownLatch flushHeld = new CountDownLatch(1);
         private final CompletableFuture<Void> release = new CompletableFuture<>();
         private volatile boolean holdNext;
@@ -655,7 +834,7 @@ class RatisAppendAcknowledgementTest {
     }
 
     /** A state machine that reports a snapshot at the given position and has applied up to it. */
-    private static final class SnapshotStateMachine extends BaseStateMachine {
+    private static final class SnapshotStateMachine extends MarkedStateMachine {
         private final TermIndex snapshot;
 
         SnapshotStateMachine(TermIndex snapshot) {
@@ -685,7 +864,7 @@ class RatisAppendAcknowledgementTest {
     }
 
     /** A state machine whose install of the leader's base never ends. */
-    private static final class InstallingStateMachine extends BaseStateMachine {
+    private static final class InstallingStateMachine extends MarkedStateMachine {
         @Override
         public CompletableFuture<TermIndex> notifyInstallSnapshotFromLeader(RoleInfoProto role, TermIndex first) {
             return new CompletableFuture<>();

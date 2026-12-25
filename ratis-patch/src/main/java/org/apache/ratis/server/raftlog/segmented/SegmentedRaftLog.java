@@ -18,7 +18,8 @@
 /*
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java at tag ratis-3.2.1):
- * openImpl lets the cache of every segment that is closed on disk at a restart be evicted.
+ * openImpl lets the cache of every segment that is closed on disk at a restart be evicted, and truncateImpl tells the
+ * worker of a truncation before it changes the cache (M1-53), with the term of the entry before it (M1-51).
  * Upstream report: RATIS-2879. The complete change is ratis-patch/SegmentedRaftLog.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.raftlog.segmented;
@@ -374,11 +375,16 @@ public final class SegmentedRaftLog extends RaftLogBase {
   protected CompletableFuture<Long> truncateImpl(long index) {
     checkLogState();
     try(AutoCloseableLock writeLock = writeLock()) {
+      // HisarDB patch (M1-53): the cache changes now, and the flush index only when the worker has truncated the files.
+      fileLogWorker.beginTruncation(index);
       SegmentedRaftLogCache.TruncationSegments ts = cache.truncate(index);
       if (ts != null) {
-        Task task = fileLogWorker.truncate(ts, index);
+        // HisarDB patch (M1-51): read now, because the cache may hold a later truncation by the time this one runs.
+        final TermIndex last = cache.getLastTermIndex();
+        Task task = fileLogWorker.truncate(ts, index, last != null && last.getIndex() == index - 1 ? last.getTerm() : 0);
         return task.getFuture();
       }
+      fileLogWorker.endTruncation(index);
     }
     return CompletableFuture.completedFuture(index);
   }

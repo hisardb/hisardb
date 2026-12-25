@@ -16,7 +16,8 @@ class PointFirstStartDiskFaultIT {
 
     @ParameterizedTest
     @CsvSource({"ext4, voter.lock", "ext4, voter-starting", "ext4, voter-genesis", "ext4, checkpoints", "ext4, points",
-            "ext4, points/CURRENT", "ext4, raft", "ext4, raft/GROUP", "ext4, raft/GROUP/current/raft-meta.conf",
+            "ext4, points/CURRENT", "ext4, raft", "ext4, raft/GROUP", "ext4, raft/GROUP/log-mark",
+            "xfs, raft/GROUP/log-mark", "ext4, raft/GROUP/current/raft-meta.conf",
             "ext4, raft/GROUP/current/raft-meta.tmp", "ext4, raft/GROUP/current/raft-meta",
             "ext4, raft/GROUP/in_use.lock", "ext4, raft/GROUP/current/log_inprogress_0",
             "ext4, raft/GROUP/current/raft-meta.conf+", "xfs, voter-genesis", "xfs, points/CURRENT",

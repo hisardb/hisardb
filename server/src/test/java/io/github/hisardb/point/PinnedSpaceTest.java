@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import com.google.protobuf.ByteString;
 import java.io.IOException;
@@ -36,11 +37,22 @@ class PinnedSpaceTest {
 
     @Test
     void theLimitInBytesBoundsWhatARenewingClientCosts() throws Exception {
+        // The limit has to hold in every run. How far the tables grow without it depends on when RocksDB compacts in the
+        // background, and in a rare run that stays within the bound too. Then the run shows nothing and is repeated.
+        for (int run = 1; run <= 5; run++) {
+            if (exceedsWithoutTheLimitOnly(run)) {
+                return;
+            }
+        }
+        fail("the load would exceed the bound without the limit");
+    }
+
+    private boolean exceedsWithoutTheLimitOnly(int run) throws Exception {
         long[] peaks = new long[3];
         try (var threads = Executors.newFixedThreadPool(3)) {
-            var runs = List.of(threads.submit(() -> peak("without", false, LIMIT)),
-                    threads.submit(() -> peak("bounded", true, LIMIT)),
-                    threads.submit(() -> peak("unbounded", true, Long.MAX_VALUE)));
+            var runs = List.of(threads.submit(() -> peak("without-" + run, false, LIMIT)),
+                    threads.submit(() -> peak("bounded-" + run, true, LIMIT)),
+                    threads.submit(() -> peak("unbounded-" + run, true, Long.MAX_VALUE)));
             for (int i = 0; i < peaks.length; i++) {
                 peaks[i] = runs.get(i).get();
             }
@@ -52,7 +64,7 @@ class PinnedSpaceTest {
                 + " without a limit%n", without >> 20, bounded >> 20, LIMIT >> 20, unbounded >> 20);
         long allowed = without + LIMIT * 5 / 2;
         assertTrue(bounded <= allowed, "at most " + (allowed >> 20) + " MB");
-        assertTrue(unbounded > allowed, "the load would exceed it without the limit");
+        return unbounded > allowed;
     }
 
     private long peak(String name, boolean scans, long limit) throws Exception {
