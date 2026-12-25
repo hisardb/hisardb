@@ -104,6 +104,27 @@ final class PointRecoveryWitness {
         return readCheckpoint(checkpoint, incarnation, expectedBinding).position();
     }
 
+    /** The step that ended the group, if the state in {@code data} holds it. Nothing is verified or modified. */
+    static java.util.Optional<Succession> readEnd(Path data) throws IOException {
+        RocksDB.loadLibrary();
+        var handles = new ArrayList<ColumnFamilyHandle>();
+        try (var logger = new SilentLogger(); var options = RocksPointStore.writableOptions();
+                var familyOptions = new ColumnFamilyOptions()) {
+            options.setLogger(logger).setParanoidChecks(true)
+                    .setWalRecoveryMode(WALRecoveryMode.AbsoluteConsistency);
+            var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions));
+            try (var db = RocksDB.openReadOnly(options, data.toString(), descriptors, handles)) {
+                try {
+                    return RocksPointStore.readEnd(db, handles.getFirst());
+                } finally {
+                    handles.forEach(ColumnFamilyHandle::close);
+                }
+            }
+        } catch (RocksDBException failure) {
+            throw new IOException("Could not read the end of the group from " + data, failure);
+        }
+    }
+
     /**
      * What a read-only open of a checkpoint shows: its durable position and the whole-file checksum RocksDB recorded
      * for each table that has one, keyed by file name (ADR 0009 decision B4).

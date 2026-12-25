@@ -17,8 +17,10 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -41,6 +43,8 @@ import org.apache.ratis.protocol.RaftPeerId;
  * the voter has its ID, it has fixed the IDs of all three first voters, it has begun.
  */
 final class RangeDirectory implements AutoCloseable {
+    private static final System.Logger LOG = System.getLogger(RangeDirectory.class.getName());
+
     static final String LOCK_FILE = "range.lock";
     static final String RECORD = "range-record";
     /** In the directory of a group: its voters by node and ID, written once. */
@@ -75,8 +79,8 @@ final class RangeDirectory implements AutoCloseable {
      */
     record Held(ByteString voterId, Map<String, ByteString> voters, boolean begun) {}
 
-    /** {@code step} led to the group; the first one has none. */
-    private record Place(long number, RaftGroup group, Succession step) {}
+    /** {@code step} led to the group, which began with the state at {@code from}. The first group has neither. */
+    private record Place(long number, RaftGroup group, Succession step, PointRecoveryWitness.Position from) {}
 
     private final Path root;
     private final DirectoryLock lock;
@@ -99,7 +103,7 @@ final class RangeDirectory implements AutoCloseable {
         this.lock = lock;
         this.localId = localId;
         this.first = group;
-        this.place = new Place(1, group, null);
+        this.place = new Place(1, group, null, null);
         this.incarnation = incarnation;
         this.ownership = ownership;
         this.hook = hook;
@@ -147,7 +151,7 @@ final class RangeDirectory implements AutoCloseable {
         return owning(root, localId, group, incarnation, ownership, hook, range -> {
             long begun = range.readRecord();
             range.removeUnfinished();
-            long newest = range.newestGroup();
+            long newest = range.groups().stream().mapToLong(Long::longValue).max().orElse(0);
             if (begun == 0) {
                 if (newest > 1) {
                     throw new StorageErrors.CheckFailed("The voter's record says that it never began and there is a"
@@ -372,7 +376,8 @@ final class RangeDirectory implements AutoCloseable {
             removeUnfinished();
             Path filling = Files.createDirectory(root.resolve(NEXT_PREFIX + step.number()));
             var encoded = step.encode();
-            store(filling, STEP, seal(ByteBuffer.allocate(2 * Integer.BYTES + encoded.size()).putInt(STEP_MAGIC)
+            store(filling, STEP, seal(ByteBuffer.allocate(2 * Integer.BYTES + 2 * Long.BYTES + encoded.size())
+                    .putInt(STEP_MAGIC).putLong(image.published().term()).putLong(image.published().index())
                     .put(encoded.asReadOnlyByteBuffer())));
             SuccessorDirectory.fill(filling, step, localId, incarnation, ownership, now.voterId(), image,
                     memory);
@@ -381,10 +386,76 @@ final class RangeDirectory implements AutoCloseable {
             StoreGenerations.syncDirectory(root);
             hook.at(Step.APPEARED);
         }
-        if (!step.equals(readStep(directory))) {
+        if (!step.equals(readStart(directory).step())) {
             throw new StorageErrors.CheckFailed("The directory of the next group came from another step: " + directory);
         }
         enter(step.number());
+    }
+
+    /** Whether {@code step} has this voter among those that go on. */
+    boolean goesOn(Succession step) {
+        return held.voterId().equals(step.membership().voters().get(localId.toString()));
+    }
+
+    /**
+     * Goes on in the next group if the voter's own base holds the end of its group and the step names this voter. No
+     * instance of the voter may exist. So a step that was cut short is finished even if the old group could not start
+     * any more. Returns whether the voter is in another group now. A base that cannot be used is left to the start of
+     * the old group, which can get a new one from a peer.
+     */
+    synchronized boolean succeedFromBase(StoreMemory memory) throws IOException {
+        requireOpen();
+        Path base = groupDirectory().resolve(BaseRebuild.ROOT);
+        try {
+            var data = CheckpointPublisher.pointedData(base);
+            var step = data.isEmpty() ? null : PointRecoveryWitness.readEnd(data.get()).orElse(null);
+            if (step == null || !goesOn(step)) {
+                return false;
+            }
+            var identity = LocalCheckpoints.identity(group(), incarnation, ownership);
+            // This verifies the image.
+            try (var images = LocalCheckpoints.openPublisher(base, identity)) {
+                var image = images.current();
+                if (image.isEmpty()) {
+                    return false;
+                }
+                succeed(step, new SuccessorDirectory.Image(image.get(), identity), memory);
+                return true;
+            }
+        } catch (IOException failed) {
+            if (StorageErrors.isIoError(failed)) {
+                throw failed;
+            }
+            LOG.log(System.Logger.Level.WARNING, "The voter of " + ownership.rangeId() + " cannot go on in the next group"
+                    + " from its own base", failed);
+            return false;
+        }
+    }
+
+    /**
+     * The index of the entry that the group began with, while the directories of older groups are still here; otherwise
+     * empty. They may go once the group has committed a later entry (ADR 0014 decision 8).
+     */
+    synchronized java.util.OptionalLong keepsOlderUntilBeyond() throws IOException {
+        var in = place;
+        if (closed || in.from() == null || older().isEmpty()) {
+            return java.util.OptionalLong.empty();
+        }
+        return java.util.OptionalLong.of(in.from().index());
+    }
+
+    /** Deletes the directories of the groups before this one. Only for a caller that knows that this one has committed. */
+    synchronized void removeOlder() throws IOException {
+        requireOpen();
+        for (Path directory : older()) {
+            CheckpointStage.deleteTree(directory);
+        }
+        StoreGenerations.syncDirectory(root);
+    }
+
+    private List<Path> older() throws IOException {
+        long current = place.number();
+        return groups().stream().filter(number -> number < current).map(this::groupDirectory).toList();
     }
 
     /** From now on the voter is in the group with this number, whose directory is complete. */
@@ -392,12 +463,14 @@ final class RangeDirectory implements AutoCloseable {
         // The rename may have failed after it took effect.
         StoreGenerations.syncDirectory(root);
         // The first group is known from the keyspace map.
-        var step = number == 1 ? null : readStep(groupDirectory(number));
+        var start = number == 1 ? null : readStart(groupDirectory(number));
+        var step = start == null ? null : start.step();
         if (step != null && (step.number() != number || !step.rangeId().equals(ownership.rangeId()))) {
             throw new StorageErrors.CheckFailed("The directory of the group " + number + " belongs to the group "
                     + step.number() + " of the range " + step.rangeId() + ": " + root);
         }
-        var next = step == null ? new Place(1, first, null) : new Place(number, step.group(), step);
+        var next = step == null ? new Place(1, first, null, null)
+                : new Place(number, step.group(), step, start.from());
         var entered = load(next, true);
         if (readRecord() < number) {
             writeRecord(number);
@@ -407,12 +480,16 @@ final class RangeDirectory implements AutoCloseable {
         held = entered;
     }
 
-    private static Succession readStep(Path directory) throws IOException {
+    /** The step that led to a group and the position of the state that it began with. */
+    private record Start(Succession step, PointRecoveryWitness.Position from) {}
+
+    private static Start readStart(Path directory) throws IOException {
         String damaged = "The step that led to the group is lost or damaged";
         var body = unseal(directory.resolve(STEP), MAX_VOTERS_BYTES, damaged);
         try {
             if (body.getInt() == STEP_MAGIC) {
-                return Succession.decode(ByteString.copyFrom(body));
+                var from = new PointRecoveryWitness.Position(body.getLong(), body.getLong());
+                return new Start(Succession.decode(ByteString.copyFrom(body)), from);
             }
         } catch (BufferUnderflowException | IllegalArgumentException malformed) {
             throw new StorageErrors.CheckFailed(damaged + ": " + directory, malformed);
@@ -420,9 +497,9 @@ final class RangeDirectory implements AutoCloseable {
         throw new StorageErrors.CheckFailed("The step that led to the group has another format: " + directory);
     }
 
-    /** The highest number of a group that has a directory, or 0. */
-    private long newestGroup() throws IOException {
-        long newest = 0;
+    /** The numbers of the groups that have a directory. */
+    private List<Long> groups() throws IOException {
+        var numbers = new ArrayList<Long>();
         try (var directories = Files.newDirectoryStream(root, GROUP_PREFIX + "*")) {
             for (Path directory : directories) {
                 String name = directory.getFileName().toString();
@@ -435,10 +512,10 @@ final class RangeDirectory implements AutoCloseable {
                 if (number < 1 || !name.equals(GROUP_PREFIX + number)) {
                     throw new StorageErrors.CheckFailed("The range's directory holds an unknown group: " + directory);
                 }
-                newest = Math.max(newest, number);
+                numbers.add(number);
             }
         }
-        return newest;
+        return numbers;
     }
 
     /** Fixes the first voters for good. Repeating it with the same ones changes nothing. */

@@ -61,6 +61,13 @@ final class RatisPointHost implements AutoCloseable {
     /** How often a first voter asks the others, and how long it waits for their answers. */
     private static final Duration FOUNDING_INTERVAL = Duration.ofMillis(200);
     private static final Duration FOUNDING_DEADLINE = Duration.ofSeconds(2);
+    /** How long a voter whose group has ended waits for an image of the end before it starts afresh. */
+    private static final Duration SUCCEED_DEADLINE = Duration.ofMinutes(1);
+    /**
+     * How long a voter of a group that has ended waits for the other voters that go on ({@link
+     * RatisPointNode#awaitEndKnownTo}). A voter that does not answer for so long is away, and catches up from a peer.
+     */
+    private static final Duration END_KNOWN_DEADLINE = Duration.ofSeconds(2);
 
     private static final System.Logger LOG = System.getLogger(RatisPointHost.class.getName());
 
@@ -74,6 +81,10 @@ final class RatisPointHost implements AutoCloseable {
         RETIRING,
         /** No instance exists; the next one starts, now or after a pause. */
         RECOVERING,
+        /** The group has ended and this voter goes on in the next one (ADR 0014 decision 5). */
+        MOVING,
+        /** The group has ended and the next one does not name this voter. It only keeps the state. */
+        ENDED,
         CLOSED
     }
 
@@ -86,7 +97,17 @@ final class RatisPointHost implements AutoCloseable {
         /** The old instance has ended and released its directory. */
         RELEASED,
         /** The fresh instance serves. */
-        RECOVERED
+        RECOVERED,
+        /** The group has ended and nothing of the next one is here yet. */
+        ENDED,
+        /** The next group has its directory and the old instance still runs. */
+        FILLED,
+        /** The old instance has ended and released its directory; the next group has not started. */
+        LEFT,
+        /** The voter serves in the next group. */
+        MOVED,
+        /** The next group has committed, and the directories of older ones are deleted. */
+        FORGOTTEN
     }
 
     @FunctionalInterface
@@ -141,6 +162,7 @@ final class RatisPointHost implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicReference<SnapshotPeers> snapshots;
     private volatile Hook hook = (group, step) -> {};
     private volatile RangeDirectory.Hook foundingHook = step -> {};
+    private volatile boolean staysInEndedGroups;
     private volatile boolean closed;
     /** One founding is given up at a time. */
     private final Object givingUp = new Object();
@@ -458,6 +480,11 @@ final class RatisPointHost implements AutoCloseable {
         this.foundingHook = Objects.requireNonNull(hook, "hook");
     }
 
+    /** Test seam: voters do not go on in the next group, as if none of them had got that far. Set before they are added. */
+    void stayInEndedGroups() {
+        this.staysInEndedGroups = true;
+    }
+
     /** Closes every voter in order, then the peer endpoint. A recovery under way ends first. */
     @Override
     public void close() throws IOException {
@@ -542,10 +569,19 @@ final class RatisPointHost implements AutoCloseable {
             served = new Founding.Served(opened, voter.group(), voter.allowPeerMessage());
             ranges.put(rangeKey(), served);
             if (opened.held().begun()) {
+                finishStep();
                 return true;
             }
             startFounding();
             return false;
+        }
+
+        /** Finishes a step to the next group that a stop cut short, before anything of the old group starts. */
+        private void finishStep() throws IOException {
+            if (range != null && !staysInEndedGroups && range.succeedFromBase(limits.memory())) {
+                LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " goes on in the group "
+                        + range.membership().number());
+            }
         }
 
         synchronized void startFounding() {
@@ -707,7 +743,8 @@ final class RatisPointHost implements AutoCloseable {
         }
 
         private String preferredLeader() {
-            return map == null ? null : map.range(groupId().getUuid()).preferredLeader();
+            String later = range == null ? null : range.preferredLeader();
+            return later != null || map == null ? later : map.range(groupId().getUuid()).preferredLeader();
         }
 
         synchronized RatisPointNode node() {
@@ -726,10 +763,11 @@ final class RatisPointHost implements AutoCloseable {
             }
             RatisPointNode started = null;
             try {
-                started = RatisPointNode.launchHosted(directory(), localId, voter.group(), voter.incarnation(),
+                started = RatisPointNode.launchHosted(directory(), localId,
+                        range == null ? voter.group() : range.group(), voter.incarnation(),
                         voter.ownership(), voter.beforeLogFlush(), voter.beforeWrite(), voter.allowPeerMessage(), option, tuning,
                         new RatisPointNode.Hosting(peers, instance, limits, preferredLeader(),
-                                range == null ? null : range.membership()));
+                                range == null ? null : range.membership(), instance::ended));
                 return started;
             } finally {
                 if (started == null) {
@@ -748,6 +786,13 @@ final class RatisPointHost implements AutoCloseable {
                     }
                     notifyAll();
                 }
+                if (started != null && range != null) {
+                    var serving = started;
+                    if (range.membership().number() > 1) {
+                        Thread.ofPlatform().daemon().name("hisardb-voter-forgets-" + groupId())
+                                .start(() -> forgetOlder(serving));
+                    }
+                }
             }
         }
 
@@ -760,8 +805,8 @@ final class RatisPointHost implements AutoCloseable {
                     return;
                 }
                 synchronized (this) {
-                    if (state != State.SERVING) {
-                        // The host closes the voter.
+                    if (state != State.SERVING && state != State.ENDED) {
+                        // The host closes the voter, or it leaves the group anyway.
                         return;
                     }
                     state = State.RETIRING;
@@ -794,6 +839,114 @@ final class RatisPointHost implements AutoCloseable {
                         supervisor = null;
                     }
                     notifyAll();
+                }
+            }
+        }
+
+        /** Runs on a thread of its own from the end of an instance's group until the voter serves in the next one. */
+        private void goOn(Instance instance, Succession step) {
+            try {
+                var ending = awaitLaunched(instance);
+                if (ending == null) {
+                    return;
+                }
+                synchronized (this) {
+                    if (state != State.SERVING || node != ending) {
+                        // The instance restarts or closes. The next one hears of the end again.
+                        return;
+                    }
+                    if (!range.goesOn(step)) {
+                        state = State.ENDED;
+                        notifyAll();
+                        return;
+                    }
+                    state = State.MOVING;
+                    supervisor = Thread.currentThread();
+                    notifyAll();
+                }
+                LOG.log(System.Logger.Level.INFO, "The group " + step.ended() + " of the range " + groupId()
+                        + " has ended. The voter goes on in the group " + step.number());
+                hook.at(groupId(), Step.ENDED);
+                try {
+                    ending.succeed(range, step, limits.memory(), System.nanoTime() + SUCCEED_DEADLINE.toNanos(),
+                            () -> closed);
+                    synchronized (this) {
+                        // The fresh instance follows no failure.
+                        pause.succeeded();
+                    }
+                    hook.at(groupId(), Step.FILLED);
+                    var staying = new java.util.HashSet<>(step.membership().voters().keySet());
+                    staying.retainAll(ending.machine().membership().voters().keySet());
+                    ending.awaitEndKnownTo(staying, System.nanoTime() + END_KNOWN_DEADLINE.toNanos(), () -> closed);
+                } catch (IOException | RuntimeException failed) {
+                    if (StorageErrors.isIoError(failed)) {
+                        throw failed;
+                    }
+                    // A fresh instance finds the end in its base or its log and tries again.
+                    LOG.log(System.Logger.Level.WARNING, "The next group of " + groupId() + " could not be prepared",
+                            failed);
+                    synchronized (this) {
+                        failure = failed;
+                    }
+                }
+                synchronized (this) {
+                    if (closed) {
+                        // The close ends the instance.
+                        return;
+                    }
+                    node = null;
+                }
+                retire(ending, ending.logOpen() ? (Long) System.nanoTime() : instance.logOpenAt);
+                limits.ended(groupId());
+                hook.at(groupId(), Step.LEFT);
+                if (recover()) {
+                    LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " serves in the group "
+                            + range.membership().number());
+                    hook.at(groupId(), Step.MOVED);
+                }
+            } catch (TimeoutException late) {
+                processStop.stop("The voter of " + groupId() + " did not leave its group within " + retireDeadline, late);
+            } catch (Throwable failed) {
+                notReleased |= failed instanceof RatisPointNode.NotReleased;
+                processStop.stop("The voter of " + groupId() + " could not go on in the next group", failed);
+            } finally {
+                synchronized (this) {
+                    if (supervisor == Thread.currentThread()) {
+                        supervisor = null;
+                    }
+                    notifyAll();
+                }
+            }
+        }
+
+        /**
+         * Runs on a thread of its own for an instance of a later group, and deletes the directories of the older groups
+         * once this group has committed an entry (ADR 0014 decision 8). Until then one voter may hold the only copy of
+         * the state at the end.
+         */
+        private void forgetOlder(RatisPointNode serving) {
+            try {
+                var from = range.keepsOlderUntilBeyond();
+                if (from.isEmpty()) {
+                    return;
+                }
+                while (serving.machine().appliedTermIndex().getIndex() <= from.getAsLong()) {
+                    synchronized (this) {
+                        if (closed || node != serving) {
+                            return;
+                        }
+                        TimeUnit.MILLISECONDS.timedWait(this, 200);
+                    }
+                }
+                range.removeOlder();
+                hook.at(groupId(), Step.FORGOTTEN);
+            } catch (StorageErrors.Inactive closing) {
+                // The next start does it.
+            } catch (Throwable failed) {
+                if (StorageErrors.isIoError(failed)) {
+                    processStop.stop("The older groups of " + groupId() + " could not be deleted", failed);
+                } else {
+                    LOG.log(System.Logger.Level.WARNING, "The older groups of " + groupId() + " are not deleted", failed);
                 }
             }
         }
@@ -842,6 +995,7 @@ final class RatisPointHost implements AutoCloseable {
                     pause.failed();
                 }
                 try {
+                    finishStep();
                     launch(StartupOption.RECOVER);
                 } catch (IOException | RuntimeException failed) {
                     if (failed instanceof RatisPointNode.NotReleased || StorageErrors.isIoError(failed)) {
@@ -916,6 +1070,7 @@ final class RatisPointHost implements AutoCloseable {
         /** Guarded by the slot. */
         private boolean launched;
         private volatile RatisPointNode node;
+        private final AtomicBoolean leaving = new AtomicBoolean();
         /** A time at which the log was open when the instance asked for its restart, or null. */
         private volatile Long logOpenAt;
 
@@ -926,6 +1081,19 @@ final class RatisPointHost implements AutoCloseable {
         @Override
         public void stop(String reason, Throwable cause) {
             processStop.stop(reason, cause);
+        }
+
+        /** The group of this instance has ended. The caller holds the voter's monitor. */
+        void ended(Succession step) {
+            if (staysInEndedGroups || !leaving.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                Thread.ofPlatform().daemon().name("hisardb-voter-next-" + slot.groupId())
+                        .start(() -> slot.goOn(this, step));
+            } catch (Throwable noThread) {
+                processStop.stop("The voter of " + slot.groupId() + " could not go on in the next group", noThread);
+            }
         }
 
         @Override

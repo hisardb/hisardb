@@ -1238,6 +1238,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
         try {
             ensureReady();
+            requireNotEnded();
             return RatisPointNode.Health.SERVING;
         } catch (IOException refused) {
             return new RatisPointNode.Health(false, stopped, refused.getMessage());
@@ -1360,6 +1361,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             if (command instanceof PointCommand.Succeed && result == PointResult.Ack.OK) {
                 // No marker of this group can prove a page or a round any more.
                 endAllViews();
+                noticeEnd();
             }
             if (command instanceof PointCommand.Bootstrap && result == PointResult.Ack.OK) {
                 if (profileMismatchStops()) {
@@ -1588,6 +1590,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /** Sets what the group owns in the keyspace map and who is in it, or null without a map. */
+    private volatile java.util.function.Consumer<Succession> endListener = step -> {};
+
     void useOwnership(Ownership ownership, Membership membership) {
         this.ownership = ownership;
         this.membership = membership;
@@ -1930,7 +1934,15 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /** The host retires this voter: the close that follows is expected. Its waits end, as in an orderly close. */
+    /**
+     * The host ends this instance, which failed stop or whose group has ended. From here only a failure that concerns
+     * the process still stops anything.
+     */
     synchronized void beginRetire() {
+        if (!stopped) {
+            stopped = true;
+            retiring = true;
+        }
         beginClose();
     }
 
@@ -2255,6 +2267,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 store = replacement;
                 setLastAppliedTermIndex(base);
                 bootstrapped = replacement.isBootstrapped();
+                noticeEnd();
                 replayThroughIndex = Math.max(replayThroughIndex, base.getIndex());
                 pendingInstall = null;
                 installTarget = null;
@@ -2357,6 +2370,40 @@ final class RatisPointStateMachine extends BaseStateMachine {
         running = true;
         if (closing) {
             closedByRatis();
+        }
+        noticeEnd();
+    }
+
+    /** {@code listener} hears of the end of the group once the node runs. It may hear it again, and must not block. */
+    void onEnd(java.util.function.Consumer<Succession> listener) {
+        this.endListener = listener;
+    }
+
+    /** Callers hold the monitor. */
+    private void noticeEnd() {
+        var end = store.ended();
+        if (running && end.isPresent()) {
+            endListener.accept(end.get().succession());
+        }
+    }
+
+    interface ImageUse {
+        void use(SuccessorDirectory.Image image) throws IOException;
+    }
+
+    /**
+     * Hands over an image that holds the last entry of the group that ended, and keeps it in place meanwhile. Waits for
+     * its checkpoint until {@code deadline} or until {@code givenUp}.
+     */
+    void withImageAtTheEnd(long deadline, java.util.function.BooleanSupplier givenUp, ImageUse use)
+            throws IOException {
+        var end = store.ended().orElseThrow();
+        checkpointCovering(end.index(), deadline, false, givenUp);
+        try (var pin = checkpoints.pin()) {
+            if (pin == null || pin.published().index() != end.index()) {
+                throw new RatisPointNode.UnavailableException("No image holds the end of the group yet");
+            }
+            use.use(new SuccessorDirectory.Image(pin.published(), checkpoints.identity()));
         }
     }
 

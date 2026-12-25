@@ -710,15 +710,22 @@ final class CheckpointPublisher implements AutoCloseable {
      * I/O error is thrown.
      */
     static java.util.Optional<PointRecoveryWitness.Position> pointerPosition(Path root) throws IOException {
+        return pointed(root).filter(record -> record.term() > 0)
+                .map(record -> new PointRecoveryWitness.Position(record.term(), record.index()));
+    }
+
+    /** The data of the image that the pointer of {@code root} names, read like the position. Nothing was verified. */
+    static java.util.Optional<Path> pointedData(Path root) throws IOException {
+        return pointed(root).map(record -> root.resolve(IMAGES).resolve(record.imageName()).resolve(CheckpointStage.DATA));
+    }
+
+    private static java.util.Optional<PointerRecord> pointed(Path root) throws IOException {
         Path pointer = root.resolve(POINTER);
         if (!Files.exists(pointer, NOFOLLOW_LINKS)) {
             return java.util.Optional.empty();
         }
         try {
-            PointerRecord record = decodePointer(readPointer(pointer));
-            return record.term() > 0
-                    ? java.util.Optional.of(new PointRecoveryWitness.Position(record.term(), record.index()))
-                    : java.util.Optional.empty();
+            return java.util.Optional.of(decodePointer(readPointer(pointer)));
         } catch (StorageErrors.BaseDamaged | StorageErrors.CheckFailed undecodable) {
             return java.util.Optional.empty();
         }

@@ -26,7 +26,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
-/** The last entry of a group in a running cluster (ADR 0014 decision 2, M2B-03a). No voter begins a successor yet. */
+/**
+ * The last entry of a group in a running cluster (ADR 0014 decision 2, M2B-03a), as a voter
+ * that the next group does not name meets it. {@link NextGroupIT} has those that go on.
+ */
 @Timeout(300)
 class GroupEndIT {
     /** The group that ends, and one that must not notice. */
@@ -43,13 +46,14 @@ class GroupEndIT {
     @Test
     void whatWasAcknowledgedLiesBeforeTheEndAndNothingFollows() throws Exception {
         try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            cluster.stayInEndedGroups = true;
             cluster.startAll();
             var written = new TreeMap<String, String>();
             cluster.fill(A, 1, 5, 10, written);
             cluster.put(B, "z", "in B", 1);
             int leader = cluster.awaitLeader(A, -1);
             var node = cluster.node(leader, A);
-            var step = replacing(node.machine().membership(), cluster.id((leader + 1) % 3).toString());
+            var step = cluster.replacing(node.machine().membership(), cluster.id((leader + 1) % 3).toString());
 
             // A command for another group of the line changes nothing, and the group goes on.
             var stale = new Succession(step.rangeId(), new UUID(3, 3), step.successor(), 2, step.voters(),
@@ -116,6 +120,7 @@ class GroupEndIT {
     @Test
     void aVoterThatWasAwayLearnsTheEndFromTheImage() throws Exception {
         try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
+            cluster.stayInEndedGroups = true;
             cluster.startAll();
             var written = new TreeMap<String, String>();
             cluster.fill(A, 1, 5, 10, written);
@@ -125,7 +130,7 @@ class GroupEndIT {
             var node = cluster.node(leader, A);
             long own = cluster.node(away, A).logProgress().flushed();
             cluster.fill(A, 100, 12, 3_500, written);
-            var step = replacing(node.machine().membership(), cluster.id(away).toString());
+            var step = cluster.replacing(node.machine().membership(), cluster.id(away).toString());
             assertEquals(PointResult.Ack.OK, submit(node, new PointCommand.Succeed(step)));
             long end = node.machine().storedIndex();
             assertEquals(end, node.takeCheckpoint(30).orElseThrow().getIndex());
@@ -244,19 +249,6 @@ class GroupEndIT {
             var voter = cluster.node(host, A);
             cluster.await(() -> voter.logProgress().applied() >= last - 1, "all voters have the log");
         }
-    }
-
-    /** The step that puts a new node in the place of {@code gone}. */
-    private static Succession replacing(Membership group, String gone) {
-        var voters = new ArrayList<Succession.Voter>();
-        group.voters().forEach((node, id) -> {
-            if (!node.equals(gone)) {
-                voters.add(new Succession.Voter(node, id, SuccessionTest.address(node.substring(node.length() - 1))));
-            }
-        });
-        voters.add(new Succession.Voter("a-new-node", VoterId.draw(), "127.0.0.1:9"));
-        return new Succession(group.rangeId(), group.groupId(), UUID.randomUUID(), group.number() + 1, voters,
-                voters.getFirst().node());
     }
 
     private static void ended(Succession step, CompletableFuture<?> request) {

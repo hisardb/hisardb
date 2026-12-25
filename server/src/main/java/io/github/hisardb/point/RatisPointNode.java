@@ -178,9 +178,12 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     }
 
     /** The server that a voter joins instead of owning one, and what the voter does once it must stop (M2-00). */
-    /** {@code preferredLeader} and {@code membership} are null in a cluster without a keyspace map. */
+    /**
+     * {@code preferredLeader} and {@code membership} are null in a cluster without a keyspace map. {@code ended} hears that
+     * the group has ended, maybe more than once, and must not block.
+     */
     record Hosting(PeerServer peers, FailStop failStop, ProcessLimits limits, String preferredLeader,
-            Membership membership) {}
+            Membership membership, Consumer<Succession> ended) {}
 
     /**
      * A failure after Ratis was asked to add the division. Its files and threads may be in use, so nothing was closed:
@@ -202,6 +205,11 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             Consumer<RaftProperties> tuning, Hosting hosting) throws IOException {
         return launch(directory, localId, group, incarnation, ownership, beforeLogFlush, beforeWrite, allowPeerMessage, option,
                 tuning, cut -> {}, Objects.requireNonNull(hosting, "hosting"));
+    }
+
+    /** The groups of one range follow each other, and their voter here counts once (ADR 0014). */
+    private static RaftGroupId limitsKey(RaftGroup group, Ownership ownership) {
+        return ownership == null ? group.getGroupId() : RaftGroupId.valueOf(ownership.rangeId());
     }
 
     private static RatisPointNode launch(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
@@ -234,7 +242,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
         // Before anything is written, so that a refused new voter leaves nothing behind.
         var limits = hosting == null ? ProcessLimits.single() : hosting.limits();
-        requireVolume(directory, raftProperties, limits, group.getGroupId(), !existing);
+        requireVolume(directory, raftProperties, limits, limitsKey(group, ownership), !existing);
         var debtLimits = replayDebtLimits(raftProperties);
         VoterGenesis owner = existing ? VoterGenesis.open(directory, localId, group, incarnation, ownership)
                 : VoterGenesis.create(directory, localId, group, incarnation, ownership);
@@ -245,7 +253,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             boolean unfinished = existing && FirstStart.unfinished(directory, group);
             if (unfinished) {
                 FirstStart.discard(directory);
-                requireVolume(directory, raftProperties, limits, group.getGroupId(), true);
+                requireVolume(directory, raftProperties, limits, limitsKey(group, ownership), true);
             }
             recovering = existing && !unfinished;
         } catch (IOException | RuntimeException | Error failure) {
@@ -305,7 +313,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                         base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())));
                 retireOldGenerations(directory, checkpointRoot, incarnation, loaded, witnesses, accepted, base);
                 // ADR 0006 decision 7: the new generation needs the reserve, now that the old ones are gone.
-                storage.requireRestartReserve(limits.toStart(group.getGroupId(), storageReserve(raftProperties)));
+                storage.requireRestartReserve(limits.toStart(limitsKey(group, ownership), storageReserve(raftProperties)));
             } else {
                 publisher = LocalCheckpoints.createPublisher(checkpointRoot, identity, publisherHook);
             }
@@ -350,6 +358,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                     checkpoints, restoredBase);
             built = machine;
             machine.useOwnership(ownership, hosting == null ? null : hosting.membership());
+            if (hosting != null) {
+                machine.onEnd(hosting.ended());
+            }
             machine.useLimits(limits);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, true);
             var profile = new ClusterProfile(followerInstall,
@@ -1884,7 +1895,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     }
 
     /**
-     * Ends this instance of a voter that failed stop, on a server that goes on (ADR 0003 decision 6, M2-00). When it
+     * Ends this instance of a voter that failed stop, on a server that goes on (ADR 0003 decision 6, M2-00), or of one
+     * whose group has ended (ADR 0014 decision 5). When it
      * returns, nothing of the instance can write to the voter's directory, and the directory is free for a new
      * instance. Otherwise it throws, or it does not return: Ratis waits for the state machine updater without a limit.
      * The caller then ends the process, which is what makes a second instance safe.
@@ -1956,6 +1968,45 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     /** Whether Ratis has not started to close the division's log. */
     boolean logOpen() {
         return raftLog.isOpened();
+    }
+
+    /**
+     * Fills the directory of the next group from this voter's image at the last entry of its group, which has ended. This
+     * instance goes on meanwhile. It waits for the image until {@code deadline} or until {@code givenUp}.
+     */
+    void succeed(RangeDirectory range, Succession step, StoreMemory memory, long deadline,
+            java.util.function.BooleanSupplier givenUp) throws IOException, InterruptedException {
+        while (true) {
+            try {
+                stateMachine.withImageAtTheEnd(deadline, givenUp,
+                        image -> range.succeed(step, image, memory));
+                return;
+            } catch (UnavailableException notYet) {
+                if (givenUp.getAsBoolean() || System.nanoTime() - deadline >= 0) {
+                    throw notYet;
+                }
+                TimeUnit.MILLISECONDS.sleep(20);
+            }
+        }
+    }
+
+    /**
+     * Waits, before this voter leaves a group that has ended, until all the voters that go on know the end. A follower
+     * learns only from a later message that an entry is committed, and a voter that is left alone could never learn it
+     * from the old group if the one that does not go on is dead. Also a voter that does not lead waits: a new leader
+     * needs its answer.
+     */
+    void awaitEndKnownTo(java.util.Set<String> nodes, long deadline, java.util.function.BooleanSupplier givenUp)
+            throws IOException, InterruptedException {
+        long end = stateMachine.storedIndex();
+        while (!givenUp.getAsBoolean() && System.nanoTime() - deadline < 0) {
+            long known = division().getCommitInfos().stream().filter(info -> info.getCommitIndex() >= end)
+                    .map(info -> info.getServer().getId().toStringUtf8()).filter(nodes::contains).distinct().count();
+            if (known == nodes.size()) {
+                return;
+            }
+            TimeUnit.MILLISECONDS.sleep(5);
+        }
     }
 
     /** Whether nothing of this instance is left that could write to the voter's directory. */

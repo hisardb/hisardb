@@ -86,6 +86,11 @@ final class LocalCheckpoints implements AutoCloseable {
                 ownership == null ? legacyIdentity(group, incarnation) : null, MAX_BYTES, hook, false);
     }
 
+    /** For an identity with a range, which no old build wrote. */
+    static CheckpointPublisher openPublisher(Path root, Identity identity) throws IOException {
+        return CheckpointPublisher.open(root, identity, null, MAX_BYTES, cut -> {}, false);
+    }
+
     /** {@link #identity(RaftGroup, ByteString, Ownership)} for a cluster without a keyspace map. */
     static Identity identity(RaftGroup group, ByteString incarnation) {
         return identity(group, incarnation, null);
@@ -286,6 +291,15 @@ final class LocalCheckpoints implements AutoCloseable {
     void useStore(RocksPointStore replacement) throws IOException {
         replacement.bindCheckpointIdentity(identity);
         this.store = replacement;
+    }
+
+    /** Keeps the published image in place, or returns null without one. */
+    CheckpointPublisher.Pin pin() throws IOException {
+        return publisher.pinIfPublished();
+    }
+
+    Identity identity() {
+        return identity;
     }
 
     java.util.Optional<CheckpointPublisher.Published> current() throws IOException {

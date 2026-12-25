@@ -449,7 +449,7 @@ final class RocksPointStore implements AutoCloseable {
                     passes);
             store.state = restored;
             store.storedProfile = readProfile(opened, handles.get(0));
-            store.ended = readEnd(opened, handles.get(0), restored.index());
+            store.ended = readEnd(opened, handles.get(0)).map(step -> new Ended(step, restored.index())).orElse(null);
             store.checkpointIdentity = expectedIdentity;
             store.pendingCheckpointBinding = pending;
             // An install reload retires the generation this one replaces only after this sync (ADR 0006 rule 2).
@@ -612,14 +612,14 @@ final class RocksPointStore implements AutoCloseable {
         }
     }
 
-    private static Ended readEnd(RocksDB db, ColumnFamilyHandle metadataFamily, long index)
+    static java.util.Optional<Succession> readEnd(RocksDB db, ColumnFamilyHandle metadataFamily)
             throws RocksDBException, IOException {
         byte[] stored = db.get(metadataFamily, SUCCESSION_KEY);
         if (stored == null) {
-            return null;
+            return java.util.Optional.empty();
         }
         try {
-            return new Ended(Succession.decode(ByteString.copyFrom(stored)), index);
+            return java.util.Optional.of(Succession.decode(ByteString.copyFrom(stored)));
         } catch (IllegalArgumentException invalid) {
             throw new StorageErrors.CheckFailed("Invalid succession in the point store", invalid);
         }

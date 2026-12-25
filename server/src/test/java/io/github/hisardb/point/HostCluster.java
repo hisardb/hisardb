@@ -224,9 +224,39 @@ final class HostCluster implements AutoCloseable {
             }
             processStops.add(host + ": " + reason + " " + text);
         };
-        return mapOf(host) == null
+        var opened = mapOf(host) == null
                 ? RatisPointHost.open(hostRoot(host), id(host), port, groups.size(), tuning, stop)
                 : RatisPointHost.open(hostRoot(host), id(host), port, maps[host], tuning, stop);
+        if (stayInEndedGroups) {
+            opened.stayInEndedGroups();
+        }
+        opened.onStep((group, step) -> steps.at(host, step));
+        return opened;
+    }
+
+    /** Voters whose group has ended do not go on in the next one. */
+    volatile boolean stayInEndedGroups;
+
+    @FunctionalInterface
+    interface HostStep {
+        void at(int host, RatisPointHost.Step step) throws IOException, InterruptedException;
+    }
+
+    /** Runs at the steps of every host that is opened from now on. */
+    volatile HostStep steps = (host, step) -> {};
+
+    /** The step that puts a new node, which does not exist, in the place of {@code gone}. */
+    Succession replacing(Membership group, String gone) {
+        var voters = new ArrayList<Succession.Voter>();
+        for (var peer : peers) {
+            String node = peer.getId().toString();
+            if (!node.equals(gone)) {
+                voters.add(new Succession.Voter(node, group.voters().get(node), peer.getAddress()));
+            }
+        }
+        voters.add(new Succession.Voter("a-new-node", VoterId.draw(), "127.0.0.1:9"));
+        return new Succession(group.rangeId(), group.groupId(), java.util.UUID.randomUUID(), group.number() + 1, voters,
+                voters.getFirst().node());
     }
 
     /** Peers that send no messages of their own, by group and peer as in {@link #cut}. They still answer. */
