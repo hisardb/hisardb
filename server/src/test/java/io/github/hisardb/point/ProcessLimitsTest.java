@@ -41,7 +41,7 @@ class ProcessLimitsTest {
                     Integer.parseInt(address.substring(address.indexOf(':') + 1)), 1, properties -> {}, null)) {
                 host.start(cluster.voter(0, 0));
                 assertThrows(IllegalStateException.class, () -> host.start(cluster.voter(0, 1)));
-                assertFalse(java.nio.file.Files.exists(cluster.voterRoot(0, 1)), "nothing was created");
+                assertFalse(java.nio.file.Files.exists(cluster.rangeRoot(0, 1)), "nothing was created");
             }
         }
     }

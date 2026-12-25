@@ -176,7 +176,7 @@ class PlacementHistoryStormIT {
                 Map<String, Map<String, String>> first = null;
                 for (int node = 0; node < NODES; node++) {
                     var state = VoterState.dump(VoterState.newestGeneration(root(node)
-                            .resolve(range.groupId().toString())));
+                            .resolve(range.groupId().toString()).resolve(RangeDirectory.GROUP_PREFIX + 1)));
                     if (first == null) {
                         first = state;
                     }
