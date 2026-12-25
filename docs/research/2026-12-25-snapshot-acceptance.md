@@ -66,7 +66,7 @@ So the limit fails together with free processor time. That is a correlation: no 
 
 - **A round stopped halfway.** If a node counts as silent, its connection is given up, and gRPC ends the calls of other groups on it. Sending on such a call throws, and the round stayed open, so its groups took part in no other. On four of 13 machines this exception was seen under extra load, without a round that stayed open at the end. In the later runs no step failed.
 - **Views stayed until their lease** if a result, or the end of a view, was lost with a connection. The node that asks now confirms a result, and what ends a view is said again after a broken connection. Cases with nothing left went from 274 of 351 to 339 of 353.
-- An independent review found that a node could use a snapshot whose call had already ended, and that the end of a view could go to a node that did not have it.
+- An independent review found that a node could use a snapshot whose call had already ended, and that the end of a view could go to a node that did not have it. The runs above have a first fix. A second review found a snapshot that was used just after the node itself had given up the connection; that fix came after the runs.
 
 ## Limits of this measurement
 
