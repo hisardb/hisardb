@@ -219,6 +219,11 @@ Nothing in the state format or the log format. Both markers are the present `Sca
 
 If one of these fails, I bring the numbers back before the feature is switched on.
 
+**Result and decision** (maintainer, December 25, 2026): the [measurement](../research/2026-12-25-snapshot-acceptance.md) is closed with what it shows, and `OpenScan` stays off until [M3-06](../BACKLOG.md) has passed.
+
+- **The p99 of 500 ms up to half of the write capacity** was not shown: that load fills the four processors of the runner. M3-06 measures it on real machines.
+- **When the node of a coordinator dies,** the criterion is the recovery after the groups have leaders again: scans complete within 2 s from then on. The limits for the share of completed scans and for the p99 do not apply to that case, because no scan over all groups can complete while a group has no leader. With one coordinator this was kept. With two coordinators the time was not taken separately, so M3-06 takes it.
+
 **What this measurement does not show:** three real machines in a real network, with switches, lost packets and separate processors. That is measured in M3 ([M3-06](../BACKLOG.md)). The runner has four processors for all processes. Kernel delays are a real network path with an artificial distance.
 
 ## Consequences
@@ -239,6 +244,6 @@ Withholding acknowledgements to get one point in time over several volumes appea
 2. **M2-02b** The coordinator: rounds, collecting scans, numbers, a slow group, taking over. Built: [feature document](../features/point-reference.md#one-coordinator-for-snapshots-over-several-groups).
 3. **M2-02c** `OpenScan` and `RenewScan`, tokens, shared views, the time and the limits of a view, the wait before a return to the preferred leader, examples for clients. Built: [feature document](../features/point-reference.md#scans-over-several-groups).
 4. **M2-02d** Histories with faults, and the five broken servers. Built: [feature document](../features/point-reference.md#histories-of-snapshots-under-faults).
-5. **M2-02e** The acceptance measurement.
+5. **M2-02e** The acceptance measurement; its open part is M3-06.
 
 Until d and e have passed, `OpenScan` is switched off and a scan over several groups is refused as today.

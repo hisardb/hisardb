@@ -4,6 +4,8 @@
 
 **Answer.** Not all of them, so `OpenScan` stays off. With free processors every limit for scans with one coordinator was kept, except the comparison of p99 in 2 of 25 cells. After faults the cluster came back in time. **The limit of 500 ms is not shown for loads up to half of the write capacity:** at that load the four processors of the runner are busy, and only 6 of 48 cells kept it. Two coordinators kept their limits when nothing was killed, except in one cell with 96% busy processors.
 
+**Closed with this result** (maintainer, December 25, 2026): the limit of 500 ms at half of the write capacity is measured on real machines in [M3-06](../BACKLOG.md), and `OpenScan` stays off until then. When the node of a coordinator dies, the [criterion](../adr/0013-cross-group-snapshot.md#how-we-check-it) is the recovery after the groups have leaders again.
+
 ## Setup
 
 [`snapshot_acceptance.sh`](../../scripts/research/snapshot_acceptance.sh) on GitHub runners with four processors and 16 GB: a process, a network namespace and a modeled disk (500 us for a request) for each node, a process for the clients, 12 groups with three voters, values of 128 bytes, 40 s for each cell, three machines for each series. Every request is measured from the time at which it was due. All nodes, the clients, the network and the disks share the four processors.
@@ -56,7 +58,7 @@ So the limit fails together with free processor time. That is a correlation: no 
 | A node with a coordinator is killed four times | 98.4 to 100%, 99.9% on 3 of 6 | 2.7 to 4.6 s (1 s) | not measured |
 
 - With the slow group at 136 to 160 ms, in the runs before, only 27 to 30% of the scans completed. ADR 0013 decision 5 says so for groups near or above 120 ms, but its series asks for 100 ms.
-- The killed node also leads four groups. They have no leader for more than a second, and no scan over all groups can complete meanwhile. A limit of 1 s for the p99 cannot be kept in this case.
+- The killed node also leads four groups. They have no leader for more than a second, and no scan over all groups can complete meanwhile. A limit of 1 s for the p99 cannot be kept in this case. The time from the return of the leaders to complete scans was measured only in the series with one coordinator, also for a killed coordinator (at most 2 s in every case).
 
 **Pages.** No page was refused in a cell below 85% busy. In 8 of 255 cells without a change of a leader some were, all with at least 91% busy processors, and in most of them 1 to 5 pages. The ADR asks that no page is refused *because of a hold*; the cause of these was not found. Cells with a change of a leader are not judged, because a new leader has no views.
 

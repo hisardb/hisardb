@@ -775,7 +775,7 @@ Six deliberate breakages each failed `PointAnswerHoldIT`: pages that wait, a sta
 
 An independent review found no way to a wrong snapshot. It found that a cancellation which overtakes its request still led to a hold, that the byte limit did not count held Puts, and that the model test left out two cases with two rounds. Its second pass found that a repeated release could take the view of a round that had succeeded. All are corrected.
 
-Histories of clients under faults are [below](#histories-of-snapshots-under-faults). **Not covered:** what a hold costs the writers (M2-02e).
+Histories of clients under faults are [below](#histories-of-snapshots-under-faults). What a hold costs the writers is in the [acceptance measurement](../research/2026-12-25-snapshot-acceptance.md).
 
 ## One coordinator for snapshots over several groups
 

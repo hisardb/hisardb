@@ -155,7 +155,7 @@ static List<ScanRow> firstRows(PointServiceGrpc.PointServiceBlockingStub stub, B
 
 ## One moment over several groups
 
-`OpenScan` takes one snapshot of an interval that can reach over several groups. It is off until M2-02e has passed: the nodes offer it only with `hisardb.point.snapshots.enabled`, and answer `UNIMPLEMENTED` otherwise ([behavior](point-reference.md#scans-over-several-groups)).
+`OpenScan` takes one snapshot of an interval that can reach over several groups. It is off until the measurement on real machines (M3-06) has passed: the nodes offer it only with `hisardb.point.snapshots.enabled`, and answer `UNIMPLEMENTED` otherwise ([behavior](point-reference.md#scans-over-several-groups)).
 
 - Any node takes the call. The answer has one part for each group, in key order. A part names the node that holds its view, and only this node can read it.
 - All parts show the same moment, which lies between the request and the answer.
