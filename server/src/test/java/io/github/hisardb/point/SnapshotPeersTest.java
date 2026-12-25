@@ -134,6 +134,8 @@ class SnapshotPeersTest {
             while (!endedViews.containsAll(unread) && System.nanoTime() < until) {
                 Thread.sleep(10);
             }
+            // A round that failed also names views that were never opened.
+            endedViews.retainAll(views);
             // The view of the snapshot that arrived stays, also a moment later.
             Thread.sleep(300);
             assertEquals(unread, java.util.Set.copyOf(endedViews));
@@ -177,10 +179,9 @@ class SnapshotPeersTest {
             Thread.sleep(SnapshotCoordinator.WAIT.toMillis() + 30);
             var second = peers.ask(coordinator -> coordinator.arrives(Map.of(near, new ScanQuery(one, two, 1), far,
                     new ScanQuery(two, null, 1)), 0, "", wait, false, any -> {}));
-            Thread.sleep(30);
             var id = HostRpcService.bytes(far);
-            var pin = sent.stream().filter(message -> message.hasPin() && message.getGroupId().equals(id)).findFirst()
-                    .orElseThrow().getPin().getAttempt();
+            var pin = awaitSent(sent, message -> message.hasPin() && message.getGroupId().equals(id)).getPin()
+                    .getAttempt();
             peers.ask(coordinator -> {
                 coordinator.answer(far, "follower", SnapshotRoundAnswer.newBuilder().setPinned(
                         SnapshotRoundAnswer.Pinned.newBuilder().setAttempt(pin)).build());
@@ -203,6 +204,110 @@ class SnapshotPeersTest {
         }
     }
 
+    private static SnapshotRoundRequest awaitSent(Queue<SnapshotRoundRequest> sent,
+            java.util.function.Predicate<SnapshotRoundRequest> wanted) throws InterruptedException {
+        long until = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        while (System.nanoTime() < until) {
+            var found = sent.stream().filter(wanted).findFirst();
+            if (found.isPresent()) {
+                return found.get();
+            }
+            Thread.sleep(5);
+        }
+        throw new AssertionError("not sent; only " + sent);
+    }
+
+    private static SnapshotRouter.Part part(String node, int view) {
+        var id = ByteString.copyFrom(new byte[] {(byte) view, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        return new SnapshotRouter.Part(GROUP, node, new ScanToken(ScanToken.VERSION, id, ByteString.EMPTY,
+                ByteString.copyFrom(new byte[ScanToken.MAC_BYTES])).encode());
+    }
+
+    private static java.util.function.Predicate<SnapshotRoundRequest> ends(int view) {
+        return message -> message.hasEndViews() && message.getEndViews().getIds(0).byteAt(0) == view;
+    }
+
+    /** What ends a view has no answer. If its connection breaks, it is said again over the next one. */
+    @Test
+    @Timeout(60)
+    void theEndOfAViewIsSaidAgainAfterItsConnectionBroke() throws Exception {
+        var channels = new java.util.concurrent.ConcurrentHashMap<String, Silent>();
+        var peers = giving(channels, new AtomicReference<>("leader"));
+        try {
+            peers.giveBack(List.of(part("leader", 1)));
+            awaitSent(channels.computeIfAbsent("leader", Silent::new).sent, ends(1));
+            channels.get("leader").sent.clear();
+            channels.get("leader").breaks();
+            awaitSent(channels.get("leader").sent, ends(1));
+        } finally {
+            peers.close();
+        }
+    }
+
+    /** The stream still goes to the old leader. Another node has taken a view at the new one. */
+    @Test
+    @Timeout(60)
+    void theEndOfAViewReachesTheNewLeader() throws Exception {
+        var channels = new java.util.concurrent.ConcurrentHashMap<String, Silent>();
+        var leader = new AtomicReference<>("leader");
+        var peers = giving(channels, leader);
+        try {
+            peers.giveBack(List.of(part("leader", 1)));
+            awaitSent(channels.computeIfAbsent("leader", Silent::new).sent, ends(1));
+            leader.set("follower");
+            peers.giveBack(List.of(part("follower", 2)));
+            awaitSent(channels.computeIfAbsent("follower", Silent::new).sent, ends(2));
+        } finally {
+            peers.close();
+        }
+    }
+
+    /**
+     * A snapshot arrives while this node stands still, and then its call ends. The coordinator got no receipt and ends
+     * the views, so the scan must not have them. It asks again.
+     */
+    @Test
+    @Timeout(60)
+    void aSnapshotWhoseCallHasEndedIsNotUsed() throws Exception {
+        var channels = new java.util.concurrent.ConcurrentHashMap<String, Silent>();
+        var peers = giving(channels, new AtomicReference<>("leader"));
+        try {
+            var search = peers.acquire(new ScanQuery(null, null, 1), Duration.ofSeconds(5));
+            var asked = channels.computeIfAbsent("leader", Silent::new).asked;
+            var first = asked.poll(20, TimeUnit.SECONDS);
+            peers.ask(coordinator -> {
+                // The coordinator's thread is busy with this.
+                first.onMessage(taken(1));
+                first.onClose(io.grpc.Status.UNAVAILABLE, new io.grpc.Metadata());
+                return null;
+            });
+            asked.poll(20, TimeUnit.SECONDS).onMessage(taken(2));
+            assertEquals(List.of(part("leader", 2)), search.get(20, TimeUnit.SECONDS));
+        } finally {
+            peers.close();
+        }
+    }
+
+    private static byte[] taken(int view) {
+        var part = part("leader", view);
+        return io.github.hisardb.v1.SnapshotAcquireAnswer.newBuilder().setTaken(io.github.hisardb.v1.SnapshotAcquireAnswer
+                .Taken.newBuilder().addParts(io.github.hisardb.v1.SnapshotAcquireAnswer.Part.newBuilder()
+                        .setGroupId(HostRpcService.bytes(part.group())).setNode(part.node()).setToken(part.token())))
+                .build().toByteArray();
+    }
+
+    private SnapshotPeers giving(Map<String, Silent> channels, AtomicReference<String> leader) {
+        var map = new KeyspaceMap(PointFaultCluster.newIncarnation(), 1, List.of(new KeyspaceMap.Range(ByteString.EMPTY,
+                null, GROUP, List.of("leader", "follower", "other"), "leader")));
+        var addresses = Map.of("leader", "leader", "follower", "follower", "other", "other", "outside", "outside");
+        return new SnapshotPeers(map, "outside", any -> Optional.of(new Voter("outside", false) {
+            @Override
+            public String knownLeader() {
+                return leader.get();
+            }
+        }), addresses, address -> channels.computeIfAbsent(address, Silent::new));
+    }
+
     /**
      * Never connects. After {@link #shutdownNow} its calls behave like calls of gRPC that had just got their address:
      * they throw, and their listener hears of the end a moment later.
@@ -210,17 +315,36 @@ class SnapshotPeersTest {
     private static final class Silent extends io.grpc.ManagedChannel {
         private final Queue<Runnable> ends = new ConcurrentLinkedQueue<>();
         private final Queue<SnapshotRoundRequest> sent;
+        /** The calls to a coordinator. */
+        private final LinkedBlockingQueue<io.grpc.ClientCall.Listener<byte[]>> asked = new LinkedBlockingQueue<>();
         private volatile boolean down;
 
         Silent(Queue<SnapshotRoundRequest> sent) {
             this.sent = sent;
         }
 
+        Silent(String address) {
+            this(new ConcurrentLinkedQueue<>());
+        }
+
+        /** The connection ends by itself. The next call makes another one. */
+        void breaks() {
+            for (var end = ends.poll(); end != null; end = ends.poll()) {
+                end.run();
+            }
+        }
+
         @Override
         public <Q, A> io.grpc.ClientCall<Q, A> newCall(io.grpc.MethodDescriptor<Q, A> method, io.grpc.CallOptions options) {
+            boolean asks = method.getFullMethodName().equals(SnapshotPeers.ACQUIRE);
             return new io.grpc.ClientCall<>() {
                 @Override
+                @SuppressWarnings("unchecked")
                 public void start(Listener<A> listener, io.grpc.Metadata headers) {
+                    if (asks) {
+                        asked.add((Listener<byte[]>) listener);
+                        return;
+                    }
                     ends.add(() -> listener.onClose(io.grpc.Status.UNAVAILABLE, new io.grpc.Metadata()));
                 }
 
@@ -237,6 +361,9 @@ class SnapshotPeersTest {
                 public void sendMessage(Q message) {
                     if (down) {
                         throw new IllegalStateException("call was cancelled");
+                    }
+                    if (asks) {
+                        return;
                     }
                     try {
                         sent.add(SnapshotRoundRequest.parseFrom((byte[]) message));
@@ -334,7 +461,7 @@ class SnapshotPeersTest {
     }
 
     /** Commits at once and says what happens to its views. */
-    private final class Voter implements RoundGroup {
+    private class Voter implements RoundGroup {
         private final String name;
         private final boolean leads;
 

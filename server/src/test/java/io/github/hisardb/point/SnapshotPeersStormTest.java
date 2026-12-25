@@ -43,6 +43,8 @@ class SnapshotPeersStormTest {
     private final AtomicReference<String>[] leaders = leaders();
     private final long seed = Long.getLong("hisardb.test.seed", new Random().nextLong());
     private final Random random = new Random(seed);
+    /** The views that a message has ended, whether or not they were open. */
+    private final Set<ByteString> ended = ConcurrentHashMap.newKeySet();
     private volatile boolean calm;
 
     @SuppressWarnings("unchecked")
@@ -159,12 +161,17 @@ class SnapshotPeersStormTest {
             }
             var unread = new ArrayList<>(views.keySet());
             unread.removeAll(given);
+            // A receipt that is lost with its connection looks to the coordinator like a snapshot that did not arrive.
+            long lost = given.stream().filter(ended::contains).count();
+            System.out.println("STORM given views " + given.size() + ", ended by others " + lost);
             System.out.println("STORM taken " + taken + ", unread views " + unread.size() + ", idle " + idle + ", open " + open);
             assertEquals(List.of(), List.copyOf(failures).stream().limit(2).toList());
             assertTrue(idle, "a coordinator still has work, seed " + seed);
             assertEquals(0, open.get(), "searches without an end, seed " + seed);
             assertTrue(taken.get() > 100, "only " + taken + " snapshots, seed " + seed);
             assertEquals(0, unread.size(), "views that nobody reads, seed " + seed);
+            assertTrue(lost <= given.size() / 50, lost + " of " + given.size() + " views ended although a scan has them, seed "
+                    + seed);
         } finally {
             logger.removeHandler(watch);
             peers.stream().map(AtomicReference::get).filter(java.util.Objects::nonNull).forEach(SnapshotPeers::close);
@@ -261,6 +268,7 @@ class SnapshotPeersStormTest {
 
         @Override
         public void endViews(List<ByteString> ids) {
+            ended.addAll(ids);
             ids.forEach(views::remove);
         }
 

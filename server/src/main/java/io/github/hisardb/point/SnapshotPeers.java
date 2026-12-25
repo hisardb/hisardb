@@ -35,6 +35,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -433,8 +434,8 @@ final class SnapshotPeers implements AutoCloseable {
                 Consumer<SnapshotAcquireAnswer> result, Consumer<Boolean> lost) {
             var group = SnapshotRouter.uuid(request.getGroupId());
             var call = channel(target).newCall(ACQUIRE_CALL, CallOptions.DEFAULT);
-            // Used on the coordinator's thread only.
-            var left = new boolean[1];
+            // Set on the coordinator's thread when the scan leaves, and on gRPC's when the call ends.
+            var over = new AtomicBoolean();
             call.start(new ClientCall.Listener<>() {
                 @Override
                 public void onMessage(byte[] encoded) {
@@ -452,8 +453,8 @@ final class SnapshotPeers implements AutoCloseable {
                         }
                         heard.put(target, System.nanoTime());
                         if (answer.hasTaken()) {
-                            if (left[0]) {
-                                // The coordinator ends the views.
+                            if (over.get()) {
+                                // The coordinator gets no receipt any more and ends the views.
                                 return;
                             }
                             try {
@@ -470,13 +471,16 @@ final class SnapshotPeers implements AutoCloseable {
 
                 @Override
                 public void onClose(Status status, Metadata trailers) {
+                    // At once: the snapshot can still wait for the coordinator's thread, and a receipt over a call that
+                    // has ended does not fail.
+                    over.set(true);
                     run(() -> lost.accept(answered(group, target, trailers)));
                 }
             }, new Metadata());
             call.request(1);
             call.sendMessage(request.setMapDigest(map.digest()).setRequesterId(node).build().toByteArray());
             return () -> {
-                left[0] = true;
+                over.set(true);
                 call.cancel("The scan does not wait here any more", null);
             };
         }
@@ -755,6 +759,8 @@ final class SnapshotPeers implements AutoCloseable {
         private SnapshotCoordinator.Scan scan;
         /** The scan has no snapshot that this side must end. */
         private boolean over;
+        private boolean given;
+        private long givenAt;
 
         Handed(ServerCallStreamObserver<byte[]> out) {
             this.out = out;
@@ -776,6 +782,10 @@ final class SnapshotPeers implements AutoCloseable {
             // After a snapshot the call stays open for the receipt.
             boolean last = !answer.hasReceived() && !answer.hasAlive() && !answer.hasTaken();
             over = last;
+            if (answer.hasTaken()) {
+                given = true;
+                givenAt = System.nanoTime();
+            }
             send(out, answer);
             if (last) {
                 out.onCompleted();
@@ -802,7 +812,14 @@ final class SnapshotPeers implements AutoCloseable {
             run(() -> {
                 if (!over) {
                     over = true;
-                    if (scan != null) {
+                    if (scan == null) {
+                        return;
+                    }
+                    if (given && System.nanoTime() - givenAt > ScanRegistry.LEASE.toNanos()) {
+                        // Only the receipt was lost. A view without a reader has ended by itself, and one that is still
+                        // there has a reader.
+                        coordinator.arrived(scan);
+                    } else {
                         coordinator.cancel(scan);
                     }
                 }

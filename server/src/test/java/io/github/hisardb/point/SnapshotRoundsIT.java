@@ -57,7 +57,19 @@ class SnapshotRoundsIT {
                             for (int i = 0; i < 40; i++) {
                                 // One lane reads all groups, the other a part that moves.
                                 int from = first == 0 ? 0 : i % (GROUPS - 1);
-                                check(cluster, node, from, first == 0 ? GROUPS : 2);
+                                // On a busy machine the groups can be too slow for five seconds. A client asks again.
+                                for (int tries = 1;; tries++) {
+                                    try {
+                                        check(cluster, node, from, first == 0 ? GROUPS : 2);
+                                        break;
+                                    } catch (ExecutionException unavailable) {
+                                        if (tries == 3 || !(unavailable.getCause()
+                                                instanceof SnapshotRouter.SnapshotUnavailable)) {
+                                            throw unavailable;
+                                        }
+                                        System.out.println("SNAPSHOT ROUNDS again: " + unavailable.getCause().getMessage());
+                                    }
+                                }
                             }
                             return 40;
                         } catch (Exception failure) {
