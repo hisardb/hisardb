@@ -182,6 +182,9 @@ class FoundingTest {
         final Map<String, RangeDirectory.Step> dies = new HashMap<>();
         /** The voters that began, by the ones that they had fixed. */
         final Map<Map<String, ByteString>, Set<ByteString>> sets = new HashMap<>();
+        /** The disk on which each voter was first seen. A disk that was lost has a successor with the next number. */
+        final Map<ByteString, String> disks = new HashMap<>();
+        final Map<String, Integer> replaced = new HashMap<>();
         /** Nodes whose voter was lost or given up. */
         final Set<String> lost = new HashSet<>();
 
@@ -245,6 +248,7 @@ class FoundingTest {
         void lose(String node) throws IOException {
             restart(node);
             CheckpointStage.deleteTree(directory.resolve(node));
+            replaced.merge(node, 1, Integer::sum);
             lost.add(node);
         }
 
@@ -259,6 +263,7 @@ class FoundingTest {
             } else if (random.nextInt(3) == 0) {
                 range.abandon();
                 restart(node);
+                replaced.merge(node, 1, Integer::sum);
                 lost.add(node);
             }
         }
@@ -266,6 +271,11 @@ class FoundingTest {
         void check() {
             for (var entry : open.entrySet()) {
                 var held = entry.getValue().held();
+                if (held != null) {
+                    String disk = entry.getKey() + replaced.getOrDefault(entry.getKey(), 0);
+                    assertEquals(disk, disks.computeIfAbsent(held.voterId(), voter -> disk),
+                            "a new disk has the voter of an old one");
+                }
                 if (held != null && held.begun()) {
                     assertEquals(held.voterId(), held.voters().get(entry.getKey()));
                     sets.computeIfAbsent(held.voters(), voters -> new HashSet<>()).add(held.voterId());

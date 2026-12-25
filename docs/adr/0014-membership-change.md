@@ -128,6 +128,10 @@ The nodes tell each other for each range the number, the ID and the voters of it
 
 **Snapshots over several groups** ([ADR 0013](0013-cross-group-snapshot.md)). A round sends its second marker to the Raft group and the term that it pinned, never to a range, which could reach the successor. If the marker comes after S, the round fails and is tried again. If it comes before S, the hold ended before the successor could answer.
 
+## Implementation notes
+
+- **M2B-02** (decisions 3 and 4): the [founding](../features/point-reference.md#founding-the-ranges). A node only asks the others and writes only its own state, so a confirmation is an answer that names what the sender holds durably. A voter that has begun with the same three IDs stands for both confirmations. That is how they are passed on. The voter ID applies to clusters with a keyspace map; only tests have others. Asking the nodes that are not first voters comes with M2B-05, because before a replacement exists they know nothing.
+
 ## Consequences
 
 - Each change stops one range. The slow steps took 1.8 to 2.2 s with a small store in memory. A real disk, a large store and load add to that and are not measured. A node with 12 voters that is lost needs 12 changes, each for its own range.

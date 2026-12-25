@@ -653,7 +653,7 @@ What `recover` finds decides what it does. It first syncs the voter's directory 
 | The mark and `raft-meta` | The voter recovers like any other, and the mark goes |
 | No mark, and `raft-meta`, `raft-meta.conf` or a directory above them is missing | Files are lost. The start is refused and nothing is changed. This includes voters from before the mark existed |
 
-A process that runs voters calls `recover` when `voter-genesis` exists and `start` otherwise.
+In a cluster with a keyspace map a new voter first goes through a [founding](#founding-the-ranges), and the steps above follow it. Only tests have clusters without a map; there a process calls `recover` when `voter-genesis` exists and `start` otherwise.
 
 **A restart without a base** replays the log into an empty store. RocksDB needs several files before a store can be read, and the next restart refuses a store that it cannot read, because the store could have been the witness of an applied entry. A voter that died while this store was created therefore never started again. The empty store is now built under a `restore-*` name and renamed when it is complete, as a store from a base already was.
 
@@ -672,7 +672,7 @@ A process that runs voters calls `recover` when `voter-genesis` exists and `star
 
 ## A lost voter cannot be replaced
 
-The three voters of a group are fixed. A voter whose disk is lost for good stays out: it cannot start again with an empty disk, and no other voter can take its place. The group goes on with two voters and stops serving if one of them fails ([known limit](../research/2026-12-22-m1-guarantees.md#known-limit-a-lost-voter-cannot-be-replaced)). Replacement is the milestone [M2B](../ROADMAP.md).
+The three voters of a group are fixed. A voter whose disk is lost for good stays out: with an empty disk it does not start again ([founding](#founding-the-ranges)), and no other voter can take its place. The group goes on with two voters and stops serving if one of them fails ([known limit](../research/2026-12-22-m1-guarantees.md#known-limit-a-lost-voter-cannot-be-replaced)). Replacement is the milestone [M2B](../ROADMAP.md).
 
 ## Several voters in one process
 
@@ -712,7 +712,41 @@ A keyspace map divides the keys into ranges and gives each to one Raft group ([A
 
 **Ownership.** Every voter keeps the epoch, the digest, its group and its range. It refuses to start with another map, also at the same epoch. The leader checks the key before it proposes, and every voter checks map, group and range again when it applies. A committed command that fails this is a broken invariant: it has no effect and stops the process.
 
-**The first start.** With a map, the leader of a new group proposes the bootstrap only after both other voters have confirmed the same map and group. A group with a voter that is down or has another map therefore does not begin. Independently of this, no voter stores an entry of another map or of a node without one, or a Raft configuration with other voters or addresses than its own: it refuses the message and logs an error once. **To correct the node that has the mistake before the group has begun,** stop all three nodes and create all three voter directories of the group again: nothing is stored yet. Do not delete only one of them. It also holds the vote of that voter, and a voter that forgets its vote can vote twice in a term. Once the group has begun, a voter that lost its directory cannot be replaced yet (M2B). A host takes only the voters that its map names.
+**The first start.** With a map, the leader of a new group proposes the bootstrap only after both other voters have confirmed the same map and group. A group with a voter that is down or has another map therefore does not begin. Independently of this, no voter stores an entry of another map or of a node without one, or a Raft configuration with other voters or addresses than its own: it refuses the message and logs an error once. A host takes only the voters that its map names. Before all this the voters are founded.
+
+### Founding the ranges
+
+The first voters of a range agree on who they are before any of them starts ([ADR 0014](../adr/0014-membership-change.md) decisions 3 and 4, M2B-02). A node whose disk was lost or replaced therefore never votes again under its old name.
+
+1. **Asked for.** The operator asks each node once for the founding (`RatisPointHost.found`). The node writes the range's record with the number 0. There is no setting for it, and `recover` never creates a voter: without a record it fails.
+2. **Prepared.** The voter draws an ID of 128 random bits, which its `voter-genesis` holds.
+3. **Fixed.** Once it knows the IDs of the other two, the voter writes all three to `group-voters`, for good.
+4. **Begun.** Once both others have fixed the same three, or one of them has begun with them, the voter raises the record to 1. Only then does the [first start](#a-first-start-that-was-cut-short) run.
+
+Each step is durable before the next, and a node that stops goes on with `recover`. A node only asks the others what they hold (`hisardb.v1.Founding/Ask`, every 200 ms) and writes only its own state. All three nodes must be up until each voter has begun. `RatisPointHost.status` says `FOUNDING` and what the voter waits for.
+
+**The directory of a range** holds `range.lock`, the record `range-record` with the highest number of a group that the voter began, and one directory for each group, today `group-1`.
+
+| What a node finds | Result |
+| --- | --- |
+| No record and no files of a voter | `recover` fails. Only a founding creates a voter |
+| The record says 0 | The founding goes on |
+| The record says 1 | The voter recovers. A founding is refused |
+| Files of a voter without a record, a damaged record, or a begun voter whose directory, identity or `group-voters` is lost or damaged | Refused, and nothing is changed |
+
+**When the founding does not finish.** The status names the node that is away, has another map, or has a voter that does not fit. `RatisPointHost.abandonFounding` gives up a voter that has not begun and removes its files; then the founding can be asked for again. It refuses if the voter has begun. If any voter has begun, that one stays, and a voter that does not fit needs the replacement that M2B adds. A voter that waits does not show that no other one serves.
+
+**Limits.** A volume that is restored from an older copy is not noticed. The founding asks only the other first voters; a node that got a voter of the range later is asked from M2B-05 on. Requests between nodes are not authenticated before M3-04.
+
+| Case | Test |
+| --- | --- |
+| Late answers, stops after each step, lost disks and voters that were given up, in random orders: voters that begin with different ones have none in common | `FoundingTest` |
+| Two voters wait for the third; a restart goes on; a node with a lost disk gets no voter by itself, and does not vote if a founding is asked for by mistake; two maps, and their correction | `FoundingIT` |
+| Each byte of the three files flipped, and each file cut or lost | `FoundingTest` |
+| The process dies at ten points of the founding and the first start | `PointFirstStartIT` |
+| The same with a power loss that drops every write that was not synced | `PointFirstStartDiskFaultIT` (Linux) |
+
+### Requests, leaders and shared limits
 
 **Client endpoint.** `RatisPointHost.serveLoopback` opens one endpoint for all groups of the node. It does not forward: a request for a group that is led elsewhere gets `UNAVAILABLE` with a hint, and the [other answers](../specifications/point-api.md#deadlines-results-and-sdk-retries) are typed. A `Scan` must stay inside one range; [`OpenScan`](#scans-over-several-groups) reaches over several and is switched off by default. Each group has its own page slots: 64 divided by the voters of the node, at least 2 and at most 16.
 
