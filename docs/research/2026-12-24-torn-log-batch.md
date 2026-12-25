@@ -135,7 +135,7 @@ With followers as today, the mark takes away what shared syncs gained: on the Li
 
 An earlier series without shared syncs, with the default segments, completed 8 to 9 Puts of the slow group in 40 s ([51624925669](https://github.com/hisardb/hisardb/actions/runs/51624925669)). A sync of the mark takes about as long as one of the entries: a median of 1.6 ms against 1.7 ms.
 
-So the mark costs about 4 ms for each Put at a light load, and snapshots across groups wait longer under a heavy one.
+So the mark cost the prototype about 4 ms for each Put at a light load, and snapshots across groups wait longer under a heavy one.
 
 ### Writing the mark past the page cache
 
@@ -172,6 +172,22 @@ The mark itself takes 0.9 ms instead of 1.6 ms in the median. So the direct writ
 Not measured: a real disk with forced writes. The model gives every request the same 500 µs, whether it is forced or not.
 
 **Decision** (maintainer, December 25, 2026): the buffered mark. The direct write comes later if a real disk shows that it gains something. Both leave the same bytes, so it can be added without a new format.
+
+### The final code in the cluster
+
+The load series of the [acceptance measurement](../../scripts/research/snapshot_acceptance.sh) (December 25, 2026): three nodes on one Linux runner with four processors, 2 ms between the nodes, 40 s for each cell, six machines for each side. Both sides hold the code of M2-02e and M1-53, and one of them M1-51 as well ([without](https://github.com/hisardb/hisardb/actions/runs/51686685904) it, [with](https://github.com/hisardb/hisardb/actions/runs/51686693979) it). Medians of the six machines:
+
+| Load | Without M1-51 | With M1-51 |
+| --- | --- | --- |
+| No limit: Puts per second | 2,143 | 2,706 |
+| No limit: Put p50 / p99 | 41 / 110 ms | 32 / 97 ms |
+| 1,200 Puts per second: Put p50 / p99 | 11 / 87 ms | 13 / 88 ms |
+| 300 Puts per second: Put p50 / p99 | 6 / 12 ms | 8 / 14 ms |
+| Cells in which a leader changed | 35 of 145 | 35 of 144 |
+
+- The mark costs about 2 ms for each Put at a light load here, and shared syncs carry about a quarter more Puts at full load.
+- The leader changes do not come from M1-51. In 22 of the 35 cells without it, and in 26 of the 35 with it, a node stood still for 450 ms or longer, nearly always in a full garbage collection. The heap of the Raft logs is the subject of M1-52. The runs of the table [above](#cost) had smaller segments and more frequent checkpoints, and leaders changed in at most 4 of 75 cells there. The other changes are not explained.
+- The machines of the runner differ, and the two sides did not run on the same ones.
 
 ## Followers have to share a sync too
 

@@ -204,7 +204,7 @@ Before this change a voter synced its log after every entry, and a follower wrot
 
 **What it rests on.** A disk must keep what it reported as synced, as for Raft's term and vote. If one ignores flushes, a power loss can drop an acknowledged entry together with both copies of its mark, and no record on the same disk can show it.
 
-**Cost.** One more sync for each group of entries: about 4 ms for each Put at a light load on the Linux runner. A Put on a disk with 65 ms more per sync takes about 0.3 s, where without shared syncs almost none completes within 1 s.
+**Cost.** One more sync for each group of entries: 2 to 4 ms for each Put at a light load on the Linux runner. At full load the shared syncs carry [about a quarter more Puts](../research/2026-12-24-torn-log-batch.md#the-final-code-in-the-cluster). A Put on a disk with 65 ms more per sync takes about 0.3 s, where without shared syncs almost none completes within 1 s.
 
 The mark is a new file of the voter, `log-mark` in the group's Raft directory. A voter without it refuses to start. No version of HisarDB has been released, so there is no migration.
 
