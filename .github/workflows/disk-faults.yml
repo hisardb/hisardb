@@ -135,10 +135,13 @@ jobs:
           TESTS: ${{ inputs.tests || '*DiskFaultIT' }}
           HISTORY_SECONDS: ${{ inputs.history_seconds || '60' }}
           HISTORY_SEEDS: ${{ inputs.history_seeds }}
-        run: >-
-          mvn -B -ntp -pl server -am clean verify
-          -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
-          -Dit.test="$TESTS" -Dfailsafe.failIfNoSpecifiedTests=true
+        run: |
+          case "$(uname -r)" in *aws*) ;; *) echo "PROBE not on AWS"; exit 0;; esac
+          bash scripts/research/watch_probe.sh &
+          trap 'kill %1 || true' EXIT
+          mvn -B -ntp -pl server -am clean verify \
+          -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
+          -Dit.test="$TESTS" -Dfailsafe.failIfNoSpecifiedTests=true \
           "-Dhisardb.histories.seconds=$HISTORY_SECONDS" "-Dhisardb.histories.seeds=$HISTORY_SEEDS"
 
       - name: Upload test reports

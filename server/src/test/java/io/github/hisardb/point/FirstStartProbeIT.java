@@ -18,13 +18,10 @@ class FirstStartProbeIT {
         long started = System.nanoTime();
         var watch = Thread.ofPlatform().daemon().start(() -> {
             try {
-                for (int at : new int[] {40, 20, 60}) {
-                    TimeUnit.SECONDS.sleep(at);
-                    System.out.println("PROBE slow after " + TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started));
-                    var dump = new ProcessBuilder("jstack", "-l", "" + ProcessHandle.current().pid())
-                            .redirectErrorStream(true).start();
-                    System.out.println(new String(dump.getInputStream().readAllBytes()).replace("\n", "\nPROBE| "));
-                }
+                TimeUnit.SECONDS.sleep(40);
+                // The script outside this process looks at it from there: jstack needs a process that still answers.
+                System.out.println("PROBE slow after 40");
+                Files.writeString(Path.of("/tmp/probe-slow"), "" + ProcessHandle.current().pid());
             } catch (Exception ended) {
                 // The round is over.
             }
@@ -35,6 +32,7 @@ class FirstStartProbeIT {
             test.aVoterStoppedBeforeItsNextSegmentHadAHeaderRestarts();
         } finally {
             watch.interrupt();
+            Files.deleteIfExists(Path.of("/tmp/probe-slow"));
             System.out.println("PROBE round took " + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) + " ms");
         }
     }
