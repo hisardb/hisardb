@@ -1551,6 +1551,11 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                         scans.release(view.scanId());
                         throw new ScanRestartRequired("The node stopped leading during the scan continuation");
                     }
+                    if (cause instanceof GroupEnded) {
+                        // The end is known shortly before it has closed the views.
+                        scans.release(view.scanId());
+                        throw new ScanRestartRequired("The group ended during the scan continuation");
+                    }
                     // A transient failure keeps the view only while the node still leads in its term.
                     requireScanTerm(view);
                     result.completeExceptionally(cause);

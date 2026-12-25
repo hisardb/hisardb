@@ -769,17 +769,18 @@ A range keeps its ID for ever, while the Raft groups that hold it can follow eac
 | Answer | The step |
 | --- | --- |
 | `OTHER_RANGE`, `OTHER_GROUP`, `OTHER_NUMBER` | is not one from this group to the next one |
-| `USED_GROUP_ID` | names this group or the first one as the successor |
+| `USED_GROUP_ID` | names this group or the first one as the successor. The groups between them are not known here; that no ID comes twice follows from drawing it at random |
 | `SHARED_NODE` | has two voters on one node |
-| `NOT_ONE_REPLACED` | does not keep exactly two voters, each with its node and its ID |
+| `NOT_ONE_REPLACED` | does not keep exactly two voters, each with its node and its ID, or gives the third one the ID of a voter of this group |
 | `PREFERRED_LEADER_ELSEWHERE` | names a preferred leader that is not a voter |
 
 Otherwise the store keeps the step with the state at S, and from then on:
 
 - **The store and its images stay at S.** Later entries, those of Ratis included, move only the position in memory. So a checkpoint is due only up to S, and an [install](#follower-install) is answered with the image at S, although later entries were applied.
-- **Every request is refused** with `UNAVAILABLE` / `GROUP_ENDED`, by every voter that knows the end. One that was already in the log gets the same answer when it is applied. Neither had an effect. A request that was applied before S gets its result, also if the answer leaves later.
+- **Every request is refused** with `UNAVAILABLE` / `GROUP_ENDED`, by every voter that knows the end. One that was already in the log gets the same answer when it is applied. Neither had an effect. A request that was applied before S gets its result, also if the answer leaves later. A scan over several groups is the exception: if one of them has ended, it fails with `SCAN_SNAPSHOT_UNAVAILABLE` at the end of its wait of 5 s (M2B-05).
 - **Open scans end** with `SCAN_RESTART_REQUIRED`: no marker of this group can prove their pages any more.
 - A restart, a replay and an install find the end in the image or in the log.
+- **Known gap:** a voter whose base is damaged and whose log also lost its last entries cannot rebuild itself in a group that has ended. The mark of the synced log names an entry after S, and no image ever reaches it. Its data is complete on the other voters. The step to the successor does not need the old log and closes the gap (M2B-03c and M2B-03d).
 
 | Case | Test |
 | --- | --- |
