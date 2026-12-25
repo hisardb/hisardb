@@ -166,15 +166,13 @@ class NextGroupIT {
         }
     }
 
-    /** An instance that fails on its way out is replaced at once, and what it still asks for later concerns nobody. */
+    /** An instance that fails on its way out is replaced at once. */
     @Test
     void anInstanceThatFailsOnItsWayOutHoldsNothingUp() throws Exception {
         try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
             var ended = new java.util.concurrent.ConcurrentHashMap<Integer, Long>();
-            var old = new java.util.concurrent.ConcurrentHashMap<Integer, RatisPointNode>();
             cluster.steps = (host, step) -> {
                 if (step == RatisPointHost.Step.ENDED && ended.putIfAbsent(host, System.nanoTime()) == null) {
-                    old.put(host, cluster.node(host, A));
                     cluster.node(host, A).machine().failStopDivision("test", new IllegalStateException("on its way out"));
                 }
             };
@@ -190,10 +188,6 @@ class NextGroupIT {
                 long took = (System.nanoTime() - ended.get(host)) / 1_000_000;
                 System.out.println("M2B-03c a failed instance was replaced after " + took + " ms");
                 assertTrue(took < 30_000, "it took " + took + " ms");
-                var now = cluster.node(host, A);
-                old.get(host).machine().failStopDivision("test", null);
-                Thread.sleep(500);
-                assertTrue(now == cluster.node(host, A), "the new instance stays");
             }
             cluster.fill(A, 100, 5, 100, written);
             cluster.requireAll(A, written);
@@ -212,10 +206,16 @@ class NextGroupIT {
             int gone = (leader + 1) % 3;
             var staying = List.of(leader, (leader + 2) % 3);
             var step = cluster.replacing(cluster.node(leader, A).machine().membership(), cluster.id(gone).toString());
+            var old = staying.stream().map(host -> cluster.node(host, A)).toList();
             submit(cluster, step);
             for (int host : staying) {
                 cluster.await(() -> serves(cluster, host, step), "host " + host + " serves in the next group");
             }
+            // The instances that left ask for a restart too late. That concerns nobody.
+            var now = staying.stream().map(host -> cluster.node(host, A)).toList();
+            old.forEach(left -> left.machine().failStopDivision("test", null));
+            Thread.sleep(500);
+            assertEquals(now, staying.stream().map(host -> cluster.node(host, A)).toList(), "the new instances stay");
             cluster.fill(A, 100, 20, 100, written);
             var voters = new ArrayList<>(step.voters().subList(0, 2));
             voters.add(new Succession.Voter("another-new-node", VoterId.draw(), "127.0.0.1:10"));
@@ -287,6 +287,41 @@ class NextGroupIT {
             for (int host : staying) {
                 cluster.await(() -> !Files.exists(cluster.voterRoot(host, A)), "the old group is deleted");
             }
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** The voters' own images hold the end, so the step needs nothing of the old group, whose logs are gone. */
+    @Test
+    void anUnfinishedStepDoesNotNeedTheOldLog() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
+            cluster.stayInEndedGroups = true;
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 20, 500, written);
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            var staying = List.of(leader, (leader + 2) % 3);
+            var step = cluster.replacing(cluster.node(leader, A).machine().membership(), cluster.id(gone).toString());
+            submit(cluster, step);
+            for (int host : staying) {
+                cluster.await(() -> cluster.node(host, A).health().reason().contains("has ended"), "it applied the end");
+                cluster.node(host, A).takeCheckpoint(30).orElseThrow();
+            }
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                cluster.hosts[host].close();
+                cluster.hosts[host] = null;
+            }
+            cluster.stayInEndedGroups = false;
+            for (int host : staying) {
+                CheckpointStage.deleteTree(cluster.voterRoot(host, A).resolve("raft"));
+                cluster.recover(host);
+            }
+            for (int host : staying) {
+                cluster.await(() -> serves(cluster, host, step), "host " + host + " serves in the next group");
+            }
+            cluster.fill(A, 100, 5, 100, written);
+            cluster.requireAll(A, written);
             assertEquals(List.of(), cluster.processStops);
         }
     }
