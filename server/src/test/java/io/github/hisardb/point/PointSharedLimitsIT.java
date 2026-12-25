@@ -90,6 +90,11 @@ class PointSharedLimitsIT {
             assertTrue(publications.get(1).get(30, TimeUnit.SECONDS).isPresent());
 
             for (int group = 0; group < GROUPS; group++) {
+                // A voter that restarted without a base has none to publish before it applied its log again.
+                int replaying = group;
+                long applied = cluster.node(1, group).machine().getLastAppliedTermIndex().getIndex();
+                cluster.await(() -> cluster.node(0, replaying).machine().getLastAppliedTermIndex().getIndex() >= applied,
+                        "the voter of group " + group + " applies its log");
                 assertTrue(cluster.node(0, group).takeCheckpoint(30).isPresent());
                 assertEquals(MEMTABLE, cluster.node(0, group).machine().memtableLimitBytes(), "after a restart too");
                 cluster.requireAll(group, written.get(group));
