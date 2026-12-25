@@ -1,0 +1,450 @@
+package io.github.hisardb.point;
+
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
+import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
+import static java.nio.file.StandardOpenOption.CREATE_NEW;
+import static java.nio.file.StandardOpenOption.WRITE;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Objects;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.function.Predicate;
+import java.util.zip.CRC32C;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftPeerId;
+
+/**
+ * What a node keeps of one range of the keyspace map: a directory for each Raft group of the range in which it has a
+ * voter, and next to them one record, the highest number of a group that the voter ever began (ADR 0014).
+ *
+ * <p>The record is written before anything else, with the number 0, when the operator asks for the founding. A directory
+ * without it is therefore one that lost it, and a node without a directory never creates a voter by itself. The record
+ * never goes down. It is raised after the group's directory is complete and before the voter starts.
+ *
+ * <p>A first voter goes through four durable steps, and a stop between any two is continued: the founding was asked for,
+ * the voter has its ID, it has fixed the IDs of all three first voters, it has begun.
+ */
+final class RangeDirectory implements AutoCloseable {
+    static final String LOCK_FILE = "range.lock";
+    static final String RECORD = "range-record";
+    /** In the directory of a group: its voters by node and ID, written once. */
+    static final String VOTERS = "group-voters";
+    static final String GROUP_PREFIX = "group-";
+    private static final String ABANDONED_PREFIX = "abandoned-";
+    private static final String TEMP = ".tmp";
+    private static final int RECORD_MAGIC = 0x48535252; // HSRR
+    private static final int VOTERS_MAGIC = 0x48535256; // HSRV
+    private static final int VERSION = 1;
+    private static final int RECORD_BYTES = 2 * Integer.BYTES + PointCommand.IDENTITY_BYTES + 3 * Long.BYTES
+            + Integer.BYTES;
+    private static final int MAX_VOTERS_BYTES = 64 * 1024;
+
+    /** The durable steps of a founding. */
+    enum Step { ASKED, PREPARED, FIXED, BEGUN }
+
+    /** Test seam: runs after a step is durable. */
+    @FunctionalInterface
+    interface Hook {
+        void at(Step step) throws IOException;
+    }
+
+    /**
+     * What is durable. {@code voters} maps the nodes of the first group to the IDs of their voters, or is null until
+     * this voter has fixed them.
+     */
+    record Held(ByteString voterId, Map<String, ByteString> voters, boolean begun) {}
+
+    private final Path root;
+    private final DirectoryLock lock;
+    private final RaftPeerId localId;
+    private final RaftGroup group;
+    private final ByteString incarnation;
+    private final Ownership ownership;
+    private final Hook hook;
+    /** Null before the voter is prepared, and after the founding was abandoned. */
+    private volatile Held held;
+    private long begun;
+
+    private RangeDirectory(Path root, DirectoryLock lock, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            Ownership ownership, Hook hook) {
+        this.root = root;
+        this.lock = lock;
+        this.localId = localId;
+        this.group = group;
+        this.incarnation = incarnation;
+        this.ownership = ownership;
+        this.hook = hook;
+    }
+
+    /**
+     * The operator asks for the founding of the range: prepares its first voter on this node, or goes on with one that
+     * has not begun. Refused if the range had a voter here that began.
+     */
+    static RangeDirectory found(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            Ownership ownership, Hook hook) throws IOException {
+        Path root = directory.toAbsolutePath();
+        if (Files.notExists(root, NOFOLLOW_LINKS)) {
+            Files.createDirectory(root);
+        }
+        requireDirectory(root);
+        if (Files.notExists(root.resolve(LOCK_FILE), NOFOLLOW_LINKS)) {
+            requireNothingBegun(root);
+            createLockFile(root);
+        }
+        return owning(root, localId, group, incarnation, ownership, hook, range -> {
+            if (Files.exists(root.resolve(RECORD), NOFOLLOW_LINKS)) {
+                range.begun = range.readRecord();
+                if (range.begun > 0) {
+                    throw new StorageErrors.CheckFailed("The range " + ownership.groupId() + " already had a voter on node "
+                            + localId + ", so it cannot be founded again: " + root);
+                }
+            } else {
+                requireNothingBegun(root);
+                range.writeRecord(0);
+                hook.at(Step.ASKED);
+            }
+            range.prepare();
+        });
+    }
+
+    /** Opens what the node has of the range. Without a record there is nothing to start: a founding must be asked for. */
+    static RangeDirectory open(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            Ownership ownership, Hook hook) throws IOException {
+        Path root = directory.toAbsolutePath();
+        if (Files.exists(root, NOFOLLOW_LINKS)) {
+            requireDirectory(root);
+        }
+        if (Files.notExists(root.resolve(RECORD), NOFOLLOW_LINKS)) {
+            if (Files.exists(root, NOFOLLOW_LINKS)) {
+                requireNothingBegun(root);
+            }
+            throw new StorageErrors.CheckFailed("Node " + localId + " has no voter of the range " + ownership.groupId()
+                    + " in " + root + ". A disk that was lost or replaced does not get a voter back by itself, and first"
+                    + " voters are created only when the founding of the cluster is asked for.");
+        }
+        return owning(root, localId, group, incarnation, ownership, hook, range -> {
+            range.begun = range.readRecord();
+            if (range.begun == 0) {
+                range.prepare();
+            } else {
+                range.load();
+            }
+        });
+    }
+
+    @FunctionalInterface
+    private interface Setup {
+        void run(RangeDirectory range) throws IOException;
+    }
+
+    private static RangeDirectory owning(Path root, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            Ownership ownership, Hook hook, Setup setup) throws IOException {
+        Objects.requireNonNull(ownership, "ownership");
+        if (Files.notExists(root.resolve(LOCK_FILE), NOFOLLOW_LINKS)) {
+            throw new StorageErrors.CheckFailed("The range's directory lost its lock file: " + root);
+        }
+        var range = new RangeDirectory(root, DirectoryLock.acquire(root.resolve(LOCK_FILE)), localId, group,
+                incarnation, ownership, hook);
+        try {
+            // What an earlier process renamed into place may not have been synced. Nothing here counts before it is.
+            StoreGenerations.syncDirectory(root);
+            StoreGenerations.syncDirectory(root.getParent());
+            setup.run(range);
+            return range;
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                range.close();
+            } catch (IOException closing) {
+                failure.addSuppressed(closing);
+            }
+            throw failure;
+        }
+    }
+
+    private static void createLockFile(Path root) throws IOException {
+        try {
+            Files.createFile(root.resolve(LOCK_FILE));
+        } catch (FileAlreadyExistsException another) {
+            // Whoever created it may hold it. The lock decides.
+        }
+    }
+
+    private static void requireDirectory(Path root) throws IOException {
+        if (!Files.isDirectory(root, NOFOLLOW_LINKS)) {
+            throw new StorageErrors.CheckFailed("The range's directory is no directory: " + root);
+        }
+    }
+
+    /** Without a record the directory may hold only what a founding leaves that stopped before it or was abandoned. */
+    private static void requireNothingBegun(Path root) throws IOException {
+        if (!holdsOnly(root, name -> name.equals(LOCK_FILE) || name.equals(RECORD + TEMP)
+                || name.startsWith(ABANDONED_PREFIX))) {
+            throw new StorageErrors.CheckFailed("The range's directory holds files but its record " + RECORD
+                    + " is missing. The voter may have begun, so nothing is created or started: " + root);
+        }
+    }
+
+    private static boolean holdsOnly(Path root, Predicate<String> names) throws IOException {
+        try (var files = Files.list(root)) {
+            return files.map(file -> file.getFileName().toString()).allMatch(names);
+        }
+    }
+
+    /** Creates the first voter unless it exists, and reads what it has fixed. */
+    private void prepare() throws IOException {
+        removeAbandoned();
+        Path directory = groupDirectory();
+        if (Files.notExists(directory.resolve(VoterGenesis.MANIFEST), NOFOLLOW_LINKS)) {
+            try {
+                VoterGenesis.create(directory, localId, group, incarnation, ownership).close();
+            } catch (FileAlreadyExistsException remnant) {
+                throw new StorageErrors.CheckFailed("The voter's directory holds files but no identity: " + directory);
+            }
+            hook.at(Step.PREPARED);
+        }
+        load();
+    }
+
+    private void load() throws IOException {
+        Path directory = groupDirectory();
+        if (!Files.isRegularFile(directory.resolve(VoterGenesis.MANIFEST), NOFOLLOW_LINKS)) {
+            throw new StorageErrors.CheckFailed("The voter began group " + begun + " and its directory or its identity is"
+                    + " lost: " + directory);
+        }
+        final ByteString voterId;
+        try (var identity = VoterGenesis.open(directory, localId, group, incarnation, ownership)) {
+            voterId = identity.voterId();
+        }
+        var voters = readVoters(directory);
+        if (voters == null && begun > 0) {
+            throw new StorageErrors.CheckFailed("The voter began and the list of the group's voters is lost: " + directory);
+        }
+        if (voters != null && (!voters.keySet().equals(nodes()) || !voterId.equals(voters.get(localId.toString())))) {
+            throw new StorageErrors.CheckFailed("The list of the group's voters does not name this voter: " + directory);
+        }
+        held = new Held(voterId, voters, begun > 0);
+    }
+
+    private java.util.Set<String> nodes() {
+        var nodes = new HashSet<String>();
+        group.getPeers().forEach(peer -> nodes.add(peer.getId().toString()));
+        return nodes;
+    }
+
+    /** What is durable now, or null after the founding was abandoned. */
+    Held held() {
+        return held;
+    }
+
+    Ownership ownership() {
+        return ownership;
+    }
+
+    ByteString incarnation() {
+        return incarnation;
+    }
+
+    /** The directory of the group that the voter is in. */
+    Path groupDirectory() {
+        return root.resolve(GROUP_PREFIX + 1);
+    }
+
+    /** Fixes the first voters for good. Repeating it with the same ones changes nothing. */
+    synchronized void fix(Map<String, ByteString> voters) throws IOException {
+        var now = requireFounding();
+        if (!voters.keySet().equals(nodes()) || !now.voterId().equals(voters.get(localId.toString()))
+                || new HashSet<>(voters.values()).size() != voters.size()
+                || voters.values().stream().anyMatch(id -> id.size() != VoterId.BYTES)) {
+            throw new IllegalArgumentException("The first voters are one of each node, this one included");
+        }
+        if (now.voters() != null) {
+            if (!now.voters().equals(voters)) {
+                throw new StorageErrors.CheckFailed("The voter has fixed other first voters already");
+            }
+            return;
+        }
+        store(groupDirectory(), VOTERS, encode(voters));
+        held = new Held(now.voterId(), Collections.unmodifiableMap(new TreeMap<>(voters)), false);
+        hook.at(Step.FIXED);
+    }
+
+    /** All first voters have fixed the same ones: from now on this voter may start, and it counts as having started. */
+    synchronized void begin() throws IOException {
+        var now = requireFounding();
+        if (now.voters() == null) {
+            throw new IllegalStateException("The first voters are not fixed");
+        }
+        writeRecord(1);
+        begun = 1;
+        held = new Held(now.voterId(), now.voters(), true);
+        hook.at(Step.BEGUN);
+    }
+
+    private Held requireFounding() throws IOException {
+        var now = held;
+        if (now == null) {
+            throw new StorageErrors.Inactive("The founding was abandoned");
+        }
+        if (now.begun()) {
+            throw new IllegalStateException("The voter has begun");
+        }
+        return now;
+    }
+
+    /**
+     * Gives up a voter that has not begun, so that the founding can be asked for again. For the others that is the loss
+     * of a disk: they never take the next voter of this node for this one.
+     */
+    synchronized void abandon() throws IOException {
+        if (begun > 0) {
+            throw new StorageErrors.CheckFailed("The voter of " + ownership.groupId() + " on node " + localId
+                    + " has begun. It may hold acknowledged writes.");
+        }
+        // First: nothing may begin or answer any more.
+        held = null;
+        Path directory = groupDirectory();
+        if (Files.exists(directory, NOFOLLOW_LINKS)) {
+            Files.move(directory, root.resolve(ABANDONED_PREFIX + UUID.randomUUID()), ATOMIC_MOVE);
+            StoreGenerations.syncDirectory(root);
+        }
+        // Only now: without the record the directory of a group would count as one that lost it.
+        Files.deleteIfExists(root.resolve(RECORD));
+        StoreGenerations.syncDirectory(root);
+        removeAbandoned();
+    }
+
+    private void removeAbandoned() throws IOException {
+        boolean removed = false;
+        try (var abandoned = Files.newDirectoryStream(root, ABANDONED_PREFIX + "*")) {
+            for (Path directory : abandoned) {
+                CheckpointStage.deleteTree(directory);
+                removed = true;
+            }
+        }
+        if (removed) {
+            StoreGenerations.syncDirectory(root);
+        }
+    }
+
+    private void writeRecord(long number) throws IOException {
+        var body = ByteBuffer.allocate(RECORD_BYTES).putInt(RECORD_MAGIC).putInt(VERSION)
+                .put(incarnation.toByteArray()).putLong(ownership.groupId().getMostSignificantBits())
+                .putLong(ownership.groupId().getLeastSignificantBits()).putLong(number);
+        store(root, RECORD, seal(body));
+    }
+
+    private long readRecord() throws IOException {
+        Path file = root.resolve(RECORD);
+        var body = unseal(file, RECORD_BYTES, "The range's record is damaged, so nothing says what the voter began");
+        byte[] cluster = new byte[PointCommand.IDENTITY_BYTES];
+        if (body.limit() != RECORD_BYTES - Integer.BYTES || body.getInt() != RECORD_MAGIC || body.getInt() != VERSION) {
+            throw new StorageErrors.CheckFailed("The range's record has another format: " + file);
+        }
+        body.get(cluster);
+        if (!incarnation.equals(ByteString.copyFrom(cluster))
+                || !ownership.groupId().equals(new UUID(body.getLong(), body.getLong()))) {
+            throw new StorageErrors.CheckFailed("The range's record belongs to another cluster or range: " + file);
+        }
+        long number = body.getLong();
+        // One group for each range until M2B-03.
+        if (number < 0 || number > 1) {
+            throw new StorageErrors.CheckFailed("The range's record names the unknown group " + number + ": " + file);
+        }
+        return number;
+    }
+
+    private static byte[] encode(Map<String, ByteString> voters) {
+        var sorted = new TreeMap<>(voters);
+        int bytes = 4 * Integer.BYTES;
+        for (String node : sorted.keySet()) {
+            bytes += Integer.BYTES + node.getBytes(StandardCharsets.UTF_8).length + VoterId.BYTES;
+        }
+        var body = ByteBuffer.allocate(bytes).putInt(VOTERS_MAGIC).putInt(VERSION).putInt(sorted.size());
+        sorted.forEach((node, id) -> {
+            byte[] name = node.getBytes(StandardCharsets.UTF_8);
+            body.putInt(name.length).put(name).put(id.toByteArray());
+        });
+        return seal(body);
+    }
+
+    /** The voters that were fixed, or null. */
+    private static Map<String, ByteString> readVoters(Path directory) throws IOException {
+        Path file = directory.resolve(VOTERS);
+        if (Files.notExists(file, NOFOLLOW_LINKS)) {
+            return null;
+        }
+        String damaged = "The list of the group's voters is damaged";
+        var body = unseal(file, MAX_VOTERS_BYTES, damaged);
+        var voters = new TreeMap<String, ByteString>();
+        try {
+            if (body.getInt() != VOTERS_MAGIC || body.getInt() != VERSION) {
+                throw new StorageErrors.CheckFailed("The list of the group's voters has another format: " + file);
+            }
+            for (int left = body.getInt(); left > 0; left--) {
+                byte[] name = new byte[Objects.checkIndex(body.getInt(), body.remaining())];
+                byte[] id = new byte[VoterId.BYTES];
+                body.get(name).get(id);
+                voters.put(new String(name, StandardCharsets.UTF_8), ByteString.copyFrom(id));
+            }
+            if (body.hasRemaining()) {
+                throw new StorageErrors.CheckFailed(damaged + ": " + file);
+            }
+        } catch (RuntimeException malformed) {
+            throw new StorageErrors.CheckFailed(damaged + ": " + file);
+        }
+        return Collections.unmodifiableMap(voters);
+    }
+
+    /** Puts a checksum into the last four bytes. */
+    private static byte[] seal(ByteBuffer body) {
+        var crc = new CRC32C();
+        crc.update(body.array(), 0, body.capacity() - Integer.BYTES);
+        return body.putInt((int) crc.getValue()).array();
+    }
+
+    private static ByteBuffer unseal(Path file, int maxBytes, String damaged) throws IOException {
+        if (!Files.isRegularFile(file, NOFOLLOW_LINKS) || Files.size(file) > maxBytes
+                || Files.size(file) < Integer.BYTES) {
+            throw new StorageErrors.CheckFailed(damaged + ": " + file);
+        }
+        byte[] bytes = Files.readAllBytes(file);
+        var crc = new CRC32C();
+        crc.update(bytes, 0, bytes.length - Integer.BYTES);
+        var body = ByteBuffer.wrap(bytes);
+        if (body.getInt(bytes.length - Integer.BYTES) != (int) crc.getValue()) {
+            throw new StorageErrors.CheckFailed(damaged + ": " + file);
+        }
+        return body.limit(bytes.length - Integer.BYTES);
+    }
+
+    private static void store(Path directory, String name, byte[] bytes) throws IOException {
+        Path temp = directory.resolve(name + TEMP);
+        Files.deleteIfExists(temp);
+        try (var out = FileChannel.open(temp, CREATE_NEW, WRITE)) {
+            var buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) {
+                out.write(buffer);
+            }
+            out.force(true);
+        }
+        Files.move(temp, directory.resolve(name), ATOMIC_MOVE, REPLACE_EXISTING);
+        StoreGenerations.syncDirectory(directory);
+    }
+
+    @Override
+    public void close() throws IOException {
+        lock.close();
+    }
+}

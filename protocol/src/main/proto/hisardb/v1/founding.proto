@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package hisardb.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "FoundingProto";
+option java_package = "io.github.hisardb.v1";
+
+// Internal peer protocol: the first voters of a range agree on who they are before any of them starts (ADR 0014
+// decision 4). It is framed by hand on the Ratis peer endpoint as the unary method hisardb.v1.Founding/Ask, because
+// Ratis shades its gRPC. It is not a client API. A request changes nothing: every node writes only its own state.
+
+message FoundingRequest {
+  // The range, which is also the ID of its first Raft group.
+  bytes group_id = 1;
+  bytes incarnation = 2;
+  // The digest of the keyspace map, which covers its epoch.
+  bytes map_digest = 3;
+  // The node that asks. Not authenticated yet.
+  string requester_id = 4;
+}
+
+// What the asked node holds durably. Without a prepared voter it answers with NOT_FOUND.
+message FoundingState {
+  string node_id = 1;
+  // The 16 random bytes that this voter drew for itself.
+  bytes voter_id = 2;
+  // The first voters that this voter has fixed for good, itself included. Empty until then.
+  repeated FoundingVoter voters = 3;
+  // Whether this voter may have started. Then every one of its voters had fixed the same ones.
+  bool begun = 4;
+}
+
+message FoundingVoter {
+  string node_id = 1;
+  bytes voter_id = 2;
+}

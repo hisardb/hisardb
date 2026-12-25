@@ -179,9 +179,7 @@ class PointPlacementIT {
             for (int host = 0; host < 2; host++) {
                 cluster.muted.add(A + cluster.id(host).toString());
             }
-            for (int host = 0; host < HostCluster.HOSTS; host++) {
-                cluster.start(host);
-            }
+            cluster.startAsFounded();
             cluster.await(() -> cluster.node(2, A).isLeader(), "the node with the wrong address leads");
             Thread.sleep(2_000);
             for (int host = 0; host < 2; host++) {
@@ -204,9 +202,7 @@ class PointPlacementIT {
     }
 
     private static void startHosts(HostCluster cluster) throws Exception {
-        for (int host = 0; host < HostCluster.HOSTS; host++) {
-            cluster.start(host);
-        }
+        cluster.startAsFounded();
         for (int host = 0; host < HostCluster.HOSTS; host++) {
             cluster.awaitConfigured(host, A);
         }
@@ -260,10 +256,10 @@ class PointPlacementIT {
                     voter(elsewhere, peers, incarnation, Ownership.of(map, elsewhere)),
                     voter(here, peers, PointFaultCluster.newIncarnation(), Ownership.of(map, here)),
                     voter(here, peers, incarnation, other), voter(here, peers, incarnation, null))) {
-                assertThrows(IllegalArgumentException.class, () -> host.start(voter), voter.toString());
+                assertThrows(IllegalArgumentException.class, () -> host.found(voter), voter.toString());
                 assertTrue(java.nio.file.Files.notExists(voter.directory()));
             }
-            host.start(voter(here, peers, incarnation, Ownership.of(map, here)));
+            host.found(voter(here, peers, incarnation, Ownership.of(map, here)));
         }
         assertThrows(IllegalArgumentException.class, () -> RatisPointHost.open(directory, peers.getFirst().getId(),
                 port, map, properties -> properties.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, false),

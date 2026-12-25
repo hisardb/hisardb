@@ -29,6 +29,18 @@ class PointFirstStartDiskFaultIT {
         PointFirstStartIT.killAndStartAgain(directory, filesystem, file);
     }
 
+    /** The same for the founding of a range (ADR 0014 decision 4). */
+    @ParameterizedTest
+    @CsvSource({"ext4, range.lock", "ext4, range-record", "xfs, range-record", "ext4, group-1",
+            "ext4, group-1/voter-genesis", "xfs, group-1/voter-genesis", "ext4, group-1/group-voters",
+            "xfs, group-1/group-voters", "ext4, group-1/checkpoints", "xfs, group-1/checkpoints",
+            "ext4, group-1/raft/GROUP/current/raft-meta", "ext4, group-1/raft/GROUP/current/log_inprogress_0"})
+    @Timeout(180)
+    void aVoterThatLostPowerDuringAFoundingGoesOn(String filesystem, String file) throws Exception {
+        DiskFaultDevice.requireAvailable();
+        PointFirstStartIT.killAndStartAgain(directory, filesystem, true, file);
+    }
+
     @ParameterizedTest
     @CsvSource({"ext4, restore-*/MANIFEST-000001", "ext4, restore-*/CURRENT", "ext4, points-replay-*/CURRENT",
             "ext4, points-replay-*/MANIFEST-000005", "xfs, points-replay-*/CURRENT"})

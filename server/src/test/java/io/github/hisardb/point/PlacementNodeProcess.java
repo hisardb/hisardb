@@ -215,7 +215,7 @@ final class PlacementNodeProcess implements AutoCloseable {
             Map<UUID, Set<String>> cut = new ConcurrentHashMap<>();
             // Two nodes that do not hear each other, in every group.
             Set<String> parted = ConcurrentHashMap.newKeySet();
-            var starting = new ArrayList<java.util.concurrent.FutureTask<RatisPointNode>>();
+            var starting = new ArrayList<java.util.concurrent.FutureTask<Void>>();
             for (var range : map.ranges()) {
                 var group = RaftGroup.valueOf(RaftGroupId.valueOf(range.groupId()), range.voters().stream()
                         .map(voter -> RaftPeer.newBuilder().setId(voter).setAddress(addresses.get(voter)).build()).toList());
@@ -227,9 +227,14 @@ final class PlacementNodeProcess implements AutoCloseable {
                                 && !(parted.contains(sender.toString()) && parted.contains(receiver.toString())
                                         && !sender.equals(receiver)));
                 // All at the same time, so that a node with many voters is not away for the sum of their starts.
-                var start = new java.util.concurrent.FutureTask<>(() ->
-                        Files.exists(voter.directory().resolve(VoterGenesis.MANIFEST))
-                                ? host.recover(voter) : host.start(voter));
+                var start = new java.util.concurrent.FutureTask<Void>(() -> {
+                    if (Files.exists(voter.directory().resolve(RangeDirectory.RECORD))) {
+                        host.recover(voter);
+                    } else {
+                        host.found(voter);
+                    }
+                    return null;
+                });
                 starting.add(start);
                 Thread.ofPlatform().daemon().name("start-" + range.groupId()).start(start);
             }

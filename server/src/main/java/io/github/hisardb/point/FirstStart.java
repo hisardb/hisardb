@@ -35,7 +35,7 @@ final class FirstStart {
     /** What a first start creates before the Raft directory is formatted. */
     private static final Set<String> CREATED = Set.of("raft", "checkpoints", StoreGenerations.GENESIS);
     private static final Set<String> KEPT = Set.of(VoterGenesis.MANIFEST, VoterGenesis.STAGED_MANIFEST,
-            VoterGenesis.LOCK_FILE, STARTING);
+            VoterGenesis.LOCK_FILE, STARTING, RangeDirectory.VOTERS, RangeDirectory.VOTERS + ".tmp");
 
     private FirstStart() {}
 

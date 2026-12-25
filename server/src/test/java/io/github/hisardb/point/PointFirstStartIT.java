@@ -45,12 +45,28 @@ class PointFirstStartIT {
         killAndStartAgain(directory, null, "raft/GROUP/current/raft-meta", file);
     }
 
+    /** The founding of a range (ADR 0014 decision 4). The other two voters start only once this one has agreed. */
+    @ParameterizedTest
+    @ValueSource(strings = {"range.lock", "range-record.tmp", "range-record", "group-1", "group-1/voter-genesis",
+            "group-1/group-voters.tmp", "group-1/group-voters", "group-1/checkpoints", "group-1/raft/GROUP/current/raft-meta",
+            "group-1/raft/GROUP/current/log_inprogress_0"})
+    @Timeout(180)
+    void aProcessKilledDuringAFoundingGoesOn(String file) throws Exception {
+        killAndStartAgain(directory, null, true, file);
+    }
+
+    static void killAndStartAgain(Path directory, String filesystem, String... files) throws Exception {
+        killAndStartAgain(directory, filesystem, false, files);
+    }
+
     /**
      * With a {@code filesystem} the third host has a device of its own, and the kill drops what was not synced. Its two
      * voters need 4 GiB, the reserve and the headroom of each (ADR 0012), and the file system takes some of it.
      */
-    static void killAndStartAgain(Path directory, String filesystem, String... files) throws Exception {
-        try (var cluster = new HostCluster(directory.resolve("cluster"), 2, HostCluster::installing);
+    static void killAndStartAgain(Path directory, String filesystem, boolean founded, String... files)
+            throws Exception {
+        try (var cluster = founded ? new HostCluster(directory.resolve("cluster"), 2, HostCluster::installing, "m")
+                        : new HostCluster(directory.resolve("cluster"), 2, HostCluster::installing);
                 var disk = filesystem == null ? null : DiskFaultDevice.create(directory.resolve("host-2.img"),
                         Files.createDirectories(cluster.hostRoot(2)), 6144, filesystem)) {
             cluster.start(0);
@@ -69,13 +85,17 @@ class PointFirstStartIT {
                         + remnant(cluster, 1));
             }
             var written = List.of(new TreeMap<String, String>(), new TreeMap<String, String>());
-            for (int group = 0; group < 2; group++) {
+            for (int group = 0; group < 2 && !founded; group++) {
                 cluster.awaitLeader(group, -1);
                 cluster.fill(group, 1, 5, 50, written.get(group));
             }
             try (var again = PointHostProcess.start(cluster, 2, directory.resolve("last"), true, "NEVER")) {
                 again.awaitFile("ready");
                 for (int group = 0; group < 2; group++) {
+                    if (founded) {
+                        cluster.awaitLeader(group, -1);
+                        cluster.fill(group, 1, 5, 50, written.get(group));
+                    }
                     // The vote of a voter whose log is empty does not count (point-reference.md).
                     cluster.awaitConfigured(2, group);
                 }
@@ -93,7 +113,8 @@ class PointFirstStartIT {
     private static String remnant(HostCluster cluster, int group) throws IOException {
         Path voter = cluster.voterRoot(2, group);
         if (Files.notExists(voter)) {
-            return "nothing";
+            return Files.notExists(cluster.rangeRoot(2, group)) ? "nothing"
+                    : List.of(cluster.rangeRoot(2, group).toFile().list()).toString();
         }
         String state = Files.notExists(voter.resolve(VoterGenesis.MANIFEST)) ? "no identity"
                 : Files.notExists(current(cluster, 2, group).resolve("raft-meta")) ? "not formatted"

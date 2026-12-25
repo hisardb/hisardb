@@ -122,6 +122,8 @@ final class PeerServer implements AutoCloseable {
     private final boolean hosting;
     /** The rounds of snapshots over several groups, or null if this endpoint does not offer them. */
     private java.util.function.Supplier<SnapshotPeers> snapshots;
+    /** The ranges whose founding this endpoint answers for, or null in a cluster without a keyspace map. */
+    private java.util.function.Function<com.google.protobuf.ByteString, Founding.Served> founding;
     private RaftServer server;
     private final PeerEventLoops loops = new PeerEventLoops();
 
@@ -148,18 +150,23 @@ final class PeerServer implements AutoCloseable {
      */
     static PeerServer empty(RaftPeerId localId, RaftProperties properties, Path nothing, boolean transfer)
             throws IOException {
-        return empty(localId, properties, nothing, transfer, null);
+        return empty(localId, properties, nothing, transfer, null, null);
     }
 
-    /** With {@code snapshots} the endpoint also offers the rounds of snapshots over several groups. */
+    /**
+     * With {@code snapshots} the endpoint also offers the rounds of snapshots over several groups, and with
+     * {@code founding} it tells the first voters of a range what this node holds of it.
+     */
     static PeerServer empty(RaftPeerId localId, RaftProperties properties, Path nothing, boolean transfer,
-            java.util.function.Supplier<SnapshotPeers> snapshots) throws IOException {
+            java.util.function.Supplier<SnapshotPeers> snapshots,
+            java.util.function.Function<com.google.protobuf.ByteString, Founding.Served> founding) throws IOException {
         if (java.nio.file.Files.exists(nothing, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             throw new StorageErrors.CheckFailed("The empty Raft storage directory must not exist: " + nothing);
         }
         RaftServerConfigKeys.setStorageDir(properties, List.of(nothing.toFile()));
         var peers = new PeerServer(localId, properties, true);
         peers.snapshots = snapshots;
+        peers.founding = founding;
         peers.start(null, transfer, (sender, receiver) -> false);
         return peers;
     }
@@ -170,6 +177,9 @@ final class PeerServer implements AutoCloseable {
             var guarded = loops.use(builder).intercept(new PeerProtocolOnly(transfer, snapshots != null, unknownGroup));
             if (snapshots != null) {
                 guarded.addService(SnapshotPeers.definition(snapshots));
+            }
+            if (founding != null) {
+                guarded.addService(Founding.definition(localId, founding));
             }
             return transfer ? guarded.addService(CheckpointTransferService.definition(this::transferOf)) : guarded;
         });
@@ -381,7 +391,12 @@ final class PeerServer implements AutoCloseable {
         @Override
         public <Req, Resp> ServerCall.Listener<Req> interceptCall(ServerCall<Req, Resp> original,
                 Metadata headers, ServerCallHandler<Req, Resp> next) {
-            if (!methods.contains(original.getMethodDescriptor().getFullMethodName())) {
+            String method = original.getMethodDescriptor().getFullMethodName();
+            if (founding != null && method.equals(Founding.ASK)) {
+                // It reads what is durable, also before a voter runs. The service checks who asks for what.
+                return next.startCall(original, headers);
+            }
+            if (!methods.contains(method)) {
                 original.close(Status.UNIMPLEMENTED.withDescription("Only voting and log replication are enabled"),
                         new Metadata());
                 return new ServerCall.Listener<>() {};

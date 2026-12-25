@@ -158,7 +158,47 @@ final class HostCluster implements AutoCloseable {
         Files.createDirectories(hostRoot(host));
         hosts[host] = open(host);
         for (int g = 0; g < groups.size(); g++) {
-            hosts[host].start(voter(host, g));
+            if (mapOf(host) == null) {
+                hosts[host].start(voter(host, g));
+            } else {
+                hosts[host].found(voter(host, g));
+            }
+        }
+    }
+
+    /**
+     * Starts all voters as if they had been founded together, whatever each host believes. A founding refuses hosts that
+     * disagree, so only this gives a test voters that meet with different maps.
+     */
+    void startAsFounded() throws IOException {
+        for (int g = 0; g < groups.size(); g++) {
+            var ranges = new ArrayList<RangeDirectory>();
+            var ids = new TreeMap<String, ByteString>();
+            for (int h = 0; h < HOSTS; h++) {
+                Files.createDirectories(hostRoot(h));
+                if (mapOf(h) == null) {
+                    ids.put(id(h).toString(), VoterId.draw());
+                    continue;
+                }
+                var voter = voter(h, g);
+                var range = RangeDirectory.found(voter.directory(), id(h), voter.group(), incarnation, voter.ownership(),
+                        step -> {});
+                ranges.add(range);
+                ids.put(id(h).toString(), range.held().voterId());
+            }
+            for (var range : ranges) {
+                try (range) {
+                    range.fix(ids);
+                    range.begin();
+                }
+            }
+        }
+        for (int h = 0; h < HOSTS; h++) {
+            if (mapOf(h) == null) {
+                start(h);
+            } else {
+                recover(h);
+            }
         }
     }
 
@@ -193,7 +233,7 @@ final class HostCluster implements AutoCloseable {
     RatisPointHost.Voter voter(int host, int group) {
         BiPredicate<RaftPeerId, RaftPeerId> connected = (sender, receiver) ->
                 !muted.contains(group + sender.toString()) && !cut.contains(group + sender.toString()) && !cut.contains(group + receiver.toString());
-        return new RatisPointHost.Voter(voterRoot(host, group),
+        return new RatisPointHost.Voter(rangeRoot(host, group),
                 mistaken.getOrDefault(host, known -> known).apply(groups.get(group)), incarnation,
                 mapOf(host) == null ? null : Ownership.of(maps[host], groupId(group).getUuid()),
                 index -> logHooks.getOrDefault(group, i -> {}).accept(index), (term, index, command) -> {
@@ -225,8 +265,14 @@ final class HostCluster implements AutoCloseable {
         return directory.resolve("host-" + host);
     }
 
-    Path voterRoot(int host, int group) {
+    /** What the host is told to use for the group. With a keyspace map the voter's directory lies in it. */
+    Path rangeRoot(int host, int group) {
         return hostRoot(host).resolve("group-" + group);
+    }
+
+    Path voterRoot(int host, int group) {
+        return mapOf(host) == null ? rangeRoot(host, group)
+                : rangeRoot(host, group).resolve(RangeDirectory.GROUP_PREFIX + 1);
     }
 
     RatisPointNode node(int host, int group) {
@@ -286,7 +332,8 @@ final class HostCluster implements AutoCloseable {
 
     void fill(int group, int first, int count, int bytes, Map<String, String> written) throws Exception {
         for (int i = first; i < first + count; i++) {
-            String key = "key-" + i % 7;
+            // The keys of the later groups of a map come after its bounds.
+            String key = (maps.length > 0 && group > 0 ? "z-" : "key-") + i % 7;
             String value = i + "-" + "v".repeat(bytes);
             put(group, key, value, i);
             written.put(key, value);

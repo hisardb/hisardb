@@ -23,6 +23,9 @@ final class PointHostProcess implements AutoCloseable {
      */
     static final String CREATED = "CREATED-";
 
+    /** The file with the keyspace map of the node, or empty. */
+    private static final String MAP = "hisardb.test.map";
+
     private final Path control;
     private final Process process;
 
@@ -34,8 +37,12 @@ final class PointHostProcess implements AutoCloseable {
     static PointHostProcess start(HostCluster cluster, int host, Path control, boolean recover, String dieAt)
             throws IOException {
         Files.createDirectory(control);
+        var map = cluster.maps.length == 0 ? null : Files.writeString(control.resolve("map.yaml"),
+                PlacementProcesses.yaml(cluster.maps[host]));
         var command = new ArrayList<String>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "--enable-native-access=ALL-UNNAMED", "-cp",
+                "--enable-native-access=ALL-UNNAMED", "-D" + MAP + "=" + (map == null ? "" : map),
+                "-D" + MAP + ".digest=" + (map == null ? "" : java.util.HexFormat.of()
+                        .formatHex(cluster.maps[host].digest().toByteArray())), "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                 Child.class.getName(), cluster.hostRoot(host).toString(), control.toString(),
                 cluster.id(host).toString(), Base64.getEncoder().encodeToString(cluster.incarnation.toByteArray()),
@@ -125,8 +132,12 @@ final class PointHostProcess implements AutoCloseable {
                 groups.add(PointVoterProcess.Child.readGroup(arguments[i]));
             }
             String address = groups.getFirst().getPeer(id).getAddress();
-            var host = RatisPointHost.open(root, id, Integer.parseInt(address.substring(address.indexOf(':') + 1)),
-                    groups.size(), PointHostProcess::following);
+            int port = Integer.parseInt(address.substring(address.indexOf(':') + 1));
+            var map = System.getProperty(MAP).isEmpty() ? null
+                    : io.github.hisardb.placement.KeyspaceMapFile.read(Path.of(System.getProperty(MAP)),
+                            ByteString.copyFrom(java.util.HexFormat.of().parseHex(System.getProperty(MAP + ".digest"))));
+            var host = map == null ? RatisPointHost.open(root, id, port, groups.size(), PointHostProcess::following)
+                    : RatisPointHost.open(root, id, port, map, PointHostProcess::following, null);
             if (dieAt.startsWith(CREATED)) {
                 String name = dieAt.substring(CREATED.length());
                 boolean grows = name.endsWith("+");
@@ -152,7 +163,17 @@ final class PointHostProcess implements AutoCloseable {
                 });
             }
             for (int g = 0; g < groups.size(); g++) {
-                var voter = new RatisPointHost.Voter(root.resolve("group-" + g), groups.get(g), incarnation);
+                var voter = new RatisPointHost.Voter(root.resolve("group-" + g), groups.get(g), incarnation,
+                        map == null ? null : Ownership.of(map, groups.get(g).getGroupId().getUuid()));
+                if (map != null) {
+                    // The record exists once the founding was asked for here.
+                    if (java.nio.file.Files.exists(voter.directory().resolve(RangeDirectory.RECORD))) {
+                        host.recover(voter);
+                    } else {
+                        host.found(voter);
+                    }
+                    continue;
+                }
                 // An orchestrator decides in the same way: only a published identity makes a voter.
                 if (recover && java.nio.file.Files.exists(voter.directory().resolve(VoterGenesis.MANIFEST))) {
                     host.recover(voter);
