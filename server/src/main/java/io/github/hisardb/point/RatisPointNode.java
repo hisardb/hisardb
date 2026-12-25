@@ -183,7 +183,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      * the group has ended, maybe more than once, and must not block.
      */
     record Hosting(PeerServer peers, FailStop failStop, ProcessLimits limits, String preferredLeader,
-            Membership membership, Consumer<Succession> ended) {}
+            Membership membership, Consumer<Succession> ended, java.util.function.BooleanSupplier baseNotNeeded) {}
 
     /**
      * A failure after Ratis was asked to add the division. Its files and threads may be in use, so nothing was closed:
@@ -287,7 +287,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 StoreGenerations.removeLeftovers(directory);
                 // The reserve of all voters stays free, as in an install: their levels all follow from it.
                 var rebuild = rebuildSettings(raftProperties, directory, limits.ofAll(storageReserve(raftProperties)),
-                        limits);
+                        limits, hosting == null ? () -> false : hosting.baseNotNeeded());
                 String resetToken = raftProperties.get(REBUILD_LIMIT_RESET_KEY);
                 if (resetToken != null) {
                     // ADR 0011 decision 9: a new token starts a new limit window without any edit of the record.
@@ -603,8 +603,45 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
 
     static final java.util.Map<Path, RebuildSeam> REBUILD_SEAMS = new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** How a voter gets the state of a group that it joins: with the limits of a rebuild. */
+    static SuccessorDirectory.Source sourceFrom(List<String> addresses, RaftPeerId localId, Path directory,
+            Consumer<RaftProperties> tuning, ProcessLimits limits, java.util.function.BooleanSupplier givenUp) {
+        var properties = properties(directory, 0, tuning);
+        var settings = rebuildSettings(properties, directory, limits.ofAll(storageReserve(properties)), limits,
+                givenUp);
+        return (identity, stage, maxBytes) -> {
+            long until = System.nanoTime() + settings.deadline().toNanos();
+            java.util.function.BooleanSupplier over = () -> givenUp.getAsBoolean() || System.nanoTime() - until >= 0;
+            IOException failure = null;
+            try (var turn = limits.rebuilds().take(over)) {
+                if (turn == null) {
+                    throw new UnavailableException("Another voter of this process fetches a state");
+                }
+                for (String address : addresses) {
+                    try {
+                        return CheckpointFetcher.fetch(address, identity, localId.toString(), 1, stage, maxBytes,
+                                settings.idleTimeout(), Duration.ofNanos(Math.max(1, until - System.nanoTime())),
+                                settings.reserveBytes(), limits, givenUp);
+                    } catch (IOException failed) {
+                        if (StorageErrors.isIoError(failed)) {
+                            throw failed;
+                        }
+                        if (failure == null) {
+                            failure = new UnavailableException("No voter of the group gave its state");
+                        }
+                        failure.addSuppressed(failed);
+                    }
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new java.io.InterruptedIOException("Interrupted while waiting to fetch a state");
+            }
+            throw failure;
+        };
+    }
+
     private static BaseRebuild.Settings rebuildSettings(RaftProperties properties, Path directory, long reserveBytes,
-            ProcessLimits limits) {
+            ProcessLimits limits, java.util.function.BooleanSupplier givenUp) {
         String mode = properties.get(REBUILD_KEY, "automatic");
         if (!mode.equals("automatic") && !mode.equals("never")) {
             throw new IllegalArgumentException("The rebuild mode must be automatic or never");
@@ -620,7 +657,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         Consumer<String> standard = BaseRebuild.Settings.standardError();
         Consumer<String> events = seam == null ? standard : standard.andThen(seam.events());
         return new BaseRebuild.Settings(mode.equals("automatic"), Duration.ofMillis(idle), Duration.ofMillis(deadline),
-                reserveBytes, limits, java.time.Clock.systemUTC(), seam == null ? step -> {} : seam.hook(), events);
+                reserveBytes, limits, java.time.Clock.systemUTC(), seam == null ? step -> {} : seam.hook(), events, givenUp);
     }
 
     /**
@@ -2006,6 +2043,16 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 return;
             }
             TimeUnit.MILLISECONDS.sleep(5);
+        }
+    }
+
+    /** Whether this voter knows no leader, so its group may have ended without it. */
+    boolean leaderless() {
+        try {
+            var info = division().getInfo();
+            return !info.isLeader() && info.getLeaderId() == null;
+        } catch (IOException closing) {
+            return false;
         }
     }
 

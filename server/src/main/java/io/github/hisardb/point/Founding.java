@@ -285,7 +285,7 @@ final class Founding implements AutoCloseable {
         }
         var served = ranges.apply(request.getGroupId());
         var held = served == null ? null : served.range().held();
-        if (held == null) {
+        if (held == null || held.number() == 0) {
             out.onError(Status.NOT_FOUND.withDescription("No voter of this range here").asRuntimeException());
             return;
         }

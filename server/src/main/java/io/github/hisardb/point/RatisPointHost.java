@@ -61,6 +61,14 @@ final class RatisPointHost implements AutoCloseable {
     /** How often a first voter asks the others, and how long it waits for their answers. */
     private static final Duration FOUNDING_INTERVAL = Duration.ofMillis(200);
     private static final Duration FOUNDING_DEADLINE = Duration.ofSeconds(2);
+    /** How often a voter that may have missed the end of its group asks the others, and how long it waits for them. */
+    private static final Duration ASK_INTERVAL = Duration.ofMillis(500);
+    private static final Duration ASK_DEADLINE = Duration.ofSeconds(1);
+    /**
+     * How many voters this node has room for. The memory of the process is divided by it. By default as many as the
+     * keyspace map gives it, so a node that is to take over voters of others needs more.
+     */
+    static final String VOTERS_KEY = "hisardb.point.host.voters";
     /** How long a voter whose group has ended waits for an image of the end before it starts afresh. */
     private static final Duration SUCCEED_DEADLINE = Duration.ofMinutes(1);
     /**
@@ -81,10 +89,15 @@ final class RatisPointHost implements AutoCloseable {
         RETIRING,
         /** No instance exists; the next one starts, now or after a pause. */
         RECOVERING,
-        /** The group has ended and this voter goes on in the next one (ADR 0014 decision 5). */
+        /** This voter goes on in the next group of its range, or joins a later one (ADR 0014 decision 5). */
         MOVING,
-        /** The group has ended and the next one does not name this voter. It only keeps the state. */
+        /** The range went on without this voter. It only keeps the state. */
         ENDED,
+        /**
+         * The voter has its ID and runs in no group. It waits until a step to a later group names it and a voter of that
+         * group gives it the state.
+         */
+        PREPARED,
         CLOSED
     }
 
@@ -158,6 +171,10 @@ final class RatisPointHost implements AutoCloseable {
     private final ConcurrentMap<RaftGroupId, Slot> slots = new ConcurrentHashMap<>();
     /** The ranges of the map that this node has, by the bytes of their ID, for the peer endpoint. */
     private final ConcurrentMap<ByteString, Founding.Served> ranges;
+    private final int peerPort;
+    /** Asks other nodes where the ranges went on. Null without a keyspace map. */
+    private final NewestGroup newestGroups;
+    private Thread watch;
     /** Null unless {@link #SNAPSHOTS_KEY} is on. Holds null until {@link #startSnapshots}. */
     private final java.util.concurrent.atomic.AtomicReference<SnapshotPeers> snapshots;
     private volatile Hook hook = (group, step) -> {};
@@ -170,9 +187,11 @@ final class RatisPointHost implements AutoCloseable {
     private RatisPointHost(RaftPeerId localId, Consumer<RaftProperties> tuning, FailStop processStop,
             Duration retireDeadline, long settledMillis, PeerServer peers, ProcessLimits limits, KeyspaceMap map,
             int scanPageLimit, boolean scanRpc, java.util.concurrent.atomic.AtomicReference<SnapshotPeers> snapshots,
-            ConcurrentMap<ByteString, Founding.Served> ranges) {
+            ConcurrentMap<ByteString, Founding.Served> ranges, int peerPort) {
         this.snapshots = snapshots;
         this.ranges = ranges;
+        this.peerPort = peerPort;
+        this.newestGroups = map == null ? null : new NewestGroup(localId, ASK_DEADLINE);
         this.localId = localId;
         this.tuning = tuning;
         this.processStop = processStop;
@@ -204,9 +223,13 @@ final class RatisPointHost implements AutoCloseable {
     /** A node of a cluster with a keyspace map. It takes exactly the voters that the map gives it. */
     static RatisPointHost open(Path directory, RaftPeerId localId, int port, KeyspaceMap map,
             Consumer<RaftProperties> given, FailStop processStop) throws IOException {
-        int voters = map.votersOn(localId.toString());
-        if (voters == 0) {
-            throw new IllegalArgumentException("The keyspace map gives no voter to node " + localId);
+        var asked = new RaftProperties();
+        given.accept(asked);
+        int first = map.votersOn(localId.toString());
+        int voters = asked.getInt(VOTERS_KEY, first);
+        if (voters < first || voters == 0) {
+            throw new IllegalArgumentException("The keyspace map gives " + first + " voters to node " + localId + ", and "
+                    + VOTERS_KEY + " is " + voters);
         }
         Consumer<RaftProperties> tuning = properties -> {
             given.accept(properties);
@@ -251,7 +274,7 @@ final class RatisPointHost implements AutoCloseable {
                 processStop == null ? RatisPointNode.failStop(properties) : processStop, Duration.ofMillis(deadline),
                 properties.getLong(SETTLED_KEY, CheckpointBackoff.MAX.toMillis()), peers, limits, map,
                 RatisPointNode.scanPageLimit(properties),
-                properties.getBoolean(RatisPointNode.SCAN_RPC_KEY, true), snapshots, ranges);
+                properties.getBoolean(RatisPointNode.SCAN_RPC_KEY, true), snapshots, ranges, port);
     }
 
     /** This node's part in snapshots over several groups, or null while it takes none. */
@@ -282,7 +305,7 @@ final class RatisPointHost implements AutoCloseable {
         if (map != null) {
             throw new IllegalArgumentException("The first voters of a keyspace map are founded");
         }
-        add(voter, StartupOption.FORMAT, false);
+        add(voter, StartupOption.FORMAT, Request.RECOVER);
     }
 
     /**
@@ -295,7 +318,20 @@ final class RatisPointHost implements AutoCloseable {
         if (map == null) {
             throw new IllegalArgumentException("Only a range of a keyspace map is founded");
         }
-        add(voter, StartupOption.RECOVER, true);
+        add(voter, StartupOption.RECOVER, Request.FOUND);
+    }
+
+    /**
+     * The operator's request for a voter that is to replace another one: it only draws its ID, which is returned, and
+     * serves once a step to a next group of the range names it (ADR 0014 decision 3). The node need not be one of the
+     * keyspace map. A process that stops meanwhile goes on with {@link #recover}.
+     */
+    ByteString prepare(Voter voter) throws IOException {
+        if (map == null) {
+            throw new IllegalArgumentException("Only a range of a keyspace map gets another voter");
+        }
+        add(voter, StartupOption.RECOVER, Request.PREPARE);
+        return slots.get(voter.group().getGroupId()).range.held().voterId();
     }
 
     /**
@@ -303,7 +339,7 @@ final class RatisPointHost implements AutoCloseable {
      * voter here it fails: a node never gets one by itself.
      */
     void recover(Voter voter) throws IOException {
-        add(voter, StartupOption.RECOVER, false);
+        add(voter, StartupOption.RECOVER, Request.RECOVER);
     }
 
     /**
@@ -339,6 +375,7 @@ final class RatisPointHost implements AutoCloseable {
                     slot.range = RangeDirectory.openToAbandon(voter.directory(), localId, voter.group(),
                             voter.incarnation(), voter.ownership(), foundingHook);
                 } else {
+                    slot.giveUp();
                     founding = slot.stopFounding();
                     if (Thread.interrupted()) {
                         // Not later: it would cut the first write of the directory short.
@@ -365,6 +402,9 @@ final class RatisPointHost implements AutoCloseable {
                 if (StorageErrors.isIoError(failed)) {
                     processStop.stop("The founding of " + voter.group().getGroupId() + " could not be given up", failed);
                 }
+                if (slot != null) {
+                    slot.kept();
+                }
                 if (slot == null) {
                     fresh.givenUp();
                 } else if (slot == fresh || slot.range != null && slot.range.held() == null) {
@@ -387,7 +427,10 @@ final class RatisPointHost implements AutoCloseable {
         }
     }
 
-    private void add(Voter voter, StartupOption option, boolean founding) throws IOException {
+    /** What is asked for when a voter is added. */
+    private enum Request { RECOVER, FOUND, PREPARE }
+
+    private void add(Voter voter, StartupOption option, Request request) throws IOException {
         var expected = map == null ? null : Ownership.of(map, voter.group().getGroupId().getUuid());
         if (!Objects.equals(expected, voter.ownership())) {
             throw new IllegalArgumentException("The voter's range is not the one of this node's keyspace map");
@@ -399,7 +442,8 @@ final class RatisPointHost implements AutoCloseable {
             // Two disjoint sets of voters for one group would both have a majority.
             var peers = voter.group().getPeers().stream().map(peer -> peer.getId().toString()).sorted().toList();
             var voters = map.range(voter.group().getGroupId().getUuid()).voters();
-            if (!peers.equals(voters) || !voters.contains(id())) {
+            // A later voter need not be one of the first ones. Then its directory says that it was prepared.
+            if (!peers.equals(voters) || request == Request.FOUND && !voters.contains(id())) {
                 throw new IllegalArgumentException("The keyspace map gives the group voters on " + voters
                         + ", and node " + id() + " was told to hold one of " + peers);
             }
@@ -415,14 +459,17 @@ final class RatisPointHost implements AutoCloseable {
                         ? "The founding of the group " + slot.groupId() + " is being given up here"
                         : "The group " + slot.groupId() + " already has a voter here");
             }
-            if (slots.values().stream().filter(other -> !other.onlyToGiveUp).count() == limits.voters()) {
+            if (slots.values().stream().filter(Slot::counts).count() >= limits.voters()) {
                 throw new IllegalStateException("The host was opened for " + limits.voters() + " voters");
             }
             slots.put(slot.groupId(), slot);
+            if (map != null && watch == null) {
+                watch = Thread.ofPlatform().daemon().name("hisardb-newest-groups").start(this::watchNewestGroups);
+            }
         }
         try {
-            if (map == null || slot.openRange(founding)) {
-                slot.launch(option);
+            if (map == null || slot.openRange(request)) {
+                slot.launchOrFollow(option);
             }
         } catch (IOException | RuntimeException | Error failure) {
             // First: a close of the host may wait for the next line.
@@ -436,6 +483,31 @@ final class RatisPointHost implements AutoCloseable {
                 slots.remove(slot.groupId(), slot);
             }
             throw failure;
+        }
+    }
+
+    /** Asks, for the voters that may have missed the end of their group, where their range went on. */
+    private void watchNewestGroups() {
+        try {
+            while (!closed) {
+                var asked = new java.util.LinkedHashMap<Slot, NewestGroup.Asked>();
+                for (var slot : slots.values()) {
+                    if (slot.asksForNewest()) {
+                        asked.put(slot, slot.ask());
+                    }
+                }
+                for (var question : asked.entrySet()) {
+                    var step = NewestGroup.newest(question.getValue());
+                    if (step != null) {
+                        question.getKey().hear(step);
+                    }
+                }
+                Thread.sleep(ASK_INTERVAL.toMillis());
+            }
+        } catch (InterruptedException closing) {
+            // The host is closing.
+        } catch (Throwable failed) {
+            processStop.stop("The node cannot ask for the newest groups of its ranges any more", failed);
         }
     }
 
@@ -495,6 +567,12 @@ final class RatisPointHost implements AutoCloseable {
             }
             closed = true;
             ending = new ArrayList<>(slots.values());
+            if (watch != null) {
+                watch.interrupt();
+            }
+        }
+        if (newestGroups != null) {
+            newestGroups.close();
         }
         if (snapshots != null && snapshots.get() != null) {
             snapshots.get().close();
@@ -540,6 +618,12 @@ final class RatisPointHost implements AutoCloseable {
         private boolean founding;
         /** The founding thread should end, because the operator gives up the voter. */
         private boolean stopFounding;
+        /** A thread is about to join a later group. */
+        private boolean following;
+        /** The step to a group that did not give this voter its state yet, once that was logged. */
+        private Succession toldOf;
+        /** The operator gives up the founding, so the voter joins nothing meanwhile. */
+        private boolean beingGivenUp;
         /** An instance could not be stopped, so nobody else may take the directory while the process lives. */
         private volatile boolean notReleased;
         /** No voter: it only keeps the place while a founding is given up. */
@@ -555,16 +639,19 @@ final class RatisPointHost implements AutoCloseable {
         }
 
         /** Opens the range's directory. Returns whether the voter may start; otherwise its founding goes on. */
-        boolean openRange(boolean founding) throws IOException {
-            if (founding) {
+        boolean openRange(Request request) throws IOException {
+            if (request != Request.RECOVER) {
                 // Before anything is written, so that a refused new voter leaves nothing behind.
-                RatisPointNode.requireRoomForNew(voter.directory(), peerPort(), tuning, limits, groupId());
+                RatisPointNode.requireRoomForNew(voter.directory(), peerPort, tuning, limits, groupId());
             }
-            RangeDirectory opened = founding
-                    ? RangeDirectory.found(voter.directory(), localId, voter.group(), voter.incarnation(),
-                            voter.ownership(), foundingHook)
-                    : RangeDirectory.open(voter.directory(), localId, voter.group(), voter.incarnation(),
-                            voter.ownership(), foundingHook);
+            RangeDirectory opened = switch (request) {
+                case FOUND -> RangeDirectory.found(voter.directory(), localId, voter.group(), voter.incarnation(),
+                        voter.ownership(), foundingHook);
+                case PREPARE -> RangeDirectory.prepareToBeNamed(voter.directory(), localId, voter.group(),
+                        voter.incarnation(), voter.ownership(), foundingHook);
+                case RECOVER -> RangeDirectory.open(voter.directory(), localId, voter.group(), voter.incarnation(),
+                        voter.ownership(), foundingHook);
+            };
             range = opened;
             served = new Founding.Served(opened, voter.group(), voter.allowPeerMessage());
             ranges.put(rangeKey(), served);
@@ -572,8 +659,227 @@ final class RatisPointHost implements AutoCloseable {
                 finishStep();
                 return true;
             }
-            startFounding();
+            if (opened.held().number() == 0) {
+                synchronized (this) {
+                    state = State.PREPARED;
+                    notifyAll();
+                }
+            } else {
+                startFounding();
+            }
             return false;
+        }
+
+        /** Whether the voter takes one of the places of this process. One that only keeps an old state does not. */
+        synchronized boolean counts() {
+            return !onlyToGiveUp && state != State.ENDED;
+        }
+
+        /** Whether other nodes may know a newer group than this voter does. */
+        boolean asksForNewest() {
+            final RatisPointNode serving;
+            synchronized (this) {
+                if (closed || staysInEndedGroups || onlyToGiveUp || range == null) {
+                    return false;
+                }
+                switch (state) {
+                    case STARTING, PREPARED, FOUNDING, RECOVERING -> {
+                        return true;
+                    }
+                    case SERVING -> serving = node;
+                    default -> {
+                        return false;
+                    }
+                }
+            }
+            return serving != null && serving.leaderless();
+        }
+
+        /** Asks every node that this voter knows of: the first ones, those of its group and those of the newest group. */
+        NewestGroup.Asked ask() {
+            var addresses = new java.util.TreeSet<String>();
+            var known = new ArrayList<>(voter.group().getPeers());
+            if (range.group() != null) {
+                known.addAll(range.group().getPeers());
+            }
+            var newest = range.newest();
+            if (newest != null) {
+                known.addAll(newest.group().getPeers());
+            }
+            known.stream().filter(peer -> !peer.getId().equals(localId)).forEach(peer -> addresses.add(peer.getAddress()));
+            return newestGroups.ask(range, addresses);
+        }
+
+        /** Another node knows of this step. */
+        void hear(Succession step) {
+            var opened = range;
+            opened.hear(step);
+            var held = opened.held();
+            if (held == null || step.number() <= held.number()) {
+                return;
+            }
+            synchronized (this) {
+                if (closed) {
+                    return;
+                }
+                if (!opened.goesOn(step)) {
+                    if (state == State.SERVING) {
+                        state = State.ENDED;
+                        notifyAll();
+                    }
+                    return;
+                }
+                if (state == State.STARTING || state == State.RECOVERING) {
+                    // Whoever starts it takes the step after that.
+                    return;
+                }
+                if (following || beingGivenUp || state != State.PREPARED && state != State.FOUNDING && state != State.SERVING) {
+                    return;
+                }
+                following = true;
+            }
+            Thread.ofPlatform().daemon().name("hisardb-voter-follows-" + groupId()).start(() -> follow(step));
+        }
+
+        /** Runs on a thread of its own until the voter serves in the group that {@code step} led to, or keeps its state. */
+        private void follow(Succession step) {
+            RatisPointNode ending = null;
+            Instance instance = null;
+            try {
+                if (status().state() == State.FOUNDING && !stopFounding()) {
+                    return;
+                }
+                final State before;
+                synchronized (this) {
+                    before = state;
+                    if (closed || before != State.PREPARED && before != State.FOUNDING && before != State.SERVING) {
+                        return;
+                    }
+                    ending = node;
+                    instance = ending == null ? null : current;
+                    state = State.MOVING;
+                    supervisor = Thread.currentThread();
+                    notifyAll();
+                }
+                LOG.log(System.Logger.Level.INFO, "The range " + groupId() + " went on to the group " + step.number()
+                        + ". The voter fetches its state");
+                if (!fetched(step)) {
+                    final boolean restarts;
+                    synchronized (this) {
+                        // It asked for that or heard of the end itself meanwhile, and nobody listened. A fresh instance
+                        // finds the end in its base or its log.
+                        restarts = instance != null && (instance.retiring.get() || instance.end != null);
+                        if (!restarts) {
+                            supervisor = null;
+                            state = before;
+                            notifyAll();
+                        }
+                    }
+                    if (restarts) {
+                        leave(ending, instance);
+                    } else if (before == State.FOUNDING) {
+                        startFounding();
+                    }
+                    return;
+                }
+                hook.at(groupId(), Step.FILLED);
+                leave(ending, instance);
+            } catch (TimeoutException late) {
+                processStop.stop("The voter of " + groupId() + " did not leave its group within " + retireDeadline, late);
+            } catch (Throwable failed) {
+                notReleased |= failed instanceof RatisPointNode.NotReleased;
+                processStop.stop("The voter of " + groupId() + " could not go on in the next group", failed);
+            } finally {
+                synchronized (this) {
+                    following = false;
+                    if (supervisor == Thread.currentThread()) {
+                        supervisor = null;
+                    }
+                    notifyAll();
+                }
+            }
+        }
+
+        /** Gets the state of the group from one of its voters. An I/O error of the own storage is thrown. */
+        private boolean fetched(Succession step) throws IOException {
+            var addresses = step.voters().stream().filter(other -> !other.node().equals(id()))
+                    .map(Succession.Voter::address).toList();
+            try {
+                range.follow(step, RatisPointNode.sourceFrom(addresses, localId, voter.directory(), tuning, limits,
+                        () -> closed));
+                synchronized (this) {
+                    pause.succeeded();
+                }
+                return true;
+            } catch (IOException | RuntimeException failed) {
+                if (StorageErrors.isIoError(failed)) {
+                    throw failed;
+                }
+                final boolean told;
+                synchronized (this) {
+                    failure = failed;
+                    told = step.equals(toldOf);
+                    toldOf = step;
+                }
+                // The voters of the group may need a moment themselves, so the first one says enough.
+                LOG.log(told ? System.Logger.Level.DEBUG : System.Logger.Level.WARNING, "The voter of " + groupId()
+                        + " did not get the state of the group " + step.number() + " and tries again", failed);
+                return false;
+            }
+        }
+
+        /** Whether another node told of a later group that names this voter. */
+        private boolean goesOnLater() {
+            var step = range == null || staysInEndedGroups ? null : range.newest();
+            var held = step == null ? null : range.held();
+            return held != null && step.number() > held.number() && range.goesOn(step);
+        }
+
+        /** Before a start: goes on to a later group that another node told of. */
+        private void followHeard() throws IOException {
+            if (goesOnLater()) {
+                fetched(range.newest());
+            }
+        }
+
+        /**
+         * The first start in this process. If the voter cannot start in its group, a later one may name it. Then it waits
+         * for the state of that one like a voter that was prepared.
+         */
+        void launchOrFollow(StartupOption option) throws IOException {
+            try {
+                launch(option);
+            } catch (IOException | RuntimeException failed) {
+                if (range == null || staysInEndedGroups || failed instanceof RatisPointNode.NotReleased
+                        || StorageErrors.isIoError(failed)) {
+                    throw failed;
+                }
+                synchronized (this) {
+                    if (closed) {
+                        throw failed;
+                    }
+                    // So that a close of the host waits.
+                    state = State.STARTING;
+                }
+                try {
+                    var step = NewestGroup.newest(ask());
+                    if (step != null) {
+                        range.hear(step);
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                if (!goesOnLater()) {
+                    throw failed;
+                }
+                LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " cannot start in its group and joins a"
+                        + " later one", failed);
+                synchronized (this) {
+                    failure = failed;
+                    state = State.PREPARED;
+                    notifyAll();
+                }
+            }
         }
 
         /** Finishes a step to the next group that a stop cut short, before anything of the old group starts. */
@@ -582,6 +888,18 @@ final class RatisPointHost implements AutoCloseable {
                 LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " goes on in the group "
                         + range.membership().number());
             }
+        }
+
+        /** Either the operator gives up the founding or the voter joins a later group, never both. */
+        synchronized void giveUp() throws StorageErrors.Inactive {
+            if (following) {
+                throw new StorageErrors.Inactive("The voter of " + groupId() + " joins a later group of its range");
+            }
+            beingGivenUp = true;
+        }
+
+        synchronized void kept() {
+            beingGivenUp = false;
         }
 
         synchronized void startFounding() {
@@ -633,11 +951,6 @@ final class RatisPointHost implements AutoCloseable {
             limits.ended(groupId());
             releaseRange();
             slots.remove(groupId(), this);
-        }
-
-        private int peerPort() {
-            String address = voter.group().getPeer(localId).getAddress();
-            return Integer.parseInt(address.substring(address.lastIndexOf(':') + 1));
         }
 
         private ByteString rangeKey() {
@@ -767,7 +1080,7 @@ final class RatisPointHost implements AutoCloseable {
                         range == null ? voter.group() : range.group(), voter.incarnation(),
                         voter.ownership(), voter.beforeLogFlush(), voter.beforeWrite(), voter.allowPeerMessage(), option, tuning,
                         new RatisPointNode.Hosting(peers, instance, limits, preferredLeader(),
-                                range == null ? null : range.membership(), instance::ended));
+                                range == null ? null : range.membership(), instance::ended, () -> closed || goesOnLater()));
                 return started;
             } finally {
                 if (started == null) {
@@ -805,8 +1118,8 @@ final class RatisPointHost implements AutoCloseable {
                     return;
                 }
                 synchronized (this) {
-                    if (state != State.SERVING && state != State.ENDED) {
-                        // The host closes the voter, or it leaves the group anyway.
+                    if (state != State.SERVING && state != State.ENDED || node != ending) {
+                        // The host closes the voter, or it leaves the group anyway, or did so already.
                         return;
                     }
                     state = State.RETIRING;
@@ -889,21 +1202,7 @@ final class RatisPointHost implements AutoCloseable {
                         failure = failed;
                     }
                 }
-                synchronized (this) {
-                    if (closed) {
-                        // The close ends the instance.
-                        return;
-                    }
-                    node = null;
-                }
-                retire(ending, ending.logOpen() ? (Long) System.nanoTime() : instance.logOpenAt);
-                limits.ended(groupId());
-                hook.at(groupId(), Step.LEFT);
-                if (recover()) {
-                    LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " serves in the group "
-                            + range.membership().number());
-                    hook.at(groupId(), Step.MOVED);
-                }
+                leave(ending, instance);
             } catch (TimeoutException late) {
                 processStop.stop("The voter of " + groupId() + " did not leave its group within " + retireDeadline, late);
             } catch (Throwable failed) {
@@ -916,6 +1215,27 @@ final class RatisPointHost implements AutoCloseable {
                     }
                     notifyAll();
                 }
+            }
+        }
+
+        /** Ends the instance of the old group, if there is one, and serves in the group whose directory is newest. */
+        private void leave(RatisPointNode ending, Instance instance) throws Throwable {
+            synchronized (this) {
+                if (closed) {
+                    // The close ends the instance.
+                    return;
+                }
+                node = null;
+            }
+            if (ending != null) {
+                retire(ending, ending.logOpen() ? (Long) System.nanoTime() : instance.logOpenAt);
+                limits.ended(groupId());
+            }
+            hook.at(groupId(), Step.LEFT);
+            if (recover()) {
+                LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " serves in the group "
+                        + range.membership().number());
+                hook.at(groupId(), Step.MOVED);
             }
         }
 
@@ -996,6 +1316,7 @@ final class RatisPointHost implements AutoCloseable {
                 }
                 try {
                     finishStep();
+                    followHeard();
                     launch(StartupOption.RECOVER);
                 } catch (IOException | RuntimeException failed) {
                     if (failed instanceof RatisPointNode.NotReleased || StorageErrors.isIoError(failed)) {
@@ -1071,6 +1392,8 @@ final class RatisPointHost implements AutoCloseable {
         private boolean launched;
         private volatile RatisPointNode node;
         private final AtomicBoolean leaving = new AtomicBoolean();
+        /** The step that ended the group of this instance, or null. */
+        private volatile Succession end;
         /** A time at which the log was open when the instance asked for its restart, or null. */
         private volatile Long logOpenAt;
 
@@ -1085,6 +1408,8 @@ final class RatisPointHost implements AutoCloseable {
 
         /** The group of this instance has ended. The caller holds the voter's monitor. */
         void ended(Succession step) {
+            end = step;
+            slot.range.hear(step);
             if (staysInEndedGroups || !leaving.compareAndSet(false, true)) {
                 return;
             }

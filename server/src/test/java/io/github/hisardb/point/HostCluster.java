@@ -32,12 +32,15 @@ import org.apache.ratis.util.SizeInBytes;
 /** Three hosts with one voter of each group. A host may live in another process: its slot is then null. */
 final class HostCluster implements AutoCloseable {
     static final int HOSTS = 3;
+    /** A node that the keyspace map does not have. A test opens it with {@link #openSpare}. */
+    static final int SPARE = 3;
 
     final Path directory;
     final ByteString incarnation = PointFaultCluster.newIncarnation();
     final List<RaftPeer> peers = PointFaultCluster.newPeers();
     final List<RaftGroup> groups;
-    final RatisPointHost[] hosts = new RatisPointHost[HOSTS];
+    final RaftPeer spare = spare(peers);
+    final RatisPointHost[] hosts = new RatisPointHost[HOSTS + 1];
     /** Fail stops that would have ended a host's process. */
     final List<String> processStops = new CopyOnWriteArrayList<>();
     private final Set<String> cut = ConcurrentHashMap.newKeySet();
@@ -80,7 +83,20 @@ final class HostCluster implements AutoCloseable {
     }
 
     private KeyspaceMap mapOf(int host) {
-        return maps.length == 0 ? null : maps[host];
+        return maps.length == 0 ? null : maps[host == SPARE ? 0 : host];
+    }
+
+    private static RaftPeer spare(List<RaftPeer> others) throws IOException {
+        while (true) {
+            String address = PointFaultCluster.newPeers().getFirst().getAddress();
+            if (others.stream().noneMatch(peer -> peer.getAddress().equals(address))) {
+                return RaftPeer.newBuilder().setId("point-" + SPARE).setAddress(address).build();
+            }
+        }
+    }
+
+    RaftPeer peer(int host) {
+        return host == SPARE ? spare : peers.get(host);
     }
 
     /** A map of epoch 1 that gives the groups the keys between {@code bounds}. Host {@code g % 3} should lead group g. */
@@ -210,12 +226,20 @@ final class HostCluster implements AutoCloseable {
     void recover(int host) throws IOException {
         hosts[host] = open(host);
         for (int g = 0; g < groups.size(); g++) {
-            hosts[host].recover(voter(host, g));
+            if (host != SPARE || Files.exists(rangeRoot(host, g))) {
+                hosts[host].recover(voter(host, g));
+            }
         }
     }
 
+    /** Opens a node that the map does not have, without any voter. */
+    void openSpare() throws IOException {
+        Files.createDirectories(hostRoot(SPARE));
+        openHost(SPARE);
+    }
+
     private RatisPointHost open(int host) throws IOException {
-        String address = peers.get(host).getAddress();
+        String address = peer(host).getAddress();
         int port = Integer.parseInt(address.substring(address.indexOf(':') + 1));
         FailStop stop = (reason, cause) -> {
             var text = new java.io.StringWriter();
@@ -226,7 +250,12 @@ final class HostCluster implements AutoCloseable {
         };
         var opened = mapOf(host) == null
                 ? RatisPointHost.open(hostRoot(host), id(host), port, groups.size(), tuning, stop)
-                : RatisPointHost.open(hostRoot(host), id(host), port, maps[host], tuning, stop);
+                : RatisPointHost.open(hostRoot(host), id(host), port, mapOf(host), properties -> {
+                    if (host == SPARE) {
+                        properties.setInt(RatisPointHost.VOTERS_KEY, groups.size());
+                    }
+                    tuning.accept(properties);
+                }, stop);
         if (stayInEndedGroups) {
             opened.stayInEndedGroups();
         }
@@ -259,6 +288,26 @@ final class HostCluster implements AutoCloseable {
                 voters.getFirst().node());
     }
 
+    /** The step that puts the voter with this ID on {@code host} in the place of the one on node {@code gone}. */
+    Succession replacing(Membership group, int gone, int host, ByteString voterId) {
+        var voters = new ArrayList<Succession.Voter>();
+        for (var voter : voters(group)) {
+            if (!voter.node().equals(id(gone).toString())) {
+                voters.add(voter);
+            }
+        }
+        voters.add(new Succession.Voter(id(host).toString(), voterId, peer(host).getAddress()));
+        return new Succession(group.rangeId(), group.groupId(), java.util.UUID.randomUUID(), group.number() + 1, voters,
+                voters.getFirst().node());
+    }
+
+    /** The voters of a group as a step names them. */
+    Succession.Voter[] voters(Membership group) {
+        return group.voters().entrySet().stream().map(voter -> new Succession.Voter(voter.getKey(), voter.getValue(),
+                java.util.stream.IntStream.rangeClosed(0, SPARE).filter(h -> id(h).toString().equals(voter.getKey()))
+                        .mapToObj(h -> peer(h).getAddress()).findFirst().orElseThrow())).toArray(Succession.Voter[]::new);
+    }
+
     /** Peers that send no messages of their own, by group and peer as in {@link #cut}. They still answer. */
     final java.util.Set<String> muted = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** What a host takes for the voters of its groups, if not the truth. */
@@ -270,7 +319,7 @@ final class HostCluster implements AutoCloseable {
                 !muted.contains(group + sender.toString()) && !cut.contains(group + sender.toString()) && !cut.contains(group + receiver.toString());
         return new RatisPointHost.Voter(rangeRoot(host, group),
                 mistaken.getOrDefault(host, known -> known).apply(groups.get(group)), incarnation,
-                mapOf(host) == null ? null : Ownership.of(maps[host], groupId(group).getUuid()),
+                mapOf(host) == null ? null : Ownership.of(mapOf(host), groupId(group).getUuid()),
                 index -> logHooks.getOrDefault(group, i -> {}).accept(index), (term, index, command) -> {
                     var hook = applyHooks.get(group);
                     if (hook != null) {
@@ -289,7 +338,7 @@ final class HostCluster implements AutoCloseable {
     }
 
     RaftPeerId id(int host) {
-        return peers.get(host).getId();
+        return peer(host).getId();
     }
 
     RaftGroupId groupId(int group) {
@@ -322,7 +371,7 @@ final class HostCluster implements AutoCloseable {
     int awaitLeader(int group, int excluded) throws Exception {
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         while (System.nanoTime() < until) {
-            for (int h = 0; h < HOSTS; h++) {
+            for (int h = 0; h < hosts.length; h++) {
                 var node = h == excluded || hosts[h] == null ? null : node(h, group);
                 if (node == null) {
                     continue;
@@ -345,7 +394,7 @@ final class HostCluster implements AutoCloseable {
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         Throwable last = null;
         while (System.nanoTime() < until) {
-            for (int h = 0; h < HOSTS; h++) {
+            for (int h = 0; h < hosts.length; h++) {
                 var node = hosts[h] == null ? null : node(h, group);
                 if (node == null) {
                     continue;
@@ -427,8 +476,11 @@ final class HostCluster implements AutoCloseable {
 
     private String states() throws IOException {
         var text = new StringBuilder();
-        for (int h = 0; h < HOSTS; h++) {
+        for (int h = 0; h < hosts.length; h++) {
             for (int g = 0; hosts[h] != null && g < groups.size(); g++) {
+                if (h == SPARE && !Files.exists(rangeRoot(h, g))) {
+                    continue;
+                }
                 var node = node(h, g);
                 text.append(System.lineSeparator()).append("host ").append(h).append(" group ").append(g).append(' ')
                         .append(status(h, g)).append(' ').append(node == null ? "no instance"

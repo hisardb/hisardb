@@ -41,12 +41,16 @@ import org.apache.ratis.protocol.RaftPeerId;
  *
  * <p>A first voter goes through four durable steps, and a stop between any two is continued: the founding was asked for,
  * the voter has its ID, it has fixed the IDs of all three first voters, it has begun.
+ *
+ * <p>A voter that comes later is prepared instead: it only draws its ID, and waits until a step to a next group names it.
  */
 final class RangeDirectory implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(RangeDirectory.class.getName());
 
     static final String LOCK_FILE = "range.lock";
     static final String RECORD = "range-record";
+    /** The ID of a voter that is in no group yet and can only be named by a step to a next group. */
+    static final String WAITING = "voter-prepared";
     /** In the directory of a group: its voters by node and ID, written once. */
     static final String VOTERS = "group-voters";
     /** In the directory of every group but the first: the step that led to it, which says what the group is. */
@@ -59,6 +63,7 @@ final class RangeDirectory implements AutoCloseable {
     private static final int RECORD_MAGIC = 0x48535252; // HSRR
     private static final int VOTERS_MAGIC = 0x48535256; // HSRV
     private static final int STEP_MAGIC = 0x48535253; // HSRS
+    private static final int WAITING_MAGIC = 0x48535257; // HSRW
     private static final int VERSION = 1;
     private static final int RECORD_BYTES = 2 * Integer.BYTES + PointCommand.IDENTITY_BYTES + 3 * Long.BYTES
             + Integer.BYTES;
@@ -75,7 +80,7 @@ final class RangeDirectory implements AutoCloseable {
 
     /**
      * What is durable. {@code voters} maps the nodes of the group to the IDs of their voters, or is null until this
-     * voter has fixed the first ones. {@code number} is the one of the group.
+     * voter has fixed the first ones. {@code number} is the one of the group, or 0 if the voter waits to be named.
      */
     record Held(ByteString voterId, Map<String, ByteString> voters, boolean begun, long number) {
         /** In the first group of the range. */
@@ -85,8 +90,9 @@ final class RangeDirectory implements AutoCloseable {
     }
 
     /**
-     * {@code step} led to the group, which began with the state at {@code from}. The first group has neither. {@code held}
-     * is null before the voter is prepared, and after the founding was abandoned.
+     * {@code step} led to the group, which began with the state at {@code from}. The first group has neither, and a voter
+     * that waits to be named has no group either. {@code held} is null before the voter is prepared, and after the
+     * founding was abandoned.
      */
     private record Place(long number, RaftGroup group, Succession step, PointRecoveryWitness.Position from, Held held) {
         Place with(Held now) {
@@ -104,6 +110,8 @@ final class RangeDirectory implements AutoCloseable {
     private final ByteString incarnation;
     private final Ownership ownership;
     private final Hook hook;
+    /** The step to the newest group of the range that this node has heard of, or null. Not durable. */
+    private volatile Succession heard;
     /** Whoever owned the directory does not change it any more: another owner may have it. */
     private boolean closed;
 
@@ -146,7 +154,46 @@ final class RangeDirectory implements AutoCloseable {
                 hook.at(Step.ASKED);
             }
             range.requireNoLaterGroup();
+            if (exists(root.resolve(WAITING))) {
+                throw new StorageErrors.CheckFailed("The voter on node " + localId + " was prepared to replace another"
+                        + " one, so it founds nothing: " + root);
+            }
             range.prepare();
+        });
+    }
+
+    /**
+     * The operator asks for a voter that is to replace another one: it draws its ID and waits until a step to a next group
+     * names it. Repeating it changes nothing. Refused if the node has or had a voter of the range.
+     */
+    static RangeDirectory prepareToBeNamed(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            Ownership ownership, Hook hook) throws IOException {
+        Path root = directory.toAbsolutePath();
+        if (!exists(root)) {
+            Files.createDirectory(root);
+        }
+        requireDirectory(root);
+        if (!exists(root.resolve(LOCK_FILE))) {
+            requireNothingBegun(root);
+            createLockFile(root);
+        }
+        return owning(root, localId, group, incarnation, ownership, hook, range -> {
+            if (exists(root.resolve(RECORD))) {
+                if (range.readRecord() > 0 || !exists(root.resolve(WAITING))) {
+                    throw new StorageErrors.CheckFailed("The range " + ownership.rangeId() + " has or had a voter on node "
+                            + localId + ", so none is prepared: " + root);
+                }
+            } else {
+                // The ID first: a record alone would be a founding.
+                if (!holdsOnly(root, name -> name.equals(LOCK_FILE) || name.startsWith(ABANDONED_PREFIX)
+                        || name.startsWith(WAITING) || name.equals(RECORD + TEMP))) {
+                    requireNothingBegun(root);
+                }
+                range.storeWaiting(VoterId.draw());
+                range.writeRecord(0);
+                hook.at(Step.PREPARED);
+            }
+            range.waitToBeNamed();
         });
     }
 
@@ -163,7 +210,13 @@ final class RangeDirectory implements AutoCloseable {
             long begun = range.readRecord();
             range.removeUnfinished();
             long newest = range.newestGroup();
-            if (begun == 0) {
+            if (begun == 0 && exists(root.resolve(WAITING))) {
+                if (newest > 1) {
+                    range.enter(newest);
+                } else {
+                    range.waitToBeNamed();
+                }
+            } else if (begun == 0) {
                 range.requireNoLaterGroup();
                 range.prepare();
             } else if (newest < begun) {
@@ -270,6 +323,25 @@ final class RangeDirectory implements AutoCloseable {
         try (var files = Files.list(root)) {
             return files.map(file -> file.getFileName().toString()).allMatch(names);
         }
+    }
+
+    private void storeWaiting(ByteString voterId) throws IOException {
+        store(root, WAITING, seal(ByteBuffer.allocate(2 * Integer.BYTES + VoterId.BYTES).putInt(WAITING_MAGIC)
+                .put(voterId.toByteArray())));
+    }
+
+    private ByteString readWaiting() throws IOException {
+        String damaged = "The ID of the voter that waits to be named is damaged";
+        Path file = root.resolve(WAITING);
+        var body = unseal(file, 2 * Integer.BYTES + VoterId.BYTES, damaged);
+        if (body.limit() != Integer.BYTES + VoterId.BYTES || body.getInt() != WAITING_MAGIC) {
+            throw new StorageErrors.CheckFailed(damaged + ": " + file);
+        }
+        return ByteString.copyFrom(body);
+    }
+
+    private void waitToBeNamed() throws IOException {
+        place = new Place(0, null, null, null, new Held(readWaiting(), null, false, 0));
     }
 
     /** For a voter whose record says that it never began. */
@@ -391,23 +463,85 @@ final class RangeDirectory implements AutoCloseable {
                 throw new StorageErrors.CheckFailed("The voter began in the group " + step.number() + " of its range and"
                         + " the directory of that group is lost: " + root);
             }
-            removeUnfinished();
-            Path filling = Files.createDirectory(root.resolve(NEXT_PREFIX + step.number()));
-            var encoded = step.encode();
-            store(filling, STEP, seal(ByteBuffer.allocate(2 * Integer.BYTES + 2 * Long.BYTES + encoded.size())
-                    .putInt(STEP_MAGIC).putLong(image.published().term()).putLong(image.published().index())
-                    .put(encoded.asReadOnlyByteBuffer())));
-            SuccessorDirectory.fill(filling, step, localId, incarnation, ownership, now.voterId(), image,
-                    memory);
-            hook.at(Step.FILLED);
-            Files.move(filling, directory, ATOMIC_MOVE);
-            StoreGenerations.syncDirectory(root);
-            hook.at(Step.APPEARED);
+            appear(step, filling -> SuccessorDirectory.fill(filling, step, localId, incarnation, ownership, now.voterId(),
+                    image, memory));
         }
         if (!step.equals(readStart(directory).step())) {
             throw new StorageErrors.CheckFailed("The directory of the next group came from another step: " + directory);
         }
         enter(step.number());
+    }
+
+    /**
+     * Joins a later group of the range with a state that {@code source} gets from one of its voters (ADR 0014 decision 5).
+     * For a voter that was prepared, for one that was away when its group ended, and for a first voter whose founding did
+     * not end before its group did. Nothing changes until the state is here and whole. What is durable then is the same as
+     * after {@link #succeed}, only that the state may be a later one.
+     */
+    synchronized void follow(Succession step, SuccessorDirectory.Source source) throws IOException {
+        requireOpen();
+        var now = held();
+        if (now == null) {
+            throw new StorageErrors.Inactive("The founding was abandoned");
+        }
+        if (!step.rangeId().equals(ownership.rangeId()) || step.number() <= now.number() || !goesOn(step)) {
+            throw new StorageErrors.CheckFailed("The voter of " + ownership.rangeId() + " in the group " + now.number()
+                    + " cannot follow " + step);
+        }
+        if (step.number() <= readRecord()) {
+            throw new StorageErrors.CheckFailed("The voter began in the group " + step.number() + " of its range and the"
+                    + " directory of that group is lost: " + root);
+        }
+        if (!exists(groupDirectory(step.number()))) {
+            appear(step, filling -> {
+                var from = SuccessorDirectory.fetch(filling, step, localId, incarnation, ownership, now.voterId(),
+                        source);
+                if (!now.begun() && now.number() > 0) {
+                    // It will never begin in the first group. Without this, a record of 0 next to a later group is refused.
+                    storeWaiting(now.voterId());
+                }
+                return from;
+            });
+        }
+        if (!step.equals(readStart(groupDirectory(step.number())).step())) {
+            throw new StorageErrors.CheckFailed("The directory of the group " + step.number() + " came from another step: "
+                    + root);
+        }
+        enter(step.number());
+    }
+
+    @FunctionalInterface
+    private interface Filler {
+        /** Returns the position of the state that the group begins with here. */
+        PointRecoveryWitness.Position fill(Path filling) throws IOException;
+    }
+
+    private void appear(Succession step, Filler filler) throws IOException {
+        removeUnfinished();
+        Path filling = Files.createDirectory(root.resolve(NEXT_PREFIX + step.number()));
+        var from = filler.fill(filling);
+        var encoded = step.encode();
+        store(filling, STEP, seal(ByteBuffer.allocate(2 * Integer.BYTES + 2 * Long.BYTES + encoded.size())
+                .putInt(STEP_MAGIC).putLong(from.term()).putLong(from.index()).put(encoded.asReadOnlyByteBuffer())));
+        hook.at(Step.FILLED);
+        Files.move(filling, groupDirectory(step.number()), ATOMIC_MOVE);
+        StoreGenerations.syncDirectory(root);
+        hook.at(Step.APPEARED);
+    }
+
+    /** Remembers a step that was committed, for those who ask. Takes no lock. */
+    void hear(Succession step) {
+        var known = newest();
+        if (known == null || step.number() > known.number()) {
+            heard = step;
+        }
+    }
+
+    /** The step to the newest group of the range that this node knows of, or null. */
+    Succession newest() {
+        var own = place.step();
+        var other = heard;
+        return other == null || own != null && own.number() >= other.number() ? own : other;
     }
 
     /** Whether {@code step} has this voter among those that go on. */
@@ -508,6 +642,14 @@ final class RangeDirectory implements AutoCloseable {
         if (readRecord() < number) {
             writeRecord(number);
             hook.at(Step.RAISED);
+        }
+        if (exists(root.resolve(WAITING))) {
+            if (!readWaiting().equals(entered.voterId())) {
+                throw new StorageErrors.CheckFailed("Another voter was prepared here than the one in the group " + number
+                        + ": " + root);
+            }
+            Files.delete(root.resolve(WAITING));
+            StoreGenerations.syncDirectory(root);
         }
         place = next.with(entered);
     }
@@ -619,6 +761,10 @@ final class RangeDirectory implements AutoCloseable {
         if (readRecord() > 0) {
             throw new StorageErrors.CheckFailed("The voter of " + ownership.rangeId() + " on node " + localId
                     + " has begun. It may hold acknowledged writes.");
+        }
+        if (exists(root.resolve(WAITING))) {
+            throw new StorageErrors.CheckFailed("The voter of " + ownership.rangeId() + " on node " + localId
+                    + " is in no founding. A later group of the range may name it.");
         }
     }
 

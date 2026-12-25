@@ -28,18 +28,49 @@ final class SuccessorDirectory {
      * Fills {@code directory}, which exists and is empty. Everything in it is durable when this returns; the name of the
      * directory itself is up to the caller. The tables of the image are linked, not copied.
      */
-    static void fill(Path directory, Succession step, RaftPeerId localId, ByteString incarnation, Ownership ownership,
-            ByteString voterId, Image image, StoreMemory memory) throws IOException {
+    static PointRecoveryWitness.Position fill(Path directory, Succession step, RaftPeerId localId, ByteString incarnation,
+            Ownership ownership, ByteString voterId, Image image, StoreMemory memory) throws IOException {
         var successor = step.group();
         VoterGenesis.writeSuccessor(directory, localId, successor, incarnation, ownership, voterId);
         var last = image.published();
         base(directory, step, LocalCheckpoints.identity(successor, incarnation, ownership), image, memory);
+        return beginAt(directory, successor, incarnation, new PointRecoveryWitness.Position(last.term(), last.index()));
+    }
+
+    /** Gets a base of the group from one of its voters. */
+    @FunctionalInterface
+    interface Source {
+        CheckpointStage.Staged fetch(CheckpointManifest.Identity identity, Path stage, long maxBytes) throws IOException;
+    }
+
+    /**
+     * Like {@link #fill}, but with a base that a voter of the new group has published. It holds the last entry of the
+     * group before or a later one, because every voter of the new group begins with a base at that entry.
+     */
+    static PointRecoveryWitness.Position fetch(Path directory, Succession step, RaftPeerId localId, ByteString incarnation,
+            Ownership ownership, ByteString voterId, Source source) throws IOException {
+        var successor = step.group();
+        VoterGenesis.writeSuccessor(directory, localId, successor, incarnation, ownership, voterId);
+        PointRecoveryWitness.Position from;
+        try (var publisher = CheckpointPublisher.create(directory.resolve(BaseRebuild.ROOT),
+                LocalCheckpoints.identity(successor, incarnation, ownership), LocalCheckpoints.MAX_BYTES)) {
+            // The fetch compares the identity, which covers the group, and the digest of every file.
+            var staged = source.fetch(LocalCheckpoints.identity(successor, incarnation, ownership),
+                    publisher.stagingDirectory().resolve("first-" + java.util.UUID.randomUUID()), publisher.maxBytes());
+            var published = publisher.publish(publisher.begin(), staged.directory());
+            from = new PointRecoveryWitness.Position(published.term(), published.index());
+        }
+        return beginAt(directory, successor, incarnation, from);
+    }
+
+    private static PointRecoveryWitness.Position beginAt(Path directory, org.apache.ratis.protocol.RaftGroup successor,
+            ByteString incarnation, PointRecoveryWitness.Position from) throws IOException {
         // Both say that the base may lie above an empty log, and that nothing below it is expected in the log.
-        InstallRecord.replace(directory, last.term(), last.index());
-        WitnessLedger.write(directory, incarnation,
-                List.of(new PointRecoveryWitness.Position(last.term(), last.index())));
-        FirstStart.format(directory, successor, last.term());
+        InstallRecord.replace(directory, from.term(), from.index());
+        WitnessLedger.write(directory, incarnation, List.of(from));
+        FirstStart.format(directory, successor, from.term());
         StoreGenerations.syncDirectory(directory);
+        return from;
     }
 
     private static void base(Path directory, Succession step, CheckpointManifest.Identity identity, Image image,

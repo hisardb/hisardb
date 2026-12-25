@@ -180,6 +180,7 @@ final class PeerServer implements AutoCloseable {
             }
             if (founding != null) {
                 guarded.addService(Founding.definition(localId, founding));
+                guarded.addService(NewestGroup.definition(localId, founding));
             }
             return transfer ? guarded.addService(CheckpointTransferService.definition(this::transferOf)) : guarded;
         });
@@ -392,8 +393,8 @@ final class PeerServer implements AutoCloseable {
         public <Req, Resp> ServerCall.Listener<Req> interceptCall(ServerCall<Req, Resp> original,
                 Metadata headers, ServerCallHandler<Req, Resp> next) {
             String method = original.getMethodDescriptor().getFullMethodName();
-            if (founding != null && method.equals(Founding.ASK)) {
-                // It reads what is durable, also before a voter runs. The service checks who asks for what.
+            if (founding != null && (method.equals(Founding.ASK) || method.equals(NewestGroup.ASK))) {
+                // They read what is durable or committed, also before a voter runs. Each service checks who asks for what.
                 return next.startCall(original, headers);
             }
             if (!methods.contains(method)) {

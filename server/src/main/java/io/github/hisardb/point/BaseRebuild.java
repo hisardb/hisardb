@@ -57,10 +57,11 @@ final class BaseRebuild {
 
     /**
      * How rebuilds run. {@code automatic} false refuses every rebuild ({@code hisardb.point.rebuild: never}).
-     * {@code events} receives the fixed-prefix event lines.
+     * {@code events} receives the fixed-prefix event lines. {@code givenUp} says that the voter does not need the base any
+     * more, because it goes on in a later group of its range or closes.
      */
     record Settings(boolean automatic, Duration idleTimeout, Duration deadline, long reserveBytes, ProcessLimits limits,
-            Clock clock, Hook hook, Consumer<String> events) {
+            Clock clock, Hook hook, Consumer<String> events, java.util.function.BooleanSupplier givenUp) {
         Settings {
             Objects.requireNonNull(idleTimeout, "idleTimeout");
             Objects.requireNonNull(deadline, "deadline");
@@ -68,6 +69,7 @@ final class BaseRebuild {
             Objects.requireNonNull(clock, "clock");
             Objects.requireNonNull(hook, "hook");
             Objects.requireNonNull(events, "events");
+            Objects.requireNonNull(givenUp, "givenUp");
             if (idleTimeout.isNegative() || idleTimeout.isZero() || deadline.isNegative() || deadline.isZero()) {
                 throw new IllegalArgumentException("The rebuild timeouts must be positive");
             }
@@ -169,6 +171,7 @@ final class BaseRebuild {
         long backoff = 250;
         while (true) {
             for (RaftPeer peer : group.getPeers()) {
+                requireNeeded(settings);
                 if (peer.getId().equals(localId)) {
                     continue;
                 }
@@ -214,12 +217,23 @@ final class BaseRebuild {
                         + " within " + settings.deadline().toMillis() + " ms: " + reasons + ". Cause: " + cause);
             }
             try {
-                Thread.sleep(Math.min(backoff, Math.max(1, (deadline - System.nanoTime()) / 1_000_000)));
+                long waits = System.nanoTime() + Math.min(backoff * 1_000_000, Math.max(1, deadline - System.nanoTime()));
+                while (System.nanoTime() < waits && !settings.givenUp().getAsBoolean()) {
+                    Thread.sleep(Math.clamp((waits - System.nanoTime()) / 1_000_000, 1, 100));
+                }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new java.io.InterruptedIOException("Interrupted while rebuilding the base");
             }
             backoff = Math.min(MAX_BACKOFF_MILLIS, backoff * 2);
+        }
+    }
+
+    /** What was set aside stays, so a later start goes on with the rebuild if the base is needed after all. */
+    private static void requireNeeded(Settings settings) throws StorageErrors.CheckFailed {
+        if (settings.givenUp().getAsBoolean()) {
+            emit(settings, EVENT + "refused reason=given-up");
+            throw new StorageErrors.CheckFailed("The base is not needed: the voter goes on in a later group or closes");
         }
     }
 
@@ -275,14 +289,14 @@ final class BaseRebuild {
             throws IOException {
         try {
             return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage, maxBytes,
-                    settings.idleTimeout(), remaining, settings.reserveBytes(), settings.limits());
+                    settings.idleTimeout(), remaining, settings.reserveBytes(), settings.limits(), settings.givenUp());
         } catch (StorageSpace.SpaceLow low) {
             // The set-aside roots are only diagnostic: free their space and try once more.
             if (!clearDamaged(voterRoot)) {
                 throw low;
             }
             return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage, maxBytes,
-                    settings.idleTimeout(), remaining, settings.reserveBytes(), settings.limits());
+                    settings.idleTimeout(), remaining, settings.reserveBytes(), settings.limits(), settings.givenUp());
         }
     }
 
@@ -299,7 +313,7 @@ final class BaseRebuild {
             Path stage = publisher.stagingDirectory().resolve("rebuild-" + UUID.randomUUID());
             CheckpointStage.Staged staged;
             long until = System.nanoTime() + remaining.toNanos();
-            try (var turn = settings.limits().rebuilds().take(() -> System.nanoTime() - until >= 0)) {
+            try (var turn = settings.limits().rebuilds().take(() -> System.nanoTime() - until >= 0 || settings.givenUp().getAsBoolean())) {
                 if (turn == null) {
                     throw new StorageErrors.CheckFailed("Another voter of this process rebuilt until the deadline");
                 }

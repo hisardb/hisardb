@@ -128,6 +128,13 @@ final class CheckpointFetcher {
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
             Path stage, long maxBytes, Duration idle, Duration deadline, long reserveBytes, ProcessLimits limits)
             throws IOException {
+        return fetch(target, identity, requesterId, minimumIndex, stage, maxBytes, idle, deadline, reserveBytes, limits,
+                () -> false);
+    }
+
+    static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
+            Path stage, long maxBytes, Duration idle, Duration deadline, long reserveBytes, ProcessLimits limits,
+            java.util.function.BooleanSupplier givenUp) throws IOException {
         long until = System.nanoTime() + deadline.toNanos();
         var watchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
             var thread = new Thread(task, "checkpoint-fetch-idle");
@@ -138,10 +145,12 @@ final class CheckpointFetcher {
             // Only time spent waiting for the peer counts: writing and syncing a received file is local work.
             var waitingSince = new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
             var idled = new java.util.concurrent.atomic.AtomicBoolean();
-            long period = Math.max(1, idle.toMillis() / 4);
+            long period = Math.clamp(idle.toMillis() / 4, 1, 1_000);
             watchdog.scheduleWithFixedDelay(() -> {
                 long since = waitingSince.get();
-                if (since != NOT_WAITING && System.nanoTime() - since > idle.toNanos()) {
+                if (givenUp.getAsBoolean()) {
+                    stream.close();
+                } else if (since != NOT_WAITING && System.nanoTime() - since > idle.toNanos()) {
                     idled.set(true);
                     stream.close();
                 }
@@ -169,7 +178,7 @@ final class CheckpointFetcher {
             };
             try {
                 return receive(watched, identity, minimumIndex, stage, maxBytes, Math.max(SPACE_MARGIN, reserveBytes),
-                        limits, () -> System.nanoTime() - until >= 0);
+                        limits, () -> System.nanoTime() - until >= 0 || givenUp.getAsBoolean());
             } catch (StatusRuntimeException failed) {
                 CheckpointStage.deleteTree(stage);
                 throw new StorageErrors.TransferFailed((idled.get() ? "The peer sent nothing for " + idle.toMillis()

@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package hisardb.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "NewestGroupProto";
+option java_package = "io.github.hisardb.v1";
+
+// Internal peer protocol: a node asks another one for the newest group of a range that it knows (ADR 0014 decision 5).
+// It is framed by hand on the Ratis peer endpoint as the unary method hisardb.v1.NewestGroup/Ask, because Ratis shades its
+// gRPC. It is not a client API. A request changes nothing.
+
+message NewestGroupRequest {
+  // The range, which is also the ID of its first Raft group.
+  bytes range_id = 1;
+  bytes incarnation = 2;
+  // The digest of the keyspace map, which covers its epoch.
+  bytes map_digest = 3;
+  // The node that asks. Not authenticated yet. It need not have a voter of the range.
+  string requester_id = 4;
+}
+
+// A step is committed before anybody tells of it, so an answer never becomes wrong. It can only be outdated.
+message NewestGroupResponse {
+  // The step that led to the newest group that the asked node knows, in the form that the log and the directory of the
+  // group have. Empty if it knows of none after the first group.
+  bytes step = 1;
+}
