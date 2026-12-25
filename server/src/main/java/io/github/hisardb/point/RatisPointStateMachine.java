@@ -2138,6 +2138,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     private void reload() throws IOException {
+        IOException refused = null;
         TermIndex base;
         FollowerInstall attempt;
         synchronized (this) {
@@ -2159,8 +2160,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
             if (failure != null) {
                 // Fenced after the base was published and the answer consumed: the reload cannot be trusted.
                 failStopDivision("A reload started on a fenced node", failure);
-                throw failure;
+                refused = failure;
             }
+        }
+        if (refused != null) {
+            // PROBE: the retirement reaches the close of Ratis before the refusal reaches the updater.
+            java.util.concurrent.locks.LockSupport.parkNanos(2_000_000_000L);
+            throw refused;
         }
         RocksPointStore replacement = null;
         java.nio.file.Path replaced = null;
