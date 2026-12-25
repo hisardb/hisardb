@@ -2,7 +2,8 @@
 # The acceptance measurement of ADR 0013 (M2-02e) on one Linux machine: a process, a network and a disk for each node,
 # and a process and a network for the clients. Needs passwordless sudo.
 #   snapshot_acceptance.sh CLASSPATH MODE SECONDS NODES ROUND_TRIP_US MACHINE [NODE_OPTIONS]
-# MODE is load, faults, two or heap (see SnapshotAcceptanceProbe). MACHINE is a label. Compare the CELL and FAULT lines with the
+# MODE is load, faults, two or heap (see SnapshotAcceptanceProbe). "two-25" and "faults-25" write at most 25 times a
+# second in each group, which leaves the processors of a small machine free. MACHINE is a label. Compare the CELL and FAULT lines with the
 # limits of the ADR with snapshot_acceptance.py.
 set -euo pipefail
 

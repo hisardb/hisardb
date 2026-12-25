@@ -107,6 +107,9 @@ for key in sorted(cells):
             judge("No group holds more than 25% of 10 s", where, machine, r["hold_share"] <= 0.25,
                   f"{100 * r['hold_share']:.0f}%")
         judge("Nothing is left behind", where, machine, r["left"] == "", r["left"] or "nothing")
+        if r["left"]:
+            judge("What is left ends with its lease", where, machine, r.get("left_after_lease") == "",
+                  str(r.get("left_after_lease")))
         refused = str(r.get("pages_failed", {}))
         # A new leader has no views, so its pages are refused for that reason and say nothing about the holds.
         if r.get("pages_failed") and r.get("term_growth", 0) > 0:
@@ -142,6 +145,9 @@ for key in sorted(faults):
             judge("A slow group holds the others up only once", where, r["machine"], r["long_holds"] <= 1,
                   str(r["long_holds"]))
         judge("Nothing is left behind", where, r["machine"], r["left"] == "", r["left"] or "nothing")
+        if r["left"]:
+            judge("What is left ends with its lease", where, r["machine"], r.get("left_after_lease") == "",
+                  str(r.get("left_after_lease")))
 
 print("\n| Question | Passed | Failed |")
 print("| --- | --- | --- |")

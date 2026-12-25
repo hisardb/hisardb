@@ -137,7 +137,10 @@ public final class SnapshotAcceptanceProbe {
             SnapshotAcceptanceNode.watchStalls((late, collected) ->
                     probe.stalls.add(new Stall(System.nanoTime(), "clients", late, collected)));
             probe.prepare();
-            switch (arguments[1]) {
+            // "two-25" is the series "two" with at most 25 Puts a second in each group.
+            String[] mode = arguments[1].split("-");
+            probe.mostPuts = mode.length > 1 ? Integer.parseInt(mode[1]) : PUT_RATE;
+            switch (mode[0]) {
                 case "load" -> probe.load();
                 case "faults" -> probe.faults();
                 case "two" -> probe.two();
@@ -862,7 +865,7 @@ public final class SnapshotAcceptanceProbe {
             result.put("coordinators_before", coordinatorsBefore);
             result.put("coordinators", coordinators());
             result.put("term_growth", terms() - terms);
-            result.put("left", left());
+            leftTo(result);
             result.put("stalls", seen.stream().<Object>map(stall -> stall.process() + ":" + stall.late() + "ms gc "
                     + stall.collected()).toList());
             if (clients.slowGroup >= 0) {
@@ -877,9 +880,18 @@ public final class SnapshotAcceptanceProbe {
     }
 
     /** What is left of the snapshots a moment after the last scan has ended: nothing, if all is right. */
-    private String left() throws Exception {
+    /** What is there 3 s after the last scan, and what of it is still there when every lease has run out. */
+    private void leftTo(Map<String, Object> result) throws Exception {
+        String left = left(3);
+        result.put("left", left);
+        if (!left.isEmpty()) {
+            result.put("left_after_lease", left(40));
+        }
+    }
+
+    private String left(int limit) throws Exception {
         String left = "";
-        for (int i = 0; i < 60; i++) {
+        for (int i = 0; i < 20 * limit; i++) {
             var all = new ArrayList<String>();
             for (var node : nodes) {
                 String answer = node.ask("idle");
@@ -954,7 +966,7 @@ public final class SnapshotAcceptanceProbe {
 
     /** Two coordinators that do not hear each other as such, but reach all groups. */
     private void two() throws Exception {
-        double puts = Math.min(PUT_RATE, half());
+        double puts = Math.min(mostPuts, half());
         measure(new Setting("two/none", puts, new int[0], seconds), true);
         nodes[1].ask("deaf " + name(0));
         int[] both = {0, 1};
@@ -1009,7 +1021,7 @@ public final class SnapshotAcceptanceProbe {
         result.put("open_failed", clients.wideFailed.sum());
         result.put("failures", counts(clients.failures));
         result.put("coordinators", coordinators());
-        result.put("left", left());
+        leftTo(result);
         System.out.println("CELL " + json(result));
     }
 
@@ -1036,10 +1048,12 @@ public final class SnapshotAcceptanceProbe {
         root(node, "iptables " + change + " OUTPUT -o eth0" + (other < 0 ? "" : " -d" + address) + " -j DROP");
     }
 
+    /** The most Puts a second in each group, in the series about faults and about two coordinators. */
+    private double mostPuts;
     private double faultPuts;
 
     private void faults() throws Exception {
-        faultPuts = Math.min(PUT_RATE, half());
+        faultPuts = Math.min(mostPuts, half());
         measure(new Setting("faults/all", faultPuts, all(), seconds), true);
         for (int round = 1; round <= 3; round++) {
             fault(round, "leader killed", 2, 2, () -> nodes[2].kill(), () -> start(2), 4_000, -1);
@@ -1126,7 +1140,7 @@ public final class SnapshotAcceptanceProbe {
         result.put("pages_failed", counts(clients.pagesFailed));
         result.put("failures", counts(clients.failures));
         result.put("lost", clients.lostRequests.sum());
-        result.put("left", left());
+        leftTo(result);
         result.put("stalls", stalls.stream().<Object>map(stall -> stall.process() + ":" + stall.late() + "ms gc "
                 + stall.collected()).toList());
         System.out.println("FAULT " + json(result));
