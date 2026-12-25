@@ -87,7 +87,7 @@ jobs:
     if: inputs.probe != 'UncheckedMountProbe' && inputs.probe != 'GroupCountDisks'
       && inputs.probe != 'NodeLossDisks' && inputs.probe != 'NetworkCheck' && inputs.probe != 'ScanViewTime'
       && inputs.probe != 'SnapshotAcceptance'
-      && inputs.probe != 'MarkWrite'
+      && inputs.probe != 'MarkWrite' && inputs.probe != 'ScanPageLoad'
     name: Checkpoint cost (Linux x86-64, JDK 25)
     runs-on: ubuntu-24.04
     timeout-minutes: 300

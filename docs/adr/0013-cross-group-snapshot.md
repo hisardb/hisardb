@@ -179,7 +179,7 @@ Accepted by the maintainer on December 24, 2026, after a [measurement](../resear
    - Some scans always finish; a scan that lost its place and starts again has no promise. A place becomes free after about 30 seconds at the latest, not after 10 minutes. The price: clients can keep the 32 places for 10 minutes, and other long scans then share the rest.
    - The limit of 4,096 views of a group follows the same rule for scans over several groups, but the 32 oldest snapshots can hold all of these views. Then nothing ends for a new scan, and new scans over several groups wait until one of them ends.
 
-A page has at most 1,024 rows until M2-02 is complete; a higher limit is a task of its own ([M2-07](../BACKLOG.md)).
+A page has at most 16,384 rows, 1,024 before [M2-07](../BACKLOG.md).
 
 ### 7. What changes in storage and compatibility
 
