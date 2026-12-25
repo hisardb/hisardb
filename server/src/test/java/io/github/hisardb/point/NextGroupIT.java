@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** The voters that stay go on in the next group of their range (ADR 0014 decisions 5 and 8, M2B-03c). */
@@ -196,6 +197,61 @@ class NextGroupIT {
                         && !Files.exists(cluster.rangeRoot(host, A).resolve("group-2")), "the old groups are deleted");
                 assertTrue(Files.exists(cluster.rangeRoot(host, A).resolve("group-3")));
             }
+
+            // The third node lost its disk, and somebody asks it for a founding.
+            cluster.hosts[gone].close();
+            CheckpointStage.deleteTree(cluster.hostRoot(gone));
+            cluster.start(gone);
+            cluster.await(() -> String.valueOf(cluster.status(gone, A).failure()).contains("is in the group 3 of the range"),
+                    "the founding hears of the later group");
+            assertEquals(RatisPointHost.State.FOUNDING, cluster.status(gone, A).state());
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** Both hosts that go on are closed at a step, and started again. */
+    @ParameterizedTest
+    @EnumSource(value = RatisPointHost.Step.class, names = {"ENDED", "FILLED", "LEFT", "MOVED"})
+    void hostsThatCloseAtAStepGoOn(RatisPointHost.Step at) throws Exception {
+        try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
+            var closing = new java.util.concurrent.ConcurrentHashMap<Integer, CompletableFuture<Void>>();
+            cluster.steps = (host, step) -> {
+                if (step == at) {
+                    closing.computeIfAbsent(host, h -> CompletableFuture.runAsync(() -> {
+                        try {
+                            cluster.hosts[h].close();
+                        } catch (java.io.IOException failed) {
+                            throw new java.io.UncheckedIOException(failed);
+                        }
+                    }));
+                    // The close has begun, and waits for this step.
+                    Thread.sleep(100);
+                }
+            };
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 20, 500, written);
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            var staying = List.of(leader, (leader + 2) % 3);
+            var step = cluster.replacing(cluster.node(leader, A).machine().membership(), cluster.id(gone).toString());
+            submit(cluster, step);
+            for (int host : staying) {
+                cluster.await(() -> closing.containsKey(host), "host " + host + " gets to " + at);
+                closing.get(host).get(60, TimeUnit.SECONDS);
+            }
+            cluster.steps = (host, step2) -> {};
+            for (int host : staying) {
+                cluster.recover(host);
+            }
+            for (int host : staying) {
+                cluster.await(() -> serves(cluster, host, step), "host " + host + " serves in the next group");
+            }
+            cluster.fill(A, 100, 5, 100, written);
+            cluster.requireAll(A, written);
+            for (int host : staying) {
+                cluster.await(() -> !Files.exists(cluster.voterRoot(host, A)), "the old group is deleted");
+            }
             assertEquals(List.of(), cluster.processStops);
         }
     }
@@ -221,10 +277,14 @@ class NextGroupIT {
             assertEquals(PointHostProcess.Child.KILLED, child.awaitDeath(), child::consoleOrFailure);
             try (var again = PointHostProcess.start(cluster, 2, directory("second"), true, "NEVER")) {
                 again.awaitFile("ready");
-                cluster.await(() -> serves(cluster, 0, step), "host 0 serves in the next group");
-                cluster.fill(A, 100, 5, 100, written);
-                cluster.requireAll(A, written);
-                cluster.await(() -> !Files.exists(cluster.voterRoot(2, A)), "the old group is deleted");
+                try {
+                    cluster.await(() -> serves(cluster, 0, step), "host 0 serves in the next group");
+                    cluster.fill(A, 100, 5, 100, written);
+                    cluster.requireAll(A, written);
+                    cluster.await(() -> !Files.exists(cluster.voterRoot(2, A)), "the old group is deleted");
+                } catch (AssertionError failed) {
+                    throw new AssertionError("The child: " + again.consoleOrFailure(), failed);
+                }
             }
             assertEquals(List.of(), cluster.processStops);
         }

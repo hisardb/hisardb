@@ -219,9 +219,14 @@ final class PointHostProcess implements AutoCloseable {
                         var node = host.node(group.getGroupId());
                         if (node.isPresent() && node.get().division().getInfo().isLeader()) {
                             var division = node.get().division();
+                            // A later group of the range has another ID, and may not have the voter that is asked for.
+                            var now = division.getGroup();
+                            var next = now.getPeer(reachable) != null ? reachable : now.getPeers().stream()
+                                    .map(peer -> peer.getId()).filter(id -> groups.getFirst().getPeer(id) != null
+                                            && !id.equals(division.getId())).findFirst().orElseThrow();
                             division.getRaftServer().transferLeadership(
                                     new org.apache.ratis.protocol.TransferLeadershipRequest(client, division.getId(),
-                                            group.getGroupId(), call, reachable, 2_000));
+                                            now.getGroupId(), call, next, 2_000));
                         }
                     } catch (IOException tryAgain) {
                         // The voter restarts, or it does not lead any more.

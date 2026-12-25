@@ -732,7 +732,7 @@ Each step is durable before the next, and a node that stops goes on with `recove
 | What a node finds | Result |
 | --- | --- |
 | No record and no files of a voter | `recover` fails. Only a founding creates a voter |
-| The record says 0 | The founding goes on |
+| The record says 0 | The founding goes on. It is refused if there is a directory of a later group |
 | The record says 1 or more | The voter is in the group with the highest number that has a directory. A founding is refused |
 | Files of a voter without a record, a damaged record, or a begun voter whose directory, identity or `group-voters` is lost or damaged | Refused, and nothing is changed |
 
@@ -748,7 +748,7 @@ Each step is durable before the next, and a node that stops goes on with `recove
 
 A voter that waits does not show that no other one serves.
 
-**Limits.** A volume that is restored from an older copy is not noticed. The founding asks only the other first voters; a node that got a voter of the range later is asked from M2B-05 on. Requests between nodes are not authenticated before M3-04.
+**Limits.** A volume that is restored from an older copy is not noticed. The founding asks only the other first voters; a node that got a voter of the range later is asked from M2B-05 on. A first voter that has gone on to a later group answers with the number of that group, and then the founding ends with nothing fixed: also if the later group names the voter that asks. Requests between nodes are not authenticated before M3-04.
 
 | Case | Test |
 | --- | --- |
@@ -762,7 +762,7 @@ A voter that waits does not show that no other one serves.
 
 ### The end of a group
 
-A range keeps its ID for ever, while the Raft groups that hold it can follow each other ([ADR 0014](../adr/0014-membership-change.md) decisions 1 and 2, M2B-03a). **This is the first part of the replacement of a voter: the code knows how a group ends, but nothing sends the command yet, and no voter starts the successor.**
+A range keeps its ID for ever, while the Raft groups that hold it can follow each other ([ADR 0014](../adr/0014-membership-change.md) decisions 1 and 2, M2B-03a). **This is a part of the replacement of a voter: a group can end, and the voters that stay go on in the next one. Nothing sends the command yet, and the new voter cannot join yet.**
 
 `Succeed` is a command of the log. It names the range, the group that it ends, the successor with its number, three voters with the addresses of their nodes, and the preferred leader. Every voter decides alike when it applies the command at an index S (`Membership.refusal`). If a rule is broken, the entry changes nothing and the answer names the rule:
 
@@ -780,7 +780,7 @@ Otherwise the store keeps the step with the state at S, and from then on:
 - **Every request is refused** with `UNAVAILABLE` / `GROUP_ENDED`, by every voter that knows the end. One that was already in the log gets the same answer when it is applied. Neither had an effect. A request that was applied before S gets its result, also if the answer leaves later. A scan over several groups is the exception: if one of them has ended, it fails with `SCAN_SNAPSHOT_UNAVAILABLE` at the end of its wait of 5 s (M2B-05).
 - **Open scans end** with `SCAN_RESTART_REQUIRED`: no marker of this group can prove their pages any more.
 - A restart, a replay and an install find the end in the image or in the log.
-- **Known gap:** a voter whose base is damaged and whose log also lost its last entries cannot rebuild itself in a group that has ended. The mark of the synced log names an entry after S, and no image ever reaches it. Its data is complete on the other voters. The step to the successor does not need the old log and closes the gap (M2B-03c and M2B-03d).
+- **Known gap:** a voter whose base is damaged and whose log also lost its last entries cannot rebuild itself in a group that has ended. The mark of the synced log names an entry after S, and no image ever reaches it. Its data is complete on the other voters. A voter whose base holds the end goes on without its old log ([below](#going-on-in-the-next-group)). One that has neither needs the state from a peer (M2B-03d).
 
 | Case | Test |
 | --- | --- |
@@ -791,7 +791,7 @@ Otherwise the store keeps the step with the state at S, and from then on:
 
 ### The directory of the next group
 
-A voter that stays goes on from the state at S ([ADR 0014](../adr/0014-membership-change.md) decision 5, M2B-03b). **Nothing calls this yet:** the host does it from M2B-03c on. `RangeDirectory.succeed` takes an image at S and does three durable steps:
+A voter that stays goes on from the state at S ([ADR 0014](../adr/0014-membership-change.md) decision 5, M2B-03b). `RangeDirectory.succeed` takes an image at S and does three durable steps:
 
 1. **Filled.** `next-<number>` gets all that a voter has before it starts: its identity with the ID that it keeps, the step in `group-step`, a published base at S, the witness and the install position S, and a Raft directory with an empty log, the term of S and no vote. The base has the same data and the same outcomes of mutations, under the identity of the new group and without the end of the old one. Its tables are hard links.
 2. **Appeared.** One rename makes it `group-<number>`.
@@ -813,6 +813,32 @@ A step that this group cannot take, that does not name this voter, or that is no
 | The new base, log, vote, witness and voter ID, checked as a restart does; retries across S; the old directory is unchanged; two steps in a row | `SuccessorDirectoryTest` |
 | A stop after each step, tried again by the same process and by the next one; each row of the table above | `SuccessorDirectoryTest` |
 | The same with a power loss that drops every write that was not synced | `SuccessorDirectoryDiskFaultIT` (Linux) |
+
+### Going on in the next group
+
+The host moves each voter by itself ([ADR 0014](../adr/0014-membership-change.md) decisions 5 and 8, M2B-03c). The range has the same slot, the same place among the limits of the process and the same ID for clients before and after.
+
+1. **`MOVING`.** The voter has applied the end, or an install brought it. If the step names it, the host publishes an image at S and fills the [directory of the next group](#the-directory-of-the-next-group). The old instance still runs, so that it can give the others what they need.
+2. **It waits until the voters that go on know the end too**, at most 2 s. A follower hears only from a later message that an entry is committed. If the third voter is dead and the leader left at once, the follower could never learn it from the old group.
+3. **It leaves the old group.** The instance ends as one that failed stop does: only after nothing of it can write any more.
+4. **It serves in the next group** (`SERVING`). Two voters are enough.
+5. **The directories of older groups go** once the voter has applied an entry of the new group. Until then a voter may hold the only copy of the state at S.
+
+A voter that the step does not name becomes `ENDED`. It keeps its state, answers its old group and does not count as serving. Nothing deletes it yet (M2B-03d).
+
+A stop at any point is finished at the next start. Before it starts anything of the old group, the host looks for the end in the voter's own image; if it is there, the old group does not start again and its log is not read. Without such an image the old group starts, and the voter finds the end in its log. A damaged image is left to the start of the old group, which gets another one from a peer.
+
+If the next group cannot be prepared, for example because the volume is full, the voter restarts and tries again with growing pauses. An I/O error stops the process.
+
+**Limits.** Clients find the group only on nodes that the keyspace map names for the range (M2B-05). A voter that was away while the others left waits: the old group has no majority any more, and it cannot fetch the state yet (M2B-03d).
+
+| Case | Test |
+| --- | --- |
+| Writers go on across the step with two voters, a repeated mutation from before S, a restart of all; the other group does not notice | `NextGroupIT` |
+| The third voter is dead and the follower does not know the end when the leader is ready | `NextGroupIT` |
+| Two steps in a row; the older directories go | `NextGroupIT` |
+| Both hosts close at each step; the process of one dies at each step | `NextGroupIT` |
+| The own image holds the end, or is damaged: each kind of file lost, cut and changed | `SuccessorDirectoryTest` |
 
 ### Requests, leaders and shared limits
 

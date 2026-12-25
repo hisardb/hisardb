@@ -91,7 +91,9 @@ class SuccessorDirectoryTest {
         }
 
         void release() {
-            images.close();
+            if (images != null) {
+                images.close();
+            }
         }
 
         void take() throws IOException {
@@ -318,6 +320,14 @@ class SuccessorDirectoryTest {
             assertEquals(ByteString.copyFrom(second), ByteString.copyFrom(Files.readAllBytes(record)), "raised again");
             assertEquals(there.keySet(), files(voter.root.resolve("group-2")).keySet());
 
+            // A record from before the first voter began, as an old copy of the volume has it.
+            Path other = directory.resolve("another-range");
+            RangeDirectory.found(other, LOCAL, FIRST, CLUSTER, OWNERSHIP, NO_HOOK).close();
+            Files.write(record, Files.readAllBytes(other.resolve(RangeDirectory.RECORD)));
+            refused("says that it never began", () -> voter.open(NO_HOOK));
+            refused("says that it never began", () -> RangeDirectory.found(voter.root, LOCAL, FIRST, CLUSTER, OWNERSHIP,
+                    NO_HOOK));
+
             Files.delete(record);
             refused("its record range-record is missing", () -> voter.open(NO_HOOK));
             refused("its record range-record is missing", () -> RangeDirectory.found(voter.root, LOCAL, FIRST, CLUSTER,
@@ -404,6 +414,72 @@ class SuccessorDirectoryTest {
     }
 
     /** The third group is found from its own directory: the keyspace map knows only the first one. */
+    /** The host asks for it before it starts anything of the old group. */
+    @Test
+    void theOwnImageAtTheEndIsEnough() throws Exception {
+        try (var voter = new Voter(directory.resolve("range"))) {
+            voter.release();
+            try (var range = voter.open(NO_HOOK)) {
+                assertTrue(range.keepsOlderUntilBeyond().isEmpty(), "the first group has none before it");
+                assertTrue(range.succeedFromBase(StoreMemory.DEFAULTS));
+                voter.take();
+                requireSecondGroup(voter, range);
+                voter.release();
+                assertFalse(range.succeedFromBase(StoreMemory.DEFAULTS), "the next group has not ended");
+                assertEquals(END.index(), range.keepsOlderUntilBeyond().orElseThrow());
+            }
+            try (var range = voter.open(NO_HOOK)) {
+                assertEquals(END.index(), range.keepsOlderUntilBeyond().orElseThrow(), "also after a restart");
+                range.removeOlder();
+                assertFalse(Files.exists(voter.root.resolve("group-1")));
+                assertTrue(range.keepsOlderUntilBeyond().isEmpty());
+            }
+            try (var range = voter.open(NO_HOOK)) {
+                assertEquals(2, range.membership().number());
+            }
+            voter.images = null;
+        }
+    }
+
+    /** Damage is left to the start of the old group, which gets another base from a peer. */
+    @Test
+    void anImageThatCannotBeUsedChangesNothing() throws Exception {
+        try (var voter = new Voter(directory.resolve("range"))) {
+            var image = voter.image().published();
+            voter.release();
+            Path current = image.data().resolve("CURRENT");
+            Path manifest = image.directory().resolve(CheckpointStage.MANIFEST);
+            Path table;
+            try (var files = Files.list(image.data())) {
+                table = files.filter(file -> file.toString().endsWith(".sst")).findFirst().orElseThrow();
+            }
+            Path pointer = voter.root.resolve("group-1").resolve(BaseRebuild.ROOT).resolve(CheckpointPublisher.POINTER);
+            for (Path damaged : List.of(current, manifest, table, pointer)) {
+                assertTrue(Files.exists(damaged), damaged.toString());
+                byte[] whole = Files.readAllBytes(damaged);
+                for (int kind = 0; kind < 3; kind++) {
+                    if (kind == 0) {
+                        Files.delete(damaged);
+                    } else {
+                        byte[] other = kind == 1 ? java.util.Arrays.copyOf(whole, whole.length / 2) : whole.clone();
+                        other[other.length / 2] ^= 1;
+                        Files.write(damaged, other);
+                    }
+                    try (var range = voter.open(NO_HOOK)) {
+                        assertFalse(range.succeedFromBase(StoreMemory.DEFAULTS), damaged + " " + kind);
+                        assertEquals(1, range.membership().number());
+                        assertFalse(Files.exists(voter.root.resolve("group-2")));
+                    }
+                    Files.write(damaged, whole);
+                }
+            }
+            try (var range = voter.open(NO_HOOK)) {
+                assertTrue(range.succeedFromBase(StoreMemory.DEFAULTS), "whole again");
+            }
+            voter.images = null;
+        }
+    }
+
     @Test
     void aSecondStepFollowsTheFirst() throws Exception {
         try (var voter = new Voter(directory.resolve("range"))) {

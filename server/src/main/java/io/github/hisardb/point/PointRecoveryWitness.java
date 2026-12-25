@@ -110,7 +110,8 @@ final class PointRecoveryWitness {
         var handles = new ArrayList<ColumnFamilyHandle>();
         try (var logger = new SilentLogger(); var options = RocksPointStore.writableOptions();
                 var familyOptions = new ColumnFamilyOptions()) {
-            options.setLogger(logger).setParanoidChecks(true)
+            // One key is read, so the tables are not all opened.
+            options.setLogger(logger).setParanoidChecks(true).setMaxOpenFiles(16)
                     .setWalRecoveryMode(WALRecoveryMode.AbsoluteConsistency);
             var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions));
             try (var db = RocksDB.openReadOnly(options, data.toString(), descriptors, handles)) {
