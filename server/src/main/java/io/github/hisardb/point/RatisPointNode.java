@@ -2195,13 +2195,13 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return headroom;
     }
 
-    /** The checks of a voter's volume, which holds what every voter of the process needs. */
     /** Refuses a new voter for which the volume of {@code directory} has no room, before anything of it exists. */
     static void requireRoomForNew(Path directory, int port, Consumer<RaftProperties> tuning, ProcessLimits limits,
             RaftGroupId group) throws IOException {
         requireVolume(directory, properties(directory, port, tuning), limits, group, true);
     }
 
+    /** The checks of a voter's volume, which holds what every voter of the process needs. */
     private static void requireVolume(Path directory, RaftProperties properties, ProcessLimits limits,
             RaftGroupId group, boolean creating) throws IOException {
         long needed = Math.addExact(storageReserve(properties), storageHeadroom(properties));

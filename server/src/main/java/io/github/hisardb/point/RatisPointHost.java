@@ -77,8 +77,10 @@ final class RatisPointHost implements AutoCloseable {
         CLOSED
     }
 
-    /** Test seam: the steps of a retirement at which a test may stop the process. */
+    /** Test seam: the steps of a founding and of a retirement at which a test may stop the process. */
     enum Step {
+        /** The first voter serves, and the thread that founded it has not ended. */
+        FOUNDED,
         /** The voter is fenced and nothing of it has ended yet. */
         FENCED,
         /** The old instance has ended and released its directory. */
@@ -138,7 +140,10 @@ final class RatisPointHost implements AutoCloseable {
     /** Null unless {@link #SNAPSHOTS_KEY} is on. Holds null until {@link #startSnapshots}. */
     private final java.util.concurrent.atomic.AtomicReference<SnapshotPeers> snapshots;
     private volatile Hook hook = (group, step) -> {};
+    private volatile RangeDirectory.Hook foundingHook = step -> {};
     private volatile boolean closed;
+    /** One founding is given up at a time. */
+    private final Object givingUp = new Object();
 
     private RatisPointHost(RaftPeerId localId, Consumer<RaftProperties> tuning, FailStop processStop,
             Duration retireDeadline, long settledMillis, PeerServer peers, ProcessLimits limits, KeyspaceMap map,
@@ -281,16 +286,79 @@ final class RatisPointHost implements AutoCloseable {
 
     /**
      * Gives up the first voter of this node if it has not begun, and removes what it had. Then the founding can be asked
-     * for again. The voters of the other nodes see another voter from then on.
+     * for again. The voters of the other nodes see another voter from then on. The voter need not have been opened, so
+     * this also works if it does not fit the node's keyspace map any more.
+     *
+     * <p>Once the voter has fixed the first voters, another one may have begun with it, and for that one it is lost then.
+     * So this refuses if another one has, or if one does not answer, unless the operator {@code insist}s. It never gives
+     * up a voter that has begun.
      */
-    void abandonFounding(RaftGroupId group) throws IOException {
-        var slot = slots.get(group);
-        if (slot == null || slot.range == null) {
-            throw new IllegalArgumentException("This node founds no range " + group);
+    void abandonFounding(Voter voter, boolean insist) throws IOException {
+        if (map == null || voter.ownership() == null) {
+            throw new IllegalArgumentException("Only the founding of a range of a keyspace map is given up");
         }
-        slot.range.abandon();
-        slot.close();
-        slots.remove(group, slot);
+        synchronized (givingUp) {
+            var fresh = new Slot(voter);
+            Slot slot;
+            synchronized (this) {
+                if (closed) {
+                    throw new StorageErrors.Inactive("The host is closed");
+                }
+                // Keeps the place, so that nobody opens the voter meanwhile and a close of the host waits.
+                slot = slots.putIfAbsent(fresh.groupId(), fresh);
+            }
+            if (slot != null && !slot.voter.directory().equals(voter.directory())) {
+                throw new IllegalArgumentException("The voter's directory is " + slot.voter.directory());
+            }
+            boolean founding = false;
+            try {
+                if (slot == null) {
+                    slot = fresh;
+                    slot.range = RangeDirectory.openToAbandon(voter.directory(), localId, voter.group(),
+                            voter.incarnation(), voter.ownership(), foundingHook);
+                } else {
+                    founding = slot.stopFounding();
+                }
+                var range = slot.range;
+                if (range == null) {
+                    throw new StorageErrors.Inactive("The voter could not be opened. Try again.");
+                }
+                range.requireNotBegun();
+                if (!insist) {
+                    try (var others = new Founding(localId, range, voter.group(), FOUNDING_DEADLINE)) {
+                        String objection = others.objection();
+                        if (objection != null) {
+                            throw new StorageErrors.CheckFailed("The voter of " + slot.groupId() + " is kept: "
+                                    + objection);
+                        }
+                    }
+                }
+                range.abandon();
+                slot.givenUp();
+            } catch (IOException | InterruptedException | RuntimeException | Error failed) {
+                if (StorageErrors.isIoError(failed)) {
+                    processStop.stop("The founding of " + voter.group().getGroupId() + " could not be given up", failed);
+                }
+                if (slot == null) {
+                    fresh.givenUp();
+                } else if (slot == fresh || slot.range != null && slot.range.held() == null) {
+                    // Nothing goes on here. If something is left, the next call starts from the directory.
+                    slot.givenUp();
+                } else if (founding) {
+                    slot.startFounding();
+                }
+                if (failed instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                    throw new StorageErrors.Inactive("Interrupted while giving up a founding");
+                }
+                switch (failed) {
+                    case IOException storage -> throw storage;
+                    case RuntimeException unexpected -> throw unexpected;
+                    case Error error -> throw error;
+                    default -> throw new AssertionError(failed);
+                }
+            }
+        }
     }
 
     private void add(Voter voter, StartupOption option, boolean founding) throws IOException {
@@ -328,7 +396,9 @@ final class RatisPointHost implements AutoCloseable {
             }
         } catch (IOException | RuntimeException | Error failure) {
             slot.neverStarted();
+            limits.ended(slot.groupId());
             if (failure instanceof RatisPointNode.NotReleased) {
+                slot.notReleased = true;
                 processStop.stop("A voter failed to start and could not be released", failure);
             } else {
                 slot.releaseRange(failure);
@@ -372,6 +442,11 @@ final class RatisPointHost implements AutoCloseable {
     /** Test hook. */
     void onStep(Hook hook) {
         this.hook = Objects.requireNonNull(hook, "hook");
+    }
+
+    /** Test seam: runs at the durable steps of the foundings that start from now on. */
+    void onFounding(RangeDirectory.Hook hook) {
+        this.foundingHook = Objects.requireNonNull(hook, "hook");
     }
 
     /** Closes every voter in order, then the peer endpoint. A recovery under way ends first. */
@@ -424,6 +499,13 @@ final class RatisPointHost implements AutoCloseable {
         private Thread supervisor;
         /** What the node has of the range, for as long as the voter is here. Null without a keyspace map. */
         private volatile RangeDirectory range;
+        private Founding.Served served;
+        /** The founding thread has not finished with the founding yet. */
+        private boolean founding;
+        /** The founding thread should end, because the operator gives up the voter. */
+        private boolean stopFounding;
+        /** An instance could not be stopped, so nobody else may take the directory while the process lives. */
+        private volatile boolean notReleased;
 
         Slot(Voter voter) {
             this.voter = Objects.requireNonNull(voter, "voter");
@@ -441,22 +523,56 @@ final class RatisPointHost implements AutoCloseable {
             }
             RangeDirectory opened = founding
                     ? RangeDirectory.found(voter.directory(), localId, voter.group(), voter.incarnation(),
-                            voter.ownership(), step -> {})
+                            voter.ownership(), foundingHook)
                     : RangeDirectory.open(voter.directory(), localId, voter.group(), voter.incarnation(),
-                            voter.ownership(), step -> {});
+                            voter.ownership(), foundingHook);
             range = opened;
-            ranges.put(rangeKey(), new Founding.Served(opened, voter.group(), voter.allowPeerMessage()));
+            served = new Founding.Served(opened, voter.group(), voter.allowPeerMessage());
+            ranges.put(rangeKey(), served);
             if (opened.held().begun()) {
                 return true;
             }
-            synchronized (this) {
+            startFounding();
+            return false;
+        }
+
+        synchronized void startFounding() {
+            stopFounding = false;
+            if (closed) {
+                state = State.CLOSED;
+            } else {
+                var opened = range;
                 state = State.FOUNDING;
+                founding = true;
                 supervisor = Thread.ofPlatform().daemon().name("hisardb-founding-" + groupId()).unstarted(
                         () -> found(opened));
                 supervisor.start();
+            }
+            notifyAll();
+        }
+
+        /**
+         * Waits until the founding thread is done with the founding. Returns whether it stopped because of this call;
+         * otherwise the voter begins or ended before.
+         */
+        synchronized boolean stopFounding() throws InterruptedException {
+            stopFounding = true;
+            notifyAll();
+            while (founding || state == State.STARTING) {
+                wait();
+            }
+            return state == State.FOUNDING;
+        }
+
+        /** Nothing of the voter is left, or it was never opened. */
+        void givenUp() throws IOException {
+            synchronized (this) {
+                state = State.CLOSED;
                 notifyAll();
             }
-            return false;
+            limits.ended(groupId());
+            releaseRange();
+            slots.remove(groupId(), this);
         }
 
         private int peerPort() {
@@ -484,41 +600,54 @@ final class RatisPointHost implements AutoCloseable {
         }
 
         void releaseRange() throws IOException {
-            if (range != null) {
-                ranges.remove(rangeKey());
+            if (range != null && !notReleased) {
+                if (served != null) {
+                    // A voter that was opened after this one was given up has the same key.
+                    ranges.remove(rangeKey(), served);
+                }
                 range.close();
             }
         }
 
         /** Runs on a thread of its own until the first voters have agreed and this one serves. */
         private void found(RangeDirectory opened) {
-            try (var founding = new Founding(localId, opened, voter.group(), FOUNDING_DEADLINE)) {
+            try (var protocol = new Founding(localId, opened, voter.group(), FOUNDING_DEADLINE)) {
                 String told = null;
-                for (String waiting; (waiting = founding.step()) != null; ) {
+                for (String waiting; (waiting = step(protocol)) != null; ) {
                     if (!waiting.equals(told)) {
                         LOG.log(System.Logger.Level.INFO, "The range " + groupId() + ": " + waiting);
                         told = waiting;
                     }
                     synchronized (this) {
                         failure = new StorageErrors.Inactive(waiting);
-                        if (!closed) {
+                        if (!closed && !stopFounding) {
                             TimeUnit.MILLISECONDS.timedWait(this, FOUNDING_INTERVAL.toMillis());
                         }
                         if (closed) {
                             state = State.CLOSED;
                             return;
                         }
+                        if (stopFounding) {
+                            return;
+                        }
                     }
                 }
                 synchronized (this) {
                     failure = null;
+                    founding = false;
+                    state = State.RECOVERING;
+                    notifyAll();
                 }
-                recover();
+                if (recover()) {
+                    hook.at(groupId(), Step.FOUNDED);
+                }
             } catch (Throwable failed) {
-                if (opened.held() != null && (StorageErrors.isIoError(failed)
-                        || failed instanceof RatisPointNode.NotReleased)) {
+                if (failed instanceof RatisPointNode.NotReleased) {
+                    notReleased = true;
+                }
+                if (StorageErrors.isIoError(failed) || notReleased) {
                     processStop.stop("The voter of " + groupId() + " could not be founded", failed);
-                } else if (opened.held() != null) {
+                } else {
                     LOG.log(System.Logger.Level.ERROR, "The voter of " + groupId() + " could not be founded", failed);
                 }
                 synchronized (this) {
@@ -527,9 +656,25 @@ final class RatisPointHost implements AutoCloseable {
                 }
             } finally {
                 synchronized (this) {
-                    supervisor = null;
+                    founding = false;
+                    // The instance may restart already, and then its supervisor is another thread.
+                    if (supervisor == Thread.currentThread()) {
+                        supervisor = null;
+                    }
                     notifyAll();
                 }
+            }
+        }
+
+        /** One step of the founding. A full volume is no reason to end it: it goes on once there is room (ADR 0007). */
+        private String step(Founding protocol) throws IOException, InterruptedException {
+            try {
+                return protocol.step();
+            } catch (IOException failed) {
+                if (StorageErrors.classify(failed) == StorageErrors.Kind.OUT_OF_SPACE) {
+                    return "The founding waits for free space on the volume of " + voter.directory();
+                }
+                throw failed;
             }
         }
 

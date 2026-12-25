@@ -151,7 +151,7 @@ class FoundingTest {
                             }
                         }
                         case 2 -> world.restart(node);
-                        case 3 -> world.dieAt(node, RangeDirectory.Step.values()[random.nextInt(4)]);
+                        case 3 -> world.dieAt(node, RangeDirectory.Step.values()[random.nextInt(6)]);
                         case 4 -> world.abandon(node);
                         default -> world.step(node);
                     }
@@ -170,6 +170,21 @@ class FoundingTest {
         }
         System.out.println("FOUNDING runs " + runs + " with a start " + begun + " with two sets " + refounded);
         assertTrue(begun > 0, "no run got anywhere");
+    }
+
+    /** A step is on the disk before this node says so. */
+    private static void requireNotKnownYet(Path root, RangeDirectory range, RangeDirectory.Step step) {
+        var held = range == null ? null : range.held();
+        switch (step) {
+            case FIXED -> {
+                assertTrue(Files.exists(root.resolve("group-1").resolve(RangeDirectory.VOTERS)), "fixed on the disk");
+                assertTrue(held == null || held.voters() == null, "fixed before anybody hears of it");
+            }
+            case BEGUN -> assertTrue(held == null || !held.begun(), "begun on the disk before anybody hears of it");
+            case MOVED -> assertTrue(Files.exists(root.resolve(RangeDirectory.RECORD)), "the record goes last");
+            default -> {
+            }
+        }
     }
 
     /** Three nodes of one founding, each with its directory. */
@@ -200,6 +215,7 @@ class FoundingTest {
                 return range;
             }
             RangeDirectory.Hook hook = step -> {
+                requireNotKnownYet(directory.resolve(node), open.get(node), step);
                 if (dies.remove(node, step)) {
                     throw new StorageErrors.CheckFailed("stop at " + step);
                 }
@@ -261,10 +277,16 @@ class FoundingTest {
                 assertThrows(StorageErrors.CheckFailed.class, range::abandon);
                 assertTrue(range.held().begun());
             } else if (random.nextInt(3) == 0) {
-                range.abandon();
-                restart(node);
                 replaced.merge(node, 1, Integer::sum);
                 lost.add(node);
+                try {
+                    range.abandon();
+                } catch (StorageErrors.CheckFailed stopped) {
+                    if (!stopped.getMessage().startsWith("stop at ")) {
+                        throw stopped;
+                    }
+                }
+                restart(node);
             }
         }
 
@@ -389,6 +411,138 @@ class FoundingTest {
                 ByteString.copyFrom(new byte[15]).concat(ByteString.copyFrom(new byte[] {1})), RANGE, NO_HOOK));
         assertThrows(StorageErrors.CheckFailed.class, () -> RangeDirectory.open(root("a"), RaftPeerId.valueOf("b"), GROUP,
                 CLUSTER, RANGE, NO_HOOK));
+    }
+
+    /** The answers may be late or the disks lost, so a voter that began does not stand for the ones of this set. */
+    @Test
+    void aVoterThatBeganWithOthersConfirmsNothing() throws Exception {
+        try (var a = found("a"); var b = found("b"); var c = found("c")) {
+            advance("a", a, Map.of("b", b.held(), "c", c.held()));
+            var others = Map.of("a", VoterId.draw(), "b", b.held().voterId(), "c", c.held().voterId());
+            assertTrue(advance("a", a, Map.of("b", b.held(), "c",
+                    new RangeDirectory.Held(c.held().voterId(), others, true))).contains("The voter on c has begun"));
+            assertTrue(advance("b", b, Map.of("a", a.held(), "c",
+                    new RangeDirectory.Held(c.held().voterId(), others, true))).contains("The voter on c has begun"));
+            assertFalse(a.held().begun());
+            assertNull(b.held().voters());
+        }
+    }
+
+    @Test
+    void whoWasReleasedChangesNothingAnyMore() throws Exception {
+        var old = found("a");
+        var voters = new TreeMap<>(Map.of("a", old.held().voterId(), "b", VoterId.draw(), "c", VoterId.draw()));
+        old.close();
+        try (var next = open("a")) {
+            assertThrows(StorageErrors.Inactive.class, () -> old.fix(voters));
+            assertNull(next.held().voters());
+            next.fix(voters);
+            assertThrows(StorageErrors.Inactive.class, old::begin);
+            next.begin();
+            assertThrows(StorageErrors.Inactive.class, old::abandon);
+        }
+        try (var again = open("a")) {
+            assertTrue(again.held().begun());
+        }
+    }
+
+    /** A write whose end is not known: the record says more than the voter remembers. */
+    @Test
+    void theRecordDecidesWhetherAVoterIsGivenUp() throws Exception {
+        RangeDirectory.Hook fails = step -> {
+            if (step == RangeDirectory.Step.BEGUN) {
+                throw new IOException(StorageErrors.ENOSPC);
+            }
+        };
+        try (var a = RangeDirectory.found(root("a"), RaftPeerId.valueOf("a"), GROUP, CLUSTER, RANGE, fails)) {
+            a.fix(Map.of("a", a.held().voterId(), "b", VoterId.draw(), "c", VoterId.draw()));
+            assertThrows(IOException.class, a::begin);
+            assertFalse(a.held().begun());
+            assertThrows(StorageErrors.CheckFailed.class, a::abandon);
+        }
+        try (var a = open("a")) {
+            assertTrue(a.held().begun());
+        }
+    }
+
+    @Test
+    void aVoterIsGivenUpWithoutItsOwnFilesBeingRead() throws Exception {
+        for (String damaged : List.of(VoterGenesis.MANIFEST, RangeDirectory.VOTERS, VoterGenesis.LOCK_FILE)) {
+            try (var a = found("a")) {
+                a.fix(Map.of("a", a.held().voterId(), "b", VoterId.draw(), "c", VoterId.draw()));
+            }
+            Path file = root("a").resolve("group-1").resolve(damaged);
+            if (damaged.equals(VoterGenesis.LOCK_FILE)) {
+                Files.delete(file);
+            } else {
+                Files.write(file, new byte[] {1, 2, 3, 4, 5});
+            }
+            assertThrows(StorageErrors.CheckFailed.class, () -> open("a"), damaged);
+            // The operator corrected the map meanwhile.
+            var corrected = new Ownership(1, ByteString.copyFrom(new byte[] {1}).concat(ByteString.copyFrom(new byte[31])),
+                    GROUP.getGroupId().getUuid(), ByteString.EMPTY, null);
+            try (var a = RangeDirectory.openToAbandon(root("a"), RaftPeerId.valueOf("a"), GROUP, CLUSTER, corrected,
+                    NO_HOOK)) {
+                a.abandon();
+            }
+            assertThrows(StorageErrors.CheckFailed.class, () -> RangeDirectory.openToAbandon(root("a"),
+                    RaftPeerId.valueOf("a"), GROUP, CLUSTER, corrected, NO_HOOK), "nothing is left to give up");
+        }
+        begin("a");
+        try (var a = RangeDirectory.openToAbandon(root("a"), RaftPeerId.valueOf("a"), GROUP, CLUSTER, RANGE, NO_HOOK)) {
+            assertThrows(StorageErrors.CheckFailed.class, a::abandon);
+        }
+    }
+
+    @Test
+    void aStopWhileAVoterIsGivenUpLeavesNoOldVoter() throws Exception {
+        for (var step : List.of(RangeDirectory.Step.MOVED, RangeDirectory.Step.FORGOTTEN)) {
+            RangeDirectory.Hook stops = at -> {
+                requireNotKnownYet(root("a"), null, at);
+                if (at == step) {
+                    throw new StorageErrors.CheckFailed("stop at " + at);
+                }
+            };
+            ByteString before;
+            try (var a = RangeDirectory.found(root("a"), RaftPeerId.valueOf("a"), GROUP, CLUSTER, RANGE, stops)) {
+                before = a.held().voterId();
+                assertThrows(StorageErrors.CheckFailed.class, a::abandon);
+                assertNull(a.held());
+            }
+            if (step == RangeDirectory.Step.FORGOTTEN) {
+                assertThrows(StorageErrors.CheckFailed.class, () -> open("a"));
+            } else {
+                try (var a = open("a")) {
+                    assertNotEquals(before, a.held().voterId(), "the founding goes on with another voter");
+                }
+            }
+            try (var a = found("a")) {
+                assertNotEquals(before, a.held().voterId());
+                a.fix(Map.of("a", a.held().voterId(), "b", VoterId.draw(), "c", VoterId.draw()));
+            }
+            CheckpointStage.deleteTree(root("a"));
+        }
+    }
+
+    @Test
+    void whetherAFixedVoterMayBeGivenUp() {
+        var fixed = Map.of("a", VoterId.draw(), "b", VoterId.draw(), "c", VoterId.draw());
+        var other = Map.of("a", VoterId.draw(), "b", fixed.get("b"), "c", fixed.get("c"));
+        var bFits = new RangeDirectory.Held(fixed.get("b"), null, false);
+        var bFixed = new RangeDirectory.Held(fixed.get("b"), fixed, false);
+        var bBegan = new RangeDirectory.Held(fixed.get("b"), fixed, true);
+        var cFixed = new RangeDirectory.Held(fixed.get("c"), fixed, false);
+        var cIsNew = new RangeDirectory.Held(VoterId.draw(), null, false);
+        var cHasOthers = new RangeDirectory.Held(fixed.get("c"), other, false);
+        assertTrue(Founding.objection("a", fixed, Map.of("b", bBegan, "c", cIsNew)).contains("b has begun"));
+        assertTrue(Founding.objection("a", fixed, Map.of("b", bBegan)).contains("b has begun"));
+        assertTrue(Founding.objection("a", fixed, Map.of("c", cIsNew)).contains("Nothing is known of the voters on b"));
+        assertTrue(Founding.objection("a", fixed, Map.of()).contains("on b, c") || Founding.objection("a", fixed, Map.of())
+                .contains("on c, b"));
+        assertTrue(Founding.objection("a", fixed, Map.of("b", bFits, "c", cFixed)).contains("goes on by itself"));
+        assertTrue(Founding.objection("a", fixed, Map.of("b", bFixed, "c", cFixed)).contains("goes on by itself"));
+        assertNull(Founding.objection("a", fixed, Map.of("b", bFixed, "c", cIsNew)));
+        assertNull(Founding.objection("a", fixed, Map.of("b", bFits, "c", cHasOthers)));
     }
 
     @Test

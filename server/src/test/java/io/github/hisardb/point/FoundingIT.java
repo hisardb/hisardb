@@ -53,7 +53,7 @@ class FoundingIT {
             }
             int leader = cluster.awaitLeader(0, -1);
             var begun = assertThrows(StorageErrors.CheckFailed.class,
-                    () -> cluster.hosts[leader].abandonFounding(cluster.groupId(0)));
+                    () -> cluster.hosts[leader].abandonFounding(cluster.voter(leader, 0), true));
             assertTrue(begun.getMessage().contains("has begun"), begun.getMessage());
             assertNotNull(cluster.node(leader, 0), "it serves on");
             assertEquals(List.of(), cluster.processStops);
@@ -89,7 +89,7 @@ class FoundingIT {
             assertNull(cluster.node(2, 0));
             int left = 1 - leader;
             assertTrue(!cluster.node(left, 0).isLeader(), "no majority without the lost voter");
-            cluster.hosts[2].abandonFounding(cluster.groupId(0));
+            cluster.hosts[2].abandonFounding(cluster.voter(2, 0), false);
             cluster.recover(leader);
             cluster.awaitLeader(0, 2);
             cluster.requireAll(0, written);
@@ -112,12 +112,18 @@ class FoundingIT {
                 assertTrue(failure(cluster, host, 0).contains(host == 2 ? "point-0, point-1" : "point-2"),
                         failure(cluster, host, 0));
             }
-            for (int group = 0; group < 2; group++) {
-                cluster.hosts[2].abandonFounding(cluster.groupId(group));
-            }
+            assertTrue(failure(cluster, 0, 0).contains("Another cluster or keyspace map"), failure(cluster, 0, 0));
+            // The natural way: stop the node, correct its map, start it again.
             close(cluster, 2);
             cluster.maps[2] = right;
-            cluster.start(2);
+            assertThrows(StorageErrors.CheckFailed.class, () -> cluster.recover(2));
+            for (int group = 0; group < 2; group++) {
+                var voter = cluster.voter(2, group);
+                assertThrows(StorageErrors.CheckFailed.class, () -> cluster.hosts[2].found(voter));
+                cluster.hosts[2].abandonFounding(voter, false);
+                assertThrows(StorageErrors.CheckFailed.class, () -> cluster.hosts[2].abandonFounding(voter, false));
+                cluster.hosts[2].found(voter);
+            }
             for (int group = 0; group < 2; group++) {
                 var written = new TreeMap<String, String>();
                 cluster.awaitLeader(group, -1);
@@ -125,6 +131,215 @@ class FoundingIT {
                 cluster.requireAll(group, written);
             }
             assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** The host object of a process that goes on after its close, or a second command of the operator. */
+    @Test
+    void aClosedHostGivesUpNothing() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            cluster.start(0);
+            cluster.start(1);
+            var old = cluster.hosts[0];
+            close(cluster, 0);
+            cluster.recover(0);
+            assertThrows(StorageErrors.CheckFailed.class, () -> {
+                try (var second = new HostOfOneMap(cluster)) {
+                    second.host.abandonFounding(cluster.voter(0, 0), true);
+                }
+            }, "another host owns the directory");
+            cluster.start(2);
+            var written = new TreeMap<String, String>();
+            cluster.awaitLeader(0, -1);
+            cluster.fill(0, 1, 5, 50, written);
+            assertThrows(StorageErrors.Inactive.class, () -> old.abandonFounding(cluster.voter(0, 0), true));
+            close(cluster, 0);
+            cluster.recover(0);
+            cluster.awaitConfigured(0, 0);
+            cluster.requireAll(0, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** A host for the directories of host 0 on another port. */
+    private static final class HostOfOneMap implements AutoCloseable {
+        final RatisPointHost host;
+
+        HostOfOneMap(HostCluster cluster) throws Exception {
+            int port;
+            try (var socket = new java.net.ServerSocket(0)) {
+                port = socket.getLocalPort();
+            }
+            host = RatisPointHost.open(cluster.hostRoot(0), cluster.id(0), port, cluster.maps[0], properties -> {},
+                    (reason, cause) -> {});
+        }
+
+        @Override
+        public void close() throws Exception {
+            host.close();
+        }
+    }
+
+    @Test
+    void severalCallsGiveUpAVoterOnce() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            cluster.start(0);
+            var voter = cluster.voter(0, 0);
+            for (int round = 0; round < 20; round++) {
+                var given = new java.util.concurrent.atomic.AtomicInteger();
+                var calls = new java.util.ArrayList<java.util.concurrent.FutureTask<Void>>();
+                for (int call = 0; call < 3; call++) {
+                    var task = new java.util.concurrent.FutureTask<Void>(() -> {
+                        try {
+                            cluster.hosts[0].abandonFounding(voter, false);
+                            given.incrementAndGet();
+                        } catch (StorageErrors.CheckFailed nothingLeft) {
+                            assertTrue(nothingLeft.getMessage().contains("founds no range"), nothingLeft.getMessage());
+                        }
+                        return null;
+                    });
+                    calls.add(task);
+                    Thread.ofPlatform().daemon().start(task);
+                }
+                for (var call : calls) {
+                    call.get(30, java.util.concurrent.TimeUnit.SECONDS);
+                }
+                assertEquals(1, given.get());
+                cluster.hosts[0].found(voter);
+                assertEquals(RatisPointHost.State.FOUNDING, cluster.status(0, 0).state());
+            }
+            cluster.start(1);
+            cluster.start(2);
+            cluster.awaitLeader(0, -1);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** The third voter confirmed and hears nothing any more, while the others began with it. */
+    @Test
+    void aVoterThatFixedIsNotGivenUpInIgnorance() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            var ranges = new java.util.ArrayList<RangeDirectory>();
+            var ids = new TreeMap<String, com.google.protobuf.ByteString>();
+            for (int host = 0; host < 3; host++) {
+                Files.createDirectories(cluster.hostRoot(host));
+                var voter = cluster.voter(host, 0);
+                var range = RangeDirectory.found(voter.directory(), cluster.id(host), voter.group(),
+                        cluster.incarnation, voter.ownership(), step -> {});
+                ranges.add(range);
+                ids.put(cluster.id(host).toString(), range.held().voterId());
+            }
+            for (int host = 0; host < 3; host++) {
+                try (var range = ranges.get(host)) {
+                    range.fix(ids);
+                    if (host < 2) {
+                        range.begin();
+                    }
+                }
+            }
+            for (int host = 0; host < 3; host++) {
+                cluster.isolate(2, 0);
+                cluster.hosts[host] = null;
+            }
+            for (int host = 0; host < 3; host++) {
+                cluster.openHost(host);
+                cluster.hosts[host].recover(cluster.voter(host, 0));
+                cluster.hosts[host].found(cluster.voter(host, 1));
+            }
+            for (int host = 0; host < 2; host++) {
+                int serving = host;
+                cluster.await(() -> cluster.status(serving, 0).state() == RatisPointHost.State.SERVING, "it serves");
+            }
+            var kept = assertThrows(StorageErrors.CheckFailed.class,
+                    () -> cluster.hosts[2].abandonFounding(cluster.voter(2, 0), false));
+            assertTrue(kept.getMessage().contains("Nothing is known of the voters on"), kept.getMessage());
+            assertEquals(RatisPointHost.State.FOUNDING, cluster.status(2, 0).state(), "the founding goes on");
+            cluster.heal(2, 0);
+            cluster.awaitLeader(0, -1);
+            cluster.awaitConfigured(2, 0);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** The first instance asks for its restart before the thread that founded it has ended. */
+    @Test
+    void aCloseWaitsForARestartRightAfterTheFounding() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            var founded = new java.util.concurrent.CountDownLatch(1);
+            var goOn = new java.util.concurrent.CountDownLatch(1);
+            var fenced = new java.util.concurrent.CountDownLatch(1);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            Files.createDirectories(cluster.hostRoot(0));
+            cluster.openHost(0);
+            cluster.hosts[0].onStep((group, step) -> {
+                if (!group.equals(cluster.groupId(0))) {
+                    return;
+                }
+                if (step == RatisPointHost.Step.FOUNDED) {
+                    founded.countDown();
+                    goOn.await();
+                } else if (step == RatisPointHost.Step.FENCED) {
+                    fenced.countDown();
+                    release.await();
+                }
+            });
+            for (int group = 0; group < 2; group++) {
+                cluster.hosts[0].found(cluster.voter(0, group));
+            }
+            cluster.start(1);
+            cluster.start(2);
+            assertTrue(founded.await(60, java.util.concurrent.TimeUnit.SECONDS));
+            cluster.node(0, 0).machine().failStopDivision("test", null);
+            assertTrue(fenced.await(30, java.util.concurrent.TimeUnit.SECONDS));
+            goOn.countDown();
+            Thread.sleep(500);
+            var host = cluster.hosts[0];
+            var closing = new java.util.concurrent.FutureTask<Void>(() -> {
+                host.close();
+                return null;
+            });
+            Thread.ofPlatform().daemon().start(closing);
+            Thread.sleep(1_000);
+            assertEquals(RatisPointHost.State.RETIRING, host.status(cluster.groupId(0)).state(),
+                    "the voter is not closed while its old instance has not ended");
+            assertTrue(!closing.isDone());
+            release.countDown();
+            closing.get(60, java.util.concurrent.TimeUnit.SECONDS);
+            cluster.hosts[0] = null;
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    @Test
+    void aFullVolumeDelaysAFoundingAndAnIoErrorStopsTheProcess() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            var full = new java.util.concurrent.atomic.AtomicBoolean(true);
+            Files.createDirectories(cluster.hostRoot(0));
+            cluster.openHost(0);
+            cluster.hosts[0].onFounding(step -> {
+                if (full.get() && step == RangeDirectory.Step.FIXED) {
+                    throw new java.io.IOException(StorageErrors.ENOSPC);
+                }
+            });
+            Files.createDirectories(cluster.hostRoot(1));
+            cluster.openHost(1);
+            cluster.hosts[1].onFounding(step -> {
+                if (step == RangeDirectory.Step.BEGUN) {
+                    throw new java.io.IOException("Input/output error");
+                }
+            });
+            cluster.hosts[0].found(cluster.voter(0, 0));
+            cluster.hosts[1].found(cluster.voter(1, 0));
+            cluster.start(2);
+            cluster.await(() -> failure(cluster, 0, 0).contains("free space"), "host 0 waits for space");
+            assertEquals(RatisPointHost.State.FOUNDING, cluster.status(0, 0).state());
+            assertEquals(List.of(), cluster.processStops);
+            full.set(false);
+            cluster.await(() -> !cluster.processStops.isEmpty(), "host 1 stops");
+            assertTrue(cluster.processStops.stream().allMatch(stop -> stop.startsWith("1: ")
+                    && stop.contains("could not be founded")), cluster.processStops::toString);
+            // It began with what the two others had fixed. The group itself needs the third one to begin.
+            cluster.await(() -> cluster.status(0, 0).state() == RatisPointHost.State.SERVING, "host 0 begins");
         }
     }
 }

@@ -13,7 +13,9 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
@@ -51,10 +53,10 @@ final class RangeDirectory implements AutoCloseable {
             + Integer.BYTES;
     private static final int MAX_VOTERS_BYTES = 64 * 1024;
 
-    /** The durable steps of a founding. */
-    enum Step { ASKED, PREPARED, FIXED, BEGUN }
+    /** The durable steps of a founding, and of giving one up. */
+    enum Step { ASKED, PREPARED, FIXED, BEGUN, MOVED, FORGOTTEN }
 
-    /** Test seam: runs after a step is durable. */
+    /** Test seam: runs after a step is durable, and before anybody can learn of it. */
     @FunctionalInterface
     interface Hook {
         void at(Step step) throws IOException;
@@ -76,6 +78,8 @@ final class RangeDirectory implements AutoCloseable {
     /** Null before the voter is prepared, and after the founding was abandoned. */
     private volatile Held held;
     private long begun;
+    /** Whoever owned the directory does not change it any more: another owner may have it. */
+    private boolean closed;
 
     private RangeDirectory(Path root, DirectoryLock lock, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             Ownership ownership, Hook hook) {
@@ -95,16 +99,16 @@ final class RangeDirectory implements AutoCloseable {
     static RangeDirectory found(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             Ownership ownership, Hook hook) throws IOException {
         Path root = directory.toAbsolutePath();
-        if (Files.notExists(root, NOFOLLOW_LINKS)) {
+        if (!exists(root)) {
             Files.createDirectory(root);
         }
         requireDirectory(root);
-        if (Files.notExists(root.resolve(LOCK_FILE), NOFOLLOW_LINKS)) {
+        if (!exists(root.resolve(LOCK_FILE))) {
             requireNothingBegun(root);
             createLockFile(root);
         }
         return owning(root, localId, group, incarnation, ownership, hook, range -> {
-            if (Files.exists(root.resolve(RECORD), NOFOLLOW_LINKS)) {
+            if (exists(root.resolve(RECORD))) {
                 range.begun = range.readRecord();
                 if (range.begun > 0) {
                     throw new StorageErrors.CheckFailed("The range " + ownership.groupId() + " already had a voter on node "
@@ -123,13 +127,7 @@ final class RangeDirectory implements AutoCloseable {
     static RangeDirectory open(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             Ownership ownership, Hook hook) throws IOException {
         Path root = directory.toAbsolutePath();
-        if (Files.exists(root, NOFOLLOW_LINKS)) {
-            requireDirectory(root);
-        }
-        if (Files.notExists(root.resolve(RECORD), NOFOLLOW_LINKS)) {
-            if (Files.exists(root, NOFOLLOW_LINKS)) {
-                requireNothingBegun(root);
-            }
+        if (!hasRecord(root)) {
             throw new StorageErrors.CheckFailed("Node " + localId + " has no voter of the range " + ownership.groupId()
                     + " in " + root + ". A disk that was lost or replaced does not get a voter back by itself, and first"
                     + " voters are created only when the founding of the cluster is asked for.");
@@ -144,6 +142,32 @@ final class RangeDirectory implements AutoCloseable {
         });
     }
 
+    /**
+     * Opens the directory only to {@link #abandon} what it holds. Of the voter's own files it reads nothing, so that a
+     * founding can also be given up if they are damaged or belong to a keyspace map that was corrected since.
+     */
+    static RangeDirectory openToAbandon(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            Ownership ownership, Hook hook) throws IOException {
+        Path root = directory.toAbsolutePath();
+        if (!hasRecord(root)) {
+            throw new StorageErrors.CheckFailed("Node " + localId + " founds no range in " + root);
+        }
+        return owning(root, localId, group, incarnation, ownership, hook, range -> range.begun = range.readRecord());
+    }
+
+    /** Whether the range has a record. Without one the directory must hold nothing of a voter either. */
+    private static boolean hasRecord(Path root) throws IOException {
+        if (!exists(root)) {
+            return false;
+        }
+        requireDirectory(root);
+        if (exists(root.resolve(RECORD))) {
+            return true;
+        }
+        requireNothingBegun(root);
+        return false;
+    }
+
     @FunctionalInterface
     private interface Setup {
         void run(RangeDirectory range) throws IOException;
@@ -152,7 +176,7 @@ final class RangeDirectory implements AutoCloseable {
     private static RangeDirectory owning(Path root, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             Ownership ownership, Hook hook, Setup setup) throws IOException {
         Objects.requireNonNull(ownership, "ownership");
-        if (Files.notExists(root.resolve(LOCK_FILE), NOFOLLOW_LINKS)) {
+        if (!exists(root.resolve(LOCK_FILE))) {
             throw new StorageErrors.CheckFailed("The range's directory lost its lock file: " + root);
         }
         var range = new RangeDirectory(root, DirectoryLock.acquire(root.resolve(LOCK_FILE)), localId, group,
@@ -181,8 +205,21 @@ final class RangeDirectory implements AutoCloseable {
         }
     }
 
+    /** The attributes of {@code file}, or null if there is none. Unlike {@code Files.exists} it fails on an I/O error. */
+    private static BasicFileAttributes attributes(Path file) throws IOException {
+        try {
+            return Files.readAttributes(file, BasicFileAttributes.class, NOFOLLOW_LINKS);
+        } catch (NoSuchFileException absent) {
+            return null;
+        }
+    }
+
+    private static boolean exists(Path file) throws IOException {
+        return attributes(file) != null;
+    }
+
     private static void requireDirectory(Path root) throws IOException {
-        if (!Files.isDirectory(root, NOFOLLOW_LINKS)) {
+        if (!Files.readAttributes(root, BasicFileAttributes.class, NOFOLLOW_LINKS).isDirectory()) {
             throw new StorageErrors.CheckFailed("The range's directory is no directory: " + root);
         }
     }
@@ -206,7 +243,7 @@ final class RangeDirectory implements AutoCloseable {
     private void prepare() throws IOException {
         removeAbandoned();
         Path directory = groupDirectory();
-        if (Files.notExists(directory.resolve(VoterGenesis.MANIFEST), NOFOLLOW_LINKS)) {
+        if (!exists(directory.resolve(VoterGenesis.MANIFEST))) {
             try {
                 VoterGenesis.create(directory, localId, group, incarnation, ownership).close();
             } catch (FileAlreadyExistsException remnant) {
@@ -219,9 +256,9 @@ final class RangeDirectory implements AutoCloseable {
 
     private void load() throws IOException {
         Path directory = groupDirectory();
-        if (!Files.isRegularFile(directory.resolve(VoterGenesis.MANIFEST), NOFOLLOW_LINKS)) {
-            throw new StorageErrors.CheckFailed("The voter began group " + begun + " and its directory or its identity is"
-                    + " lost: " + directory);
+        if (!exists(directory.resolve(VoterGenesis.MANIFEST)) || !exists(directory.resolve(VoterGenesis.LOCK_FILE))) {
+            throw new StorageErrors.CheckFailed("The voter's directory, its identity or its lock file is lost: "
+                    + directory);
         }
         final ByteString voterId;
         try (var identity = VoterGenesis.open(directory, localId, group, incarnation, ownership)) {
@@ -276,8 +313,8 @@ final class RangeDirectory implements AutoCloseable {
             return;
         }
         store(groupDirectory(), VOTERS, encode(voters));
-        held = new Held(now.voterId(), Collections.unmodifiableMap(new TreeMap<>(voters)), false);
         hook.at(Step.FIXED);
+        held = new Held(now.voterId(), Collections.unmodifiableMap(new TreeMap<>(voters)), false);
     }
 
     /** All first voters have fixed the same ones: from now on this voter may start, and it counts as having started. */
@@ -287,12 +324,19 @@ final class RangeDirectory implements AutoCloseable {
             throw new IllegalStateException("The first voters are not fixed");
         }
         writeRecord(1);
+        hook.at(Step.BEGUN);
         begun = 1;
         held = new Held(now.voterId(), now.voters(), true);
-        hook.at(Step.BEGUN);
+    }
+
+    private void requireOpen() throws IOException {
+        if (closed) {
+            throw new StorageErrors.Inactive("The range's directory was released: " + root);
+        }
     }
 
     private Held requireFounding() throws IOException {
+        requireOpen();
         var now = held;
         if (now == null) {
             throw new StorageErrors.Inactive("The founding was abandoned");
@@ -304,24 +348,43 @@ final class RangeDirectory implements AutoCloseable {
     }
 
     /**
-     * Gives up a voter that has not begun, so that the founding can be asked for again. For the others that is the loss
-     * of a disk: they never take the next voter of this node for this one.
+     * The first voters that this one has fixed, or null, as the directory has them.
+     *
+     * @throws StorageErrors.CheckFailed if the voter has begun, or if the list is damaged
      */
-    synchronized void abandon() throws IOException {
-        if (begun > 0) {
+    synchronized Map<String, ByteString> fixedByOneThatHasNotBegun() throws IOException {
+        requireNotBegun();
+        return readVoters(groupDirectory());
+    }
+
+    /** The record decides, not what this object remembers: a write of it may have failed halfway. */
+    synchronized void requireNotBegun() throws IOException {
+        requireOpen();
+        if (readRecord() > 0) {
             throw new StorageErrors.CheckFailed("The voter of " + ownership.groupId() + " on node " + localId
                     + " has begun. It may hold acknowledged writes.");
         }
+    }
+
+    /**
+     * Gives up a voter that has not begun, so that the founding can be asked for again. For the others that is the loss
+     * of a disk: they never take the next voter of this node for this one. A stop after the first step leaves a founding
+     * that goes on with a new voter; it can be given up again.
+     */
+    synchronized void abandon() throws IOException {
+        requireNotBegun();
         // First: nothing may begin or answer any more.
         held = null;
         Path directory = groupDirectory();
-        if (Files.exists(directory, NOFOLLOW_LINKS)) {
+        if (exists(directory)) {
             Files.move(directory, root.resolve(ABANDONED_PREFIX + UUID.randomUUID()), ATOMIC_MOVE);
             StoreGenerations.syncDirectory(root);
+            hook.at(Step.MOVED);
         }
         // Only now: without the record the directory of a group would count as one that lost it.
         Files.deleteIfExists(root.resolve(RECORD));
         StoreGenerations.syncDirectory(root);
+        hook.at(Step.FORGOTTEN);
         removeAbandoned();
     }
 
@@ -382,7 +445,7 @@ final class RangeDirectory implements AutoCloseable {
     /** The voters that were fixed, or null. */
     private static Map<String, ByteString> readVoters(Path directory) throws IOException {
         Path file = directory.resolve(VOTERS);
-        if (Files.notExists(file, NOFOLLOW_LINKS)) {
+        if (!exists(file)) {
             return null;
         }
         String damaged = "The list of the group's voters is damaged";
@@ -415,8 +478,9 @@ final class RangeDirectory implements AutoCloseable {
     }
 
     private static ByteBuffer unseal(Path file, int maxBytes, String damaged) throws IOException {
-        if (!Files.isRegularFile(file, NOFOLLOW_LINKS) || Files.size(file) > maxBytes
-                || Files.size(file) < Integer.BYTES) {
+        var attributes = attributes(file);
+        if (attributes == null || !attributes.isRegularFile() || attributes.size() > maxBytes
+                || attributes.size() < Integer.BYTES) {
             throw new StorageErrors.CheckFailed(damaged + ": " + file);
         }
         byte[] bytes = Files.readAllBytes(file);
@@ -443,8 +507,10 @@ final class RangeDirectory implements AutoCloseable {
         StoreGenerations.syncDirectory(directory);
     }
 
+    /** Releases the directory. From then on this object changes nothing in it. */
     @Override
-    public void close() throws IOException {
+    public synchronized void close() throws IOException {
+        closed = true;
         lock.close();
     }
 }

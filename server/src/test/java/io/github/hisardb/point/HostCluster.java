@@ -202,6 +202,11 @@ final class HostCluster implements AutoCloseable {
         }
     }
 
+    /** Opens the host without any voter. */
+    void openHost(int host) throws IOException {
+        hosts[host] = open(host);
+    }
+
     void recover(int host) throws IOException {
         hosts[host] = open(host);
         for (int g = 0; g < groups.size(); g++) {

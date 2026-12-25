@@ -56,6 +56,9 @@ final class Founding implements AutoCloseable {
     private final byte[] request;
     private final Map<String, ManagedChannel> others = new LinkedHashMap<>();
 
+    /** Why others refused to answer when they were asked last. */
+    private final Map<String, String> refusals = new java.util.TreeMap<>();
+
     /** The founding of {@code group} as its voter on {@code localId} sees it. */
     Founding(RaftPeerId localId, RangeDirectory range, RaftGroup group, Duration deadline) {
         this.localId = localId;
@@ -75,6 +78,54 @@ final class Founding implements AutoCloseable {
 
     /** Asks the others once and goes on as far as they allow. Returns why the voter cannot start yet, or null. */
     String step() throws IOException, InterruptedException {
+        String waiting = advance(localId.toString(), range, others.keySet(), ask());
+        return waiting == null || refusals.isEmpty() ? waiting : waiting + ". Refused by " + refusals;
+    }
+
+    /**
+     * Why the voter, which has not begun, should not be given up, or null. The others keep the voters that they have
+     * fixed, so giving up one of those can cost the range a voter.
+     */
+    String objection() throws IOException, InterruptedException {
+        final Map<String, ByteString> fixed;
+        try {
+            fixed = range.fixedByOneThatHasNotBegun();
+        } catch (StorageErrors.CheckFailed damagedOrBegun) {
+            return damagedOrBegun.getMessage();
+        }
+        // Before it has fixed the others, none of them can have begun.
+        return fixed == null ? null : objection(localId.toString(), fixed, ask());
+    }
+
+    static String objection(String local, Map<String, ByteString> fixed, Map<String, RangeDirectory.Held> answers) {
+        var silent = new ArrayList<String>();
+        boolean hopeless = false;
+        for (var voter : fixed.entrySet()) {
+            if (voter.getKey().equals(local)) {
+                continue;
+            }
+            var answer = answers.get(voter.getKey());
+            if (answer == null) {
+                silent.add(voter.getKey());
+            } else if (fixed.equals(answer.voters())) {
+                if (answer.begun()) {
+                    return "The voter on " + voter.getKey() + " has begun together with this one, which starts as soon as"
+                            + " it hears of it. Given up, it counts as lost and has to be replaced.";
+                }
+            } else if (answer.voters() != null || !answer.voterId().equals(voter.getValue())) {
+                hopeless = true;
+            }
+        }
+        if (!silent.isEmpty()) {
+            return "Nothing is known of the voters on " + String.join(", ", silent) + ". One of them may have begun"
+                    + " together with this one, which would then count as lost.";
+        }
+        return hopeless ? null : "The three first voters fit together, so the founding goes on by itself.";
+    }
+
+    /** What the others hold, by node, without those that did not say. */
+    private Map<String, RangeDirectory.Held> ask() throws InterruptedException {
+        refusals.clear();
         var calls = new LinkedHashMap<String, Future<byte[]>>();
         others.forEach((node, channel) -> calls.put(node, ClientCalls.futureUnaryCall(channel.newCall(CALL,
                 CallOptions.DEFAULT.withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS)), request)));
@@ -85,11 +136,17 @@ final class Founding implements AutoCloseable {
                 if (held != null) {
                     answers.put(call.getKey(), held);
                 }
-            } catch (ExecutionException | InvalidProtocolBufferException missing) {
+            } catch (ExecutionException missing) {
                 // Asked again in the next step.
+                var status = io.grpc.Status.fromThrowable(missing);
+                if (status.getCode() == io.grpc.Status.Code.FAILED_PRECONDITION) {
+                    refusals.put(call.getKey(), String.valueOf(status.getDescription()));
+                }
+            } catch (InvalidProtocolBufferException malformed) {
+                refusals.put(call.getKey(), "Malformed answer");
             }
         }
-        return advance(localId.toString(), range, others.keySet(), answers);
+        return answers;
     }
 
     /** What the answer of {@code node} says, or null if it makes no sense. */
