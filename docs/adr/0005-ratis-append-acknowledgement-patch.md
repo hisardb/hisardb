@@ -218,7 +218,16 @@ Evidence: `RaftLogMarkTest` damages every sector of a real segment and checks ea
 
 **Alternative.** Ending the eviction before `close()` takes the lock: not enough, because `close()` may be called by a thread that already holds the lock.
 
-Evidence: `RaftLogCloseTest` hangs without the change. An independent review found no fault in it. Released Ratis 3.2.1 has the same code. [RATIS-2719](https://issues.apache.org/jira/browse/RATIS-2719) fixes it for 3.4.0 with the same change.
+Evidence: `RaftLogCloseTest` hangs without the change. An independent review found no fault in it. Released Ratis 3.2.1 has the same code.
+
+**Upstream (corrected on December 26, 2026).** [RATIS-2719](https://issues.apache.org/jira/browse/RATIS-2719) describes the same deadlock and is fixed for 3.4.0, but not with this change. [commit 68d2167](https://github.com/apache/ratis/commit/68d21674cc35df1078467ad19fe0975baa55b8cd) only moves `cacheEviction.close()` in front of the lock, which is the alternative that this amendment rejects. `checkAndEvictCache` still waits for the lock without heeding the interrupt. That ends the deadlock that we met, where `close()` took the lock itself. It does not end the one of a caller that holds the lock already: with the upstream change in place of ours, `RaftLogCloseTest` hangs. An earlier version of this text said that both changes are the same, which was wrong.
+
+**What a move to 3.4.0 needs.** The one known caller that holds the lock is `SegmentedRaftLogWorker.addIOTask`, which closes the server on the thread of the append. Upstream still does so (`master` at 9c37dd2, December 25, 2026). HisarDB does not, because of the change of M1-58 below. So this patch can go only if one of these holds, and the reason has to be written down then:
+
+- the change of M1-58 stays or upstream has one like it, and a search of the new release finds no other caller that closes the log while it holds the lock. `RaftLogCloseTest` holds the lock on purpose, so it has to be replaced by one that closes without it;
+- upstream lets the eviction heed the interrupt, and `RaftLogCloseTest` passes unchanged.
+
+Otherwise it stays.
 
 ### Amendment: the log worker does not close the log on its own thread (M1-54; approved by the maintainer on December 25, 2026)
 
