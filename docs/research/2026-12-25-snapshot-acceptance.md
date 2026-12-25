@@ -60,7 +60,7 @@ So the limit fails together with free processor time. That is a correlation: no 
 
 **Pages.** No page was refused in a cell below 85% busy. In 8 of 255 cells without a change of a leader some were, all with at least 91% busy processors, and in most of them 1 to 5 pages. The ADR asks that no page is refused *because of a hold*; the cause of these was not found. Cells with a change of a leader are not judged, because a new leader has no views.
 
-**What is left behind.** In the second run something was left 3 s after the last scan in 14 of 353 cases, 8 of them after a node had been killed. Nobody can end the views of a process that has died, so they stay for their lease of 30 s. In the third run one view was left in 73 cases, and it ended with its lease; in the fourth none.
+**What is left behind.** In the second run something was left 3 s after the last scan in 14 of 353 cases, 7 of them after a node had been killed. Nobody can end the views of a process that has died, so they stay for their lease of 30 s. In the third run one view was left in 73 cases, and it ended with its lease; in the fourth none.
 
 ## Faults that the measurement found
 
