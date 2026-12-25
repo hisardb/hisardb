@@ -230,6 +230,16 @@ When a leader's log write fails, Ratis closes the log in the callback of the wri
 
 Evidence: two tests of `RaftLogSharedSyncTest`, one with a full queue and a failed sync, one for the server's close; each fails without its part of the change. An independent review found no fault in it. In its probe, a second thread closed the log while syncs failed at random: without the change this hung in round 22 of 30, with it in none of 150.
 
+### Amendment: a log task that cannot be queued ends the log (M1-58; proposed)
+
+If the thread of an append is interrupted while it waits for room in the full log queue, or the log worker has died, the task is not queued. Ratis then closes the server on that thread, which holds the log's write lock and maybe the server's monitor. The close waits for the log appenders and the updater, and one of them may wait for that lock.
+
+The server now closes on a thread of its own. Another append can therefore come before the close. Its entries could follow a missing step: after a roll that was not queued, the next entries still fit the last written one, and would be acknowledged in a segment layout that a restart may refuse. So the worker fails every task that it takes after a task was lost, as it does after a failed write. The future of the lost task fails once the server has closed; Ratis leaves it open for good.
+
+**Alternative.** Only moving the close to another thread: a test then has an entry flushed after a lost roll.
+
+Evidence: two tests of `RaftLogSharedSyncTest`, for a lost write and for a lost roll. Each part of the change, taken out, makes at least one of them fail.
+
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).

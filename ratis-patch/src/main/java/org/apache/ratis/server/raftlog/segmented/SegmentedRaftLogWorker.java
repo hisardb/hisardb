@@ -27,7 +27,8 @@
  * It reports no entry behind a pending truncation as flushed (M1-53).
  * Entries that wait share a sync. A durable mark of the last synced entry is written before they count as flushed, no
  * write completes before its sync, and a failed sync fails every write that it covered (M1-51).
- * It does not close the server on its own thread (M1-54).
+ * It does not close the server on its own thread (M1-54), nor on the thread of an append, and runs no task after one
+ * that could not be queued (M1-58).
  * Upstream report: RATIS-2890. The complete change is
  * ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
  */
@@ -201,6 +202,7 @@ class SegmentedRaftLogWorker {
   private volatile boolean running = true;
   /** HisarDB patch (M1-30): the worker's loop has ended, for whatever reason. */
   private volatile boolean ended;
+  private volatile RaftLogIOException lostTaskException; // HisarDB patch (M1-58)
   private final ExecutorService workerThreadExecutor;
   private volatile Thread workerThread; // HisarDB patch (M1-51)
   private final AtomicBoolean closed = new AtomicBoolean(); // HisarDB patch (M1-51)
@@ -435,7 +437,7 @@ class SegmentedRaftLogWorker {
         Thread.currentThread().interrupt();
       } else {
         LOG.error("Failed to add IO task {}", task, e);
-        Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
+        lostTask(task, e);
       }
     }
     // HisarDB patch (M1-24): the caller holds the server's monitor and the log's write lock while the queue is full.
@@ -482,15 +484,39 @@ class SegmentedRaftLogWorker {
   private void abandonQueued(IOException e) {
     try {
       for (Task task; (task = queue.poll(TimeDuration.ZERO)) != null; ) {
-        if (task instanceof WriteLog) {
-          ((WriteLog) task).abandoned(e);
-        } else {
-          task.getFuture().completeExceptionally(e);
-        }
+        abandon(task, e);
       }
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
     }
+  }
+
+  private static void abandon(Task task, IOException e) {
+    if (task instanceof WriteLog) {
+      ((WriteLog) task).abandoned(e);
+    } else {
+      task.getFuture().completeExceptionally(e);
+    }
+  }
+
+  /**
+   * HisarDB patch (M1-58): a task that could not be queued. Upstream closes the server here, while the caller holds the
+   * log's write lock and maybe the server's monitor, and the close may wait for a thread that waits for one of them. The
+   * close now runs on a thread of its own, so another append may come first. It must not count, since the files lack
+   * the step of this task: every task that is queued from now on fails.
+   */
+  private void lostTask(Task task, Exception e) {
+    // Not the task's own text, which can fail for an entry.
+    final RaftLogIOException lost = new RaftLogIOException(
+        name + ": failed to queue " + task.getClass().getSimpleName() + " at index " + task.getEndIndex(), e);
+    lostTaskException = lost;
+    new Thread(() -> {
+      try {
+        Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
+      } finally {
+        abandon(task, lost);
+      }
+    }, name + "-close").start();
   }
 
   /** Closes the server on a thread of its own: close() waits for the worker, and callers may hold the monitor. */
@@ -509,6 +535,9 @@ class SegmentedRaftLogWorker {
         task = queue.poll(ONE_SECOND);
         if (task != null) {
           task.stopTimerOnDequeue();
+          if (logIOException == null) {
+            logIOException = lostTaskException; // HisarDB patch (M1-58)
+          }
           try {
             if (logIOException != null) {
               throw logIOException;

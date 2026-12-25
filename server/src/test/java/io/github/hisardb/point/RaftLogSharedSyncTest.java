@@ -303,6 +303,71 @@ class RaftLogSharedSyncTest {
         }
     }
 
+    /**
+     * An interrupted append gives up its place in the full queue. It holds the log's lock, so it must not close the
+     * server itself, and no entry counts after the one that is missing (M1-58).
+     */
+    @Test
+    void aWriteThatIsNotQueuedEndsTheLogWithoutAWaitUnderItsLock() throws Exception {
+        queueElements = 4;
+        try (var storage = storage(); var log = log(storage)) {
+            flushes.hold();
+            var first = log.appendEntry(entry(0, 1, 100));
+            assertEquals(0, flushes.next());
+            var writes = new java.util.concurrent.CopyOnWriteArrayList<CompletableFuture<Long>>();
+            var appending = Thread.ofPlatform().daemon().start(() -> writes.addAll(append(log, 1, 5, 1, 100)));
+            for (int i = 0; !waitsForRoom(appending) && i < 1_000; i++) {
+                TimeUnit.MILLISECONDS.sleep(10);
+            }
+            assertTrue(waitsForRoom(appending), "the append waits for room in the queue");
+            appending.interrupt();
+            assertTrue(appending.join(java.time.Duration.ofSeconds(10)));
+            for (int i = 0; closedBy.get() == null && i < 500; i++) {
+                TimeUnit.MILLISECONDS.sleep(10);
+            }
+            assertTrue(closedBy.get() != null, "the server closes");
+            assertTrue(closedBy.get() != appending, "on a thread of its own");
+            assertEquals(5, writes.size());
+            assertThrows(ExecutionException.class, () -> writes.getLast().get(10, TimeUnit.SECONDS), "not queued");
+            flushes.release(1_000);
+            first.get(10, TimeUnit.SECONDS);
+            for (var write : writes) {
+                assertThrows(ExecutionException.class, () -> write.get(10, TimeUnit.SECONDS));
+            }
+            assertEquals(0, log.getFlushIndex());
+            assertEquals(0, marked());
+        }
+    }
+
+    /** The roll of a segment is lost, and the entries after it fit the last written one. None of them may count. */
+    @Test
+    void noEntryCountsAfterARollThatIsNotQueued() throws Exception {
+        queueElements = 1;
+        try (var storage = storage(); var log = log(storage)) {
+            flushes.hold();
+            log.appendEntry(entry(0, 1, 100));
+            assertEquals(0, flushes.next());
+            var second = log.appendEntry(entry(1, 1, 100));
+            var later = new java.util.concurrent.CopyOnWriteArrayList<CompletableFuture<Long>>();
+            // The new term rolls the segment.
+            var appending = Thread.ofPlatform().daemon().start(() -> later.add(log.appendEntry(entry(2, 2, 100))));
+            for (int i = 0; !waitsForRoom(appending) && i < 1_000; i++) {
+                TimeUnit.MILLISECONDS.sleep(10);
+            }
+            assertTrue(waitsForRoom(appending), "the roll waits for room in the queue");
+            appending.interrupt();
+            for (int i = 0; closedBy.get() == null && i < 500; i++) {
+                TimeUnit.MILLISECONDS.sleep(10);
+            }
+            flushes.release(1_000);
+            assertTrue(appending.join(java.time.Duration.ofSeconds(10)));
+            assertThrows(ExecutionException.class, () -> later.getFirst().get(10, TimeUnit.SECONDS));
+            assertThrows(ExecutionException.class, () -> second.get(10, TimeUnit.SECONDS));
+            assertEquals(0, log.getFlushIndex());
+            assertEquals(0, marked());
+        }
+    }
+
     /** Closing the server waits for its monitor and for the log's lock, which an append that waits for room may hold. */
     @Test
     void theWorkerDoesNotCloseTheServerOnItsOwnThread() throws Exception {
