@@ -296,7 +296,7 @@ class RaftLogSharedSyncTest {
             assertTrue(appending.join(java.time.Duration.ofSeconds(10)), () -> "the append ends: "
                     + java.util.Arrays.toString(appending.getStackTrace()) + ", the worker: "
                     + java.util.Arrays.toString(worker.getStackTrace()));
-            assertTrue(worker.join(java.time.Duration.ofSeconds(10)), "the failed write still closes the log");
+            assertTrue(worker.join(java.time.Duration.ofSeconds(10)), "the log closes");
             assertThrows(Exception.class, () -> log.append(1, client(false)));
             log.close();
             assertTrue(flushes.reports > 0);
@@ -332,7 +332,8 @@ class RaftLogSharedSyncTest {
     }
 
     private static boolean waitsForRoom(Thread thread) {
-        return java.util.Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("offer"));
+        return thread.getState() == Thread.State.TIMED_WAITING && java.util.Arrays.stream(thread.getStackTrace())
+                .anyMatch(frame -> frame.getMethodName().equals("offer"));
     }
 
     private static Thread worker() {
