@@ -291,6 +291,33 @@ class NextGroupIT {
         }
     }
 
+    /** As long as the next group has committed nothing, the voter that is in it may have the only copy of the state. */
+    @Test
+    void theOldGroupStaysUntilTheNextOneHasCommitted() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 20, 500, written);
+            cluster.awaitQuiet();
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            int away = (leader + 2) % 3;
+            var step = cluster.replacing(cluster.node(leader, A).machine().membership(), cluster.id(gone).toString());
+            cluster.hosts[away].close();
+            cluster.hosts[away] = null;
+            submit(cluster, step);
+            cluster.await(() -> serves(cluster, leader, step), "the leader goes on alone");
+            Thread.sleep(3_000);
+            assertTrue(Files.exists(cluster.voterRoot(leader, A)), "the first group is still here");
+            // It learns the end from the voter that is not named, and then the next group has its majority.
+            cluster.recover(away);
+            cluster.fill(A, 100, 5, 100, written);
+            cluster.await(() -> !Files.exists(cluster.voterRoot(leader, A)), "the first group is deleted");
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
     /** The voters' own images hold the end, so the step needs nothing of the old group, whose logs are gone. */
     @Test
     void anUnfinishedStepDoesNotNeedTheOldLog() throws Exception {
