@@ -239,7 +239,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **Order of work** (maintainer, December 25, 2026): close M2, then M2B-01. New faults of a close that put no data at risk wait in the backlog if they do not stop the tests; M1-56 is one.
 
-**Resume:** M2-07, more rows in a page of a scan. Then M2B-01, the design of the membership change, which goes to the maintainer before any code. Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
+**M2-07:** a page of a scan has at most 16,384 rows instead of 1,024 ([measurement](research/2026-12-25-scan-page-rows.md)). A client that asks for fewer gets fewer.
+
+**Resume:** M2-EXIT, the maintainer's review of M2 ([evidence and gaps](research/2026-12-25-m2-closing.md)). Then M2B-01, the design of the membership change, which goes to the maintainer before any code. Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
