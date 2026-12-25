@@ -298,7 +298,7 @@ final class RatisPointHost implements AutoCloseable {
             throw new IllegalArgumentException("Only the founding of a range of a keyspace map is given up");
         }
         synchronized (givingUp) {
-            var fresh = new Slot(voter);
+            var fresh = new Slot(voter, true);
             Slot slot;
             synchronized (this) {
                 if (closed) {
@@ -318,6 +318,10 @@ final class RatisPointHost implements AutoCloseable {
                             voter.incarnation(), voter.ownership(), foundingHook);
                 } else {
                     founding = slot.stopFounding();
+                    if (Thread.interrupted()) {
+                        // Not later: it would cut the first write of the directory short.
+                        throw new InterruptedException();
+                    }
                 }
                 var range = slot.range;
                 if (range == null) {
@@ -329,7 +333,7 @@ final class RatisPointHost implements AutoCloseable {
                         String objection = others.objection();
                         if (objection != null) {
                             throw new StorageErrors.CheckFailed("The voter of " + slot.groupId() + " is kept: "
-                                    + objection);
+                                    + objection + " The operator can insist.");
                         }
                     }
                 }
@@ -378,27 +382,32 @@ final class RatisPointHost implements AutoCloseable {
                         + ", and node " + id() + " was told to hold one of " + peers);
             }
         }
-        var slot = new Slot(voter);
+        var slot = new Slot(voter, false);
         synchronized (this) {
             if (closed) {
                 throw new StorageErrors.Inactive("The host is closed");
             }
-            if (slots.size() == limits.voters() && !slots.containsKey(slot.groupId())) {
+            var present = slots.get(slot.groupId());
+            if (present != null) {
+                throw new IllegalStateException(present.onlyToGiveUp
+                        ? "The founding of the group " + slot.groupId() + " is being given up here"
+                        : "The group " + slot.groupId() + " already has a voter here");
+            }
+            if (slots.values().stream().filter(other -> !other.onlyToGiveUp).count() == limits.voters()) {
                 throw new IllegalStateException("The host was opened for " + limits.voters() + " voters");
             }
-            if (slots.putIfAbsent(slot.groupId(), slot) != null) {
-                throw new IllegalStateException("The group " + slot.groupId() + " already has a voter here");
-            }
+            slots.put(slot.groupId(), slot);
         }
         try {
             if (map == null || slot.openRange(founding)) {
                 slot.launch(option);
             }
         } catch (IOException | RuntimeException | Error failure) {
+            // First: a close of the host may wait for the next line.
+            slot.notReleased = failure instanceof RatisPointNode.NotReleased;
             slot.neverStarted();
             limits.ended(slot.groupId());
-            if (failure instanceof RatisPointNode.NotReleased) {
-                slot.notReleased = true;
+            if (slot.notReleased) {
                 processStop.stop("A voter failed to start and could not be released", failure);
             } else {
                 slot.releaseRange(failure);
@@ -506,9 +515,12 @@ final class RatisPointHost implements AutoCloseable {
         private boolean stopFounding;
         /** An instance could not be stopped, so nobody else may take the directory while the process lives. */
         private volatile boolean notReleased;
+        /** No voter: it only keeps the place while a founding is given up. */
+        private final boolean onlyToGiveUp;
 
-        Slot(Voter voter) {
+        Slot(Voter voter, boolean onlyToGiveUp) {
             this.voter = Objects.requireNonNull(voter, "voter");
+            this.onlyToGiveUp = onlyToGiveUp;
         }
 
         private Path directory() {
@@ -542,24 +554,36 @@ final class RatisPointHost implements AutoCloseable {
                 state = State.CLOSED;
             } else {
                 var opened = range;
+                // It cannot overtake the next lines, because it needs this monitor. If it cannot start, nothing has changed.
+                supervisor = Thread.ofPlatform().daemon().name("hisardb-founding-" + groupId())
+                        .start(() -> found(opened));
                 state = State.FOUNDING;
                 founding = true;
-                supervisor = Thread.ofPlatform().daemon().name("hisardb-founding-" + groupId()).unstarted(
-                        () -> found(opened));
-                supervisor.start();
             }
             notifyAll();
         }
 
         /**
          * Waits until the founding thread is done with the founding. Returns whether it stopped because of this call;
-         * otherwise the voter begins or ended before.
+         * otherwise the voter begins or ended before. An interrupt does not cut the wait short, which lasts one step at
+         * most: the caller has to know the result, or nobody would start the founding again.
          */
-        synchronized boolean stopFounding() throws InterruptedException {
+        synchronized boolean stopFounding() throws StorageErrors.Inactive {
+            if (state == State.STARTING) {
+                throw new StorageErrors.Inactive("The voter of " + groupId() + " is being opened. Try again.");
+            }
             stopFounding = true;
             notifyAll();
-            while (founding || state == State.STARTING) {
-                wait();
+            boolean interrupted = false;
+            while (founding) {
+                try {
+                    wait();
+                } catch (InterruptedException later) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
             }
             return state == State.FOUNDING;
         }
@@ -760,6 +784,7 @@ final class RatisPointHost implements AutoCloseable {
             } catch (TimeoutException late) {
                 processStop.stop("The voter of " + groupId() + " did not end within " + retireDeadline, late);
             } catch (Throwable failed) {
+                notReleased |= failed instanceof RatisPointNode.NotReleased;
                 // Without a clean end there is no safe second instance.
                 processStop.stop("The voter of " + groupId() + " could not be restarted", failed);
             } finally {

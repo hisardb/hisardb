@@ -215,6 +215,102 @@ class FoundingIT {
         }
     }
 
+    /** The founding is asked for and given up at the same time. */
+    @Test
+    void givingUpDoesNotWaitForAVoterThatIsBeingOpened() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            var opening = new java.util.concurrent.CountDownLatch(1);
+            var goOn = new java.util.concurrent.CountDownLatch(1);
+            Files.createDirectories(cluster.hostRoot(0));
+            cluster.openHost(0);
+            cluster.hosts[0].found(cluster.voter(0, 1));
+            cluster.hosts[0].onFounding(step -> {
+                if (step == RangeDirectory.Step.PREPARED && opening.getCount() > 0) {
+                    opening.countDown();
+                    try {
+                        goOn.await();
+                    } catch (InterruptedException impossible) {
+                        throw new AssertionError(impossible);
+                    }
+                }
+            });
+            var founding = inBackground(() -> cluster.hosts[0].found(cluster.voter(0, 0)));
+            assertTrue(opening.await(30, java.util.concurrent.TimeUnit.SECONDS));
+            var early = inBackground(() -> assertThrows(StorageErrors.Inactive.class,
+                    () -> cluster.hosts[0].abandonFounding(cluster.voter(0, 0), false)));
+            early.get(20, java.util.concurrent.TimeUnit.SECONDS);
+            inBackground(() -> cluster.hosts[0].abandonFounding(cluster.voter(0, 1), false))
+                    .get(20, java.util.concurrent.TimeUnit.SECONDS);
+            goOn.countDown();
+            founding.get(20, java.util.concurrent.TimeUnit.SECONDS);
+            // Without a hook, at any moment of the opening.
+            for (int round = 0; round < 40; round++) {
+                cluster.hosts[0].abandonFounding(cluster.voter(0, 0), false);
+                var again = inBackground(() -> cluster.hosts[0].found(cluster.voter(0, 0)));
+                Thread.sleep(round % 10);
+                inBackground(() -> {
+                    try {
+                        cluster.hosts[0].abandonFounding(cluster.voter(0, 0), false);
+                    } catch (StorageErrors.Inactive | StorageErrors.CheckFailed notYet) {
+                        // It was being opened, or nothing was there.
+                    }
+                }).get(20, java.util.concurrent.TimeUnit.SECONDS);
+                try {
+                    again.get(20, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (java.util.concurrent.ExecutionException beingGivenUp) {
+                    assertTrue(beingGivenUp.getCause() instanceof IllegalStateException, beingGivenUp::toString);
+                }
+                if (Files.notExists(cluster.rangeRoot(0, 0).resolve(RangeDirectory.RECORD))) {
+                    cluster.hosts[0].found(cluster.voter(0, 0));
+                }
+            }
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    @Test
+    void anInterruptedCallLeavesTheFoundingGoingOn() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            cluster.start(0);
+            for (int round = 0; round < 10; round++) {
+                var caller = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+                var thread = Thread.ofPlatform().daemon().start(() -> {
+                    Thread.currentThread().interrupt();
+                    try {
+                        cluster.hosts[0].abandonFounding(cluster.voter(0, 0), false);
+                    } catch (Throwable expected) {
+                        caller.set(expected);
+                    }
+                });
+                assertTrue(thread.join(java.time.Duration.ofSeconds(20)));
+                assertTrue(caller.get() instanceof StorageErrors.Inactive, () -> String.valueOf(caller.get()));
+                assertEquals(RatisPointHost.State.FOUNDING, cluster.status(0, 0).state());
+            }
+            cluster.start(1);
+            cluster.start(2);
+            var written = new TreeMap<String, String>();
+            cluster.awaitLeader(0, -1);
+            cluster.fill(0, 1, 5, 50, written);
+            cluster.requireAll(0, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    private static java.util.concurrent.FutureTask<Void> inBackground(org.junit.jupiter.api.function.Executable work) {
+        var task = new java.util.concurrent.FutureTask<Void>(() -> {
+            try {
+                work.execute();
+            } catch (Exception | Error failed) {
+                throw failed;
+            } catch (Throwable other) {
+                throw new AssertionError(other);
+            }
+            return null;
+        });
+        Thread.ofPlatform().daemon().start(task);
+        return task;
+    }
+
     /** The third voter confirmed and hears nothing any more, while the others began with it. */
     @Test
     void aVoterThatFixedIsNotGivenUpInIgnorance() throws Exception {

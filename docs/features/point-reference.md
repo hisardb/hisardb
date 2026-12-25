@@ -736,7 +736,7 @@ Each step is durable before the next, and a node that stops goes on with `recove
 
 **When the founding does not finish.** The status names the node that is away, that has another map, or whose voter does not fit. A full volume only delays the founding; an I/O error stops the process.
 
-`RatisPointHost.abandonFounding` gives up a voter that has not begun and removes its files. Then the founding can be asked for again on that node. It works from the directory alone, so it also helps after the node's map was corrected or if the voter's files are damaged.
+`RatisPointHost.abandonFounding` gives up a voter that has not begun and removes its files. Then the founding can be asked for again on that node. It works from the directory alone, so it also helps after the node's map was corrected or if the voter's files are damaged. If the list `group-voters` is damaged, the operator has to insist.
 
 - A voter that has not fixed the others yet is given up freely.
 - Afterwards another voter may have begun with it. For that one it is then a lost voter, and only the replacement that M2B adds brings it back. So the call asks the others first. It refuses if one has begun with this voter, if one does not answer, or if all three fit and the founding only has to go on. The operator can insist.
@@ -752,7 +752,7 @@ A voter that waits does not show that no other one serves.
 | --- | --- |
 | Late answers, stops after each step, lost disks and voters that were given up, in random orders: voters that begin with different ones have none in common | `FoundingTest` |
 | Two voters wait for the third; a restart goes on; a node with a lost disk gets no voter by itself, and does not vote if a founding is asked for by mistake; two maps, and their correction after a restart | `FoundingIT` |
-| Giving up: from a host that is closed, by several calls at once, a voter that fixed while others do not answer; a restart of the voter right after its founding while the host closes; a full volume and an I/O error during the founding | `FoundingIT` |
+| Giving up: from a host that is closed, by several calls at once, a voter that fixed while others do not answer, a voter that is being opened, an interrupted call; a restart of the voter right after its founding while the host closes; a full volume and an I/O error during the founding | `FoundingIT` |
 | Giving up when the write of the record failed halfway, with damaged files, and stopped after each step | `FoundingTest` |
 | Each byte of the three files flipped, and each file cut or lost | `FoundingTest` |
 | The process dies at ten points of the founding and the first start | `PointFirstStartIT` |
