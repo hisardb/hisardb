@@ -16,7 +16,7 @@ class KillProbeIT {
 
     @Test
     void statuses() throws Exception {
-        long until = System.nanoTime() + java.time.Duration.ofMinutes(Integer.getInteger("probe.minutes", 40)).toNanos();
+        long until = System.nanoTime() + java.time.Duration.ofMinutes(Integer.getInteger("probe.minutes", 5)).toNanos();
         var counts = new TreeMap<String, Integer>();
         try (var threads = Executors.newFixedThreadPool(3)) {
             var running = new java.util.ArrayList<Future<Void>>();

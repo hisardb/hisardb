@@ -127,6 +127,8 @@ jobs:
           uname -srm
           java -version
           sudo -n modprobe dm_flakey
+          printf '#include <unistd.h>\n__attribute__((destructor)) static void slow(void) { usleep(300000); }\n' > /tmp/slowexit.c
+          gcc -shared -fPIC -o /tmp/slowexit.so /tmp/slowexit.c
           sudo -n dmsetup targets
 
       - name: Run the disk fault suites

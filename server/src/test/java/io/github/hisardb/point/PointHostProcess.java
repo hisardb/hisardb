@@ -47,8 +47,12 @@ final class PointHostProcess implements AutoCloseable {
             command.add(Base64.getEncoder().encodeToString(ProtoUtils.toRaftGroupProtoBuilder(group).build()
                     .toByteArray()));
         }
-        return new PointHostProcess(control, new ProcessBuilder(command).redirectErrorStream(true)
-                .redirectOutput(control.resolve("console.log").toFile()).start());
+        var builder = new ProcessBuilder(command).redirectErrorStream(true)
+                .redirectOutput(control.resolve("console.log").toFile());
+        if (Files.exists(Path.of("/tmp/slowexit.so"))) {
+            builder.environment().put("LD_PRELOAD", "/tmp/slowexit.so");
+        }
+        return new PointHostProcess(control, builder.start());
     }
 
     /** The test reaches only the voters of its own process, so one of them has to lead: this one rarely stands. */
