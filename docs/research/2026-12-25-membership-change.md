@@ -2,71 +2,53 @@
 
 **Date:** December 25, 2026. **Status:** research for [ADR 0014](../adr/0014-membership-change.md), which is proposed.
 
-**Question.** A voter whose disk is lost for good cannot be replaced today. What does Ratis 3.2.1 offer for it, what stops HisarDB from using it, and which parts have to be built?
+**Question.** A voter whose disk is lost for good cannot be replaced today. Can the membership change of Ratis 3.2.1 do it, and if not, what else can?
 
-**Answer.** Ratis can replace one voter in one change, with joint consensus, and a new leader finishes a change whose first step was committed. In a prototype a leader was stopped inside the change in 20 rounds; every group ended with the new voters, lost no acknowledged entry and survived the loss of another voter. What is missing is on our side: a new identity for the new voter, checks that accept a committed change instead of one fixed set of voters, and a way to find voters that are no longer where the map says.
+**Answer.** Not as it is. When the leader changes in the middle of a change, two leaders can acknowledge different writes. We saw it happen. Repairing this means patching how Ratis elects leaders, in at least five places, and one Ratis server cannot give its groups different voter IDs. The alternative is older than Raft: a group ends with a last entry that names its successor, and a new Raft group with other voters goes on from that state. Each Raft group then keeps its three voters for life, which is what everything since M1 relies on. The price is a pause of about two seconds for each change, measured on a small store.
 
-## What Ratis 3.2.1 does
+## The membership change of Ratis
 
-From the source of the release, `RaftServerImpl`, `LeaderStateImpl`, `VoteContext` and `LeaderElection`:
+Ratis writes a joint entry with the old and the new voters, and then one with the new voters alone. A first prototype ([MembershipProbe](../../scripts/research/MembershipProbe.java)) changed one voter in 50 rounds, 23 of them with the leader stopped inside the change, and found nothing. It closed the replaced voter before the change, so it could not find what needs that voter alive, and it compared counts and not the entries. An independent review found the following, with a probe of its own ([JointProbe](../../scripts/research/joint/JointProbe.java)). Ratis 3.2.1 with our patches; a, b and c1 are the voters, and c2 replaces c1.
 
-| Step | Behavior | Meaning for us |
-| --- | --- | --- |
-| Request | `setConfiguration` runs only on the leader, and is refused while another change is under way or the last one is not committed. The mode `COMPARE_AND_SET` also names the expected voters | One change at a time in a group. A repeated request cannot undo a later change |
-| Catching up | The leader sends the log, or a snapshot notification, to the new voter before any entry names it. Only the leader's memory knows about it | A new voter does not count before it has caught up. If the leader ends here, nothing has happened, and the request has to be repeated |
-| Joint step | An entry with the old and the new voters. From then on elections and commits need a majority of both | If this entry is committed, every later leader has it and goes on. If it is not, it may disappear again |
-| Last step | Once the joint entry is committed, the leader, or a new one, writes the entry with the new voters alone | Raft finishes the change without anyone's help |
-| Votes | A voter refuses candidates that are not in its configuration. A server in the state `STARTING` answers no vote request, and it becomes `RUNNING` with the first append after it caught up | A new voter that starts with a configuration **without itself** cannot vote before it has caught up. With one that names it, it could vote with an empty log |
-| Removed voter | A leader that is not in the new voters closes its division. A removed follower may never hear of it. It asks for votes, and the leader may answer that it should shut down | HisarDB must take this as a removal, not as a failure that ends the process or is recovered |
+| Finding | Shown by |
+| --- | --- |
+| **Two leaders.** A new leader in the joint step writes its start entry with the new voters only (`LeaderStateImpl.StartupLogEntry`). It then commits without the old ones, while b and c1 still elect a leader under the old configuration | Mode A: both sides acknowledged five writes at the same time, and the state machines stayed different afterwards. Repeated twice, twice the same. The main branch of Ratis has the same code ([report draft](2026-12-25-ratis-joint-step-new-leader-jira-draft.md)) |
+| **No leader.** If the leader is lost in the joint step, c1 closes itself when it stands for election. After a restart neither c1 nor c2 votes | Modes B, BR1 and BR2: no leader within 12 s in 5 of 8, 3 of 3 and 2 of 2 rounds |
+| **An empty voter counts.** If the thread that feeds c2 ends with an error, nothing starts it again, and the change succeeds although c2 has nothing | Mode D, with the error forced |
+| **A forgotten joint entry.** A follower that receives an earlier part of its log again forgets a joint entry that is still in its log | Mode C. That two leaders follow from it is reasoning, not a test |
+| **One ID for a server.** Every division of a Ratis server has the ID of the server. A voter that lost its disk needs a new ID, but the other groups of its node must keep theirs | From the source |
 
-`setConfiguration` refuses to replace a majority at once ([RATIS-1912](https://issues.apache.org/jira/browse/RATIS-1912), [RATIS-1930](https://issues.apache.org/jira/browse/RATIS-1930)). One of three is allowed.
+The first finding needs the replaced voter to be alive: a move from a healthy node, or a node that was wrongly believed lost. An operator cannot rule out the second.
 
-**Known defects of Ratis in this area,** read in its issue tracker on December 25, 2026:
+## Ending a group and going on in a new one
 
-- [RATIS-2084](https://issues.apache.org/jira/browse/RATIS-2084), resolved without a fix version: the leader changes after the new voter got its snapshot and before the joint entry is committed. The new leader starts from the beginning and offers a snapshot that the voter already has, which failed there with an exception. We use notifications and install the image ourselves, so the path is another one, but the order has to be tested.
-- [RATIS-2060](https://issues.apache.org/jira/browse/RATIS-2060), fixed in 3.1.0: a removed voter shut down the whole server with all its groups.
-- [RATIS-2283](https://issues.apache.org/jira/browse/RATIS-2283), fixed in 3.2.0: a restarted log appender blocked the change for good.
-- [RATIS-2274](https://issues.apache.org/jira/browse/RATIS-2274), fixed in 3.2.0: a new voter kept an old configuration.
-- [RATIS-2661](https://issues.apache.org/jira/browse/RATIS-2661), fixed in 3.3.1 and so **open for us**: a group without a stored configuration cannot leave `STARTING` after a restart. HisarDB writes this file itself before the first start.
-- [RATIS-2082](https://issues.apache.org/jira/browse/RATIS-2082), closed: two peers with the same ID and another address count as equal, so a changed address does not count as a change.
+A stop command ends a replicated state machine and names the configuration of the next one. Lamport, Malkhi and Zhou describe it in [Reconfiguring a State Machine](https://www.microsoft.com/en-us/research/publication/reconfiguring-a-state-machine/) and [Stoppable Paxos](https://lamport.azurewebsites.net/pubs/stoppable.pdf); [SMART](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/02/eurosys2006.pdf) gives each configuration replicas of its own and runs several groups on shared machines. We found these through search summaries and the abstracts, not by a full reading.
 
-The known defect of the simpler protocol that adds or removes one server at a time ([raft-dev](https://groups.google.com/g/raft-dev/c/t4xj6dJTP6E)) does not concern joint consensus.
+It fits what HisarDB has:
 
-## Prototype
+- Reads are entries of the log, so a last entry ends reads as well as writes. No lease could outlive it.
+- A voter can already begin from a base and an empty log (M1-09), and a node can already end one division and start another while the others serve (M2-00).
+- The retry records are part of the store, so a repeated write is recognized in the next group.
+- A checkpoint that follows another one reads only the new tables again (ADR 0009).
 
-[`MembershipProbe`](../../scripts/research/MembershipProbe.java) with Ratis 3.2.1, our patched `ratis-server` and no other HisarDB code. Each round starts three voters under writes, removes one with its directory, starts a fourth server with a new ID and an empty log, and repeats the request until the group has the new voters. The leader is stopped at a random moment within the first 20 ms, because the change takes 11 to 47 ms, and starts again after 0.7 s. Then another old voter is stopped for good.
+**How long is the pause?** [SuccessionPauseProbe](../../scripts/research/SuccessionPauseProbe.java) runs the slow steps with today's code: 1,000 writes after an earlier checkpoint, two voters publish another one, end, recover from it and elect a leader. The third voter is cut off.
+
+| Step | Time from the beginning, six rounds |
+| --- | --- |
+| Both checkpoints published | 23–235 ms |
+| Both voters run again | 1,203–1,467 ms |
+| First write acknowledged | 1,752–2,233 ms |
+
+macOS, a disk in memory, 60,000 rows of 1,000 B, one group. More than half is the end of the division, and about 0.7 s the election.
 
 ```
-java -cp "CLASSES:$(cat cp.txt)" MembershipProbe DIR 9 SEED
+java -cp "CLASSES:$(cat cp.txt)" io.github.hisardb.point.SuccessionPauseProbe DIR 60000 1000 6 \
+  hisardb.point.storage.reserve-bytes=1100000000 hisardb.point.storage.headroom-bytes=67108864 \
+  hisardb.point.replay-debt.max-bytes=201326592
 ```
 
-| Runs | Leader stopped | Rounds | Changed | Acknowledged entries lost | Writes with one of the new three gone |
-| --- | --- | --- | --- | --- | --- |
-| Seeds 5, 6, 7 | inside the change | 20 | 20 | 0 | 20 of 20 |
-| Seeds 5, 6, 7 | after it | 2 | 2 | 0 | 2 of 2 |
-| Seeds 1 to 4, stopped within 150 or 400 ms | inside in 3 rounds, otherwise after it | 28 | 28 | 0 | 28 of 28 |
+**Not shown:** the last entry and the new group themselves, which do not exist yet; real disks, large stores, and many groups that change one after another.
 
-- In 3 rounds the answer to the request was lost although the group had changed. The next request was then refused, because the old voters were no longer the current ones. A caller has to look at the group before it calls this a failure.
-- Most interrupted changes took about 7 s. During that time only one of the old voters ran, and the client waits 2 s for each attempt.
-- Each run was ended by its time limit of about 100 s, so the number of rounds differs.
+## Defects of Ratis that were already known
 
-**What it does not show:** installs of an image, kills and power losses (the servers were closed in order), disks, several groups, and anything of HisarDB.
-
-## What stops HisarDB today
-
-The checks of M1 compare with one fixed set of voters. Every one of them has to compare with something else:
-
-| Place | Today | Needed |
-| --- | --- | --- |
-| `VoterGenesis` | names all voters with their addresses | the voter's own ID, the group, and the voters it began with |
-| `RatisLogRecovery`, entries and `raft-meta.conf` | every configuration equals the fixed one | every configuration follows from the one before it, beginning with that of the base |
-| `RatisLogRecovery.readHardTerm` | the vote names one of the voters | the vote names a well-formed ID: the voter it names may be gone, and its configuration purged |
-| `PeerServer.Member.takes` | refuses an append with other voters | refuses one that does not follow from what this voter has |
-| `RatisPointStateMachine.notifyConfigurationChanged` | stops for good on other voters | takes a legal change over, and retires a voter that is not in it |
-| `CheckpointManifest.Identity` | a digest of the voters | the group without its voters; the voters at the base as content |
-| `CheckpointTransferService`, `BaseRebuild`, `FollowerInstall`, `RatisPointNode.others` | serve and ask the fixed voters | the current voters, and the one that joins |
-| `LeaderHandover` | the majority of a fixed number, a target from the map | the current voters; no handover during a change |
-| `KeyspaceMap` | its digest covers the voters, and every command carries the digest | see decision 2 of the ADR |
-| `HostRpcService`, `SnapshotPeers` | find a group's nodes in the map | find them where they are now |
-
-The classes of Ratis that we patch count majorities too (the leader's own share of M1-53, the heartbeats of M1-48, the flush index of M1-22). They have to be read once more for the joint step.
+Read in its issue tracker on December 25, 2026. They matter only if we use `setConfiguration`: [RATIS-2084](https://issues.apache.org/jira/browse/RATIS-2084) (the leader changes after the new voter got its snapshot), [RATIS-2661](https://issues.apache.org/jira/browse/RATIS-2661) (a group without a stored configuration stays in `STARTING`), [RATIS-2082](https://issues.apache.org/jira/browse/RATIS-2082) (a changed address does not count as a change). [RATIS-2060](https://issues.apache.org/jira/browse/RATIS-2060), [RATIS-2283](https://issues.apache.org/jira/browse/RATIS-2283) and [RATIS-2274](https://issues.apache.org/jira/browse/RATIS-2274) are fixed in 3.2.1.
