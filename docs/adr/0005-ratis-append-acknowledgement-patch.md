@@ -210,6 +210,16 @@ The mark is a new file of the voter, `log-mark` in the group's Raft directory. A
 
 Evidence: `RaftLogMarkTest` damages every sector of a real segment and checks each row of the restart rule. `RaftLogSharedSyncTest` holds and fails syncs. `RatisAppendAcknowledgementTest` has the followers. `RaftLogMarkDiskFaultIT` cuts the power during shared syncs and after failed ones, on ext4 and XFS.
 
+### Amendment: the log worker does not close the log on its own thread (M1-54; proposed)
+
+When a leader's log write fails, Ratis closes the log in the callback of the write, which runs on the log worker's thread. Closing needs the log's write lock. An append that waits for room in the full log queue holds this lock, and only the worker makes room, so neither ends. The worker has the same wait when it closes the server after an unexpected exception. No data is at risk: nothing that the failed write covers is acknowledged. In normal operation the fail stop of ADR 0007 ends the process first. While a voter retires it does not, so the retirement runs into its deadline of 30 s, and the process stops with every voter in it.
+
+`SegmentedRaftLog.close()` now hands a call from the worker's thread to a thread of its own, once for each log, and the worker closes the server on a thread of its own. Until that close has the lock, further appends enter the queue and fail there, because the worker fails every task after a failed one. The special case of M1-51 for a close on the worker's thread is no longer needed and is removed.
+
+**Alternatives.** Trying the lock without a wait on the worker's thread: the log would stay open when the lock is taken, which is the case that matters. An append that waits for room without the lock: entries could enter the queue in another order than the cache.
+
+Evidence: two tests of `RaftLogSharedSyncTest`, one with a full queue and a failed sync, one for the server's close; each fails without its part of the change.
+
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).
