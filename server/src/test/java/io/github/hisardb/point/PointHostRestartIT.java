@@ -37,7 +37,7 @@ class PointHostRestartIT {
     Path directory;
 
     /** How an install becomes ambiguous. */
-    enum Ambiguity { UNFINISHED_ADOPTION, ANSWER_NOT_CONSUMED, FAILED_RELOAD }
+    enum Ambiguity { UNFINISHED_ADOPTION, ANSWER_NOT_CONSUMED, FAILED_RELOAD, FENCED_DURING_THE_RELOAD }
 
     @ParameterizedTest
     @EnumSource(Ambiguity.class)
@@ -61,8 +61,8 @@ class PointHostRestartIT {
             cluster.fill(A, 100, 12, 3_500, writtenA);
             cluster.node(leader, A).takeCheckpoint(30).orElseThrow();
             cluster.await(() -> cluster.node(leader, A).logStartIndex() > own + 1, "the leader purges what the voter needs");
-            var ambiguous = ambiguity == Ambiguity.FAILED_RELOAD ? FollowerInstall.Step.RELOADING
-                    : FollowerInstall.Step.PUBLISHED;
+            var ambiguous = ambiguity == Ambiguity.FAILED_RELOAD || ambiguity == Ambiguity.FENCED_DURING_THE_RELOAD
+                    ? FollowerInstall.Step.RELOADING : FollowerInstall.Step.PUBLISHED;
             var division = old.division();
             old.onInstallStep(step -> {
                 if (step == ambiguous && ambiguity == Ambiguity.ANSWER_NOT_CONSUMED) {
@@ -77,6 +77,10 @@ class PointHostRestartIT {
                         }
                     });
                     held.await();
+                } else if (step == ambiguous && ambiguity == Ambiguity.FENCED_DURING_THE_RELOAD) {
+                    // The retirement begins while the reload runs, and has the time to reach the close of Ratis.
+                    old.machine().failStopDivision("test", null);
+                    Thread.sleep(2_000);
                 } else if (step == ambiguous) {
                     // Not an IOException: that would count as an I/O error of the storage and stop the process.
                     throw new IllegalStateException("cut at " + step);
@@ -188,19 +192,30 @@ class PointHostRestartIT {
                     cluster.node(cluster.awaitLeader(A, -1), A).takeCheckpoint(30);
                 }
                 if (round == 9) {
-                    filesBefore = system.getOpenFileDescriptorCount();
+                    filesBefore = system.getOpenFileDescriptorCount() - liveTables();
                     threadsBefore = Thread.getAllStackTraces().size();
                 }
             }
             assertEquals(java.util.List.of(), cluster.processStops);
             cluster.requireAll(A, written);
-            long files = system.getOpenFileDescriptorCount();
+            long files = system.getOpenFileDescriptorCount() - liveTables();
             int threads = Thread.getAllStackTraces().size();
             System.out.println("RESTARTS: files " + filesBefore + " -> " + files + ", threads " + threadsBefore + " -> "
                     + threads);
             // 30 more restarts. One leaked store or log would hold several files each time.
             assertTrue(files < filesBefore + 30, "open files grew from " + filesBefore + " to " + files);
             assertTrue(threads < threadsBefore + 30, "threads grew from " + threadsBefore + " to " + threads);
+        }
+    }
+
+    /**
+     * The RocksDB tables of the stores that run. Compaction decides how many there are, so they say nothing about a
+     * leak. A table that a leaked store holds is deleted with its generation and still counts as an open file.
+     */
+    private long liveTables() throws java.io.IOException {
+        try (var files = java.nio.file.Files.find(directory, 8, (path, attributes) -> path.toString().endsWith(".sst")
+                && path.getParent().getFileName().toString().startsWith("points"))) {
+            return files.count();
         }
     }
 

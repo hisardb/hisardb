@@ -2,7 +2,7 @@
 
 **Question.** A node with many groups and small values fills its heap with the positions of log entries, until long collections cost its leaders their terms. Which bound keeps the heap level, and what does it cost?
 
-**Answer.** Count the entries that a checkpoint could remove, over all voters of the process. Above a limit, ask voters for a checkpoint, only as many as needed, first those that hold many entries for a long time. The proposed limit is 1,000,000 entries. With 12 groups of small values and the final code it kept the live heap at 460 to 530 MB in the median of each phase, where today it reached 1.3 GB and kept growing. The throughput at full speed did not change beyond the noise: 5% higher in the median of this run, 3 to 5% lower in two earlier ones.
+**Answer.** Count the entries that a checkpoint could remove, over all voters of the process. Above a limit, ask voters for a checkpoint, only as many as needed, first those that hold many entries for a long time. The limit is 1,000,000 entries, a starting value that M3-06 looks at again with large stores. With 12 groups of small values and the final code it kept the live heap at 460 to 530 MB in the median of each phase, where today it reached 1.3 GB and kept growing. The throughput at full speed did not change beyond the noise: 5% higher in the median of this run, 3 to 5% lower in two earlier ones.
 
 ## Where the memory goes
 

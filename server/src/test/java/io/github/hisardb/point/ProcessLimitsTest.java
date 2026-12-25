@@ -63,8 +63,9 @@ class ProcessLimitsTest {
 
     /**
      * 48 stores that all write, and are all read after it. Each store may hold twice its share while it flushes, as
-     * RocksDB keeps the memtable that it flushes besides the next one, and the first blocks of the memtables of its
-     * other column families.
+     * RocksDB keeps the memtable that it flushes besides the next one. The memtables of its three other column families
+     * take their memory in blocks of an eighth of the share, one in each, and also have one that is flushed. With the
+     * flushes stopped, a store took no more writes at 7.6 to 8.7 MB, depending on which of them had a block.
      */
     @Test
     void theStoresOf48VotersStayInTheirMemory() throws Exception {
@@ -85,6 +86,7 @@ class ProcessLimitsTest {
             var random = new Random(48);
             byte[] value = new byte[256 << 10];
             long most = 0;
+            long limit = 2 * ProcessLimits.MIN_MEMTABLE_BYTES + 2 * 3 * ProcessLimits.MIN_MEMTABLE_BYTES / 8 + (64 << 10);
             int writes = 48;
             for (int n = 0; n < writes; n++) {
                 for (var store : stores) {
@@ -95,7 +97,7 @@ class ProcessLimitsTest {
                 long sum = 0;
                 for (var store : stores) {
                     long held = store.memtableBytes();
-                    assertTrue(held <= 2 * ProcessLimits.MIN_MEMTABLE_BYTES + (1 << 20), "one store holds " + held);
+                    assertTrue(held <= limit, "one store holds " + held);
                     sum += held;
                 }
                 most = Math.max(most, sum);

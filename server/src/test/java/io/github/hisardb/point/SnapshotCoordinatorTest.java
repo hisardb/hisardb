@@ -410,6 +410,12 @@ class SnapshotCoordinatorTest {
 
     /** A coordinator whose messages only go to {@code sent}. */
     private static SnapshotCoordinator alone(SnapshotSimulation simulation, List<SnapshotRoundRequest> sent) {
+        return alone(simulation, sent, sent, () -> "n0");
+    }
+
+    /** {@code last} gets what goes to the node that pinned a group, whoever leads it now. */
+    private static SnapshotCoordinator alone(SnapshotSimulation simulation, List<SnapshotRoundRequest> sent,
+            List<SnapshotRoundRequest> last, java.util.function.Supplier<String> leader) {
         var ids = new java.util.concurrent.atomic.AtomicInteger();
         return new SnapshotCoordinator("n0", 1, simulation.map, new SnapshotCoordinator.Groups() {
             @Override
@@ -418,8 +424,14 @@ class SnapshotCoordinatorTest {
             }
 
             @Override
+            public void sendLast(java.util.UUID group, String node, List<SnapshotRoundRequest.Builder> messages) {
+                assertEquals("n0", node, "the node that pinned the group");
+                messages.forEach(message -> last.add(message.setGroupId(HostRpcService.bytes(group)).build()));
+            }
+
+            @Override
             public String leader(java.util.UUID group) {
-                return "n0";
+                return leader.get();
             }
 
             @Override
@@ -430,7 +442,8 @@ class SnapshotCoordinatorTest {
     /** ADR 0013 decision 6: the views of a scan that does not get them end at once and not with their lease. */
     @Test
     void theViewsOfAScanThatDoesNotGetThemEnd() {
-        for (var end : List.of("canceled after the result", "no answer to the release", "no token for each view",
+        for (var end : List.of("canceled after the result", "no answer to the release", "the connection is lost",
+                "no token for each view",
                 "not confirmed")) {
             var simulation = new SnapshotSimulation(1, 1, 1);
             var group = simulation.map.getFirst();
@@ -453,16 +466,62 @@ class SnapshotCoordinatorTest {
                     coordinator.cancel(scan);
                 }
                 case "no answer to the release" -> simulation.run(1_000);
+                case "the connection is lost" -> {
+                    coordinator.lost(group, true);
+                    // In this order: views that open after their end would stay.
+                    var steps = sent.stream().map(SnapshotRoundRequest::getStepCase).toList();
+                    int canceled = steps.indexOf(SnapshotRoundRequest.StepCase.CANCEL);
+                    assertTrue(canceled >= 0 && canceled < steps.indexOf(SnapshotRoundRequest.StepCase.END_VIEWS),
+                            steps.toString());
+                    assertEquals(release.getAttempt(), sent.get(canceled).getCancel().getAttempt());
+                }
                 case "not confirmed" -> coordinator.answer(group, "n0", SnapshotRoundAnswer.newBuilder().setEnded(
                         confirmed.setConfirmed(false).addTokens(ByteString.copyFromUtf8("token"))).build());
                 default -> coordinator.answer(group, "n0", SnapshotRoundAnswer.newBuilder().setEnded(confirmed).build());
             }
             assertTrue(end.startsWith("canceled") || answers.stream().noneMatch(SnapshotAcquireAnswer::hasTaken), end);
-            if (end.equals("canceled after the result") || end.equals("no answer to the release")) {
+            if (List.of("canceled after the result", "no answer to the release", "the connection is lost").contains(end)) {
                 assertEquals(List.of(release.getViews(0).getId()), sent.stream()
                         .filter(SnapshotRoundRequest::hasEndViews).flatMap(any -> any.getEndViews().getIdsList().stream())
                         .toList(), end);
             }
+        }
+    }
+
+    /** After a connection broke, this node can believe in another leader, although the views are still at the first. */
+    @Test
+    void viewsEndAtTheNodeThatHasThem() {
+        for (var end : List.of("canceled after the result", "no answer to the release", "another group did not confirm")) {
+            var simulation = new SnapshotSimulation(1, 2, 1);
+            var sent = new ArrayList<SnapshotRoundRequest>();
+            var last = new ArrayList<SnapshotRoundRequest>();
+            var leader = new java.util.concurrent.atomic.AtomicReference<>("n0");
+            var coordinator = alone(simulation, sent, last, leader::get);
+            var scan = coordinator.arrives(simulation.whole(0, 2), 0, "", SnapshotRouter.LONGEST, false, answer -> {});
+            simulation.run(1);
+            for (var pin : List.copyOf(sent)) {
+                coordinator.answer(SnapshotRouter.uuid(pin.getGroupId()), "n0", pinned(pin));
+            }
+            var releases = sent.stream().filter(SnapshotRoundRequest::hasRelease).toList();
+            assertEquals(2, releases.size());
+            int confirmed = end.startsWith("canceled") ? 2 : end.startsWith("another") ? 1 : 0;
+            for (var release : releases.subList(0, confirmed)) {
+                coordinator.answer(SnapshotRouter.uuid(release.getGroupId()), "n0", SnapshotRoundAnswer.newBuilder()
+                        .setEnded(SnapshotRoundAnswer.Ended.newBuilder().setAttempt(release.getRelease().getAttempt())
+                                .setConfirmed(true).addTokens(ByteString.copyFromUtf8("token"))).build());
+            }
+            leader.set("n1");
+            sent.clear();
+            if (confirmed == 2) {
+                coordinator.cancel(scan);
+            } else {
+                simulation.run(1_000);
+            }
+            assertEquals(releases.stream().map(release -> release.getRelease().getViews(0).getId())
+                    .collect(java.util.stream.Collectors.toSet()), last.stream().filter(SnapshotRoundRequest::hasEndViews)
+                    .flatMap(any -> any.getEndViews().getIdsList().stream()).collect(java.util.stream.Collectors.toSet()),
+                    end);
+            assertTrue(sent.stream().noneMatch(SnapshotRoundRequest::hasEndViews), end);
         }
     }
 
@@ -655,8 +714,8 @@ class SnapshotCoordinatorTest {
                         }
                     });
             assertTrue(late.complete >= 0.8, late.toString());
-            // A few stay because the message about them was lost with its stream.
-            assertTrue(late.orphans <= 6 * RUNS, late.toString());
+            // A few stay because the message about them was lost too.
+            assertTrue(late.orphans <= 2 * RUNS, late.toString());
         }
     }
 
@@ -669,6 +728,20 @@ class SnapshotCoordinatorTest {
             }
         });
         assertTrue(moves.complete >= 0.999 && moves.p99 <= 800, moves.toString());
-        assertTrue(moves.orphans <= 5 * RUNS, moves.toString());
+        assertEquals(0, moves.orphans, moves.toString());
+    }
+
+    /** The leader stays and keeps its views, so only the coordinator can end those whose answer was lost. */
+    @Test
+    void aConnectionThatBreaksLeavesHardlyAView() {
+        var broken = load("connections break all the time", 3, 20, 4, simulation -> {
+            for (int cut = 1; cut < 700; cut++) {
+                int group = simulation.random.nextInt(12);
+                simulation.at(20 * cut, () -> simulation.groups[group].breaks());
+            }
+        });
+        assertTrue(broken.complete >= 0.9, broken.toString());
+        // A few stay because the message that ends them was lost too. Without that message it is six times as many.
+        assertTrue(broken.orphans <= 5 * RUNS, broken.toString());
     }
 }

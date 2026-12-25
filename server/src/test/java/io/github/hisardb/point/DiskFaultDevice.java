@@ -111,6 +111,15 @@ final class DiskFaultDevice implements AutoCloseable {
     }
 
     /**
+     * The first half of a power loss for a writer inside this process: the device drops every later write and reports
+     * it as done, so what this process learns from now on means nothing. {@link #cut()} does the rest once the writer
+     * has closed its files.
+     */
+    void dropWrites() throws IOException, InterruptedException {
+        swap(table("1 drop_writes"));
+    }
+
+    /**
      * Makes the device stop answering: every later read and write that reaches it waits, without an error, until
      * {@link #resume()}, as on a volume that hangs (M1-40). A process with a thread in such a wait cannot end before.
      */

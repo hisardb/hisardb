@@ -27,8 +27,8 @@ class PointFirstStartIT {
     /** Each kill follows the creation of one file of the first voter; the test prints what it left. */
     @ParameterizedTest
     @ValueSource(strings = {"voter.lock", "voter-starting", "voter-genesis", "checkpoints", "points", "points/CURRENT",
-            "raft", "raft/GROUP", "raft/GROUP/current/raft-meta.conf", "raft/GROUP/current/raft-meta.tmp",
-            "raft/GROUP/current/raft-meta", "raft/GROUP/in_use.lock", "raft/GROUP/current/log_inprogress_0",
+            "raft", "raft/GROUP", "raft/GROUP/log-mark", "raft/GROUP/current/raft-meta.conf",
+            "raft/GROUP/current/raft-meta.tmp", "raft/GROUP/current/raft-meta", "raft/GROUP/in_use.lock", "raft/GROUP/current/log_inprogress_0",
             "raft/GROUP/current/raft-meta.conf+"})
     @Timeout(180)
     void aProcessKilledDuringItsFirstStartStartsAgain(String file) throws Exception {

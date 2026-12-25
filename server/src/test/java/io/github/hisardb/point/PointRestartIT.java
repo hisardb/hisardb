@@ -34,6 +34,7 @@ import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.server.RaftServerConfigKeys.Log.CorruptionPolicy;
+import org.apache.ratis.server.raftlog.segmented.LogMark;
 import org.apache.ratis.server.raftlog.segmented.LogSegment;
 import org.apache.ratis.server.raftlog.segmented.LogSegmentPath;
 import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLogFormat;
@@ -413,11 +414,20 @@ class PointRestartIT {
         try (var file = FileChannel.open(logFile, StandardOpenOption.WRITE)) {
             file.truncate(length);
         }
+        Path mark = current.resolveSibling(LogMark.FILE_NAME);
+        byte[] marked = Files.readAllBytes(mark);
+        var unreached = assertThrows(IOException.class, () -> RatisPointNode.recover(voter, peer.getId(), group,
+                incarnation));
+        assertTrue(unreached.getMessage().contains("does not hold what was synced"), unreached::toString);
+        assertEquals(length, Files.size(logFile), "The rejected retained log was left untouched");
+        // With a mark that names the shorter log, only what the store applied shows the loss.
+        LogMarks.accept(current.getParent(), -1);
         var fenced = assertThrows(IOException.class, () -> RatisPointNode.recover(voter, peer.getId(), group,
                 incarnation));
         assertTrue(fenced.getMessage().contains("applied"), fenced::toString);
         assertEquals(length, Files.size(logFile), "The rejected retained log was left untouched");
         Files.move(fullLog, logFile, StandardCopyOption.REPLACE_EXISTING);
+        Files.write(mark, marked);
     }
 
     private static PointResult awaitRecoveredRead(RatisPointNode node) throws Exception {

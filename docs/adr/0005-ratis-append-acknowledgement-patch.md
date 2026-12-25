@@ -191,6 +191,57 @@ The bound now belongs to the log. `SegmentedRaftLog.truncateImpl` registers the 
 
 Evidence: `RatisAppendAcknowledgementTest.aNewLeaderDoesNotCountAnEntryBehindAPendingTruncation` runs two real servers and holds a truncation, once with a vote request in between and once with a requested election. Before the change the new leader committed and applied entries 3 to 5, of which it had written none. The released Ratis 3.2.1 jar fails both cases in the same way ([report draft](../research/2026-12-24-ratis-leader-counts-truncated-entries-jira-draft.md)). An independent review found the change correct. Its stress test of the log read a replaced entry as flushed in 88,058 of 14.7 million reads before the change and in none of 8.5 million after it.
 
+### Amendment: shared log syncs and the mark of what was synced (M1-51; approved by the maintainer on December 25, 2026)
+
+The maintainer approved the rule of the mark on December 24, 2026, and chose its form on December 25, 2026, after a [repeated measurement](../research/2026-12-24-torn-log-batch.md#writing-the-mark-past-the-page-cache): the mark is written through the page cache and synced. A direct write waits until it shows a gain on a real disk.
+
+Before this change a voter synced its log after every entry, and a follower wrote the next request only after the sync of the previous one. A group on a slow disk therefore completed almost no write in time. If several entries share a sync, a power loss leaves more entries half written, and a voter with a damaged entry refuses to start. The maintainer's condition: it may start only if it can prove that it never acknowledged the damaged entry.
+
+1. **Mark.** After each sync of the log, and before `flushIndex` moves, the log worker writes the index and term of the last synced entry to a file of its own, twice, and syncs it. A damaged entry behind the mark was never acknowledged: the restart cuts the log there and starts. Everything else refuses, now also a log that ends before the mark, which the check could not see before. The [research note](../research/2026-12-24-torn-log-batch.md) has the order for truncations, installs and starts, the full rule, and what the proof rests on.
+2. **Shared syncs.** Up to 128 entries or 4 MiB share a sync. The patched log worker refuses Ratis's unsafe and asynchronous flushes, and `RatisPointNode` refuses another number.
+3. **Followers share too.** The next request may enter the log queue before the previous one is synced. Its reply still waits for its own sync. At most a quarter of the log queue may wait this way, so that what a new leader still has in the queue and what it then accepts fit in it together.
+4. **Failures.** A failed sync fails every write it covered. No write completes before its sync. A segment closes only when all of it is synced.
+
+**What it rests on.** A disk must keep what it reported as synced, as for Raft's term and vote. If one ignores flushes, a power loss can drop an acknowledged entry together with both copies of its mark, and no record on the same disk can show it.
+
+**Cost.** One more sync for each group of entries: 2 to 4 ms for each Put at a light load on the Linux runner. At full load the shared syncs carry [about a quarter more Puts](../research/2026-12-24-torn-log-batch.md#the-final-code-in-the-cluster). A Put on a disk with 65 ms more per sync takes about 0.3 s, where without shared syncs almost none completes within 1 s.
+
+The mark is a new file of the voter, `log-mark` in the group's Raft directory. A voter without it refuses to start. No version of HisarDB has been released, so there is no migration.
+
+Evidence: `RaftLogMarkTest` damages every sector of a real segment and checks each row of the restart rule. `RaftLogSharedSyncTest` holds and fails syncs. `RatisAppendAcknowledgementTest` has the followers. `RaftLogMarkDiskFaultIT` cuts the power during shared syncs and after failed ones, on ext4 and XFS.
+
+### Amendment: the log closes while its cache eviction waits for the lock (M1-57; approved by the maintainer on December 25, 2026)
+
+`SegmentedRaftLog.close()` holds the log's write lock, interrupts the thread that evicts the log's cache and waits for its end without a time limit. If that thread was waiting for the same lock, it did not heed the interrupt, and neither ended. This needs a log that closes right after a segment was rolled, with more segments in the cache than its limit. No data is at risk. A voter that retires then runs into its deadline of 30 s, and the process stops with every voter in it.
+
+`checkAndEvictCache` now takes the lock with a timed wait that heeds the interrupt, and ends when it is interrupted. While the log is open nothing changes: a wait that runs out after a minute starts again.
+
+**Alternative.** Ending the eviction before `close()` takes the lock: not enough, because `close()` may be called by a thread that already holds the lock.
+
+Evidence: `RaftLogCloseTest` hangs without the change. An independent review found no fault in it. Released Ratis 3.2.1 has the same code ([report draft](../research/2026-12-25-ratis-log-close-waits-for-eviction-jira-draft.md)).
+
+### Amendment: the log worker does not close the log on its own thread (M1-54; approved by the maintainer on December 25, 2026)
+
+When a leader's log write fails, Ratis closes the log in the callback of the write, which runs on the log worker's thread. Closing needs the log's write lock. An append that waits for room in the full log queue holds this lock, and only the worker makes room, so neither ends. The worker has the same wait when it closes the server after an unexpected exception. No data is at risk: nothing that the failed write covers is acknowledged. In normal operation the fail stop of ADR 0007 ends the process first. It does not during an orderly close, nor while a voter retires if the cause is not classed as an I/O error, such as a closed channel or a full disk. The retirement then runs into its deadline of 30 s, and the process stops with every voter in it.
+
+`SegmentedRaftLog.close()` now hands a call from the worker's thread to a thread of its own, once for each log, and the worker closes the server on a thread of its own. Until that close has the lock, further appends enter the queue and fail there, because the worker fails every task after a failed one. The special cases of M1-51, for a close on the worker's thread and for a worker that has ended, are no longer needed and are removed. A retirement can still run into its deadline after a failed write, if the updater then reads the closed log below the index where it has to stop (M1-56).
+
+**Alternatives.** Trying the lock without a wait on the worker's thread: the log would stay open when the lock is taken, which is the case that matters. An append that waits for room without the lock: entries could enter the queue in another order than the cache.
+
+Evidence: two tests of `RaftLogSharedSyncTest`, one with a full queue and a failed sync, one for the server's close; each fails without its part of the change. An independent review found no fault in it. In its probe, a second thread closed the log while syncs failed at random: without the change this hung in round 22 of 30, with it in none of 150.
+
+### Amendment: a log task that cannot be queued ends the log (M1-58; approved by the maintainer on December 25, 2026)
+
+If the thread of an append is interrupted while it waits for room in the full log queue, the task is not queued. Ratis then closes the server on that thread, which holds the log's write lock and maybe the server's monitor. The close waits for the log appenders and the updater, and one of them may wait for that lock.
+
+The server now closes on a thread of its own. Another append can therefore come before the close. Its entries could follow a missing step: after a roll that was not queued, the next entries still fit the last written one, and would be acknowledged in a segment layout that a restart may refuse. A lost write followed by a roll can leave a gap between two segments. So the worker fails every task that it takes after a task was lost, as it does after a failed write. The future of the lost task fails after the call that closes the server; Ratis leaves it open for good. The marker of an install is the exception: its future fails at once, because the install waits for it with the server's monitor.
+
+**Consequence.** On a leader the first queued write that fails closes the log while the server's close may still wait for the updater. If the updater then has committed entries to read, it fails and the close waits for good (M1-56). In normal operation the fail stop ends the process first. A retirement runs into its deadline, and an orderly close of a voter without a host has no limit. No HisarDB or Ratis code is known to interrupt such an append.
+
+**Alternative.** Only moving the close to another thread: a test then has an entry flushed after a lost roll.
+
+Evidence: three tests of `RaftLogSharedSyncTest`, for a lost write, a lost roll and a lost marker. Each part of the change, taken out, makes at least one of them fail. An independent review found no entry that counts after a lost task. Its probe ran 80 rounds with random rolls, truncations and interrupts: none left a damaged log, against 7 when the worker did not refuse the later tasks.
+
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).

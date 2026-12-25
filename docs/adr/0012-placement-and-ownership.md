@@ -51,9 +51,9 @@ Measured on Linux with a modeled disk for each of three nodes, because the runne
 
 Not measured: real separate disks, and 48 voters with full stores. The shared limits of decision 4 have to hold the memory of the latter.
 
-## Proposed amendment: a limit for the log entries of a process (M1-52)
+## Amendment: a limit for the log entries of a process (M1-52; approved by the maintainer on December 25, 2026)
 
-**Status:** proposed on December 25, 2026. It needs the maintainer's approval.
+**1,000,000 is a starting value** (maintainer, December 25, 2026). It was measured with small stores only, and M3-06 looks at it again with large ones.
 
 Ratis keeps about 160 bytes for every entry of a log, also for one whose content is not in memory. A log is cut only after a checkpoint, and the trigger of 400,000 entries counts one group. A node with 12 groups of small values therefore passed 1 GB of live heap within 20 minutes, with pauses of several seconds.
 

@@ -12,6 +12,8 @@ option java_package = "io.github.hisardb.v1";
 // hisardb.v1.SnapshotRounds/Rounds: a stream between a coordinator and the leader of one group. Its messages stay in
 // order. When it ends, the leader cancels what the coordinator began and did not finish.
 // hisardb.v1.SnapshotRounds/Acquire: a node hands a scan to the coordinator, which answers until the scan is over.
+// The node closes its half of the call when it has the snapshot. If the call ends before that, the coordinator ends the
+// views of the snapshot, because it may not have arrived.
 
 // The place of a round in the one order of all rounds.
 message SnapshotRoundOrder {

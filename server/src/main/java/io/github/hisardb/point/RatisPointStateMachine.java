@@ -108,6 +108,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private volatile boolean reloadDue;
     /** {@link #reinitialize} has not returned yet. */
     private boolean reloadRuns;
+    /** The last {@link #reinitialize} threw. Ratis's updater then stops applying and closes the division. */
+    private boolean reloadRefused;
     private volatile boolean stopped;
     private volatile ScanRegistry scans;
 
@@ -2026,6 +2028,35 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
+     * Waits until Ratis has dealt with a reload that fails because this voter is fenced. The retirement calls it before
+     * it removes the division. Ratis 3.2.1 moves the commit index to the installed base when the reload begins. A close
+     * that starts before the reload has failed waits until the updater has applied up to there, which an updater whose
+     * reload failed never does. A failed reload makes the updater close the division itself, and only after it has
+     * noted the failure: from then on a close ends. No reload can begin meanwhile, because a fenced voter refuses the
+     * pause before it.
+     *
+     * @param divisionCloses whether Ratis has started to close the division
+     */
+    void awaitRefusedReload(java.util.function.BooleanSupplier divisionCloses, long until)
+            throws InterruptedException, java.util.concurrent.TimeoutException {
+        while (true) {
+            synchronized (this) {
+                if (!reloadDue && !reloadRuns && !reloadRefused) {
+                    return;
+                }
+            }
+            // Asks Ratis, so without this monitor.
+            if (divisionCloses.getAsBoolean()) {
+                return;
+            }
+            if (System.nanoTime() - until >= 0) {
+                throw new java.util.concurrent.TimeoutException("The reload of an installed base still runs");
+            }
+            java.util.concurrent.TimeUnit.MILLISECONDS.sleep(5);
+        }
+    }
+
+    /**
      * Gives this voter's own Ratis division the install notification for {@code first} again, in the name of the leader
      * the division follows now (M1-32). To Ratis it is a repeated message of that leader, which Raft allows at any time:
      * it is refused if the term has moved on, consumes a waiting answer, and otherwise changes nothing. The caller must
@@ -2097,6 +2128,12 @@ final class RatisPointStateMachine extends BaseStateMachine {
             observer.paused();
         }
         if (pendingInstall != null && observer == null) {
+            if (failure != null) {
+                // The answer came too late: the voter is fenced and may be retiring. Throwing leaves Ratis's log and its
+                // updater as they are. A reload would fail, and if it fails while Ratis closes the division, that close
+                // never ends (awaitRefusedReload).
+                throw new IllegalStateException("A fenced voter does not reload an installed base", failure);
+            }
             reloadDue = true;
             // Ratis may call this again for the same answer. Pausing is idempotent.
             if (getLifeCycleState() == org.apache.ratis.util.LifeCycle.State.RUNNING) {
@@ -2115,10 +2152,13 @@ final class RatisPointStateMachine extends BaseStateMachine {
      */
     @Override
     public void reinitialize() throws IOException {
+        boolean reloaded = false;
         try {
             reload();
+            reloaded = true;
         } finally {
             synchronized (this) {
+                reloadRefused = !reloaded;
                 reloadRuns = false;
                 notifyAll();
             }

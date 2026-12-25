@@ -5,8 +5,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.stream.IntStream;
 
 /**
  * Keeps back the answers of one group while a round takes a snapshot of several groups (ADR 0013 decisions 2, 4, 5).
@@ -35,6 +37,8 @@ final class AnswerHold {
      * outlasts its limit does so because the whole process stood still, so the pause grows no further then.
      */
     static final int PAUSE = 3;
+    /** {@link #waits()} counts in steps of 10 ms. The last step has everything from 400 ms. */
+    static final int WAIT_STEPS = 41;
     /** What a held answer uses besides its value, about. */
     static final long ANSWER_BYTES = 512;
 
@@ -48,13 +52,15 @@ final class AnswerHold {
     /** What happened so far. The nanoseconds count ended holds only. */
     record Counters(long holds, long ranOut, long answers, long heldNanos) {}
 
+    private record Held(Runnable leave, long since) {}
+
     /** One hold, with the answers that wait for its end. */
     final class Hold {
         private final ByteString attempt;
         private final long index;
         private final long began;
         private final RoundOrder order;
-        private final List<Runnable> answers = new ArrayList<>();
+        private final List<Held> answers = new ArrayList<>();
         private long bytes;
         private boolean ended;
 
@@ -98,7 +104,11 @@ final class AnswerHold {
                 }
             }
             try {
-                answers.forEach(Runnable::run);
+                for (var answer : answers) {
+                    long waited = nanos.getAsLong() - answer.since();
+                    waits.incrementAndGet((int) Math.clamp(waited / 10_000_000, 0, WAIT_STEPS - 1));
+                    answer.leave().run();
+                }
             } finally {
                 held.giveBack(bytes);
             }
@@ -134,6 +144,7 @@ final class AnswerHold {
     private long holdsRanOut;
     private long heldAnswers;
     private long heldNanos;
+    private final AtomicLongArray waits = new AtomicLongArray(WAIT_STEPS);
 
     AnswerHold(HeldBytes held) {
         this(System::nanoTime, held, null);
@@ -233,7 +244,7 @@ final class AnswerHold {
             // After the limit the round can no longer succeed, whether or not its thread has noticed.
             waits = hold != null && index > hold.index && !hold.expire();
             if (waits) {
-                hold.answers.add(leave);
+                hold.answers.add(new Held(leave, nanos.getAsLong()));
                 heldAnswers++;
                 if (held.tryTake(bytes)) {
                     hold.bytes += bytes;
@@ -260,6 +271,11 @@ final class AnswerHold {
 
     synchronized Counters counters() {
         return new Counters(holds, holdsRanOut, heldAnswers, heldNanos);
+    }
+
+    /** How many answers a hold has kept back for how long, in steps of 10 ms. */
+    long[] waits() {
+        return IntStream.range(0, WAIT_STEPS).mapToLong(waits::get).toArray();
     }
 
     private long pauseLeft() {
