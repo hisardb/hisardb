@@ -6,13 +6,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.google.protobuf.ByteString;
 import io.github.hisardb.placement.KeyspaceMap;
 import io.github.hisardb.v1.SnapshotRoundAnswer;
+import io.github.hisardb.v1.SnapshotRoundRequest;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -76,7 +79,12 @@ class SnapshotPeersTest {
             }
             assertEquals("leader opens", step);
             assertEquals("leader cancels", steps.poll(20, TimeUnit.SECONDS));
-            assertTrue(String.valueOf(steps.poll(20, TimeUnit.SECONDS)).startsWith("leader ends "));
+            // What the broken connection may have lost is said again.
+            String next = steps.poll(20, TimeUnit.SECONDS);
+            while ("leader cancels".equals(next)) {
+                next = steps.poll(20, TimeUnit.SECONDS);
+            }
+            assertTrue(String.valueOf(next).startsWith("leader ends "), next);
         } finally {
             for (var each : java.util.Arrays.asList(coordinating.get(), peers.get(), others.get())) {
                 if (each != null) {
@@ -137,6 +145,139 @@ class SnapshotPeersTest {
             }
             leader.shutdownNow();
             own.shutdownNow();
+        }
+    }
+
+    /**
+     * When a node counts as silent, its connection is given up, and gRPC cancels the calls of the other groups with it.
+     * A round that is about to send over one of them must still let its other groups go: otherwise they would take part
+     * in no snapshot of this node any more.
+     */
+    @Test
+    @Timeout(60)
+    void aRoundEndsAlthoughAConnectionWasGivenUp() throws Exception {
+        var near = UUID.randomUUID();
+        var far = UUID.randomUUID();
+        var voters = List.of("leader", "follower", "other");
+        var one = ByteString.copyFromUtf8("g");
+        var two = ByteString.copyFromUtf8("p");
+        var map = new KeyspaceMap(PointFaultCluster.newIncarnation(), 1, List.of(
+                new KeyspaceMap.Range(ByteString.EMPTY, one, GROUP, voters, "leader"),
+                new KeyspaceMap.Range(one, two, near, voters, "leader"),
+                new KeyspaceMap.Range(two, null, far, voters, "follower")));
+        var addresses = new java.util.HashMap<String, String>();
+        List.of("leader", "follower", "other", "outside").forEach(name -> addresses.put(name, name));
+        var sent = new ConcurrentLinkedQueue<SnapshotRoundRequest>();
+        var peers = new SnapshotPeers(map, "outside", any -> Optional.empty(), addresses, address -> new Silent(sent));
+        try {
+            var wait = Duration.ofSeconds(30);
+            // The group does not pin, so it is probed.
+            var first = peers.ask(coordinator -> coordinator.arrives(Map.of(GROUP, new ScanQuery(null, one, 1)), 0, "",
+                    wait, false, any -> {}));
+            Thread.sleep(SnapshotCoordinator.WAIT.toMillis() + 30);
+            var second = peers.ask(coordinator -> coordinator.arrives(Map.of(near, new ScanQuery(one, two, 1), far,
+                    new ScanQuery(two, null, 1)), 0, "", wait, false, any -> {}));
+            Thread.sleep(30);
+            var id = HostRpcService.bytes(far);
+            var pin = sent.stream().filter(message -> message.hasPin() && message.getGroupId().equals(id)).findFirst()
+                    .orElseThrow().getPin().getAttempt();
+            peers.ask(coordinator -> {
+                coordinator.answer(far, "follower", SnapshotRoundAnswer.newBuilder().setPinned(
+                        SnapshotRoundAnswer.Pinned.newBuilder().setAttempt(pin)).build());
+                coordinator.lost(GROUP, false);
+                try {
+                    coordinator.cancel(second);
+                } catch (IllegalStateException stopped) {
+                    // The coordinator goes on with its next step.
+                }
+                coordinator.cancel(first);
+                return null;
+            });
+            long until = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+            while (!peers.ask(SnapshotCoordinator::idle) && System.nanoTime() < until) {
+                Thread.sleep(20);
+            }
+            assertTrue(peers.ask(SnapshotCoordinator::idle), "the round has no end");
+        } finally {
+            peers.close();
+        }
+    }
+
+    /**
+     * Never connects. After {@link #shutdownNow} its calls behave like calls of gRPC that had just got their address:
+     * they throw, and their listener hears of the end a moment later.
+     */
+    private static final class Silent extends io.grpc.ManagedChannel {
+        private final Queue<Runnable> ends = new ConcurrentLinkedQueue<>();
+        private final Queue<SnapshotRoundRequest> sent;
+        private volatile boolean down;
+
+        Silent(Queue<SnapshotRoundRequest> sent) {
+            this.sent = sent;
+        }
+
+        @Override
+        public <Q, A> io.grpc.ClientCall<Q, A> newCall(io.grpc.MethodDescriptor<Q, A> method, io.grpc.CallOptions options) {
+            return new io.grpc.ClientCall<>() {
+                @Override
+                public void start(Listener<A> listener, io.grpc.Metadata headers) {
+                    ends.add(() -> listener.onClose(io.grpc.Status.UNAVAILABLE, new io.grpc.Metadata()));
+                }
+
+                @Override
+                public void request(int messages) {}
+
+                @Override
+                public void cancel(String message, Throwable cause) {}
+
+                @Override
+                public void halfClose() {}
+
+                @Override
+                public void sendMessage(Q message) {
+                    if (down) {
+                        throw new IllegalStateException("call was cancelled");
+                    }
+                    try {
+                        sent.add(SnapshotRoundRequest.parseFrom((byte[]) message));
+                    } catch (com.google.protobuf.InvalidProtocolBufferException impossible) {
+                        throw new AssertionError(impossible);
+                    }
+                }
+            };
+        }
+
+        @Override
+        public io.grpc.ManagedChannel shutdownNow() {
+            down = true;
+            java.util.concurrent.CompletableFuture.delayedExecutor(50, TimeUnit.MILLISECONDS)
+                    .execute(() -> ends.forEach(Runnable::run));
+            return this;
+        }
+
+        @Override
+        public io.grpc.ManagedChannel shutdown() {
+            return shutdownNow();
+        }
+
+        @Override
+        public boolean isShutdown() {
+            return down;
+        }
+
+        @Override
+        public boolean isTerminated() {
+            return down;
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) {
+            return down;
+        }
+
+        @Override
+        public String authority() {
+            return "silent";
         }
     }
 

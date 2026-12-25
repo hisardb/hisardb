@@ -19,6 +19,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -67,6 +68,7 @@ final class SnapshotPeers implements AutoCloseable {
     private final String node;
     private final Function<UUID, Optional<? extends RoundGroup>> voters;
     private final Map<String, String> addresses;
+    private final Function<String, ManagedChannel> connect;
     private final ScheduledThreadPoolExecutor thread;
     /** Goes on with the answers of the groups, which can arrive inside a lock of Ratis. */
     private final ExecutorService answers = Executors.newVirtualThreadPerTaskExecutor();
@@ -83,6 +85,13 @@ final class SnapshotPeers implements AutoCloseable {
      */
     SnapshotPeers(KeyspaceMap map, String node, Function<UUID, Optional<? extends RoundGroup>> voters,
             Map<String, String> addresses) {
+        this(map, node, voters, addresses, address -> ManagedChannelBuilder.forTarget(address).usePlaintext().build());
+    }
+
+    /** For tests: {@code connect} makes the connection to an address. */
+    SnapshotPeers(KeyspaceMap map, String node, Function<UUID, Optional<? extends RoundGroup>> voters,
+            Map<String, String> addresses, Function<String, ManagedChannel> connect) {
+        this.connect = Objects.requireNonNull(connect, "connect");
         this.map = Objects.requireNonNull(map, "map");
         this.node = Objects.requireNonNull(node, "node");
         this.voters = Objects.requireNonNull(voters, "voters");
@@ -251,6 +260,8 @@ final class SnapshotPeers implements AutoCloseable {
             final UUID group;
             final String target;
             final ClientCall<byte[], byte[]> call;
+            /** What ended attempts and views here lately. It has no answer, so it may not have arrived. */
+            private final ArrayDeque<Ending> endings = new ArrayDeque<>();
 
             Stream(UUID group, String target) {
                 this.group = group;
@@ -280,7 +291,7 @@ final class SnapshotPeers implements AutoCloseable {
             @Override
             public void onClose(Status status, Metadata trailers) {
                 run(() -> {
-                    if (streams.remove(group, this)) {
+                    if (removed(this)) {
                         boolean reached = answered(group, target, trailers);
                         if (!reached) {
                             leaders.wrong(group, target);
@@ -289,6 +300,47 @@ final class SnapshotPeers implements AutoCloseable {
                     }
                 });
             }
+
+            void send(SnapshotRoundRequest.Builder message) {
+                if (message.hasCancel() || message.hasEndViews()) {
+                    long now = System.nanoTime();
+                    while (!endings.isEmpty() && now - endings.getFirst().at() > LAST.toNanos()) {
+                        endings.removeFirst();
+                    }
+                    endings.add(new Ending(now, message));
+                }
+                try {
+                    call.sendMessage(message.setGroupId(HostRpcService.bytes(group)).setMapDigest(map.digest())
+                            .setRequesterId(node).build().toByteArray());
+                } catch (IllegalStateException canceled) {
+                    // With the connection of a silent node gRPC cancels the calls that it carries, and those throw. The
+                    // coordinator must not stop in the middle of a step for it. It hears of this end as of any other.
+                    if (removed(this)) {
+                        leaders.wrong(group, target);
+                        run(() -> coordinator.lost(group, false));
+                    }
+                }
+            }
+        }
+
+        private record Ending(long at, SnapshotRoundRequest.Builder message) {}
+
+        /**
+         * Takes a stream that has ended, or ends now, out of use. What it said last about the end of attempts and views
+         * is said again over another connection: otherwise a view that nobody knows could stay until its lease ends.
+         */
+        private boolean removed(Stream stream) {
+            if (!streams.remove(stream.group, stream)) {
+                return false;
+            }
+            long now = System.nanoTime();
+            var again = stream.endings.stream().filter(ending -> now - ending.at() <= LAST.toNanos())
+                    .map(Ending::message).toList();
+            if (!again.isEmpty()) {
+                // After this step, which can take the connection itself out of use.
+                run(() -> sendLast(stream.group, stream.target, again));
+            }
+            return true;
         }
 
         @Override
@@ -302,10 +354,14 @@ final class SnapshotPeers implements AutoCloseable {
             var stream = streams.get(group);
             if (stream != null && !stream.target.equals(target)) {
                 // Another node leads now, so what was begun at the old one has failed. The coordinator hears that first.
-                streams.remove(group);
+                removed(stream);
                 stream.call.cancel("Another node leads the group", null);
                 run(() -> coordinator.lost(group, true));
-                return;
+                if (!message.hasEndViews()) {
+                    return;
+                }
+                // Views belong to no attempt of this coordinator. Another one can have taken them at the new leader.
+                stream = null;
             }
             if (target == null) {
                 run(() -> coordinator.lost(group, false));
@@ -317,8 +373,7 @@ final class SnapshotPeers implements AutoCloseable {
                 stream.call.start(stream, new Metadata());
                 stream.call.request(1);
             }
-            stream.call.sendMessage(message.setGroupId(HostRpcService.bytes(group)).setMapDigest(map.digest())
-                    .setRequesterId(node).build().toByteArray());
+            stream.send(message);
         }
 
         @Override
@@ -337,8 +392,9 @@ final class SnapshotPeers implements AutoCloseable {
         @Override
         public void unreachable(UUID group) {
             // Without a stream the connection has ended by itself, or no leader is known.
-            var stream = streams.remove(group);
+            var stream = streams.get(group);
             if (stream != null) {
+                removed(stream);
                 stream.call.cancel("The group did not answer", null);
                 leaders.wrong(group, stream.target);
                 silent(stream.target);
@@ -391,14 +447,24 @@ final class SnapshotPeers implements AutoCloseable {
                     }
                     call.request(1);
                     run(() -> {
-                        if (!deaf.contains(target)) {
-                            heard.put(target, System.nanoTime());
-                            result.accept(answer);
-                            if (answer.hasTaken() && !left[0]) {
+                        if (deaf.contains(target)) {
+                            return;
+                        }
+                        heard.put(target, System.nanoTime());
+                        if (answer.hasTaken()) {
+                            if (left[0]) {
+                                // The coordinator ends the views.
+                                return;
+                            }
+                            try {
                                 // The receipt: from now on this node ends the views.
                                 call.halfClose();
+                            } catch (IllegalStateException canceled) {
+                                // By gRPC, with its connection. The coordinator gets no receipt, and the end follows.
+                                return;
                             }
                         }
+                        result.accept(answer);
                     });
                 }
 
@@ -430,8 +496,7 @@ final class SnapshotPeers implements AutoCloseable {
         }
 
         private ManagedChannel channel(String target) {
-            var channel = channels.computeIfAbsent(target, name -> ManagedChannelBuilder.forTarget(addresses.get(name))
-                    .usePlaintext().build());
+            var channel = channels.computeIfAbsent(target, name -> connect.apply(addresses.get(name)));
             // Without this a node that comes back is not tried again for a growing time.
             channel.resetConnectBackoff();
             return channel;
