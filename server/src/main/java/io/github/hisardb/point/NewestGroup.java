@@ -48,7 +48,20 @@ final class NewestGroup implements AutoCloseable {
     }
 
     /** The question about one range, sent to several nodes. */
-    record Asked(RangeDirectory range, List<Future<byte[]>> answers) {}
+    record Asked(RangeDirectory range, List<Future<byte[]>> answers) {
+        /** Whether one of the nodes gave an answer. Waits as {@link #newest} does. */
+        boolean answered() throws InterruptedException {
+            for (var answer : answers) {
+                try {
+                    answer.get();
+                    return true;
+                } catch (ExecutionException silent) {
+                    // The next one.
+                }
+            }
+            return false;
+        }
+    }
 
     /** Sends the question to the nodes at {@code addresses} and does not wait. */
     synchronized Asked ask(RangeDirectory range, Collection<String> addresses) {

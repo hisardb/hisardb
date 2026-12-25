@@ -272,7 +272,11 @@ class NewVoterIT {
             cluster.hosts[away] = null;
             var step = cluster.replacing(membership(cluster, leader), gone, SPARE, id);
             submit(cluster, step);
+            long ended = System.nanoTime();
             awaitServing(cluster, leader, step);
+            long took = (System.nanoTime() - ended) / 1_000_000;
+            System.out.println("M2B-03d the leader went on without a dead voter after " + took + " ms");
+            assertTrue(took < 20_000, "nobody waits 30 s for a voter that does not answer: " + took + " ms");
             awaitServing(cluster, SPARE, step);
             cluster.fill(A, 100, 20, 500, written);
             cluster.hosts[gone].close();

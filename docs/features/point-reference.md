@@ -819,8 +819,8 @@ A step that this group cannot take, that does not name this voter, or that is no
 The host moves each voter by itself ([ADR 0014](../adr/0014-membership-change.md) decisions 5 and 8, M2B-03c). The range has the same slot, the same place among the limits of the process and the same ID for clients before and after.
 
 1. **`MOVING`.** The voter has applied the end, or an install brought it. If the step names it, the host publishes an image at S and fills the [directory of the next group](#the-directory-of-the-next-group). The old instance still runs, so that it can give the others what they need.
-2. **It waits until the voters that go on know the end too**, at most 2 s. A follower hears only from a later message that an entry is committed. If the third voter is dead and the leader left at once, the follower could never learn it from the old group.
-3. **It leaves the old group.** The instance ends as one that failed stop does: only after nothing of it can write any more.
+2. **It waits until the voters that go on know the end too**, at most 30 s. A follower hears only from a later message that an entry is committed. If the third voter is dead and the leader left at once, the follower could never learn it from the old group. The wait is that long because a follower that was cut off for a moment heard of the end only 10 s after the path was back. If the wait ends without an answer, the host logs who may not know the end. Knowing is not durable: a follower that stops before it has an image at S, or that never answers, is left behind and counts as a voter that missed the end (M2B-03d).
+3. **It leaves the old group.** The instance ends as one that failed stop does: only after nothing of it can write any more. If it fails before that, it leaves at once, and a fresh one starts from what is durable.
 4. **It serves in the next group** (`SERVING`). Two voters are enough.
 5. **The directories of older groups go** once the voter has applied an entry of the new group. Until then a voter may hold the only copy of the state at S.
 

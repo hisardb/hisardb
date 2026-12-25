@@ -2012,7 +2012,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      * instance goes on meanwhile. It waits for the image until {@code deadline} or until {@code givenUp}.
      */
     void succeed(RangeDirectory range, Succession step, StoreMemory memory, long deadline,
-            java.util.function.BooleanSupplier givenUp) throws IOException, InterruptedException {
+            java.util.function.BooleanSupplier closing) throws IOException, InterruptedException {
+        // An instance that has failed gets no image any more. A fresh one starts from what is durable.
+        java.util.function.BooleanSupplier givenUp = () -> closing.getAsBoolean() || isFenced();
         while (true) {
             try {
                 stateMachine.withImageAtTheEnd(deadline, givenUp,
@@ -2031,16 +2033,18 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      * Waits, before this voter leaves a group that has ended, until all the voters that go on know the end. A follower
      * learns only from a later message that an entry is committed, and a voter that is left alone could never learn it
      * from the old group if the one that does not go on is dead. Also a voter that does not lead waits: a new leader
-     * needs its answer.
+     * needs its answer. Returns those of {@code nodes} that may not know it when the wait is over. What a voter knows is not
+     * durable there yet.
      */
-    void awaitEndKnownTo(java.util.Set<String> nodes, long deadline, java.util.function.BooleanSupplier givenUp)
-            throws IOException, InterruptedException {
+    java.util.Set<String> awaitEndKnownTo(java.util.Set<String> nodes, long deadline,
+            java.util.function.BooleanSupplier givenUp) throws IOException, InterruptedException {
         long end = stateMachine.storedIndex();
-        while (!givenUp.getAsBoolean() && System.nanoTime() - deadline < 0) {
-            long known = division().getCommitInfos().stream().filter(info -> info.getCommitIndex() >= end)
-                    .map(info -> info.getServer().getId().toStringUtf8()).filter(nodes::contains).distinct().count();
-            if (known == nodes.size()) {
-                return;
+        while (true) {
+            var unaware = new java.util.TreeSet<>(nodes);
+            division().getCommitInfos().stream().filter(info -> info.getCommitIndex() >= end)
+                    .forEach(info -> unaware.remove(info.getServer().getId().toStringUtf8()));
+            if (unaware.isEmpty() || givenUp.getAsBoolean() || isFenced() || System.nanoTime() - deadline >= 0) {
+                return unaware;
             }
             TimeUnit.MILLISECONDS.sleep(5);
         }

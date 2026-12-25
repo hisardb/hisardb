@@ -166,6 +166,41 @@ class NextGroupIT {
         }
     }
 
+    /** An instance that fails on its way out is replaced at once, and what it still asks for later concerns nobody. */
+    @Test
+    void anInstanceThatFailsOnItsWayOutHoldsNothingUp() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            var ended = new java.util.concurrent.ConcurrentHashMap<Integer, Long>();
+            var old = new java.util.concurrent.ConcurrentHashMap<Integer, RatisPointNode>();
+            cluster.steps = (host, step) -> {
+                if (step == RatisPointHost.Step.ENDED && ended.putIfAbsent(host, System.nanoTime()) == null) {
+                    old.put(host, cluster.node(host, A));
+                    cluster.node(host, A).machine().failStopDivision("test", new IllegalStateException("on its way out"));
+                }
+            };
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 20, 100, written);
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            var step = cluster.replacing(cluster.node(leader, A).machine().membership(), cluster.id(gone).toString());
+            submit(cluster, step);
+            for (int host : List.of(leader, (leader + 2) % 3)) {
+                cluster.await(() -> serves(cluster, host, step), "host " + host + " serves in the next group");
+                long took = (System.nanoTime() - ended.get(host)) / 1_000_000;
+                System.out.println("M2B-03c a failed instance was replaced after " + took + " ms");
+                assertTrue(took < 30_000, "it took " + took + " ms");
+                var now = cluster.node(host, A);
+                old.get(host).machine().failStopDivision("test", null);
+                Thread.sleep(500);
+                assertTrue(now == cluster.node(host, A), "the new instance stays");
+            }
+            cluster.fill(A, 100, 5, 100, written);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
     /** A second step follows the first one, and only the directory of the newest group stays. */
     @Test
     void oneStepFollowsAnother() throws Exception {
