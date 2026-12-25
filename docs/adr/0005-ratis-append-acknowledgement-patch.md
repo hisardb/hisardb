@@ -210,6 +210,16 @@ The mark is a new file of the voter, `log-mark` in the group's Raft directory. A
 
 Evidence: `RaftLogMarkTest` damages every sector of a real segment and checks each row of the restart rule. `RaftLogSharedSyncTest` holds and fails syncs. `RatisAppendAcknowledgementTest` has the followers. `RaftLogMarkDiskFaultIT` cuts the power during shared syncs and after failed ones, on ext4 and XFS.
 
+### Amendment: the log closes while its cache eviction waits for the lock (M1-57; proposed)
+
+`SegmentedRaftLog.close()` holds the log's write lock, interrupts the thread that evicts the log's cache and waits for its end without a time limit. If that thread was waiting for the same lock, it did not heed the interrupt, and neither ended. This needs a log that closes right after a segment was rolled, with more segments in the cache than its limit. No data is at risk. A voter that retires then runs into its deadline of 30 s, and the process stops with every voter in it.
+
+`checkAndEvictCache` now takes the lock with a timed wait that heeds the interrupt, and ends when it is interrupted. While the log is open nothing changes: a wait that runs out after a minute starts again.
+
+**Alternative.** Ending the eviction before `close()` takes the lock: not enough, because `close()` may be called by a thread that already holds the lock.
+
+Evidence: `RaftLogCloseTest` hangs without the change. An independent review found no fault in it. Released Ratis 3.2.1 has the same code ([report draft](../research/2026-12-25-ratis-log-close-waits-for-eviction-jira-draft.md)).
+
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).
