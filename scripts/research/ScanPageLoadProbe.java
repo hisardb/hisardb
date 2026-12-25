@@ -13,6 +13,10 @@ import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -37,6 +41,30 @@ public final class ScanPageLoadProbe {
     private static final int READERS = 4;
     private static final int RATE = 300;
     private static final int PACED_ROWS = 200_000;
+    private static final long STARTED = System.nanoTime();
+    private static final AtomicInteger MUTATIONS = new AtomicInteger(1);
+
+    /**
+     * The clock of all nodes and clients. A group keeps the outcomes of at most 65,536 mutations of the last 60 s and
+     * refuses more. So each mutation moves the clock by another millisecond, and the load can go as fast as it likes.
+     */
+    private static final Clock CLOCK = new Clock() {
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return Instant.ofEpochMilli(PointFaultCluster.NOW + MUTATIONS.get()
+                    + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - STARTED));
+        }
+    };
 
     /** The rows of a page (0: no scans), the size of the values, rows a second (0: no pause), one connection for all. */
     private record Cell(int pageRows, int valueBytes, int rowsPerSecond, boolean shared) {
@@ -60,13 +88,12 @@ public final class ScanPageLoadProbe {
         var servers = new ArrayList<Server>();
         try (var cluster = new HostCluster(Files.createDirectories(Path.of(args[0])), 2, properties -> {}, "g1")) {
             cluster.startAll();
-            var suffixes = new AtomicInteger(1);
             for (var host : cluster.hosts) {
-                servers.add(host.serveLoopback(PointFaultCluster.CLOCK));
+                servers.add(host.serveLoopback(CLOCK));
             }
             long began = System.nanoTime();
-            load(cluster, servers, 0, rows, 100, suffixes);
-            load(cluster, servers, 1, rows / 10, 2_000, suffixes);
+            load(cluster, servers, 0, rows, 100);
+            load(cluster, servers, 1, rows / 10, 2_000);
             System.out.printf("LOAD %d rows in %.0f s, %d processors%n", rows + rows / 10,
                     (System.nanoTime() - began) / 1e9, Runtime.getRuntime().availableProcessors());
             for (int round = 0; round <= rounds; round++) {
@@ -78,7 +105,7 @@ public final class ScanPageLoadProbe {
                         for (int c = 0; c < CELLS.size(); c++) {
                             // Every round starts at another cell, and round 0 warms up.
                             var cell = CELLS.get((c + round * 2) % CELLS.size());
-                            measure(cluster, servers, cell, rows, roundTrip, round, round == 0 ? Math.min(4, seconds) : seconds, suffixes);
+                            measure(cluster, servers, cell, rows, roundTrip, round, round == 0 ? Math.min(4, seconds) : seconds);
                         }
                     } finally {
                         delay(0);
@@ -96,7 +123,7 @@ public final class ScanPageLoadProbe {
     }
 
     private static void measure(HostCluster cluster, List<Server> servers, Cell cell, int rows, String roundTrip, int round,
-            int seconds, AtomicInteger suffixes) throws Exception {
+            int seconds) throws Exception {
         int group = cell.group();
         int stored = group == 0 ? rows : rows / 10;
         int leader = cluster.awaitLeader(group, -1);
@@ -131,12 +158,14 @@ public final class ScanPageLoadProbe {
                 var into = i % 2 == 0 ? gets : puts;
                 com.google.common.util.concurrent.ListenableFuture<?> answer = i % 2 == 0
                         ? timed.get(GetRequest.newBuilder().setKey(key).build())
-                        : timed.put(put(cluster, key, cell.valueBytes(), suffixes));
+                        : timed.put(put(cluster, key, cell.valueBytes()));
                 long from = due;
                 answer.addListener(() -> {
                     long took = System.nanoTime() - from;
                     if (answer.state() != java.util.concurrent.Future.State.SUCCESS) {
-                        failures.incrementAndGet();
+                        if (failures.incrementAndGet() == 1) {
+                            System.out.println("ERROR first failure " + answer.exceptionNow());
+                        }
                     } else if (from >= warm) {
                         into.add(took);
                     }
@@ -196,15 +225,15 @@ public final class ScanPageLoadProbe {
         }
     }
 
-    private static void load(HostCluster cluster, List<Server> servers, int group, int rows, int valueBytes,
-            AtomicInteger suffixes) throws Exception {
+    private static void load(HostCluster cluster, List<Server> servers, int group, int rows, int valueBytes)
+            throws Exception {
         var channel = channel(servers, cluster.awaitLeader(group, -1));
         var stub = PointServiceGrpc.newFutureStub(channel);
         var permits = new Semaphore(256);
         var failures = new AtomicLong();
         for (int row = 0; row < rows; row++) {
             permits.acquire();
-            var answer = stub.withDeadlineAfter(60, TimeUnit.SECONDS).put(put(cluster, key(group, row), valueBytes, suffixes));
+            var answer = stub.withDeadlineAfter(60, TimeUnit.SECONDS).put(put(cluster, key(group, row), valueBytes));
             answer.addListener(() -> {
                 if (answer.state() != java.util.concurrent.Future.State.SUCCESS) {
                     failures.incrementAndGet();
@@ -215,16 +244,16 @@ public final class ScanPageLoadProbe {
         permits.acquire(256);
         channel.shutdown();
         if (failures.get() > 0) {
-            System.out.println("ERROR " + failures + " rows were not loaded");
+            throw new IllegalStateException(failures + " rows were not loaded");
         }
     }
 
-    private static PutRequest put(HostCluster cluster, ByteString key, int valueBytes, AtomicInteger suffixes) {
+    private static PutRequest put(HostCluster cluster, ByteString key, int valueBytes) {
         var value = new byte[valueBytes];
         ThreadLocalRandom.current().nextBytes(value);
         return PutRequest.newBuilder().setKey(key).setValue(ByteString.copyFrom(value))
-                .setClusterIncarnation(cluster.incarnation).setMutationId(PointFaultCluster.uuidV7(PointFaultCluster.NOW,
-                        suffixes.getAndIncrement())).build();
+                .setClusterIncarnation(cluster.incarnation).setMutationId(PointFaultCluster.uuidV7(CLOCK.millis(),
+                        MUTATIONS.getAndIncrement())).build();
     }
 
     private static ByteString key(int group, int row) {
