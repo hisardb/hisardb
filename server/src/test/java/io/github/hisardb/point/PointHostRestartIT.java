@@ -37,7 +37,7 @@ class PointHostRestartIT {
     Path directory;
 
     /** How an install becomes ambiguous. */
-    enum Ambiguity { UNFINISHED_ADOPTION, ANSWER_NOT_CONSUMED, FAILED_RELOAD }
+    enum Ambiguity { UNFINISHED_ADOPTION, ANSWER_NOT_CONSUMED, FAILED_RELOAD, FENCED_DURING_THE_RELOAD }
 
     @ParameterizedTest
     @EnumSource(Ambiguity.class)
@@ -61,8 +61,8 @@ class PointHostRestartIT {
             cluster.fill(A, 100, 12, 3_500, writtenA);
             cluster.node(leader, A).takeCheckpoint(30).orElseThrow();
             cluster.await(() -> cluster.node(leader, A).logStartIndex() > own + 1, "the leader purges what the voter needs");
-            var ambiguous = ambiguity == Ambiguity.FAILED_RELOAD ? FollowerInstall.Step.RELOADING
-                    : FollowerInstall.Step.PUBLISHED;
+            var ambiguous = ambiguity == Ambiguity.FAILED_RELOAD || ambiguity == Ambiguity.FENCED_DURING_THE_RELOAD
+                    ? FollowerInstall.Step.RELOADING : FollowerInstall.Step.PUBLISHED;
             var division = old.division();
             old.onInstallStep(step -> {
                 if (step == ambiguous && ambiguity == Ambiguity.ANSWER_NOT_CONSUMED) {
@@ -77,6 +77,10 @@ class PointHostRestartIT {
                         }
                     });
                     held.await();
+                } else if (step == ambiguous && ambiguity == Ambiguity.FENCED_DURING_THE_RELOAD) {
+                    // The retirement begins while the reload runs, and has the time to reach the close of Ratis.
+                    old.machine().failStopDivision("test", null);
+                    Thread.sleep(2_000);
                 } else if (step == ambiguous) {
                     // Not an IOException: that would count as an I/O error of the storage and stop the process.
                     throw new IllegalStateException("cut at " + step);

@@ -1890,6 +1890,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         }
         syncProbe.close();
         scans.close();
+        stateMachine.awaitRefusedReload(this::divisionCloses, until);
         peers.remove(member);
         // Ratis closed it already, unless its updater had ended before.
         stateMachine.close();
@@ -1915,6 +1916,15 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             watch.get();
         } catch (java.util.concurrent.ExecutionException failed) {
             throw new IOException("The end of the Raft log is not certain", failed.getCause());
+        }
+    }
+
+    /** Whether Ratis closes this voter's division, has closed it, or does not have it any more. */
+    private boolean divisionCloses() {
+        try {
+            return server.getDivision(groupId).getInfo().getLifeCycleState().isClosingOrClosed();
+        } catch (IOException gone) {
+            return true;
         }
     }
 
