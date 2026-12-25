@@ -60,6 +60,12 @@ for console in "$work"/console-*.log; do
   echo "RESULT ${console##*/}: groups that took no part, and came back:"
   grep -B1 -E 'takes no part|takes part in snapshots again' "$console" | grep -v '^--' | sed -n 1,60p | cut -c1-220 || true
 done
+for console in "$work"/console-*.log; do
+  echo "RESULT ${console##*/}: errors"
+  grep -c '' "$console" || true
+  grep -A40 -E '^(SEVERE|WARNING)' "$console" | grep -v -E 'takes no part|takes part in snap|SnapshotCoordinator (isSlow|probed)' \
+    | sed -n 1,400p | cut -c1-260 || true
+done
 if ((status != 0)); then
   for console in "$work"/console-*.log; do
     echo "== $console"

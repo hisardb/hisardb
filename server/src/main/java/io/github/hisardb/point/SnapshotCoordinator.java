@@ -228,6 +228,29 @@ final class SnapshotCoordinator {
         return new Counters(rounds, attempts, taken, gaveUp, sentOn, unreachable, mostAttempts);
     }
 
+    /** For the diagnosis of a coordinator that does not come to rest. */
+    String describe() {
+        long now = loop.nanoTime();
+        var text = new StringBuilder("scans " + scans + " waiting " + waiting.size() + " planned " + planned + " places "
+                + places.size());
+        for (var round : new HashSet<>(busy.values())) {
+            text.append(" ROUND closed ").append(round.closed).append(" question ").append(round.question).append(" groups ")
+                    .append(round.groups.size()).append(" standings ").append(round.standings.size()).append(" scans ")
+                    .append(round.scans.stream().map(scan -> scan.number + "/" + scan.over + "/" + scan.attempts).toList());
+            round.lanes.values().forEach(lane -> text.append(" LANE ").append(lane.group.toString(), 0, 8).append(" pinned ")
+                    .append(lane.pinned).append(" late ").append(lane.late).append(" letGo ").append(lane.letGo)
+                    .append(" released ").append(lane.released).append(" confirmed ").append(lane.confirmed));
+        }
+        for (var group : map) {
+            var state = health.get(group);
+            text.append(" GROUP ").append(group.toString(), 0, 8).append(" busy ").append(busy.containsKey(group))
+                    .append(" slow ").append(state.slow).append(" probe ").append(state.probe).append(" received ")
+                    .append(state.received).append(" good ").append(state.good).append(" sent ")
+                    .append((now - state.sentAt) / 1_000_000).append("ms full ").append(state.full);
+        }
+        return text.toString();
+    }
+
     /** Whether no scan waits and no round runs. */
     boolean idle() {
         return scans == 0 && busy.isEmpty();

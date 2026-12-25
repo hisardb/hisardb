@@ -196,6 +196,9 @@ final class SnapshotAcceptanceNode {
                 }
                 return Arrays.stream(sum).mapToObj(Long::toString).collect(Collectors.joining(","));
             }
+            case "describe" -> {
+                return host.snapshots().ask(SnapshotCoordinator::describe);
+            }
             case "coordinator" -> {
                 var counters = host.snapshots().ask(SnapshotCoordinator::counters);
                 return counters.rounds() + "," + counters.attempts() + "," + counters.taken() + "," + counters.gaveUp()

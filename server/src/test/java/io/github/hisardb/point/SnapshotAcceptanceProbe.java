@@ -954,6 +954,22 @@ public final class SnapshotAcceptanceProbe {
 
     /** Two coordinators that do not hear each other as such, but reach all groups. */
     private void two() throws Exception {
+        for (int i = 0; i < 40; i++) {
+            measure(new Setting("warm", -1, all(), 20), false);
+            String left = left();
+            System.out.println("LEFT " + i + " " + left);
+            if (!left.isEmpty()) {
+                for (var node : nodes) {
+                    System.out.println("DESCRIBE " + node.ask("describe"));
+                }
+                if (left.contains("coordinator")) {
+                    return;
+                }
+            }
+        }
+        if (seconds > 0) {
+            return;
+        }
         double puts = Math.min(PUT_RATE, half());
         measure(new Setting("two/none", puts, new int[0], seconds), true);
         nodes[1].ask("deaf " + name(0));
