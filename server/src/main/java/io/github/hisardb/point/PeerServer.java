@@ -123,6 +123,7 @@ final class PeerServer implements AutoCloseable {
     /** The rounds of snapshots over several groups, or null if this endpoint does not offer them. */
     private java.util.function.Supplier<SnapshotPeers> snapshots;
     private RaftServer server;
+    private final PeerEventLoops loops = new PeerEventLoops();
 
     private PeerServer(RaftPeerId localId, RaftProperties properties, boolean hosting) {
         this.localId = localId;
@@ -166,7 +167,7 @@ final class PeerServer implements AutoCloseable {
     private void start(RaftGroup group, boolean transfer, BiPredicate<RaftPeerId, RaftPeerId> unknownGroup) throws IOException {
         var parameters = new Parameters();
         GrpcConfigKeys.Server.setServicesCustomizer(parameters, (builder, services) -> {
-            var guarded = builder.intercept(new PeerProtocolOnly(transfer, snapshots != null, unknownGroup));
+            var guarded = loops.use(builder).intercept(new PeerProtocolOnly(transfer, snapshots != null, unknownGroup));
             if (snapshots != null) {
                 guarded.addService(SnapshotPeers.definition(snapshots));
             }
@@ -185,7 +186,12 @@ final class PeerServer implements AutoCloseable {
         if (group != null) {
             builder.setGroup(group);
         }
-        server = builder.build();
+        try {
+            server = builder.build();
+        } catch (IOException | RuntimeException | Error failure) {
+            loops.close();
+            throw failure;
+        }
         try {
             for (var member : members.values()) {
                 try {
@@ -205,7 +211,7 @@ final class PeerServer implements AutoCloseable {
                 }
             }
         } catch (IOException | RuntimeException | Error failure) {
-            try {
+            try (loops) {
                 server.close();
             } catch (IOException | RuntimeException closing) {
                 failure.addSuppressed(closing);
@@ -336,7 +342,7 @@ final class PeerServer implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        try {
+        try (loops) {
             server.close();
         } finally {
             // A message that came in before may still be handled; no other one follows.
