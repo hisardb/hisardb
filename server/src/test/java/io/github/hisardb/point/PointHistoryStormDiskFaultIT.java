@@ -76,9 +76,12 @@ class PointHistoryStormDiskFaultIT extends PointHistoryStormIT {
             }
             var found = assertThrows(AssertionError.class, () -> whatClientsSeeHasOneOrder(1));
             System.out.println("HISTORY without log syncs: " + found.getMessage());
-            // What is missing decides which check of the log refuses the restart: entries, or a segment's header.
+            // What is missing decides which check of the log refuses the restart: a segment's header, entries, or
+            // everything up to the mark of what was synced, which is a CheckFailed of its own name.
             assertTrue(found.getMessage().contains("did not start")
-                    && found.getMessage().contains(StorageErrors.CheckFailed.class.getName()), found::getMessage);
+                    && (found.getMessage().contains(StorageErrors.CheckFailed.class.getName())
+                            || found.getMessage().contains(RatisLogRecovery.MarkNotReached.class.getName())),
+                    found::getMessage);
         } finally {
             System.clearProperty(PointVoterProcess.PRELOAD_PROPERTY);
         }
