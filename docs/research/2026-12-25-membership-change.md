@@ -76,16 +76,19 @@ java -cp "CLASSES:$(cat cp.txt)" io.github.hisardb.point.SuccessionPauseProbe DI
 
 Two and more changes are therefore covered by chance only, not completely.
 
-**Can one failure stop the range for good?** If only voters of the new group give the state at S, yes: the first such state is four steps from the beginning. If every voter that applied the end gives it, none of 195,634 states with one failure was stuck. This search was cut off, and it covers one change only.
+**Can one failure stop the range for good?** If only voters of the new group give the state at S, yes: the first such state is four steps from the beginning. If every voter that applied the end gives it, none of the 804,645 states with one failure was stuck. This search is complete for one change with terms up to 2.
 
-The founding of a range (decision 4) and a power loss inside a step are not in the model.
+**The founding** (decision 4) has a [model of its own](../../scripts/research/succession_founding_model.py), in which IDs and confirmations arrive arbitrarily late. With up to two lost disks (9,871 states) two different sets of voters never start. With three (180,619 states, run by the review) they do only after all three nodes have lost their disks.
+
+**Not in the models:** a power loss inside a step, and a stop between the steps of a voter that fetches its base.
 
 ```
 javac -d OUT scripts/research/SuccessionModel.java
+python3 scripts/research/succession_founding_model.py 2
 java -Xmx5g -cp OUT SuccessionModel record notrace groups=2 term=2 losses=1 dirs=1 props=2 limit=60000000
 java -cp OUT SuccessionModel record off=MARK notrace groups=2 term=3 losses=1 dirs=1 props=1 limit=14000000
 java -cp OUT SuccessionModel record nodes=4 groups=4 term=9 losses=2 dirs=2 props=4 writes=2 random=100 seed=11
-java -cp OUT SuccessionModel live fix record notrace groups=2 term=2 losses=1 props=1 limit=400000
+java -cp OUT SuccessionModel live fix record notrace groups=2 term=2 losses=1 props=1 limit=3000000
 ```
 
 ## What changes in HisarDB

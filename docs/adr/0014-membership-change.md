@@ -1,6 +1,6 @@
 # ADR 0014 | Replacing a voter: a group ends and a successor goes on
 
-**Status:** proposed on December 25, 2026 (M2B-01). It needs the maintainer's approval, because it changes [ADR 0012](0012-placement-and-ownership.md) decision 3. Research, model and measurements: [note](../research/2026-12-25-membership-change.md). An independent review went over it in two rounds; its corrections are included.
+**Status:** proposed on December 25, 2026 (M2B-01). It needs the maintainer's approval, because it changes [ADR 0012](0012-placement-and-ownership.md) decision 3. Research, model and measurements: [note](../research/2026-12-25-membership-change.md). An independent review went over it in three rounds, the last one over this text; its corrections are included.
 
 ## What it gives
 
@@ -25,7 +25,7 @@
 
 ## Rules that must never break
 
-1. Once a group has ended, nothing in it is acknowledged any more.
+1. Once a group has ended, no entry after its end is acknowledged. A late answer to an earlier entry is right.
 2. A Raft group has three voters, named once and never changed.
 3. A voter takes part in a group only with the complete state that the group began with.
 4. A voter that lost its disk, or its directory of a group, never takes part in that group again.
@@ -64,14 +64,16 @@ A copy of a volume that is put back later breaks rule 4, and nothing here detect
 
 Today a node with an empty disk can be started as new under its old name, vote again and lose an acknowledged write. Nothing but the operator prevents it. The founding becomes a step of its own:
 
-1. **It is asked for.** A node creates first voters only when the operator says that the cluster is being founded. Without that, an empty volume never starts a voter by itself.
+1. **It is asked for.** A node creates first voters only when the operator asks for the founding. This is a single action and not a setting that stays on, or a restart with new volumes would found the range a second time. Without it, an empty volume never starts a voter.
 2. **Every voter is created first, and none starts.** Each draws its ID and learns the IDs of the other two.
 3. **The three IDs are fixed.** Each voter stores them durably, once, and never accepts others.
-4. **A voter starts** when both others have confirmed that they stored the same three IDs.
+4. **A voter starts** when both others have confirmed that they stored the same three IDs. A confirmation carries the ID of its sender and all three IDs. A voter that has both may pass them on.
 
-Two different sets of voters could start only if all three disks were replaced in between, because a voter that keeps its disk confirms one set only. A voter that lost its disk has a new ID, so the others refuse it, also in the middle of the founding. If the founding cannot finish, no voter has started, and the operator creates all three again. All three nodes must be up, as today.
+Two different sets of voters could start only if all three disks were replaced in between, because a voter that keeps its disk confirms one set only. A voter that lost its disk has a new ID, so the others refuse it, also in the middle of the founding. All three nodes must be up, as today.
 
-A node that ever had a voter of a range remembers the range's newest group that it knows of, also after the voter's data is deleted, and refuses to found that range.
+**A founding that does not finish.** A voter that waits does not show that none has started: two may already serve while the third one lost its disk. The three may be created again only if none of those that still exist has started, and a voter that has started refuses it. If two have started, the third is replaced like any other.
+
+A node that ever had a voter of a range remembers the range's newest group that it knows of, also after the voter's data is deleted, and refuses to found that range. The founding asks every node of the map that answers, and stops if one of them knows a group of the range.
 
 ### 5. The successor begins with the state at S
 
@@ -84,7 +86,12 @@ A node that ever had a voter of a range remembers the range's newest group that 
 
 **Where the state comes from.** Any voter that applied `Succeed` gives the state at S, named or not, and any voter of the new group gives a later base of that group. If only the new voters could give it, one more failure at the wrong moment would leave the range without a source, although a healthy node still has everything.
 
-**A voter begins a group at most once.** Next to the directories of its groups, a range has one durable record: the highest number that this voter ever began. The order is: the directory appears with one rename, the record is raised, the division starts. The record never goes down. A group with a number at or below it is never created again. A directory above the record was never started; the record is raised before it starts.
+**A voter begins a group at most once.** Next to the directories of its groups, a range has one durable record: the highest number that this voter ever began. The order is: the directory appears with one rename, the record is raised, the division starts. The record never goes down. A group with a number at or below it is never created again.
+
+- Each step is durable, the parent directory included, before the next one begins.
+- A directory above the record is used as it is. It is never thrown away and fetched again, because the record itself might be what was lost.
+- If a directory exists and the record is missing or cannot be read, the voter refuses to start. The founding writes the record with the number 1.
+- Whoever deletes the data of a voter leaves the record and the remembered newest group.
 
 The successor serves as soon as two of its voters have begun. Nobody can begin before `Succeed` is committed and applied, so from then on the old group acknowledges nothing.
 
@@ -101,7 +108,7 @@ The command names the range, its current group, the voter to replace and the new
 | Interrupted | Then |
 | --- | --- |
 | Before `Succeed` is committed | The old group goes on as before. The same command continues with the prepared voter |
-| After it is committed | Nobody is needed. Every voter that stays goes on to the successor, also after a restart |
+| After it is committed | With one more failure at most, nobody is needed. Every voter that stays goes on to the successor, also after a restart |
 | The answer is lost | The command first asks for the current group. If the change has happened, it says so |
 
 HisarDB does not replace a voter by itself. It cannot tell a node that is away for an hour from one that will not come back, and each replacement copies all data of the range. Changes of several ranges run one after another on a node.
@@ -132,7 +139,7 @@ The nodes tell each other for each range the number, the ID and the voters of it
 
 ## How we check it
 
-1. The [model](../../scripts/research/SuccessionModel.java) goes with the code. Each rule taken out must be found. The founding (decision 4) is not in it yet and is added first.
+1. The models of the [line of groups](../../scripts/research/SuccessionModel.java) and of the [founding](../../scripts/research/succession_founding_model.py) stay in the repository and follow every change of a rule. Each rule taken out must be found. They check the design and not the code.
 2. A kill and a power loss after every durable step of decisions 4 and 5, for each kind of voter.
 3. The long randomized test of M2-03 and the histories of M2-02d, with replacements among their faults. A write that is repeated across a change is applied once.
 4. A replaced disk, a deleted directory, a removed voter that returns after several changes, and two operators who ask for different replacements at once.
@@ -143,7 +150,7 @@ The nodes tell each other for each range the number, the ID and the voters of it
 
 | Task | Content |
 | --- | --- |
-| M2B-02 | The founding, the voter ID and the model with both |
+| M2B-02 | The founding, the voter ID and the record of the highest number begun |
 | M2B-03 | `Succeed`, the store that stays at S, the step to the successor and the start of a new voter |
 | M2B-04 | The command, the copy in advance and fetching only new tables |
 | M2B-05 | Finding the current group: routing, clients and scans over several groups |
