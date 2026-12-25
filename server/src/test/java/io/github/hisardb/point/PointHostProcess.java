@@ -97,6 +97,10 @@ final class PointHostProcess implements AutoCloseable {
     }
 
     static final class Child {
+        /**
+         * The status of a SIGKILL. {@link ProcessExit#now} gives it, not {@link Runtime#halt}: that still runs the exit
+         * handlers of the C library, which take RocksDB's static data from under a store that opens.
+         */
         static final int KILLED = 137;
 
         public static void main(String[] arguments) {
@@ -144,7 +148,7 @@ final class PointHostProcess implements AutoCloseable {
                     while (grows && file.length() <= length) {
                         Thread.onSpinWait();
                     }
-                    Runtime.getRuntime().halt(KILLED);
+                    ProcessExit.now(KILLED);
                 });
             }
             for (int g = 0; g < groups.size(); g++) {
@@ -160,13 +164,13 @@ final class PointHostProcess implements AutoCloseable {
             host.onStep((group, step) -> {
                 if (step.name().equals(dieAt)) {
                     // Like a SIGKILL: nothing closes and no hook runs.
-                    Runtime.getRuntime().halt(KILLED);
+                    ProcessExit.now(KILLED);
                 }
                 if (step == RatisPointHost.Step.FENCED && dieAt.startsWith(AFTER)) {
                     long delay = Long.parseLong(dieAt.substring(AFTER.length()));
                     Thread.ofPlatform().daemon().start(() -> {
                         java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MICROSECONDS.toNanos(delay));
-                        Runtime.getRuntime().halt(KILLED);
+                        ProcessExit.now(KILLED);
                     });
                 }
             });
