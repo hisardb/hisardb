@@ -19,7 +19,8 @@
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java at tag ratis-3.2.1):
  * openImpl lets the cache of every segment that is closed on disk at a restart be evicted, and truncateImpl tells the
- * worker of a truncation before it changes the cache (M1-53), with the term of the entry before it (M1-51).
+ * worker of a truncation before it changes the cache (M1-53), with the term of the entry before it (M1-51), and
+ * checkAndEvictCache stops waiting for the log's lock when close() interrupts it (M1-57).
  * Upstream report: RATIS-2879. The complete change is ratis-patch/SegmentedRaftLog.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.raftlog.segmented;
@@ -49,6 +50,7 @@ import org.apache.ratis.util.AwaitToRun;
 import org.apache.ratis.util.JavaUtils;
 import org.apache.ratis.util.Preconditions;
 import org.apache.ratis.util.StringUtils;
+import org.apache.ratis.util.TimeDuration;
 
 import java.io.File;
 import java.io.IOException;
@@ -336,12 +338,22 @@ public final class SegmentedRaftLog extends RaftLogBase {
 
   private void checkAndEvictCache() {
     if (cache.shouldEvict()) {
-      try (AutoCloseableLock ignored = writeLock()){
-        // TODO if the cache is hitting the maximum size and we cannot evict any
-        // segment's cache, should block the new entry appending or new segment
-        // allocation.
-        cache.evictCache(server.getFollowerNextIndices(), fileLogWorker.getSafeCacheEvictIndex(),
-            server.getLastAppliedIndex());
+      // HisarDB patch (M1-57): close() holds the lock, interrupts this thread and waits for its end. Upstream waits for the
+      // lock without heeding the interrupt, so neither ended.
+      for (boolean waiting = true; waiting; ) {
+        try (AutoCloseableLock acquired = tryWriteLock(TimeDuration.ONE_MINUTE)) {
+          if (acquired != null) {
+            waiting = false;
+            // TODO if the cache is hitting the maximum size and we cannot evict any
+            // segment's cache, should block the new entry appending or new segment
+            // allocation.
+            cache.evictCache(server.getFollowerNextIndices(), fileLogWorker.getSafeCacheEvictIndex(),
+                server.getLastAppliedIndex());
+          }
+        } catch (InterruptedException closing) {
+          Thread.currentThread().interrupt(); // ends the loop of AwaitToRun
+          return;
+        }
       }
     }
   }
