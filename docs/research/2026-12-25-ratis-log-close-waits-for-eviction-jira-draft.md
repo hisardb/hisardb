@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: closing the log can wait for its own cache eviction for good
 
-Status: **not filed**. The maintainer files Ratis issues. Evidence: the M1-57 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-the-log-closes-while-its-cache-eviction-waits-for-the-lock-m1-57-proposed).
+Status: **not filed**. The maintainer files Ratis issues. Evidence: the M1-57 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-the-log-closes-while-its-cache-eviction-waits-for-the-lock-m1-57-approved-by-the-maintainer-on-december-25-2026).
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Major (a division never finishes closing; no data is lost)
 

@@ -210,7 +210,7 @@ The mark is a new file of the voter, `log-mark` in the group's Raft directory. A
 
 Evidence: `RaftLogMarkTest` damages every sector of a real segment and checks each row of the restart rule. `RaftLogSharedSyncTest` holds and fails syncs. `RatisAppendAcknowledgementTest` has the followers. `RaftLogMarkDiskFaultIT` cuts the power during shared syncs and after failed ones, on ext4 and XFS.
 
-### Amendment: the log closes while its cache eviction waits for the lock (M1-57; proposed)
+### Amendment: the log closes while its cache eviction waits for the lock (M1-57; approved by the maintainer on December 25, 2026)
 
 `SegmentedRaftLog.close()` holds the log's write lock, interrupts the thread that evicts the log's cache and waits for its end without a time limit. If that thread was waiting for the same lock, it did not heed the interrupt, and neither ended. This needs a log that closes right after a segment was rolled, with more segments in the cache than its limit. No data is at risk. A voter that retires then runs into its deadline of 30 s, and the process stops with every voter in it.
 
@@ -220,7 +220,7 @@ Evidence: `RaftLogMarkTest` damages every sector of a real segment and checks ea
 
 Evidence: `RaftLogCloseTest` hangs without the change. An independent review found no fault in it. Released Ratis 3.2.1 has the same code ([report draft](../research/2026-12-25-ratis-log-close-waits-for-eviction-jira-draft.md)).
 
-### Amendment: the log worker does not close the log on its own thread (M1-54; proposed)
+### Amendment: the log worker does not close the log on its own thread (M1-54; approved by the maintainer on December 25, 2026)
 
 When a leader's log write fails, Ratis closes the log in the callback of the write, which runs on the log worker's thread. Closing needs the log's write lock. An append that waits for room in the full log queue holds this lock, and only the worker makes room, so neither ends. The worker has the same wait when it closes the server after an unexpected exception. No data is at risk: nothing that the failed write covers is acknowledged. In normal operation the fail stop of ADR 0007 ends the process first. It does not during an orderly close, nor while a voter retires if the cause is not classed as an I/O error, such as a closed channel or a full disk. The retirement then runs into its deadline of 30 s, and the process stops with every voter in it.
 
@@ -230,7 +230,7 @@ When a leader's log write fails, Ratis closes the log in the callback of the wri
 
 Evidence: two tests of `RaftLogSharedSyncTest`, one with a full queue and a failed sync, one for the server's close; each fails without its part of the change. An independent review found no fault in it. In its probe, a second thread closed the log while syncs failed at random: without the change this hung in round 22 of 30, with it in none of 150.
 
-### Amendment: a log task that cannot be queued ends the log (M1-58; proposed)
+### Amendment: a log task that cannot be queued ends the log (M1-58; approved by the maintainer on December 25, 2026)
 
 If the thread of an append is interrupted while it waits for room in the full log queue, the task is not queued. Ratis then closes the server on that thread, which holds the log's write lock and maybe the server's monitor. The close waits for the log appenders and the updater, and one of them may wait for that lock.
 
