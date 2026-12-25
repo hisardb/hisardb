@@ -251,10 +251,10 @@ class GroupEndIT {
         var voters = new ArrayList<Succession.Voter>();
         group.voters().forEach((node, id) -> {
             if (!node.equals(gone)) {
-                voters.add(new Succession.Voter(node, id));
+                voters.add(new Succession.Voter(node, id, SuccessionTest.address(node.substring(node.length() - 1))));
             }
         });
-        voters.add(new Succession.Voter("a-new-node", VoterId.draw()));
+        voters.add(new Succession.Voter("a-new-node", VoterId.draw(), "127.0.0.1:9"));
         return new Succession(group.rangeId(), group.groupId(), UUID.randomUUID(), group.number() + 1, voters,
                 voters.getFirst().node());
     }

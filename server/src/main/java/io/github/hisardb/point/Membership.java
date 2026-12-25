@@ -39,7 +39,8 @@ record Membership(UUID rangeId, UUID groupId, long number, Map<String, ByteStrin
         }
         var nodes = new HashSet<String>();
         step.voters().forEach(voter -> nodes.add(voter.node()));
-        if (nodes.size() != step.voters().size()) {
+        if (nodes.size() != step.voters().size()
+                || step.voters().stream().map(Succession.Voter::address).distinct().count() != nodes.size()) {
             return PointResult.NotEnded.SHARED_NODE;
         }
         // The third voter is a new one: its ID is no other voter's either.

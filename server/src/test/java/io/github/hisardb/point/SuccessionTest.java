@@ -31,6 +31,8 @@ class SuccessionTest {
         broken.put(step(RANGE, RANGE, RANGE, 2, "b", voters), PointResult.NotEnded.USED_GROUP_ID);
         broken.put(step(RANGE, RANGE, NEXT, 2, "b", voter("a", 1), voter("b", 2), voter("b", 4)),
                 PointResult.NotEnded.SHARED_NODE);
+        broken.put(step(RANGE, RANGE, NEXT, 2, "b", voter("a", 1), voter("b", 2),
+                new Succession.Voter("d", id(4), address("a"))), PointResult.NotEnded.SHARED_NODE);
         broken.put(step(RANGE, RANGE, NEXT, 2, "a", voter("a", 1), voter("b", 2), voter("c", 3)),
                 PointResult.NotEnded.NOT_ONE_REPLACED);
         broken.put(step(RANGE, RANGE, NEXT, 2, "a", voter("a", 1), voter("d", 4), voter("e", 5)),
@@ -78,7 +80,7 @@ class SuccessionTest {
         var own = new Ownership(1, ByteString.copyFrom(new byte[KeyspaceMap.DIGEST_BYTES]), RANGE, ByteString.EMPTY, null);
         var longest = "n".repeat(63);
         for (var step : List.of(STEP, step(RANGE, RANGE, NEXT, Long.MAX_VALUE, longest, voter(longest, 1),
-                voter(longest, 2), voter(longest, 3)))) {
+                voter(longest, 2), new Succession.Voter(longest, id(3), "h".repeat(249) + ":12345")))) {
             var command = new PointCommand.Succeed(step);
             var encoded = PointCommandCodec.encode(command, own);
             assertEquals(command, PointCommandCodec.decode(encoded, own));
@@ -98,7 +100,11 @@ class SuccessionTest {
                 voter("b", 2), voter("d", 4)));
         assertThrows(IllegalArgumentException.class, () -> step(RANGE, RANGE, NEXT, 2, "a", voter("a", 1)));
         assertThrows(IllegalArgumentException.class, () -> voter("a/b", 1));
-        assertThrows(IllegalArgumentException.class, () -> new Succession.Voter("a", ByteString.EMPTY));
+        assertThrows(IllegalArgumentException.class, () -> new Succession.Voter("a", ByteString.EMPTY, "a:1"));
+        for (String address : new String[] {null, "", "a", "a:", ":1", "a b:1", "a:123456", "a".repeat(250) + ":1"}) {
+            assertThrows(IllegalArgumentException.class, () -> new Succession.Voter("a", id(1), address), address);
+        }
+        assertEquals("[::1]:65535", new Succession.Voter("a", id(1), "[::1]:65535").address());
     }
 
     /** A client may repeat the request: it had no effect. */
@@ -117,7 +123,11 @@ class SuccessionTest {
     }
 
     static Succession.Voter voter(String node, int id) {
-        return new Succession.Voter(node, id(id));
+        return new Succession.Voter(node, id(id), address(node));
+    }
+
+    static String address(String node) {
+        return "127.0.0.1:" + (100 + node.charAt(0));
     }
 
     private static ByteString id(int value) {

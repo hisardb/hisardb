@@ -8,6 +8,7 @@ import static java.nio.file.StandardOpenOption.WRITE;
 
 import com.google.protobuf.ByteString;
 import java.io.IOException;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -44,6 +45,8 @@ final class RangeDirectory implements AutoCloseable {
     static final String RECORD = "range-record";
     /** In the directory of a group: its voters by node and ID, written once. */
     static final String VOTERS = "group-voters";
+    /** In the directory of every group but the first: the step that led to it, which says what the group is. */
+    static final String STEP = "group-step";
     static final String GROUP_PREFIX = "group-";
     private static final String ABANDONED_PREFIX = "abandoned-";
     /** The directory of a next group while it is filled. Nobody has begun in it. */
@@ -51,6 +54,7 @@ final class RangeDirectory implements AutoCloseable {
     private static final String TEMP = ".tmp";
     private static final int RECORD_MAGIC = 0x48535252; // HSRR
     private static final int VOTERS_MAGIC = 0x48535256; // HSRV
+    private static final int STEP_MAGIC = 0x48535253; // HSRS
     private static final int VERSION = 1;
     private static final int RECORD_BYTES = 2 * Integer.BYTES + PointCommand.IDENTITY_BYTES + 3 * Long.BYTES
             + Integer.BYTES;
@@ -71,7 +75,8 @@ final class RangeDirectory implements AutoCloseable {
      */
     record Held(ByteString voterId, Map<String, ByteString> voters, boolean begun) {}
 
-    private record Place(long number, RaftGroup group) {}
+    /** {@code step} led to the group; the first one has none. */
+    private record Place(long number, RaftGroup group, Succession step) {}
 
     private final Path root;
     private final DirectoryLock lock;
@@ -94,7 +99,7 @@ final class RangeDirectory implements AutoCloseable {
         this.lock = lock;
         this.localId = localId;
         this.first = group;
-        this.place = new Place(1, group);
+        this.place = new Place(1, group, null);
         this.incarnation = incarnation;
         this.ownership = ownership;
         this.hook = hook;
@@ -153,7 +158,7 @@ final class RangeDirectory implements AutoCloseable {
                 throw new StorageErrors.CheckFailed("The voter began in the group " + begun + " of its range and the"
                         + " directory of that group is lost: " + root);
             } else {
-                range.enter(newest, null);
+                range.enter(newest);
             }
         });
     }
@@ -267,25 +272,25 @@ final class RangeDirectory implements AutoCloseable {
             }
             hook.at(Step.PREPARED);
         }
-        held = load(1, first, false);
+        held = load(place, false);
     }
 
     /** What the voter holds of the group with this number, checked against all that this node knows. */
-    private Held load(long number, RaftGroup group, boolean begun) throws IOException {
-        Path directory = groupDirectory(number);
+    private Held load(Place of, boolean begun) throws IOException {
+        Path directory = groupDirectory(of.number());
         if (!exists(directory.resolve(VoterGenesis.MANIFEST)) || !exists(directory.resolve(VoterGenesis.LOCK_FILE))) {
             throw new StorageErrors.CheckFailed("The voter's directory, its identity or its lock file is lost: "
                     + directory);
         }
         final ByteString voterId;
-        try (var identity = VoterGenesis.open(directory, localId, group, incarnation, ownership)) {
+        try (var identity = VoterGenesis.open(directory, localId, of.group(), incarnation, ownership)) {
             voterId = identity.voterId();
         }
-        var voters = readVoters(directory);
+        var voters = of.step() == null ? readVoters(directory) : of.step().membership().voters();
         if (voters == null && begun) {
             throw new StorageErrors.CheckFailed("The voter began and the list of the group's voters is lost: " + directory);
         }
-        if (voters != null && (!voters.keySet().equals(nodes(group)) || !voterId.equals(voters.get(localId.toString())))) {
+        if (voters != null && (!voters.keySet().equals(nodes(of.group())) || !voterId.equals(voters.get(localId.toString())))) {
             throw new StorageErrors.CheckFailed("The list of the group's voters does not name this voter: " + directory);
         }
         return new Held(voterId, voters, begun);
@@ -308,8 +313,9 @@ final class RangeDirectory implements AutoCloseable {
 
     /** Who is in the group, once the voters are fixed. */
     Membership membership() {
-        var in = place;
-        return new Membership(ownership.rangeId(), in.group().getGroupId().getUuid(), in.number(), held.voters());
+        var step = place.step();
+        return step != null ? step.membership()
+                : new Membership(ownership.rangeId(), ownership.rangeId(), 1, held.voters());
     }
 
     ByteString incarnation() {
@@ -330,16 +336,20 @@ final class RangeDirectory implements AutoCloseable {
         return place.group();
     }
 
+    /** The preferred leader of the group, or null for the first one: that is up to the keyspace map. */
+    String preferredLeader() {
+        var step = place.step();
+        return step == null ? null : step.preferredLeader();
+    }
+
     /**
      * Goes on with this voter in the next group of its range (ADR 0014 decision 5). The directory of that group is
      * filled next to the old one, gets its name at once, and then the record is raised. After a failure the same call
      * goes on where it stopped, and so does {@link #open}. The directory of the old group is only read.
      *
-     * @param successor the group of {@code step} with the addresses and the priorities of its voters
      * @param image holds the last entry of the group that ended
      */
-    synchronized void succeed(Succession step, RaftGroup successor, SuccessorDirectory.Image image, StoreMemory memory)
-            throws IOException {
+    synchronized void succeed(Succession step, SuccessorDirectory.Image image, StoreMemory memory) throws IOException {
         requireOpen();
         var now = held;
         if (now == null || !now.begun()) {
@@ -350,13 +360,8 @@ final class RangeDirectory implements AutoCloseable {
             throw new StorageErrors.CheckFailed("The group " + place.number() + " of the range " + ownership.rangeId()
                     + " does not end with " + step + ": " + refusal);
         }
-        var voters = new TreeMap<String, ByteString>();
-        step.voters().forEach(voter -> voters.put(voter.node(), voter.id()));
-        if (!now.voterId().equals(voters.get(localId.toString()))) {
+        if (!now.voterId().equals(step.membership().voters().get(localId.toString()))) {
             throw new StorageErrors.CheckFailed("The next group does not name the voter on node " + localId);
-        }
-        if (!successor.getGroupId().getUuid().equals(step.successor()) || !nodes(successor).equals(voters.keySet())) {
-            throw new IllegalArgumentException("The Raft group is not the one of the step");
         }
         Path directory = groupDirectory(step.number());
         if (!exists(directory)) {
@@ -366,35 +371,53 @@ final class RangeDirectory implements AutoCloseable {
             }
             removeUnfinished();
             Path filling = Files.createDirectory(root.resolve(NEXT_PREFIX + step.number()));
-            store(filling, VOTERS, encode(voters));
-            SuccessorDirectory.fill(filling, step, localId, successor, incarnation, ownership, now.voterId(), image,
+            var encoded = step.encode();
+            store(filling, STEP, seal(ByteBuffer.allocate(2 * Integer.BYTES + encoded.size()).putInt(STEP_MAGIC)
+                    .put(encoded.asReadOnlyByteBuffer())));
+            SuccessorDirectory.fill(filling, step, localId, incarnation, ownership, now.voterId(), image,
                     memory);
             hook.at(Step.FILLED);
             Files.move(filling, directory, ATOMIC_MOVE);
             StoreGenerations.syncDirectory(root);
             hook.at(Step.APPEARED);
         }
-        enter(step.number(), successor);
+        if (!step.equals(readStep(directory))) {
+            throw new StorageErrors.CheckFailed("The directory of the next group came from another step: " + directory);
+        }
+        enter(step.number());
     }
 
     /** From now on the voter is in the group with this number, whose directory is complete. */
-    private void enter(long number, RaftGroup expected) throws IOException {
+    private void enter(long number) throws IOException {
         // The rename may have failed after it took effect.
         StoreGenerations.syncDirectory(root);
-        Path directory = groupDirectory(number);
         // The first group is known from the keyspace map.
-        RaftGroup group = number == 1 ? first : expected != null ? expected : VoterGenesis.readGroup(directory);
-        if ((number == 1) != group.getGroupId().getUuid().equals(ownership.rangeId())) {
-            throw new StorageErrors.CheckFailed("The directory of the group " + number + " belongs to another group: "
-                    + directory);
+        var step = number == 1 ? null : readStep(groupDirectory(number));
+        if (step != null && (step.number() != number || !step.rangeId().equals(ownership.rangeId()))) {
+            throw new StorageErrors.CheckFailed("The directory of the group " + number + " belongs to the group "
+                    + step.number() + " of the range " + step.rangeId() + ": " + root);
         }
-        var entered = load(number, group, true);
+        var next = step == null ? new Place(1, first, null) : new Place(number, step.group(), step);
+        var entered = load(next, true);
         if (readRecord() < number) {
             writeRecord(number);
             hook.at(Step.RAISED);
         }
-        place = new Place(number, group);
+        place = next;
         held = entered;
+    }
+
+    private static Succession readStep(Path directory) throws IOException {
+        String damaged = "The step that led to the group is lost or damaged";
+        var body = unseal(directory.resolve(STEP), MAX_VOTERS_BYTES, damaged);
+        try {
+            if (body.getInt() == STEP_MAGIC) {
+                return Succession.decode(ByteString.copyFrom(body));
+            }
+        } catch (BufferUnderflowException | IllegalArgumentException malformed) {
+            throw new StorageErrors.CheckFailed(damaged + ": " + directory, malformed);
+        }
+        throw new StorageErrors.CheckFailed("The step that led to the group has another format: " + directory);
     }
 
     /** The highest number of a group that has a directory, or 0. */

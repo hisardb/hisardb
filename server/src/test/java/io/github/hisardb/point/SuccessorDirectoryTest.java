@@ -61,8 +61,8 @@ class SuccessorDirectoryTest {
                 range.fix(voters);
                 range.begin();
             }
-            step = new Succession(RANGE, RANGE, SECOND, 2, List.of(new Succession.Voter("a", voters.get("a")),
-                    new Succession.Voter("b", id(2)), new Succession.Voter("d", id(4))), "b");
+            step = new Succession(RANGE, RANGE, SECOND, 2, List.of(voter("a", voters.get("a")),
+                    voter("b", id(2)), voter("d", id(4))), "b");
             identity = LocalCheckpoints.identity(FIRST, CLUSTER, OWNERSHIP);
             Path group = root.resolve("group-1");
             images = CheckpointPublisher.create(group.resolve(BaseRebuild.ROOT), identity, LocalCheckpoints.MAX_BYTES);
@@ -87,7 +87,7 @@ class SuccessorDirectoryTest {
         }
 
         void succeed(RangeDirectory range) throws IOException {
-            range.succeed(step, group(SECOND, "a", "b", "d"), image(), StoreMemory.DEFAULTS);
+            range.succeed(step, image(), StoreMemory.DEFAULTS);
         }
 
         void release() {
@@ -107,11 +107,15 @@ class SuccessorDirectoryTest {
 
     private static RaftGroup group(UUID id, String... nodes) {
         return RaftGroup.valueOf(RaftGroupId.valueOf(id), java.util.Arrays.stream(nodes).map(node -> RaftPeer.newBuilder()
-                .setId(node).setAddress("127.0.0.1:" + (100 + node.charAt(0))).setPriority(node.equals("b") ? 1 : 0)
-                .build()).toList());
+                .setId(node).setAddress("127.0.0.1:" + (100 + node.charAt(0))).build())
+                .toList());
     }
 
-    /** With the addresses and priorities, which the equality of Ratis leaves out. */
+    private static Succession.Voter voter(String node, ByteString id) {
+        return new Succession.Voter(node, id, SuccessionTest.address(node));
+    }
+
+    /** With the addresses, which the equality of Ratis leaves out. */
     private static String described(RaftGroup group) {
         return group.getGroupId() + " " + group.getPeers().stream().map(peer -> peer.getRaftPeerProto().toString())
                 .sorted().toList();
@@ -151,6 +155,7 @@ class SuccessorDirectoryTest {
                 id(4))), range.membership());
         assertEquals(voter.step.voters().getFirst().id(), range.held().voterId(), "the voter keeps its ID");
         assertTrue(range.held().begun());
+        assertEquals("b", range.preferredLeader());
         Path own = range.groupDirectory();
         assertEquals(voter.root.toAbsolutePath().resolve("group-2"), own);
         Path raft = own.resolve("raft");
@@ -334,11 +339,15 @@ class SuccessorDirectoryTest {
             Path first = voter.root.resolve("group-1");
             Path second = voter.root.resolve("group-2");
             Files.move(first, second);
-            refused("belongs to another group", () -> voter.open(NO_HOOK));
+            refused("lost or damaged", () -> voter.open(NO_HOOK));
             Files.move(second, first);
             try (var range = voter.open(NO_HOOK)) {
                 voter.succeed(range);
             }
+            Path fourth = voter.root.resolve("group-4");
+            Files.move(second, fourth);
+            refused("belongs to the group 2", () -> voter.open(NO_HOOK));
+            Files.move(fourth, second);
             Files.move(first, voter.root.resolve("kept"));
             Files.move(second, first);
             refused("the directory of that group is lost", () -> voter.open(NO_HOOK));
@@ -361,22 +370,16 @@ class SuccessorDirectoryTest {
             var d = step.voters().get(2);
             var before = files(voter.root);
             refused("OTHER_NUMBER", () -> range.succeed(new Succession(RANGE, RANGE, SECOND, 3, step.voters(), "b"),
-                    group(SECOND, "a", "b", "d"), voter.image(), StoreMemory.DEFAULTS));
+                    voter.image(), StoreMemory.DEFAULTS));
             refused("does not name the voter", () -> range.succeed(new Succession(RANGE, RANGE, SECOND, 2, List.of(d, b,
-                    new Succession.Voter("c", id(3))), "b"), group(SECOND, "b", "c", "d"), voter.image(),
-                    StoreMemory.DEFAULTS));
+                    voter("c", id(3))), "b"), voter.image(), StoreMemory.DEFAULTS));
             refused("does not name the voter", () -> range.succeed(new Succession(RANGE, RANGE, SECOND, 2, List.of(b,
-                    new Succession.Voter("c", id(3)), new Succession.Voter("a", id(9))), "b"),
-                    group(SECOND, "a", "b", "c"), voter.image(), StoreMemory.DEFAULTS));
-            assertThrows(IllegalArgumentException.class, () -> range.succeed(step, group(THIRD, "a", "b", "d"),
-                    voter.image(), StoreMemory.DEFAULTS));
-            assertThrows(IllegalArgumentException.class, () -> range.succeed(step, group(SECOND, "a", "b", "c"),
-                    voter.image(), StoreMemory.DEFAULTS));
+                    voter("c", id(3)), voter("a", id(9))), "b"), voter.image(), StoreMemory.DEFAULTS));
             assertEquals(before, files(voter.root));
 
             // Another step than the one that the image ended with.
             refused("does not hold the end", () -> range.succeed(new Succession(RANGE, RANGE, THIRD, 2,
-                    List.of(own, b, d), "b"), group(THIRD, "a", "b", "d"), voter.image(), StoreMemory.DEFAULTS));
+                    List.of(own, b, d), "b"), voter.image(), StoreMemory.DEFAULTS));
             assertFalse(Files.exists(voter.root.resolve("group-2")));
             voter.succeed(range);
             requireSecondGroup(voter, range);
@@ -394,7 +397,7 @@ class SuccessorDirectoryTest {
             store.apply(1, 0, BOOTSTRAP);
             store.apply(1, 1, put("before", 1));
             var early = checkpoints.checkpoint();
-            refused("does not hold the end", () -> range.succeed(voter.step, group(SECOND, "a", "b", "d"),
+            refused("does not hold the end", () -> range.succeed(voter.step,
                     new SuccessorDirectory.Image(early, identity), StoreMemory.DEFAULTS));
             assertEquals(1, range.membership().number());
         }
@@ -405,7 +408,7 @@ class SuccessorDirectoryTest {
     void aSecondStepFollowsTheFirst() throws Exception {
         try (var voter = new Voter(directory.resolve("range"))) {
             var third = new Succession(RANGE, SECOND, THIRD, 3, List.of(voter.step.voters().get(0),
-                    voter.step.voters().get(2), new Succession.Voter("c", id(7))), "a");
+                    voter.step.voters().get(2), voter("c", id(7))), "a");
             try (var range = voter.open(NO_HOOK)) {
                 voter.succeed(range);
                 var successor = group(SECOND, "a", "b", "d");
@@ -420,7 +423,7 @@ class SuccessorDirectoryTest {
                     assertEquals(PointResult.Ack.OK, store.apply(6, 6, new PointCommand.Succeed(third), null,
                             range.membership()));
                     var image = LocalCheckpoints.over(images, store, identity).checkpoint();
-                    range.succeed(third, group(THIRD, "a", "c", "d"), new SuccessorDirectory.Image(image, identity),
+                    range.succeed(third, new SuccessorDirectory.Image(image, identity),
                             StoreMemory.DEFAULTS);
                 }
                 assertEquals(3, range.membership().number());

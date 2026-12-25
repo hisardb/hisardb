@@ -10,6 +10,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeer;
 
 /**
  * The step of a range from one Raft group to the next (ADR 0014 decision 2): the group that ends and the one that goes on
@@ -21,9 +26,19 @@ import java.util.UUID;
 record Succession(UUID rangeId, UUID ended, UUID successor, long number, List<Voter> voters, String preferredLeader) {
     private static final int VERSION = 1;
 
-    /** A voter is its node and the ID that it drew there (ADR 0014 decision 3). */
-    record Voter(String node, ByteString id) {
+    private static final Pattern ADDRESS = Pattern.compile("[A-Za-z0-9.:_\\[\\]-]{1,249}:[0-9]{1,5}");
+
+    /**
+     * A voter is its node and the ID that it drew there (ADR 0014 decision 3).
+     *
+     * @param address of the node's peer endpoint. All voters of a group must have the same addresses, so they come with the
+     *     step and not from what each node was told.
+     */
+    record Voter(String node, ByteString id, String address) {
         Voter {
+            if (address == null || !ADDRESS.matcher(address).matches()) {
+                throw new IllegalArgumentException("A voter needs the address of its node, not '" + address + "'");
+            }
             if (!KeyspaceMap.isNodeId(node) || id == null || id.size() != VoterId.BYTES) {
                 throw new IllegalArgumentException("A voter needs a node ID and " + VoterId.BYTES + " bytes of its own");
             }
@@ -41,6 +56,18 @@ record Succession(UUID rangeId, UUID ended, UUID successor, long number, List<Vo
         }
     }
 
+    /** The Raft group that goes on. */
+    RaftGroup group() {
+        return RaftGroup.valueOf(RaftGroupId.valueOf(successor), voters.stream().map(voter -> RaftPeer.newBuilder()
+                .setId(voter.node()).setAddress(voter.address()).build()).toList());
+    }
+
+    /** What the voters of the group that goes on hold about it. */
+    Membership membership() {
+        return new Membership(rangeId, successor, number,
+                voters.stream().collect(Collectors.toMap(Voter::node, Voter::id)));
+    }
+
     ByteString encode() {
         var bytes = ByteString.newOutput();
         try (var out = new DataOutputStream(bytes)) {
@@ -52,6 +79,7 @@ record Succession(UUID rangeId, UUID ended, UUID successor, long number, List<Vo
             for (Voter voter : voters) {
                 write(out, voter.node());
                 voter.id().writeTo(out);
+                write(out, voter.address());
             }
             write(out, preferredLeader);
         } catch (IOException impossible) {
@@ -72,12 +100,12 @@ record Succession(UUID rangeId, UUID ended, UUID successor, long number, List<Vo
             long number = in.readLong();
             var voters = new Voter[KeyspaceMap.VOTERS_PER_GROUP];
             for (int i = 0; i < voters.length; i++) {
-                var node = readNode(in);
+                var node = readText(in);
                 byte[] id = new byte[VoterId.BYTES];
                 in.readFully(id);
-                voters[i] = new Voter(node, ByteString.copyFrom(id));
+                voters[i] = new Voter(node, ByteString.copyFrom(id), readText(in));
             }
-            var preferred = readNode(in);
+            var preferred = readText(in);
             if (in.read() != -1) {
                 throw new IllegalArgumentException("Trailing bytes in a succession");
             }
@@ -96,14 +124,14 @@ record Succession(UUID rangeId, UUID ended, UUID successor, long number, List<Vo
         return new UUID(in.readLong(), in.readLong());
     }
 
-    /** A node ID has at most 63 ASCII characters. */
-    private static void write(DataOutputStream out, String node) throws IOException {
-        byte[] text = node.getBytes(StandardCharsets.US_ASCII);
-        out.writeByte(text.length);
-        out.write(text);
+    /** A node ID has at most 63 ASCII characters and an address at most 255. */
+    private static void write(DataOutputStream out, String text) throws IOException {
+        byte[] bytes = text.getBytes(StandardCharsets.US_ASCII);
+        out.writeByte(bytes.length);
+        out.write(bytes);
     }
 
-    private static String readNode(DataInputStream in) throws IOException {
+    private static String readText(DataInputStream in) throws IOException {
         byte[] text = new byte[in.readUnsignedByte()];
         in.readFully(text);
         return new String(text, StandardCharsets.US_ASCII);

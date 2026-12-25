@@ -5,7 +5,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
-import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftPeerId;
 
 /**
@@ -29,8 +28,9 @@ final class SuccessorDirectory {
      * Fills {@code directory}, which exists and is empty. Everything in it is durable when this returns; the name of the
      * directory itself is up to the caller. The tables of the image are linked, not copied.
      */
-    static void fill(Path directory, Succession step, RaftPeerId localId, RaftGroup successor, ByteString incarnation,
-            Ownership ownership, ByteString voterId, Image image, StoreMemory memory) throws IOException {
+    static void fill(Path directory, Succession step, RaftPeerId localId, ByteString incarnation, Ownership ownership,
+            ByteString voterId, Image image, StoreMemory memory) throws IOException {
+        var successor = step.group();
         VoterGenesis.writeSuccessor(directory, localId, successor, incarnation, ownership, voterId);
         var last = image.published();
         base(directory, step, LocalCheckpoints.identity(successor, incarnation, ownership), image, memory);

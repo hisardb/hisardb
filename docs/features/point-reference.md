@@ -764,13 +764,13 @@ A voter that waits does not show that no other one serves.
 
 A range keeps its ID for ever, while the Raft groups that hold it can follow each other ([ADR 0014](../adr/0014-membership-change.md) decisions 1 and 2, M2B-03a). **This is the first part of the replacement of a voter: the code knows how a group ends, but nothing sends the command yet, and no voter starts the successor.**
 
-`Succeed` is a command of the log. It names the range, the group that it ends, the successor with its number, three voters and the preferred leader. Every voter decides alike when it applies the command at an index S (`Membership.refusal`). If a rule is broken, the entry changes nothing and the answer names the rule:
+`Succeed` is a command of the log. It names the range, the group that it ends, the successor with its number, three voters with the addresses of their nodes, and the preferred leader. Every voter decides alike when it applies the command at an index S (`Membership.refusal`). If a rule is broken, the entry changes nothing and the answer names the rule:
 
 | Answer | The step |
 | --- | --- |
 | `OTHER_RANGE`, `OTHER_GROUP`, `OTHER_NUMBER` | is not one from this group to the next one |
 | `USED_GROUP_ID` | names this group or the first one as the successor. The groups between them are not known here; that no ID comes twice follows from drawing it at random |
-| `SHARED_NODE` | has two voters on one node |
+| `SHARED_NODE` | has two voters on one node or with one address |
 | `NOT_ONE_REPLACED` | does not keep exactly two voters, each with its node and its ID, or gives the third one the ID of a voter of this group |
 | `PREFERRED_LEADER_ELSEWHERE` | names a preferred leader that is not a voter |
 
@@ -793,11 +793,11 @@ Otherwise the store keeps the step with the state at S, and from then on:
 
 A voter that stays goes on from the state at S ([ADR 0014](../adr/0014-membership-change.md) decision 5, M2B-03b). **Nothing calls this yet:** the host does it from M2B-03c on. `RangeDirectory.succeed` takes an image at S and does three durable steps:
 
-1. **Filled.** `next-<number>` gets all that a voter has before it starts: its identity with the ID that it keeps, the list `group-voters`, a published base at S, the witness and the install position S, and a Raft directory with an empty log, the term of S and no vote. The base has the same data and the same outcomes of mutations, under the identity of the new group and without the end of the old one. Its tables are hard links.
+1. **Filled.** `next-<number>` gets all that a voter has before it starts: its identity with the ID that it keeps, the step in `group-step`, a published base at S, the witness and the install position S, and a Raft directory with an empty log, the term of S and no vote. The base has the same data and the same outcomes of mutations, under the identity of the new group and without the end of the old one. Its tables are hard links.
 2. **Appeared.** One rename makes it `group-<number>`.
 3. **Raised.** The record gets the number. Only then is the voter in the new group.
 
-The directory of the old group is only read.
+The directory of the old group is only read. `group-step` says for good which group it is: number, ID, voters, their addresses and the preferred leader. The keyspace map knows only the first group.
 
 | What a node finds | Result |
 | --- | --- |
