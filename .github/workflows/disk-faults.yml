@@ -139,7 +139,7 @@ jobs:
           mvn -B -ntp -pl server -am clean verify
           -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
           -Dit.test="$TESTS" -Dfailsafe.failIfNoSpecifiedTests=true
-          "-Dhisardb.histories.seconds=$HISTORY_SECONDS" "-Dhisardb.histories.seeds=$HISTORY_SEEDS"
+          -Dfailsafe.rerunFailingTestsCount=0 "-Dhisardb.histories.seconds=$HISTORY_SECONDS" "-Dhisardb.histories.seeds=$HISTORY_SEEDS"
 
       - name: Upload test reports
         if: ${{ !cancelled() }}

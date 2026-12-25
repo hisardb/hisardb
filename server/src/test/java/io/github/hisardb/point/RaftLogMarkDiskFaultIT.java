@@ -44,6 +44,60 @@ class RaftLogMarkDiskFaultIT {
     @TempDir
     Path directory;
 
+    static java.util.stream.Stream<String> many() {
+        return java.util.stream.IntStream.range(0, Integer.getInteger("hisardb.probe.repeats", 60)).mapToObj(i -> i % 4 == 3 ? "xfs" : "ext4");
+    }
+
+    private static volatile long progress;
+    private static volatile String step = "none";
+
+    private static void at(String now) {
+        step = now;
+        progress = System.nanoTime();
+    }
+
+    static {
+        progress = System.nanoTime();
+        var watch = new Thread(() -> {
+            try {
+                while (System.nanoTime() - progress < 90_000_000_000L) {
+                    Thread.sleep(1_000);
+                }
+                for (int i = 0; i < 2; i++) {
+                    var text = new StringBuilder("PROBE HANG at " + step + "\n");
+                    Thread.getAllStackTraces().forEach((thread, stack) -> {
+                        text.append("PROBE thread ").append(thread.getName()).append(' ').append(thread.getState()).append('\n');
+                        for (var frame : stack) {
+                            text.append("PROBE    ").append(frame).append('\n');
+                        }
+                    });
+                    System.out.println(text);
+                    shell("ps -eo pid,ppid,stat,wchan:40,etimes,args | grep -v '\\]$'");
+                    shell("ps -eLo pid,lwp,stat,wchan:40,comm | awk '$3 ~ /^D/'");
+                    shell("sudo -n dmsetup info; sudo -n dmsetup table; sudo -n dmsetup udevcookies");
+                    shell("sudo -n sh -c 'echo w > /proc/sysrq-trigger'; sleep 1; sudo -n dmesg | tail -250");
+                    shell("cat /proc/meminfo | head -40; df -h; grep . /proc/sys/vm/dirty_*; uptime");
+                    Thread.sleep(20_000);
+                }
+            } catch (Exception failure) {
+                failure.printStackTrace(System.out);
+            }
+            System.out.flush();
+            Runtime.getRuntime().halt(3);
+        }, "probe-watch");
+        watch.setDaemon(true);
+        watch.start();
+    }
+
+    private static void shell(String command) throws Exception {
+        Path out = Files.createTempFile("probe", ".txt");
+        var process = new ProcessBuilder("timeout", "15", "sh", "-c", command).redirectErrorStream(true)
+                .redirectOutput(out.toFile()).start();
+        process.waitFor(20, TimeUnit.SECONDS);
+        System.out.println("PROBE $ " + command);
+        Files.readString(out).lines().forEach(line -> System.out.println("PROBE " + line));
+    }
+
     private DiskFaultDevice device(String filesystem, int megabytes) throws Exception {
         DiskFaultDevice.requireAvailable();
         Assumptions.assumeTrue(DiskFaultDevice.canMake(filesystem), "mkfs." + filesystem + " is not installed");
@@ -56,7 +110,7 @@ class RaftLogMarkDiskFaultIT {
      * holds every entry whose write had completed, unless a later truncation dropped it.
      */
     @ParameterizedTest
-    @ValueSource(strings = {"ext4", "xfs"})
+    @org.junit.jupiter.params.provider.MethodSource("many")
     void everyCompletedWriteSurvivesAPowerLossDuringSharedSyncs(String filesystem) throws Exception {
         long seed = Long.getLong("hisardb.test.seed", System.nanoTime());
         System.out.println("M1-51 power losses, " + filesystem + ", seed " + seed);
@@ -73,6 +127,7 @@ class RaftLogMarkDiskFaultIT {
                     long required;
                     long syncs;
                     long first = written.last + 1;
+                    at(filesystem + " round " + round + " opening");
                     try (var storage = RaftLogTruncationTest.storage(raft)) {
                         var machine = new Syncs();
                         var log = log(storage, machine);
@@ -88,14 +143,19 @@ class RaftLogMarkDiskFaultIT {
                             // What completes until here was synced before the device drops anything.
                             required = written.completed();
                             syncs = machine.count;
+                            at("drop");
                             device.dropWrites();
+                            at("wait for the writer");
                             stop.countDown();
                             writer.get(60, TimeUnit.SECONDS);
                         } finally {
+                            at("close");
                             log.close();
                         }
                     }
+                    at("cut");
                     device.cut();
+                    at("look");
                     var mark = LogMark.read(raft);
                     assertTrue(mark.readable() && mark.first().index() >= required && mark.second().index() >= required,
                             "completed up to " + required + ", marked " + mark);
@@ -103,7 +163,9 @@ class RaftLogMarkDiskFaultIT {
                     long intact = lastIntact(raft);
                     String tail = round == 0 ? "as it is" : tear(raft, mark);
                     tornByPowerLoss += tail.equals("torn by the power loss") ? 1 : 0;
+                    at("start");
                     var end = RaftLogTruncationTest.start(raft).logEnd();
+                    at("compare");
                     long last = end == null ? -1 : end.index();
                     System.out.printf("M1-51 %s round %d | from %d, completed %d, found %d, %d syncs, tail %s | %s%n",
                             filesystem, round, first, required, last, syncs, tail, mark);
