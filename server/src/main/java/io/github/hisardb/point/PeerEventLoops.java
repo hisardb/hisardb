@@ -31,8 +31,12 @@ class PeerEventLoops implements AutoCloseable {
 
     private final boolean epoll = Epoll.isAvailable();
     private final EventLoopGroup accepting = group(1, "hisardb-peer-accept");
-    /** Zero is Netty's default number, which gRPC uses too. A loop starts its thread with its first connection. */
+    /**
+     * Zero is Netty's default number, which gRPC uses too. A loop starts its thread with its first connection, and one
+     * that never had any starts it for a moment to end.
+     */
     private final EventLoopGroup connections = group(0, "hisardb-peer-io");
+    private volatile ServerChannel listening;
 
     private EventLoopGroup group(int threads, String name) {
         var factory = new DefaultThreadFactory(name, true);
@@ -42,11 +46,12 @@ class PeerEventLoops implements AutoCloseable {
     /** Lets the server of {@code builder} run on these event loops. */
     NettyServerBuilder use(NettyServerBuilder builder) {
         return builder.bossEventLoopGroup(accepting).workerEventLoopGroup(connections).channelFactory(() -> {
-            var listening = newChannel();
+            var channel = newChannel();
             // From here on no connection comes any more: the thread that runs this has also accepted them.
-            listening.closeFuture().addListener(closed ->
-                    accepting.schedule(this::endConnections, GRACE_MILLIS, TimeUnit.MILLISECONDS));
-            return listening;
+            channel.closeFuture().addListener(closed ->
+                    accepting.schedule(this::end, GRACE_MILLIS, TimeUnit.MILLISECONDS));
+            listening = channel;
+            return channel;
         });
     }
 
@@ -55,14 +60,25 @@ class PeerEventLoops implements AutoCloseable {
         return epoll ? new EpollServerSocketChannel() : new NioServerSocketChannel();
     }
 
-    private void endConnections() {
-        connections.shutdownGracefully(QUIET_MILLIS, TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+    /** gRPC finishes the shutdown of the server on the accepting loop, so that one ends last. */
+    private void end() {
+        connections.shutdownGracefully(QUIET_MILLIS, TIMEOUT_MILLIS, TimeUnit.MILLISECONDS).addListener(ended ->
+                accepting.shutdownGracefully(QUIET_MILLIS, TIMEOUT_MILLIS, TimeUnit.MILLISECONDS));
     }
 
-    /** After the server has ended, or was never started. Does not wait for the threads, which hold nothing then. */
+    /**
+     * Ends the loops of a server that never came to listen. Otherwise they end by themselves after the listening socket
+     * has closed. They must not end before: Ratis can close its server on a thread of its own, and then the call that
+     * precedes this one returns early, but gRPC cannot shut a server down without its accepting loop.
+     */
     @Override
     public void close() {
-        endConnections();
-        accepting.shutdownGracefully(QUIET_MILLIS, TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+        if (listening == null) {
+            end();
+        }
+    }
+
+    boolean ended() {
+        return accepting.isTerminated() && connections.isTerminated();
     }
 }
