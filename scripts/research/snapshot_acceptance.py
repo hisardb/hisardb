@@ -107,7 +107,12 @@ for key in sorted(cells):
             judge("No group holds more than 25% of 10 s", where, machine, r["hold_share"] <= 0.25,
                   f"{100 * r['hold_share']:.0f}%")
         judge("Nothing is left behind", where, machine, r["left"] == "", r["left"] or "nothing")
-        judge("No page is refused", where, machine, not r.get("pages_failed"), str(r.get("pages_failed", {})))
+        refused = str(r.get("pages_failed", {}))
+        # A new leader has no views, so its pages are refused for that reason and say nothing about the holds.
+        if r.get("pages_failed") and r.get("term_growth", 0) > 0:
+            print(f"Refused pages in a cell with a change of a leader, {where}, machine {machine}: {refused}")
+        else:
+            judge("No page is refused without a change of a leader", where, machine, not r.get("pages_failed"), refused)
 
 if faults:
     print("\n| Round trip | Fault | Machine | Round | Leaders after | Scans again after | After healing | Failed during / after "

@@ -59,6 +59,8 @@ awk '{ lines[NR] = $0 } /Pause Full/ && !found { found = NR } END { for (i = fou
 for console in "$work"/console-*.log; do
   echo "RESULT ${console##*/}: groups that took no part, and came back:"
   grep -B1 -E 'takes no part|takes part in snapshots again' "$console" | grep -v '^--' | sed -n 1,60p | cut -c1-220 || true
+  echo "RESULT ${console##*/}: steps of a snapshot that failed: $(grep -c 'a step of a snapshot' "$console" || true)"
+  grep -A8 'a step of a snapshot' "$console" | sed -n 1,30p | cut -c1-220 || true
 done
 if ((status != 0)); then
   for console in "$work"/console-*.log; do
