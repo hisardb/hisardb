@@ -30,6 +30,7 @@ on:
           - NodeLossDisks
           - NetworkCheck
           - ScanViewTime
+          - ScanPageLoad
           - SnapshotAcceptance
           - MarkWrite
       sizes:
@@ -250,7 +251,7 @@ jobs:
           read -r kind _ _ page <<< "$PART"
           if [[ "$kind" == read ]]; then
             # An experiment with the row limit of a page; the server that is released keeps its own.
-            sed -i "s/MAX_ROWS = 1_024;/MAX_ROWS = $page;/" server/src/main/java/io/github/hisardb/point/ScanQuery.java
+            sed -i "s/MAX_ROWS = [0-9_]*;/MAX_ROWS = $page;/" server/src/main/java/io/github/hisardb/point/ScanQuery.java
             grep "MAX_ROWS = $page;" server/src/main/java/io/github/hisardb/point/ScanQuery.java
           fi
           mvn -B -ntp -q -pl server -am compile dependency:build-classpath -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
@@ -278,6 +279,50 @@ jobs:
             arguments=(io.github.hisardb.point.PinnedVersionsProbe "$RUNNER_TEMP/pinned" 512 "$first" 80 "$second")
           fi
           java --enable-native-access=ALL-UNNAMED -Xmx6g -cp "$classpath" "${arguments[@]}" 2>&1 \
+            | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/result.txt"
+          grep -e '^LOAD' -e '^RESULT' -e '^ERROR' "$RUNNER_TEMP/result.txt" >> "$GITHUB_STEP_SUMMARY"
+
+  # What large pages of a scan cost the Gets and Puts of the same group (M2-07). samples is the number of machines.
+  scan-page-load:
+    if: inputs.probe == 'ScanPageLoad'
+    name: Scan page load, ${{ matrix.sample }} (Linux x86-64, JDK 25)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 25 and the Maven dependency cache
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Build the server classes and the probe
+        run: |
+          mvn -B -ntp -q -pl server -am compile dependency:build-classpath -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
+          javac -d "$RUNNER_TEMP/probe" -cp "server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
+            server/src/test/java/io/github/hisardb/point/PointFaultCluster.java \
+            server/src/test/java/io/github/hisardb/point/HostCluster.java \
+            scripts/research/ScanPageLoadProbe.java
+      - name: Let the kernel delay packets
+        run: |
+          if ! sudo modprobe sch_netem; then
+            sudo apt-get update -q > /dev/null
+            sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" > /dev/null
+            sudo modprobe sch_netem
+          fi
+      - name: Measure
+        shell: bash
+        run: |
+          java --enable-native-access=ALL-UNNAMED -Xmx6g \
+            -cp "$RUNNER_TEMP/probe:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
+            io.github.hisardb.point.ScanPageLoadProbe "$RUNNER_TEMP/load" 100000 20 3 0,2 2>&1 \
             | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/result.txt"
           grep -e '^LOAD' -e '^RESULT' -e '^ERROR' "$RUNNER_TEMP/result.txt" >> "$GITHUB_STEP_SUMMARY"
 

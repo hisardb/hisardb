@@ -88,7 +88,8 @@ message ScanStart {
   optional bytes lower = 1;
   // Exclusive upper bound. Unset means no upper bound. A set bound holds 1 to 1024 bytes.
   optional bytes upper = 2;
-  // Rows per page, 1 to 1024. Every page of the scan uses it.
+  // Rows per page, 1 to 16384. Every page of the scan uses it. A page also ends before 2 MiB, so rows of more than
+  // about 120 bytes reach that first.
   uint32 limit = 3;
 }
 

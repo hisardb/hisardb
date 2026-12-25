@@ -10,14 +10,15 @@ import java.util.Comparator;
  * needs no view. Reversed bounds are invalid.
  */
 record ScanQuery(ByteString lower, ByteString upper, int limit) {
-    static final int MAX_ROWS = 1_024;
+    /** 2 MiB hold this many rows of up to 123 bytes with their framing; larger rows fill a page before (M2-07). */
+    static final int MAX_ROWS = 16_384;
     static final Comparator<ByteString> ORDER = ByteString.unsignedLexicographicalComparator();
 
     ScanQuery {
         requireBound(lower, "lower");
         requireBound(upper, "upper");
         if (limit < 1 || limit > MAX_ROWS) {
-            throw new IllegalArgumentException("Scan limit must be 1 to 1,024 rows");
+            throw new IllegalArgumentException("Scan limit must be 1 to 16,384 rows");
         }
         if (lower != null && upper != null && ORDER.compare(lower, upper) > 0) {
             throw new IllegalArgumentException("Scan lower bound must not exceed its upper bound");
@@ -28,7 +29,7 @@ record ScanQuery(ByteString lower, ByteString upper, int limit) {
     static ScanQuery of(ScanStart start) {
         long limit = Integer.toUnsignedLong(start.getLimit());
         if (limit < 1 || limit > MAX_ROWS) {
-            throw new IllegalArgumentException("Scan limit must be 1 to 1,024 rows");
+            throw new IllegalArgumentException("Scan limit must be 1 to 16,384 rows");
         }
         return new ScanQuery(start.hasLower() ? start.getLower() : null, start.hasUpper() ? start.getUpper() : null,
                 (int) limit);

@@ -16,10 +16,11 @@ import org.junit.jupiter.api.Test;
 /** Input rules of a scan (ADR 0004, M1-03a). */
 class ScanQueryTest {
     @Test
-    void theLimitMustLieBetweenOneAnd1024Rows() {
+    void theLimitMustLieBetweenOneAnd16384Rows() {
         assertEquals(1, ScanQuery.of(start().setLimit(1).build()).limit());
         assertEquals(1024, ScanQuery.of(start().setLimit(1024).build()).limit());
-        for (int limit : new int[] {0, 1025, Integer.MAX_VALUE, -1}) {
+        assertEquals(16384, ScanQuery.of(start().setLimit(16384).build()).limit());
+        for (int limit : new int[] {0, 16385, Integer.MAX_VALUE, -1}) {
             assertThrows(IllegalArgumentException.class, () -> ScanQuery.of(start().setLimit(limit).build()),
                     "limit " + Integer.toUnsignedString(limit));
         }

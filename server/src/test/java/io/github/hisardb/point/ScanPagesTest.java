@@ -406,6 +406,48 @@ class ScanPagesTest {
         }
     }
 
+    @Test
+    void smallRowsFillAPageUpToTheRowLimitOrTheCap() throws Exception {
+        try (var store = bootstrapped()) {
+            int count = ScanQuery.MAX_ROWS + 100;
+            var small = ByteString.copyFrom(new byte[100]);
+            for (int i = 0; i < count; i++) {
+                put(store, number(i), small);
+            }
+            var registry = registry(64);
+            var pages = pages(registry, Plain::new);
+            // A client that still asks for the earlier limit gets it.
+            for (int limit : new int[] {ScanQuery.MAX_ROWS, 1_024}) {
+                var page = pages.first(capture(registry, store, new ScanQuery(null, null, limit)));
+                int total = 0;
+                while (true) {
+                    assertTrue(page.toResponse().getSerializedSize() <= ScanPages.MAX_PAGE_BYTES);
+                    for (var row : page.rows()) {
+                        assertEquals(number(total++), row.getKey());
+                    }
+                    if (page.terminal()) {
+                        break;
+                    }
+                    assertEquals(limit, page.rows().size());
+                    page = pages.next(pages.resolve(page.continuation()));
+                }
+                assertEquals(count, total);
+            }
+        }
+        try (var store = bootstrapped()) {
+            // 200 bytes a row: the cap comes first.
+            var larger = ByteString.copyFrom(new byte[200]);
+            for (int i = 0; i < ScanQuery.MAX_ROWS; i++) {
+                put(store, number(i), larger);
+            }
+            var registry = registry(64);
+            var page = pages(registry, Plain::new)
+                    .first(capture(registry, store, new ScanQuery(null, null, ScanQuery.MAX_ROWS)));
+            assertTrue(page.rows().size() > 9_000 && page.rows().size() < ScanQuery.MAX_ROWS, page.rows().size() + " rows");
+            assertTrue(page.toResponse().getSerializedSize() <= ScanPages.MAX_PAGE_BYTES);
+        }
+    }
+
     private static ScanRow row(ByteString key, int valueBytes) {
         return ScanRow.newBuilder().setKey(key).setValue(ByteString.copyFrom(new byte[valueBytes])).build();
     }
