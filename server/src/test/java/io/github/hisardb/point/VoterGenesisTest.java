@@ -71,8 +71,10 @@ class VoterGenesisTest {
             assertThrows(StorageErrors.CheckFailed.class,
                     () -> VoterGenesis.open(mapped, LOCAL, group, INCARNATION, other), () -> "" + other);
         }
-        assertThrows(IllegalArgumentException.class, () -> VoterGenesis.open(mapped, LOCAL, group, INCARNATION,
-                new Ownership(1, digest, java.util.UUID.randomUUID(), range.lower(), range.upper())));
+        var foreign = new Ownership(1, digest, java.util.UUID.randomUUID(), range.lower(), range.upper());
+        assertThrows(StorageErrors.CheckFailed.class, () -> VoterGenesis.open(mapped, LOCAL, group, INCARNATION, foreign));
+        assertThrows(IllegalArgumentException.class, () -> VoterGenesis.create(directory.resolve("foreign"), LOCAL, group,
+                INCARNATION, foreign), "only a step makes a group with an ID of its own");
 
         // A voter of M1 does not get a range later either.
         Path plain = directory.resolve("plain");

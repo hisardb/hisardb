@@ -87,6 +87,11 @@ final class FirstStart {
 
     /** Creates the Raft directory of a new voter. The rest of the voter must exist: a stop after this is recovered. */
     static void format(Path voterRoot, RaftGroup group) throws IOException {
+        format(voterRoot, group, 0);
+    }
+
+    /** With an empty log and no vote in {@code term}, which is that of the base if the voter begins with one. */
+    static void format(Path voterRoot, RaftGroup group, long term) throws IOException {
         // What was created so far must not be missing where raft-meta is not.
         StoreGenerations.syncDirectory(voterRoot);
         Path raft = Files.createDirectory(voterRoot.resolve("raft"));
@@ -102,7 +107,7 @@ final class FirstStart {
         write(current, "raft-meta.conf", configuration.build().toByteArray());
         StoreGenerations.syncDirectory(current);
         // Last, also after a power loss: with this file the Raft directory is complete.
-        write(current, "raft-meta", "term=0\nvotedFor=\n".getBytes(StandardCharsets.ISO_8859_1));
+        write(current, "raft-meta", ("term=" + term + "\nvotedFor=\n").getBytes(StandardCharsets.ISO_8859_1));
         for (Path directory : new Path[] {current, groupDirectory, raft, voterRoot}) {
             StoreGenerations.syncDirectory(directory);
         }

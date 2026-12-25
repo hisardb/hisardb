@@ -15,8 +15,12 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Objects;
+import org.apache.ratis.proto.RaftProtos.RaftPeerProto;
 import org.apache.ratis.protocol.RaftGroup;
+import org.apache.ratis.protocol.RaftGroupId;
+import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.util.ProtoUtils;
 
 /**
  * Stores the fixed voter identity and holds exclusive ownership of its persistent directory. In a cluster with a
@@ -50,6 +54,9 @@ final class VoterGenesis implements AutoCloseable {
 
     static VoterGenesis create(Path voterRoot, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             Ownership ownership) throws IOException {
+        if (ownership != null && !ownership.rangeId().equals(group.getGroupId().getUuid())) {
+            throw new IllegalArgumentException("Only the first group of a range has the ID of the range");
+        }
         byte[] identity = encode(localId, group, incarnation, ownership);
         ByteString voterId = ownership == null ? null : VoterId.draw();
         byte[] manifest = voterId == null ? identity
@@ -82,6 +89,56 @@ final class VoterGenesis implements AutoCloseable {
             closeAfterFailure(lock, failure);
             throw failure;
         }
+    }
+
+    /**
+     * Writes the identity of a voter that goes on in the next group of its range into {@code directory}, which nobody uses
+     * yet. The voter keeps its ID. There is no mark of a first start: the directory is complete before it has its name.
+     */
+    static void writeSuccessor(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            Ownership ownership, ByteString voterId) throws IOException {
+        Files.createFile(directory.resolve(LOCK_FILE));
+        try (var lock = DirectoryLock.acquire(directory.resolve(LOCK_FILE))) {
+            lock.force();
+            publish(directory, ByteString.copyFrom(encode(localId, group, incarnation, ownership)).concat(voterId)
+                    .toByteArray());
+        }
+    }
+
+    /**
+     * The Raft group that a voter of a cluster with a keyspace map has as its own. A voter that restarts knows only the
+     * first group of its range from the map. {@link #open} checks the rest.
+     */
+    static RaftGroup readGroup(Path voterRoot) throws IOException {
+        Path file = voterRoot.resolve(MANIFEST);
+        var attributes = Files.readAttributes(file, BasicFileAttributes.class, NOFOLLOW_LINKS);
+        if (!attributes.isRegularFile() || attributes.size() > MAX_MANIFEST_BYTES + VoterId.BYTES) {
+            throw new StorageErrors.CheckFailed("Voter genesis manifest has an unexpected file type or size");
+        }
+        var body = ByteBuffer.wrap(Files.readAllBytes(file));
+        try {
+            if (body.getInt() != MAGIC || body.getInt() != VERSION_WITH_OWNERSHIP) {
+                throw new StorageErrors.CheckFailed("Voter genesis manifest has another format");
+            }
+            take(body, PointCommand.IDENTITY_BYTES);
+            var groupId = RaftGroupId.valueOf(new java.util.UUID(body.getLong(), body.getLong()));
+            take(body, body.getInt());
+            var peers = new ArrayList<RaftPeer>();
+            for (int left = body.getInt(); left > 0; left--) {
+                peers.add(ProtoUtils.toRaftPeer(RaftPeerProto.parseFrom(take(body, body.getInt()))));
+            }
+            return RaftGroup.valueOf(groupId, peers);
+        } catch (java.nio.BufferUnderflowException | IndexOutOfBoundsException | IllegalArgumentException
+                | org.apache.ratis.thirdparty.com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new StorageErrors.CheckFailed("Voter genesis manifest is damaged", malformed);
+        }
+    }
+
+    private static byte[] take(ByteBuffer body, int length) {
+        java.util.Objects.checkFromIndexSize(0, length, body.remaining());
+        byte[] bytes = new byte[length];
+        body.get(bytes);
+        return bytes;
     }
 
     /** Whether {@code root} holds nothing but what a creation leaves that stopped before it published the identity. */
@@ -170,9 +227,6 @@ final class VoterGenesis implements AutoCloseable {
         int localBytes = localId.toByteString().size();
         if (incarnation.size() != PointCommand.IDENTITY_BYTES || localBytes == 0 || group.getPeer(localId) == null) {
             throw new IllegalArgumentException("Voter genesis requires a 16-byte incarnation and a local voter");
-        }
-        if (ownership != null && !ownership.rangeId().equals(group.getGroupId().getUuid())) {
-            throw new IllegalArgumentException("The range belongs to another group");
         }
         byte[] range = ownership == null ? new byte[0] : ownership.encode();
         byte[] groupId = group.getGroupId().toByteString().toByteArray();

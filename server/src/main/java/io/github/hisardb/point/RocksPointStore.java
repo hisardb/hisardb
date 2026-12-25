@@ -843,6 +843,32 @@ final class RocksPointStore implements AutoCloseable {
         }
     }
 
+    /**
+     * Turns the state at the last entry of a group into the one that the next group of the range begins with (ADR 0014
+     * decision 5): the same data, retry outcomes and position under another identity. Only for a store that was built
+     * from an image for this and that no group uses.
+     */
+    synchronized void beginSuccessor(Succession step, CheckpointManifest.Identity identity) throws IOException {
+        ensureHealthy();
+        if (ended == null || !ended.succession().equals(step) || passed != null) {
+            throw new StorageErrors.CheckFailed("The image does not hold the end of the group " + step.ended()
+                    + " with its successor " + step.successor());
+        }
+        if (!incarnation.equals(identity.incarnation()) || checkpointIdentity == null
+                || checkpointIdentity.groupId().equals(identity.groupId())) {
+            throw new StorageErrors.CheckFailed("The successor needs an identity of its own in the same cluster");
+        }
+        try (var batch = new WriteBatch()) {
+            batch.delete(metadata, SUCCESSION_KEY);
+            batch.put(metadata, CheckpointBinding.KEY, CheckpointBinding.encode(identity));
+            db.write(writes, batch);
+        } catch (RocksDBException failed) {
+            throw fence("The state of the successor could not be written", failed);
+        }
+        checkpointIdentity = identity;
+        ended = null;
+    }
+
     /** Without the store's monitor, which an apply holds for its whole length. */
     void ensureHealthy() throws IOException {
         if (closed) {

@@ -727,13 +727,13 @@ The first voters of a range agree on who they are before any of them starts ([AD
 
 Each step is durable before the next, and a node that stops goes on with `recover`. A node only asks the others what they hold (`hisardb.v1.Founding/Ask`, every 200 ms) and writes only its own state. All three nodes must be up until each voter has begun. `RatisPointHost.status` says `FOUNDING` and what the voter waits for.
 
-**The directory of a range** holds `range.lock`, the record `range-record` with the highest number of a group that the voter began, and one directory for each group, today `group-1`.
+**The directory of a range** holds `range.lock`, the record `range-record` with the highest number of a group that the voter began, and one directory for each group, `group-1` for the first one.
 
 | What a node finds | Result |
 | --- | --- |
 | No record and no files of a voter | `recover` fails. Only a founding creates a voter |
 | The record says 0 | The founding goes on |
-| The record says 1 | The voter recovers. A founding is refused |
+| The record says 1 or more | The voter is in the group with the highest number that has a directory. A founding is refused |
 | Files of a voter without a record, a damaged record, or a begun voter whose directory, identity or `group-voters` is lost or damaged | Refused, and nothing is changed |
 
 **When the founding does not finish.** The status names the node that is away, that has another map, or whose voter does not fit. A full volume only delays the founding; an I/O error stops the process.
@@ -787,6 +787,31 @@ Otherwise the store keeps the step with the state at S, and from then on:
 | Every kind of command after S, and an entry of Ratis after each: the store and an image are byte for byte those at S, also after a restore | `RocksPointStoreTest` |
 | No checkpoint is due after S; an install adopts the image at S | `RatisPointStateMachineTest`, `FollowerInstallTest` |
 | Writers go on while the group ends: every acknowledged write is in the state at S of all voters, and none that was refused is. A new leader, two restarts of all voters, and a voter that was away and installs the image | `GroupEndIT` |
+
+### The directory of the next group
+
+A voter that stays goes on from the state at S ([ADR 0014](../adr/0014-membership-change.md) decision 5, M2B-03b). **Nothing calls this yet:** the host does it from M2B-03c on. `RangeDirectory.succeed` takes an image at S and does three durable steps:
+
+1. **Filled.** `next-<number>` gets all that a voter has before it starts: its identity with the ID that it keeps, the list `group-voters`, a published base at S, the witness and the install position S, and a Raft directory with an empty log, the term of S and no vote. The base has the same data and the same outcomes of mutations, under the identity of the new group and without the end of the old one. Its tables are hard links.
+2. **Appeared.** One rename makes it `group-<number>`.
+3. **Raised.** The record gets the number. Only then is the voter in the new group.
+
+The directory of the old group is only read.
+
+| What a node finds | Result |
+| --- | --- |
+| `next-<number>` | Never had a name, so it is removed. The step is done again |
+| A directory above the record | Used as it is, and the record is raised. The record may be what was lost |
+| The record names a group without a directory | Refused. That group is not created again |
+| A record that says 0 next to a later group, or a directory that belongs to another group | Refused |
+
+A step that this group cannot take, that does not name this voter, or that is not the one in the image changes nothing.
+
+| Case | Test |
+| --- | --- |
+| The new base, log, vote, witness and voter ID, checked as a restart does; retries across S; the old directory is unchanged; two steps in a row | `SuccessorDirectoryTest` |
+| A stop after each step, tried again by the same process and by the next one; each row of the table above | `SuccessorDirectoryTest` |
+| The same with a power loss that drops every write that was not synced | `SuccessorDirectoryDiskFaultIT` (Linux) |
 
 ### Requests, leaders and shared limits
 
