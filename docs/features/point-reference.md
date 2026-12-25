@@ -780,7 +780,7 @@ Otherwise the store keeps the step with the state at S, and from then on:
 - **Every request is refused** with `UNAVAILABLE` / `GROUP_ENDED`, by every voter that knows the end. One that was already in the log gets the same answer when it is applied. Neither had an effect. A request that was applied before S gets its result, also if the answer leaves later. A scan over several groups is the exception: if one of them has ended, it fails with `SCAN_SNAPSHOT_UNAVAILABLE` at the end of its wait of 5 s (M2B-05).
 - **Open scans end** with `SCAN_RESTART_REQUIRED`: no marker of this group can prove their pages any more.
 - A restart, a replay and an install find the end in the image or in the log.
-- **Known gap:** a voter whose base is damaged and whose log also lost its last entries cannot rebuild itself in a group that has ended. The mark of the synced log names an entry after S, and no image ever reaches it. Its data is complete on the other voters. A voter whose base holds the end goes on without its old log ([below](#going-on-in-the-next-group)). One that has neither needs the state from a peer (M2B-03d).
+- **Known gap:** a voter whose base is damaged and whose log also lost its last entries cannot rebuild itself in a group that has ended. The mark of the synced log names an entry after S, and no image ever reaches it. Its data is complete on the other voters. A voter whose base holds the end goes on without its old log ([below](#going-on-in-the-next-group)). One that has neither [joins the next group](#joining-a-later-group) if that one names it.
 
 | Case | Test |
 | --- | --- |
@@ -819,18 +819,18 @@ A step that this group cannot take, that does not name this voter, or that is no
 The host moves each voter by itself ([ADR 0014](../adr/0014-membership-change.md) decisions 5 and 8, M2B-03c). The range has the same slot, the same place among the limits of the process and the same ID for clients before and after.
 
 1. **`MOVING`.** The voter has applied the end, or an install brought it. If the step names it, the host publishes an image at S and fills the [directory of the next group](#the-directory-of-the-next-group). The old instance still runs, so that it can give the others what they need.
-2. **It waits until the voters that go on know the end too**, at most 30 s. A follower hears only from a later message that an entry is committed. If the third voter is dead and the leader left at once, the follower could never learn it from the old group. The wait is that long because a follower that was cut off for a moment heard of the end only 10 s after the path was back. If the wait ends without an answer, the host logs who may not know the end. Knowing is not durable: a follower that stops before it has an image at S, or that never answers, is left behind and counts as a voter that missed the end (M2B-03d).
+2. **It waits until the voters that go on know the end too**, at most 30 s. A follower hears only from a later message that an entry is committed. If the third voter is dead and the leader left at once, the follower could never learn it from the old group. The wait is that long because a follower that was cut off for a moment heard of the end only 10 s after the path was back. If the wait ends without an answer, the host logs who may not know the end. Knowing is not durable: a follower that stops before it has an image at S is left behind and [joins the next group](#joining-a-later-group) when it is back. For a voter that does not even answer the wait lasts about 2 to 4 s.
 3. **It leaves the old group.** The instance ends as one that failed stop does: only after nothing of it can write any more. If it fails before that, it leaves at once, and a fresh one starts from what is durable.
 4. **It serves in the next group** (`SERVING`). Two voters are enough.
 5. **The directories of older groups go** once the voter has applied an entry of the new group. Until then a voter may hold the only copy of the state at S.
 
-A voter that the step does not name becomes `ENDED`. It keeps its state, answers its old group and does not count as serving. Nothing deletes it yet (M2B-03d).
+A voter that the step does not name becomes `ENDED`. It keeps its state, answers its old group and does not count as serving or among the voters that the node has room for. The host never deletes it; the command for that comes with M2B-04.
 
 A stop at any point is finished at the next start. Before it starts anything of the old group, the host looks for the end in the voter's own image; if it is there, the old group does not start again and its log is not read. Without such an image the old group starts, and the voter finds the end in its log. A damaged image is left to the start of the old group, which gets another one from a peer.
 
 If the next group cannot be prepared, for example because the volume is full, the voter restarts and tries again with growing pauses. An I/O error stops the process.
 
-**Limits.** Clients find the group only on nodes that the keyspace map names for the range (M2B-05). A voter that was away while the others left waits: the old group has no majority any more, and it cannot fetch the state yet (M2B-03d).
+**Limits.** Clients find the group only on nodes that the keyspace map names for the range (M2B-05).
 
 | Case | Test |
 | --- | --- |
@@ -839,6 +839,33 @@ If the next group cannot be prepared, for example because the volume is full, th
 | Two steps in a row; the older directories go | `NextGroupIT` |
 | Both hosts close at each step; the process of one dies at each step | `NextGroupIT` |
 | The own image holds the end, or is damaged: each kind of file lost, cut and changed | `SuccessorDirectoryTest` |
+
+### Joining a later group
+
+Three kinds of voters cannot go on by themselves: a new one, one that was away when its group ended, and a first voter that had not begun by then. They get the state from a voter of the later group ([ADR 0014](../adr/0014-membership-change.md) decisions 3, 5 and 8, M2B-03d).
+
+**Preparing.** `RatisPointHost.prepare` is the request of an operator. The node draws the voter's ID, writes it to `voter-prepared` and the record with the number 0, and returns the ID, which the step then names. The voter is `PREPARED`: it runs nothing and waits. Repeating the request returns the same ID. A node that has or had a voter of the range refuses, and a prepared voter founds nothing. The node need not be in the keyspace map; `hisardb.point.host.voters` says for how many voters it has room, by default as many as the map gives it.
+
+**Asking.** Every 500 ms a node asks for each of its voters that may have missed something: one that is prepared, is founded, starts, or knows no leader. `hisardb.v1.NewestGroup/Ask` goes to the first voters of the map and to those of the newest group that the voter knows, and takes at most 1 s. The answer is the step that led to the newest group that the other node knows. A step is committed before anybody tells of it, so an answer is never wrong and only possibly old. The highest number wins, and a voter can skip groups.
+
+**Joining.** If the newest group names the voter's node and ID, the voter becomes `MOVING` and fetches a base of that group from its other voters in turn, with the limits of a [rebuild](#rebuild-a-damaged-base-from-a-peer). Its old instance runs until the base is here and whole. Then the directory appears, the record is raised and the group starts, exactly as for a voter that stays. The log is empty, the term is that of the base, and there is no vote: the voter has promised nothing in that group before. If no voter gives the state, nothing has changed, and the voter tries again.
+
+- **A voter with another ID does not join.** A node that lost its disk and is prepared again waits until a step names its new ID.
+- **A voter that is not named** by the newest group becomes `ENDED`.
+- **A voter that cannot start in its old group**, for example because its base is damaged, joins as soon as it hears of a later group that names it. A rebuild for the old group ends then.
+- **Giving up a founding** and joining exclude each other.
+
+**Limits.** The answers are not authenticated until peers use mutual TLS (M3-04). If all first voters of the map were replaced, a node that knows no later group finds nobody to ask (M2B-05). A joining voter fetches the whole base, also if it has most of it (M2B-04). A group begins only when its three first voters run, so a first voter that has not begun when its group ends does not occur in normal operation; the test goes around that check.
+
+| Case | Test |
+| --- | --- |
+| A prepared voter joins while writers run; then the range loses another node; a restart of all | `NewVoterIT` |
+| It closes before it is named and at each step | `NewVoterIT` |
+| A source fails in the middle of a file | `NewVoterIT` |
+| A voter returns after two steps, named or not; a node with a lost disk gets a new voter | `NewVoterIT` |
+| Another ID; a damaged base and nobody of the old group; a first voter that never began; a failure during the fetch | `NewVoterIT` |
+| A stop after each durable step, a source that fails or sends another state, a step that does not name the voter | `LaterGroupDirectoryTest` |
+| The same with a power loss that drops every write that was not synced | `LaterGroupDiskFaultIT` (Linux) |
 
 ### Requests, leaders and shared limits
 

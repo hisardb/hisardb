@@ -1,0 +1,273 @@
+package io.github.hisardb.point;
+
+import static io.github.hisardb.point.SuccessorDirectoryTest.CLUSTER;
+import static io.github.hisardb.point.SuccessorDirectoryTest.END;
+import static io.github.hisardb.point.SuccessorDirectoryTest.FIRST;
+import static io.github.hisardb.point.SuccessorDirectoryTest.NO_HOOK;
+import static io.github.hisardb.point.SuccessorDirectoryTest.OWNERSHIP;
+import static io.github.hisardb.point.SuccessorDirectoryTest.RANGE;
+import static io.github.hisardb.point.SuccessorDirectoryTest.SECOND;
+import static io.github.hisardb.point.SuccessorDirectoryTest.THIRD;
+import static io.github.hisardb.point.SuccessorDirectoryTest.files;
+import static io.github.hisardb.point.SuccessorDirectoryTest.group;
+import static io.github.hisardb.point.SuccessorDirectoryTest.put;
+import static io.github.hisardb.point.SuccessorDirectoryTest.refused;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.util.SizeInBytes;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+
+/** How a voter joins a later group of its range with a state that another voter gives it (ADR 0014, M2B-03d). */
+class LaterGroupDirectoryTest {
+    @TempDir
+    Path directory;
+
+    /** Where the voter comes from. */
+    enum Kind { PREPARED, MISSED_THE_END, NEVER_BEGAN }
+
+    /** The voter that joins, on node d or b, and the one on node a that has the state. */
+    static final class Joining implements AutoCloseable {
+        final Path root;
+        final RaftPeerId node;
+        final ByteString id;
+        final SuccessorDirectoryTest.Voter other;
+        final Succession step;
+
+        Joining(Path directory, Path root, Kind kind) throws IOException {
+            this.root = root;
+            node = RaftPeerId.valueOf(kind == Kind.PREPARED ? "d" : "b");
+            try (var range = kind == Kind.PREPARED ? prepare(NO_HOOK)
+                    : RangeDirectory.found(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK)) {
+                id = range.held().voterId();
+                other = kind == Kind.PREPARED
+                        ? new SuccessorDirectoryTest.Voter(directory.resolve("a"), SuccessorDirectoryTest.id(2), id)
+                        : new SuccessorDirectoryTest.Voter(directory.resolve("a"), id, SuccessorDirectoryTest.id(4));
+                step = other.step;
+                if (kind != Kind.PREPARED) {
+                    range.fix(new TreeMap<>(Map.of("a", step.voters().getFirst().id(), "b", id, "c",
+                            SuccessorDirectoryTest.id(3))));
+                }
+                if (kind == Kind.MISSED_THE_END) {
+                    range.begin();
+                }
+            }
+            try (var range = other.open(NO_HOOK)) {
+                other.succeed(range);
+            }
+        }
+
+        RangeDirectory prepare(RangeDirectory.Hook hook) throws IOException {
+            return RangeDirectory.prepareToBeNamed(root, node, FIRST, CLUSTER, OWNERSHIP, hook);
+        }
+
+        RangeDirectory open(RangeDirectory.Hook hook) throws IOException {
+            return RangeDirectory.open(root, node, FIRST, CLUSTER, OWNERSHIP, hook);
+        }
+
+        /** What the voter on node a has published in the second group, as a transfer brings it. */
+        CheckpointStage.Staged fetch(CheckpointManifest.Identity identity, Path stage, long maxBytes) throws IOException {
+            try (var images = CheckpointPublisher.open(other.root.resolve("group-2").resolve(BaseRebuild.ROOT), identity,
+                    maxBytes)) {
+                Path image = images.current().orElseThrow().directory();
+                try (var walk = Files.walk(image)) {
+                    for (Path file : walk.toList()) {
+                        Files.copy(file, stage.resolve(image.relativize(file).toString()));
+                    }
+                }
+            }
+            return CheckpointStage.verify(stage, identity, maxBytes);
+        }
+
+        void follow(RangeDirectory range) throws IOException {
+            range.follow(step, this::fetch);
+        }
+
+        /** The voter is in the second group, has promised nothing there, and starts from the state at the end. */
+        void requireJoined(RangeDirectory range) throws IOException {
+            assertEquals(new RangeDirectory.Held(id, step.membership().voters(), true, 2), range.held());
+            assertEquals(step.membership(), range.membership());
+            assertFalse(Files.exists(root.resolve(RangeDirectory.WAITING)));
+            Path own = range.groupDirectory();
+            assertEquals(root.toAbsolutePath().resolve("group-2"), own);
+            Path raft = own.resolve("raft");
+            assertEquals("term=" + END.term() + "\nvotedFor=\n",
+                    Files.readString(raft.resolve(SECOND.toString()).resolve("current").resolve("raft-meta")));
+            var successor = group(SECOND, "a", "b", "d");
+            RatisLogRecovery.syncRetained(raft, successor);
+            var accepted = RatisLogRecovery.verify(raft, successor, CLUSTER, OWNERSHIP, SizeInBytes.valueOf("4MB"),
+                    PointRecoveryWitness.load(own, CLUSTER), END, InstallRecord.read(own), null);
+            assertEquals(END.index(), accepted.replayThroughIndex());
+            var identity = LocalCheckpoints.identity(successor, CLUSTER, OWNERSHIP);
+            Path generation = own.resolve("try");
+            try (var images = CheckpointPublisher.open(own.resolve(BaseRebuild.ROOT), identity, LocalCheckpoints.MAX_BYTES);
+                    var store = CheckpointRestore.restore(images, generation, null, identity, LocalCheckpoints.MAX_BYTES,
+                            (term, index, command) -> {}, StoreMemory.DEFAULTS)) {
+                store.advance(5, END.index() + 1);
+                assertEquals(PointResult.Ack.OK, store.apply(5, 5, put("before", 1)), "a mutation from before is known");
+                assertEquals(PointResult.Rejected.MUTATION_ID_CONFLICT, store.apply(5, 6, put("other", 1)));
+            }
+            CheckpointStage.deleteTree(generation);
+        }
+
+        @Override
+        public void close() {
+            other.close();
+        }
+    }
+
+    private Joining joining(Kind kind) throws IOException {
+        return new Joining(directory, directory.resolve("range"), kind);
+    }
+
+    /** A stop after each durable step: the next process joins again, or is there already. */
+    @ParameterizedTest
+    @CsvSource({"PREPARED, FILLED", "PREPARED, APPEARED", "PREPARED, RAISED", "MISSED_THE_END, FILLED",
+            "MISSED_THE_END, APPEARED", "MISSED_THE_END, RAISED", "NEVER_BEGAN, FILLED", "NEVER_BEGAN, APPEARED",
+            "NEVER_BEGAN, RAISED"})
+    void aStopAfterEachStepIsContinued(Kind kind, RangeDirectory.Step last) throws Exception {
+        try (var joining = joining(kind)) {
+            try (var range = joining.open(step -> {
+                if (step == last) {
+                    throw new IOException("stop");
+                }
+            })) {
+                assertEquals(kind == Kind.PREPARED ? 0 : 1, range.held().number());
+                assertEquals(kind == Kind.MISSED_THE_END, range.held().begun());
+                assertEquals("stop", assertThrows(IOException.class, () -> joining.follow(range)).getMessage());
+                assertNotEquals(2, range.held().number(), "nobody hears of the new group before the last step");
+            }
+            boolean appeared = last != RangeDirectory.Step.FILLED;
+            var there = appeared ? files(joining.root.resolve("group-2")) : null;
+            try (var again = joining.open(NO_HOOK)) {
+                assertFalse(Files.exists(joining.root.resolve("next-2")));
+                if (appeared) {
+                    assertEquals(there, files(joining.root.resolve("group-2")), "it is used as it is");
+                } else {
+                    assertEquals(joining.id, again.held().voterId(), "the ID never changes");
+                    assertEquals(kind == Kind.MISSED_THE_END, again.held().begun());
+                    joining.follow(again);
+                }
+                joining.requireJoined(again);
+                refused("cannot follow", () -> joining.follow(again));
+            }
+            try (var again = joining.open(NO_HOOK)) {
+                joining.requireJoined(again);
+                again.removeOlder(2);
+                assertFalse(Files.exists(joining.root.resolve("group-1")));
+            }
+            joining.open(NO_HOOK).close();
+        }
+    }
+
+    /** Until the state is here and whole the voter is what it was. */
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void aSourceThatFailsChangesNothing(Kind kind) throws Exception {
+        try (var joining = joining(kind)) {
+            var before = files(joining.root);
+            before.remove("");
+            try (var range = joining.open(NO_HOOK)) {
+                var held = range.held();
+                assertEquals("gone", assertThrows(StorageErrors.TransferFailed.class, () -> range.follow(joining.step,
+                        (identity, stage, maxBytes) -> {
+                            throw new StorageErrors.TransferFailed("gone", null);
+                        })).getMessage());
+                refused("", () -> range.follow(joining.step, (identity, stage, maxBytes) -> {
+                    // The state of the group that ended.
+                    return joining.fetch(LocalCheckpoints.identity(FIRST, CLUSTER, OWNERSHIP), stage, maxBytes);
+                }));
+                assertEquals(held, range.held());
+            }
+            try (var range = joining.open(NO_HOOK)) {
+                var after = files(joining.root);
+                after.remove("");
+                assertEquals(before, after);
+                joining.follow(range);
+                joining.requireJoined(range);
+            }
+        }
+    }
+
+    @Test
+    void onlyAStepThatNamesTheVoterIsFollowed() throws Exception {
+        try (var joining = joining(Kind.PREPARED); var range = joining.open(NO_HOOK)) {
+            var voters = joining.step.voters();
+            var another = List.of(voters.get(0), voters.get(1), new Succession.Voter("d", SuccessorDirectoryTest.id(9),
+                    voters.get(2).address()));
+            var step = new Succession(RANGE, RANGE, SECOND, 2, another, "b");
+            refused("cannot follow", () -> range.follow(step, joining::fetch));
+            assertFalse(range.goesOn(step));
+
+            // It heard of the later step first.
+            var third = new Succession(RANGE, SECOND, THIRD, 3, voters, "b");
+            range.hear(third);
+            range.hear(joining.step);
+            assertEquals(third, range.newest());
+            joining.follow(range);
+            assertEquals(third, range.newest());
+            refused("cannot follow", () -> range.follow(joining.step, joining::fetch));
+        }
+    }
+
+    /** A voter is prepared once, and it is no first voter. A first voter is not prepared. */
+    @Test
+    void preparingAndFoundingExcludeEachOther() throws Exception {
+        Path root = directory.resolve("range");
+        var node = RaftPeerId.valueOf("b");
+        refused("has no voter", () -> RangeDirectory.open(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
+        ByteString id;
+        try (var range = RangeDirectory.prepareToBeNamed(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK)) {
+            id = range.held().voterId();
+            assertEquals(new RangeDirectory.Held(id, null, false, 0), range.held());
+            refused("is in no founding", range::requireNotBegun);
+            refused("is in no founding", range::abandon);
+        }
+        try (var range = RangeDirectory.prepareToBeNamed(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK)) {
+            assertEquals(id, range.held().voterId(), "the same voter");
+        }
+        refused("was prepared to replace", () -> RangeDirectory.found(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
+        Path file = root.resolve(RangeDirectory.WAITING);
+        byte[] whole = Files.readAllBytes(file);
+        byte[] damaged = whole.clone();
+        damaged[6] ^= 1;
+        Files.write(file, damaged);
+        refused("is damaged", () -> RangeDirectory.open(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
+        Files.write(file, whole);
+
+        // A stop between the two files: nobody has heard of that voter yet.
+        Files.delete(root.resolve(RangeDirectory.RECORD));
+        refused("is missing", () -> RangeDirectory.open(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
+        try (var range = RangeDirectory.prepareToBeNamed(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK)) {
+            assertNotEquals(id, range.held().voterId());
+        }
+
+        Path first = directory.resolve("first");
+        RangeDirectory.found(first, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK).close();
+        refused("has or had a voter", () -> RangeDirectory.prepareToBeNamed(first, node, FIRST, CLUSTER, OWNERSHIP,
+                NO_HOOK));
+        // The voter that served in a group whose directory and record are here.
+        try (var voter = new SuccessorDirectoryTest.Voter(directory.resolve("a"))) {
+            refused("has or had a voter", () -> RangeDirectory.prepareToBeNamed(voter.root, SuccessorDirectoryTest.LOCAL,
+                    FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
+            Files.delete(voter.root.resolve(RangeDirectory.RECORD));
+            refused("is missing", () -> RangeDirectory.prepareToBeNamed(voter.root, SuccessorDirectoryTest.LOCAL, FIRST,
+                    CLUSTER, OWNERSHIP, NO_HOOK));
+        }
+    }
+}

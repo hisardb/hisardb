@@ -28,18 +28,18 @@ import org.junit.jupiter.params.provider.CsvSource;
 /** How a voter that stays goes on in the next group of its range (ADR 0014 decision 5, M2B-03b). */
 class SuccessorDirectoryTest {
     static final RaftPeerId LOCAL = RaftPeerId.valueOf("a");
-    private static final UUID RANGE = new UUID(0, 1);
-    private static final UUID SECOND = new UUID(2, 2);
-    private static final UUID THIRD = new UUID(3, 3);
-    private static final RaftGroup FIRST = group(RANGE, "a", "b", "c");
-    private static final ByteString CLUSTER = ByteString.copyFrom(new byte[16]);
-    private static final Ownership OWNERSHIP = new Ownership(1, ByteString.copyFrom(new byte[32]), RANGE,
+    static final UUID RANGE = new UUID(0, 1);
+    static final UUID SECOND = new UUID(2, 2);
+    static final UUID THIRD = new UUID(3, 3);
+    static final RaftGroup FIRST = group(RANGE, "a", "b", "c");
+    static final ByteString CLUSTER = ByteString.copyFrom(new byte[16]);
+    static final Ownership OWNERSHIP = new Ownership(1, ByteString.copyFrom(new byte[32]), RANGE,
             ByteString.EMPTY, null);
     private static final long TIME = 10_000;
     private static final PointCommand.Bootstrap BOOTSTRAP = new PointCommand.Bootstrap(CLUSTER, TIME);
     /** The term and the index of the entry that ends the first group. */
-    private static final PointRecoveryWitness.Position END = new PointRecoveryWitness.Position(4, 3);
-    private static final RangeDirectory.Hook NO_HOOK = step -> {};
+    static final PointRecoveryWitness.Position END = new PointRecoveryWitness.Position(4, 3);
+    static final RangeDirectory.Hook NO_HOOK = step -> {};
 
     @TempDir
     Path directory;
@@ -52,17 +52,22 @@ class SuccessorDirectoryTest {
         private final CheckpointManifest.Identity identity;
 
         Voter(Path root) throws IOException {
+            this(root, id(2), id(4));
+        }
+
+        /** With the IDs of the voters on the nodes b and d. */
+        Voter(Path root, ByteString b, ByteString d) throws IOException {
             this.root = root;
             var voters = new TreeMap<String, ByteString>();
             try (var range = RangeDirectory.found(root, LOCAL, FIRST, CLUSTER, OWNERSHIP, NO_HOOK)) {
                 voters.put("a", range.held().voterId());
-                voters.put("b", id(2));
+                voters.put("b", b);
                 voters.put("c", id(3));
                 range.fix(voters);
                 range.begin();
             }
             step = new Succession(RANGE, RANGE, SECOND, 2, List.of(voter("a", voters.get("a")),
-                    voter("b", id(2)), voter("d", id(4))), "b");
+                    voter("b", b), voter("d", d)), "b");
             identity = LocalCheckpoints.identity(FIRST, CLUSTER, OWNERSHIP);
             Path group = root.resolve("group-1");
             images = CheckpointPublisher.create(group.resolve(BaseRebuild.ROOT), identity, LocalCheckpoints.MAX_BYTES);
@@ -107,7 +112,7 @@ class SuccessorDirectoryTest {
         }
     }
 
-    private static RaftGroup group(UUID id, String... nodes) {
+    static RaftGroup group(UUID id, String... nodes) {
         return RaftGroup.valueOf(RaftGroupId.valueOf(id), java.util.Arrays.stream(nodes).map(node -> RaftPeer.newBuilder()
                 .setId(node).setAddress("127.0.0.1:" + (100 + node.charAt(0))).build())
                 .toList());
@@ -123,20 +128,20 @@ class SuccessorDirectoryTest {
                 .sorted().toList();
     }
 
-    private static ByteString id(int value) {
+    static ByteString id(int value) {
         byte[] bytes = new byte[VoterId.BYTES];
         bytes[0] = (byte) value;
         return ByteString.copyFrom(bytes);
     }
 
-    private static PointCommand.Put put(String value, int mutation) {
+    static PointCommand.Put put(String value, int mutation) {
         var mutationId = java.nio.ByteBuffer.allocate(16).putLong(TIME << 16 | 0x7000L).putLong(Long.MIN_VALUE | mutation);
         return new PointCommand.Put(ByteString.copyFromUtf8("key-" + mutation), ByteString.copyFromUtf8(value), CLUSTER,
                 ByteString.copyFrom(mutationId.array()), TIME);
     }
 
     /** What a file is, so that a rewritten or replaced one is noticed. */
-    private static Map<String, String> files(Path root) throws IOException {
+    static Map<String, String> files(Path root) throws IOException {
         var found = new TreeMap<String, String>();
         try (var walk = Files.walk(root)) {
             for (Path file : walk.toList()) {
@@ -520,7 +525,7 @@ class SuccessorDirectoryTest {
         }
     }
 
-    private static void refused(String reason, org.junit.jupiter.api.function.Executable action) {
+    static void refused(String reason, org.junit.jupiter.api.function.Executable action) {
         var refusal = assertThrows(StorageErrors.CheckFailed.class, action);
         assertTrue(refusal.getMessage().contains(reason), refusal.getMessage());
     }
