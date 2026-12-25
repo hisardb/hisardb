@@ -136,7 +136,7 @@ jobs:
           HISTORY_SECONDS: ${{ inputs.history_seconds || '60' }}
           HISTORY_SEEDS: ${{ inputs.history_seeds }}
         run: |
-          case "$(uname -r)" in *aws*) ;; *) echo "PROBE not on AWS"; exit 0;; esac
+          case "$(uname -r)" in *aws*) ;; *) echo "PROBE not on AWS";; esac
           bash scripts/research/watch_probe.sh &
           trap 'kill %1 || true' EXIT
           mvn -B -ntp -pl server -am clean verify \
