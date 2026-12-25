@@ -65,9 +65,10 @@ final class RatisPointHost implements AutoCloseable {
     private static final Duration SUCCEED_DEADLINE = Duration.ofMinutes(1);
     /**
      * How long a voter of a group that has ended waits for the other voters that go on ({@link
-     * RatisPointNode#awaitEndKnownTo}). A voter that does not answer for so long is away, and catches up from a peer.
+     * RatisPointNode#awaitEndKnownTo}). A follower that was cut off for a moment hears of the last commit only after the
+     * pause of the leader's appender, which took 10 s in a test, or after an election.
      */
-    private static final Duration END_KNOWN_DEADLINE = Duration.ofSeconds(2);
+    private static final Duration END_KNOWN_DEADLINE = Duration.ofSeconds(30);
 
     private static final System.Logger LOG = System.getLogger(RatisPointHost.class.getName());
 
@@ -805,8 +806,13 @@ final class RatisPointHost implements AutoCloseable {
                     return;
                 }
                 synchronized (this) {
-                    if (state != State.SERVING && state != State.ENDED) {
-                        // The host closes the voter, or it leaves the group anyway.
+                    if (state != State.SERVING && state != State.ENDED || node != ending) {
+                        // The host closes the voter, or it leaves the group anyway, or did so already.
+                        LOG.log(System.Logger.Level.WARNING, "An instance of the voter of " + groupId()
+                                + " failed on its way out: " + reason, cause);
+                        if (state == State.MOVING && node == ending) {
+                            failure = cause == null ? new IllegalStateException(reason) : cause;
+                        }
                         return;
                     }
                     state = State.RETIRING;
@@ -877,7 +883,12 @@ final class RatisPointHost implements AutoCloseable {
                     hook.at(groupId(), Step.FILLED);
                     var staying = new java.util.HashSet<>(step.membership().voters().keySet());
                     staying.retainAll(ending.machine().membership().voters().keySet());
-                    ending.awaitEndKnownTo(staying, System.nanoTime() + END_KNOWN_DEADLINE.toNanos(), () -> closed);
+                    var unaware = ending.awaitEndKnownTo(staying, System.nanoTime() + END_KNOWN_DEADLINE.toNanos(),
+                            () -> closed);
+                    if (!unaware.isEmpty()) {
+                        LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " leaves its group although "
+                                + unaware + " may not know that it has ended");
+                    }
                 } catch (IOException | RuntimeException failed) {
                     if (StorageErrors.isIoError(failed)) {
                         throw failed;
@@ -926,7 +937,9 @@ final class RatisPointHost implements AutoCloseable {
          */
         private void forgetOlder(RatisPointNode serving) {
             try {
-                var from = range.keepsOlderUntilBeyond();
+                // Of the group of this instance: the voter may go on in a later one meanwhile.
+                long number = serving.machine().membership().number();
+                var from = range.keepsOlderUntilBeyond(number);
                 if (from.isEmpty()) {
                     return;
                 }
@@ -938,7 +951,7 @@ final class RatisPointHost implements AutoCloseable {
                         TimeUnit.MILLISECONDS.timedWait(this, 200);
                     }
                 }
-                range.removeOlder();
+                range.removeOlder(number);
                 hook.at(groupId(), Step.FORGOTTEN);
             } catch (StorageErrors.Inactive closing) {
                 // The next start does it.

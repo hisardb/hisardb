@@ -466,29 +466,29 @@ final class RangeDirectory implements AutoCloseable {
     }
 
     /**
-     * The index of the entry that the group began with, while the directories of older groups are still here; otherwise
-     * empty. They may go once the group has committed a later entry (ADR 0014 decision 8).
+     * The index of the entry that the group with this number began with, if the voter is in it and the directories of
+     * older groups are still here; otherwise empty. They may go once the group has committed a later entry (ADR 0014
+     * decision 8).
      */
-    synchronized java.util.OptionalLong keepsOlderUntilBeyond() throws IOException {
+    synchronized java.util.OptionalLong keepsOlderUntilBeyond(long number) throws IOException {
         var in = place;
-        if (closed || in.from() == null || older().isEmpty()) {
+        if (closed || in.number() != number || in.from() == null || olderThan(number).isEmpty()) {
             return java.util.OptionalLong.empty();
         }
         return java.util.OptionalLong.of(in.from().index());
     }
 
     /** Deletes the directories of the groups before this one. Only for a caller that knows that this one has committed. */
-    synchronized void removeOlder() throws IOException {
+    synchronized void removeOlder(long number) throws IOException {
         requireOpen();
-        for (Path directory : older()) {
+        for (Path directory : olderThan(number)) {
             CheckpointStage.deleteTree(directory);
         }
         StoreGenerations.syncDirectory(root);
     }
 
-    private List<Path> older() throws IOException {
-        long current = place.number();
-        return groups().stream().filter(number -> number < current).map(this::groupDirectory).toList();
+    private List<Path> olderThan(long number) throws IOException {
+        return groups().stream().filter(older -> older < number).map(this::groupDirectory).toList();
     }
 
     /** From now on the voter is in the group with this number, whose directory is complete. */

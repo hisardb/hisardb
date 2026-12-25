@@ -413,26 +413,25 @@ class SuccessorDirectoryTest {
         }
     }
 
-    /** The third group is found from its own directory: the keyspace map knows only the first one. */
     /** The host asks for it before it starts anything of the old group. */
     @Test
     void theOwnImageAtTheEndIsEnough() throws Exception {
         try (var voter = new Voter(directory.resolve("range"))) {
             voter.release();
             try (var range = voter.open(NO_HOOK)) {
-                assertTrue(range.keepsOlderUntilBeyond().isEmpty(), "the first group has none before it");
+                assertTrue(range.keepsOlderUntilBeyond(1).isEmpty(), "the first group has none before it");
                 assertTrue(range.succeedFromBase(StoreMemory.DEFAULTS));
                 voter.take();
                 requireSecondGroup(voter, range);
                 voter.release();
                 assertFalse(range.succeedFromBase(StoreMemory.DEFAULTS), "the next group has not ended");
-                assertEquals(END.index(), range.keepsOlderUntilBeyond().orElseThrow());
+                assertEquals(END.index(), range.keepsOlderUntilBeyond(2).orElseThrow());
             }
             try (var range = voter.open(NO_HOOK)) {
-                assertEquals(END.index(), range.keepsOlderUntilBeyond().orElseThrow(), "also after a restart");
-                range.removeOlder();
+                assertEquals(END.index(), range.keepsOlderUntilBeyond(2).orElseThrow(), "also after a restart");
+                range.removeOlder(2);
                 assertFalse(Files.exists(voter.root.resolve("group-1")));
-                assertTrue(range.keepsOlderUntilBeyond().isEmpty());
+                assertTrue(range.keepsOlderUntilBeyond(2).isEmpty());
             }
             try (var range = voter.open(NO_HOOK)) {
                 assertEquals(2, range.membership().number());
@@ -480,6 +479,7 @@ class SuccessorDirectoryTest {
         }
     }
 
+    /** The third group is found from its own directory: the keyspace map knows only the first one. */
     @Test
     void aSecondStepFollowsTheFirst() throws Exception {
         try (var voter = new Voter(directory.resolve("range"))) {
@@ -503,6 +503,12 @@ class SuccessorDirectoryTest {
                             StoreMemory.DEFAULTS);
                 }
                 assertEquals(3, range.membership().number());
+                // An instance of the second group that is late knows nothing of the third one.
+                assertTrue(range.keepsOlderUntilBeyond(2).isEmpty());
+                range.removeOlder(2);
+                assertFalse(Files.exists(voter.root.resolve("group-1")));
+                assertTrue(Files.exists(own), "the second group may still run");
+                assertEquals(6, range.keepsOlderUntilBeyond(3).orElseThrow());
             }
             try (var range = voter.open(NO_HOOK)) {
                 assertEquals(described(group(THIRD, "a", "c", "d")), described(range.group()));
