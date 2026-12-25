@@ -232,13 +232,15 @@ Evidence: two tests of `RaftLogSharedSyncTest`, one with a full queue and a fail
 
 ### Amendment: a log task that cannot be queued ends the log (M1-58; proposed)
 
-If the thread of an append is interrupted while it waits for room in the full log queue, or the log worker has died, the task is not queued. Ratis then closes the server on that thread, which holds the log's write lock and maybe the server's monitor. The close waits for the log appenders and the updater, and one of them may wait for that lock.
+If the thread of an append is interrupted while it waits for room in the full log queue, the task is not queued. Ratis then closes the server on that thread, which holds the log's write lock and maybe the server's monitor. The close waits for the log appenders and the updater, and one of them may wait for that lock.
 
-The server now closes on a thread of its own. Another append can therefore come before the close. Its entries could follow a missing step: after a roll that was not queued, the next entries still fit the last written one, and would be acknowledged in a segment layout that a restart may refuse. So the worker fails every task that it takes after a task was lost, as it does after a failed write. The future of the lost task fails once the server has closed; Ratis leaves it open for good.
+The server now closes on a thread of its own. Another append can therefore come before the close. Its entries could follow a missing step: after a roll that was not queued, the next entries still fit the last written one, and would be acknowledged in a segment layout that a restart may refuse. A lost write followed by a roll can leave a gap between two segments. So the worker fails every task that it takes after a task was lost, as it does after a failed write. The future of the lost task fails after the call that closes the server; Ratis leaves it open for good. The marker of an install is the exception: its future fails at once, because the install waits for it with the server's monitor.
+
+**Consequence.** On a leader the first queued write that fails closes the log while the server's close may still wait for the updater. If the updater then has committed entries to read, it fails and the close waits for good (M1-56). In normal operation the fail stop ends the process first. A retirement runs into its deadline, and an orderly close of a voter without a host has no limit. No HisarDB or Ratis code is known to interrupt such an append.
 
 **Alternative.** Only moving the close to another thread: a test then has an entry flushed after a lost roll.
 
-Evidence: two tests of `RaftLogSharedSyncTest`, for a lost write and for a lost roll. Each part of the change, taken out, makes at least one of them fail.
+Evidence: three tests of `RaftLogSharedSyncTest`, for a lost write, a lost roll and a lost marker. Each part of the change, taken out, makes at least one of them fail. An independent review found no entry that counts after a lost task. Its probe ran 80 rounds with random rolls, truncations and interrupts: none left a damaged log, against 7 when the worker did not refuse the later tasks.
 
 ## Alternatives considered
 

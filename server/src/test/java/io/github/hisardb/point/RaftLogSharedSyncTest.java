@@ -50,6 +50,7 @@ class RaftLogSharedSyncTest {
 
     private final Flushes flushes = new Flushes();
     private int queueElements = 4_096;
+    private volatile CountDownLatch serverMayClose = new CountDownLatch(0);
     private final AtomicReference<Thread> closedBy = new AtomicReference<>();
     private final java.util.concurrent.atomic.AtomicInteger serverCloses =
             new java.util.concurrent.atomic.AtomicInteger();
@@ -368,6 +369,39 @@ class RaftLogSharedSyncTest {
         }
     }
 
+    /** An install waits for its marker with the server's monitor, so it must not wait for the server's close. */
+    @Test
+    void anInstallWhoseMarkerIsNotQueuedEndsBeforeTheServerCloses() throws Exception {
+        queueElements = 1;
+        try (var storage = storage(); var log = log(storage)) {
+            flushes.hold();
+            log.appendEntry(entry(0, 1, 100));
+            assertEquals(0, flushes.next());
+            log.appendEntry(entry(1, 1, 100));
+            serverMayClose = new CountDownLatch(1);
+            try {
+                var failure = new AtomicReference<Throwable>();
+                var installing = Thread.ofPlatform().daemon().start(() -> {
+                    try {
+                        log.onSnapshotInstalled(5);
+                    } catch (Throwable expected) {
+                        failure.set(expected);
+                    }
+                });
+                for (int i = 0; !waitsForRoom(installing) && i < 1_000; i++) {
+                    TimeUnit.MILLISECONDS.sleep(10);
+                }
+                assertTrue(waitsForRoom(installing), "the marker waits for room in the queue");
+                installing.interrupt();
+                assertTrue(installing.join(java.time.Duration.ofSeconds(10)), "the install ends");
+                assertTrue(failure.get() instanceof IllegalStateException, "the install fails: " + failure.get());
+            } finally {
+                serverMayClose.countDown();
+                flushes.release(1_000);
+            }
+        }
+    }
+
     /** Closing the server waits for its monitor and for the log's lock, which an append that waits for room may hold. */
     @Test
     void theWorkerDoesNotCloseTheServerOnItsOwnThread() throws Exception {
@@ -538,6 +572,7 @@ class RaftLogSharedSyncTest {
                     case "close" -> {
                         serverCloses.incrementAndGet();
                         closedBy.set(Thread.currentThread());
+                        serverMayClose.await();
                         yield null;
                     }
                     default -> throw new UnsupportedOperationException(method.toString());

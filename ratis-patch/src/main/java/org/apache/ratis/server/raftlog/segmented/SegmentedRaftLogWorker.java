@@ -503,13 +503,16 @@ class SegmentedRaftLogWorker {
    * HisarDB patch (M1-58): a task that could not be queued. Upstream closes the server here, while the caller holds the
    * log's write lock and maybe the server's monitor, and the close may wait for a thread that waits for one of them. The
    * close now runs on a thread of its own, so another append may come first. It must not count, since the files lack
-   * the step of this task: every task that is queued from now on fails.
+   * the step of this task: every task that the worker has not taken yet fails.
    */
   private void lostTask(Task task, Exception e) {
     // Not the task's own text, which can fail for an entry.
     final RaftLogIOException lost = new RaftLogIOException(
         name + ": failed to queue " + task.getClass().getSimpleName() + " at index " + task.getEndIndex(), e);
     lostTaskException = lost;
+    if (task instanceof InstallMarker) {
+      abandon(task, lost); // its install waits with the server's monitor, which the close may need
+    }
     new Thread(() -> {
       try {
         Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
