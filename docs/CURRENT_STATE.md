@@ -245,7 +245,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2B-02 is done** (December 25, 2026): a cluster with a keyspace map is [founded](features/point-reference.md#founding-the-ranges) with an explicit step, and a node that lost its disk never votes again under its old name.
 
-**Resume:** M2B-03a, the last entry of a group and the store that stays at S. First action: give the range and the Raft group two values in `Ownership`, then add `Succeed` to `PointCommand` and `RocksPointStore`. Then M2B-03b to M2B-03d and the rest of M2B in the [backlog](BACKLOG.md). Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
+**M2B-03a is done** (December 25, 2026): `Succeed` ends a group, and after it nothing changes the store ([the end of a group](features/point-reference.md#the-end-of-a-group)). No client can send it and no voter goes on in the next group yet.
+
+**Resume:** M2B-03b, the directory of the next group (branch `m2b-03b`). Then M2B-03c, the host that ends the old group and starts the next one (branch `m2b-03c`), M2B-03d and the rest of M2B in the [backlog](BACKLOG.md). Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
