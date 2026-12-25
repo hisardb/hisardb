@@ -48,6 +48,8 @@ The first version of this note looked at one step only and concluded that narrow
 
 ## Recommendation
 
+Approved by the maintainer on December 26, 2026.
+
 Take the rule of the code. It needs no second kind of transfer and no second way to build a base: a voter gives the state only to voters of its own group, and that is enough because the new one joins that group on its way. The price is a copy that is of use only for a moment when a voter goes through an earlier group.
 
 The check of [decision 6](../adr/0014-membership-change.md) that both voters that stay are caught up makes the first order impossible in practice, but not the second one.

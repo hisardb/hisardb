@@ -261,6 +261,8 @@ class LaterGroupDirectoryTest {
             assertEquals(List.of(second), range.offers(List.of(ended)));
             assertEquals(List.of(third, second), range.offers(List.of(ended, new NewestGroup.Answer(third, third, false))));
             assertEquals(new NewestGroup.Answer(third, null, false), range.answer());
+            // The end of the group before says nothing about the one that the voter joins.
+            range.ended(second);
             joining.follow(range);
             assertEquals(new NewestGroup.Answer(third, second, false), range.answer());
             assertEquals(List.of(), range.offers(List.of(ended)));
