@@ -68,6 +68,8 @@ final class RatisPointHost implements AutoCloseable {
     private static final int ROUNDS_FOR_ENDED = 20;
     /** After a later group could not give its state, a rebuild for the old group may go on this long, then longer. */
     private static final Duration REBUILD_UNDISTURBED = Duration.ofSeconds(10);
+    /** The longest deadline that a rebuild can have. A shorter limit here could cut every rebuild short. */
+    private static final Duration REBUILD_UNDISTURBED_MAX = Duration.ofDays(1);
     /**
      * How many voters this node has room for. The memory of the process is divided by it. By default as many as the
      * keyspace map gives it, so a node that is to take over voters of others needs more.
@@ -505,6 +507,7 @@ final class RatisPointHost implements AutoCloseable {
     /** Asks, for the voters that may have missed the end of their group, where their range went on. */
     private void watchNewestGroups() {
         try {
+            boolean crowded = false;
             for (int round = 0; !closed; round++) {
                 var asked = new java.util.LinkedHashMap<Slot, NewestGroup.Asked>();
                 for (var slot : slots.values()) {
@@ -514,6 +517,15 @@ final class RatisPointHost implements AutoCloseable {
                 }
                 for (var question : asked.entrySet()) {
                     question.getKey().hear(NewestGroup.answers(question.getValue()));
+                }
+                if (!crowded && round % ROUNDS_FOR_ENDED == 1) {
+                    long voters = slots.values().stream().filter(Slot::counts).count();
+                    crowded = voters > limits.voters();
+                    if (crowded) {
+                        LOG.log(System.Logger.Level.WARNING, "The node has " + voters + " voters and was opened for "
+                                + limits.voters() + ", so together they may use more memory than planned. Raise "
+                                + VOTERS_KEY);
+                    }
                 }
                 Thread.sleep(ASK_INTERVAL.toMillis());
             }
@@ -638,12 +650,10 @@ final class RatisPointHost implements AutoCloseable {
         /** The later groups whose state another node gave to this voter when it was asked last, the newest first. */
         private List<Succession> offers = List.of();
         /** Until the next try to fetch one of them, a rebuild for the old group goes on. */
-        private final CheckpointBackoff offerPause = new CheckpointBackoff(REBUILD_UNDISTURBED, Duration.ofMinutes(30),
+        private final CheckpointBackoff offerPause = new CheckpointBackoff(REBUILD_UNDISTURBED, REBUILD_UNDISTURBED_MAX,
                 System::nanoTime);
         /** The voter's own log holds the end, so its next start needs no other voter's state. */
         private boolean knowsEnd;
-        /** The newest offer that has cut the pause between two starts short. */
-        private long pauseCutFor;
         /** The operator gives up the founding, so the voter joins nothing meanwhile. */
         private boolean beingGivenUp;
         /** An instance could not be stopped, so nobody else may take the directory while the process lives. */
@@ -733,9 +743,8 @@ final class RatisPointHost implements AutoCloseable {
         }
 
         /**
-         * Whether one of the {@code unaware} nodes answers and does not know of the step. Those that know it are taken out:
-         * a voter that has gone on already is not in the old group any more, and one that has only heard of the step gets
-         * the state from this voter once that has begun in the next group.
+         * Whether one of the {@code unaware} nodes answers and still needs this group. Those that do not are taken out: a
+         * voter that has gone on already is not in it any more, so its commits are not known here.
          */
         private boolean waitsForOne(Succession step, java.util.Set<String> unaware) throws InterruptedException {
             var asked = step.voters().stream().filter(voter -> unaware.contains(voter.node())).toList();
@@ -744,7 +753,7 @@ final class RatisPointHost implements AutoCloseable {
             boolean waits = false;
             for (var voter : asked) {
                 var answer = answers.get(voter.address());
-                if (answer != null && answer.newest() != null && answer.newest().number() >= step.number()) {
+                if (answer != null && answer.isDoneBefore(step)) {
                     unaware.remove(voter.node());
                 } else {
                     waits |= answer != null;
@@ -770,14 +779,15 @@ final class RatisPointHost implements AutoCloseable {
             var found = opened.offers(answers.values());
             var newest = opened.newest();
             synchronized (this) {
+                boolean newer = !found.isEmpty() && (offers.isEmpty()
+                        || found.getFirst().number() > offers.getFirst().number());
                 offers = found;
                 if (closed) {
                     return;
                 }
                 if (state == State.STARTING || state == State.RECOVERING) {
                     // Whoever starts it takes the step after that. A long pause before the next try ends for it.
-                    if (state == State.RECOVERING && !found.isEmpty() && found.getFirst().number() > pauseCutFor) {
-                        pauseCutFor = found.getFirst().number();
+                    if (state == State.RECOVERING && newer) {
                         pause.succeeded();
                         notifyAll();
                     }
@@ -1208,6 +1218,9 @@ final class RatisPointHost implements AutoCloseable {
                     node = started;
                     instance.node = started;
                     instance.launched = true;
+                    if (range != null) {
+                        range.serves(started == null ? 0 : range.membership().number());
+                    }
                     if (started != null) {
                         state = State.SERVING;
                         servingSince = System.nanoTime();
@@ -1247,6 +1260,9 @@ final class RatisPointHost implements AutoCloseable {
                     }
                     state = State.RETIRING;
                     node = null;
+                    if (range != null) {
+                        range.serves(0);
+                    }
                     retirements++;
                     failure = cause;
                     supervisor = Thread.currentThread();
@@ -1359,6 +1375,7 @@ final class RatisPointHost implements AutoCloseable {
                     return;
                 }
                 node = null;
+                range.serves(0);
             }
             if (ending != null) {
                 retire(ending, ending.logOpen() ? (Long) System.nanoTime() : instance.logOpenAt);
@@ -1385,7 +1402,8 @@ final class RatisPointHost implements AutoCloseable {
                 if (from.isEmpty()) {
                     return;
                 }
-                while (serving.machine().appliedTermIndex().getIndex() <= from.getAsLong()) {
+                // A group whose end is known has committed that. The voter may have fetched its state with the end in it.
+                while (serving.machine().appliedTermIndex().getIndex() <= from.getAsLong() && !range.knowsEndOf(number)) {
                     synchronized (this) {
                         if (closed || node != serving) {
                             return;

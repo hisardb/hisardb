@@ -160,6 +160,9 @@ class NextGroupIT {
                 cluster.await(() -> serves(cluster, host, step), "host " + host + " serves in the next group");
             }
             System.out.println("M2B-03c the follower knew the end when the leader was ready: " + (knew.get(-1) > 1));
+            // It has heard of the step from the leader meanwhile. That is no reason to leave it, or it would copy a state
+            // that it has already.
+            assertTrue(knew.containsKey(other), "the follower learned the end in its own group");
             cluster.fill(A, 100, 5, 100, written);
             cluster.requireAll(A, written);
             assertEquals(List.of(), cluster.processStops);

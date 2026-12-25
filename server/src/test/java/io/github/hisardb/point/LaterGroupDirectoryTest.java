@@ -264,11 +264,29 @@ class LaterGroupDirectoryTest {
             // The end of the group before says nothing about the one that the voter joins.
             range.ended(second);
             joining.follow(range);
+            assertEquals(new NewestGroup.Answer(third, null, false), range.answer(), "nothing runs here yet");
+            range.serves(2);
             assertEquals(new NewestGroup.Answer(third, second, false), range.answer());
             assertEquals(List.of(), range.offers(List.of(ended)));
             range.ended(third);
             assertEquals(ended, range.answer());
             assertEquals(List.of(third), List.copyOf(range.heard()));
+        }
+    }
+
+    /** For whom a voter waits before it leaves a group that has ended. */
+    @Test
+    void whoOnlyHeardOfTheStepStillNeedsTheGroup() throws Exception {
+        try (var joining = joining(Kind.PREPARED)) {
+            var second = joining.step;
+            var third = new Succession(RANGE, SECOND, THIRD, 3, second.voters(), "b");
+            assertFalse(new NewestGroup.Answer(null, null, false).isDoneBefore(second));
+            assertFalse(new NewestGroup.Answer(second, null, false).isDoneBefore(second), "it has only heard of it");
+            assertTrue(new NewestGroup.Answer(second, null, true).isDoneBefore(second), "its group told it");
+            assertTrue(new NewestGroup.Answer(second, second, false).isDoneBefore(second), "it has begun in the next one");
+            assertFalse(new NewestGroup.Answer(third, second, false).isDoneBefore(third));
+            assertFalse(new NewestGroup.Answer(third, null, true).isDoneBefore(third), "it knows the end of the first");
+            assertTrue(new NewestGroup.Answer(third, second, true).isDoneBefore(third));
         }
     }
 

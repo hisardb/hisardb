@@ -57,6 +57,15 @@ final class NewestGroup implements AutoCloseable {
      * {@code ended} says whether that voter knows that its group has ended.
      */
     record Answer(Succession newest, Succession begun, boolean ended) {
+        /**
+         * Whether that voter needs nothing more of the group that {@code step} ended: it has begun in a later one, or its
+         * own group told it of the end. To have heard of the step from another node is not enough, because then it would
+         * have to copy the state although it may have all of it.
+         */
+        boolean isDoneBefore(Succession step) {
+            return begun != null && begun.number() >= step.number()
+                    || ended && (begun == null ? 1 : begun.number()) == step.number() - 1;
+        }
     }
 
     /** Sends the question to the nodes at {@code addresses} and does not wait. */

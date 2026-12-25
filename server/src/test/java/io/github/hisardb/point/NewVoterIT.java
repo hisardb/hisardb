@@ -387,6 +387,8 @@ class NewVoterIT {
                     }
                 });
             }
+            // Otherwise the voter could learn the end from the one that is not named, and would need no fetch.
+            cluster.muted.add(A + cluster.id(gone).toString());
             cluster.recover(away);
             assertTrue(asked.await(60, TimeUnit.SECONDS), "it fetches the state");
             assertEquals(RatisPointHost.State.MOVING, cluster.status(away, A).state());

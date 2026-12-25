@@ -115,6 +115,8 @@ final class RangeDirectory implements AutoCloseable {
     /** The steps to later groups of the range that this node has heard of, by number. Not durable. */
     private final java.util.concurrent.ConcurrentSkipListMap<Long, Succession> heard =
             new java.util.concurrent.ConcurrentSkipListMap<>();
+    /** The number of the group that an instance of this voter serves in, or 0. */
+    private volatile long serving;
     /** The step that ended the group with the number before its own, as far as this voter knows. Not durable. */
     private volatile Succession end;
     /** Whoever owned the directory does not change it any more: another owner may have it. */
@@ -543,6 +545,17 @@ final class RangeDirectory implements AutoCloseable {
         }
     }
 
+    /** An instance of the voter serves in the group with this number, or none does. Only then others get the state here. */
+    void serves(long number) {
+        serving = number;
+    }
+
+    /** Whether the voter knows that the group with this number has ended. */
+    boolean knowsEndOf(long number) {
+        var last = end;
+        return last != null && last.number() == number + 1;
+    }
+
     /** The voter's group has ended with this step. */
     void ended(Succession step) {
         hear(step);
@@ -564,9 +577,7 @@ final class RangeDirectory implements AutoCloseable {
     /** What this node says to one that asks for the newest group. */
     NewestGroup.Answer answer() {
         var in = place;
-        var last = end;
-        return new NewestGroup.Answer(newest(), in.held() != null && in.held().begun() ? in.step() : null,
-                last != null && last.number() == in.number() + 1);
+        return new NewestGroup.Answer(newest(), serving == in.number() ? in.step() : null, knowsEndOf(in.number()));
     }
 
     /**
@@ -608,7 +619,11 @@ final class RangeDirectory implements AutoCloseable {
         Path base = groupDirectory().resolve(BaseRebuild.ROOT);
         try {
             var step = endIn(base);
-            if (step == null || !goesOn(step)) {
+            if (step == null) {
+                return false;
+            }
+            ended(step);
+            if (!goesOn(step)) {
                 return false;
             }
             var identity = LocalCheckpoints.identity(group(), incarnation, ownership);
