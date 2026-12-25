@@ -131,6 +131,7 @@ The nodes tell each other for each range the number, the ID and the voters of it
 ## Implementation notes
 
 - **M2B-02** (decisions 3 and 4): the [founding](../features/point-reference.md#founding-the-ranges). A node only asks the others and writes only its own state, so a confirmation is an answer that names what the sender holds durably. A voter that has begun with the same three IDs stands for both confirmations. That is how they are passed on. The voter ID applies to clusters with a keyspace map; only tests have others. Asking the nodes that are not first voters comes with M2B-05, because before a replacement exists they know nothing.
+- **M2B-03a** (decisions 1 and 2): the [end of a group](../features/point-reference.md#the-end-of-a-group). Commands carry the ID of the range, so their form does not depend on the group. Two rules came with the code: the successor's ID is neither the one of its group nor the one of the range, and the preferred leader is one of its voters. The store writes the step in the same batch as the state at S, so an image at S says that the group has ended.
 
 ## Consequences
 
