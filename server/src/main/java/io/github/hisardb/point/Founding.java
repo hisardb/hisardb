@@ -158,11 +158,13 @@ final class Founding implements AutoCloseable {
             }
         }
         if (!node.equals(answer.getNodeId()) || answer.getVoterId().size() != VoterId.BYTES
-                || voters.isEmpty() && answer.getBegun()
+                || voters.isEmpty() && answer.getBegun() || answer.getGroupNumber() < 1
+                || answer.getGroupNumber() > 1 && !answer.getBegun()
                 || !voters.isEmpty() && !answer.getVoterId().equals(voters.get(node))) {
             return null;
         }
-        return new RangeDirectory.Held(answer.getVoterId(), voters.isEmpty() ? null : voters, answer.getBegun());
+        return new RangeDirectory.Held(answer.getVoterId(), voters.isEmpty() ? null : voters, answer.getBegun(),
+                answer.getGroupNumber());
     }
 
     /** Fixes the first voters and begins, if the answers allow it. Returns why the voter cannot start yet, or null. */
@@ -187,6 +189,9 @@ final class Founding implements AutoCloseable {
             answers.forEach((node, answer) -> voters.put(node, answer.voterId()));
             for (var answer : answers.entrySet()) {
                 var fixed = answer.getValue().voters();
+                if (answer.getValue().number() > 1) {
+                    return wentOn(answer.getKey(), answer.getValue());
+                }
                 if (fixed != null && (!own.voterId().equals(fixed.get(local))
                         || silent.isEmpty() && !fixed.equals(voters))) {
                     // Fixing anything now could only add a second set that no one can start with.
@@ -205,7 +210,9 @@ final class Founding implements AutoCloseable {
         String obstacle = null;
         var unconfirmed = new ArrayList<>(silent);
         for (var answer : answers.entrySet()) {
-            if (own.voters().equals(answer.getValue().voters())) {
+            if (answer.getValue().number() > 1) {
+                obstacle = wentOn(answer.getKey(), answer.getValue());
+            } else if (own.voters().equals(answer.getValue().voters())) {
                 if (answer.getValue().begun()) {
                     range.begin();
                     return null;
@@ -229,6 +236,12 @@ final class Founding implements AutoCloseable {
 
     private static String waiting(java.util.List<String> nodes) {
         return "The founding waits for the voters on " + String.join(", ", new java.util.TreeSet<>(nodes));
+    }
+
+    /** The voters of a later group are not the first ones, also if they name this voter. */
+    private static String wentOn(String node, RangeDirectory.Held answer) {
+        return "The voter on " + node + " is in the group " + answer.number() + " of the range already. A founding makes"
+                + " only the first group, so none can add a voter to this range any more.";
     }
 
     private static String disagreement(String node, RangeDirectory.Held answer) {
@@ -289,7 +302,7 @@ final class Founding implements AutoCloseable {
             return;
         }
         var state = FoundingState.newBuilder().setNodeId(localId.toString()).setVoterId(held.voterId())
-                .setBegun(held.begun());
+                .setBegun(held.begun()).setGroupNumber(held.number());
         if (held.voters() != null) {
             held.voters().forEach((node, id) -> state.addVoters(FoundingVoter.newBuilder().setNodeId(node)
                     .setVoterId(id)));

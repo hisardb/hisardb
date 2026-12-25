@@ -39,6 +39,10 @@ record Succession(UUID rangeId, UUID ended, UUID successor, long number, List<Vo
             if (address == null || !ADDRESS.matcher(address).matches()) {
                 throw new IllegalArgumentException("A voter needs the address of its node, not '" + address + "'");
             }
+            int port = Integer.parseInt(address.substring(address.lastIndexOf(':') + 1));
+            if (port < 1 || port > 65_535) {
+                throw new IllegalArgumentException("No node can listen on the port of '" + address + "'");
+            }
             if (!KeyspaceMap.isNodeId(node) || id == null || id.size() != VoterId.BYTES) {
                 throw new IllegalArgumentException("A voter needs a node ID and " + VoterId.BYTES + " bytes of its own");
             }

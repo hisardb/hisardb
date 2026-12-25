@@ -318,6 +318,14 @@ class SuccessorDirectoryTest {
             assertEquals(ByteString.copyFrom(second), ByteString.copyFrom(Files.readAllBytes(record)), "raised again");
             assertEquals(there.keySet(), files(voter.root.resolve("group-2")).keySet());
 
+            // A record from before the first voter began, as an old copy of the volume has it.
+            Path other = directory.resolve("another-range");
+            RangeDirectory.found(other, LOCAL, FIRST, CLUSTER, OWNERSHIP, NO_HOOK).close();
+            Files.write(record, Files.readAllBytes(other.resolve(RangeDirectory.RECORD)));
+            refused("says that it never began", () -> voter.open(NO_HOOK));
+            refused("says that it never began", () -> RangeDirectory.found(voter.root, LOCAL, FIRST, CLUSTER, OWNERSHIP,
+                    NO_HOOK));
+
             Files.delete(record);
             refused("its record range-record is missing", () -> voter.open(NO_HOOK));
             refused("its record range-record is missing", () -> RangeDirectory.found(voter.root, LOCAL, FIRST, CLUSTER,

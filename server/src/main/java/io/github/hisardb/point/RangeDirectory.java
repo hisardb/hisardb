@@ -71,25 +71,35 @@ final class RangeDirectory implements AutoCloseable {
 
     /**
      * What is durable. {@code voters} maps the nodes of the group to the IDs of their voters, or is null until this
-     * voter has fixed the first ones.
+     * voter has fixed the first ones. {@code number} is the one of the group.
      */
-    record Held(ByteString voterId, Map<String, ByteString> voters, boolean begun) {}
+    record Held(ByteString voterId, Map<String, ByteString> voters, boolean begun, long number) {
+        /** In the first group of the range. */
+        Held(ByteString voterId, Map<String, ByteString> voters, boolean begun) {
+            this(voterId, voters, begun, 1);
+        }
+    }
 
-    /** {@code step} led to the group; the first one has none. */
-    private record Place(long number, RaftGroup group, Succession step) {}
+    /**
+     * {@code step} led to the group; the first one has none. {@code held} is null before the voter is prepared, and after
+     * the founding was abandoned.
+     */
+    private record Place(long number, RaftGroup group, Succession step, Held held) {
+        Place with(Held now) {
+            return new Place(number, group, step, now);
+        }
+    }
 
     private final Path root;
     private final DirectoryLock lock;
     private final RaftPeerId localId;
     /** The first group of the range, as the keyspace map has it. */
     private final RaftGroup first;
-    /** The group that the voter is in. */
+    /** The group that the voter is in and what it holds of it, in one value for those who read without the lock. */
     private volatile Place place;
     private final ByteString incarnation;
     private final Ownership ownership;
     private final Hook hook;
-    /** Null before the voter is prepared, and after the founding was abandoned. */
-    private volatile Held held;
     /** Whoever owned the directory does not change it any more: another owner may have it. */
     private boolean closed;
 
@@ -99,7 +109,7 @@ final class RangeDirectory implements AutoCloseable {
         this.lock = lock;
         this.localId = localId;
         this.first = group;
-        this.place = new Place(1, group, null);
+        this.place = new Place(1, group, null, null);
         this.incarnation = incarnation;
         this.ownership = ownership;
         this.hook = hook;
@@ -131,6 +141,7 @@ final class RangeDirectory implements AutoCloseable {
                 range.writeRecord(0);
                 hook.at(Step.ASKED);
             }
+            range.requireNoLaterGroup();
             range.prepare();
         });
     }
@@ -149,10 +160,7 @@ final class RangeDirectory implements AutoCloseable {
             range.removeUnfinished();
             long newest = range.newestGroup();
             if (begun == 0) {
-                if (newest > 1) {
-                    throw new StorageErrors.CheckFailed("The voter's record says that it never began and there is a"
-                            + " directory of the group " + newest + ": " + root);
-                }
+                range.requireNoLaterGroup();
                 range.prepare();
             } else if (newest < begun) {
                 throw new StorageErrors.CheckFailed("The voter began in the group " + begun + " of its range and the"
@@ -260,6 +268,15 @@ final class RangeDirectory implements AutoCloseable {
         }
     }
 
+    /** For a voter whose record says that it never began. */
+    private void requireNoLaterGroup() throws IOException {
+        long newest = newestGroup();
+        if (newest > 1) {
+            throw new StorageErrors.CheckFailed("The voter's record says that it never began and there is a directory of"
+                    + " the group " + newest + ": " + root);
+        }
+    }
+
     /** Creates the first voter unless it exists, and reads what it has fixed. */
     private void prepare() throws IOException {
         removeAbandoned();
@@ -272,7 +289,7 @@ final class RangeDirectory implements AutoCloseable {
             }
             hook.at(Step.PREPARED);
         }
-        held = load(place, false);
+        place = place.with(load(place, false));
     }
 
     /** What the voter holds of the group with this number, checked against all that this node knows. */
@@ -293,7 +310,7 @@ final class RangeDirectory implements AutoCloseable {
         if (voters != null && (!voters.keySet().equals(nodes(of.group())) || !voterId.equals(voters.get(localId.toString())))) {
             throw new StorageErrors.CheckFailed("The list of the group's voters does not name this voter: " + directory);
         }
-        return new Held(voterId, voters, begun);
+        return new Held(voterId, voters, begun, of.number());
     }
 
     private static java.util.Set<String> nodes(RaftGroup group) {
@@ -304,7 +321,7 @@ final class RangeDirectory implements AutoCloseable {
 
     /** What is durable now, or null after the founding was abandoned. */
     Held held() {
-        return held;
+        return place.held();
     }
 
     Ownership ownership() {
@@ -313,9 +330,9 @@ final class RangeDirectory implements AutoCloseable {
 
     /** Who is in the group, once the voters are fixed. */
     Membership membership() {
-        var step = place.step();
-        return step != null ? step.membership()
-                : new Membership(ownership.rangeId(), ownership.rangeId(), 1, held.voters());
+        var in = place;
+        return in.step() != null ? in.step().membership()
+                : new Membership(ownership.rangeId(), ownership.rangeId(), 1, in.held().voters());
     }
 
     ByteString incarnation() {
@@ -344,14 +361,15 @@ final class RangeDirectory implements AutoCloseable {
 
     /**
      * Goes on with this voter in the next group of its range (ADR 0014 decision 5). The directory of that group is
-     * filled next to the old one, gets its name at once, and then the record is raised. After a failure the same call
-     * goes on where it stopped, and so does {@link #open}. The directory of the old group is only read.
+     * filled next to the old one, gets its name at once, and then the record is raised. After a stop the same call, or
+     * {@link #open}, goes on where it stopped. After an I/O error only a new process may do that (ADR 0007): a second sync
+     * of the same file can succeed although the first one lost data. The directory of the old group is only read.
      *
      * @param image holds the last entry of the group that ended
      */
     synchronized void succeed(Succession step, SuccessorDirectory.Image image, StoreMemory memory) throws IOException {
         requireOpen();
-        var now = held;
+        var now = held();
         if (now == null || !now.begun()) {
             throw new IllegalStateException("The voter has not begun");
         }
@@ -397,14 +415,13 @@ final class RangeDirectory implements AutoCloseable {
             throw new StorageErrors.CheckFailed("The directory of the group " + number + " belongs to the group "
                     + step.number() + " of the range " + step.rangeId() + ": " + root);
         }
-        var next = step == null ? new Place(1, first, null) : new Place(number, step.group(), step);
+        var next = step == null ? new Place(1, first, null, null) : new Place(number, step.group(), step, null);
         var entered = load(next, true);
         if (readRecord() < number) {
             writeRecord(number);
             hook.at(Step.RAISED);
         }
-        place = next;
-        held = entered;
+        place = next.with(entered);
     }
 
     private static Succession readStep(Path directory) throws IOException {
@@ -457,7 +474,7 @@ final class RangeDirectory implements AutoCloseable {
         }
         store(groupDirectory(), VOTERS, encode(voters));
         hook.at(Step.FIXED);
-        held = new Held(now.voterId(), Collections.unmodifiableMap(new TreeMap<>(voters)), false);
+        place = place.with(new Held(now.voterId(), Collections.unmodifiableMap(new TreeMap<>(voters)), false));
     }
 
     /** All first voters have fixed the same ones: from now on this voter may start, and it counts as having started. */
@@ -468,7 +485,7 @@ final class RangeDirectory implements AutoCloseable {
         }
         writeRecord(1);
         hook.at(Step.BEGUN);
-        held = new Held(now.voterId(), now.voters(), true);
+        place = place.with(new Held(now.voterId(), now.voters(), true));
     }
 
     private void requireOpen() throws IOException {
@@ -479,7 +496,7 @@ final class RangeDirectory implements AutoCloseable {
 
     private Held requireFounding() throws IOException {
         requireOpen();
-        var now = held;
+        var now = held();
         if (now == null) {
             throw new StorageErrors.Inactive("The founding was abandoned");
         }
@@ -516,7 +533,7 @@ final class RangeDirectory implements AutoCloseable {
     synchronized void abandon() throws IOException {
         requireNotBegun();
         // First: nothing may begin or answer any more.
-        held = null;
+        place = place.with(null);
         Path directory = groupDirectory();
         if (exists(directory)) {
             Files.move(directory, root.resolve(ABANDONED_PREFIX + UUID.randomUUID()), ATOMIC_MOVE);

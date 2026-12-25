@@ -428,6 +428,26 @@ class FoundingTest {
         }
     }
 
+    /** The next group may name the voter that a founding prepared on the node that lost its disk (ADR 0014 rule 4). */
+    @Test
+    void theVotersOfALaterGroupAreNoFirstVoters() throws Exception {
+        try (var c = found("c")) {
+            var voters = Map.of("a", VoterId.draw(), "b", VoterId.draw(), "c", c.held().voterId());
+            var a = new RangeDirectory.Held(voters.get("a"), voters, true, 2);
+            var b = new RangeDirectory.Held(voters.get("b"), voters, true, 2);
+            assertTrue(advance("c", c, Map.of("a", a, "b", b)).contains("is in the group 2 of the range already"));
+            assertTrue(advance("c", c, Map.of("a", a)).contains("is in the group 2 of the range already"));
+            assertNull(c.held().voters(), "it fixes nothing");
+
+            // Also if it had fixed the same ones. Only a voter of the first group can say that this one may begin.
+            c.fix(voters);
+            assertTrue(advance("c", c, Map.of("a", a, "b", b)).contains("is in the group 2 of the range already"));
+            assertFalse(c.held().begun());
+            assertNull(advance("c", c, Map.of("a", a, "b", new RangeDirectory.Held(voters.get("b"), voters, true))));
+            assertTrue(c.held().begun());
+        }
+    }
+
     @Test
     void whoWasReleasedChangesNothingAnyMore() throws Exception {
         var old = found("a");

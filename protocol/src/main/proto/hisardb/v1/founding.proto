@@ -25,10 +25,13 @@ message FoundingState {
   string node_id = 1;
   // The 16 random bytes that this voter drew for itself.
   bytes voter_id = 2;
-  // The first voters that this voter has fixed for good, itself included. Empty until then.
+  // The first voters that this voter has fixed for good, itself included. Empty until then. From group 2 on the voters
+  // of that group.
   repeated FoundingVoter voters = 3;
   // Whether this voter may have started. Then every one of its voters had fixed the same ones.
   bool begun = 4;
+  // The group of the range that this voter is in. Only the answers of group 1 count for a founding.
+  uint64 group_number = 5;
 }
 
 message FoundingVoter {

@@ -101,7 +101,8 @@ class SuccessionTest {
         assertThrows(IllegalArgumentException.class, () -> step(RANGE, RANGE, NEXT, 2, "a", voter("a", 1)));
         assertThrows(IllegalArgumentException.class, () -> voter("a/b", 1));
         assertThrows(IllegalArgumentException.class, () -> new Succession.Voter("a", ByteString.EMPTY, "a:1"));
-        for (String address : new String[] {null, "", "a", "a:", ":1", "a b:1", "a:123456", "a".repeat(250) + ":1"}) {
+        for (String address : new String[] {null, "", "a", "a:", ":1", "a b:1", "a:123456", "a:0", "a:65536",
+                "a".repeat(250) + ":1"}) {
             assertThrows(IllegalArgumentException.class, () -> new Succession.Voter("a", id(1), address), address);
         }
         assertEquals("[::1]:65535", new Succession.Voter("a", id(1), "[::1]:65535").address());

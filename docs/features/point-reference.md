@@ -732,7 +732,7 @@ Each step is durable before the next, and a node that stops goes on with `recove
 | What a node finds | Result |
 | --- | --- |
 | No record and no files of a voter | `recover` fails. Only a founding creates a voter |
-| The record says 0 | The founding goes on |
+| The record says 0 | The founding goes on. It is refused if there is a directory of a later group |
 | The record says 1 or more | The voter is in the group with the highest number that has a directory. A founding is refused |
 | Files of a voter without a record, a damaged record, or a begun voter whose directory, identity or `group-voters` is lost or damaged | Refused, and nothing is changed |
 
@@ -748,7 +748,7 @@ Each step is durable before the next, and a node that stops goes on with `recove
 
 A voter that waits does not show that no other one serves.
 
-**Limits.** A volume that is restored from an older copy is not noticed. The founding asks only the other first voters; a node that got a voter of the range later is asked from M2B-05 on. Requests between nodes are not authenticated before M3-04.
+**Limits.** A volume that is restored from an older copy is not noticed. The founding asks only the other first voters; a node that got a voter of the range later is asked from M2B-05 on. A first voter that has gone on to a later group answers with the number of that group, and then the founding ends with nothing fixed: also if the later group names the voter that asks. Requests between nodes are not authenticated before M3-04.
 
 | Case | Test |
 | --- | --- |
