@@ -70,6 +70,7 @@ So there is one order of everything that agrees with what each client saw and wi
 - The coordinator confirms the receipt at once and sends a sign of life every 100 ms until the result is there. Without a confirmation within 200 ms, or without a sign for 300 ms, the node asks the leader of the second group, and so on. A slow scan alone never makes it change.
 - If the coordinator is alive but cannot reach a group that the scan needs, it says so, and the node asks the next one in the order of the map. So a network that is cut in part fails a scan only if no coordinator reaches all of its groups.
 - After five seconds the node tries the first one again.
+- The node that gets the result says so to the coordinator at once. Until then the coordinator is responsible for the views and ends them if the connection breaks; from then on the node is. If this receipt is lost with its connection, the coordinator cannot tell it from a lost result. It ends the views, and the client starts its scan again.
 
 **The scans that wait go together.**
 
