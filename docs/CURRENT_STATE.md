@@ -243,7 +243,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2-07:** a page of a scan has at most 16,384 rows instead of 1,024 ([measurement](research/2026-12-25-scan-page-rows.md)). A client that asks for fewer gets fewer.
 
-**Resume:** M2B-02, the founding of a cluster and the ID of a voter. Then M2B-03 and the rest of M2B in the [backlog](BACKLOG.md). Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
+**M2B-02 is done** (December 25, 2026): a cluster with a keyspace map is [founded](features/point-reference.md#founding-the-ranges) with an explicit step, and a node that lost its disk never votes again under its old name.
+
+**Resume:** M2B-03a, the last entry of a group and the store that stays at S. First action: give the range and the Raft group two values in `Ownership`, then add `Succeed` to `PointCommand` and `RocksPointStore`. Then M2B-03b to M2B-03d and the rest of M2B in the [backlog](BACKLOG.md). Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
