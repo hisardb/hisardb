@@ -114,6 +114,40 @@ class FollowerInstallTest {
         }
     }
 
+    /**
+     * The group has ended, and the leader does not know how far this follower is. Its image at the last entry of the
+     * group answers: no image can cover the entries that it applied after that (ADR 0014 decision 2).
+     */
+    @Test
+    void aFollowerThatAppliedMoreThanTheEndOfItsGroupAnswersWithTheImageAtTheEnd() throws Exception {
+        Path root = temp.resolve("own");
+        java.nio.file.Files.createDirectories(root);
+        var store = RocksPointStore.create(root.resolve("points"), INCARNATION);
+        var ownPublisher = LocalCheckpoints.createPublisher(root.resolve("checkpoints"), group, INCARNATION,
+                cut -> {});
+        var checkpoints = LocalCheckpoints.over(ownPublisher, store, group, INCARNATION);
+        var range = new Ownership(1, ByteString.copyFrom(new byte[io.github.hisardb.placement.KeyspaceMap.DIGEST_BYTES]),
+                SuccessionTest.GROUP.rangeId(), ByteString.EMPTY, null);
+        try (var own = new RatisPointStateMachine(store, group, INCARNATION, index -> {}, -1, checkpoints);
+                var attempt = new FollowerInstall(own, ownPublisher, group, INCARNATION,
+                        RaftPeerId.valueOf("point-1"), root, (term, index, command) -> {}, Duration.ofSeconds(2))) {
+            own.useOwnership(range, SuccessionTest.GROUP);
+            own.notifyTermIndexUpdated(1, 0);
+            own.applyTransaction(transaction(own, 1, 1,
+                    PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100), range))).join();
+            own.applyTransaction(transaction(own, 1, 2,
+                    PointCommandCodec.encode(new PointCommand.Succeed(SuccessionTest.STEP), range))).join();
+            own.notifyTermIndexUpdated(1, 3);
+            own.notifyTermIndexUpdated(1, 4);
+            var answer = attempt.notified(role("point-9"), TermIndex.valueOf(1, 3))
+                    .get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(TermIndex.valueOf(1, 2), answer);
+            assertEquals(2, ownPublisher.current().orElseThrow().index());
+        } finally {
+            ownPublisher.close();
+        }
+    }
+
     @Test
     void aTermChangeEndsAnAttemptThatPublishedNothing() throws Exception {
         var term = new java.util.concurrent.atomic.AtomicLong(2);

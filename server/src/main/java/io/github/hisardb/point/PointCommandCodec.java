@@ -18,11 +18,15 @@ import java.util.Objects;
  * 16-byte incarnation, 16-byte mutation ID, and eight-byte clock sample. Put ends with
  * a length-prefixed value. ScanMarker (4) carries a 16-byte scan ID. Lengths are four bytes.
  *
- * <p>v3 is v2 with the stamp of an {@link Ownership} after the operation byte: map epoch, map digest and group ID. A group
+ * <p>v3 is v2 with the stamp of an {@link Ownership} after the operation byte: map epoch, map digest and range ID. A group
  * of a cluster with a keyspace map writes and accepts only v3, and every other group only the versions before it.
+ * Succeed (5), only in v3, carries a {@link Succession} in its own form. The stamp names the range, whatever Raft group of
+ * the range the command goes to.
  */
 final class PointCommandCodec {
     private static final int MAGIC = 0x48534442;
+    /** More than the longest {@link Succession} takes. */
+    private static final int MAX_SUCCESSION_BYTES = 1_024;
     static final int VERSION = 2;
     static final int VERSION_WITH_OWNERSHIP = 3;
     static final int VERSION_WITHOUT_PROFILE = 1;
@@ -31,6 +35,7 @@ final class PointCommandCodec {
     private static final int PUT = 2;
     private static final int DELETE = 3;
     private static final int SCAN_MARKER = 4;
+    private static final int SUCCEED = 5;
 
     private PointCommandCodec() {}
 
@@ -74,6 +79,12 @@ final class PointCommandCodec {
                 case PointCommand.ScanMarker marker -> {
                     marker.scanId().writeTo(output);
                 }
+                case PointCommand.Succeed succeed -> {
+                    if (ownership == null) {
+                        throw new IllegalArgumentException("A group without a keyspace map has no successor");
+                    }
+                    writeField(output, succeed.succession().encode());
+                }
             }
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot encode point command", failure);
@@ -88,6 +99,7 @@ final class PointCommandCodec {
             case PointCommand.Put _ -> PUT;
             case PointCommand.Delete _ -> DELETE;
             case PointCommand.ScanMarker _ -> SCAN_MARKER;
+            case PointCommand.Succeed _ -> SUCCEED;
         };
     }
 
@@ -95,7 +107,7 @@ final class PointCommandCodec {
     static final int HEAD_BYTES = Integer.BYTES + 2 + Ownership.STAMP_BYTES;
 
     /**
-     * Whether a command that begins with {@code bytes} is written in the format, for the map and for the group of
+     * Whether a command that begins with {@code bytes} is written in the format, for the map and for the range of
      * {@code ownership}. {@link #decode} compares the key as well.
      */
     static boolean isFor(ByteString bytes, Ownership ownership) {
@@ -117,7 +129,7 @@ final class PointCommandCodec {
     }
 
     /**
-     * Decodes a command and refuses it if it is not one for {@code ownership}: another map, another group, a key outside
+     * Decodes a command and refuses it if it is not one for {@code ownership}: another map, another range, a key outside
      * the range, or a command with a map in a group without one ({@code null}) and the reverse.
      */
     static PointCommand decode(ByteString bytes, Ownership ownership) {
@@ -135,7 +147,7 @@ final class PointCommandCodec {
             }
             int operation = input.readUnsignedByte();
             if (ownership != null && !readBytes(input, Ownership.STAMP_BYTES).equals(ownership.stamp())) {
-                throw new IllegalArgumentException("The point command belongs to another keyspace map or group");
+                throw new IllegalArgumentException("The point command belongs to another keyspace map or range");
             }
             PointCommand command = switch (operation) {
                 case BOOTSTRAP -> new PointCommand.Bootstrap(readBytes(input, PointCommand.IDENTITY_BYTES),
@@ -144,6 +156,12 @@ final class PointCommandCodec {
                 case GET -> new PointCommand.Get(readKey(input));
                 case PUT, DELETE -> readMutation(input, operation);
                 case SCAN_MARKER -> new PointCommand.ScanMarker(readBytes(input, PointCommand.IDENTITY_BYTES));
+                case SUCCEED -> {
+                    if (ownership == null) {
+                        throw new IllegalArgumentException("A group without a keyspace map has no successor");
+                    }
+                    yield new PointCommand.Succeed(Succession.decode(readField(input, 1, MAX_SUCCESSION_BYTES)));
+                }
                 default -> throw new IllegalArgumentException("Unknown point operation " + operation);
             };
             if (input.read() != -1) {

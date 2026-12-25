@@ -728,7 +728,8 @@ final class RatisPointHost implements AutoCloseable {
             try {
                 started = RatisPointNode.launchHosted(directory(), localId, voter.group(), voter.incarnation(),
                         voter.ownership(), voter.beforeLogFlush(), voter.beforeWrite(), voter.allowPeerMessage(), option, tuning,
-                        new RatisPointNode.Hosting(peers, instance, limits, preferredLeader()));
+                        new RatisPointNode.Hosting(peers, instance, limits, preferredLeader(),
+                                range == null ? null : range.membership()));
                 return started;
             } finally {
                 if (started == null) {

@@ -90,6 +90,102 @@ class RocksPointStoreTest {
         });
     }
 
+    /** ADR 0014 decision 2: a succession that breaks a rule is an entry like a marker, and says what is wrong. */
+    @Test
+    void aSuccessionThatBreaksARuleChangesNothing() throws Exception {
+        var broken = SuccessionTest.broken();
+        int number = 0;
+        for (var step : broken.entrySet()) {
+            Path one = temp.resolve("with-" + ++number);
+            Path other = temp.resolve("without-" + number);
+            try (var with = RocksPointStore.create(one, INCARNATION);
+                    var without = RocksPointStore.create(other, INCARNATION)) {
+                for (var store : java.util.List.of(with, without)) {
+                    store.advance(0, 0);
+                    assertEquals(OK, store.apply(1, 1, new PointCommand.Bootstrap(INCARNATION, TIME)));
+                    assertEquals(OK, store.apply(1, 2, put(OLD, 1)));
+                }
+                assertEquals(step.getValue(), with.apply(1, 3, new PointCommand.Succeed(step.getKey()), null,
+                        SuccessionTest.GROUP));
+                assertTrue(with.ended().isEmpty(), "the group goes on after " + step.getValue());
+                without.advance(1, 3);
+                for (var store : java.util.List.of(with, without)) {
+                    assertEquals(OK, store.apply(1, 4, put(NEW, 2)));
+                }
+            }
+            assertEquals(contents(other), contents(one), step.getValue().toString());
+        }
+        assertEquals(java.util.EnumSet.allOf(PointResult.NotEnded.class),
+                java.util.EnumSet.copyOf(broken.values()), "every reason has a case");
+    }
+
+    @Test
+    void aSuccessionNeedsABootstrapAndAMap() throws Exception {
+        var step = new PointCommand.Succeed(SuccessionTest.STEP);
+        try (var store = RocksPointStore.create(temp.resolve("empty"), INCARNATION)) {
+            assertThrows(IOException.class, () -> store.apply(1, 0, step, null, SuccessionTest.GROUP));
+        }
+        try (var store = RocksPointStore.create(temp.resolve("no-map"), INCARNATION)) {
+            store.apply(1, 0, new PointCommand.Bootstrap(INCARNATION, TIME));
+            assertThrows(IOException.class, () -> store.apply(1, 1, step));
+            assertTrue(store.ended().isEmpty());
+        }
+    }
+
+    /**
+     * ADR 0014 decision 2: from its last entry on, nothing changes the store or an image of it, neither a command nor an
+     * entry of Ratis, also after a restore. Only one successor can exist.
+     */
+    @Test
+    void afterTheLastEntryNothingChangesTheStoreOrItsImage() throws Exception {
+        var marker = new PointCommand.ScanMarker(hex("000102030405060708090a0b0c0d0e0f"));
+        var again = new Succession(SuccessionTest.STEP.rangeId(), SuccessionTest.STEP.ended(),
+                new java.util.UUID(9, 9), 2, SuccessionTest.STEP.voters(), SuccessionTest.STEP.preferredLeader());
+        var later = java.util.List.of(new PointCommand.Get(KEY), put(NEW, 1), put(NEW, 2), delete(KEY, 3), put(OLD, 1),
+                marker, new PointCommand.Bootstrap(INCARNATION, TIME + 5),
+                new PointCommand.Succeed(SuccessionTest.STEP), new PointCommand.Succeed(again));
+        var ended = new PointResult.Ended(SuccessionTest.STEP);
+        var writes = new java.util.concurrent.atomic.AtomicInteger();
+        Path first = temp.resolve("first");
+        Path atTheEnd = temp.resolve("image-at-the-end");
+        Path afterwards = temp.resolve("image-afterwards");
+        try (var store = RocksPointStore.create(first, INCARNATION, (term, index, command) -> writes.incrementAndGet())) {
+            store.advance(0, 0);
+            assertEquals(OK, store.apply(1, 1, new PointCommand.Bootstrap(INCARNATION, TIME)));
+            assertEquals(OK, store.apply(1, 2, put(OLD, 1)));
+            assertEquals(OK, store.apply(2, 3, new PointCommand.Succeed(SuccessionTest.STEP), null,
+                    SuccessionTest.GROUP));
+            assertEquals(new RocksPointStore.Ended(SuccessionTest.STEP, 3), store.ended().orElseThrow());
+            assertEquals(new PointRecoveryWitness.Position(2, 3), store.checkpointTo(atTheEnd));
+            int before = writes.get();
+            applyAll(store, 4, later, ended);
+            assertEquals(before, writes.get(), "nothing was written");
+            assertEquals(new PointRecoveryWitness.Position(2, 3), store.checkpointTo(afterwards));
+            assertThrows(IOException.class, () -> store.apply(9, 99, marker), "a gap is still refused");
+        }
+        var expected = contents(atTheEnd);
+        assertEquals(expected, contents(first));
+        assertEquals(expected, contents(afterwards));
+
+        Path restored = temp.resolve("restored");
+        try (var store = RocksPointStore.restore(restored, afterwards, INCARNATION, 2, 3, (term, index, command) -> {})) {
+            assertEquals(new RocksPointStore.Ended(SuccessionTest.STEP, 3), store.ended().orElseThrow());
+            applyAll(store, 4, later, ended);
+        }
+        assertEquals(expected, contents(restored));
+    }
+
+    private static void applyAll(RocksPointStore store, long from, java.util.List<? extends PointCommand> commands,
+            PointResult expected) throws IOException {
+        long index = from;
+        for (var command : commands) {
+            assertEquals(expected, store.apply(3, index++, command, (term, marker) -> {
+                throw new AssertionError("a marker after the end captures nothing");
+            }, SuccessionTest.GROUP), command.toString());
+            store.advance(3, index++);
+        }
+    }
+
     @Test
     void matchingRetryPreservesLaterWriteAndRetiredIdCannotReenter() throws Exception {
         try (var store = RocksPointStore.create(temp.resolve("store"), INCARNATION)) {

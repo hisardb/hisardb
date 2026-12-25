@@ -354,7 +354,7 @@ final class FollowerInstall implements AutoCloseable {
                 // voter then queues again, once and without another capture.
                 // Without the bootstrap it has no base of its own, whatever it applied.
                 if (!machine.resumeInstallAttempt() || (machine.bootstrapApplied()
-                        && machine.getLastAppliedTermIndex().getIndex() >= needIndex)) {
+                        && machine.storedIndex() >= needIndex)) {
                     waited = true;
                     continue;
                 }
@@ -366,7 +366,7 @@ final class FollowerInstall implements AutoCloseable {
 
     /** What an answer must cover. Only grows while an attempt runs. */
     private long need() {
-        return Math.max(needIndex, machine.getLastAppliedTermIndex().getIndex());
+        return Math.max(needIndex, machine.storedIndex());
     }
 
     /**
@@ -383,7 +383,7 @@ final class FollowerInstall implements AutoCloseable {
         // no background pointer switch lands between this read and the install record.
         machine.beginInstallAttempt(() -> givenUp(attempt));
         var own = publisher.current();
-        if ((own.isEmpty() || own.get().index() < need) && machine.getLastAppliedTermIndex().getIndex() >= need) {
+        if ((own.isEmpty() || own.get().index() < need) && machine.storedIndex() >= need) {
             // The follower already applied what the leader no longer has: the leader's view of it was stale. A fetched
             // offer could be refused as not ahead of the applied prefix, so publish a checkpoint of the own prefix and
             // answer with that instead.

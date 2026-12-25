@@ -641,6 +641,57 @@ final class RatisPointStateMachineTest {
         }
     }
 
+    /**
+     * ADR 0014 decision 2: entries after the last one of the group cannot be covered by an image, so nothing asks for
+     * one, and an install is answered with the image at the last entry.
+     */
+    @Test
+    void afterTheEndOfTheGroupNoCheckpointIsDueAndAnInstallAdoptsTheOneAtTheEnd() throws Exception {
+        var store = RocksPointStore.create(directory.resolve("points"), INCARNATION);
+        var checkpoints = LocalCheckpoints.create(directory.resolve("checkpoints"), store, GROUP, INCARNATION);
+        var own = new Ownership(1, ByteString.copyFrom(new byte[io.github.hisardb.placement.KeyspaceMap.DIGEST_BYTES]),
+                SuccessionTest.GROUP.rangeId(), ByteString.EMPTY, null);
+        var stops = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        try (var machine = new RatisPointStateMachine(store, GROUP, INCARNATION, index -> {}, -1, checkpoints)) {
+            machine.useFailStop((reason, cause) -> stops.add(reason));
+            machine.useOwnership(own, SuccessionTest.GROUP);
+            machine.useCheckpointTrigger(2);
+            genesis(machine);
+            var bootstrap = PointCommandCodec.encode(new PointCommand.Bootstrap(INCARNATION, 100), own);
+            var put = PointCommandCodec.encode(new PointCommand.Put(ByteString.copyFromUtf8("k"),
+                    ByteString.copyFromUtf8("v"), INCARNATION, mutationId(100, 1), 100), own);
+            var step = PointCommandCodec.encode(new PointCommand.Succeed(SuccessionTest.STEP), own);
+            machine.applyTransaction(transaction(machine, 1, 1, bootstrap)).join();
+            machine.applyTransaction(transaction(machine, 1, 2, put)).join();
+            machine.requireNotEnded();
+            machine.applyTransaction(transaction(machine, 1, 3, step)).join();
+            assertThrows(RatisPointNode.GroupEnded.class, machine::requireNotEnded);
+            for (int index = 4; index < 20; index += 2) {
+                machine.applyTransaction(transaction(machine, 1, index, put)).join();
+                machine.notifyTermIndexUpdated(1, index + 1);
+            }
+            assertEquals(19, machine.getLastAppliedTermIndex().getIndex(), "Ratis sees every entry applied");
+            assertEquals(3, machine.storedIndex());
+            assertEquals(3, snapshot(machine), "the checkpoint that was due covers the last entry of the group");
+            assertEquals(3, checkpoints.current().orElseThrow().index());
+            long published = machine.imagesPublished();
+            assertFalse(machine.requestCheckpoint(), "nothing is left to cover");
+            assertFalse(machine.requestCheckpointForLogEntries());
+            machine.checkpointCovering(machine.storedIndex(), System.nanoTime(), false);
+            machine.takeSnapshot();
+            assertFalse(machine.publicationPending());
+            assertEquals(published, machine.imagesPublished());
+
+            assertThrows(IOException.class,
+                    () -> machine.beginInstall(org.apache.ratis.server.protocol.TermIndex.valueOf(1, 3)));
+            machine.beginInstallAttempt();
+            assertEquals(3, machine.publishCheckpoint());
+            machine.adoptPublished(machine.publishedBase().orElseThrow());
+            assertTrue(machine.isInstalling(), "the image at the end answers, although later entries were applied");
+            assertEquals(java.util.List.of(), stops);
+        }
+    }
+
     /** A machine with base 1 published and a Put applied at 2, whose next publication holds at {@code HASHING}. */
     private record Held(RatisPointStateMachine machine, LocalCheckpoints checkpoints,
             java.util.concurrent.CountDownLatch reached, java.util.concurrent.CountDownLatch release) {}

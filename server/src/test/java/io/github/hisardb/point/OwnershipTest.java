@@ -29,7 +29,7 @@ class OwnershipTest {
             List.of(RaftPeer.newBuilder().setId("a").setAddress("127.0.0.1:1").build()));
 
     @Test
-    void everyCommandCarriesTheMapAndTheGroup() {
+    void everyCommandCarriesTheMapAndTheRange() {
         for (PointCommand command : commands("k")) {
             var encoded = PointCommandCodec.encode(command, RANGE);
             assertEquals(command, PointCommandCodec.decode(encoded, RANGE));
@@ -39,7 +39,7 @@ class OwnershipTest {
             refused(PointCommandCodec.encode(command), RANGE, "with a keyspace map");
             refused(encoded, Ownership.of(map(2, "b", "m"), GROUP), "another keyspace map");
             refused(encoded, Ownership.of(map(1, "b", "n"), GROUP), "another keyspace map");
-            refused(encoded, Ownership.of(MAP, new UUID(0, 1)), "another keyspace map or group");
+            refused(encoded, Ownership.of(MAP, new UUID(0, 1)), "another keyspace map or range");
         }
     }
 

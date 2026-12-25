@@ -178,8 +178,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     }
 
     /** The server that a voter joins instead of owning one, and what the voter does once it must stop (M2-00). */
-    /** {@code preferredLeader} is null in a cluster without a keyspace map. */
-    record Hosting(PeerServer peers, FailStop failStop, ProcessLimits limits, String preferredLeader) {}
+    /** {@code preferredLeader} and {@code membership} are null in a cluster without a keyspace map. */
+    record Hosting(PeerServer peers, FailStop failStop, ProcessLimits limits, String preferredLeader,
+            Membership membership) {}
 
     /**
      * A failure after Ratis was asked to add the division. Its files and threads may be in use, so nothing was closed:
@@ -348,7 +349,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
                     checkpoints, restoredBase);
             built = machine;
-            machine.useOwnership(ownership);
+            machine.useOwnership(ownership, hosting == null ? null : hosting.membership());
             machine.useLimits(limits);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, true);
             var profile = new ClusterProfile(followerInstall,
@@ -395,7 +396,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                         error -> machine.failStop(RatisPointStateMachine.TRANSFER_STORAGE_FAILED, error));
                 // ADR 0011 decision 8: a rebuilding peer that needs a newer base than this one gets it captured.
                 transfer.onOlderThanRequested(minimum -> {
-                    if (machine.getLastAppliedTermIndex().getIndex() < minimum) {
+                    if (machine.storedIndex() < minimum) {
                         return false;
                     }
                     // "Being captured" only when a capture was requested; otherwise the requester hears that this
@@ -975,11 +976,11 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      */
     Optional<TermIndex> takeCheckpoint(long timeoutSeconds) throws IOException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
-        long applied = stateMachine.getLastAppliedTermIndex().getIndex();
-        stateMachine.checkpointCovering(applied, deadline, false);
+        long stored = stateMachine.storedIndex();
+        stateMachine.checkpointCovering(stored, deadline, false);
         stateMachine.awaitReported(deadline);
         var base = stateMachine.publishedBase();
-        if (base.isPresent() && base.get().getIndex() >= applied) {
+        if (base.isPresent() && base.get().getIndex() >= stored) {
             // Durable and covering the request: an install or a fail stop that began since does not undo it.
             return base;
         }
@@ -1075,7 +1076,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             long estimate = debt.refresh(currentTerm());
             long base = stateMachine.publishedBase().map(TermIndex::getIndex).orElse(-1L);
             if (estimate >= debt.limits().markBytes() && !stateMachine.publicationPending()
-                    && stateMachine.getLastAppliedTermIndex().getIndex() > base) {
+                    && stateMachine.storedIndex() > base) {
                 requestCheckpointQuietly();
             }
         } catch (IOException unavailable) {
@@ -1300,6 +1301,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     CompletableFuture<ScanRegistry.Captured> openScan(ScanQuery query, Runnable settled, Runnable held) {
         ByteString scanId;
         try {
+            stateMachine.requireNotEnded();
             stateMachine.ensureReady();
             stateMachine.requireOwned(query);
             scanId = scans.reserve(query, leadingTerm(), stateMachine.storeGeneration());
@@ -1345,6 +1347,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     @Override
     public CompletableFuture<RoundPin> pinRound(ByteString attempt, RoundOrder order) {
         try {
+            stateMachine.requireNotEnded();
             stateMachine.ensureReady();
             scans.reserveRound(attempt, order, leadingTerm(), stateMachine.storeGeneration());
         } catch (IOException | RuntimeException failure) {
@@ -1405,6 +1408,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     /** Whether a round could pin now. Keeps the group's place for it, without a commit and without a hold. */
     @Override
     public AnswerHold.Standing askRound(RoundOrder order) throws IOException {
+        stateMachine.requireNotEnded();
         stateMachine.ensureReady();
         leadingTerm();
         return scans.hold().ask(order);
@@ -1638,6 +1642,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      */
     private CompletableFuture<PointResult> propose(PointCommand command, Runnable onHeld) {
         try {
+            stateMachine.requireNotEnded();
             var space = storage;
             var debt = replayDebt;
             boolean leads = (space != null || debt != null) && leadsQuietly();
@@ -1743,6 +1748,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             }
             stateMachine.checkAdmission(command);
             if (reply.getMessage() instanceof RatisPointStateMachine.LocalResult applied) {
+                if (applied.result() instanceof PointResult.Ended after) {
+                    throw new GroupEnded(after.succession());
+                }
                 return applied.result();
             }
             throw new StorageErrors.CheckFailed("Unexpected reply from the local point state machine");
@@ -2461,6 +2469,27 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     static final class LeadershipMovingException extends IOException implements StorageErrors.Classified {
         LeadershipMovingException() {
             super("The leadership moves to the preferred leader; nothing was proposed");
+        }
+
+        @Override
+        public StorageErrors.Kind kind() {
+            return StorageErrors.Kind.STATE;
+        }
+    }
+
+    /** The range goes on in another Raft group (ADR 0014 decision 2). The request had no effect (reason GROUP_ENDED). */
+    static final class GroupEnded extends IOException implements StorageErrors.Classified {
+        private final transient Succession succession;
+
+        GroupEnded(Succession succession) {
+            super("The group " + succession.ended() + " of the range " + succession.rangeId()
+                    + " has ended, and the request had no effect. The range goes on in the group "
+                    + succession.successor());
+            this.succession = succession;
+        }
+
+        Succession succession() {
+            return succession;
         }
 
         @Override

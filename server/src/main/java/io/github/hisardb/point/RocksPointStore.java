@@ -39,6 +39,8 @@ final class RocksPointStore implements AutoCloseable {
     private static final byte[] STATE_KEY = "point-state".getBytes(StandardCharsets.US_ASCII);
     /** The cluster profile of the first committed bootstrap (ADR 0003 decision 8), one byte, written once. */
     private static final byte[] PROFILE_KEY = "cluster-profile".getBytes(StandardCharsets.US_ASCII);
+    /** The {@link Succession} that ended the group, written with the state at the entry that took effect. */
+    private static final byte[] SUCCESSION_KEY = "succession".getBytes(StandardCharsets.US_ASCII);
     private static final BeforeWrite NO_GATE = (term, index, command) -> {};
 
     private final Path directory;
@@ -58,6 +60,14 @@ final class RocksPointStore implements AutoCloseable {
     private final ValueCompactor.Passes passes;
     private State state = new State(-1, -1, UNINITIALIZED_WATERMARK, 0);
     /**
+     * The last entry of the group, once it is applied (ADR 0014 decision 2). {@link #state} then stays there for good and
+     * later entries move only {@link #passed}, which no file shows: an image must not claim them.
+     */
+    private volatile Ended ended;
+    private Succession pendingSuccession;
+    /** The last entry that was applied without an effect because the group had ended. Only in memory. */
+    private PointRecoveryWitness.Position passed;
+    /**
      * No outcome that is still retained sorts before this key of {@link #expiry}. A search from the front would pass
      * every deleted entry that RocksDB still holds, in each mutation. Only in memory: the first mutation after an open
      * searches from the front. If the batch that prunes fails, the store is fenced and never searches again.
@@ -74,6 +84,9 @@ final class RocksPointStore implements AutoCloseable {
     private record State(long term, long index, long watermark, int outcomeCount) {}
 
     private record Applied(PointResult result, long watermark, int outcomeCount) {}
+
+    /** How the group ended, and at which index. */
+    record Ended(Succession succession, long index) {}
 
     @FunctionalInterface
     interface BeforeWrite {
@@ -436,6 +449,7 @@ final class RocksPointStore implements AutoCloseable {
                     passes);
             store.state = restored;
             store.storedProfile = readProfile(opened, handles.get(0));
+            store.ended = readEnd(opened, handles.get(0), restored.index());
             store.checkpointIdentity = expectedIdentity;
             store.pendingCheckpointBinding = pending;
             // An install reload retires the generation this one replaces only after this sync (ADR 0006 rule 2).
@@ -598,6 +612,24 @@ final class RocksPointStore implements AutoCloseable {
         }
     }
 
+    private static Ended readEnd(RocksDB db, ColumnFamilyHandle metadataFamily, long index)
+            throws RocksDBException, IOException {
+        byte[] stored = db.get(metadataFamily, SUCCESSION_KEY);
+        if (stored == null) {
+            return null;
+        }
+        try {
+            return new Ended(Succession.decode(ByteString.copyFrom(stored)), index);
+        } catch (IllegalArgumentException invalid) {
+            throw new StorageErrors.CheckFailed("Invalid succession in the point store", invalid);
+        }
+    }
+
+    /** How the group ended, if the store holds its last entry. Without the store's monitor. */
+    java.util.Optional<Ended> ended() {
+        return java.util.Optional.ofNullable(ended);
+    }
+
     /** True once the committed bootstrap is part of the applied state, as in a store restored from a later base. */
     synchronized boolean isBootstrapped() {
         return state.watermark() != UNINITIALIZED_WATERMARK;
@@ -636,13 +668,28 @@ final class RocksPointStore implements AutoCloseable {
     }
 
     synchronized PointResult apply(long term, long index, PointCommand command) throws IOException {
-        return apply(term, index, command, null);
+        return apply(term, index, command, null, null);
     }
 
-    /** Applies a committed command. For a scan marker, {@code afterMarker} runs once the progress is durable. */
+    /** For a group without a keyspace map. */
     synchronized PointResult apply(long term, long index, PointCommand command, AfterMarker afterMarker)
             throws IOException {
-        PointResult result = applyDurably(term, index, command);
+        return apply(term, index, command, afterMarker, null);
+    }
+
+    /**
+     * Applies a committed command. For a scan marker, {@code afterMarker} runs once the progress is durable.
+     * {@code membership} decides on a {@link PointCommand.Succeed}; it is null for a group without a keyspace map, whose
+     * commands include none. Once the group has ended, no command changes anything.
+     */
+    synchronized PointResult apply(long term, long index, PointCommand command, AfterMarker afterMarker,
+            Membership membership) throws IOException {
+        var end = ended;
+        if (end != null) {
+            pass(term, index);
+            return new PointResult.Ended(end.succession());
+        }
+        PointResult result = applyDurably(term, index, command, membership);
         if (afterMarker != null && command instanceof PointCommand.ScanMarker marker) {
             try {
                 afterMarker.applied(term, marker);
@@ -653,9 +700,17 @@ final class RocksPointStore implements AutoCloseable {
         return result;
     }
 
-    private PointResult applyDurably(long term, long index, PointCommand command) throws IOException {
+    /** An entry after the last one of the group: only the position in memory moves. */
+    private void pass(long term, long index) throws IOException {
+        ensureNext(term, index);
+        passed = new PointRecoveryWitness.Position(term, index);
+    }
+
+    private PointResult applyDurably(long term, long index, PointCommand command, Membership membership)
+            throws IOException {
         ensureNext(term, index);
         pendingProfile = null;
+        pendingSuccession = null;
         try (var batch = new WriteBatch()) {
             var application = switch (command) {
                 case PointCommand.Bootstrap bootstrap -> bootstrap(batch, bootstrap);
@@ -673,6 +728,7 @@ final class RocksPointStore implements AutoCloseable {
                     yield new Applied(PointResult.Ack.OK, state.watermark(), state.outcomeCount());
                 }
                 case PointCommand.Mutation mutation -> applyMutation(batch, mutation);
+                case PointCommand.Succeed succeed -> end(batch, succeed.succession(), membership);
             };
             var next = new State(term, index, application.watermark(), application.outcomeCount());
             stageProgress(batch, next);
@@ -770,8 +826,12 @@ final class RocksPointStore implements AutoCloseable {
         }
     }
 
-    /** Records a committed Raft configuration or metadata entry. */
+    /** Records a committed Raft configuration or metadata entry. After the end of the group, only in memory. */
     synchronized void advance(long term, long index) throws IOException {
+        if (ended != null) {
+            pass(term, index);
+            return;
+        }
         ensureNext(term, index);
         try (var batch = new WriteBatch()) {
             var next = new State(term, index, state.watermark(), state.outcomeCount());
@@ -796,7 +856,8 @@ final class RocksPointStore implements AutoCloseable {
 
     private void ensureNext(long term, long index) throws IOException {
         ensureHealthy();
-        if (index < 0 || index != state.index() + 1 || term < 0 || term < state.term()) {
+        var last = passed == null ? new PointRecoveryWitness.Position(state.term(), state.index()) : passed;
+        if (index < 0 || index != last.index() + 1 || term < 0 || term < last.term()) {
             throw fence("Noncontiguous point application at term " + term + ", index " + index, null);
         }
     }
@@ -821,6 +882,22 @@ final class RocksPointStore implements AutoCloseable {
                 ? bootstrap.sampleMillis()
                 : state.watermark();
         return new Applied(PointResult.Ack.OK, watermark, state.outcomeCount());
+    }
+
+    /** The last entry of the group, unless something speaks against it. The successor begins with the state that it leaves. */
+    private Applied end(WriteBatch batch, Succession succession, Membership membership)
+            throws IOException, RocksDBException {
+        requireBootstrap();
+        if (membership == null) {
+            throw new StorageErrors.CheckFailed("A group without a keyspace map has no successor");
+        }
+        PointResult result = membership.refusal(succession);
+        if (result == null) {
+            batch.put(metadata, SUCCESSION_KEY, succession.encode().toByteArray());
+            pendingSuccession = succession;
+            result = PointResult.Ack.OK;
+        }
+        return new Applied(result, state.watermark(), state.outcomeCount());
     }
 
     private void requireBootstrap() throws IOException {
@@ -937,6 +1014,10 @@ final class RocksPointStore implements AutoCloseable {
             pendingProfile = null;
         }
         pendingCheckpointBinding = null;
+        if (pendingSuccession != null) {
+            ended = new Ended(pendingSuccession, next.index());
+            pendingSuccession = null;
+        }
     }
 
     @Override

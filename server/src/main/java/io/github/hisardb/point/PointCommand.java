@@ -46,6 +46,13 @@ sealed interface PointCommand {
         }
     }
 
+    /** The last entry of its group, if {@link Membership#refusal} has nothing against it (ADR 0014 decision 2). */
+    record Succeed(Succession succession) implements PointCommand {
+        public Succeed {
+            java.util.Objects.requireNonNull(succession, "succession");
+        }
+    }
+
     sealed interface Mutation extends PointCommand {
         ByteString key();
 

@@ -63,11 +63,11 @@ class VoterGenesisTest {
         Path mapped = directory.resolve("mapped");
         VoterGenesis.create(mapped, LOCAL, group, INCARNATION, range).close();
         VoterGenesis.open(mapped, LOCAL, group, INCARNATION, range).close();
-        for (var other : new Ownership[] {null, new Ownership(2, digest, range.groupId(), range.lower(), range.upper()),
-                new Ownership(1, digest.substring(1).concat(ByteString.copyFrom(new byte[] {1})), range.groupId(),
+        for (var other : new Ownership[] {null, new Ownership(2, digest, range.rangeId(), range.lower(), range.upper()),
+                new Ownership(1, digest.substring(1).concat(ByteString.copyFrom(new byte[] {1})), range.rangeId(),
                         range.lower(), range.upper()),
-                new Ownership(1, digest, range.groupId(), ByteString.copyFromUtf8("b"), range.upper()),
-                new Ownership(1, digest, range.groupId(), range.lower(), null)}) {
+                new Ownership(1, digest, range.rangeId(), ByteString.copyFromUtf8("b"), range.upper()),
+                new Ownership(1, digest, range.rangeId(), range.lower(), null)}) {
             assertThrows(StorageErrors.CheckFailed.class,
                     () -> VoterGenesis.open(mapped, LOCAL, group, INCARNATION, other), () -> "" + other);
         }

@@ -111,7 +111,7 @@ final class RangeDirectory implements AutoCloseable {
             if (exists(root.resolve(RECORD))) {
                 range.begun = range.readRecord();
                 if (range.begun > 0) {
-                    throw new StorageErrors.CheckFailed("The range " + ownership.groupId() + " already had a voter on node "
+                    throw new StorageErrors.CheckFailed("The range " + ownership.rangeId() + " already had a voter on node "
                             + localId + ", so it cannot be founded again: " + root);
                 }
             } else {
@@ -128,7 +128,7 @@ final class RangeDirectory implements AutoCloseable {
             Ownership ownership, Hook hook) throws IOException {
         Path root = directory.toAbsolutePath();
         if (!hasRecord(root)) {
-            throw new StorageErrors.CheckFailed("Node " + localId + " has no voter of the range " + ownership.groupId()
+            throw new StorageErrors.CheckFailed("Node " + localId + " has no voter of the range " + ownership.rangeId()
                     + " in " + root + ". A disk that was lost or replaced does not get a voter back by itself, and first"
                     + " voters are created only when the founding of the cluster is asked for.");
         }
@@ -289,6 +289,11 @@ final class RangeDirectory implements AutoCloseable {
         return ownership;
     }
 
+    /** Who is in the group, once the voters are fixed. */
+    Membership membership() {
+        return new Membership(ownership.rangeId(), group.getGroupId().getUuid(), 1, held.voters());
+    }
+
     ByteString incarnation() {
         return incarnation;
     }
@@ -361,7 +366,7 @@ final class RangeDirectory implements AutoCloseable {
     synchronized void requireNotBegun() throws IOException {
         requireOpen();
         if (readRecord() > 0) {
-            throw new StorageErrors.CheckFailed("The voter of " + ownership.groupId() + " on node " + localId
+            throw new StorageErrors.CheckFailed("The voter of " + ownership.rangeId() + " on node " + localId
                     + " has begun. It may hold acknowledged writes.");
         }
     }
@@ -403,8 +408,8 @@ final class RangeDirectory implements AutoCloseable {
 
     private void writeRecord(long number) throws IOException {
         var body = ByteBuffer.allocate(RECORD_BYTES).putInt(RECORD_MAGIC).putInt(VERSION)
-                .put(incarnation.toByteArray()).putLong(ownership.groupId().getMostSignificantBits())
-                .putLong(ownership.groupId().getLeastSignificantBits()).putLong(number);
+                .put(incarnation.toByteArray()).putLong(ownership.rangeId().getMostSignificantBits())
+                .putLong(ownership.rangeId().getLeastSignificantBits()).putLong(number);
         store(root, RECORD, seal(body));
     }
 
@@ -417,7 +422,7 @@ final class RangeDirectory implements AutoCloseable {
         }
         body.get(cluster);
         if (!incarnation.equals(ByteString.copyFrom(cluster))
-                || !ownership.groupId().equals(new UUID(body.getLong(), body.getLong()))) {
+                || !ownership.rangeId().equals(new UUID(body.getLong(), body.getLong()))) {
             throw new StorageErrors.CheckFailed("The range's record belongs to another cluster or range: " + file);
         }
         long number = body.getLong();

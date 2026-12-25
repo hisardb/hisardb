@@ -47,7 +47,8 @@ public final class KeyspaceMap {
      *
      * @param lower empty for the first range: no key is empty, so it stands for "from the first key"
      * @param upper null for the last range
-     * @param voters the IDs of the nodes that hold a voter, in the order of the IDs
+     * @param groupId the ID of the range, for ever. Its first Raft group has the same one (ADR 0014)
+     * @param voters the IDs of the nodes that hold a voter of the first group, in the order of the IDs
      */
     public record Range(ByteString lower, ByteString upper, UUID groupId, List<String> voters, String preferredLeader) {
         public Range {
@@ -65,7 +66,7 @@ public final class KeyspaceMap {
             }
             voters = voters.stream().sorted().toList();
             for (String voter : voters) {
-                if (!NODE_ID.matcher(voter).matches()) {
+                if (!isNodeId(voter)) {
                     throw new IllegalArgumentException("Invalid node ID '" + voter + "'");
                 }
             }
@@ -135,6 +136,11 @@ public final class KeyspaceMap {
                 }
             }
         }
+    }
+
+    /** Whether {@code text} can be the ID of a node. */
+    public static boolean isNodeId(String text) {
+        return text != null && NODE_ID.matcher(text).matches();
     }
 
     public ByteString incarnation() {

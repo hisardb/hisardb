@@ -8,18 +8,19 @@ import java.util.Objects;
 import java.util.UUID;
 
 /**
- * What a group owns in a cluster with a keyspace map (ADR 0012): the map's epoch and digest, the group and its range.
+ * What a group owns in a cluster with a keyspace map (ADR 0012): the map's epoch and digest, and a range. The range keeps
+ * its ID for ever, while the Raft groups that hold it follow each other ({@link Membership}).
  * It is part of the voter's genesis and of the checkpoint identity, and every command names the first three. A voter of
  * a cluster without a map (M1) has none; its files and its log are as before.
  *
  * @param upper null for the last range
  */
-record Ownership(long epoch, ByteString mapDigest, UUID groupId, ByteString lower, ByteString upper) {
-    /** Epoch, map digest and group ID, as every command carries them. */
+record Ownership(long epoch, ByteString mapDigest, UUID rangeId, ByteString lower, ByteString upper) {
+    /** Epoch, map digest and range ID, as every command carries them. */
     static final int STAMP_BYTES = Long.BYTES + KeyspaceMap.DIGEST_BYTES + 2 * Long.BYTES;
 
     Ownership {
-        Objects.requireNonNull(groupId, "groupId");
+        Objects.requireNonNull(rangeId, "rangeId");
         Objects.requireNonNull(lower, "lower");
         if (epoch < 1 || mapDigest == null || mapDigest.size() != KeyspaceMap.DIGEST_BYTES) {
             throw new IllegalArgumentException("Invalid ownership");
@@ -33,15 +34,15 @@ record Ownership(long epoch, ByteString mapDigest, UUID groupId, ByteString lowe
         }
     }
 
-    /** What {@code map} gives to the group. */
-    static Ownership of(KeyspaceMap map, UUID groupId) {
-        var range = map.range(groupId);
-        return new Ownership(map.epoch(), map.digest(), groupId, range.lower(), range.upper());
+    /** What {@code map} gives to the range. */
+    static Ownership of(KeyspaceMap map, UUID rangeId) {
+        var range = map.range(rangeId);
+        return new Ownership(map.epoch(), map.digest(), rangeId, range.lower(), range.upper());
     }
 
     ByteString stamp() {
         return ByteString.copyFrom(ByteBuffer.allocate(STAMP_BYTES).putLong(epoch).put(mapDigest.toByteArray())
-                .putLong(groupId.getMostSignificantBits()).putLong(groupId.getLeastSignificantBits()).flip());
+                .putLong(rangeId.getMostSignificantBits()).putLong(rangeId.getLeastSignificantBits()).flip());
     }
 
     /** The canonical form for the voter's genesis and the checkpoint identity. The length -1 stands for no end. */
@@ -61,7 +62,7 @@ record Ownership(long epoch, ByteString mapDigest, UUID groupId, ByteString lowe
         return switch (command) {
             case PointCommand.Get get -> holds(get.key());
             case PointCommand.Mutation mutation -> holds(mutation.key());
-            case PointCommand.Bootstrap _, PointCommand.ScanMarker _ -> true;
+            case PointCommand.Bootstrap _, PointCommand.ScanMarker _, PointCommand.Succeed _ -> true;
         };
     }
 
@@ -78,6 +79,6 @@ record Ownership(long epoch, ByteString mapDigest, UUID groupId, ByteString lowe
     }
 
     NotOwned refusal(String what) {
-        return new NotOwned(what + " outside the range of group " + groupId + " in map epoch " + epoch);
+        return new NotOwned(what + " outside the range of group " + rangeId + " in map epoch " + epoch);
     }
 }

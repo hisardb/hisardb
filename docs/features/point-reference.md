@@ -17,6 +17,8 @@ The internal command envelope is independent of the public RPC wire format. It s
 
 The RocksDB `values` column family uses raw keys and values and the default unsigned bytewise comparator. The `outcomes` family stores each key followed by its 16-byte mutation ID, with the canonical SHA-256 digest as its value. The `expiry` family prefixes this outcome key with the eight-byte big-endian expiry time. The default column family's `point-state` record holds the four-byte format and policy version, 16-byte incarnation, eight-byte term, index and watermark, and four-byte occupancy, in that order. Its watermark is `-1` until a bootstrap commits.
 
+Later versions of the envelope and what they add are described in `PointCommandCodec`. Two kinds are not in the table: ScanMarker (4) and [Succeed](#the-end-of-a-group) (5). The `succession` record of the default column family exists only in the store of a group that has ended.
+
 ## Verification
 
 Run `mvn clean verify` on JDK 25. The reactor runs the wire, command, RocksDB and Ratis adapter tests, then a [loopback integration test](../../server/src/test/java/io/github/hisardb/point/PointRpcIT.java) through real gRPC and three Ratis voters. The protocol-only build is `mvn -pl protocol clean verify`.
@@ -757,6 +759,34 @@ A voter that waits does not show that no other one serves.
 | Each byte of the three files flipped, and each file cut or lost | `FoundingTest` |
 | The process dies at ten points of the founding and the first start | `PointFirstStartIT` |
 | The same with a power loss that drops every write that was not synced | `PointFirstStartDiskFaultIT` (Linux) |
+
+### The end of a group
+
+A range keeps its ID for ever, while the Raft groups that hold it can follow each other ([ADR 0014](../adr/0014-membership-change.md) decisions 1 and 2, M2B-03a). **This is the first part of the replacement of a voter: the code knows how a group ends, but nothing sends the command yet, and no voter starts the successor.**
+
+`Succeed` is a command of the log. It names the range, the group that it ends, the successor with its number, three voters and the preferred leader. Every voter decides alike when it applies the command at an index S (`Membership.refusal`). If a rule is broken, the entry changes nothing and the answer names the rule:
+
+| Answer | The step |
+| --- | --- |
+| `OTHER_RANGE`, `OTHER_GROUP`, `OTHER_NUMBER` | is not one from this group to the next one |
+| `USED_GROUP_ID` | names this group or the first one as the successor |
+| `SHARED_NODE` | has two voters on one node |
+| `NOT_ONE_REPLACED` | does not keep exactly two voters, each with its node and its ID |
+| `PREFERRED_LEADER_ELSEWHERE` | names a preferred leader that is not a voter |
+
+Otherwise the store keeps the step with the state at S, and from then on:
+
+- **The store and its images stay at S.** Later entries, those of Ratis included, move only the position in memory. So a checkpoint is due only up to S, and an [install](#follower-install) is answered with the image at S, although later entries were applied.
+- **Every request is refused** with `UNAVAILABLE` / `GROUP_ENDED`, by every voter that knows the end. One that was already in the log gets the same answer when it is applied. Neither had an effect. A request that was applied before S gets its result, also if the answer leaves later.
+- **Open scans end** with `SCAN_RESTART_REQUIRED`: no marker of this group can prove their pages any more.
+- A restart, a replay and an install find the end in the image or in the log.
+
+| Case | Test |
+| --- | --- |
+| Each broken rule, the form of the command, and each cut of it | `SuccessionTest`, `RocksPointStoreTest` |
+| Every kind of command after S, and an entry of Ratis after each: the store and an image are byte for byte those at S, also after a restore | `RocksPointStoreTest` |
+| No checkpoint is due after S; an install adopts the image at S | `RatisPointStateMachineTest`, `FollowerInstallTest` |
+| Writers go on while the group ends: every acknowledged write is in the state at S of all voters, and none that was refused is. A new leader, two restarts of all voters, and a voter that was away and installs the image | `GroupEndIT` |
 
 ### Requests, leaders and shared limits
 

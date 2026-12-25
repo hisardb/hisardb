@@ -171,7 +171,7 @@ final class VoterGenesis implements AutoCloseable {
         if (incarnation.size() != PointCommand.IDENTITY_BYTES || localBytes == 0 || group.getPeer(localId) == null) {
             throw new IllegalArgumentException("Voter genesis requires a 16-byte incarnation and a local voter");
         }
-        if (ownership != null && !ownership.groupId().equals(group.getGroupId().getUuid())) {
+        if (ownership != null && !ownership.rangeId().equals(group.getGroupId().getUuid())) {
             throw new IllegalArgumentException("The range belongs to another group");
         }
         byte[] range = ownership == null ? new byte[0] : ownership.encode();

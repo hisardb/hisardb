@@ -54,6 +54,8 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
     static final String CHECKPOINT_BACKLOG = "CHECKPOINT_BACKLOG";
     /** The leader hands over to the preferred one, which takes a few seconds at most. Nothing was proposed. */
     static final String LEADERSHIP_MOVING = "LEADERSHIP_MOVING";
+    /** The range goes on in another Raft group (ADR 0014). The request had no effect. */
+    static final String GROUP_ENDED = "GROUP_ENDED";
     static final String SCAN_PAGE_CAPACITY_EXHAUSTED = "SCAN_PAGE_CAPACITY_EXHAUSTED";
 
     /** The limit that ended the view of a scan, with {@link #SCAN_RESTART_REQUIRED}, if the node knows it. */
@@ -541,6 +543,8 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                     CHECKPOINT_BACKLOG);
             case RatisPointNode.LeadershipMovingException moving -> reason(Status.UNAVAILABLE.withDescription(
                     moving.getMessage()), LEADERSHIP_MOVING);
+            case RatisPointNode.GroupEnded ended -> reason(Status.UNAVAILABLE.withDescription(ended.getMessage()),
+                    GROUP_ENDED);
             case RatisPointNode.UnavailableException unavailable -> Status.UNAVAILABLE
                     .withDescription("Point group cannot serve this request").asRuntimeException(leader(unavailable));
             case Ownership.NotOwned misrouted -> reason(Status.FAILED_PRECONDITION.withDescription(

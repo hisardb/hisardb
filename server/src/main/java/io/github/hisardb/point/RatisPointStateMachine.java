@@ -30,6 +30,8 @@ final class RatisPointStateMachine extends BaseStateMachine {
     private final com.google.protobuf.ByteString incarnation;
     /** What the group owns, or null in a cluster without a keyspace map. Set once, before the division starts. */
     private volatile Ownership ownership;
+    /** Who is in the group, or null as above. All voters hold the same, so all decide alike on a {@link Succession}. */
+    private volatile Membership membership;
     private final LongConsumer beforeLogFlush;
     private volatile long replayThroughIndex;
     /** Whether the store synced its WAL once the restart replay reached {@link #replayThroughIndex} (ADR 0010). */
@@ -234,8 +236,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /** Like {@link #publishCheckpoint()}, but fails once {@code givenUp} says that the attempt has ended. */
     long publishCheckpoint(java.util.function.BooleanSupplier givenUp) throws IOException {
-        long applied = getLastAppliedTermIndex().getIndex();
-        checkpointCovering(applied, Long.MAX_VALUE, true, givenUp);
+        checkpointCovering(storedIndex(), Long.MAX_VALUE, true, givenUp);
         var base = published;
         return base == null ? RaftLog.INVALID_LOG_INDEX : base.getIndex();
     }
@@ -402,7 +403,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
             var publication = pending;
             // A pending replacement covers the same position as the base.
             if ((publication == null || publication.replaceEqual()) && base != null
-                    && getLastAppliedTermIndex().getIndex() <= base.getIndex()) {
+                    && storedIndex() <= base.getIndex()) {
                 return false;
             }
             requested.set(true);
@@ -597,7 +598,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
         var base = published;
         long baseIndex = base == null ? 0 : base.getIndex();
-        long applied = getLastAppliedTermIndex().getIndex();
+        long applied = storedIndex();
         if (applied <= baseIndex) {
             endDeferralLocked();
             // An idle log never captures again here; recaptureSuperseded is the one exception. A request deposited
@@ -973,7 +974,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
         var base = published;
         var backoff = checkpointBackoff;
         if (pending != null || installAttempt || base == null || !bootstrapApplied()
-                || getLastAppliedTermIndex().getIndex() > base.getIndex() || (backoff != null && !backoff.ready())) {
+                || storedIndex() > base.getIndex() || (backoff != null && !backoff.ready())) {
             return false;
         }
         synchronized (this) {
@@ -1284,6 +1285,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
         return ownership;
     }
 
+    Membership membership() {
+        return membership;
+    }
+
     private void ensureActive() throws IOException {
         while (true) {
             if (installing) {
@@ -1348,10 +1353,14 @@ final class RatisPointStateMachine extends BaseStateMachine {
             // Capture runs inside the store's apply, after the marker's progress is durable (ADR 0004 decision 3).
             PointResult result = applying.apply(entry.getTerm(), entry.getIndex(), command, registry == null ? null
                     : (term, marker) -> registry.capture(marker.scanId(), term, entry.getIndex(), leader,
-                            applying.generation(), applying.pins()));
+                            applying.generation(), applying.pins()), membership);
             syncAtReplayEnd(applying, entry.getIndex());
             updateLastAppliedTermIndex(entry.getTerm(), entry.getIndex());
             retireInstallRecord(entry.getIndex());
+            if (command instanceof PointCommand.Succeed && result == PointResult.Ack.OK) {
+                // No marker of this group can prove a page or a round any more.
+                endAllViews();
+            }
             if (command instanceof PointCommand.Bootstrap && result == PointResult.Ack.OK) {
                 if (profileMismatchStops()) {
                     // Class B (ADR 0008): this voter cannot run the cluster's switches.
@@ -1566,7 +1575,7 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     private boolean logEntriesNeedCheckpoint() {
         // The applied entry before the base: an install moves both, and a count that is too high would ask others.
-        long applied = getLastAppliedTermIndex().getIndex();
+        long applied = storedIndex();
         var base = published;
         long covered = base == null ? 0 : base.getIndex();
         long entries = Math.max(0, applied - covered);
@@ -1578,9 +1587,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
         limits.logEntries().release(this);
     }
 
-    /** Sets what the group owns in the keyspace map, or null without one. */
-    void useOwnership(Ownership ownership) {
+    /** Sets what the group owns in the keyspace map and who is in it, or null without a map. */
+    void useOwnership(Ownership ownership, Membership membership) {
         this.ownership = ownership;
+        this.membership = membership;
     }
 
     /** Sets this voter's own switches. The start compares them with the store's committed profile. */
@@ -1644,6 +1654,25 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
+     * The last entry that the store holds, and so the highest one that an image can cover: the applied one, or the last
+     * one of a group that has ended (ADR 0014 decision 2). Whatever asks for a checkpoint compares with this: it would
+     * wait for ever for an image of a later entry. Takes no lock.
+     */
+    long storedIndex() {
+        // In this order: an applied entry after the end was applied by a store that had ended.
+        long applied = getLastAppliedTermIndex().getIndex();
+        return store.ended().map(end -> Math.min(applied, end.index())).orElse(applied);
+    }
+
+    /** Refuses what can have no effect any more, because the group has ended (ADR 0014 decision 2). */
+    void requireNotEnded() throws RatisPointNode.GroupEnded {
+        var end = store.ended().orElse(null);
+        if (end != null) {
+            throw new RatisPointNode.GroupEnded(end.succession());
+        }
+    }
+
+    /**
      * Fences serving and the apply sequence for an adoption of {@code offered}. Holding the monitor means no apply is
      * running, and later ones fail. Rejects an offer that is not ahead of the applied prefix, so nothing rolls back.
      */
@@ -1674,10 +1703,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
                     + base.getTermIndex());
         }
         // The guard that an answer never moves the store back: entries may have been applied since the fetch began.
-        if (offered.getIndex() <= getLastAppliedTermIndex().getIndex()) {
+        if (offered.getIndex() <= storedIndex()) {
             throw new StorageErrors.CheckFailed(
-                    "The offered position " + offered + " is not ahead of the applied prefix "
-                    + getLastAppliedTermIndex());
+                    "The offered position " + offered + " is not ahead of the applied prefix, whose last entry is "
+                    + storedIndex());
         }
         installTarget = offered;
         lastSkipped = -1;
@@ -1710,10 +1739,10 @@ final class RatisPointStateMachine extends BaseStateMachine {
         if (current == null || !current.getTermIndex().equals(base)) {
             throw new StorageErrors.CheckFailed("The base " + base + " is not the one this follower reports");
         }
-        if (getLastAppliedTermIndex().getIndex() > base.getIndex()) {
+        if (storedIndex() > base.getIndex()) {
             // Entries of the log after the base were applied meanwhile. The next try answers with a later base.
-            throw new StorageErrors.CheckFailed("The base " + base + " lies below the applied prefix "
-                    + getLastAppliedTermIndex());
+            throw new StorageErrors.CheckFailed("The base " + base + " lies below the applied prefix, whose last entry is "
+                    + storedIndex());
         }
         installTarget = base;
         lastSkipped = -1;
