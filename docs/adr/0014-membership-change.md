@@ -1,12 +1,12 @@
 # ADR 0014 | Replacing a voter: a group ends and a successor goes on
 
-**Status:** proposed on December 25, 2026 (M2B-01). It needs the maintainer's approval, because it changes [ADR 0012](0012-placement-and-ownership.md) decision 3. Research and measurements: [note](../research/2026-12-25-membership-change.md).
+**Status:** proposed on December 25, 2026 (M2B-01). It needs the maintainer's approval, because it changes [ADR 0012](0012-placement-and-ownership.md) decision 3. Research, model and measurements: [note](../research/2026-12-25-membership-change.md). An independent review went over it in two rounds; its corrections are included.
 
 ## What it gives
 
 - A voter whose disk is lost for good is replaced, on the same node or on another one. The range then survives another failure.
 - A voter moves from a healthy node to another one. A new node gets voters this way.
-- A range always has three voters. A change stops its reads and writes for about as long as the loss of a leader does.
+- A range always has three named voters. A change stops its reads and writes for a short time, about as long as the loss of a leader does.
 
 **Not covered:** a range that lost two disks. Its last voter may lack acknowledged writes. Also not covered: more or fewer than three voters, and splitting ranges.
 
@@ -15,66 +15,88 @@
 | | A. The joint change of Ratis | B. A successor group (proposed) |
 | --- | --- | --- |
 | How | The voters of a running group change | The group ends with a last entry, and a new Raft group with other voters goes on from that state |
-| Safety | Ratis 3.2.1 can have two leaders that both acknowledge writes. We saw it | Each Raft group keeps three voters for life, so M1's rules and tests hold for it unchanged |
-| Changes to Ratis | At least five, in how it elects leaders and stores its configuration, and different IDs for the voters of one server | None |
-| Changes to HisarDB | Every check that compares with the fixed voters | One command, the step from one group to the next, and finding the current group |
-| Pause for each change | None planned | About 2 s in a first measurement |
+| Safety | Ratis 3.2.1 can have two leaders that both acknowledge writes. We saw it. A small repair closed that order in our test | Each Raft group keeps three voters for life, so what M1 shows for a running group still holds. How a group begins and ends is new and needs its own proof |
+| Changes to Ratis | At least five, in how it elects leaders and stores its configuration, and different IDs for the voters of one server | None beyond the patches that we already carry |
+| Changes to HisarDB | Every check that compares with the fixed voters | One command, the step to the successor, the identity of a voter in about ten places, a new first start, and finding the current group |
+| During a change | Old and new voters overlap, and no pause is planned | A pause, 2 s at least; two voters until the third one has begun |
 | Scans under way | Go on | Start again |
 
 **B is proposed.** Consistency comes before availability in this project. A puts new code into the part of Ratis whose errors lose data, and we would have to carry it alone until Ratis takes it.
 
 ## Rules that must never break
 
-1. A range has at most one Raft group that can still acknowledge anything.
+1. Once a group has ended, nothing in it is acknowledged any more.
 2. A Raft group has three voters, named once and never changed.
 3. A voter takes part in a group only with the complete state that the group began with.
-4. A voter that lost its disk never takes part in the same group again.
+4. A voter that lost its disk, or its directory of a group, never takes part in that group again.
 
 ## Decisions
 
 ### 1. A range has a line of Raft groups
 
-The range keeps its ID from the map for ever, and clients and commands use only that one. Its first Raft group has the same ID. Each later one gets a random ID and the next number.
+The range keeps its ID from the map for ever, and clients and commands use only that one. Its first Raft group has the same ID and the number 1. Each later one gets a random ID and the next number.
 
 The map stays as it was at the founding, with its digest and epoch. Its voters are the **first** voters of a range. This is the change of ADR 0012 decision 3: voters and preferred leaders can change during the life of a cluster, but boundaries and range IDs cannot.
 
 ### 2. The last entry
 
-`Succeed` is a command in the log of the old group. It names the range, the new group's ID and number, its three voters and the preferred leader. The first one that is applied, at index S, ends the group:
+`Succeed` is a command in the log of the old group. It names the range, the group that it ends, the new group's ID and number, its three voters and the preferred leader. It takes effect when it is applied, at index S, if all of this holds, and otherwise it changes nothing and says why:
+
+- the group that it ends is this one, and the new number is the next one;
+- the three voters are on different nodes;
+- exactly two of them are voters of this group, with the same voter IDs.
+
+So a command that was meant for an earlier group cannot replace a second voter by accident. From S on:
 
 - Every later entry, a Get or a marker included, has no effect and is answered with "the group has ended".
-- The store records it, so every image from S on contains it.
-- Only one successor can exist, because the log has one first `Succeed`.
+- **The store stays at S.** Today every entry moves the position of the store, also those that Ratis writes itself. In a group that has ended only the position in memory moves. Otherwise an image could claim entries of the old group as entries of the new one.
+- Only one successor can exist. This never changes again, so any voter that knows it may tell others, and an old answer about it is still right.
 
-It is a fact that never changes again. So any voter that knows it may tell others, and an old answer about it is still right.
+### 3. The identity of a voter
 
-### 3. Every voter has an ID that its disk keeps
+A voter draws 128 random bits when its directory for the range is prepared, before anyone names it. `Succeed` names each voter by node **and** by this ID. The ID is stored in the directory of the group and nowhere else, and a voter that stays copies it into the directory of the next group. A node whose voter has another ID cannot join.
 
-A voter draws 128 random bits when it creates its directory, before anyone names it. `Succeed` names each voter by node **and** by this ID. A node whose voter has another ID, because its disk was replaced, cannot join. It needs another change.
+In Raft the voter keeps the ID of its node. That is safe, because votes and logs belong to one Raft group.
 
-In Raft the voter keeps the ID of its node. That is safe, because votes and logs belong to one Raft group, and a replaced voter only appears in a new one.
+A copy of a volume that is put back later breaks rule 4, and nothing here detects it. The documentation must say so.
 
-**The first voters** have the same weakness today: a node with an empty disk could be started as new under its old name, vote again and lose an acknowledged write. Nothing but the operator prevents it. From now on a first voter is created only if both other voters answer that this range has not begun. If one does not answer, it waits.
+### 4. Founding a range
 
-### 4. The successor begins with the state at S
+Today a node with an empty disk can be started as new under its old name, vote again and lose an acknowledged write. Nothing but the operator prevents it. The founding becomes a step of its own:
+
+1. **It is asked for.** A node creates first voters only when the operator says that the cluster is being founded. Without that, an empty volume never starts a voter by itself.
+2. **Every voter is created first, and none starts.** Each draws its ID and learns the IDs of the other two.
+3. **The three IDs are fixed.** Each voter stores them durably, once, and never accepts others.
+4. **A voter starts** when both others have confirmed that they stored the same three IDs.
+
+Two different sets of voters could start only if all three disks were replaced in between, because a voter that keeps its disk confirms one set only. A voter that lost its disk has a new ID, so the others refuse it, also in the middle of the founding. If the founding cannot finish, no voter has started, and the operator creates all three again. All three nodes must be up, as today.
+
+A node that ever had a voter of a range remembers the range's newest group that it knows of, also after the voter's data is deleted, and refuses to found that range.
+
+### 5. The successor begins with the state at S
 
 | Voter | What it does |
 | --- | --- |
-| Stays | Applies `Succeed`, publishes its base at exactly S, creates the directory of the new group from it (hard links, no second copy, an empty log, no vote, the term of S), ends the old division and starts the new one |
-| New | Has prepared its directory before. Fetches a base of the new group from one of its voters, then starts |
-| Stays, but missed the end | Asks the other nodes, learns the successor and fetches a base like a new voter |
+| Stays | Applies `Succeed`, publishes its base at exactly S under the identity of the new group (tables as hard links, no second copy), with an empty log, no vote and the term of S. Ends the old division and starts the new one |
+| New | Has prepared its directory before. Fetches the state, then starts |
+| Stays, but missed the end | Asks the other nodes, learns the successor and fetches the state like a new voter |
+| Is not named | Its old division goes on, so that a voter that missed the end can still learn it there. It gives the state at S to those who need it |
 
-A voter creates the directory of a group at most once. It appears with one rename, and a durable mark in the old directory records it. If the mark is there and the directory is not, the voter refuses to start, because a vote may be lost.
+**Where the state comes from.** Any voter that applied `Succeed` gives the state at S, named or not, and any voter of the new group gives a later base of that group. If only the new voters could give it, one more failure at the wrong moment would leave the range without a source, although a healthy node still has everything.
+
+**A voter begins a group at most once.** Next to the directories of its groups, a range has one durable record: the highest number that this voter ever began. The order is: the directory appears with one rename, the record is raised, the division starts. The record never goes down. A group with a number at or below it is never created again. A directory above the record was never started; the record is raised before it starts.
 
 The successor serves as soon as two of its voters have begun. Nobody can begin before `Succeed` is committed and applied, so from then on the old group acknowledges nothing.
 
-### 5. The new voter copies first
+### 6. The new voter copies first
 
-The leader proposes `Succeed` only after the new voter holds a recent image. After the end it needs only the tables that are new since then, and it recognizes the others by their digests. So a move from a healthy node leaves the range with two voters only for that short time. The fetch has to learn this: today it takes every file again.
+The new voter copies an image from a voter **that stays**, before `Succeed` is proposed. After S it fetches from the same voter again and takes only the tables that are new, recognized by their digests. Tables of different voters differ, so another source would mean a full copy. The leader proposes `Succeed` only when the new voter has the copy and both staying voters are caught up.
 
-### 6. An operator starts it, and it can be repeated
+Until the new voter has begun, the range has two voters. For a lost disk that is so already. For a move between healthy nodes it lasts as long as the last tables need. The fetch has to learn this: today it takes every file again, and only for voters of its own group.
 
-The command names the range, the voter to replace and the new node.
+### 7. An operator starts it, and it can be repeated
+
+The command names the range, its current group, the voter to replace and the new node.
 
 | Interrupted | Then |
 | --- | --- |
@@ -84,39 +106,45 @@ The command names the range, the voter to replace and the new node.
 
 HisarDB does not replace a voter by itself. It cannot tell a node that is away for an hour from one that will not come back, and each replacement copies all data of the range. Changes of several ranges run one after another on a node.
 
-### 7. What is left of the old group
+### 8. What is left of the old group
 
-A voter that is not named stops and keeps its data until an operator deletes it. It counts for the space of the node, but not for its limit of voters. A voter that goes on deletes the old directory once the successor has committed an entry of its own. A voter that was away through several changes asks for the newest group and fetches a base, or stops if that group does not name it.
+Until the successor has committed an entry of its own, nothing of the old group is deleted, also not by an operator: one voter may hold the only copy of the state at S. After that:
 
-### 8. Finding the current group
+- a voter that goes on deletes its old directories;
+- a voter that is not named ends and keeps its data until an operator deletes it. It counts for the space of the node, but not for its limit of voters.
+
+A voter that was away through several changes asks for the newest group and fetches a base, or ends if that group does not name it.
+
+### 9. Finding the current group
 
 The nodes tell each other for each range the number, the ID and the voters of its newest group. The higher number wins. A node that has no such answer uses the map. This is only a hint: a wrong one costs a retry, because a group that has ended answers nothing, and a node without a voter refuses. Clients keep using the range ID and get the current nodes with the same refusal as today.
 
-A snapshot over several groups ([ADR 0013](0013-cross-group-snapshot.md)) that meets a change fails and is tried again: its second marker finds the group ended.
+**Snapshots over several groups** ([ADR 0013](0013-cross-group-snapshot.md)). A round sends its second marker to the Raft group and the term that it pinned, never to a range, which could reach the successor. If the marker comes after S, the round fails and is tried again. If it comes before S, the hold ended before the successor could answer.
 
 ## Consequences
 
-- Each change stops one range for about 2 s. A node with 12 voters that is lost needs 12 changes, each for its own range.
+- Each change stops one range. The slow steps took 1.8 to 2.2 s with a small store in memory. A real disk, a large store and load add to that and are not measured. A node with 12 voters that is lost needs 12 changes, each for its own range.
 - Scans of the range start again.
 - While a voter with a lost disk is replaced, the range cannot survive another failure until the copy is done, as today.
-- Images, witnesses and the genesis name the Raft group, and the genesis also the voter ID. No version has been released, so there is no migration.
-- The defects of Ratis stay without effect, because `setConfiguration` is never called. The [report](../research/2026-12-25-ratis-joint-step-new-leader-jira-draft.md) is for Ratis's own benefit.
+- The Raft group and the range are no longer the same thing in the code. The [note](../research/2026-12-25-membership-change.md#what-changes-in-hisardb) lists the places. No version has been released, so there is no migration.
+- A cluster is founded with an explicit step.
+- `setConfiguration` of Ratis is never called, so its [defects](../research/2026-12-25-ratis-joint-step-new-leader-jira-draft.md) stay without effect.
 
 ## How we check it
 
-1. A model of the line of groups with lost messages, late voters, several changes and voters that lose their disks: never two groups of a range that both acknowledge. Each of the four rules taken out must be found.
-2. A kill and a power loss after every durable step of decision 4, for each kind of voter.
+1. The [model](../../scripts/research/SuccessionModel.java) goes with the code. Each rule taken out must be found. The founding (decision 4) is not in it yet and is added first.
+2. A kill and a power loss after every durable step of decisions 4 and 5, for each kind of voter.
 3. The long randomized test of M2-03 and the histories of M2-02d, with replacements among their faults. A write that is repeated across a change is applied once.
 4. A replaced disk, a deleted directory, a removed voter that returns after several changes, and two operators who ask for different replacements at once.
 5. The pause and the time with two voters, on Linux, with a large store and under load.
-6. An independent review of the design before the code, and of the code.
+6. An independent review of the code.
 
 ## Tasks after the approval
 
 | Task | Content |
 | --- | --- |
-| M2B-02 | The voter ID, the rule for the first start, and the model |
-| M2B-03 | `Succeed`, the step to the successor and the start of a new voter |
+| M2B-02 | The founding, the voter ID and the model with both |
+| M2B-03 | `Succeed`, the store that stays at S, the step to the successor and the start of a new voter |
 | M2B-04 | The command, the copy in advance and fetching only new tables |
 | M2B-05 | Finding the current group: routing, clients and scans over several groups |
 | M2B-06 | Kills, power losses, long randomized histories and the measurements |
@@ -124,6 +152,7 @@ A snapshot over several groups ([ADR 0013](0013-cross-group-snapshot.md)) that m
 
 ## Questions for the maintainer
 
-1. A successor group (B), with a pause of about two seconds for each change, instead of patching the joint change of Ratis (A)?
+1. A successor group (B), with a pause for each change, instead of patching the joint change of Ratis (A)?
 2. Does an operator start every replacement, and nothing by itself?
-3. Is it right that there is no command for a range that lost two disks, not even one that states the possible loss?
+3. Is a cluster founded with an explicit step, so that an empty volume never starts a voter by itself?
+4. Is it right that there is no command for a range that lost two disks, not even one that states the possible loss?
