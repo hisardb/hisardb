@@ -49,6 +49,10 @@ class SuccessorDirectoryDiskFaultIT {
                 }
                 voter.release();
                 System.out.println("M2B-03b " + filesystem + " " + last + " " + device.cut());
+                if (filesystem.equals("ext4-nojournal")) {
+                    // Without a journal the file system is checked before it is written to again.
+                    System.out.println(device.repair());
+                }
 
                 voter.take();
                 try (var range = voter.open(step -> {})) {
