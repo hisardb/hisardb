@@ -64,6 +64,10 @@ final class RatisPointHost implements AutoCloseable {
     /** How often a voter that may have missed the end of its group asks the others, and how long it waits for them. */
     private static final Duration ASK_INTERVAL = Duration.ofMillis(500);
     private static final Duration ASK_DEADLINE = Duration.ofSeconds(1);
+    /** One that is not named by the newest group asks only in every so many rounds, for a group that still needs it. */
+    private static final int ROUNDS_FOR_ENDED = 20;
+    /** After a later group could not give its state, a rebuild for the old group may go on this long, then longer. */
+    private static final Duration REBUILD_UNDISTURBED = Duration.ofSeconds(10);
     /**
      * How many voters this node has room for. The memory of the process is divided by it. By default as many as the
      * keyspace map gives it, so a node that is to take over voters of others needs more.
@@ -333,6 +337,12 @@ final class RatisPointHost implements AutoCloseable {
         if (map == null) {
             throw new IllegalArgumentException("Only a range of a keyspace map gets another voter");
         }
+        var present = slots.get(voter.group().getGroupId());
+        var waiting = present == null || !present.voter.directory().equals(voter.directory()) ? null : present.waiting();
+        if (waiting != null) {
+            // The request is repeated.
+            return waiting;
+        }
         add(voter, StartupOption.RECOVER, Request.PREPARE);
         return slots.get(voter.group().getGroupId()).range.held().voterId();
     }
@@ -462,7 +472,10 @@ final class RatisPointHost implements AutoCloseable {
                         ? "The founding of the group " + slot.groupId() + " is being given up here"
                         : "The group " + slot.groupId() + " already has a voter here");
             }
-            if (slots.values().stream().filter(Slot::counts).count() >= limits.voters()) {
+            // A voter that the range went on without may not know so yet after a restart, so what is here already is
+            // not refused. Only new voters are.
+            if ((map == null || request != Request.RECOVER)
+                    && slots.values().stream().filter(Slot::counts).count() >= limits.voters()) {
                 throw new IllegalStateException("The host was opened for " + limits.voters() + " voters");
             }
             slots.put(slot.groupId(), slot);
@@ -492,18 +505,15 @@ final class RatisPointHost implements AutoCloseable {
     /** Asks, for the voters that may have missed the end of their group, where their range went on. */
     private void watchNewestGroups() {
         try {
-            while (!closed) {
+            for (int round = 0; !closed; round++) {
                 var asked = new java.util.LinkedHashMap<Slot, NewestGroup.Asked>();
                 for (var slot : slots.values()) {
-                    if (slot.asksForNewest()) {
+                    if (slot.asksForNewest(round % ROUNDS_FOR_ENDED == 0)) {
                         asked.put(slot, slot.ask());
                     }
                 }
                 for (var question : asked.entrySet()) {
-                    var step = NewestGroup.newest(question.getValue());
-                    if (step != null) {
-                        question.getKey().hear(step);
-                    }
+                    question.getKey().hear(NewestGroup.answers(question.getValue()));
                 }
                 Thread.sleep(ASK_INTERVAL.toMillis());
             }
@@ -625,6 +635,15 @@ final class RatisPointHost implements AutoCloseable {
         private boolean following;
         /** The step to a group that did not give this voter its state yet, once that was logged. */
         private Succession toldOf;
+        /** The later groups whose state another node gave to this voter when it was asked last, the newest first. */
+        private List<Succession> offers = List.of();
+        /** Until the next try to fetch one of them, a rebuild for the old group goes on. */
+        private final CheckpointBackoff offerPause = new CheckpointBackoff(REBUILD_UNDISTURBED, Duration.ofMinutes(30),
+                System::nanoTime);
+        /** The voter's own log holds the end, so its next start needs no other voter's state. */
+        private boolean knowsEnd;
+        /** The newest offer that has cut the pause between two starts short. */
+        private long pauseCutFor;
         /** The operator gives up the founding, so the voter joins nothing meanwhile. */
         private boolean beingGivenUp;
         /** An instance could not be stopped, so nobody else may take the directory while the process lives. */
@@ -679,7 +698,7 @@ final class RatisPointHost implements AutoCloseable {
         }
 
         /** Whether other nodes may know a newer group than this voter does. */
-        boolean asksForNewest() {
+        boolean asksForNewest(boolean alsoEnded) {
             final RatisPointNode serving;
             synchronized (this) {
                 if (closed || staysInEndedGroups || onlyToGiveUp || range == null) {
@@ -688,6 +707,9 @@ final class RatisPointHost implements AutoCloseable {
                 switch (state) {
                     case STARTING, PREPARED, FOUNDING, RECOVERING -> {
                         return true;
+                    }
+                    case ENDED -> {
+                        return alsoEnded;
                     }
                     case SERVING -> serving = node;
                     default -> {
@@ -698,60 +720,88 @@ final class RatisPointHost implements AutoCloseable {
             return serving != null && serving.leaderless();
         }
 
-        /** Asks every node that this voter knows of: the first ones, those of its group and those of the newest group. */
+        /** Asks every node that this voter knows of: the first ones, those of its group and those of later groups. */
         NewestGroup.Asked ask() {
             var addresses = new java.util.TreeSet<String>();
             var known = new ArrayList<>(voter.group().getPeers());
             if (range.group() != null) {
                 known.addAll(range.group().getPeers());
             }
-            var newest = range.newest();
-            if (newest != null) {
-                known.addAll(newest.group().getPeers());
-            }
+            range.heard().forEach(step -> known.addAll(step.group().getPeers()));
             known.stream().filter(peer -> !peer.getId().equals(localId)).forEach(peer -> addresses.add(peer.getAddress()));
             return newestGroups.ask(range, addresses);
         }
 
-        /** Whether one of these nodes answers at all. */
-        private boolean anyAnswers(Succession step, java.util.Set<String> nodes) throws InterruptedException {
-            return newestGroups.ask(range, step.voters().stream().filter(voter -> nodes.contains(voter.node()))
-                    .map(Succession.Voter::address).toList()).answered();
+        /**
+         * Whether one of the {@code unaware} nodes answers and does not know of the step. Those that know it are taken out:
+         * a voter that has gone on already is not in the old group any more, and one that has only heard of the step gets
+         * the state from this voter once that has begun in the next group.
+         */
+        private boolean waitsForOne(Succession step, java.util.Set<String> unaware) throws InterruptedException {
+            var asked = step.voters().stream().filter(voter -> unaware.contains(voter.node())).toList();
+            var answers = NewestGroup.answers(newestGroups.ask(range, asked.stream().map(Succession.Voter::address)
+                    .toList()));
+            boolean waits = false;
+            for (var voter : asked) {
+                var answer = answers.get(voter.address());
+                if (answer != null && answer.newest() != null && answer.newest().number() >= step.number()) {
+                    unaware.remove(voter.node());
+                } else {
+                    waits |= answer != null;
+                }
+            }
+            return waits;
         }
 
-        /** Another node knows of this step. */
-        void hear(Succession step) {
+        /** What the other nodes say about the range. */
+        void hear(java.util.Map<String, NewestGroup.Answer> answers) {
             var opened = range;
-            opened.hear(step);
+            for (var answer : answers.values()) {
+                for (var step : new Succession[] {answer.newest(), answer.begun()}) {
+                    if (step != null) {
+                        opened.hear(step);
+                    }
+                }
+            }
             var held = opened.held();
-            if (held == null || step.number() <= held.number()) {
+            if (held == null) {
                 return;
             }
+            var found = opened.offers(answers.values());
+            var newest = opened.newest();
             synchronized (this) {
+                offers = found;
                 if (closed) {
                     return;
                 }
-                if (!opened.goesOn(step)) {
-                    if (state == State.SERVING) {
+                if (state == State.STARTING || state == State.RECOVERING) {
+                    // Whoever starts it takes the step after that. A long pause before the next try ends for it.
+                    if (state == State.RECOVERING && !found.isEmpty() && found.getFirst().number() > pauseCutFor) {
+                        pauseCutFor = found.getFirst().number();
+                        pause.succeeded();
+                        notifyAll();
+                    }
+                    return;
+                }
+                if (found.isEmpty()) {
+                    if (state == State.SERVING && newest != null && newest.number() > held.number()
+                            && !opened.goesOn(newest)) {
                         state = State.ENDED;
                         notifyAll();
                     }
                     return;
                 }
-                if (state == State.STARTING || state == State.RECOVERING) {
-                    // Whoever starts it takes the step after that.
-                    return;
-                }
-                if (following || beingGivenUp || state != State.PREPARED && state != State.FOUNDING && state != State.SERVING) {
+                if (following || beingGivenUp || state != State.PREPARED && state != State.FOUNDING
+                        && state != State.SERVING && state != State.ENDED) {
                     return;
                 }
                 following = true;
             }
-            Thread.ofPlatform().daemon().name("hisardb-voter-follows-" + groupId()).start(() -> follow(step));
+            Thread.ofPlatform().daemon().name("hisardb-voter-follows-" + groupId()).start(() -> follow(found));
         }
 
-        /** Runs on a thread of its own until the voter serves in the group that {@code step} led to, or keeps its state. */
-        private void follow(Succession step) {
+        /** Runs on a thread of its own until the voter serves in one of the groups that are offered, or keeps its state. */
+        private void follow(List<Succession> offered) {
             RatisPointNode ending = null;
             Instance instance = null;
             try {
@@ -761,7 +811,8 @@ final class RatisPointHost implements AutoCloseable {
                 final State before;
                 synchronized (this) {
                     before = state;
-                    if (closed || before != State.PREPARED && before != State.FOUNDING && before != State.SERVING) {
+                    if (closed || before != State.PREPARED && before != State.FOUNDING && before != State.SERVING
+                            && before != State.ENDED) {
                         return;
                     }
                     ending = node;
@@ -770,14 +821,18 @@ final class RatisPointHost implements AutoCloseable {
                     supervisor = Thread.currentThread();
                     notifyAll();
                 }
-                LOG.log(System.Logger.Level.INFO, "The range " + groupId() + " went on to the group " + step.number()
-                        + ". The voter fetches its state");
-                if (!fetched(step)) {
+                LOG.log(System.Logger.Level.INFO, "The range " + groupId() + " went on to the group "
+                        + offered.getFirst().number() + ". The voter fetches a state");
+                var old = instance;
+                // An instance that asks for its restart, or hears of the end itself, is not kept waiting.
+                java.util.function.BooleanSupplier leaves = () -> old != null
+                        && (old.retiring.get() || before == State.SERVING && old.end != null);
+                if (!fetched(offered, leaves)) {
                     final boolean restarts;
                     synchronized (this) {
-                        // It asked for that or heard of the end itself meanwhile, and nobody listened. A fresh instance
-                        // finds the end in its base or its log.
-                        restarts = instance != null && (instance.retiring.get() || instance.end != null);
+                        // Nobody listened to it meanwhile. A fresh instance finds the end in its base or its log.
+                        restarts = leaves.getAsBoolean();
+                        knowsEnd = restarts && old.end != null;
                         if (!restarts) {
                             supervisor = null;
                             state = before;
@@ -809,51 +864,74 @@ final class RatisPointHost implements AutoCloseable {
             }
         }
 
-        /** Gets the state of the group from one of its voters. An I/O error of the own storage is thrown. */
-        private boolean fetched(Succession step) throws IOException {
-            var addresses = step.voters().stream().filter(other -> !other.node().equals(id()))
-                    .map(Succession.Voter::address).toList();
-            try {
-                range.follow(step, RatisPointNode.sourceFrom(addresses, localId, voter.directory(), tuning, limits,
-                        () -> closed));
-                synchronized (this) {
-                    pause.succeeded();
+        /**
+         * Gets the state of one of these groups, of the newest one if possible. An I/O error of the own storage is thrown.
+         */
+        private boolean fetched(List<Succession> offered, java.util.function.BooleanSupplier givenUp) throws IOException {
+            for (var step : offered) {
+                if (closed || givenUp.getAsBoolean()) {
+                    break;
                 }
-                return true;
-            } catch (IOException | RuntimeException failed) {
-                if (StorageErrors.isIoError(failed)) {
-                    throw failed;
+                var addresses = step.voters().stream().filter(other -> !other.node().equals(id()))
+                        .map(Succession.Voter::address).toList();
+                try {
+                    range.follow(step, RatisPointNode.sourceFrom(addresses, localId, voter.directory(), tuning, limits,
+                            () -> closed || givenUp.getAsBoolean()));
+                    synchronized (this) {
+                        pause.succeeded();
+                        offerPause.succeeded();
+                        offers = List.of();
+                    }
+                    return true;
+                } catch (IOException | RuntimeException failed) {
+                    if (StorageErrors.isIoError(failed)) {
+                        throw failed;
+                    }
+                    final boolean told;
+                    synchronized (this) {
+                        failure = failed;
+                        told = step.equals(toldOf);
+                        toldOf = step;
+                    }
+                    // The voters of the group may need a moment themselves, so the first one says enough.
+                    LOG.log(told ? System.Logger.Level.DEBUG : System.Logger.Level.WARNING, "The voter of " + groupId()
+                            + " did not get the state of the group " + step.number() + " and tries again", failed);
                 }
-                final boolean told;
-                synchronized (this) {
-                    failure = failed;
-                    told = step.equals(toldOf);
-                    toldOf = step;
-                }
-                // The voters of the group may need a moment themselves, so the first one says enough.
-                LOG.log(told ? System.Logger.Level.DEBUG : System.Logger.Level.WARNING, "The voter of " + groupId()
-                        + " did not get the state of the group " + step.number() + " and tries again", failed);
-                return false;
             }
+            return false;
         }
 
-        /** Whether another node told of a later group that names this voter. */
-        private boolean goesOnLater() {
-            var step = range == null || staysInEndedGroups ? null : range.newest();
-            var held = step == null ? null : range.held();
-            return held != null && step.number() > held.number() && range.goesOn(step);
+        /** Whether a rebuild for the old group should end, because the voter can go on in a later one instead. */
+        private synchronized boolean joinsLater() {
+            return offerPause.ready() && !offers().isEmpty();
         }
 
-        /** Before a start: goes on to a later group that another node told of. */
-        private void followHeard() throws IOException {
-            if (goesOnLater()) {
-                fetched(range.newest());
+        /** What was offered to the voter when it was in this group already. */
+        private synchronized List<Succession> offers() {
+            var held = range == null ? null : range.held();
+            return held == null ? List.of() : offers.stream().filter(step -> step.number() > held.number()).toList();
+        }
+
+        /**
+         * Before a start: goes on to a later group whose state another node gives. If that fails, a rebuild for the old
+         * group gets its time: a voter that the range went on without may be the last one that has the state.
+         */
+        private void followOffered() throws IOException {
+            final List<Succession> offered;
+            synchronized (this) {
+                offered = knowsEnd ? List.of() : offers();
+                knowsEnd = false;
+            }
+            if (!offered.isEmpty() && !fetched(offered, () -> false)) {
+                synchronized (this) {
+                    offerPause.failed();
+                }
             }
         }
 
         /**
-         * The first start in this process. If the voter cannot start in its group, a later one may name it. Then it waits
-         * for the state of that one like a voter that was prepared.
+         * The first start in this process. If the voter cannot start in its group and a later one names it, then it tries
+         * both again until one succeeds, like a voter that has to restart.
          */
         void launchOrFollow(StartupOption option) throws IOException {
             try {
@@ -871,24 +949,55 @@ final class RatisPointHost implements AutoCloseable {
                     state = State.STARTING;
                 }
                 try {
-                    var step = NewestGroup.newest(ask());
-                    if (step != null) {
-                        range.hear(step);
-                    }
+                    hear(NewestGroup.answers(ask()));
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 }
-                if (!goesOnLater()) {
+                var held = range.held();
+                if (held == null || range.heard().stream().noneMatch(step -> step.number() > held.number()
+                        && range.goesOn(step))) {
                     throw failed;
                 }
-                LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " cannot start in its group and joins a"
-                        + " later one", failed);
+                LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " cannot start in its group, and a later"
+                        + " one names it", failed);
                 synchronized (this) {
                     failure = failed;
-                    state = State.PREPARED;
+                    if (closed) {
+                        throw failed;
+                    }
+                    state = State.RECOVERING;
+                    // It cannot overtake the next line, because it needs this monitor.
+                    supervisor = Thread.ofPlatform().daemon().name("hisardb-voter-recovers-" + groupId())
+                            .start(this::recoverLater);
                     notifyAll();
                 }
             }
+        }
+
+        private void recoverLater() {
+            try {
+                if (recover()) {
+                    LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " serves in the group "
+                            + range.membership().number());
+                    hook.at(groupId(), Step.RECOVERED);
+                }
+            } catch (Throwable failed) {
+                notReleased |= failed instanceof RatisPointNode.NotReleased;
+                processStop.stop("The voter of " + groupId() + " could not be started", failed);
+            } finally {
+                synchronized (this) {
+                    if (supervisor == Thread.currentThread()) {
+                        supervisor = null;
+                    }
+                    notifyAll();
+                }
+            }
+        }
+
+        /** The ID of a voter that waits to be named, or null. */
+        ByteString waiting() {
+            var held = range == null ? null : range.held();
+            return held != null && held.number() == 0 ? held.voterId() : null;
         }
 
         /** Finishes a step to the next group that a stop cut short, before anything of the old group starts. */
@@ -1089,7 +1198,7 @@ final class RatisPointHost implements AutoCloseable {
                         range == null ? voter.group() : range.group(), voter.incarnation(),
                         voter.ownership(), voter.beforeLogFlush(), voter.beforeWrite(), voter.allowPeerMessage(), option, tuning,
                         new RatisPointNode.Hosting(peers, instance, limits, preferredLeader(),
-                                range == null ? null : range.membership(), instance::ended, () -> closed || goesOnLater()));
+                                range == null ? null : range.membership(), instance::ended, () -> closed || joinsLater()));
                 return started;
             } finally {
                 if (started == null) {
@@ -1205,12 +1314,12 @@ final class RatisPointHost implements AutoCloseable {
                     var staying = new java.util.HashSet<>(step.membership().voters().keySet());
                     staying.retainAll(ending.machine().membership().voters().keySet());
                     long until = System.nanoTime() + END_KNOWN_DEADLINE.toNanos();
-                    java.util.Set<String> unaware;
+                    java.util.Set<String> unaware = staying;
                     do {
-                        unaware = ending.awaitEndKnownTo(staying, Math.min(until, System.nanoTime()
+                        unaware = ending.awaitEndKnownTo(unaware, Math.min(until, System.nanoTime()
                                 + ANSWER_DEADLINE.toNanos()), () -> closed);
                     } while (!unaware.isEmpty() && !closed && !ending.isFenced() && System.nanoTime() - until < 0
-                            && anyAnswers(step, unaware));
+                            && waitsForOne(step, unaware));
                     if (!unaware.isEmpty()) {
                         LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " leaves its group although "
                                 + unaware + " may not know that it has ended");
@@ -1342,7 +1451,7 @@ final class RatisPointHost implements AutoCloseable {
                 }
                 try {
                     finishStep();
-                    followHeard();
+                    followOffered();
                     launch(StartupOption.RECOVER);
                 } catch (IOException | RuntimeException failed) {
                     if (failed instanceof RatisPointNode.NotReleased || StorageErrors.isIoError(failed)) {
@@ -1435,7 +1544,7 @@ final class RatisPointHost implements AutoCloseable {
         /** The group of this instance has ended. The caller holds the voter's monitor. */
         void ended(Succession step) {
             end = step;
-            slot.range.hear(step);
+            slot.range.ended(step);
             if (staysInEndedGroups || !leaving.compareAndSet(false, true)) {
                 return;
             }

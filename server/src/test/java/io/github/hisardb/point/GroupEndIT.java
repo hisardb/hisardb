@@ -158,7 +158,7 @@ class GroupEndIT {
     /** Closes every voter, compares what it left, and starts all again. */
     private static void requireEnded(HostCluster cluster, Succession step, long end, Map<String, String> acknowledged,
             Set<String> tooLate, boolean images) throws Exception {
-        for (var host : cluster.hosts) {
+        for (var host : cluster.running()) {
             host.close();
         }
         Object first = null;

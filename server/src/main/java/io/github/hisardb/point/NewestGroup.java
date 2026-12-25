@@ -13,9 +13,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
@@ -47,20 +47,16 @@ final class NewestGroup implements AutoCloseable {
         this.deadline = deadline;
     }
 
-    /** The question about one range, sent to several nodes. */
-    record Asked(RangeDirectory range, List<Future<byte[]>> answers) {
-        /** Whether one of the nodes gave an answer. Waits as {@link #newest} does. */
-        boolean answered() throws InterruptedException {
-            for (var answer : answers) {
-                try {
-                    answer.get();
-                    return true;
-                } catch (ExecutionException silent) {
-                    // The next one.
-                }
-            }
-            return false;
-        }
+    /** The question about one range, sent to the nodes at several addresses. */
+    record Asked(RangeDirectory range, Map<String, Future<byte[]>> answers) {
+    }
+
+    /**
+     * What one node says. {@code newest} is the step to the newest group that it knows, and {@code begun} the one to the
+     * group that its voter has begun in, whose state it gives. Either is null if there is only the first group.
+     * {@code ended} says whether that voter knows that its group has ended.
+     */
+    record Answer(Succession newest, Succession begun, boolean ended) {
     }
 
     /** Sends the question to the nodes at {@code addresses} and does not wait. */
@@ -68,34 +64,44 @@ final class NewestGroup implements AutoCloseable {
         byte[] request = NewestGroupRequest.newBuilder().setRangeId(bytes(range.ownership().rangeId()))
                 .setIncarnation(range.incarnation()).setMapDigest(range.ownership().mapDigest())
                 .setRequesterId(localId.toString()).build().toByteArray();
-        var answers = new ArrayList<Future<byte[]>>();
+        var answers = new LinkedHashMap<String, Future<byte[]>>();
         for (String address : closed ? List.<String>of() : addresses) {
-            var channel = channels.computeIfAbsent(address,
-                    target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build());
-            answers.add(ClientCalls.futureUnaryCall(channel.newCall(CALL, CallOptions.DEFAULT.withDeadlineAfter(
-                    deadline.toMillis(), TimeUnit.MILLISECONDS)), request));
+            try {
+                var channel = channels.computeIfAbsent(address,
+                        target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build());
+                answers.put(address, ClientCalls.futureUnaryCall(channel.newCall(CALL,
+                        CallOptions.DEFAULT.withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS)), request));
+            } catch (IllegalArgumentException noAddress) {
+                // gRPC takes less than a step does. This node gives no answer then, and the others are asked.
+            }
         }
         return new Asked(range, answers);
     }
 
-    /** The step to the newest group that one of them named, or null. Waits until all have answered or were too late. */
-    static Succession newest(Asked asked) throws InterruptedException {
-        Succession newest = null;
-        for (var answer : asked.answers()) {
+    /** What the nodes say, by address. Waits until all have answered or were too late, and leaves out what is unusable. */
+    static Map<String, Answer> answers(Asked asked) throws InterruptedException {
+        var usable = new LinkedHashMap<String, Answer>();
+        for (var answer : asked.answers().entrySet()) {
             try {
-                var step = NewestGroupResponse.parseFrom(answer.get()).getStep();
-                if (!step.isEmpty()) {
-                    var named = Succession.decode(step);
-                    if (named.rangeId().equals(asked.range().ownership().rangeId())
-                            && (newest == null || named.number() > newest.number())) {
-                        newest = named;
-                    }
-                }
+                var said = NewestGroupResponse.parseFrom(answer.getValue().get());
+                usable.put(answer.getKey(), new Answer(step(asked, said.getStep()), step(asked, said.getBegunStep()),
+                        said.getEnded()));
             } catch (ExecutionException | InvalidProtocolBufferException | IllegalArgumentException unusable) {
                 // Asked again later.
             }
         }
-        return newest;
+        return usable;
+    }
+
+    private static Succession step(Asked asked, ByteString encoded) {
+        if (encoded.isEmpty()) {
+            return null;
+        }
+        var step = Succession.decode(encoded);
+        if (!step.rangeId().equals(asked.range().ownership().rangeId())) {
+            throw new IllegalArgumentException("A step of another range");
+        }
+        return step;
     }
 
     @Override
@@ -146,9 +152,15 @@ final class NewestGroup implements AutoCloseable {
             out.onError(Status.UNAVAILABLE.withDescription("Raft peer path is unavailable").asRuntimeException());
             return;
         }
-        var newest = served.range().newest();
-        out.onNext(NewestGroupResponse.newBuilder().setStep(newest == null ? ByteString.EMPTY : newest.encode()).build()
-                .toByteArray());
+        var said = served.range().answer();
+        var response = NewestGroupResponse.newBuilder().setEnded(said.ended());
+        if (said.newest() != null) {
+            response.setStep(said.newest().encode());
+        }
+        if (said.begun() != null) {
+            response.setBegunStep(said.begun().encode());
+        }
+        out.onNext(response.build().toByteArray());
         out.onCompleted();
     }
 

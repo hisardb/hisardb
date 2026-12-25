@@ -110,8 +110,13 @@ final class RangeDirectory implements AutoCloseable {
     private final ByteString incarnation;
     private final Ownership ownership;
     private final Hook hook;
-    /** The step to the newest group of the range that this node has heard of, or null. Not durable. */
-    private volatile Succession heard;
+    /** How many of the steps that this node has heard of it remembers. */
+    private static final int MAX_HEARD = 16;
+    /** The steps to later groups of the range that this node has heard of, by number. Not durable. */
+    private final java.util.concurrent.ConcurrentSkipListMap<Long, Succession> heard =
+            new java.util.concurrent.ConcurrentSkipListMap<>();
+    /** The step that ended the group with the number before its own, as far as this voter knows. Not durable. */
+    private volatile Succession end;
     /** Whoever owned the directory does not change it any more: another owner may have it. */
     private boolean closed;
 
@@ -531,22 +536,65 @@ final class RangeDirectory implements AutoCloseable {
 
     /** Remembers a step that was committed, for those who ask. Takes no lock. */
     void hear(Succession step) {
-        var known = newest();
-        if (known == null || step.number() > known.number()) {
-            heard = step;
+        heard.putIfAbsent(step.number(), step);
+        heard.headMap(place.number(), true).clear();
+        while (heard.size() > MAX_HEARD) {
+            heard.pollFirstEntry();
         }
+    }
+
+    /** The voter's group has ended with this step. */
+    void ended(Succession step) {
+        hear(step);
+        end = step;
     }
 
     /** The step to the newest group of the range that this node knows of, or null. */
     Succession newest() {
         var own = place.step();
-        var other = heard;
-        return other == null || own != null && own.number() >= other.number() ? own : other;
+        var other = heard.lastEntry();
+        return other == null || own != null && own.number() >= other.getKey() ? own : other.getValue();
+    }
+
+    /** The steps to later groups that this node has heard of. */
+    java.util.Collection<Succession> heard() {
+        return heard.values();
+    }
+
+    /** What this node says to one that asks for the newest group. */
+    NewestGroup.Answer answer() {
+        var in = place;
+        var last = end;
+        return new NewestGroup.Answer(newest(), in.held() != null && in.held().begun() ? in.step() : null,
+                last != null && last.number() == in.number() + 1);
+    }
+
+    /**
+     * The later groups whose state another node gives to this voter, the newest one first. A group that ended is of use
+     * only if the range still counts on this voter: then it holds the state that the voter needs to go on. One that has
+     * not ended as far as its own voter knows may need this voter to find that out.
+     */
+    List<Succession> offers(java.util.Collection<NewestGroup.Answer> answers) {
+        var now = held();
+        if (now == null) {
+            return List.of();
+        }
+        var newest = newest();
+        boolean named = newest != null && newest.number() > now.number() && goesOn(newest);
+        var offers = new java.util.TreeMap<Long, Succession>(java.util.Comparator.reverseOrder());
+        for (var answer : answers) {
+            var step = answer.begun();
+            if (step != null && step.number() > now.number() && goesOn(step) && (named || !answer.ended())) {
+                offers.put(step.number(), step);
+            }
+        }
+        return List.copyOf(offers.values());
     }
 
     /** Whether {@code step} has this voter among those that go on. */
     boolean goesOn(Succession step) {
-        return held().voterId().equals(step.membership().voters().get(localId.toString()));
+        var now = held();
+        return now != null && now.voterId().equals(step.membership().voters().get(localId.toString()));
     }
 
     /**

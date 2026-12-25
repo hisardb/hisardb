@@ -25,4 +25,9 @@ message NewestGroupResponse {
   // The step that led to the newest group that the asked node knows, in the form that the log and the directory of the
   // group have. Empty if it knows of none after the first group.
   bytes step = 1;
+  // The step that led to the group in which the asked node's voter has begun, if that is a later group than the first one.
+  // A voter that this step names can get the state of that group there.
+  bytes begun_step = 2;
+  // Whether the asked node's voter knows that its group has ended.
+  bool ended = 3;
 }

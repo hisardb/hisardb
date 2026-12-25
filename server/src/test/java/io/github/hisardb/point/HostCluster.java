@@ -218,6 +218,11 @@ final class HostCluster implements AutoCloseable {
         }
     }
 
+    /** The hosts that are open. */
+    List<RatisPointHost> running() {
+        return Arrays.stream(hosts).filter(java.util.Objects::nonNull).toList();
+    }
+
     /** Opens the host without any voter. */
     void openHost(int host) throws IOException {
         hosts[host] = open(host);

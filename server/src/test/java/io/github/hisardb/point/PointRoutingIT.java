@@ -56,7 +56,7 @@ class PointRoutingIT {
         Endpoints(HostCluster cluster) throws Exception {
             this.cluster = cluster;
             this.map = cluster.maps[0];
-            for (var host : cluster.hosts) {
+            for (var host : cluster.running()) {
                 servers.add(host.serveLoopback(CLOCK));
                 channels.add(NettyChannelBuilder.forAddress("127.0.0.1", servers.getLast().getPort()).usePlaintext()
                         .build());

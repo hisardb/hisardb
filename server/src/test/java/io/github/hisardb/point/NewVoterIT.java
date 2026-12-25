@@ -45,6 +45,7 @@ class NewVoterIT {
             cluster.openSpare();
             var id = cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A));
             assertEquals(RatisPointHost.State.PREPARED, cluster.status(SPARE, A).state());
+            assertEquals(id, cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A)), "whoever asks again gets the same ID");
             int leader = cluster.awaitLeader(A, -1);
             int gone = (leader + 1) % 3;
             int other = (leader + 2) % 3;
@@ -281,10 +282,7 @@ class NewVoterIT {
             cluster.fill(A, 100, 20, 500, written);
             cluster.hosts[gone].close();
             cluster.hosts[gone] = null;
-            Path pointer = cluster.voterRoot(away, A).resolve(BaseRebuild.ROOT).resolve(CheckpointPublisher.POINTER);
-            byte[] bytes = Files.readAllBytes(pointer);
-            bytes[bytes.length / 2] ^= 1;
-            Files.write(pointer, bytes);
+            damage(cluster, away);
 
             cluster.recover(away);
             awaitServing(cluster, away, step);
@@ -353,7 +351,7 @@ class NewVoterIT {
         }
     }
 
-    /** The voter fails and must restart while it waits for the state, and the first fetch comes to nothing. */
+    /** The voter fails and must restart while it waits for the state. It does not wait for the end of that. */
     @Test
     void aVoterThatFailsWhileItFetchesRestarts() throws Exception {
         try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
@@ -395,15 +393,298 @@ class NewVoterIT {
             var fenced = new ConcurrentHashMap<Integer, Boolean>();
             cluster.steps = (host, now) -> fenced.put(host, true);
             cluster.node(away, A).machine().failStopDivision("test", null);
-            // Its restart finds the voter on its way to the next group and leaves it alone.
-            Thread.sleep(500);
-            assertEquals(RatisPointHost.State.MOVING, cluster.status(away, A).state());
-            release.countDown();
-            cluster.await(() -> fenced.containsKey(away), "the voter restarts although it got nothing");
+            cluster.await(() -> fenced.containsKey(away), "the voter restarts although the source hangs");
             failed.set(true);
+            release.countDown();
             awaitServing(cluster, away, step);
             loseOneAndWrite(cluster, leader, written);
         }
+    }
+
+    /**
+     * The third voter is dead, and one that stays fails as soon as its group has ended. When it is back the other one has
+     * gone on and is not in the old group any more, so there is nobody to wait for.
+     */
+    @Test
+    void aVoterThatComesSecondDoesNotWaitForTheFirst() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
+            var fails = new AtomicInteger(-1);
+            var once = new AtomicBoolean();
+            var times = new ConcurrentHashMap<RatisPointHost.Step, Long>();
+            cluster.steps = (host, step) -> {
+                if (host == fails.get()) {
+                    times.put(step, System.nanoTime());
+                    if (step == RatisPointHost.Step.ENDED && once.compareAndSet(false, true)) {
+                        cluster.node(host, A).machine().failStopDivision("test", null);
+                        Thread.sleep(200);
+                    }
+                }
+            };
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 20, 500, written);
+            cluster.awaitQuiet();
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            fails.set(leader);
+            var step = cluster.replacing(membership(cluster, leader), cluster.id(gone).toString());
+            cluster.hosts[gone].close();
+            cluster.hosts[gone] = null;
+            submit(cluster, step);
+            awaitServing(cluster, (leader + 2) % 3, step);
+            awaitServing(cluster, leader, step);
+            assertTrue(once.get());
+            long waited = times.get(RatisPointHost.Step.LEFT) - times.get(RatisPointHost.Step.FILLED);
+            assertTrue(waited < TimeUnit.SECONDS.toNanos(15), "it waited " + waited / 1_000_000 + " ms");
+            cluster.fill(A, 100, 10, 500, written);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /**
+     * The base of a voter that missed the end is damaged, and the only one that has begun in the next group is dead. The
+     * voter that the next group does not name still has everything, and the rebuild from it is not given up.
+     */
+    @Test
+    void aDamagedVoterIsRebuiltFromTheOneThatIsNotNamed() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 60, 1_000, written);
+            cluster.awaitQuiet();
+            cluster.openSpare();
+            var id = cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A));
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            int away = (leader + 2) % 3;
+            cluster.node(away, A).takeCheckpoint(30).orElseThrow();
+            for (int host : List.of(SPARE, away)) {
+                cluster.hosts[host].close();
+                cluster.hosts[host] = null;
+            }
+            var step = cluster.replacing(membership(cluster, leader), gone, SPARE, id);
+            submit(cluster, step);
+            awaitServing(cluster, leader, step);
+            cluster.await(() -> cluster.status(gone, A).state() == RatisPointHost.State.ENDED, "the third voter ended");
+            cluster.hosts[leader].close();
+            cluster.hosts[leader] = null;
+            damage(cluster, away);
+            var asked = new AtomicBoolean();
+            cluster.node(gone, A).onTransferChunk((file, offset) -> {
+                asked.set(true);
+                try {
+                    // Long enough for the voter to hear of the next group meanwhile.
+                    Thread.sleep(1_000);
+                } catch (InterruptedException interrupted) {
+                    throw new IOException(interrupted);
+                }
+            });
+            cluster.recover(away);
+            awaitServing(cluster, away, step);
+            assertTrue(asked.get());
+            cluster.recover(SPARE);
+            awaitServing(cluster, SPARE, step);
+            cluster.fill(A, 100, 10, 500, written);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /**
+     * The second step comes before the new voter of the first one has the state, and then the only voter that has begun in
+     * the third group dies. The voter that this group does not name has the state in the second group, which names the new
+     * voter too.
+     */
+    @Test
+    void aVoterGoesThroughAnEarlierGroupIfTheNewestOneHasNoState() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 20, 500, written);
+            cluster.openSpare();
+            var id = cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A));
+            cluster.hosts[SPARE].close();
+            cluster.hosts[SPARE] = null;
+            int leader = cluster.awaitLeader(A, -1);
+            int another = (leader + 1) % 3;
+            int left = (leader + 2) % 3;
+            var step = cluster.replacing(membership(cluster, leader), another, SPARE, id);
+            submit(cluster, step);
+            awaitServing(cluster, leader, step);
+            awaitServing(cluster, left, step);
+            cluster.fill(A, 100, 10, 500, written);
+
+            cluster.hosts[another].close();
+            CheckpointStage.deleteTree(cluster.hostRoot(another));
+            Files.createDirectories(cluster.hostRoot(another));
+            cluster.openHost(another);
+            var again = cluster.hosts[another].prepare(cluster.voter(another, A));
+            // It asks nobody until the one that has begun is dead.
+            cluster.muted.add(A + cluster.id(another).toString());
+            var second = cluster.replacing(step.membership(), left, another, again);
+            submit(cluster, second);
+            awaitServing(cluster, leader, second);
+            cluster.await(() -> cluster.status(left, A).state() == RatisPointHost.State.ENDED, "the other one ended");
+            cluster.hosts[leader].close();
+            cluster.hosts[leader] = null;
+            cluster.muted.clear();
+            cluster.recover(SPARE);
+            awaitServing(cluster, SPARE, second);
+            awaitServing(cluster, another, second);
+            cluster.fill(A, 200, 10, 500, written);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** The voter hears of the end in its own group while its fetch waits for the turn of another voter of the node. */
+    @Test
+    void aVoterThatLearnsTheEndItselfDoesNotWaitForTheFetch() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 20, 500, written);
+            cluster.awaitQuiet();
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            int away = (leader + 2) % 3;
+            try (var turn = cluster.hosts[away].limits().rebuilds().take(() -> false)) {
+                cluster.isolate(away, A);
+                var step = cluster.replacing(membership(cluster, leader), cluster.id(gone).toString());
+                submit(cluster, step);
+                awaitServing(cluster, leader, step);
+                cluster.muted.add(A + cluster.id(gone).toString());
+                cluster.heal(away, A);
+                cluster.await(() -> cluster.status(away, A).state() == RatisPointHost.State.MOVING, "it fetches the state");
+                cluster.muted.clear();
+                awaitServing(cluster, away, step);
+            }
+            cluster.fill(A, 100, 10, 500, written);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /**
+     * A step may name an address that gRPC does not take. No voter can start in that group, so nobody may propose such a
+     * step (M2B-04). It stops the range and nothing else of the node.
+     */
+    @Test
+    void anAddressThatCannotBeUsedStopsNoOtherRange() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            var usable = cluster.replacing(membership(cluster, leader), cluster.id(gone).toString());
+            var step = new Succession(usable.rangeId(), usable.ended(), usable.successor(), usable.number(),
+                    List.of(usable.voters().get(0), usable.voters().get(1),
+                            new Succession.Voter("a-new-node", VoterId.draw(), "new_node:9")), usable.preferredLeader());
+            submit(cluster, step);
+            cluster.await(() -> cluster.status(leader, A).failedRecoveries() > 0, "it cannot start");
+            // Several rounds of questions, which go to that address too.
+            Thread.sleep(3_000);
+            cluster.fill(1, 1, 10, 500, written);
+            cluster.requireAll(1, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /**
+     * A voter that the range went on without takes none of the node's places, also right after a restart. If a later step
+     * names it, it returns.
+     */
+    @Test
+    void aVoterThatEndedTakesNoPlaceAndMayBeNamedAgain() throws Exception {
+        var room = new AtomicInteger();
+        try (var cluster = new HostCluster(directory, 3, properties -> {
+            HostCluster.installing(properties);
+            if (room.get() > 0) {
+                properties.setInt(RatisPointHost.VOTERS_KEY, room.get());
+            }
+        }, "m", "t")) {
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 20, 500, written);
+            room.set(2);
+            cluster.openSpare();
+            var id = cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A));
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            var before = membership(cluster, leader);
+            var step = cluster.replacing(before, gone, SPARE, id);
+            submit(cluster, step);
+            awaitServing(cluster, leader, step);
+            awaitServing(cluster, SPARE, step);
+            cluster.await(() -> cluster.status(gone, A).state() == RatisPointHost.State.ENDED, "the third voter ended");
+            cluster.fill(A, 100, 20, 500, written);
+            // The voter that was replaced returns under its old ID.
+            var back = cluster.replacing(step.membership(), SPARE, gone, before.voters().get(cluster.id(gone).toString()));
+            submit(cluster, back);
+            awaitServing(cluster, gone, back);
+            cluster.await(() -> cluster.status(SPARE, A).state() == RatisPointHost.State.ENDED, "the new one ended");
+
+            cluster.hosts[SPARE].prepare(cluster.voter(SPARE, 1));
+            cluster.hosts[SPARE].prepare(cluster.voter(SPARE, 2));
+            cluster.hosts[SPARE].close();
+            // The one that ended comes first and does not know the end yet.
+            cluster.recover(SPARE);
+            cluster.await(() -> cluster.status(SPARE, A).state() == RatisPointHost.State.ENDED, "it knows the end again");
+            for (int group = 1; group < 3; group++) {
+                assertEquals(RatisPointHost.State.PREPARED, cluster.status(SPARE, group).state());
+            }
+            room.set(0);
+            loseOneAndWrite(cluster, leader, written);
+        }
+    }
+
+    /** A voter that cannot be restarted tries again after longer and longer pauses. A later group ends them. */
+    @Test
+    void aLaterGroupEndsThePauseBetweenTwoStarts() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, properties -> {
+            HostCluster.installing(properties);
+            properties.set(RatisPointNode.REBUILD_KEY, "never");
+        }, "m")) {
+            var fails = new AtomicInteger(-1);
+            cluster.steps = (host, step) -> {
+                if (host == fails.get() && step == RatisPointHost.Step.RELEASED) {
+                    damage(cluster, host);
+                }
+            };
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 60, 1_000, written);
+            cluster.awaitQuiet();
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            int broken = (leader + 2) % 3;
+            cluster.node(broken, A).takeCheckpoint(30).orElseThrow();
+            fails.set(broken);
+            cluster.node(broken, A).machine().failStopDivision("test", null);
+            // Each pause is twice as long as the one before. The next one takes 32 s at least.
+            cluster.await(() -> cluster.status(broken, A).failedRecoveries() >= 5, "it cannot start");
+            cluster.isolate(broken, A);
+            var step = cluster.replacing(membership(cluster, leader), cluster.id(gone).toString());
+            submit(cluster, step);
+            awaitServing(cluster, leader, step);
+            cluster.heal(broken, A);
+            long healed = System.nanoTime();
+            awaitServing(cluster, broken, step);
+            long took = System.nanoTime() - healed;
+            assertTrue(took < TimeUnit.SECONDS.toNanos(12), "it took " + took / 1_000_000 + " ms");
+            cluster.fill(A, 100, 10, 500, written);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** The pointer of the first group's base. */
+    private static void damage(HostCluster cluster, int host) throws IOException {
+        Path pointer = cluster.voterRoot(host, A).resolve(BaseRebuild.ROOT).resolve(CheckpointPublisher.POINTER);
+        byte[] bytes = Files.readAllBytes(pointer);
+        bytes[bytes.length / 2] ^= 1;
+        Files.write(pointer, bytes);
     }
 
     private static Membership membership(HostCluster cluster, int host) {

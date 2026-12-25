@@ -225,6 +225,51 @@ class LaterGroupDirectoryTest {
         }
     }
 
+    /** Which groups a voter joins, by what the others say of the group that their own voter is in. */
+    @Test
+    void anOfferIsTakenIfTheRangeOrThatGroupNeedsTheVoter() throws Exception {
+        try (var joining = joining(Kind.PREPARED); var range = joining.open(NO_HOOK)) {
+            var second = joining.step;
+            var voters = second.voters();
+            var named = new Succession(RANGE, SECOND, THIRD, 3, voters, "b");
+            var another = new Succession(RANGE, SECOND, THIRD, 3, List.of(voters.get(0), voters.get(1),
+                    new Succession.Voter("e", SuccessorDirectoryTest.id(9), voters.get(2).address())), "b");
+            var nothing = new NewestGroup.Answer(second, null, false);
+            assertEquals(List.of(), range.offers(List.of(nothing)), "nobody has begun");
+            range.hear(second);
+            assertEquals(List.of(), range.offers(List.of(nothing)));
+            assertEquals(List.of(second), range.offers(List.of(nothing, new NewestGroup.Answer(second, second, false))));
+
+            // The newest group does not name it. The one before may still need it, unless that one is known to have ended.
+            range.hear(another);
+            assertEquals(List.of(second), range.offers(List.of(new NewestGroup.Answer(another, second, false))));
+            assertEquals(List.of(), range.offers(List.of(new NewestGroup.Answer(another, second, true),
+                    new NewestGroup.Answer(another, another, false))));
+        }
+    }
+
+    /** The newest group that is offered comes first, and an earlier one if it names the voter too. */
+    @Test
+    void theOffersFollowWhereTheVoterIs() throws Exception {
+        try (var joining = joining(Kind.PREPARED); var range = joining.open(NO_HOOK)) {
+            var second = joining.step;
+            var third = new Succession(RANGE, SECOND, THIRD, 3, second.voters(), "b");
+            range.hear(third);
+            range.hear(second);
+            assertEquals(List.of(second, third), List.copyOf(range.heard()), "it asks the voters of both");
+            var ended = new NewestGroup.Answer(third, second, true);
+            assertEquals(List.of(second), range.offers(List.of(ended)));
+            assertEquals(List.of(third, second), range.offers(List.of(ended, new NewestGroup.Answer(third, third, false))));
+            assertEquals(new NewestGroup.Answer(third, null, false), range.answer());
+            joining.follow(range);
+            assertEquals(new NewestGroup.Answer(third, second, false), range.answer());
+            assertEquals(List.of(), range.offers(List.of(ended)));
+            range.ended(third);
+            assertEquals(ended, range.answer());
+            assertEquals(List.of(third), List.copyOf(range.heard()));
+        }
+    }
+
     /** A voter is prepared once, and it is no first voter. A first voter is not prepared. */
     @Test
     void preparingAndFoundingExcludeEachOther() throws Exception {

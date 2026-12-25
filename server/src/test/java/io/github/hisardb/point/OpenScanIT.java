@@ -172,14 +172,14 @@ class OpenScanIT {
 
     private static long taken(HostCluster cluster) throws Exception {
         long taken = 0;
-        for (var host : cluster.hosts) {
+        for (var host : cluster.running()) {
             taken += host.snapshots().ask(SnapshotCoordinator::counters).taken();
         }
         return taken;
     }
 
     private static boolean idle(HostCluster cluster) throws Exception {
-        for (var host : cluster.hosts) {
+        for (var host : cluster.running()) {
             if (!host.snapshots().ask(SnapshotCoordinator::idle)) {
                 return false;
             }
@@ -414,7 +414,7 @@ class OpenScanIT {
         cluster.startAll();
         var addresses = new HashMap<String, String>();
         cluster.peers.forEach(peer -> addresses.put(peer.getId().toString(), peer.getAddress()));
-        for (var host : cluster.hosts) {
+        for (var host : cluster.running()) {
             host.startSnapshots(addresses);
         }
         return cluster;
@@ -496,7 +496,7 @@ class OpenScanIT {
 
         Clients(HostCluster cluster) throws Exception {
             this.cluster = cluster;
-            for (var host : cluster.hosts) {
+            for (var host : cluster.running()) {
                 servers.add(host.serveLoopback(CLOCK));
                 channels.add(ManagedChannelBuilder.forAddress("127.0.0.1", servers.getLast().getPort()).usePlaintext()
                         .build());
