@@ -69,7 +69,10 @@ class RaftLogMarkDiskFaultIT {
             int tornByPowerLoss = 0;
             int tornOnPurpose = 0;
             try (var hold = device.holdWriteback()) {
-                for (int round = 0; round < ROUNDS; round++) {
+                // In about a quarter of the rounds the power fails between two segments, where no tail can be torn. More
+                // rounds follow in the rare case that no round could.
+                for (int round = 0; round < ROUNDS
+                        || (tornOnPurpose + tornByPowerLoss == 0 && round < 4 * ROUNDS); round++) {
                     long required;
                     long syncs;
                     long first = written.last + 1;
