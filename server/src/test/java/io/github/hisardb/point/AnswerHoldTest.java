@@ -46,6 +46,23 @@ class AnswerHoldTest {
         assertEquals(List.of("9", "10", "13", "11", "12"), left);
         assertEquals(0, bytes.used());
         assertEquals(new AnswerHold.Counters(1, 0, 2, 0), hold.counters());
+        assertEquals(2, hold.waits()[0]);
+    }
+
+    @Test
+    void countsHowLongEachAnswerWaited() {
+        assertTrue(begin("a", 1, 10));
+        answer(11);
+        now.addAndGet(25 * MILLI);
+        answer(12);
+        now.addAndGet(14 * MILLI);
+        assertTrue(hold.release(id("a"), true));
+        now.addAndGet(MILLI);
+        holds.getFirst().deliver();
+        var waits = hold.waits();
+        assertEquals(1, waits[4], "40 ms until it left");
+        assertEquals(1, waits[1], "15 ms");
+        assertEquals(2, java.util.Arrays.stream(waits).sum());
     }
 
     @Test

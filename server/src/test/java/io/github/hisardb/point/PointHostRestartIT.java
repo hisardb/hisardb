@@ -192,19 +192,30 @@ class PointHostRestartIT {
                     cluster.node(cluster.awaitLeader(A, -1), A).takeCheckpoint(30);
                 }
                 if (round == 9) {
-                    filesBefore = system.getOpenFileDescriptorCount();
+                    filesBefore = system.getOpenFileDescriptorCount() - liveTables();
                     threadsBefore = Thread.getAllStackTraces().size();
                 }
             }
             assertEquals(java.util.List.of(), cluster.processStops);
             cluster.requireAll(A, written);
-            long files = system.getOpenFileDescriptorCount();
+            long files = system.getOpenFileDescriptorCount() - liveTables();
             int threads = Thread.getAllStackTraces().size();
             System.out.println("RESTARTS: files " + filesBefore + " -> " + files + ", threads " + threadsBefore + " -> "
                     + threads);
             // 30 more restarts. One leaked store or log would hold several files each time.
             assertTrue(files < filesBefore + 30, "open files grew from " + filesBefore + " to " + files);
             assertTrue(threads < threadsBefore + 30, "threads grew from " + threadsBefore + " to " + threads);
+        }
+    }
+
+    /**
+     * The RocksDB tables of the stores that run. Compaction decides how many there are, so they say nothing about a
+     * leak. A table that a leaked store holds is deleted with its generation and still counts as an open file.
+     */
+    private long liveTables() throws java.io.IOException {
+        try (var files = java.nio.file.Files.find(directory, 8, (path, attributes) -> path.toString().endsWith(".sst")
+                && path.getParent().getFileName().toString().startsWith("points"))) {
+            return files.count();
         }
     }
 

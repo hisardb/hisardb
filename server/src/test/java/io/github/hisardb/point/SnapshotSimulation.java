@@ -187,7 +187,7 @@ final class SnapshotSimulation {
     long orphans() {
         return java.util.Arrays.stream(groups).mapToLong(group -> group.pins.values().stream()
                 .filter(pin -> pin.confirmed && !pin.settled).count() + group.views.values().stream()
-                        .filter(view -> !view.got && !view.ended).map(view -> view.pin).distinct().count()).sum();
+                        .filter(view -> !view.got && !view.ended && !view.gone).map(view -> view.pin).distinct().count()).sum();
     }
 
     static String name(int node) {
@@ -213,6 +213,8 @@ final class SnapshotSimulation {
         final int limit;
         boolean got;
         boolean ended;
+        /** With the leadership of the node that had it. */
+        boolean gone;
 
         View(Pin pin, int limit) {
             this.pin = pin;
@@ -275,6 +277,13 @@ final class SnapshotSimulation {
             }
         }
 
+        /** The connections of all coordinators to the group end, and its leader stays. */
+        void breaks() {
+            for (var node : nodes) {
+                node.closed(number, false);
+            }
+        }
+
         /** The machine of the leader is gone, but its connections do not end. The next leader is well. */
         void vanishes(int next) {
             for (var node : nodes) {
@@ -292,6 +301,9 @@ final class SnapshotSimulation {
             }
             reserved.clear();
             pins.values().forEach(pin -> pin.ended = Math.min(pin.ended, now));
+            // As the server does when a leader changes. A scan can still get such a view, whose next page fails then.
+            views.values().forEach(view -> view.gone = true);
+            pins.values().forEach(pin -> pin.settled = true);
             hold = hold();
             holding = null;
             leader = next;
@@ -582,6 +594,23 @@ final class SnapshotSimulation {
             at(stream.sent - now, () -> {
                 if (!stream.over && !stream.hangs && !cutGroups.contains(List.of(number, group))) {
                     stream.session.take(built);
+                }
+            });
+        }
+
+        @Override
+        public void sendLast(UUID id, String node, List<SnapshotRoundRequest.Builder> messages) {
+            int group = map.indexOf(id);
+            var built = messages.stream().map(SnapshotRoundRequest.Builder::build).toList();
+            at(moment() - now + way(groups[group].leader), () -> {
+                if (name(groups[group].leader).equals(node) && !cutGroups.contains(List.of(number, group))) {
+                    for (var message : built) {
+                        if (message.hasCancel()) {
+                            groups[group].cancelRound(message.getCancel().getAttempt());
+                        } else {
+                            groups[group].endViews(message.getEndViews().getIdsList());
+                        }
+                    }
                 }
             });
         }

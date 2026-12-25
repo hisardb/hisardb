@@ -27,6 +27,7 @@
  * It reports no entry behind a pending truncation as flushed (M1-53).
  * Entries that wait share a sync. A durable mark of the last synced entry is written before they count as flushed, no
  * write completes before its sync, and a failed sync fails every write that it covered (M1-51).
+ * It does not close the server on its own thread (M1-54).
  * Upstream report: RATIS-2890. The complete change is
  * ratis-patch/SegmentedRaftLogWorker.patch; see ratis-patch/README.md.
  */
@@ -322,15 +323,8 @@ class SegmentedRaftLogWorker {
   void close() {
     this.running = false;
     Optional.ofNullable(flushExecutor).ifPresent(ExecutorService::shutdown);
-    // HisarDB patch (M1-51): a failed write of a leader closes the log from its callback, which may run on the worker's
-    // own thread and once for each write. Upstream then waits 3 s each time for the thread that it runs on. A worker that
-    // has ended uses no file and no buffer anymore, but its callbacks may wait for the log's lock that this caller holds.
-    if (ended || Thread.currentThread() == workerThread) {
-      workerThreadExecutor.shutdown();
-    } else {
-      ConcurrentUtils.shutdownAndWait(TimeDuration.ONE_SECOND.multiply(3),
-          workerThreadExecutor, timeout -> LOG.warn("{}: shutdown timeout in " + timeout, name));
-    }
+    ConcurrentUtils.shutdownAndWait(TimeDuration.ONE_SECOND.multiply(3),
+        workerThreadExecutor, timeout -> LOG.warn("{}: shutdown timeout in " + timeout, name));
     if (!closed.compareAndSet(false, true)) {
       return;
     }
@@ -453,6 +447,10 @@ class SegmentedRaftLogWorker {
     return task;
   }
 
+  boolean isWorkerThread() {
+    return Thread.currentThread() == workerThread;
+  }
+
   boolean isAlive() {
     return running && !ended && !workerThreadExecutor.isTerminated();
   }
@@ -569,7 +567,7 @@ class SegmentedRaftLogWorker {
           if (task != null) {
             task.failed(logIOException);
           }
-          Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
+          closeServerAsync(); // HisarDB patch (M1-54): upstream waits here for the monitor and the log's lock
         }
       }
     }

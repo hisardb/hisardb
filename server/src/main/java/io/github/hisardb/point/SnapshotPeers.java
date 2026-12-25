@@ -19,6 +19,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -61,11 +62,14 @@ final class SnapshotPeers implements AutoCloseable {
             org.apache.ratis.thirdparty.io.grpc.Metadata.Key.of("hisardb-group-leader",
                     org.apache.ratis.thirdparty.io.grpc.Metadata.ASCII_STRING_MARSHALLER);
     private static final System.Logger LOG = System.getLogger(SnapshotPeers.class.getName());
+    /** For messages that nobody waits for. */
+    private static final Duration LAST = Duration.ofSeconds(5);
 
     private final KeyspaceMap map;
     private final String node;
     private final Function<UUID, Optional<? extends RoundGroup>> voters;
     private final Map<String, String> addresses;
+    private final Function<String, ManagedChannel> connect;
     private final ScheduledThreadPoolExecutor thread;
     /** Goes on with the answers of the groups, which can arrive inside a lock of Ratis. */
     private final ExecutorService answers = Executors.newVirtualThreadPerTaskExecutor();
@@ -74,6 +78,7 @@ final class SnapshotPeers implements AutoCloseable {
     private final SnapshotCoordinator coordinator;
     private final SnapshotRouter router;
     private volatile boolean closed;
+    private volatile Set<String> deaf = Set.of();
 
     /**
      * @param voters this node's voter of a group, while it has one that runs
@@ -81,6 +86,13 @@ final class SnapshotPeers implements AutoCloseable {
      */
     SnapshotPeers(KeyspaceMap map, String node, Function<UUID, Optional<? extends RoundGroup>> voters,
             Map<String, String> addresses) {
+        this(map, node, voters, addresses, address -> ManagedChannelBuilder.forTarget(address).usePlaintext().build());
+    }
+
+    /** For tests: {@code connect} makes the connection to an address. */
+    SnapshotPeers(KeyspaceMap map, String node, Function<UUID, Optional<? extends RoundGroup>> voters,
+            Map<String, String> addresses, Function<String, ManagedChannel> connect) {
+        this.connect = Objects.requireNonNull(connect, "connect");
         this.map = Objects.requireNonNull(map, "map");
         this.node = Objects.requireNonNull(node, "node");
         this.voters = Objects.requireNonNull(voters, "voters");
@@ -180,6 +192,14 @@ final class SnapshotPeers implements AutoCloseable {
         run(() -> links.giveBack(parts));
     }
 
+    /**
+     * For tests: this node hears nothing more from these as coordinators, also for the scans that they have now. It
+     * still reaches the groups that they lead.
+     */
+    void hearNoCoordinator(Set<String> nodes) {
+        deaf = Set.copyOf(nodes);
+    }
+
     /** Runs {@code question} on the coordinator's thread, for tests. */
     <T> T ask(Function<SnapshotCoordinator, T> question) throws Exception {
         return thread.submit(() -> question.apply(coordinator)).get(10, TimeUnit.SECONDS);
@@ -241,6 +261,8 @@ final class SnapshotPeers implements AutoCloseable {
             final UUID group;
             final String target;
             final ClientCall<byte[], byte[]> call;
+            /** What ended attempts and views here lately. It has no answer, so it may not have arrived. */
+            private final ArrayDeque<Ending> endings = new ArrayDeque<>();
 
             Stream(UUID group, String target) {
                 this.group = group;
@@ -270,7 +292,7 @@ final class SnapshotPeers implements AutoCloseable {
             @Override
             public void onClose(Status status, Metadata trailers) {
                 run(() -> {
-                    if (streams.remove(group, this)) {
+                    if (removed(this)) {
                         boolean reached = answered(group, target, trailers);
                         if (!reached) {
                             leaders.wrong(group, target);
@@ -279,6 +301,52 @@ final class SnapshotPeers implements AutoCloseable {
                     }
                 });
             }
+
+            void send(List<SnapshotRoundRequest.Builder> messages) {
+                // All of them before the first one is sent: the connection can turn out to be broken in between.
+                for (var message : messages) {
+                    if (message.hasCancel() || message.hasEndViews()) {
+                        long now = System.nanoTime();
+                        while (!endings.isEmpty() && now - endings.getFirst().at() > LAST.toNanos()) {
+                            endings.removeFirst();
+                        }
+                        endings.add(new Ending(now, message));
+                    }
+                }
+                try {
+                    for (var message : messages) {
+                        call.sendMessage(message.setGroupId(HostRpcService.bytes(group)).setMapDigest(map.digest())
+                                .setRequesterId(node).build().toByteArray());
+                    }
+                } catch (IllegalStateException canceled) {
+                    // With the connection of a silent node gRPC cancels the calls that it carries, and those throw. The
+                    // coordinator must not stop in the middle of a step for it. It hears of this end as of any other.
+                    if (removed(this)) {
+                        leaders.wrong(group, target);
+                        run(() -> coordinator.lost(group, false));
+                    }
+                }
+            }
+        }
+
+        private record Ending(long at, SnapshotRoundRequest.Builder message) {}
+
+        /**
+         * Takes a stream that has ended, or ends now, out of use. What it said last about the end of attempts and views
+         * is said again over another connection: otherwise a view that nobody knows could stay until its lease ends.
+         */
+        private boolean removed(Stream stream) {
+            if (!streams.remove(stream.group, stream)) {
+                return false;
+            }
+            long now = System.nanoTime();
+            var again = stream.endings.stream().filter(ending -> now - ending.at() <= LAST.toNanos())
+                    .map(Ending::message).toList();
+            if (!again.isEmpty()) {
+                // After this step, which can take the connection itself out of use.
+                run(() -> sendLast(stream.group, stream.target, again));
+            }
+            return true;
         }
 
         @Override
@@ -288,14 +356,24 @@ final class SnapshotPeers implements AutoCloseable {
 
         @Override
         public void send(UUID group, SnapshotRoundRequest.Builder message) {
+            send(group, List.of(message));
+        }
+
+        @Override
+        public void send(UUID group, List<SnapshotRoundRequest.Builder> messages) {
             String target = leaders.of(group);
             var stream = streams.get(group);
             if (stream != null && !stream.target.equals(target)) {
                 // Another node leads now, so what was begun at the old one has failed. The coordinator hears that first.
-                streams.remove(group);
+                removed(stream);
                 stream.call.cancel("Another node leads the group", null);
                 run(() -> coordinator.lost(group, true));
-                return;
+                // Views belong to no attempt of this coordinator. Another one can have taken them at the new leader.
+                messages = messages.stream().filter(SnapshotRoundRequest.Builder::hasEndViews).toList();
+                if (messages.isEmpty()) {
+                    return;
+                }
+                stream = null;
             }
             if (target == null) {
                 run(() -> coordinator.lost(group, false));
@@ -307,15 +385,28 @@ final class SnapshotPeers implements AutoCloseable {
                 stream.call.start(stream, new Metadata());
                 stream.call.request(1);
             }
-            stream.call.sendMessage(message.setGroupId(HostRpcService.bytes(group)).setMapDigest(map.digest())
-                    .setRequesterId(node).build().toByteArray());
+            stream.send(messages);
+        }
+
+        @Override
+        public void sendLast(UUID group, String target, List<SnapshotRoundRequest.Builder> messages) {
+            var call = channel(target).newCall(ROUNDS_CALL, CallOptions.DEFAULT.withDeadlineAfter(LAST.toNanos(),
+                    TimeUnit.NANOSECONDS));
+            call.start(new ClientCall.Listener<>() {}, new Metadata());
+            call.request(1);
+            for (var message : messages) {
+                call.sendMessage(message.setGroupId(HostRpcService.bytes(group)).setMapDigest(map.digest())
+                        .setRequesterId(node).build().toByteArray());
+            }
+            call.halfClose();
         }
 
         @Override
         public void unreachable(UUID group) {
             // Without a stream the connection has ended by itself, or no leader is known.
-            var stream = streams.remove(group);
+            var stream = streams.get(group);
             if (stream != null) {
+                removed(stream);
                 stream.call.cancel("The group did not answer", null);
                 leaders.wrong(group, stream.target);
                 silent(stream.target);
@@ -325,14 +416,18 @@ final class SnapshotPeers implements AutoCloseable {
         @Override
         public void giveBack(List<SnapshotRouter.Part> parts) {
             for (var part : parts) {
-                // After a change of the leader the views are gone.
+                SnapshotRoundRequest.Builder end;
+                try {
+                    end = SnapshotRoundRequest.newBuilder().setEndViews(SnapshotRoundRequest.EndViews.newBuilder()
+                            .addIds(ScanToken.decode(part.token()).scanId()));
+                } catch (ScanToken.Invalid impossible) {
+                    throw new IllegalStateException("A leader sent a token that is none", impossible);
+                }
                 if (part.node().equals(leaders.of(part.group()))) {
-                    try {
-                        send(part.group(), SnapshotRoundRequest.newBuilder().setEndViews(SnapshotRoundRequest.EndViews
-                                .newBuilder().addIds(ScanToken.decode(part.token()).scanId())));
-                    } catch (ScanToken.Invalid impossible) {
-                        throw new IllegalStateException("A leader sent a token that is none", impossible);
-                    }
+                    send(part.group(), end);
+                } else if (map.range(part.group()).voters().contains(part.node())) {
+                    // After a change of the leader the views are gone. But this node can be wrong about the change.
+                    sendLast(part.group(), part.node(), List.of(end));
                 }
             }
         }
@@ -353,7 +448,10 @@ final class SnapshotPeers implements AutoCloseable {
         public Runnable ask(String target, SnapshotAcquireRequest.Builder request,
                 Consumer<SnapshotAcquireAnswer> result, Consumer<Boolean> lost) {
             var group = SnapshotRouter.uuid(request.getGroupId());
-            var call = channel(target).newCall(ACQUIRE_CALL, CallOptions.DEFAULT);
+            var channel = channel(target);
+            var call = channel.newCall(ACQUIRE_CALL, CallOptions.DEFAULT);
+            // Set on the coordinator's thread when the scan leaves, and on gRPC's when the call ends.
+            var over = new AtomicBoolean();
             call.start(new ClientCall.Listener<>() {
                 @Override
                 public void onMessage(byte[] encoded) {
@@ -366,20 +464,42 @@ final class SnapshotPeers implements AutoCloseable {
                     }
                     call.request(1);
                     run(() -> {
+                        if (deaf.contains(target)) {
+                            return;
+                        }
                         heard.put(target, System.nanoTime());
+                        if (answer.hasTaken()) {
+                            // This node may have given up the connection just now, and the end of the call follows.
+                            if (over.get() || channels.get(target) != channel) {
+                                // The coordinator gets no receipt any more and ends the views.
+                                return;
+                            }
+                            try {
+                                // The receipt: from now on this node ends the views.
+                                call.halfClose();
+                            } catch (IllegalStateException canceled) {
+                                // By gRPC, with its connection. The coordinator gets no receipt, and the end follows.
+                                return;
+                            }
+                        }
                         result.accept(answer);
                     });
                 }
 
                 @Override
                 public void onClose(Status status, Metadata trailers) {
+                    // At once: the snapshot can still wait for the coordinator's thread, and a receipt over a call that
+                    // has ended does not fail.
+                    over.set(true);
                     run(() -> lost.accept(answered(group, target, trailers)));
                 }
             }, new Metadata());
             call.request(1);
             call.sendMessage(request.setMapDigest(map.digest()).setRequesterId(node).build().toByteArray());
-            call.halfClose();
-            return () -> call.cancel("The scan does not wait here any more", null);
+            return () -> {
+                over.set(true);
+                call.cancel("The scan does not wait here any more", null);
+            };
         }
 
         /** Whether the node answered that it does not lead the group. Learns from it who does. */
@@ -397,8 +517,7 @@ final class SnapshotPeers implements AutoCloseable {
         }
 
         private ManagedChannel channel(String target) {
-            var channel = channels.computeIfAbsent(target, name -> ManagedChannelBuilder.forTarget(addresses.get(name))
-                    .usePlaintext().build());
+            var channel = channels.computeIfAbsent(target, name -> connect.apply(addresses.get(name)));
             // Without this a node that comes back is not tried again for a growing time.
             channel.resetConnectBackoff();
             return channel;
@@ -412,7 +531,7 @@ final class SnapshotPeers implements AutoCloseable {
     }
 
     private static final MethodDescriptor<byte[], byte[]> ROUNDS_CALL = method(ROUNDS, MethodDescriptor.MethodType.BIDI_STREAMING);
-    private static final MethodDescriptor<byte[], byte[]> ACQUIRE_CALL = method(ACQUIRE, MethodDescriptor.MethodType.SERVER_STREAMING);
+    private static final MethodDescriptor<byte[], byte[]> ACQUIRE_CALL = method(ACQUIRE, MethodDescriptor.MethodType.BIDI_STREAMING);
 
     private static MethodDescriptor<byte[], byte[]> method(String name, MethodDescriptor.MethodType type) {
         var marshaller = new MethodDescriptor.Marshaller<byte[]>() {
@@ -460,19 +579,13 @@ final class SnapshotPeers implements AutoCloseable {
                 .setType(org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.MethodType.BIDI_STREAMING)
                 .setFullMethodName(ROUNDS).setRequestMarshaller(marshaller).setResponseMarshaller(marshaller).build();
         var acquire = org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.<byte[], byte[]>newBuilder()
-                .setType(org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.MethodType.SERVER_STREAMING)
+                .setType(org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.MethodType.BIDI_STREAMING)
                 .setFullMethodName(ACQUIRE).setRequestMarshaller(marshaller).setResponseMarshaller(marshaller).build();
         return ServerServiceDefinition.builder(SERVICE)
                 .addMethod(rounds, ServerCalls.asyncBidiStreamingCall(out -> new Incoming(peers,
                         (ServerCallStreamObserver<byte[]>) out)))
-                .addMethod(acquire, ServerCalls.asyncServerStreamingCall((request, out) -> {
-                    var known = peers.get();
-                    if (known == null) {
-                        refuse(out);
-                    } else {
-                        known.coordinate(request, (ServerCallStreamObserver<byte[]>) out);
-                    }
-                }))
+                .addMethod(acquire, ServerCalls.asyncBidiStreamingCall(out -> new Asking(peers,
+                        (ServerCallStreamObserver<byte[]>) out)))
                 .build();
     }
 
@@ -593,8 +706,146 @@ final class SnapshotPeers implements AutoCloseable {
         }
     }
 
-    /** Takes a scan that another node, or this one, hands to the coordinator here. */
-    private void coordinate(byte[] encoded, ServerCallStreamObserver<byte[]> out) {
+    /**
+     * The coordinator's side of one scan. The node that asked sends the scan and closes its half of the call when it has
+     * the snapshot. If the call ends before that, the snapshot may not have arrived, and its views end. gRPC gives this
+     * one event after the other.
+     */
+    private static final class Asking implements StreamObserver<byte[]> {
+        private final java.util.function.Supplier<SnapshotPeers> peers;
+        private final ServerCallStreamObserver<byte[]> out;
+        private Handed handed;
+        /** This side has ended the call, or it had more than one message. */
+        private boolean refused;
+
+        Asking(java.util.function.Supplier<SnapshotPeers> peers, ServerCallStreamObserver<byte[]> out) {
+            this.peers = peers;
+            this.out = out;
+            // The gate of a voter that restarts closes the call without canceling it.
+            out.setOnCloseHandler(this::end);
+            out.setOnCancelHandler(this::end);
+        }
+
+        @Override
+        public void onNext(byte[] encoded) {
+            if (refused) {
+                return;
+            }
+            var known = peers.get();
+            if (handed == null && known != null) {
+                handed = known.coordinate(encoded, out);
+                refused = handed == null;
+                return;
+            }
+            refused = true;
+            if (known == null) {
+                refuse(out);
+            } else {
+                // One call has one scan.
+                end();
+                out.onError(org.apache.ratis.thirdparty.io.grpc.Status.INVALID_ARGUMENT.withDescription(
+                        "Malformed request").asRuntimeException());
+            }
+        }
+
+        @Override
+        public void onError(Throwable canceled) {
+            end();
+        }
+
+        @Override
+        public void onCompleted() {
+            if (handed != null) {
+                handed.arrived();
+            } else if (!refused) {
+                refused = true;
+                refuse(out);
+            }
+        }
+
+        private void end() {
+            if (handed != null) {
+                handed.end();
+            }
+        }
+    }
+
+    /** A scan that waits at the coordinator here for the node that asked. Used on the coordinator's thread. */
+    private final class Handed {
+        private final ServerCallStreamObserver<byte[]> out;
+        private SnapshotCoordinator.Scan scan;
+        /** The scan has no snapshot that this side must end. */
+        private boolean over;
+        private boolean given;
+        private long givenAt;
+
+        Handed(ServerCallStreamObserver<byte[]> out) {
+            this.out = out;
+        }
+
+        void waits(Map<UUID, ScanQuery> parts, SnapshotAcquireRequest request) {
+            if (over) {
+                return;
+            }
+            scan = coordinator.arrives(parts, request.getNumber(), request.getNumberedBy(),
+                    Duration.ofNanos(Math.clamp(request.getWaitNanos(), 1, SnapshotRouter.LONGEST.toNanos())),
+                    request.getSentOn(), this::tell);
+        }
+
+        private void tell(SnapshotAcquireAnswer answer) {
+            if (over || out.isCancelled()) {
+                return;
+            }
+            // After a snapshot the call stays open for the receipt.
+            boolean last = !answer.hasReceived() && !answer.hasAlive() && !answer.hasTaken();
+            over = last;
+            if (answer.hasTaken()) {
+                given = true;
+                givenAt = System.nanoTime();
+            }
+            send(out, answer);
+            if (last) {
+                out.onCompleted();
+            }
+        }
+
+        /** The other node has the snapshot, or wants none any more. */
+        void arrived() {
+            run(() -> {
+                if (over) {
+                    return;
+                }
+                over = true;
+                if (scan != null) {
+                    coordinator.arrived(scan);
+                }
+                if (!out.isCancelled()) {
+                    out.onCompleted();
+                }
+            });
+        }
+
+        void end() {
+            run(() -> {
+                if (!over) {
+                    over = true;
+                    if (scan == null) {
+                        return;
+                    }
+                    if (given && System.nanoTime() - givenAt > ScanRegistry.LEASE.toNanos()) {
+                        // Only the receipt was lost. A view without a reader has ended by itself, and one that is still
+                        // there has a reader. (With a longer lease, which is a setting for tests, it ends with that.)
+                        coordinator.arrived(scan);
+                    } else {
+                        coordinator.cancel(scan);
+                    }
+                }
+            });
+        }
+    }
+
+    /** Takes a scan that another node, or this one, hands to the coordinator here. Returns null after a refusal. */
+    private Handed coordinate(byte[] encoded, ServerCallStreamObserver<byte[]> out) {
         SnapshotAcquireRequest request;
         Map<UUID, ScanQuery> parts;
         try {
@@ -610,54 +861,19 @@ final class SnapshotPeers implements AutoCloseable {
         } catch (InvalidProtocolBufferException | RuntimeException malformed) {
             out.onError(org.apache.ratis.thirdparty.io.grpc.Status.INVALID_ARGUMENT.withDescription(
                     "Malformed request").asRuntimeException());
-            return;
+            return null;
         }
         var voter = voter(request.getGroupId(), request.getMapDigest(), request.getRequesterId()).orElse(null);
         if (voter == null) {
             refuse(out);
-            return;
+            return null;
         }
         if (!voter.servesRounds()) {
             notLeading(out, voter.knownLeader());
-            return;
+            return null;
         }
-        var waiting = new java.util.concurrent.atomic.AtomicReference<SnapshotCoordinator.Scan>();
-        var ended = new AtomicBoolean();
-        var answered = new AtomicBoolean();
-        Runnable end = () -> run(() -> {
-            ended.set(true);
-            if (waiting.get() != null) {
-                coordinator.cancel(waiting.get());
-            }
-        });
-        // Also when the result was sent and did not arrive.
-        out.setOnCancelHandler(end);
-        // The gate of a voter that restarts closes the call without canceling it. This also follows a result that
-        // arrived.
-        out.setOnCloseHandler(() -> {
-            if (!answered.get()) {
-                end.run();
-            }
-        });
-        run(() -> {
-            if (ended.get()) {
-                return;
-            }
-            waiting.set(coordinator.arrives(parts, request.getNumber(), request.getNumberedBy(),
-                    Duration.ofNanos(Math.clamp(request.getWaitNanos(), 1, SnapshotRouter.LONGEST.toNanos())),
-                    request.getSentOn(), answer -> {
-                        if (ended.get() || out.isCancelled()) {
-                            return;
-                        }
-                        boolean last = !answer.hasReceived() && !answer.hasAlive();
-                        if (last) {
-                            answered.set(true);
-                        }
-                        send(out, answer);
-                        if (last) {
-                            out.onCompleted();
-                        }
-                    }));
-        });
+        var result = new Handed(out);
+        run(() -> result.waits(parts, request));
+        return result;
     }
 }

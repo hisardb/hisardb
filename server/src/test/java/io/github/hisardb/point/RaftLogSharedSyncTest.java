@@ -49,6 +49,8 @@ class RaftLogSharedSyncTest {
     Path directory;
 
     private final Flushes flushes = new Flushes();
+    private int queueElements = 4_096;
+    private final AtomicReference<Thread> closedBy = new AtomicReference<>();
     private final java.util.concurrent.atomic.AtomicInteger serverCloses =
             new java.util.concurrent.atomic.AtomicInteger();
     private final AtomicReference<Runnable> onFlushIndex = new AtomicReference<>(() -> {});
@@ -226,7 +228,7 @@ class RaftLogSharedSyncTest {
         }
     }
 
-    /** An append holds the log's lock while the worker dies. It must not wait for the worker, which waits for the lock. */
+    /** An append holds the log's lock while the worker dies. Neither waits for the other. */
     @Test
     void anAppendDuringTheEndOfTheWorkerDoesNotWaitForIt() throws Exception {
         try (var storage = storage(); var held = new HeldWorker(); var log = log(storage)) {
@@ -252,17 +254,86 @@ class RaftLogSharedSyncTest {
             assertTrue(locked.await(10, TimeUnit.SECONDS));
             held.release();
             assertEquals(127, flushes.next(), "the sync that ends the worker");
-            for (int i = 0; worker.getState() != Thread.State.WAITING && i < 1_000; i++) {
-                TimeUnit.MILLISECONDS.sleep(10);
-            }
-            assertEquals(Thread.State.WAITING, worker.getState(), "the worker waits for the log's lock");
+            boolean ended = ends(worker);
             long started = System.nanoTime();
             goOn.countDown();
+            assertTrue(ended, "the worker does not wait for the log's lock");
             assertTrue(appending.join(java.time.Duration.ofSeconds(60)));
-            assertTrue(worker.join(java.time.Duration.ofSeconds(60)));
             long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
-            assertTrue(millis < 2_500, "the append and the worker ended after " + millis + " ms");
+            assertTrue(millis < 2_500, "the append ended after " + millis + " ms");
         }
+    }
+
+    /**
+     * A leader's write fails while an append holds the log's lock and waits for room in the queue, which only the worker
+     * makes. The failed write closes the log, which needs that lock, so it must not do so on the worker's thread (M1-54).
+     */
+    @Test
+    void aFailedWriteOfALeaderDoesNotWaitForAnAppendThatWaitsForTheWorker() throws Exception {
+        queueElements = 4;
+        try (var storage = storage()) {
+            var log = log(storage);
+            flushes.hold();
+            log.append(1, client(false));
+            assertEquals(0, flushes.next());
+            var worker = worker();
+            // Threads of their own, which stay behind if they wait for good.
+            var appending = Thread.ofPlatform().daemon().start(() -> {
+                try {
+                    for (int i = 0; i < 20; i++) {
+                        log.append(1, client(false));
+                    }
+                } catch (Exception | AssertionError refused) {
+                    System.out.println("The append with a full queue: " + refused);
+                }
+            });
+            for (int i = 0; !waitsForRoom(appending) && i < 1_000; i++) {
+                TimeUnit.MILLISECONDS.sleep(10);
+            }
+            assertTrue(waitsForRoom(appending), "the append waits for room in the queue");
+            flushes.failFrom(0);
+            flushes.release(1_000);
+            assertTrue(appending.join(java.time.Duration.ofSeconds(10)), () -> "the append ends: "
+                    + java.util.Arrays.toString(appending.getStackTrace()) + ", the worker: "
+                    + java.util.Arrays.toString(worker.getStackTrace()));
+            assertTrue(worker.join(java.time.Duration.ofSeconds(10)), "the log closes");
+            assertThrows(Exception.class, () -> log.append(1, client(false)));
+            log.close();
+            assertTrue(flushes.reports > 0);
+        }
+    }
+
+    /** Closing the server waits for its monitor and for the log's lock, which an append that waits for room may hold. */
+    @Test
+    void theWorkerDoesNotCloseTheServerOnItsOwnThread() throws Exception {
+        try (var storage = storage(); var log = log(storage)) {
+            var worker = worker();
+            flushes.breakFrom = 0;
+            var write = log.appendEntry(entry(0, 1, 100));
+            assertThrows(ExecutionException.class, () -> write.get(10, TimeUnit.SECONDS));
+            for (int i = 0; closedBy.get() == null && i < 500; i++) {
+                TimeUnit.MILLISECONDS.sleep(10);
+            }
+            assertTrue(closedBy.get() != null, "the server closes");
+            assertTrue(closedBy.get() != worker, "on a thread of its own");
+        }
+    }
+
+    /** The worker's thread stays in its executor until the log closes. */
+    private static boolean ends(Thread worker) throws InterruptedException {
+        for (int i = 0; i < 1_000; i++) {
+            if (!worker.isAlive() || java.util.Arrays.stream(worker.getStackTrace())
+                    .anyMatch(frame -> frame.getMethodName().equals("getTask"))) {
+                return true;
+            }
+            TimeUnit.MILLISECONDS.sleep(10);
+        }
+        return false;
+    }
+
+    private static boolean waitsForRoom(Thread thread) {
+        return thread.getState() == Thread.State.TIMED_WAITING && java.util.Arrays.stream(thread.getStackTrace())
+                .anyMatch(frame -> frame.getMethodName().equals("offer"));
     }
 
     private static Thread worker() {
@@ -394,12 +465,14 @@ class RaftLogSharedSyncTest {
     private SegmentedRaftLog log(RaftStorage storage) throws Exception {
         var properties = new RaftProperties();
         RaftServerConfigKeys.Log.setForceSyncNum(properties, 128);
+        RaftServerConfigKeys.Log.setQueueElementLimit(properties, queueElements);
         var server = (RaftServer.Division) Proxy.newProxyInstance(RaftLogSharedSyncTest.class.getClassLoader(),
                 new Class<?>[] {RaftServer.Division.class}, (proxy, method, arguments) -> switch (method.getName()) {
                     case "getStateMachine" -> flushes;
                     case "getId" -> RaftPeerId.valueOf("test");
                     case "close" -> {
                         serverCloses.incrementAndGet();
+                        closedBy.set(Thread.currentThread());
                         yield null;
                     }
                     default -> throw new UnsupportedOperationException(method.toString());
@@ -448,6 +521,7 @@ class RaftLogSharedSyncTest {
         private volatile boolean held;
         private volatile long failFrom = Long.MAX_VALUE;
         private volatile long dieFrom = Long.MAX_VALUE;
+        private volatile long breakFrom = Long.MAX_VALUE;
         private volatile CompletableFuture<Void> truncation = CompletableFuture.completedFuture(null);
 
         private volatile boolean reportsFail;
@@ -510,11 +584,14 @@ class RaftLogSharedSyncTest {
             if (index >= dieFrom) {
                 throw new StackOverflowError("Injected end of the log worker");
             }
-            if (index >= failFrom) {
-                return CompletableFuture.failedFuture(new IOException("Injected failure of the sync up to " + index));
+            if (index >= breakFrom) {
+                throw new IllegalStateException("Injected exception of the log worker");
             }
             if (held) {
                 permits.acquireUninterruptibly();
+            }
+            if (index >= failFrom) {
+                return CompletableFuture.failedFuture(new IOException("Injected failure of the sync up to " + index));
             }
             return CompletableFuture.completedFuture(null);
         }

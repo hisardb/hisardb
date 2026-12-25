@@ -19,8 +19,9 @@
  * Modified by the HisarDB project from Apache Ratis 3.2.1
  * (ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java at tag ratis-3.2.1):
  * openImpl lets the cache of every segment that is closed on disk at a restart be evicted, and truncateImpl tells the
- * worker of a truncation before it changes the cache (M1-53), with the term of the entry before it (M1-51), and
- * checkAndEvictCache stops waiting for the log's lock when close() interrupts it (M1-57).
+ * worker of a truncation before it changes the cache (M1-53), with the term of the entry before it (M1-51).
+ * checkAndEvictCache stops waiting for the log's lock when close() interrupts it (M1-57), and a close on the worker's
+ * thread runs on a thread of its own (M1-54).
  * Upstream report: RATIS-2879. The complete change is ratis-patch/SegmentedRaftLog.patch; see ratis-patch/README.md.
  */
 package org.apache.ratis.server.raftlog.segmented;
@@ -60,6 +61,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -208,6 +210,7 @@ public final class SegmentedRaftLog extends RaftLogBase {
   private final SegmentedRaftLogCache cache;
   private final AwaitToRun cacheEviction;
   private final SegmentedRaftLogWorker fileLogWorker;
+  private final AtomicBoolean closesForWorker = new AtomicBoolean(); // HisarDB patch (M1-54)
   private final long segmentMaxSize;
   private final boolean stateMachineCachingEnabled;
   private final SegmentedRaftLogMetrics metrics;
@@ -553,6 +556,15 @@ public final class SegmentedRaftLog extends RaftLogBase {
 
   @Override
   public void close() throws IOException {
+    // HisarDB patch (M1-54): a failed write of a leader closes the log from its callback, on the worker's thread and once
+    // for each write. Upstream then waits here for the write lock, which an append may hold while it waits for the worker
+    // to make room in the queue.
+    if (fileLogWorker.isWorkerThread()) {
+      if (closesForWorker.compareAndSet(false, true)) {
+        new Thread(this::closeForWorker, getName() + "-close").start();
+      }
+      return;
+    }
     try(AutoCloseableLock writeLock = writeLock()) {
       super.close();
       cacheEviction.close();
@@ -561,6 +573,14 @@ public final class SegmentedRaftLog extends RaftLogBase {
     fileLogWorker.close();
     storage.close();
     getRaftLogMetrics().unregister();
+  }
+
+  private void closeForWorker() {
+    try {
+      close();
+    } catch (Exception e) {
+      LOG.error("{}: Failed to close after a failed write", getName(), e);
+    }
   }
 
   SegmentedRaftLogCache getRaftLogCache() {

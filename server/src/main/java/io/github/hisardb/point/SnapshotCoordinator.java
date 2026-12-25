@@ -66,6 +66,17 @@ final class SnapshotCoordinator {
         /** Sends in order. If nothing can be sent, {@link #lost} follows, not from inside this call. */
         void send(UUID group, SnapshotRoundRequest.Builder message);
 
+        /** Like {@link #send}, for messages that must all reach the same node. */
+        default void send(UUID group, List<SnapshotRoundRequest.Builder> messages) {
+            messages.forEach(message -> send(group, message));
+        }
+
+        /**
+         * Sends in order to a node whose connection for the group has ended, over one only for these messages. Whether
+         * the node still leads the group does not matter, and nobody hears if they do not arrive.
+         */
+        void sendLast(UUID group, String node, List<SnapshotRoundRequest.Builder> messages);
+
         /** The node that leads the group as far as this node knows, or null. */
         String leader(UUID group);
 
@@ -76,8 +87,9 @@ final class SnapshotCoordinator {
     private static final Comparator<Scan> OLDEST_FIRST =
             Comparator.comparingLong((Scan scan) -> scan.number).thenComparing(scan -> scan.numberedBy);
 
-    /** What happened so far. */
-    record Counters(long rounds, long attempts, long taken, long gaveUp, long sentOn, long unreachable) {}
+    /** What happened so far. {@code mostAttempts} is that of the scan that needed the most here. */
+    record Counters(long rounds, long attempts, long taken, long gaveUp, long sentOn, long unreachable,
+            long mostAttempts) {}
 
     /** One scan that waits for a snapshot. */
     static final class Scan {
@@ -95,7 +107,7 @@ final class SnapshotCoordinator {
         private String elsewhere;
         private UUID failedLast;
         /** The view of each group in the result that was sent, or null. */
-        private Map<UUID, ByteString> given;
+        private Map<UUID, Given> given;
 
         private Scan(Map<UUID, ScanQuery> parts, long until, Consumer<SnapshotAcquireAnswer> asker) {
             this.parts = parts;
@@ -108,6 +120,9 @@ final class SnapshotCoordinator {
             return attempts;
         }
     }
+
+    /** A view and the node that has it. */
+    private record Given(String node, ByteString view) {}
 
     /** One round and its only attempt. What an attempt knows stays here: its scans can be in the next round soon. */
     private static final class Round {
@@ -199,6 +214,7 @@ final class SnapshotCoordinator {
     private long gaveUp;
     private long sentOn;
     private long unreachable;
+    private long mostAttempts;
 
     /**
      * @param map the groups in the order of the map
@@ -217,7 +233,7 @@ final class SnapshotCoordinator {
     }
 
     Counters counters() {
-        return new Counters(rounds, attempts, taken, gaveUp, sentOn, unreachable);
+        return new Counters(rounds, attempts, taken, gaveUp, sentOn, unreachable, mostAttempts);
     }
 
     /** Whether no scan waits and no round runs. */
@@ -270,19 +286,37 @@ final class SnapshotCoordinator {
         return map.stream().filter(wanted::contains).collect(Collectors.toCollection(LinkedHashSet::new));
     }
 
+    /** The node that asked has its snapshot and ends the views. Without a snapshot it wants none any more. */
+    void arrived(Scan scan) {
+        scan.given = null;
+        cancel(scan);
+    }
+
     /**
      * The node that asked does not want the snapshot any more. If the result was on its way, that node did not get it,
      * and nobody else knows its views.
      */
     void cancel(Scan scan) {
         if (scan.given != null) {
-            scan.given.forEach((group, view) -> groups.send(group, end(List.of(view))));
+            scan.given.forEach((group, of) -> endAt(group, of.node(), end(List.of(of.view()))));
             scan.given = null;
         }
         if (!scan.over) {
             over(scan);
             waiting.remove(scan);
             leaves(scan);
+        }
+    }
+
+    /**
+     * Ends something at the node that has it. This node may believe by now that another one leads the group, for example
+     * because its connection broke.
+     */
+    private void endAt(UUID group, String node, SnapshotRoundRequest.Builder... messages) {
+        if (node.equals(groups.leader(group))) {
+            groups.send(group, List.of(messages));
+        } else {
+            groups.sendLast(group, node, List.of(messages));
         }
     }
 
@@ -557,7 +591,10 @@ final class SnapshotCoordinator {
 
     private void pin(Round round) {
         attempts++;
-        round.scans.forEach(scan -> scan.attempts++);
+        for (var scan : round.scans) {
+            scan.attempts++;
+            mostAttempts = Math.max(mostAttempts, scan.attempts);
+        }
         for (var group : round.groups) {
             var lane = new Lane(group, attemptIds.get());
             round.lanes.put(group, lane);
@@ -631,8 +668,7 @@ final class SnapshotCoordinator {
                     if (lane.confirmed == null) {
                         // A view that it confirms later is for nobody.
                         if (lane.released) {
-                            groups.send(lane.group, cancel(lane.attempt));
-                            groups.send(lane.group, end(lane.views.values()));
+                            endAt(lane.group, lane.node, cancel(lane.attempt), end(lane.views.values()));
                         }
                         isSlow(lane.group);
                         confirmed(round, lane, false);
@@ -672,7 +708,8 @@ final class SnapshotCoordinator {
                             && round.lanes.get(group).tokens.containsKey(scan))) {
                 taken++;
                 scan.given = new LinkedHashMap<>();
-                scan.groups.forEach(group -> scan.given.put(group, round.lanes.get(group).views.get(scan)));
+                scan.groups.forEach(group -> scan.given.put(group,
+                        new Given(round.lanes.get(group).node, round.lanes.get(group).views.get(scan))));
                 finish(scan, SnapshotAcquireAnswer.newBuilder().setTaken(parts(round, scan)));
                 round.served.add(scan);
             }
@@ -682,7 +719,7 @@ final class SnapshotCoordinator {
                 var unused = any.tokens.keySet().stream().filter(scan -> !round.served.contains(scan))
                         .map(any.views::get).toList();
                 if (any.confirmed && !unused.isEmpty()) {
-                    groups.send(any.group, end(unused));
+                    endAt(any.group, any.node, end(unused));
                 }
             }
             close(round);
@@ -923,6 +960,12 @@ final class SnapshotCoordinator {
         }
         if (lane.letGo && lane.confirmed == null) {
             isSlow(group);
+            if (lane.released) {
+                // The group may have opened the views, and only its answer is lost. The cancellation comes first, because
+                // the release can also still be under way there. Not to the leader that this node believes in now: after
+                // a connection that broke it can be another one, although the views are still there.
+                groups.sendLast(group, lane.node, List.of(cancel(lane.attempt), end(lane.views.values())));
+            }
             confirmed(round, lane, false);
         }
     }
