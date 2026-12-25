@@ -302,17 +302,22 @@ final class SnapshotPeers implements AutoCloseable {
                 });
             }
 
-            void send(SnapshotRoundRequest.Builder message) {
-                if (message.hasCancel() || message.hasEndViews()) {
-                    long now = System.nanoTime();
-                    while (!endings.isEmpty() && now - endings.getFirst().at() > LAST.toNanos()) {
-                        endings.removeFirst();
+            void send(List<SnapshotRoundRequest.Builder> messages) {
+                // All of them before the first one is sent: the connection can turn out to be broken in between.
+                for (var message : messages) {
+                    if (message.hasCancel() || message.hasEndViews()) {
+                        long now = System.nanoTime();
+                        while (!endings.isEmpty() && now - endings.getFirst().at() > LAST.toNanos()) {
+                            endings.removeFirst();
+                        }
+                        endings.add(new Ending(now, message));
                     }
-                    endings.add(new Ending(now, message));
                 }
                 try {
-                    call.sendMessage(message.setGroupId(HostRpcService.bytes(group)).setMapDigest(map.digest())
-                            .setRequesterId(node).build().toByteArray());
+                    for (var message : messages) {
+                        call.sendMessage(message.setGroupId(HostRpcService.bytes(group)).setMapDigest(map.digest())
+                                .setRequesterId(node).build().toByteArray());
+                    }
                 } catch (IllegalStateException canceled) {
                     // With the connection of a silent node gRPC cancels the calls that it carries, and those throw. The
                     // coordinator must not stop in the middle of a step for it. It hears of this end as of any other.
@@ -351,6 +356,11 @@ final class SnapshotPeers implements AutoCloseable {
 
         @Override
         public void send(UUID group, SnapshotRoundRequest.Builder message) {
+            send(group, List.of(message));
+        }
+
+        @Override
+        public void send(UUID group, List<SnapshotRoundRequest.Builder> messages) {
             String target = leaders.of(group);
             var stream = streams.get(group);
             if (stream != null && !stream.target.equals(target)) {
@@ -358,10 +368,11 @@ final class SnapshotPeers implements AutoCloseable {
                 removed(stream);
                 stream.call.cancel("Another node leads the group", null);
                 run(() -> coordinator.lost(group, true));
-                if (!message.hasEndViews()) {
+                // Views belong to no attempt of this coordinator. Another one can have taken them at the new leader.
+                messages = messages.stream().filter(SnapshotRoundRequest.Builder::hasEndViews).toList();
+                if (messages.isEmpty()) {
                     return;
                 }
-                // Views belong to no attempt of this coordinator. Another one can have taken them at the new leader.
                 stream = null;
             }
             if (target == null) {
@@ -374,7 +385,7 @@ final class SnapshotPeers implements AutoCloseable {
                 stream.call.start(stream, new Metadata());
                 stream.call.request(1);
             }
-            stream.send(message);
+            stream.send(messages);
         }
 
         @Override
@@ -405,14 +416,18 @@ final class SnapshotPeers implements AutoCloseable {
         @Override
         public void giveBack(List<SnapshotRouter.Part> parts) {
             for (var part : parts) {
-                // After a change of the leader the views are gone.
+                SnapshotRoundRequest.Builder end;
+                try {
+                    end = SnapshotRoundRequest.newBuilder().setEndViews(SnapshotRoundRequest.EndViews.newBuilder()
+                            .addIds(ScanToken.decode(part.token()).scanId()));
+                } catch (ScanToken.Invalid impossible) {
+                    throw new IllegalStateException("A leader sent a token that is none", impossible);
+                }
                 if (part.node().equals(leaders.of(part.group()))) {
-                    try {
-                        send(part.group(), SnapshotRoundRequest.newBuilder().setEndViews(SnapshotRoundRequest.EndViews
-                                .newBuilder().addIds(ScanToken.decode(part.token()).scanId())));
-                    } catch (ScanToken.Invalid impossible) {
-                        throw new IllegalStateException("A leader sent a token that is none", impossible);
-                    }
+                    send(part.group(), end);
+                } else if (map.range(part.group()).voters().contains(part.node())) {
+                    // After a change of the leader the views are gone. But this node can be wrong about the change.
+                    sendLast(part.group(), part.node(), List.of(end));
                 }
             }
         }
@@ -433,7 +448,8 @@ final class SnapshotPeers implements AutoCloseable {
         public Runnable ask(String target, SnapshotAcquireRequest.Builder request,
                 Consumer<SnapshotAcquireAnswer> result, Consumer<Boolean> lost) {
             var group = SnapshotRouter.uuid(request.getGroupId());
-            var call = channel(target).newCall(ACQUIRE_CALL, CallOptions.DEFAULT);
+            var channel = channel(target);
+            var call = channel.newCall(ACQUIRE_CALL, CallOptions.DEFAULT);
             // Set on the coordinator's thread when the scan leaves, and on gRPC's when the call ends.
             var over = new AtomicBoolean();
             call.start(new ClientCall.Listener<>() {
@@ -453,7 +469,8 @@ final class SnapshotPeers implements AutoCloseable {
                         }
                         heard.put(target, System.nanoTime());
                         if (answer.hasTaken()) {
-                            if (over.get()) {
+                            // This node may have given up the connection just now, and the end of the call follows.
+                            if (over.get() || channels.get(target) != channel) {
                                 // The coordinator gets no receipt any more and ends the views.
                                 return;
                             }
@@ -817,7 +834,7 @@ final class SnapshotPeers implements AutoCloseable {
                     }
                     if (given && System.nanoTime() - givenAt > ScanRegistry.LEASE.toNanos()) {
                         // Only the receipt was lost. A view without a reader has ended by itself, and one that is still
-                        // there has a reader.
+                        // there has a reader. (With a longer lease, which is a setting for tests, it ends with that.)
                         coordinator.arrived(scan);
                     } else {
                         coordinator.cancel(scan);

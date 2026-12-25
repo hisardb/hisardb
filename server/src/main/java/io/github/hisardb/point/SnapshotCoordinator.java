@@ -66,6 +66,11 @@ final class SnapshotCoordinator {
         /** Sends in order. If nothing can be sent, {@link #lost} follows, not from inside this call. */
         void send(UUID group, SnapshotRoundRequest.Builder message);
 
+        /** Like {@link #send}, for messages that must all reach the same node. */
+        default void send(UUID group, List<SnapshotRoundRequest.Builder> messages) {
+            messages.forEach(message -> send(group, message));
+        }
+
         /**
          * Sends in order to a node whose connection for the group has ended, over one only for these messages. Whether
          * the node still leads the group does not matter, and nobody hears if they do not arrive.
@@ -309,7 +314,7 @@ final class SnapshotCoordinator {
      */
     private void endAt(UUID group, String node, SnapshotRoundRequest.Builder... messages) {
         if (node.equals(groups.leader(group))) {
-            List.of(messages).forEach(message -> groups.send(group, message));
+            groups.send(group, List.of(messages));
         } else {
             groups.sendLast(group, node, List.of(messages));
         }

@@ -1,6 +1,8 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
@@ -257,6 +259,9 @@ class SnapshotPeersTest {
             leader.set("follower");
             peers.giveBack(List.of(part("follower", 2)));
             awaitSent(channels.computeIfAbsent("follower", Silent::new).sent, ends(2));
+            // This node can also be wrong about the change, so a view ends where it is.
+            peers.giveBack(List.of(part("leader", 3)));
+            awaitSent(channels.get("leader").sent, ends(3));
         } finally {
             peers.close();
         }
@@ -281,8 +286,89 @@ class SnapshotPeersTest {
                 first.onClose(io.grpc.Status.UNAVAILABLE, new io.grpc.Metadata());
                 return null;
             });
-            asked.poll(20, TimeUnit.SECONDS).onMessage(taken(2));
+            var second = asked.poll(20, TimeUnit.SECONDS);
+            assertNotNull(second, "the scan uses the snapshot and does not ask again");
+            second.onMessage(taken(2));
             assertEquals(List.of(part("leader", 2)), search.get(20, TimeUnit.SECONDS));
+        } finally {
+            peers.close();
+        }
+    }
+
+    /**
+     * A snapshot waits for the coordinator's thread. Before it a timer finds the node silent for another scan and gives
+     * the connection up. gRPC tells of the end of the call only later, but a receipt does not get there any more.
+     */
+    @Test
+    @Timeout(60)
+    void aSnapshotFromAConnectionThatWasGivenUpIsNotUsed() throws Exception {
+        var channels = new java.util.concurrent.ConcurrentHashMap<String, Silent>();
+        var peers = giving(channels, new AtomicReference<>("leader"));
+        try {
+            var channel = channels.computeIfAbsent("leader", Silent::new);
+            var other = peers.acquire(new ScanQuery(null, null, 1), Duration.ofSeconds(5));
+            assertNotNull(channel.asked.poll(20, TimeUnit.SECONDS));
+            long until = System.nanoTime() + SnapshotCoordinator.WAIT.toNanos() + Duration.ofMillis(100).toNanos();
+            Thread.sleep(100);
+            var search = peers.acquire(new ScanQuery(null, null, 1), Duration.ofSeconds(5));
+            var asked = channel.asked.poll(20, TimeUnit.SECONDS);
+            assertNotNull(asked);
+            peers.ask(coordinator -> {
+                // The thread stands still until the first scan has waited too long, and the snapshot comes after that.
+                while (System.nanoTime() < until) {
+                    Thread.onSpinWait();
+                }
+                asked.onMessage(taken(1));
+                return null;
+            });
+            peers.ask(coordinator -> null);
+            assertTrue(channel.down, "the connection was given up");
+            assertFalse(search.isDone(), "the views of this snapshot are ending");
+            assertFalse(other.isDone());
+        } finally {
+            peers.close();
+        }
+    }
+
+    /**
+     * The connection to the leader is given up while its group is asked to confirm, and the wait for that ends before
+     * gRPC tells of it. This node has no voter of the group, so it then believes in the next one.
+     */
+    @Test
+    @Timeout(60)
+    void whatEndsARoundGoesToOneNode() throws Exception {
+        var near = UUID.randomUUID();
+        var voters = List.of("leader", "follower", "other");
+        var one = ByteString.copyFromUtf8("g");
+        var map = new KeyspaceMap(PointFaultCluster.newIncarnation(), 1, List.of(
+                new KeyspaceMap.Range(ByteString.EMPTY, one, GROUP, voters, "leader"),
+                new KeyspaceMap.Range(one, null, near, voters, "leader")));
+        var channels = new java.util.concurrent.ConcurrentHashMap<String, Silent>();
+        var peers = new SnapshotPeers(map, "outside", any -> Optional.empty(),
+                Map.of("leader", "leader", "follower", "follower", "other", "other", "outside", "outside"),
+                address -> channels.computeIfAbsent(address, Silent::new));
+        try {
+            var wait = Duration.ofSeconds(30);
+            var leader = channels.computeIfAbsent("leader", Silent::new);
+            var id = HostRpcService.bytes(near);
+            peers.ask(coordinator -> coordinator.arrives(Map.of(near, new ScanQuery(one, null, 1)), 0, "", wait, false,
+                    any -> {}));
+            var pin = awaitSent(leader.sent, message -> message.hasPin() && message.getGroupId().equals(id)).getPin()
+                    .getAttempt();
+            peers.ask(coordinator -> {
+                coordinator.answer(near, "leader", SnapshotRoundAnswer.newBuilder().setPinned(SnapshotRoundAnswer.Pinned
+                        .newBuilder().setAttempt(pin)).build());
+                return null;
+            });
+            var view = awaitSent(leader.sent, SnapshotRoundRequest::hasRelease).getRelease().getViews(0).getId();
+            // Every call on this connection throws from now on, and nobody has said so.
+            leader.down = true;
+            leader.throwsOnce = true;
+            awaitSent(leader.sent, message -> message.hasEndViews() && message.getEndViews().getIdsList().contains(view));
+            var steps = leader.sent.stream().filter(message -> message.getGroupId().equals(id))
+                    .map(SnapshotRoundRequest::getStepCase).toList();
+            assertTrue(steps.indexOf(SnapshotRoundRequest.StepCase.CANCEL) < steps.indexOf(SnapshotRoundRequest.StepCase
+                    .END_VIEWS) && steps.contains(SnapshotRoundRequest.StepCase.CANCEL), steps.toString());
         } finally {
             peers.close();
         }
@@ -318,6 +404,8 @@ class SnapshotPeersTest {
         /** The calls to a coordinator. */
         private final LinkedBlockingQueue<io.grpc.ClientCall.Listener<byte[]>> asked = new LinkedBlockingQueue<>();
         private volatile boolean down;
+        /** Only the next message fails. */
+        private volatile boolean throwsOnce;
 
         Silent(Queue<SnapshotRoundRequest> sent) {
             this.sent = sent;
@@ -360,6 +448,7 @@ class SnapshotPeersTest {
                 @Override
                 public void sendMessage(Q message) {
                     if (down) {
+                        down = !throwsOnce;
                         throw new IllegalStateException("call was cancelled");
                     }
                     if (asks) {
