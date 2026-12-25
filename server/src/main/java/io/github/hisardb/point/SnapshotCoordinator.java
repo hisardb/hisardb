@@ -278,6 +278,12 @@ final class SnapshotCoordinator {
         return map.stream().filter(wanted::contains).collect(Collectors.toCollection(LinkedHashSet::new));
     }
 
+    /** The node that asked has its snapshot and ends the views. Without a snapshot it wants none any more. */
+    void arrived(Scan scan) {
+        scan.given = null;
+        cancel(scan);
+    }
+
     /**
      * The node that asked does not want the snapshot any more. If the result was on its way, that node did not get it,
      * and nobody else knows its views.

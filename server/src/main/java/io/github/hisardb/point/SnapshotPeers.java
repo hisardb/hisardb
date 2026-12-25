@@ -34,7 +34,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -378,6 +377,8 @@ final class SnapshotPeers implements AutoCloseable {
                 Consumer<SnapshotAcquireAnswer> result, Consumer<Boolean> lost) {
             var group = SnapshotRouter.uuid(request.getGroupId());
             var call = channel(target).newCall(ACQUIRE_CALL, CallOptions.DEFAULT);
+            // Used on the coordinator's thread only.
+            var left = new boolean[1];
             call.start(new ClientCall.Listener<>() {
                 @Override
                 public void onMessage(byte[] encoded) {
@@ -393,6 +394,10 @@ final class SnapshotPeers implements AutoCloseable {
                         if (!deaf.contains(target)) {
                             heard.put(target, System.nanoTime());
                             result.accept(answer);
+                            if (answer.hasTaken() && !left[0]) {
+                                // The receipt: from now on this node ends the views.
+                                call.halfClose();
+                            }
                         }
                     });
                 }
@@ -404,8 +409,10 @@ final class SnapshotPeers implements AutoCloseable {
             }, new Metadata());
             call.request(1);
             call.sendMessage(request.setMapDigest(map.digest()).setRequesterId(node).build().toByteArray());
-            call.halfClose();
-            return () -> call.cancel("The scan does not wait here any more", null);
+            return () -> {
+                left[0] = true;
+                call.cancel("The scan does not wait here any more", null);
+            };
         }
 
         /** Whether the node answered that it does not lead the group. Learns from it who does. */
@@ -438,7 +445,7 @@ final class SnapshotPeers implements AutoCloseable {
     }
 
     private static final MethodDescriptor<byte[], byte[]> ROUNDS_CALL = method(ROUNDS, MethodDescriptor.MethodType.BIDI_STREAMING);
-    private static final MethodDescriptor<byte[], byte[]> ACQUIRE_CALL = method(ACQUIRE, MethodDescriptor.MethodType.SERVER_STREAMING);
+    private static final MethodDescriptor<byte[], byte[]> ACQUIRE_CALL = method(ACQUIRE, MethodDescriptor.MethodType.BIDI_STREAMING);
 
     private static MethodDescriptor<byte[], byte[]> method(String name, MethodDescriptor.MethodType type) {
         var marshaller = new MethodDescriptor.Marshaller<byte[]>() {
@@ -486,19 +493,13 @@ final class SnapshotPeers implements AutoCloseable {
                 .setType(org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.MethodType.BIDI_STREAMING)
                 .setFullMethodName(ROUNDS).setRequestMarshaller(marshaller).setResponseMarshaller(marshaller).build();
         var acquire = org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.<byte[], byte[]>newBuilder()
-                .setType(org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.MethodType.SERVER_STREAMING)
+                .setType(org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.MethodType.BIDI_STREAMING)
                 .setFullMethodName(ACQUIRE).setRequestMarshaller(marshaller).setResponseMarshaller(marshaller).build();
         return ServerServiceDefinition.builder(SERVICE)
                 .addMethod(rounds, ServerCalls.asyncBidiStreamingCall(out -> new Incoming(peers,
                         (ServerCallStreamObserver<byte[]>) out)))
-                .addMethod(acquire, ServerCalls.asyncServerStreamingCall((request, out) -> {
-                    var known = peers.get();
-                    if (known == null) {
-                        refuse(out);
-                    } else {
-                        known.coordinate(request, (ServerCallStreamObserver<byte[]>) out);
-                    }
-                }))
+                .addMethod(acquire, ServerCalls.asyncBidiStreamingCall(out -> new Asking(peers,
+                        (ServerCallStreamObserver<byte[]>) out)))
                 .build();
     }
 
@@ -619,8 +620,133 @@ final class SnapshotPeers implements AutoCloseable {
         }
     }
 
-    /** Takes a scan that another node, or this one, hands to the coordinator here. */
-    private void coordinate(byte[] encoded, ServerCallStreamObserver<byte[]> out) {
+    /**
+     * The coordinator's side of one scan. The node that asked sends the scan and closes its half of the call when it has
+     * the snapshot. If the call ends before that, the snapshot may not have arrived, and its views end. gRPC gives this
+     * one event after the other.
+     */
+    private static final class Asking implements StreamObserver<byte[]> {
+        private final java.util.function.Supplier<SnapshotPeers> peers;
+        private final ServerCallStreamObserver<byte[]> out;
+        private Handed handed;
+        /** This side has ended the call, or it had more than one message. */
+        private boolean refused;
+
+        Asking(java.util.function.Supplier<SnapshotPeers> peers, ServerCallStreamObserver<byte[]> out) {
+            this.peers = peers;
+            this.out = out;
+            // The gate of a voter that restarts closes the call without canceling it.
+            out.setOnCloseHandler(this::end);
+            out.setOnCancelHandler(this::end);
+        }
+
+        @Override
+        public void onNext(byte[] encoded) {
+            if (refused) {
+                return;
+            }
+            var known = peers.get();
+            if (handed == null && known != null) {
+                handed = known.coordinate(encoded, out);
+                refused = handed == null;
+                return;
+            }
+            refused = true;
+            if (known == null) {
+                refuse(out);
+            } else {
+                // One call has one scan.
+                end();
+                out.onError(org.apache.ratis.thirdparty.io.grpc.Status.INVALID_ARGUMENT.withDescription(
+                        "Malformed request").asRuntimeException());
+            }
+        }
+
+        @Override
+        public void onError(Throwable canceled) {
+            end();
+        }
+
+        @Override
+        public void onCompleted() {
+            if (handed != null) {
+                handed.arrived();
+            } else if (!refused) {
+                refused = true;
+                refuse(out);
+            }
+        }
+
+        private void end() {
+            if (handed != null) {
+                handed.end();
+            }
+        }
+    }
+
+    /** A scan that waits at the coordinator here for the node that asked. Used on the coordinator's thread. */
+    private final class Handed {
+        private final ServerCallStreamObserver<byte[]> out;
+        private SnapshotCoordinator.Scan scan;
+        /** The scan has no snapshot that this side must end. */
+        private boolean over;
+
+        Handed(ServerCallStreamObserver<byte[]> out) {
+            this.out = out;
+        }
+
+        void waits(Map<UUID, ScanQuery> parts, SnapshotAcquireRequest request) {
+            if (over) {
+                return;
+            }
+            scan = coordinator.arrives(parts, request.getNumber(), request.getNumberedBy(),
+                    Duration.ofNanos(Math.clamp(request.getWaitNanos(), 1, SnapshotRouter.LONGEST.toNanos())),
+                    request.getSentOn(), this::tell);
+        }
+
+        private void tell(SnapshotAcquireAnswer answer) {
+            if (over || out.isCancelled()) {
+                return;
+            }
+            // After a snapshot the call stays open for the receipt.
+            boolean last = !answer.hasReceived() && !answer.hasAlive() && !answer.hasTaken();
+            over = last;
+            send(out, answer);
+            if (last) {
+                out.onCompleted();
+            }
+        }
+
+        /** The other node has the snapshot, or wants none any more. */
+        void arrived() {
+            run(() -> {
+                if (over) {
+                    return;
+                }
+                over = true;
+                if (scan != null) {
+                    coordinator.arrived(scan);
+                }
+                if (!out.isCancelled()) {
+                    out.onCompleted();
+                }
+            });
+        }
+
+        void end() {
+            run(() -> {
+                if (!over) {
+                    over = true;
+                    if (scan != null) {
+                        coordinator.cancel(scan);
+                    }
+                }
+            });
+        }
+    }
+
+    /** Takes a scan that another node, or this one, hands to the coordinator here. Returns null after a refusal. */
+    private Handed coordinate(byte[] encoded, ServerCallStreamObserver<byte[]> out) {
         SnapshotAcquireRequest request;
         Map<UUID, ScanQuery> parts;
         try {
@@ -636,54 +762,19 @@ final class SnapshotPeers implements AutoCloseable {
         } catch (InvalidProtocolBufferException | RuntimeException malformed) {
             out.onError(org.apache.ratis.thirdparty.io.grpc.Status.INVALID_ARGUMENT.withDescription(
                     "Malformed request").asRuntimeException());
-            return;
+            return null;
         }
         var voter = voter(request.getGroupId(), request.getMapDigest(), request.getRequesterId()).orElse(null);
         if (voter == null) {
             refuse(out);
-            return;
+            return null;
         }
         if (!voter.servesRounds()) {
             notLeading(out, voter.knownLeader());
-            return;
+            return null;
         }
-        var waiting = new java.util.concurrent.atomic.AtomicReference<SnapshotCoordinator.Scan>();
-        var ended = new AtomicBoolean();
-        var answered = new AtomicBoolean();
-        Runnable end = () -> run(() -> {
-            ended.set(true);
-            if (waiting.get() != null) {
-                coordinator.cancel(waiting.get());
-            }
-        });
-        // Also when the result was sent and did not arrive.
-        out.setOnCancelHandler(end);
-        // The gate of a voter that restarts closes the call without canceling it. This also follows a result that
-        // arrived.
-        out.setOnCloseHandler(() -> {
-            if (!answered.get()) {
-                end.run();
-            }
-        });
-        run(() -> {
-            if (ended.get()) {
-                return;
-            }
-            waiting.set(coordinator.arrives(parts, request.getNumber(), request.getNumberedBy(),
-                    Duration.ofNanos(Math.clamp(request.getWaitNanos(), 1, SnapshotRouter.LONGEST.toNanos())),
-                    request.getSentOn(), answer -> {
-                        if (ended.get() || out.isCancelled()) {
-                            return;
-                        }
-                        boolean last = !answer.hasReceived() && !answer.hasAlive();
-                        if (last) {
-                            answered.set(true);
-                        }
-                        send(out, answer);
-                        if (last) {
-                            out.onCompleted();
-                        }
-                    }));
-        });
+        var result = new Handed(out);
+        run(() -> result.waits(parts, request));
+        return result;
     }
 }
