@@ -23,6 +23,9 @@ final class PointHostProcess implements AutoCloseable {
      */
     static final String CREATED = "CREATED-";
 
+    /** Temporary: whether a child of this thread dies with Runtime.halt. */
+    static final ThreadLocal<Boolean> HALT = ThreadLocal.withInitial(() -> false);
+
     private final Path control;
     private final Process process;
 
@@ -35,7 +38,7 @@ final class PointHostProcess implements AutoCloseable {
             throws IOException {
         Files.createDirectory(control);
         var command = new ArrayList<String>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "--enable-native-access=ALL-UNNAMED", "-cp",
+                "--enable-native-access=ALL-UNNAMED", "-Dprobe.halt=" + HALT.get(), "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                 Child.class.getName(), cluster.hostRoot(host).toString(), control.toString(),
                 cluster.id(host).toString(), Base64.getEncoder().encodeToString(cluster.incarnation.toByteArray()),
@@ -147,6 +150,9 @@ final class PointHostProcess implements AutoCloseable {
                     long length = file.length();
                     while (grows && file.length() <= length) {
                         Thread.onSpinWait();
+                    }
+                    if (Boolean.getBoolean("probe.halt")) {
+                        Runtime.getRuntime().halt(KILLED);
                     }
                     ProcessExit.now(KILLED);
                 });
