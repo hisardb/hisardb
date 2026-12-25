@@ -987,9 +987,10 @@ public final class SnapshotAcceptanceProbe {
         toggling.set(false);
         toggle.join();
         nodes[2].ask("deaf");
-        // Group 5 commits in about 100 ms: a write waits for the sync that runs and for its own.
+        // Group 5 commits in about 100 ms: a write waits for the sync that runs and for its own. With 65 ms more for each
+        // sync the median of its Puts was 136 to 160 ms.
         for (var node : nodes) {
-            node.ask("slow 65 " + id(5));
+            node.ask("slow 40 " + id(5));
         }
         measure(new Setting("two/slow", puts, both, seconds, 40), true);
         for (var node : nodes) {
