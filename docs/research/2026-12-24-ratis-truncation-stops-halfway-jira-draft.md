@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: a truncation that stops halfway leaves a closed segment under its old name
 
-Status: **draft**, not filed. Filing is the maintainer's step. Evidence: [RatisHalfTruncationProbe](../../scripts/research/RatisHalfTruncationProbe.java), which needs only the unpatched Ratis jars, and the M1-43 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md). A search of the RATIS project for `truncate`, `TruncateLog` and corrupted segments on December 24, 2026 found no open report of it. RATIS-1887 is the closest one.
+Status: **filed** by the maintainer on December 25, 2026 as [RATIS-2909](https://issues.apache.org/jira/browse/RATIS-2909); the filed issue is authoritative. Evidence: [RatisHalfTruncationProbe](../../scripts/research/RatisHalfTruncationProbe.java), which needs only the unpatched Ratis jars, and the M1-43 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md). A search of the RATIS project for `truncate`, `TruncateLog` and corrupted segments on December 24, 2026 found no open report of it. RATIS-1887 is the closest one.
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Major (the server fails again after every restart, without a repair by hand)
 

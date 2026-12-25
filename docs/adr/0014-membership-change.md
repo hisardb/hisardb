@@ -1,6 +1,6 @@
 # ADR 0014 | Replacing a voter: a group ends and a successor goes on
 
-**Status:** proposed on December 25, 2026 (M2B-01). It needs the maintainer's approval, because it changes [ADR 0012](0012-placement-and-ownership.md) decision 3. Research, model and measurements: [note](../research/2026-12-25-membership-change.md). An independent review went over it in three rounds, the last one over this text; its corrections are included.
+**Status:** accepted by the maintainer on December 25, 2026 (M2B-01). It changes [ADR 0012](0012-placement-and-ownership.md) decision 3. Research, model and measurements: [note](../research/2026-12-25-membership-change.md). An independent review went over it in three rounds, the last one over this text; its corrections are included.
 
 ## What it gives
 
@@ -8,11 +8,11 @@
 - A voter moves from a healthy node to another one. A new node gets voters this way.
 - A range always has three named voters. A change stops its reads and writes for a short time, about as long as the loss of a leader does.
 
-**Not covered:** a range that lost two disks. Its last voter may lack acknowledged writes. Also not covered: more or fewer than three voters, and splitting ranges.
+**Not covered:** a range that lost two disks. Its last voter may lack acknowledged writes. There is no command that forces it back into service (maintainer decision). Getting the data out of the last copy, without letting it into a cluster again, belongs to the design of backups in M3. Also not covered: more or fewer than three voters, and splitting ranges.
 
 ## The choice
 
-| | A. The joint change of Ratis | B. A successor group (proposed) |
+| | A. The joint change of Ratis | B. A successor group (chosen) |
 | --- | --- | --- |
 | How | The voters of a running group change | The group ends with a last entry, and a new Raft group with other voters goes on from that state |
 | Safety | Ratis 3.2.1 can have two leaders that both acknowledge writes. We saw it. A small repair closed that order in our test | Each Raft group keeps three voters for life, so what M1 shows for a running group still holds. How a group begins and ends is new and needs its own proof |
@@ -21,7 +21,7 @@
 | During a change | Old and new voters overlap, and no pause is planned | A pause, 2 s at least; two voters until the third one has begun |
 | Scans under way | Go on | Start again |
 
-**B is proposed.** Consistency comes before availability in this project. A puts new code into the part of Ratis whose errors lose data, and we would have to carry it alone until Ratis takes it.
+**B is chosen.** Consistency comes before availability in this project. A puts new code into the part of Ratis whose errors lose data, and we would have to carry it alone until Ratis takes it.
 
 ## Rules that must never break
 
@@ -146,7 +146,7 @@ The nodes tell each other for each range the number, the ID and the voters of it
 5. The pause and the time with two voters, on Linux, with a large store and under load.
 6. An independent review of the code.
 
-## Tasks after the approval
+## Tasks
 
 | Task | Content |
 | --- | --- |
@@ -157,9 +157,9 @@ The nodes tell each other for each range the number, the ID and the voters of it
 | M2B-06 | Kills, power losses, long randomized histories and the measurements |
 | M2B-EXIT | The outcome of the milestone against the [roadmap](../ROADMAP.md) |
 
-## Questions for the maintainer
+## Decided by the maintainer (December 25, 2026)
 
-1. A successor group (B), with a pause for each change, instead of patching the joint change of Ratis (A)?
-2. Does an operator start every replacement, and nothing by itself?
-3. Is a cluster founded with an explicit step, so that an empty volume never starts a voter by itself?
-4. Is it right that there is no command for a range that lost two disks, not even one that states the possible loss?
+1. A successor group (B), with a pause for each change.
+2. An operator starts every replacement.
+3. A cluster is founded with an explicit step. An empty volume never starts a voter by itself.
+4. There is no command that forces a range that lost two disks.

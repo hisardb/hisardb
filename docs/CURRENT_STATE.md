@@ -237,11 +237,13 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1-54, M1-57 and M1-58 are approved** (December 25, 2026): three defects of Ratis 3.2.1 that let the close of a log wait for good (the last three amendments of [ADR 0005](adr/0005-ratis-append-acknowledgement-patch.md)). **M1-59:** the peer endpoint ends although a connection missed the close, a defect of grpc-java ([issue draft](research/2026-12-25-grpc-shutdown-now-race-issue-draft.md)). **M1-52 is approved:** at most 1,000,000 log entries in a process, a starting value that M3-06 looks at again with large stores.
 
-**Order of work** (maintainer, December 25, 2026): close M2, then M2B-01. New faults of a close that put no data at risk wait in the backlog if they do not stop the tests; M1-56 is one.
+**M2 is closed and the design of M2B is approved** (maintainer, December 25, 2026). A voter is replaced by ending its group and going on with a successor ([ADR 0014](adr/0014-membership-change.md)). An operator starts each replacement, a cluster is founded with an explicit step, and no command forces a range that lost two disks.
+
+**Order of work** (maintainer, December 25, 2026): M2B. New faults of a close that put no data at risk wait in the backlog if they do not stop the tests; M1-56 is one.
 
 **M2-07:** a page of a scan has at most 16,384 rows instead of 1,024 ([measurement](research/2026-12-25-scan-page-rows.md)). A client that asks for fewer gets fewer.
 
-**Resume:** M2-EXIT, the maintainer's review of M2 ([evidence and gaps](research/2026-12-25-m2-closing.md)). Then M2B-01, the design of the membership change, which goes to the maintainer before any code. Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
+**Resume:** M2B-02, the founding of a cluster and the ID of a voter. Then M2B-03 and the rest of M2B in the [backlog](BACKLOG.md). Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

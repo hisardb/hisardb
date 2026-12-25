@@ -218,7 +218,7 @@ Evidence: `RaftLogMarkTest` damages every sector of a real segment and checks ea
 
 **Alternative.** Ending the eviction before `close()` takes the lock: not enough, because `close()` may be called by a thread that already holds the lock.
 
-Evidence: `RaftLogCloseTest` hangs without the change. An independent review found no fault in it. Released Ratis 3.2.1 has the same code ([report draft](../research/2026-12-25-ratis-log-close-waits-for-eviction-jira-draft.md)).
+Evidence: `RaftLogCloseTest` hangs without the change. An independent review found no fault in it. Released Ratis 3.2.1 has the same code. [RATIS-2719](https://issues.apache.org/jira/browse/RATIS-2719) fixes it for 3.4.0 with the same change.
 
 ### Amendment: the log worker does not close the log on its own thread (M1-54; approved by the maintainer on December 25, 2026)
 

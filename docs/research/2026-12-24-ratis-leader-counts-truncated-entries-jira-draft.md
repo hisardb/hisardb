@@ -1,6 +1,6 @@
 # Apache Ratis issue draft: a new leader counts entries it has not written while its log still truncates
 
-Status: **not filed**. The maintainer files Ratis issues. Evidence: the M1-53 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-the-log-bounds-the-flush-index-during-a-truncation-m1-53-approved-by-the-maintainer-on-december-24-2026). It has the same cause as [RATIS-2878](https://issues.apache.org/jira/browse/RATIS-2878), which describes only the follower's side. Link the two.
+Status: **filed** by the maintainer on December 25, 2026 as [RATIS-2908](https://issues.apache.org/jira/browse/RATIS-2908); the filed issue is authoritative. Evidence: the M1-53 amendment of [ADR 0005](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-the-log-bounds-the-flush-index-during-a-truncation-m1-53-approved-by-the-maintainer-on-december-24-2026). It has the same cause as [RATIS-2878](https://issues.apache.org/jira/browse/RATIS-2878), which describes only the follower's side. Link the two.
 
 **Project:** RATIS · **Type:** Bug · **Component:** server · **Priority (suggested):** Critical (a committed entry can have one durable copy in a group of three; needs a slow disk and an election at that moment)
 

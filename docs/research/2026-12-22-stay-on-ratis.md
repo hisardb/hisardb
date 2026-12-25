@@ -22,6 +22,8 @@ One more fault was found after this decision, on December 23, 2026: parallel or 
 
 A further one was found the same day: a lost answer can leave a group with two healthy voters standing still ([M1-48](../adr/0005-ratis-append-acknowledgement-patch.md#amendment-a-heartbeat-reports-what-the-follower-holds-m1-48-approved-by-the-maintainer-on-december-23-2026)). Its fix is one more change of a class that HisarDB already patches. Upstream: [RATIS-2903](https://issues.apache.org/jira/browse/RATIS-2903), open.
 
+Later faults, as of December 25, 2026: a new leader counts entries that it has not written (M1-53, [RATIS-2908](https://issues.apache.org/jira/browse/RATIS-2908), open); a truncation that stops halfway (M1-43, [RATIS-2909](https://issues.apache.org/jira/browse/RATIS-2909), open); a close that waits for its own cache eviction (M1-57, [RATIS-2719](https://issues.apache.org/jira/browse/RATIS-2719), fixed for 3.4.0, not released); two leaders during a joint change of the voters, which HisarDB never uses ([draft](2026-12-25-ratis-joint-step-new-leader-jira-draft.md)). [RATIS-2906](https://issues.apache.org/jira/browse/RATIS-2906), which others reported, does not touch HisarDB: the patch of M1-51 contains its fix.
+
 HisarDB also works around the unsynced log at a start ([RATIS-2889](https://issues.apache.org/jira/browse/RATIS-2889), M1-19 to M1-31) without a patch.
 
 At least four of these nine faults can lose an acknowledged write or a vote in the wrong combination of failures (the skipped entries of M1-05, M1-22, M1-25, M1-36). M1-36 was found by reading, not by a test. More of this kind may remain, most likely around installs and restarts, where M1's last faults came from.
@@ -40,7 +42,7 @@ At least four of these nine faults can lose an acknowledged write or a vote in t
 
 **Stay on 3.2.1 with the patches (A)**, with these conditions:
 
-1. **Report every fault upstream.** Done for all but M1-36, which waits for an answer to [RATIS-2901](https://issues.apache.org/jira/browse/RATIS-2901), and M1-43, whose [draft](2026-12-24-ratis-truncation-stops-halfway-jira-draft.md) is ready. Each accepted fix removes a patch.
+1. **Report every fault upstream.** Done for all but M1-36, which waits for an answer to [RATIS-2901](https://issues.apache.org/jira/browse/RATIS-2901) and the joint change, whose [draft](2026-12-25-ratis-joint-step-new-leader-jira-draft.md) is ready. Each accepted fix removes a patch.
 2. **Upgrade once, when it pays:** to the first release that contains the fixes for RATIS-2877 and RATIS-2761, with the full CI, disk fault and randomized install suites, not to 3.3.x before that. Such a release removes only a part of the load: every fault above that it does not fix still needs its patch, ported to the new version.
 3. **Look at the decision again** if a further fault that can lose an acknowledged write needs a seventh class, if upstream rejects RATIS-2877 or RATIS-2890, or if M2's many groups per process need changes in Ratis's core. Then compare C and a permanent fork with a prototype, not on paper.
 
