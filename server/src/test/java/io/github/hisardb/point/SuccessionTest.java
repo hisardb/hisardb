@@ -40,6 +40,11 @@ class SuccessionTest {
                 PointResult.NotEnded.NOT_ONE_REPLACED);
         broken.put(step(RANGE, RANGE, NEXT, 2, "a", voter("a", 1), voter("b", 3), voter("d", 2)),
                 PointResult.NotEnded.NOT_ONE_REPLACED);
+        // The new voter has the ID of the one that it replaces, or of one that stays.
+        broken.put(step(RANGE, RANGE, NEXT, 2, "a", voter("a", 1), voter("b", 2), voter("d", 3)),
+                PointResult.NotEnded.NOT_ONE_REPLACED);
+        broken.put(step(RANGE, RANGE, NEXT, 2, "a", voter("a", 1), voter("b", 2), voter("d", 2)),
+                PointResult.NotEnded.NOT_ONE_REPLACED);
         broken.put(step(RANGE, RANGE, NEXT, 2, "c", voters), PointResult.NotEnded.PREFERRED_LEADER_ELSEWHERE);
         return broken;
     }

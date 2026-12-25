@@ -42,8 +42,10 @@ record Membership(UUID rangeId, UUID groupId, long number, Map<String, ByteStrin
         if (nodes.size() != step.voters().size()) {
             return PointResult.NotEnded.SHARED_NODE;
         }
-        if (step.voters().stream().filter(voter -> voter.id().equals(voters.get(voter.node()))).count()
-                != step.voters().size() - 1) {
+        // The third voter is a new one: its ID is no other voter's either.
+        long kept = step.voters().stream().filter(voter -> voter.id().equals(voters.get(voter.node()))).count();
+        long known = step.voters().stream().filter(voter -> voters.containsValue(voter.id())).count();
+        if (kept != step.voters().size() - 1 || known != kept) {
             return PointResult.NotEnded.NOT_ONE_REPLACED;
         }
         if (!nodes.contains(step.preferredLeader())) {
