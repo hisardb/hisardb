@@ -39,6 +39,12 @@ sudo ip netns exec "hisar$nodes" ping -q -c 50 -i 0.01 10.77.0.1 | sed -n 's/^rt
 # machine: with a heap of 1200 MiB the nodes stood still for seconds while the garbage collector looked for room.
 heap=$([[ $nodes == 6 ]] && echo 1100m || echo 2g)
 status=0
+busy=()
+for ((i = 0; i < machine % 4 + 1; i++)); do
+  (while :; do :; done) &
+  busy+=($!)
+done
+trap 'kill "${busy[@]}" 2>/dev/null || true; finish' EXIT
 sudo ip netns exec "hisar$nodes" sudo -u "$USER" "$java" -Xmx1500m \
   "-Dhisardb.acceptance.nodes=$nodes" \
   "-Dhisardb.acceptance.prefix=sudo -n ip netns exec hisar%d sudo -n -u $USER" \
@@ -63,8 +69,8 @@ done
 for console in "$work"/console-*.log; do
   echo "RESULT ${console##*/}: errors"
   grep -c '' "$console" || true
-  grep -A40 -E '^(SEVERE|WARNING)' "$console" | grep -v -E 'takes no part|takes part in snap|SnapshotCoordinator (isSlow|probed)' \
-    | sed -n 1,400p | cut -c1-260 || true
+  grep -A40 -E 'a step of a snapshot|OutOfMemory|an answer about a snapshot could not' "$console" | sed -n 1,300p \
+    | cut -c1-260 || true
 done
 if ((status != 0)); then
   for console in "$work"/console-*.log; do
