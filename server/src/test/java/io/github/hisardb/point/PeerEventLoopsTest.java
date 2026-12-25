@@ -2,6 +2,7 @@ package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.InetAddress;
@@ -64,25 +65,52 @@ class PeerEventLoopsTest {
                 peer.getInputStream().readAllBytes();
             }
         }
-        awaitNoThread();
+        awaitEnd(loops);
     }
 
     @Test
-    void aServerThatEndsByItselfLeavesNoThread() throws Exception {
-        try (var loops = new PeerEventLoops()) {
+    void theLoopsOfAServerThatEndsByItselfEnd() throws Exception {
+        var loops = new PeerEventLoops();
+        try (loops) {
             Server server = loops.use(NettyServerBuilder.forAddress(ANY)).build().start();
             try (var peer = connect(server)) {
                 assertTrue(server.shutdownNow().awaitTermination(20, TimeUnit.SECONDS));
                 peer.getInputStream().readAllBytes();
             }
         }
-        awaitNoThread();
+        awaitEnd(loops);
+    }
+
+    /** As when Ratis closes its server on a thread of its own, and the owner's close returns before that one is done. */
+    @Test
+    void aServerEndsAlsoAfterItsOwnerHasClosedTheLoops() throws Exception {
+        var loops = new PeerEventLoops();
+        Server server = loops.use(NettyServerBuilder.forAddress(ANY)).build().start();
+        try (var peer = connect(server)) {
+            loops.close();
+            Thread.sleep(500);
+            assertTrue(server.shutdownNow().awaitTermination(20, TimeUnit.SECONDS));
+            peer.getInputStream().readAllBytes();
+        }
+        awaitEnd(loops);
+    }
+
+    @Test
+    void theLoopsOfAServerThatCannotListenEnd() throws Exception {
+        var loops = new PeerEventLoops();
+        try (var taken = new java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress()); loops) {
+            var builder = NettyServerBuilder.forAddress(
+                    new InetSocketAddress(InetAddress.getLoopbackAddress(), taken.getLocalPort()));
+            assertThrows(java.io.IOException.class, loops.use(builder).build()::start);
+        }
+        awaitEnd(loops);
     }
 
     @Test
     void loopsWithoutAServerEnd() throws Exception {
-        new PeerEventLoops().close();
-        awaitNoThread();
+        var loops = new PeerEventLoops();
+        loops.close();
+        awaitEnd(loops);
     }
 
     /** Returns once the server has accepted the connection and sent its first frame. */
@@ -93,16 +121,11 @@ class PeerEventLoopsTest {
         return peer;
     }
 
-    private static void awaitNoThread() throws InterruptedException {
+    private static void awaitEnd(PeerEventLoops loops) throws InterruptedException {
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-        while (threads() > 0) {
-            assertTrue(System.nanoTime() < until, "threads of the event loops stay");
+        while (!loops.ended()) {
+            assertTrue(System.nanoTime() < until, "the event loops stay");
             Thread.sleep(20);
         }
-    }
-
-    private static long threads() {
-        return Thread.getAllStackTraces().keySet().stream()
-                .filter(thread -> thread.getName().startsWith("hisardb-peer-")).count();
     }
 }

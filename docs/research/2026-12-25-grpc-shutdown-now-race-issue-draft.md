@@ -8,11 +8,11 @@
 
 **Version:** 1.75.0 and 1.82.1 (shaded in `ratis-thirdparty-misc` 1.0.10 and 1.1.0). `NettyServerTransport.shutdownNow` is the same on `master` on December 25, 2026.
 
-`NettyServerTransport.shutdownNow(Status)` writes a `ForcefulCloseCommand` to the channel. `NettyServer` registers a transport with `listener.transportCreated(transport)` before `transport.start(...)` adds the handler to the pipeline. A command that is written in between starts at the head of the pipeline, which does not know the message: the write fails, nobody looks at its promise, and the connection stays open.
+`NettyServerTransport.shutdownNow(Status)` writes a `ForcefulCloseCommand` to the channel. `NettyServer` registers a transport with `listener.transportCreated(transport)` before `transport.start(...)` adds the handler to the pipeline. Netty chooses the first handler of a write when `writeAndFlush` is called. For a command written in between that is the head of the pipeline, which does not know the message: the write fails, nobody looks at its promise, and the connection stays open.
 
 Usually `ServerListenerImpl.serverShutdown()` runs first with `shutdownNowStatus == null`. It calls `transport.shutdown()`, which is `channel.close()` and works without a handler. But `ServerImpl.shutdownNow()` can store its status before that callback runs: `NettyServer.shutdown()` waits for the future of the channel group, whose waiters are woken before its listeners are called. The callback then calls only `transport.shutdownNow(status)`, and `shutdownNow()` itself skips the transports because the callback had not run yet.
 
-The result is a server with `shutdown=true`, `transportServersTerminated=true` and one open transport with its handler in place and no GOAWAY sent. It goes on serving streams, and `awaitTermination()` returns only when the client closes the connection.
+The result is a server with `shutdown=true`, `transportServersTerminated=true` and one or two open transports with their handlers in place and no GOAWAY sent. It goes on serving streams, and `awaitTermination()` returns only when the connection ends from the other side.
 
 **Expected:** `shutdownNow()` ends every connection.
 
