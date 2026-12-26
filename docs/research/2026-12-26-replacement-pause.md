@@ -29,3 +29,5 @@ The proposed [amendment of ADR 0009](../adr/0009-checkpoint-off-the-apply-path.m
 | 2 GiB | 11.9 to 20.7 s | 2.2 to 4.8 s | 4.6 to 9.8 s | 7 to 406 ms |
 
 The pause no longer grows with the state between these sizes. What is left depends on the machine: of the two for each size one had a p99 of 7 ms or less before any replacement and one a p99 of 282 or 293 ms. With 2 GiB the first paused for 2.2 to 3.0 s and the second for 3.3 to 4.8 s. ADR 0014 expected 2 s at least.
+
+Writes are slower around the pause, too. The highest p99 afterwards on a machine that was quiet before was 257 ms, with 512 MiB; the read of the base and the new voter that catches up fall into that time and were not separated. While the state was copied in advance the p99 was up to 60 ms with 512 MiB and 117 ms with 2 GiB on the quiet machines, and up to 444 and 932 ms on the slow ones.
