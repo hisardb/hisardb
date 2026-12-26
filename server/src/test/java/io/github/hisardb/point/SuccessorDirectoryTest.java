@@ -525,6 +525,41 @@ class SuccessorDirectoryTest {
         }
     }
 
+    /**
+     * A voter that the next group does not name knows from its own base that its group has ended. After a restart it says
+     * so at once, or others would copy a state that they do not need.
+     */
+    @Test
+    void aVoterThatIsNotNamedKnowsTheEndFromItsBase() throws Exception {
+        try (var voter = new Voter(directory.resolve("range"))) {
+            var third = new Succession(RANGE, SECOND, THIRD, 3, List.of(voter.step.voters().get(1),
+                    voter.step.voters().get(2), voter("c", id(7))), "b");
+            try (var range = voter.open(NO_HOOK)) {
+                voter.succeed(range);
+                voter.release();
+                voter.images = null;
+                assertFalse(range.succeedFromBase(StoreMemory.DEFAULTS));
+                assertFalse(range.knowsEndOf(2));
+                var identity = LocalCheckpoints.identity(group(SECOND, "a", "b", "d"), CLUSTER, OWNERSHIP);
+                try (var images = CheckpointPublisher.open(range.groupDirectory().resolve(BaseRebuild.ROOT), identity,
+                        LocalCheckpoints.MAX_BYTES);
+                        var store = CheckpointRestore.restore(images, directory.resolve("store"), null, identity,
+                                LocalCheckpoints.MAX_BYTES, (term, index, command) -> {}, StoreMemory.DEFAULTS)) {
+                    store.advance(6, END.index() + 1);
+                    assertEquals(PointResult.Ack.OK, store.apply(6, 5, new PointCommand.Succeed(third), null,
+                            range.membership()));
+                    LocalCheckpoints.over(images, store, identity).checkpoint();
+                }
+            }
+            try (var range = voter.open(NO_HOOK)) {
+                assertFalse(range.succeedFromBase(StoreMemory.DEFAULTS));
+                assertEquals(2, range.membership().number(), "it stays");
+                assertTrue(range.knowsEndOf(2));
+                assertEquals(new NewestGroup.Answer(third, null, true), range.answer());
+            }
+        }
+    }
+
     static void refused(String reason, org.junit.jupiter.api.function.Executable action) {
         var refusal = assertThrows(StorageErrors.CheckFailed.class, action);
         assertTrue(refusal.getMessage().contains(reason), refusal.getMessage());

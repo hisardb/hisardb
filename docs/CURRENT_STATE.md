@@ -247,7 +247,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2B-03a is done** (December 25, 2026): `Succeed` ends a group, and after it nothing changes the store ([the end of a group](features/point-reference.md#the-end-of-a-group)). No client can send it and no voter goes on in the next group yet.
 
-**Resume:** M2B-03c, the host that ends the old group and starts the next one (branch `m2b-03c`). Then M2B-03d, the new voter and the one that missed the end (branch `m2b-03d`), and the rest of M2B in the [backlog](BACKLOG.md). Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
+**M2B-03c is done** (December 26, 2026): a voter that the step names goes on in the next group by itself, also after a crash or a restart in the middle ([going on in the next group](features/point-reference.md#going-on-in-the-next-group)).
+
+**Resume:** M2B-03d, the new voter and the one that missed the end (branch `m2b-03d`, in verification). Then the rest of M2B in the [backlog](BACKLOG.md), beginning with the copy in advance (branch `m2b-04a`). Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
