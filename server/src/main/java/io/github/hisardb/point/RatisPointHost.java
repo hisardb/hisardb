@@ -500,6 +500,8 @@ final class RatisPointHost implements AutoCloseable {
         private final java.util.function.BooleanSupplier over;
         /** When the copy that is here was begun, or null without one of the group that the range has now. */
         private Long copiedAt;
+        /** Without a change it still takes as long as reading the state. A large one would be copied without an end. */
+        private long copyTook;
         private String obstacle = "Another voter of this node is being replaced or replaces one";
         private Throwable cause;
 
@@ -554,7 +556,8 @@ final class RatisPointHost implements AutoCloseable {
             }
             slot.requirePlace();
             // It also asks again whether there is room for it. The voters that stay may have been waited for long.
-            if ((copiedAt == null || System.nanoTime() - copiedAt >= copyIsOld.toNanos()) && !copy(slot, newest)) {
+            if ((copiedAt == null || System.nanoTime() - copiedAt >= Math.max(copyIsOld.toNanos(), 2 * copyTook))
+                    && !copy(slot, newest)) {
                 return null;
             }
             return end(slot, newest, members);
@@ -610,9 +613,11 @@ final class RatisPointHost implements AutoCloseable {
                 waits("The voter on this node is " + state, slot.status().failure());
                 return false;
             }
+            // A copy that is there is brought up to date once: the leader is asked again soon.
+            int rounds = copiedAt == null ? COPIES : 1;
             copiedAt = null;
             long started = 0;
-            for (int round = 0; round < COPIES; round++) {
+            for (int round = 0; round < rounds; round++) {
                 started = System.nanoTime();
                 slot.copyInAdvance(gone);
                 while (slot.copyStatus().running()) {
@@ -631,7 +636,8 @@ final class RatisPointHost implements AutoCloseable {
                     waits("The state could not be copied", status.failure());
                     return false;
                 }
-                if (System.nanoTime() - started < copyIsOld.toNanos()) {
+                copyTook = System.nanoTime() - started;
+                if (copyTook < copyIsOld.toNanos()) {
                     break;
                 }
             }

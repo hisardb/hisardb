@@ -350,7 +350,8 @@ final class RangeDirectory implements AutoCloseable {
         }
     }
 
-    private static boolean exists(Path file) throws IOException {
+    /** Fails unless it is certain. */
+    static boolean exists(Path file) throws IOException {
         return attributes(file) != null;
     }
 

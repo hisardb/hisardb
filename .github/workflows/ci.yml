@@ -76,11 +76,12 @@ jobs:
       fail-fast: false
       matrix:
         copy: ${{ fromJSON(inputs.copies || '[1]') }}
-        # Part 1 runs the unit tests and the integration tests named in PART_1, part 2 every other integration test, so
-        # a new one is never left out. One job took 45 minutes and more on December 23, 2026.
-        part: [1, 2]
+        # Part 1 runs the unit tests and the integration tests named in PART_1, part 3 those in PART_3, and part 2 every
+        # other integration test, so a new one is never left out. Two parts took more than an hour on December 26, 2026.
+        part: [1, 2, 3]
     env:
       PART_1: PointInstallCrashIT,PointCheckpointCrashIT,PointInstallStormIT,PointFollowerInstallIT,PointLeaderStallIT,PointFirstStartIT
+      PART_3: NewVoterIT,ReplaceVoterIT,ReplaceFullDiskIT,DeleteVoterIT,CopyInAdvanceIT,CopyFaultIT,NextGroupIT,FoundingIT,RangePlacesIT,OpenScanIT,SnapshotRoundsIT,SnapshotHistoryStormIT,PlacementHistoryStormIT
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -122,10 +123,10 @@ jobs:
           java -version
           mvn -v
 
-      # A name in PART_1 without a test would be left out of part 2 and found in neither.
+      # A name in PART_1 or PART_3 without a test would be left out of part 2 and found in neither.
       - name: Check the split
         run: |
-          for test in ${PART_1//,/ }; do
+          for test in ${PART_1//,/ } ${PART_3//,/ }; do
             test -n "$(find . -path '*/src/test/java/*' -name "$test.java")" || { echo "No test $test"; exit 1; }
           done
 
@@ -138,7 +139,13 @@ jobs:
         # -Dit.test overrides the exclusion of the disk fault suites in server/pom.xml.
         run: >-
           mvn -B -ntp clean verify -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
-          -Dit.test="*IT,!*DiskFaultIT,!${PART_1//,/,!}" -Dfailsafe.failIfNoSpecifiedTests=false
+          -Dit.test="*IT,!*DiskFaultIT,!${PART_1//,/,!},!${PART_3//,/,!}" -Dfailsafe.failIfNoSpecifiedTests=false
+
+      - name: Run clean verify, part 3
+        if: ${{ matrix.part == 3 }}
+        run: >-
+          mvn -B -ntp clean verify -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
+          -Dit.test="$PART_3" -Dfailsafe.failIfNoSpecifiedTests=false
 
       - name: Upload test reports
         if: ${{ !cancelled() }}
