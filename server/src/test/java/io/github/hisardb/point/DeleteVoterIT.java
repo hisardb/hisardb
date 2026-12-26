@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -185,6 +186,73 @@ class DeleteVoterIT {
         cluster.recover(SPARE);
         cluster.await(() -> cluster.status(SPARE, A).state() == RatisPointHost.State.ENDED, "it is still ended");
         delete(SPARE);
+        cluster.requireAll(A, written);
+    }
+
+    /**
+     * All three first voters move to other nodes and are deleted. Nobody founds the range a second time next to the one
+     * that serves, and a node with an empty disk still finds it.
+     */
+    @Test
+    void aRangeWithoutItsFirstVotersIsStillThere() throws Exception {
+        Succession step = null;
+        for (int host = 0; host < 3; host++) {
+            int gone = host;
+            cluster.openSpare(SPARE + host);
+            step = replace(host, SPARE + host, step == null ? cluster.groupId(A).getUuid() : step.successor());
+            cluster.fill(A, 100 * (host + 1), 5, 500, written);
+            cluster.await(() -> cluster.status(gone, A).state() == RatisPointHost.State.ENDED, "the replaced voter ended");
+            cluster.await(() -> {
+                try {
+                    delete(gone);
+                    return true;
+                } catch (StorageErrors.CheckFailed soon) {
+                    assertTrue(soon.getMessage().contains("only copy"), soon.getMessage());
+                    return false;
+                }
+            }, "it is deleted");
+        }
+        assertEquals(4, step.number());
+
+        // Each of them alone, with nobody to ask. Nothing is written.
+        for (int host = 0; host < HostCluster.HOSTS + HostCluster.SPARES; host++) {
+            cluster.hosts[host].close();
+        }
+        for (int host = 0; host < 3; host++) {
+            cluster.openHost(host);
+            int asked = host;
+            var refused = assertThrows(StorageErrors.CheckFailed.class,
+                    () -> cluster.hosts[asked].found(cluster.voter(asked, A)));
+            assertTrue(refused.getMessage().contains("has gone on in the group"), refused.getMessage());
+            assertFalse(Files.exists(cluster.rangeRoot(host, A).resolve(RangeDirectory.RECORD)));
+            // What it left behind is damaged. That says at least that the range exists.
+            cluster.hosts[host].close();
+            var left = cluster.hostRoot(host).resolve(RangePlaces.LEFT).resolve(cluster.groupId(A).getUuid().toString());
+            byte[] whole = Files.readAllBytes(left);
+            whole[whole.length / 2]++;
+            Files.write(left, whole);
+            cluster.openHost(host);
+            refused = assertThrows(StorageErrors.CheckFailed.class,
+                    () -> cluster.hosts[asked].found(cluster.voter(asked, A)));
+            assertTrue(refused.getMessage().contains("this node had a voter of it"), refused.getMessage());
+            cluster.hosts[host].close();
+            whole[whole.length / 2]--;
+            Files.write(left, whole);
+        }
+
+        // The disk of one that has a voter now is lost, and its node knows only the map.
+        CheckpointStage.deleteTree(cluster.hostRoot(SPARE));
+        for (int host = 0; host < 3; host++) {
+            cluster.openHost(host);
+        }
+        cluster.recover(SPARE + 1);
+        cluster.recover(SPARE + 2);
+        cluster.openSpare(SPARE);
+        assertNull(cluster.hosts[SPARE].places().newest(cluster.groupId(A).getUuid()));
+        var last = replace(SPARE, SPARE, step.successor());
+        assertEquals(5, last.number());
+        assertEquals(step.voters().stream().map(Succession.Voter::node).sorted().toList(),
+                last.voters().stream().map(Succession.Voter::node).sorted().toList());
         cluster.requireAll(A, written);
     }
 

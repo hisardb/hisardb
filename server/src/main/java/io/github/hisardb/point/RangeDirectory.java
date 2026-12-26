@@ -1176,13 +1176,14 @@ final class RangeDirectory implements AutoCloseable {
     }
 
     /** Puts a checksum into the last four bytes. */
-    private static byte[] seal(ByteBuffer body) {
+    /** With a checksum in its last four bytes. */
+    static byte[] seal(ByteBuffer body) {
         var crc = new CRC32C();
         crc.update(body.array(), 0, body.capacity() - Integer.BYTES);
         return body.putInt((int) crc.getValue()).array();
     }
 
-    private static ByteBuffer unseal(Path file, int maxBytes, String damaged) throws IOException {
+    static ByteBuffer unseal(Path file, int maxBytes, String damaged) throws IOException {
         var attributes = attributes(file);
         if (attributes == null || !attributes.isRegularFile() || attributes.size() > maxBytes
                 || attributes.size() < Integer.BYTES) {
@@ -1198,7 +1199,8 @@ final class RangeDirectory implements AutoCloseable {
         return body.limit(bytes.length - Integer.BYTES);
     }
 
-    private static void store(Path directory, String name, byte[] bytes) throws IOException {
+    /** Durable once this returns, and whole or not there after a stop. */
+    static void store(Path directory, String name, byte[] bytes) throws IOException {
         Path temp = directory.resolve(name + TEMP);
         Files.deleteIfExists(temp);
         try (var out = FileChannel.open(temp, CREATE_NEW, WRITE)) {

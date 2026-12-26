@@ -33,8 +33,9 @@ import org.apache.ratis.thirdparty.io.grpc.stub.StreamObserver;
  * the step to the newest group of each range that has gone on, and the higher number wins.
  *
  * <p>All of it is a hint. A node that is asked for a range by mistake refuses, and a group that has ended answers nothing,
- * so an outdated place costs a retry and never gives a wrong answer. Nothing is written to disk: the voters of a range
- * know its newest group and say so again after a restart.
+ * so an outdated place costs a retry and never gives a wrong answer. The voters of a range know its newest group and say
+ * so again after a restart. Only a node that deletes its voter writes the step down (ADR 0014 decision 8): nothing else
+ * there would say that the range exists, and it could be founded a second time.
  */
 final class RangePlaces implements AutoCloseable {
     static final String SERVICE = "hisardb.v1.RangePlaces";
@@ -55,7 +56,16 @@ final class RangePlaces implements AutoCloseable {
         boolean passes(UUID range, String from, String to);
     }
 
+    /** Next to the voters' directories. A file is named after its range. */
+    static final String LEFT = "ranges-left";
+    private static final int LEFT_MAGIC = 0x48445231;
+    /** As for a step in a range's directory. */
+    private static final int MAX_LEFT_BYTES = 4096;
+
     private final KeyspaceMap map;
+    private final java.nio.file.Path left;
+    /** Ranges that had a voter here, whose files say nothing any more. */
+    private final Map<UUID, IOException> unreadable = new ConcurrentHashMap<>();
     private final String node;
     private final Own own;
     private final Duration deadline;
@@ -66,11 +76,68 @@ final class RangePlaces implements AutoCloseable {
     private Thread thread;
     private volatile boolean closed;
 
-    RangePlaces(KeyspaceMap map, String node, Own own, Duration deadline) {
+    /** @param directory of the node, which has what {@link #writeDown} wrote. Null for one that deletes no voter. */
+    RangePlaces(KeyspaceMap map, java.nio.file.Path directory, String node, Own own, Duration deadline)
+            throws IOException {
         this.map = map;
+        this.left = directory == null ? null : directory.toAbsolutePath().resolve(LEFT);
         this.node = node;
         this.own = own;
         this.deadline = deadline;
+        for (var range : map.ranges()) {
+            if (left != null && java.nio.file.Files.exists(left.resolve(range.groupId().toString()),
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    learn(readLeft(range.groupId()));
+                } catch (StorageErrors.CheckFailed damaged) {
+                    // The other ranges of the node do not need it.
+                    LOG.log(System.Logger.Level.ERROR, "Nothing here says any more where the range " + range.groupId()
+                            + " went after its voter on this node was deleted", damaged);
+                    unreadable.put(range.groupId(), damaged);
+                }
+            }
+        }
+    }
+
+    /** Before the voter of this node is deleted: from now on the node knows for good that the range went on. */
+    synchronized void writeDown(Succession step) throws IOException {
+        java.nio.file.Files.createDirectories(left);
+        StoreGenerations.syncDirectory(left.getParent());
+        var encoded = step.encode();
+        RangeDirectory.store(left, step.rangeId().toString(), RangeDirectory.seal(java.nio.ByteBuffer.allocate(
+                Integer.BYTES + PointCommand.IDENTITY_BYTES + encoded.size() + Integer.BYTES).putInt(LEFT_MAGIC)
+                .put(map.incarnation().toByteArray()).put(encoded.toByteArray())));
+        unreadable.remove(step.rangeId());
+        learn(step);
+    }
+
+    private Succession readLeft(UUID range) throws IOException {
+        String damaged = "The step that a deleted voter left behind is damaged";
+        var file = left.resolve(range.toString());
+        var body = RangeDirectory.unseal(file, MAX_LEFT_BYTES, damaged);
+        byte[] cluster = new byte[PointCommand.IDENTITY_BYTES];
+        try {
+            if (body.getInt() == LEFT_MAGIC) {
+                body.get(cluster);
+                var step = Succession.decode(ByteString.copyFrom(body));
+                if (map.incarnation().equals(ByteString.copyFrom(cluster)) && step.rangeId().equals(range)) {
+                    return step;
+                }
+            }
+        } catch (java.nio.BufferUnderflowException | IllegalArgumentException malformed) {
+            throw new StorageErrors.CheckFailed(damaged + ": " + file, malformed);
+        }
+        throw new StorageErrors.CheckFailed("The step that a deleted voter left behind is of another cluster, range or"
+                + " format: " + file);
+    }
+
+    /** Fails if this node had a voter of the range that was deleted, and what it left behind says nothing any more. */
+    void requireReadable(UUID range) throws StorageErrors.CheckFailed {
+        var damaged = unreadable.get(range);
+        if (damaged != null) {
+            throw new StorageErrors.CheckFailed("The range " + range + " exists: this node had a voter of it that was"
+                    + " deleted. It is not founded again", damaged);
+        }
     }
 
     /** Tells the others every {@code interval} what this node knows, and at once when a voter here heard of a step. */

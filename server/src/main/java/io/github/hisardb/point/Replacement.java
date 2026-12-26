@@ -37,7 +37,10 @@ final class Replacement {
 
     private Replacement() {}
 
-    /** The replacement cannot be done as it was asked for. Nothing changed because of it. */
+    /**
+     * The replacement cannot be done as it was asked for, and this try changed nothing. One before it, whose answer was
+     * lost, may still end the group and name the voter.
+     */
     static final class Refused extends IOException {
         Refused(String message) {
             super(message);

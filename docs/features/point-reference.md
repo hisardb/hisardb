@@ -905,7 +905,7 @@ Until a new voter has the state, its range has only two voters. So the voter get
 
 `RatisPointHost.replace` is the operator's command, given to the node that gets the new voter ([ADR 0014](../adr/0014-membership-change.md) decision 7, M2B-04b). It names the range, the Raft group that the range has now, the node whose voter goes, and how long to try. The new voter may be on the same node, after its disk was lost, or on another one. The command returns once the new voter serves. So far this is a method of the host; an operator tool comes with M3.
 
-**What it does.** It asks the other nodes for the newest group of the range, [prepares](#joining-a-later-group) the voter, lets it [copy the state](#copying-the-state-in-advance), and asks the leader to end the group. A copy that took more than a minute is brought up to date first, at most three times. Then it waits until the voter serves.
+**What it does.** It asks the other nodes for the newest group of the range, [prepares](#joining-a-later-group) the voter, lets it [copy the state](#copying-the-state-in-advance), and asks the leader to end the group. A copy that took more than a minute is brought up to date at once, at most three times. One that is older than a minute when the leader is asked, for example because a voter that stays had to be waited for, is brought up to date before each try, and with that the room on this node is checked again. Then it waits until the voter serves.
 
 **What the leader checks.** `hisardb.v1.Replacement/EndGroup` goes to the voters of the group, and only the leader acts. After the end there is no way back, so it proposes the step only if:
 
@@ -915,13 +915,13 @@ Until a new voter has the state, its range has only two voters. So the voter get
 - at each address the expected voter answers with its ID (`Replacement/Identify`);
 - both voters that stay answer, serve, have applied what is committed and have [room](#a-full-disk) to go on.
 
-**Repeating it.** The same command goes on after any failure, also after a stop of the node. If the replacement has happened, it says so and changes nothing. That is also how it learns of a step whose answer was lost. `Refused` says that the range has changed in another way or that the replacement is not possible; `Unfinished` says that the time ended and what was missing. A command that names an earlier group is refused, so two operators cannot replace two voters by accident: the first step wins, and the other one gets the group that the range has now. One command after another runs on a node.
+**Repeating it.** The same command goes on after any failure, also after a stop of the node. If the replacement has happened, it says so and changes nothing. That is also how it learns of a step whose answer was lost. Happened means that the group which follows the named one has a voter on this node and none on the replaced one, or that both are this node. The step does not say which voter came for which, so a command with another node than the one that was replaced can get that answer too, and so can one for a voter of this node that was there before. `Refused` says that the range has changed in another way or that the replacement is not possible, and that this try changed nothing; `Unfinished` says that the time ended and what was missing. A command that names an earlier group is refused, so two operators cannot replace two voters by accident: the first step wins, and the other one gets the group that the range has now. One command after another runs on a node.
 
 **Limits.** The leader believes the requester as long as peers do not use mutual TLS (M3-04). The checks and the step are not one action: a voter that fails between them is not noticed, and then the range waits for it or for another replacement. No command forces a range that lost two disks (decision of the maintainer, December 25, 2026).
 
 #### A full disk
 
-A replacement may be the way out for a full disk, so the step is not held to the limits of ordinary commands (M2B-04c). A leader below its [space reserve](#storage-space-levels) and one at the bound of its replay debt still propose it. A voter that stays has to start again in the next group, and one without room would not. So it needs the reserve of one voter and a quarter of the headroom free. If it has less, the command names it and waits: then that voter has to go first, or its disk gets room. With two such voters none of them can be replaced before the other one has room.
+A replacement may be the way out for a full disk, so the step is not held to the limits of ordinary commands (M2B-04c). A leader below its [space reserve](#storage-space-levels) and one at the bound of its replay debt still propose it. A voter that stays has to start again in the next group, and one without room would not. So its node needs what a start needs, which is the reserve of one voter and one more for each place of the node that no running voter has, and a quarter of the headroom of one voter. Each command looks at one range: commands for several ranges at the same time may count the same free space of a node that they share. If it has less, the command names it and waits: then that voter has to go first, or its disk gets room. With two such voters none of them can be replaced before the other one has room.
 
 | Case | Test |
 | --- | --- |
@@ -942,19 +942,22 @@ A replacement may be the way out for a full disk, so the step is not held to the
 
 A marker, `voter-deleted`, is written before anything goes and is removed last. While it is there, nothing starts from the rest: opening, preparing and founding refuse, and the same request goes on. Afterwards the node may prepare another voter of the range, which gets another ID.
 
-**Limits.** A voter that cannot be opened, for example because its record is damaged, is not deleted this way; its directory is removed by hand. A replacement that ended with `Unfinished` may have left a step that commits later. If its new voter is deleted before that, the range goes on with the two others and needs another replacement. So the command is repeated until it says what happened, and only then is the voter deleted. A replacement and a deletion on one node exclude each other while they run.
+Before the marker, the node writes down the step to the newest group that it knows of, in `ranges-left/<range ID>` next to the directories of its voters. That file stays. It says that the range exists after nothing else on the node does, so a founding is refused there even if no other node answers. With it the node also [tells the others](#finding-a-range) where the range is. If it is damaged, the node logs an error at its start and still refuses the founding.
+
+**Limits.** A voter that cannot be opened, for example because its record is damaged, is not deleted this way; its directory is removed by hand. A replacement that ended with `Unfinished`, or with `Refused` after a try whose answer was lost, may have left a step that commits later. If its new voter is deleted before that, the range goes on with the two others and needs another replacement. So the command is repeated until it says what happened, and only then is the voter deleted. A replacement and a deletion on one node exclude each other while they run.
 
 | Case | Test |
 | --- | --- |
 | A voter that serves; a prepared one with a copy; one answer only; a voter that was just named | `DeleteVoterIT` |
 | A replaced voter before and after the next group has committed; one that was opened again | `DeleteVoterIT` |
 | A stop after the marker, and what it may leave | `DeleteVoterIT`, `LaterGroupDirectoryTest` |
+| All first voters replaced and deleted: each of their nodes alone refuses a founding, also with a damaged file, and a node with an empty disk replaces its voter | `DeleteVoterIT` |
 
 ### Finding a range
 
 The keyspace map keeps the first voters of each range for ever. After a replacement they are only where one begins to look ([ADR 0014](../adr/0014-membership-change.md) decision 9, M2B-05).
 
-**Telling each other.** Every 10 s (`hisardb.point.places.interval-ms`), and at once when one of its voters hears of a step, a node sends the step to the newest group of each range that it knows to all nodes that it can reach (`hisardb.v1.RangePlaces/Exchange`). The answer has what the other one knows better. The higher number wins. A node can reach the first voters of its own voters' ranges, the voters that a step names, and the nodes that `RatisPointHost.introduce` or `startSnapshots` told it of. Nothing is written to disk: after a restart the voters of a range know its newest group and say so again.
+**Telling each other.** Every 10 s (`hisardb.point.places.interval-ms`), and at once when one of its voters hears of a step, a node sends the step to the newest group of each range that it knows to all nodes that it can reach (`hisardb.v1.RangePlaces/Exchange`). The answer has what the other one knows better. The higher number wins. A node can reach the first voters of its own voters' ranges, the voters that a step names, and the nodes that `RatisPointHost.introduce` or `startSnapshots` told it of. After a restart the voters of a range know its newest group and say so again. Only a node that [deleted its voter](#deleting-a-voter) has written it down.
 
 **It is only a hint.** A step is committed before anybody tells of it, so what is said is never wrong and only possibly old. Whoever follows an old one reaches a node that refuses, or a group that has ended and answers nothing, and tries again.
 
@@ -965,7 +968,7 @@ The keyspace map keeps the first voters of each range for ever. After a replacem
 - **A founding** first asks all nodes that this one can reach, and refuses if one of them knows a later group of the range. A node that does not answer does not stop it.
 - **[Joining](#joining-a-later-group) and [replacing](#replacing-a-voter)** also start from what the node was told, so they find a range that has none of its first voters left.
 
-**Limits.** The hint names a node by its ID, not the address of its client endpoint. The nodes are not authenticated until peers use mutual TLS (M3-04). A node that was told of nobody and has no voter knows only the map. A range whose three first voters lost their disks after it had moved away is founded again if no node that knows better answers.
+**Limits.** The hint names a node by its ID, not the address of its client endpoint. The nodes are not authenticated until peers use mutual TLS (M3-04). A node that was told of nobody and has no voter knows only the map. A range whose first voters all moved away is founded again if their three nodes lost their disks and no node that knows better answers.
 
 | Case | Test |
 | --- | --- |

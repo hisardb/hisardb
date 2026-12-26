@@ -124,11 +124,40 @@ class ReplaceVoterIT {
             assertEquals(ids(cluster, gone, (gone + 2) % 3, SPARE), nodes(back));
             stop.set(true);
             writer.get(60, TimeUnit.SECONDS);
-            // What the first command did is history: its voter is still named.
-            assertEquals(back, replace(cluster, left, SPARE, step.ended()));
+            // Two groups ago. Nobody says that this was done.
+            assertTrue(refused(() -> replace(cluster, left, SPARE, step.ended())).contains("is in the group "
+                    + back.successor()));
             cluster.requireAll(A, written);
             assertTrue(cluster.hosts[SPARE].limits().replacements().idle());
             assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** A voter that stays has to be waited for. The copy does not get old meanwhile. */
+    @Test
+    void theCopyIsBroughtUpToDateWhileTheCommandWaits() throws Exception {
+        var written = new TreeMap<String, String>();
+        try (var cluster = started(written)) {
+            int gone = cluster.awaitLeader(A, -1);
+            int away = (gone + 1) % 3;
+            cluster.isolate(away, A);
+            cluster.hosts[SPARE].copyIsOld = Duration.ofSeconds(1);
+            var command = replacing(cluster, gone, SPARE, first(cluster));
+            cluster.await(() -> {
+                try {
+                    return cluster.hosts[SPARE].copyOf(cluster.groupId(A)).copied() != null;
+                } catch (IllegalArgumentException soon) {
+                    return false;
+                }
+            }, "the first copy");
+            long serial = cluster.hosts[SPARE].copyOf(cluster.groupId(A)).copied().serial();
+            cluster.fill(A, 100, 40, 500, written);
+            cluster.await(() -> cluster.hosts[SPARE].copyOf(cluster.groupId(A)).copied().serial() > serial + 1,
+                    "newer copies");
+            assertFalse(command.isDone());
+            cluster.heal(away, A);
+            assertEquals(2, command.get(120, TimeUnit.SECONDS).number());
+            cluster.requireAll(A, written);
         }
     }
 

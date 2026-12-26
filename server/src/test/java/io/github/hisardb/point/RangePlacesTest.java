@@ -124,6 +124,40 @@ class RangePlacesTest {
         assertEquals(3, again.places().newest(LEFT).number());
     }
 
+    /** The interval of these nodes is an hour. */
+    @Test
+    void whatAVoterHearsIsToldAtOnce() throws Exception {
+        var one = open("n1", incarnation);
+        var two = open("n2", incarnation);
+        one.introduce(addresses);
+        var own = new java.util.concurrent.atomic.AtomicReference<Succession>();
+        try (var telling = new RangePlaces(map(incarnation), null, "n3", new RangePlaces.Own() {
+            @Override
+            public Succession newest(UUID range) {
+                return range.equals(LEFT) ? own.get() : null;
+            }
+
+            @Override
+            public boolean passes(UUID range, String from, String to) {
+                return true;
+            }
+        }, Duration.ofSeconds(2))) {
+            telling.introduce(Map.of("n2", addresses.get("n2")));
+            telling.start(Duration.ofHours(1));
+            // The first exchange, at the start, has passed.
+            Thread.sleep(1_500);
+            for (long number : new long[] {2, 3}) {
+                own.set(step(LEFT, number, "n3", "n2", "n4"));
+                long until = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+                while (two.places().newest(LEFT) == null || two.places().newest(LEFT).number() < number) {
+                    assertTrue(System.nanoTime() < until, "the step " + number + " is told");
+                    Thread.sleep(20);
+                }
+            }
+        }
+        assertNull(one.places().newest(LEFT));
+    }
+
     @Test
     void anotherClusterIsNotHeard() throws Exception {
         var one = open("n1", incarnation);

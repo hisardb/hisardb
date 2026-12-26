@@ -32,15 +32,16 @@ import org.apache.ratis.util.SizeInBytes;
 /** Three hosts with one voter of each group. A host may live in another process: its slot is then null. */
 final class HostCluster implements AutoCloseable {
     static final int HOSTS = 3;
-    /** A node that the keyspace map does not have. A test opens it with {@link #openSpare}. */
+    /** The first of the nodes that the keyspace map does not have. A test opens one with {@link #openSpare}. */
     static final int SPARE = 3;
+    static final int SPARES = 3;
 
     final Path directory;
     final ByteString incarnation = PointFaultCluster.newIncarnation();
     final List<RaftPeer> peers = PointFaultCluster.newPeers();
     final List<RaftGroup> groups;
-    final RaftPeer spare = spare(peers);
-    final RatisPointHost[] hosts = new RatisPointHost[HOSTS + 1];
+    final List<RaftPeer> spares = spares(peers);
+    final RatisPointHost[] hosts = new RatisPointHost[HOSTS + SPARES];
     /** Fail stops that would have ended a host's process. */
     final List<String> processStops = new CopyOnWriteArrayList<>();
     private final Set<String> cut = ConcurrentHashMap.newKeySet();
@@ -83,20 +84,25 @@ final class HostCluster implements AutoCloseable {
     }
 
     private KeyspaceMap mapOf(int host) {
-        return maps.length == 0 ? null : maps[host == SPARE ? 0 : host];
+        return maps.length == 0 ? null : maps[host >= SPARE ? 0 : host];
     }
 
-    private static RaftPeer spare(List<RaftPeer> others) throws IOException {
+    private static List<RaftPeer> spares(List<RaftPeer> others) throws IOException {
         while (true) {
-            String address = PointFaultCluster.newPeers().getFirst().getAddress();
-            if (others.stream().noneMatch(peer -> peer.getAddress().equals(address))) {
-                return RaftPeer.newBuilder().setId("point-" + SPARE).setAddress(address).build();
+            var spares = new ArrayList<RaftPeer>();
+            for (var free : PointFaultCluster.newPeers()) {
+                spares.add(RaftPeer.newBuilder().setId("point-" + (SPARE + spares.size())).setAddress(free.getAddress())
+                        .build());
+            }
+            if (others.stream().noneMatch(peer -> spares.stream().anyMatch(spare ->
+                    spare.getAddress().equals(peer.getAddress())))) {
+                return spares;
             }
         }
     }
 
     RaftPeer peer(int host) {
-        return host == SPARE ? spare : peers.get(host);
+        return host >= SPARE ? spares.get(host - SPARE) : peers.get(host);
     }
 
     /** A map of epoch 1 that gives the groups the keys between {@code bounds}. Host {@code g % 3} should lead group g. */
@@ -231,7 +237,7 @@ final class HostCluster implements AutoCloseable {
     void recover(int host) throws IOException {
         hosts[host] = open(host);
         for (int g = 0; g < groups.size(); g++) {
-            if (host != SPARE || Files.exists(rangeRoot(host, g))) {
+            if (host < SPARE || Files.exists(rangeRoot(host, g))) {
                 hosts[host].recover(voter(host, g));
             }
         }
@@ -239,8 +245,12 @@ final class HostCluster implements AutoCloseable {
 
     /** Opens a node that the map does not have, without any voter. */
     void openSpare() throws IOException {
-        Files.createDirectories(hostRoot(SPARE));
-        openHost(SPARE);
+        openSpare(SPARE);
+    }
+
+    void openSpare(int host) throws IOException {
+        Files.createDirectories(hostRoot(host));
+        openHost(host);
     }
 
     private RatisPointHost open(int host) throws IOException {
@@ -256,7 +266,7 @@ final class HostCluster implements AutoCloseable {
         var opened = mapOf(host) == null
                 ? RatisPointHost.open(hostRoot(host), id(host), port, groups.size(), tuning, stop)
                 : RatisPointHost.open(hostRoot(host), id(host), port, mapOf(host), properties -> {
-                    if (host == SPARE) {
+                    if (host >= SPARE) {
                         properties.setInt(RatisPointHost.VOTERS_KEY, groups.size());
                     }
                     tuning.accept(properties);
@@ -309,7 +319,7 @@ final class HostCluster implements AutoCloseable {
     /** The voters of a group as a step names them. */
     Succession.Voter[] voters(Membership group) {
         return group.voters().entrySet().stream().map(voter -> new Succession.Voter(voter.getKey(), voter.getValue(),
-                java.util.stream.IntStream.rangeClosed(0, SPARE).filter(h -> id(h).toString().equals(voter.getKey()))
+                java.util.stream.IntStream.range(0, HOSTS + SPARES).filter(h -> id(h).toString().equals(voter.getKey()))
                         .mapToObj(h -> peer(h).getAddress()).findFirst().orElseThrow())).toArray(Succession.Voter[]::new);
     }
 
@@ -483,7 +493,7 @@ final class HostCluster implements AutoCloseable {
         var text = new StringBuilder();
         for (int h = 0; h < hosts.length; h++) {
             for (int g = 0; hosts[h] != null && g < groups.size(); g++) {
-                if (h == SPARE && !Files.exists(rangeRoot(h, g))) {
+                if (h >= SPARE && !Files.exists(rangeRoot(h, g))) {
                     continue;
                 }
                 var node = node(h, g);
