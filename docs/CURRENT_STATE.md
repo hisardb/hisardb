@@ -249,7 +249,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2B-03c is done** (December 26, 2026): a voter that the step names goes on in the next group by itself, also after a crash or a restart in the middle ([going on in the next group](features/point-reference.md#going-on-in-the-next-group)).
 
-**Resume:** M2B-03d, the new voter and the one that missed the end (branch `m2b-03d`, in verification). Then the rest of M2B in the [backlog](BACKLOG.md), beginning with the copy in advance (branch `m2b-04a`). Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
+**M2B-03d, M2B-04a to M2B-04d and M2B-05 are written and reviewed** (December 26, 2026), all on branch `m2b-05`, code at d07d26c. The independent review has no open finding. They are not Done: the CI and a full disk fault run for this code and a full local suite are still to be checked. The randomized test of M2B-06 found a fault of M2B-03c that is on `main`: after the replacement of a lost voter the range took no write for 30 s. abfd02a fixes it.
+
+**Resume:** check CI run 51883075305 for d07d26c. If it is green, mark M2B-03 to M2B-05 Done in the [backlog](BACKLOG.md) with the evidence, fast-forward `main` to `m2b-05`, and check the disk fault run that this push starts. Then M2B-06 on branch `m2b-06`: the randomized tests with replacements and the power losses of a copy and a deletion pass; the pause with a large state on Linux is being measured (`ReplacementPauseProbe`, run 51883182415) and needs a research note. Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
