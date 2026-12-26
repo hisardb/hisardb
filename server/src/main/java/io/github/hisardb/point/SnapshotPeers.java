@@ -427,6 +427,10 @@ final class SnapshotPeers implements AutoCloseable {
 
         @Override
         public void sendLast(UUID group, String target, List<SnapshotRoundRequest.Builder> messages) {
+            if (!channels.containsKey(target) && !places.knows(target)) {
+                // It has no voter any more and nobody said where it is. Its views end with their leases.
+                return;
+            }
             var call = channel(target).newCall(ROUNDS_CALL, CallOptions.DEFAULT.withDeadlineAfter(LAST.toNanos(),
                     TimeUnit.NANOSECONDS));
             call.start(new ClientCall.Listener<>() {}, new Metadata());

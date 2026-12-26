@@ -64,7 +64,7 @@ final class RangePlaces implements AutoCloseable {
 
     private final KeyspaceMap map;
     private final java.nio.file.Path left;
-    /** Ranges that had a voter here, whose files say nothing any more. */
+    /** Ranges that had, or may have had, a voter here, whose files cannot be read. */
     private final Map<UUID, IOException> unreadable = new ConcurrentHashMap<>();
     private final String node;
     private final Own own;
@@ -85,16 +85,18 @@ final class RangePlaces implements AutoCloseable {
         this.own = own;
         this.deadline = deadline;
         for (var range : map.ranges()) {
-            if (left != null && java.nio.file.Files.exists(left.resolve(range.groupId().toString()),
-                    java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                try {
+            if (left == null) {
+                continue;
+            }
+            try {
+                if (RangeDirectory.exists(left.resolve(range.groupId().toString()))) {
                     learn(readLeft(range.groupId()));
-                } catch (StorageErrors.CheckFailed damaged) {
-                    // The other ranges of the node do not need it.
-                    LOG.log(System.Logger.Level.ERROR, "Nothing here says any more where the range " + range.groupId()
-                            + " went after its voter on this node was deleted", damaged);
-                    unreadable.put(range.groupId(), damaged);
                 }
+            } catch (IOException unknown) {
+                // Also if only the look for the file failed: it may be there. The voters of the node do not need it.
+                LOG.log(System.Logger.Level.ERROR, "This node may have had a voter of the range " + range.groupId()
+                        + " that was deleted, and cannot read what it left behind", unknown);
+                unreadable.put(range.groupId(), unknown);
             }
         }
     }
@@ -131,12 +133,12 @@ final class RangePlaces implements AutoCloseable {
                 + " format: " + file);
     }
 
-    /** Fails if this node had a voter of the range that was deleted, and what it left behind says nothing any more. */
+    /** Fails if this node had, or may have had, a voter of the range whose remainder cannot be read. */
     void requireReadable(UUID range) throws StorageErrors.CheckFailed {
         var damaged = unreadable.get(range);
         if (damaged != null) {
-            throw new StorageErrors.CheckFailed("The range " + range + " exists: this node had a voter of it that was"
-                    + " deleted. It is not founded again", damaged);
+            throw new StorageErrors.CheckFailed("The range " + range + " may exist: this node cannot read what a deleted"
+                    + " voter of it left behind. It is not founded again", damaged);
         }
     }
 

@@ -234,10 +234,24 @@ class DeleteVoterIT {
             cluster.openHost(host);
             refused = assertThrows(StorageErrors.CheckFailed.class,
                     () -> cluster.hosts[asked].found(cluster.voter(asked, A)));
-            assertTrue(refused.getMessage().contains("this node had a voter of it"), refused.getMessage());
+            assertTrue(refused.getMessage().contains("cannot read what a deleted voter"), refused.getMessage());
             cluster.hosts[host].close();
             whole[whole.length / 2]--;
             Files.write(left, whole);
+            // The file cannot be read, or nobody can say whether there is one. The node opens all the same.
+            for (var closed : List.of(left, left.getParent())) {
+                var allowed = Files.getPosixFilePermissions(closed);
+                Files.setPosixFilePermissions(closed, java.util.Set.of());
+                try {
+                    cluster.openHost(host);
+                    refused = assertThrows(StorageErrors.CheckFailed.class,
+                            () -> cluster.hosts[asked].found(cluster.voter(asked, A)));
+                    assertTrue(refused.getMessage().contains("cannot read what a deleted voter"), refused.getMessage());
+                    cluster.hosts[host].close();
+                } finally {
+                    Files.setPosixFilePermissions(closed, allowed);
+                }
+            }
         }
 
         // The disk of one that has a voter now is lost, and its node knows only the map.

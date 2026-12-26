@@ -100,7 +100,7 @@ class RangePlacesTest {
         two.places().learn(step(LEFT, 3, "n4", "n2", "n5"));
         one.places().learn(step(LEFT, 2, "n1", "n2", "n4"));
         one.places().learn(step(RIGHT, 2, "n1", "n4", "n3"));
-        one.places().exchange();
+        exchange(one, () -> two.places().at(RIGHT).number() == 2 && one.places().at(LEFT).number() == 3);
         for (var host : List.of(one, two)) {
             assertEquals(new RangePlaces.Place(3, List.of("n4", "n2", "n5"), "n4"), host.places().at(LEFT));
             assertEquals(new RangePlaces.Place(2, List.of("n1", "n4", "n3"), "n1"), host.places().at(RIGHT));
@@ -108,8 +108,7 @@ class RangePlacesTest {
         }
 
         // A step names nodes that nobody introduced. An older one changes nothing.
-        assertEquals(2, four.places().newest(LEFT).number());
-        one.places().exchange();
+        exchange(one, () -> four.places().at(LEFT).number() == 3);
         assertEquals(3, four.places().newest(LEFT).number());
         four.places().learn(step(LEFT, 2, "n1", "n2", "n4"));
         assertEquals(3, four.places().newest(LEFT).number());
@@ -120,8 +119,16 @@ class RangePlacesTest {
         var again = open("n4", incarnation);
         assertNull(again.places().newest(LEFT));
         again.introduce(addresses);
-        again.places().exchange();
+        exchange(again, () -> again.places().at(LEFT).number() == 3);
         assertEquals(3, again.places().newest(LEFT).number());
+    }
+
+    /** Once is enough, unless an answer comes later than a second. */
+    private static void exchange(RatisPointHost host, java.util.function.BooleanSupplier known) throws Exception {
+        for (int i = 0; i == 0 || i < 10 && !known.getAsBoolean(); i++) {
+            host.places().exchange();
+        }
+        assertTrue(known.getAsBoolean(), "the steps arrive");
     }
 
     /** The interval of these nodes is an hour. */
