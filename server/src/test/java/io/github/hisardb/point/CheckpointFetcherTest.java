@@ -313,11 +313,20 @@ class CheckpointFetcherTest {
     @Test
     void aCopyInAdvanceThatDoesNotFitIsRefusedAtOnce() throws Exception {
         Path stage = temp.resolve("full");
-        long usable = Files.getFileStore(temp).getUsableSpace();
-        assertThrows(StorageSpace.SpaceLow.class, () -> CheckpointFetcher.receive(stream(), IDENTITY, 0, stage, LIMIT,
-                usable * 2, ProcessLimits.single(), () -> false,
-                new CheckpointFetcher.Wish(id(1, 1), CheckpointFetcher.Known.NOTHING)));
+        long all = files().stream().mapToLong(CheckpointManifest.FileEntry::length).sum();
+        var wish = new CheckpointFetcher.Wish(id(1, 1), CheckpointFetcher.Known.NOTHING);
+        // Each file alone would fit. Only the header is taken.
+        var tooMuch = messages();
+        var left = tooMuch.iterator();
+        assertThrows(StorageSpace.SpaceLow.class, () -> CheckpointFetcher.receive(left, IDENTITY, 0, stage, LIMIT,
+                () -> all - 1, ProcessLimits.single(), () -> false, wish));
         assertFalse(Files.exists(stage));
+        int remaining = 0;
+        for (; left.hasNext(); left.next()) {
+            remaining++;
+        }
+        assertEquals(tooMuch.size() - 1, remaining);
+        CheckpointFetcher.receive(stream(), IDENTITY, 0, stage, LIMIT, () -> all, ProcessLimits.single(), () -> false, wish);
     }
 
     private void assertDoesNotThrowReceive(long minimum, String name) throws Exception {
