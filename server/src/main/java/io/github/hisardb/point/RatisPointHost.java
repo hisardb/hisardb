@@ -1228,6 +1228,7 @@ final class RatisPointHost implements AutoCloseable {
                     supervisor = Thread.currentThread();
                     notifyAll();
                 }
+                long began = System.nanoTime();
                 LOG.log(System.Logger.Level.INFO, "The range " + groupId() + " went on to the group "
                         + offered.getFirst().number() + ". The voter fetches a state");
                 var old = instance;
@@ -1247,14 +1248,14 @@ final class RatisPointHost implements AutoCloseable {
                         }
                     }
                     if (restarts) {
-                        leave(ending, instance);
+                        leave(ending, instance, began, "");
                     } else if (before == State.FOUNDING) {
                         startFounding();
                     }
                     return;
                 }
                 hook.at(groupId(), Step.FILLED);
-                leave(ending, instance);
+                leave(ending, instance, began, "state " + millisSince(began) + " ms, ");
             } catch (TimeoutException late) {
                 processStop.stop("The voter of " + groupId() + " did not leave its group within " + retireDeadline, late);
             } catch (Throwable failed) {
@@ -1958,6 +1959,8 @@ final class RatisPointHost implements AutoCloseable {
 
         /** Runs on a thread of its own from the end of an instance's group until the voter serves in the next one. */
         private void goOn(Instance instance, Succession step) {
+            long began = System.nanoTime();
+            String took = "";
             try {
                 var ending = awaitLaunched(instance);
                 if (ending == null) {
@@ -1988,6 +1991,7 @@ final class RatisPointHost implements AutoCloseable {
                         pause.succeeded();
                     }
                     hook.at(groupId(), Step.FILLED);
+                    took = "state " + millisSince(began) + " ms, ";
                     // By voter and not by node: a node that got a new voter for a lost one has none in the ended group.
                     var own = ending.machine().membership().voters();
                     var staying = new java.util.HashSet<String>();
@@ -2007,6 +2011,7 @@ final class RatisPointHost implements AutoCloseable {
                         LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " leaves its group although "
                                 + unaware + " may not know that it has ended");
                     }
+                    took += "end known " + millisSince(began) + " ms, ";
                 } catch (IOException | RuntimeException failed) {
                     if (StorageErrors.isIoError(failed)) {
                         throw failed;
@@ -2018,7 +2023,7 @@ final class RatisPointHost implements AutoCloseable {
                         failure = failed;
                     }
                 }
-                leave(ending, instance);
+                leave(ending, instance, began, took);
             } catch (TimeoutException late) {
                 processStop.stop("The voter of " + groupId() + " did not leave its group within " + retireDeadline, late);
             } catch (Throwable failed) {
@@ -2034,8 +2039,12 @@ final class RatisPointHost implements AutoCloseable {
             }
         }
 
+        private static long millisSince(long began) {
+            return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began);
+        }
+
         /** Ends the instance of the old group, if there is one, and serves in the group whose directory is newest. */
-        private void leave(RatisPointNode ending, Instance instance) throws Throwable {
+        private void leave(RatisPointNode ending, Instance instance, long began, String took) throws Throwable {
             synchronized (this) {
                 if (closed) {
                     // The close ends the instance.
@@ -2049,9 +2058,11 @@ final class RatisPointHost implements AutoCloseable {
                 limits.ended(groupId());
             }
             hook.at(groupId(), Step.LEFT);
+            took += "old instance gone " + millisSince(began) + " ms, ";
             if (recover()) {
                 LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " serves in the group "
-                        + range.membership().number());
+                        + range.membership().number() + ". It took: " + took + "started "
+                        + millisSince(began) + " ms");
                 hook.at(groupId(), Step.MOVED);
             }
         }

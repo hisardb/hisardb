@@ -326,6 +326,9 @@ jobs:
             io.github.hisardb.point.ReplacementPauseProbe "$RUNNER_TEMP/pause" "$SIZE" "$RATE" "$ROUNDS" 2>&1 \
             | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/result.txt"
           grep '^RESULT' "$RUNNER_TEMP/result.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Show what the voters spent their time on
+        if: always()
+        run: grep -h 'It took' "$RUNNER_TEMP"/pause/console-*.log | cut -c1-400
       - name: Show the ends of the consoles
         if: failure()
         run: tail -n 60 "$RUNNER_TEMP"/pause/console-*.log | cut -c1-300

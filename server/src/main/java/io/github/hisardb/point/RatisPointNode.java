@@ -52,6 +52,7 @@ import org.apache.ratis.util.SizeInBytes;
  * Recovery replays a retained log from genesis into a new point store.
  */
 final class RatisPointNode implements AutoCloseable, RoundGroup {
+    private static final System.Logger LOG = System.getLogger(RatisPointNode.class.getName());
     private static final String LOOPBACK = "127.0.0.1";
     private static final SizeInBytes LOG_BATCH_BYTES = SizeInBytes.valueOf("4MB");
     /** A quarter of the log's queue: small entries of a single request must not fill it on a follower (M1-51). */
@@ -262,6 +263,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         }
         PeerServer peers = null;
         boolean joining = false;
+        var started = new ArrayList<Long>();
         var nodeReference = new java.util.concurrent.atomic.AtomicReference<RatisPointNode>();
         RocksPointStore store = null;
         CheckpointPublisher publisher = null;
@@ -279,6 +281,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             RatisLogRecovery.Accepted accepted = null;
             Optional<CheckpointPublisher.Published> base = Optional.empty();
             if (recovering) {
+                started.add(System.nanoTime());
                 // First: what the log holds must be on the device before anything reads or counts it (M1-19).
                 RatisLogRecovery.syncRetained(log, group);
                 // Before a rebuild too: it checks the log and must not meet a batch that a power loss tore (M1-51).
@@ -295,6 +298,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 }
                 publisher = openOrRebuild(directory, log, localId, group, incarnation, ownership, publisherHook, rebuild);
                 base = publisher.current();
+                started.add(System.nanoTime());
                 // Without a pointer the images may belong to a lost base. The specification allows an empty base
                 // only when the full history from genesis can be replayed, and verify below demands exactly that:
                 // a contiguous retained log from the first entry. A purged log must therefore never be accepted
@@ -317,6 +321,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             } else {
                 publisher = LocalCheckpoints.createPublisher(checkpointRoot, identity, publisherHook);
             }
+            started.add(System.nanoTime());
             Path generation = directory.resolve(recovering
                     ? StoreGenerations.REPLAY_PREFIX + UUID.randomUUID() : StoreGenerations.GENESIS);
             if (base.isPresent()) {
@@ -352,6 +357,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 // log holds as flushed, so the mark names its last entry first (M1-51).
                 RatisLogRecovery.settle(log, group, accepted);
             }
+            started.add(System.nanoTime());
             checkpoints = LocalCheckpoints.over(publisher, store, identity);
             TermIndex restoredBase = base.map(b -> TermIndex.valueOf(b.term(), b.index())).orElse(null);
             var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
@@ -426,8 +432,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 hosting.peers().add(member, group, log);
                 peers = hosting.peers();
             }
-            var started = peers.server();
-            started.getDivision(group.getGroupId());
+            var server = peers.server();
+            server.getDivision(group.getGroupId());
             limits.extendedViews().add(scans);
             scans.startSweeper();
             var node = new RatisPointNode(peers, member, group.getGroupId(), incarnation, machine, owner,
@@ -438,7 +444,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             node.voterRoot = directory;
             nodeReference.set(node);
             if (debtLimits != null) {
-                var division = started.getDivision(group.getGroupId());
+                var division = server.getDivision(group.getGroupId());
                 node.replayDebt = new ReplayDebt(() -> division.getRaftStorage().getStorageDir().getCurrentDir().toPath(),
                         () -> machine.publishedBase().map(TermIndex::getIndex).orElse(-1L), System::nanoTime,
                         debtLimits);
@@ -501,12 +507,15 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             if (node.handover != null) {
                 node.handover.start();
             }
-            var watch = new LeaderProgressWatch(localId.toString(), node.new Progress(started.getDivision(group.getGroupId())),
+            var watch = new LeaderProgressWatch(localId.toString(), node.new Progress(server.getDivision(group.getGroupId())),
                     TimeUnit.MILLISECONDS.toNanos(leaderStallLimit(raftProperties)), machine::progressStalled);
             node.progressWatch = watch;
             watch.start();
             // Last: a start that fails before this point throws, and the close of its division is not a fail stop.
             machine.startedRunning();
+            if (recovering) {
+                logStart(group, base, started);
+            }
             return node;
         } catch (IOException | RuntimeException | Error failure) {
             if (joining) {
@@ -533,6 +542,19 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             }
             throw failure;
         }
+    }
+
+    /** Says what a restart spent its time on. A large base is read more than once. */
+    private static void logStart(RaftGroup group, Optional<CheckpointPublisher.Published> base, List<Long> at) {
+        at.add(System.nanoTime());
+        var took = new ArrayList<String>();
+        for (int i = 1; i < at.size(); i++) {
+            took.add(List.of("base", "log", "store", "peers").get(i - 1) + " "
+                    + TimeUnit.NANOSECONDS.toMillis(at.get(i) - at.get(i - 1)) + " ms");
+        }
+        LOG.log(System.Logger.Level.INFO, "The voter of " + group.getGroupId() + " started with a base of "
+                + base.map(published -> published.manifest().totalBytes() >> 20).orElse(0L) + " MiB. It took: "
+                + String.join(", ", took));
     }
 
     /**
