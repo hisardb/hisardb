@@ -108,7 +108,7 @@ class RangePlacesTest {
         }
 
         // A step names nodes that nobody introduced. An older one changes nothing.
-        assertNull(four.places().newest(LEFT));
+        assertEquals(2, four.places().newest(LEFT).number());
         one.places().exchange();
         assertEquals(3, four.places().newest(LEFT).number());
         four.places().learn(step(LEFT, 2, "n1", "n2", "n4"));

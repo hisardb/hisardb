@@ -856,7 +856,7 @@ Three kinds of voters cannot go on by themselves: a new one, one that was away w
 - **A voter that fails, or hears of the end from its own group,** while it fetches gives up the fetch and restarts.
 - **Giving up a founding** and joining exclude each other.
 
-**Limits.** The answers are not authenticated until peers use mutual TLS (M3-04). If all first voters of the map were replaced, a node that knows no later group finds nobody to ask (M2B-05). A joining voter without a [copy in advance](#copying-the-state-in-advance) fetches the whole base. A group begins only when its three first voters run, so a first voter that has not begun when its group ends does not occur in normal operation; the test goes around that check.
+**Limits.** The answers are not authenticated until peers use mutual TLS (M3-04). If all first voters of the map were replaced, a node that knows no later group learns of it only from the [other nodes that it was told of](#finding-a-range). A joining voter without a [copy in advance](#copying-the-state-in-advance) fetches the whole base. A group begins only when its three first voters run, so a first voter that has not begun when its group ends does not occur in normal operation; the test goes around that check.
 
 | Case | Test |
 | --- | --- |
@@ -950,6 +950,30 @@ A marker, `voter-deleted`, is written before anything goes and is removed last. 
 | A replaced voter before and after the next group has committed; one that was opened again | `DeleteVoterIT` |
 | A stop after the marker, and what it may leave | `DeleteVoterIT`, `LaterGroupDirectoryTest` |
 
+### Finding a range
+
+The keyspace map keeps the first voters of each range for ever. After a replacement they are only where one begins to look ([ADR 0014](../adr/0014-membership-change.md) decision 9, M2B-05).
+
+**Telling each other.** Every 10 s (`hisardb.point.places.interval-ms`), and at once when one of its voters hears of a step, a node sends the step to the newest group of each range that it knows to all nodes that it can reach (`hisardb.v1.RangePlaces/Exchange`). The answer has what the other one knows better. The higher number wins. A node can reach the first voters of its own voters' ranges, the voters that a step names, and the nodes that `RatisPointHost.introduce` or `startSnapshots` told it of. Nothing is written to disk: after a restart the voters of a range know its newest group and say so again.
+
+**It is only a hint.** A step is committed before anybody tells of it, so what is said is never wrong and only possibly old. Whoever follows an old one reaches a node that refuses, or a group that has ended and answers nothing, and tries again.
+
+**Who uses it.**
+
+- **The client endpoint** of a node serves each range that has a voter there, also on a node outside the map. Other nodes refuse with `GROUP_NOT_ON_NODE`, name the preferred leader of the newest group, and list its nodes. So a client that has only the map gets there from any node.
+- **Scans over several groups** look for the leader among the voters of the newest group. A round that meets the end of a group fails and is tried again in the next one, and an open scan of that group starts again.
+- **A founding** first asks all nodes that this one can reach, and refuses if one of them knows a later group of the range. A node that does not answer does not stop it.
+- **[Joining](#joining-a-later-group) and [replacing](#replacing-a-voter)** also start from what the node was told, so they find a range that has none of its first voters left.
+
+**Limits.** The hint names a node by its ID, not the address of its client endpoint. The nodes are not authenticated until peers use mutual TLS (M3-04). A node that was told of nobody and has no voter knows only the map. A range whose three first voters lost their disks after it had moved away is founded again if no node that knows better answers.
+
+| Case | Test |
+| --- | --- |
+| A client that begins at any node; scans of all groups from each node; the new voter leads or not | `RangePlacesIT` |
+| A group ends twice while scans run from every node | `RangePlacesIT` |
+| A founding on a node whose voter was replaced and deleted, and on one that nobody of the range knows | `RangePlacesIT`, `RangePlacesTest` |
+| Old and new steps, a node that starts again, another cluster | `RangePlacesTest` |
+
 ### Requests, leaders and shared limits
 
 **Client endpoint.** `RatisPointHost.serveLoopback` opens one endpoint for all groups of the node. It does not forward: a request for a group that is led elsewhere gets `UNAVAILABLE` with a hint, and the [other answers](../specifications/point-api.md#deadlines-results-and-sdk-retries) are typed. A `Scan` must stay inside one range; [`OpenScan`](#scans-over-several-groups) reaches over several and is switched off by default. Each group has its own page slots: 64 divided by the voters of the node, at least 2 and at most 16.
@@ -987,7 +1011,7 @@ One compaction step, one image fetch for an install, one for a rebuild at the st
 
 **What a fault costs.** A follower that restarts has to receive and replay its log first. If a second node dies before that, the group waits for the first one, as with a single group. In the history test on macOS that took up to about 10 s.
 
-**Not covered:** voters on separate machines, a real disk for each node, 48 voters with full stores, and power loss with several groups in one process. A map cannot be changed. Clients, routing and scans do not follow a replaced voter to a node outside the map yet (M2B-05).
+**Not covered:** voters on separate machines, a real disk for each node, 48 voters with full stores, and power loss with several groups in one process. A map cannot be changed.
 
 ## Holding the answers of a group
 
