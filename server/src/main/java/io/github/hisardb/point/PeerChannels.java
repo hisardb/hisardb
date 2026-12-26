@@ -23,9 +23,13 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>gRPC alone would wait longer after each refused connection, up to two minutes, and fail every call until then. A
  * connection to a node that went silent, for example without power, or an attempt to open one may hang for minutes.
- * {@link ManagedChannel#enterIdle} would do, but a call that begins at the same moment may throw.
+ * {@link ManagedChannel#enterIdle} would do, but a call that begins at the same moment may throw. For the same reason no
+ * channel goes idle by itself.
  */
 final class PeerChannels implements AutoCloseable {
+    /** gRPC takes 30 days or more as never. */
+    private static final int NEVER_DAYS = 365;
+
     private final Duration deadline;
     private final Map<String, ManagedChannel> channels = new HashMap<>();
     /** Out of use. Other questions may still wait for an answer there, at most until their deadline. */
@@ -49,7 +53,8 @@ final class PeerChannels implements AutoCloseable {
             return result;
         }
         var channel = channels.computeIfAbsent(address,
-                target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build());
+                target -> ManagedChannelBuilder.forTarget(target).usePlaintext().idleTimeout(NEVER_DAYS, TimeUnit.DAYS)
+                        .build());
         // Within the monitor, so that the channel is not taken out of use before the call has begun.
         ListenableFuture<byte[]> answer = ClientCalls.futureUnaryCall(channel.newCall(method,
                 CallOptions.DEFAULT.withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS)), request);
