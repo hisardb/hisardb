@@ -56,8 +56,7 @@ class PointAnswerHoldIT {
                 assertTrue(page.hasContinuation());
                 assertEquals(0, node.scans().hold().counters().answers(), "nothing waits without a round");
 
-                var attempt = attempt();
-                assertTrue(node.pinRound(attempt, order(1)).get(10, TimeUnit.SECONDS).pinned());
+                var attempt = pinned(node, order(1));
                 var later = rpc.futureStub().withDeadlineAfter(60, TimeUnit.SECONDS);
                 var waiting = new ArrayList<ListenableFuture<?>>();
                 waiting.add(later.put(cluster.put(key("a"), key("2"), 3)));
@@ -144,8 +143,7 @@ class PointAnswerHoldIT {
         try (var cluster = start(properties -> {})) {
             var node = cluster.nodes().get(cluster.awaitLeader());
             node.scans().hold().useLimit(LONG);
-            var first = attempt();
-            assertTrue(node.pinRound(first, order(5)).get(10, TimeUnit.SECONDS).pinned());
+            var first = pinned(node, order(5));
             var second = node.pinRound(attempt(), order(4)).get(10, TimeUnit.SECONDS);
             assertFalse(second.pinned(), "the group holds for another round");
             assertEquals(order(5), second.standing().keptFor());
@@ -160,7 +158,7 @@ class PointAnswerHoldIT {
             assertEquals(order(4), node.askRound(order(9)).keptFor());
             assertFalse(node.pinRound(attempt(), order(9)).get(10, TimeUnit.SECONDS).pinned());
             node.giveBackRound(order(4));
-            assertTrue(node.pinRound(attempt(), order(9)).get(10, TimeUnit.SECONDS).pinned());
+            pinned(node, order(9));
             assertEquals(9, node.askRound(order(9)).highestNumber());
             node.scans().releaseAll();
             assertNotHeld(node);
@@ -209,8 +207,7 @@ class PointAnswerHoldIT {
             try (var rpc = cluster.rpc(leader)) {
                 rpc.stub().put(cluster.put(key("a"), key("1"), 1));
                 cluster.awaitNoEmptyLog();
-                var attempt = attempt();
-                assertTrue(node.pinRound(attempt, order(1)).get(10, TimeUnit.SECONDS).pinned());
+                var attempt = pinned(node, order(1));
                 var held = node.submit(new PointCommand.Get(key("a")));
                 await(() -> node.scans().hold().counters().answers() == 1, "the read waits");
                 assertFalse(held.isDone());
@@ -238,8 +235,7 @@ class PointAnswerHoldIT {
             var node = cluster.nodes().get(leader);
             node.scans().hold().useLimit(LONG);
             cluster.awaitNoEmptyLog();
-            var attempt = attempt();
-            assertTrue(node.pinRound(attempt, order(1)).get(10, TimeUnit.SECONDS).pinned());
+            var attempt = pinned(node, order(1));
             // It still believes that it leads, so the release comes in time. Only the marker shows that others may answer.
             isolated.set(leader);
             var released = node.releaseRound(attempt);
@@ -255,8 +251,7 @@ class PointAnswerHoldIT {
             int leader = cluster.awaitLeader();
             var node = cluster.nodes().get(leader);
             node.scans().hold().useLimit(LONG);
-            var attempt = attempt();
-            assertTrue(node.pinRound(attempt, order(1)).get(10, TimeUnit.SECONDS).pinned());
+            var attempt = pinned(node, order(1));
             assertEquals(attempt, node.releaseRound(attempt).get(10, TimeUnit.SECONDS).view().scanId());
             // A marker of its own could not commit now, and its failure would take the view of the round.
             isolated.set(leader);
@@ -267,6 +262,20 @@ class PointAnswerHoldIT {
 
     private static void assertNotHeld(RatisPointNode node) {
         assertFalse(node.scans().hold().holds());
+    }
+
+    /** Asks again only if the marker took longer than a coordinator waits. A group rightly takes no pin then. */
+    private ByteString pinned(RatisPointNode node, RoundOrder order) throws Exception {
+        for (long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);;) {
+            var attempt = attempt();
+            long asked = System.nanoTime();
+            if (node.pinRound(attempt, order).get(10, TimeUnit.SECONDS).pinned()) {
+                return attempt;
+            }
+            long now = System.nanoTime();
+            assertTrue(now - asked > AnswerHold.PIN_WAIT.toNanos(), "refused after " + (now - asked) / 1_000 + " us");
+            assertTrue(now < until, "every marker was late");
+        }
     }
 
     private ByteString attempt() {
