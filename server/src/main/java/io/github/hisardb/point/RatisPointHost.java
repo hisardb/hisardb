@@ -614,7 +614,7 @@ final class RatisPointHost implements AutoCloseable {
                 return false;
             }
             // A copy that is there is brought up to date once: the leader is asked again soon.
-            int rounds = copiedAt == null ? COPIES : 1;
+            int rounds = copyTook == 0 ? COPIES : 1;
             copiedAt = null;
             long started = 0;
             for (int round = 0; round < rounds; round++) {
@@ -1651,7 +1651,8 @@ final class RatisPointHost implements AutoCloseable {
         /**
          * Why the voter must stay, or null. The range must not count on it, and if it was in a group then a later one
          * must have committed an entry of its own: until then this voter may have the only copy of the state at the end.
-         * Two of the three voters of the newest group have to answer. One alone may not know the newest step.
+         * Two of the three voters of the newest group have to answer. One alone may not know the newest step. A node that
+         * lost its disk and only has a new voter that waits to be named knows nothing, so it does not count.
          */
         private String objection() throws InterruptedException {
             var held = range.held();
@@ -1667,7 +1668,8 @@ final class RatisPointHost implements AutoCloseable {
             }
             var voters = (newest == null ? voter.group() : newest.group()).getPeers().stream()
                     .filter(peer -> !peer.getId().equals(localId)).map(org.apache.ratis.protocol.RaftPeer::getAddress).toList();
-            if (voters.stream().filter(answers::containsKey).count() < 2) {
+            if (voters.stream().filter(address -> answers.containsKey(address) && answers.get(address).group() > 0)
+                    .count() < 2) {
                 return "Fewer than two voters of the newest group say what the range has now.";
             }
             if (held.number() > 0 && answers.values().stream().noneMatch(answer -> answer.settled() > held.number())) {
