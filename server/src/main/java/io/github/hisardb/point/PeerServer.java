@@ -124,6 +124,8 @@ final class PeerServer implements AutoCloseable {
     private java.util.function.Supplier<SnapshotPeers> snapshots;
     /** The ranges whose founding this endpoint answers for, or null in a cluster without a keyspace map. */
     private java.util.function.Function<com.google.protobuf.ByteString, Founding.Served> founding;
+    /** Where the ranges are now. Null together with {@link #founding}. */
+    private java.util.function.Supplier<RangePlaces> places;
     private RaftServer server;
     private final PeerEventLoops loops = new PeerEventLoops();
 
@@ -150,16 +152,18 @@ final class PeerServer implements AutoCloseable {
      */
     static PeerServer empty(RaftPeerId localId, RaftProperties properties, Path nothing, boolean transfer)
             throws IOException {
-        return empty(localId, properties, nothing, transfer, null, null);
+        return empty(localId, properties, nothing, transfer, null, null, null);
     }
 
     /**
      * With {@code snapshots} the endpoint also offers the rounds of snapshots over several groups, and with
-     * {@code founding} it tells the first voters of a range what this node holds of it.
+     * {@code founding} it tells the first voters of a range what this node holds of it, and with {@code places} every node
+     * where the ranges are now.
      */
     static PeerServer empty(RaftPeerId localId, RaftProperties properties, Path nothing, boolean transfer,
             java.util.function.Supplier<SnapshotPeers> snapshots,
-            java.util.function.Function<com.google.protobuf.ByteString, Founding.Served> founding) throws IOException {
+            java.util.function.Function<com.google.protobuf.ByteString, Founding.Served> founding,
+            java.util.function.Supplier<RangePlaces> places) throws IOException {
         if (java.nio.file.Files.exists(nothing, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             throw new StorageErrors.CheckFailed("The empty Raft storage directory must not exist: " + nothing);
         }
@@ -167,6 +171,7 @@ final class PeerServer implements AutoCloseable {
         var peers = new PeerServer(localId, properties, true);
         peers.snapshots = snapshots;
         peers.founding = founding;
+        peers.places = places;
         peers.start(null, transfer, (sender, receiver) -> false);
         return peers;
     }
@@ -182,6 +187,7 @@ final class PeerServer implements AutoCloseable {
                 guarded.addService(Founding.definition(localId, founding));
                 guarded.addService(NewestGroup.definition(localId, founding));
                 guarded.addService(Replacement.definition(localId, founding));
+                guarded.addService(RangePlaces.definition(places));
             }
             return transfer ? guarded.addService(CheckpointTransferService.definition(this::transferOf)) : guarded;
         });
@@ -243,6 +249,19 @@ final class PeerServer implements AutoCloseable {
         }
         return members.get(RaftGroupId.valueOf(org.apache.ratis.thirdparty.com.google.protobuf.ByteString
                 .copyFrom(groupId)));
+    }
+
+    /** The voter of a range in the newest group that runs here, or null. */
+    private Member ofRange(byte[] rangeId) {
+        Member newest = null;
+        for (var member : members.values()) {
+            var ownership = member.machine.ownership();
+            if (ownership != null && java.util.Arrays.equals(HostRpcService.bytes(ownership.rangeId()).toByteArray(), rangeId)
+                    && (newest == null || member.machine.membership().number() > newest.machine.membership().number())) {
+                newest = member;
+            }
+        }
+        return newest;
     }
 
     RaftServer server() {
@@ -395,7 +414,8 @@ final class PeerServer implements AutoCloseable {
                 Metadata headers, ServerCallHandler<Req, Resp> next) {
             String method = original.getMethodDescriptor().getFullMethodName();
             if (founding != null && (method.equals(Founding.ASK) || method.equals(NewestGroup.ASK)
-                    || method.equals(Replacement.IDENTIFY) || method.equals(Replacement.END_GROUP))) {
+                    || method.equals(Replacement.IDENTIFY) || method.equals(Replacement.END_GROUP)
+                    || method.equals(RangePlaces.EXCHANGE))) {
                 // They read what is durable or committed, also before a voter runs. Each service checks who asks for what.
                 return next.startCall(original, headers);
             }
@@ -404,6 +424,8 @@ final class PeerServer implements AutoCloseable {
                         new Metadata());
                 return new ServerCall.Listener<>() {};
             }
+            // They name the range. Everything else names the Raft group, which another one follows (ADR 0014 decision 1).
+            boolean rounds = method.equals(SnapshotPeers.ROUNDS) || method.equals(SnapshotPeers.ACQUIRE);
             var call = new PeerGate.GuardedCall<>(original);
             return new SimpleForwardingServerCallListener<Req>(next.startCall(call, headers)) {
                 private boolean rejected;
@@ -419,7 +441,7 @@ final class PeerServer implements AutoCloseable {
                         reject(Status.INVALID_ARGUMENT.withDescription("Missing Raft sender"));
                         return;
                     }
-                    var member = memberOf(header.groupId());
+                    var member = rounds ? ofRange(header.groupId()) : memberOf(header.groupId());
                     if (!allowed(member, message, RaftPeerId.valueOf(header.sender()))) {
                         reject(Status.UNAVAILABLE.withDescription("Raft peer path is unavailable"));
                         return;

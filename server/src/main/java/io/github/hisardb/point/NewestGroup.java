@@ -65,8 +65,8 @@ final class NewestGroup implements AutoCloseable {
 
         /**
          * Whether that voter needs nothing more of the group that {@code step} ended: it is in a later one, perhaps
-         * without a start there yet, or its own group told it of the end. To have heard of the step from another node is not enough, because then it would
-         * have to copy the state although it may have all of it.
+         * without a start there yet, or its own group told it of the end. To have heard of the step from another node is
+         * not enough, because then it would have to copy the state although it may have all of it.
          */
         boolean isDoneBefore(Succession step) {
             return group >= step.number() || ended && group == step.number() - 1;

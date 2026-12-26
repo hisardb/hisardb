@@ -30,7 +30,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Clock;
 import java.time.Duration;
-import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -72,7 +72,11 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
     private static final Duration ANSWER = Duration.ofMillis(50);
 
     private final KeyspaceMap map;
-    private final Map<UUID, PointRpcService> groups = new HashMap<>();
+    /** Those that this node has or had a voter of. Filled as requests come, because a voter can come and go. */
+    private final Map<UUID, PointRpcService> groups = new ConcurrentHashMap<>();
+    private final RatisPointHost host;
+    private final Clock clock;
+    private final int pages;
     private final boolean scans;
     private final Supplier<SnapshotPeers> snapshots;
 
@@ -81,12 +85,23 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
         this.scans = scans;
         this.snapshots = host::snapshots;
         // Each group has its own page slots and threads, so that a group that stalls does not hold those of the others.
-        int pages = Math.min(scanPageLimit, Math.max(2, SCAN_PAGES / host.limits().voters()));
+        this.pages = Math.min(scanPageLimit, Math.max(2, SCAN_PAGES / host.limits().voters()));
+        this.host = host;
+        this.clock = clock;
+    }
+
+    /** The groups that this node has a voter of. Views are also opened by other nodes, before any request of a client. */
+    private Map<UUID, PointRpcService> groups() {
         for (var range : map.ranges()) {
-            if (range.voters().contains(host.id())) {
-                groups.put(range.groupId(), new PointRpcService(() -> host.node(range.groupId()), clock, pages, true));
+            if (host.node(range.groupId()).isPresent()) {
+                group(range.groupId());
             }
         }
+        return groups;
+    }
+
+    private PointRpcService group(UUID range) {
+        return groups.computeIfAbsent(range, any -> new PointRpcService(() -> host.node(any), clock, pages, true));
     }
 
     static Server startLoopback(RatisPointHost host, KeyspaceMap map, Clock clock, int scanPageLimit,
@@ -131,15 +146,16 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
         if (refused(route, range.groupId(), response)) {
             return;
         }
-        var group = groups.get(range.groupId());
-        if (group == null) {
+        // The voters move when one is replaced, and the map keeps the first ones.
+        var place = host.places().at(range.groupId());
+        if (!place.nodes().contains(host.id())) {
             var trailers = trailers(GROUP_NOT_ON_NODE);
-            trailers.put(PointRpcService.LEADER_HINT, range.preferredLeader());
+            trailers.put(PointRpcService.LEADER_HINT, place.preferredLeader());
             response.onError(Status.UNAVAILABLE.withDescription("This node has no voter of group " + range.groupId()
-                    + ", which holds the key; its voters are on " + range.voters()).asRuntimeException(trailers));
+                    + ", which holds the key; its voters are on " + place.nodes()).asRuntimeException(trailers));
             return;
         }
-        serve.accept(group);
+        serve.accept(group(range.groupId()));
     }
 
     /** Answers a request whose route does not match, and says so. A request without a route is never refused. */
@@ -323,7 +339,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
     private ScanRegistry.End ended(ByteString token) {
         try {
             var scanId = ScanToken.decode(token).scanId();
-            return groups.values().stream().flatMap(group -> group.ended(scanId).stream()).findFirst().orElse(null);
+            return groups().values().stream().flatMap(group -> group.ended(scanId).stream()).findFirst().orElse(null);
         } catch (ScanToken.Invalid unknown) {
             return null;
         }
@@ -368,7 +384,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
             }
             throw new IllegalArgumentException(invalid.getMessage());
         }
-        for (var group : groups.entrySet()) {
+        for (var group : groups().entrySet()) {
             if (group.getValue().hasView(decoded.scanId())) {
                 return Optional.of(group.getKey());
             }

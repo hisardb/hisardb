@@ -68,7 +68,7 @@ final class SnapshotPeers implements AutoCloseable {
     private final KeyspaceMap map;
     private final String node;
     private final Function<UUID, Optional<? extends RoundGroup>> voters;
-    private final Map<String, String> addresses;
+    private final RangePlaces places;
     private final Function<String, ManagedChannel> connect;
     private final ScheduledThreadPoolExecutor thread;
     /** Goes on with the answers of the groups, which can arrive inside a lock of Ratis. */
@@ -83,7 +83,15 @@ final class SnapshotPeers implements AutoCloseable {
     /**
      * @param voters this node's voter of a group, while it has one that runs
      * @param addresses host and port of the peer endpoint of every node of the map, this one included
+     * @param places where the ranges are now, which may be on nodes outside the map
      */
+    SnapshotPeers(KeyspaceMap map, String node, Function<UUID, Optional<? extends RoundGroup>> voters,
+            Map<String, String> addresses, RangePlaces places) {
+        this(map, node, voters, addresses, places,
+                address -> ManagedChannelBuilder.forTarget(address).usePlaintext().build());
+    }
+
+    /** For tests: no range goes on in another group. */
     SnapshotPeers(KeyspaceMap map, String node, Function<UUID, Optional<? extends RoundGroup>> voters,
             Map<String, String> addresses) {
         this(map, node, voters, addresses, address -> ManagedChannelBuilder.forTarget(address).usePlaintext().build());
@@ -92,14 +100,30 @@ final class SnapshotPeers implements AutoCloseable {
     /** For tests: {@code connect} makes the connection to an address. */
     SnapshotPeers(KeyspaceMap map, String node, Function<UUID, Optional<? extends RoundGroup>> voters,
             Map<String, String> addresses, Function<String, ManagedChannel> connect) {
+        this(map, node, voters, addresses, new RangePlaces(map, node, new RangePlaces.Own() {
+            @Override
+            public Succession newest(UUID range) {
+                return null;
+            }
+
+            @Override
+            public boolean passes(UUID range, String from, String to) {
+                return true;
+            }
+        }, LAST), connect);
+    }
+
+    private SnapshotPeers(KeyspaceMap map, String node, Function<UUID, Optional<? extends RoundGroup>> voters,
+            Map<String, String> addresses, RangePlaces places, Function<String, ManagedChannel> connect) {
+        this.places = Objects.requireNonNull(places, "places");
+        places.introduce(addresses);
         this.connect = Objects.requireNonNull(connect, "connect");
         this.map = Objects.requireNonNull(map, "map");
         this.node = Objects.requireNonNull(node, "node");
         this.voters = Objects.requireNonNull(voters, "voters");
-        this.addresses = Map.copyOf(addresses);
         var nodes = new HashSet<String>();
         map.ranges().forEach(range -> nodes.addAll(range.voters()));
-        if (!this.addresses.keySet().containsAll(nodes)) {
+        if (!addresses.keySet().containsAll(nodes)) {
             throw new IllegalArgumentException("Snapshots of several groups need the address of every node: " + nodes);
         }
         thread = new ScheduledThreadPoolExecutor(1, Thread.ofPlatform().daemon().name("hisardb-snapshots").factory());
@@ -230,19 +254,23 @@ final class SnapshotPeers implements AutoCloseable {
          * knows none, the group may still have one: this node's voter can be the one that is cut off.
          */
         String of(UUID group) {
-            var known = voters.apply(group).map(RoundGroup::knownLeader);
-            return known.orElseGet(() -> learned.computeIfAbsent(group, unknown -> map.range(group).preferredLeader()));
+            var place = places.at(group);
+            // A voter here that the newest group does not name still runs, and may know a leader of its old group.
+            var known = !place.nodes().contains(node) ? Optional.<String>empty()
+                    : voters.apply(group).map(RoundGroup::knownLeader).filter(place.nodes()::contains);
+            return known.orElseGet(() -> learned.compute(group, (unknown, before) ->
+                    before != null && place.nodes().contains(before) ? before : place.preferredLeader()));
         }
 
         void learn(UUID group, String leader) {
-            if (map.range(group).voters().contains(leader)) {
+            if (places.at(group).nodes().contains(leader)) {
                 learned.put(group, leader);
             }
         }
 
         /** The node did not help, so the next voter may lead. */
         void wrong(UUID group, String asked) {
-            var nodes = map.range(group).voters();
+            var nodes = places.at(group).nodes();
             if (asked.equals(learned.get(group))) {
                 learned.put(group, nodes.get((nodes.indexOf(asked) + 1) % nodes.size()));
             }
@@ -425,7 +453,7 @@ final class SnapshotPeers implements AutoCloseable {
                 }
                 if (part.node().equals(leaders.of(part.group()))) {
                     send(part.group(), end);
-                } else if (map.range(part.group()).voters().contains(part.node())) {
+                } else if (places.at(part.group()).nodes().contains(part.node())) {
                     // After a change of the leader the views are gone. But this node can be wrong about the change.
                     sendLast(part.group(), part.node(), List.of(end));
                 }
@@ -517,7 +545,7 @@ final class SnapshotPeers implements AutoCloseable {
         }
 
         private ManagedChannel channel(String target) {
-            var channel = channels.computeIfAbsent(target, name -> connect.apply(addresses.get(name)));
+            var channel = channels.computeIfAbsent(target, name -> connect.apply(places.address(name)));
             // Without this a node that comes back is not tried again for a growing time.
             channel.resetConnectBackoff();
             return channel;
@@ -607,7 +635,7 @@ final class SnapshotPeers implements AutoCloseable {
     }
 
     private Optional<? extends RoundGroup> voter(ByteString group, ByteString digest, String requester) {
-        if (closed || !digest.equals(map.digest()) || !addresses.containsKey(requester) || group.size() != 16) {
+        if (closed || !digest.equals(map.digest()) || !places.knows(requester) || group.size() != 16) {
             return Optional.empty();
         }
         return voters.apply(SnapshotRouter.uuid(group));

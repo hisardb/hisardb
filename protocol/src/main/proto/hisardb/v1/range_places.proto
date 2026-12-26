@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package hisardb.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "RangePlacesProto";
+option java_package = "io.github.hisardb.v1";
+
+// Internal peer protocol: the nodes tell each other where the ranges went on (ADR 0014 decision 9). It is framed by hand on
+// the Ratis peer endpoint as the unary method hisardb.v1.RangePlaces/Exchange, because Ratis shades its gRPC. It is not a
+// client API.
+
+// The request and the answer have the same form: each side says what it knows, and the higher number wins. A step is
+// committed before anybody tells of it, so what is said never becomes wrong. It can only be outdated.
+message RangePlaces {
+  bytes incarnation = 1;
+  // The digest of the keyspace map, which covers its epoch.
+  bytes map_digest = 2;
+  // The node that speaks. Not authenticated yet. It need not have a voter of any range.
+  string node_id = 3;
+  // For each range that has gone on in a later group, the step to the newest one that the node knows, in the form that the
+  // log has. The answer leaves out those that the request has too.
+  repeated bytes steps = 4;
+}

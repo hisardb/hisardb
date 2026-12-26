@@ -57,6 +57,12 @@ final class RatisPointHost implements AutoCloseable {
      * acceptance measurement nothing but tests turns this on (ADR 0013).
      */
     static final String SNAPSHOTS_KEY = "hisardb.point.snapshots.enabled";
+    /**
+     * How often a node tells the others in which groups the ranges are now, in milliseconds (default 10 s). It does so at
+     * once when one of its own voters hears of a step.
+     */
+    static final String PLACES_KEY = "hisardb.point.places.interval-ms";
+    private static final long DEFAULT_PLACES_MILLIS = 10_000;
 
     /** How often a first voter asks the others, and how long it waits for their answers. */
     private static final Duration FOUNDING_INTERVAL = Duration.ofMillis(200);
@@ -183,6 +189,8 @@ final class RatisPointHost implements AutoCloseable {
     private final int peerPort;
     /** Asks other nodes where the ranges went on. Null without a keyspace map. */
     private final NewestGroup newestGroups;
+    /** Where the ranges are now. Null without a keyspace map. */
+    private final RangePlaces places;
     private Thread watch;
     /** Null unless {@link #SNAPSHOTS_KEY} is on. Holds null until {@link #startSnapshots}. */
     private final java.util.concurrent.atomic.AtomicReference<SnapshotPeers> snapshots;
@@ -196,7 +204,7 @@ final class RatisPointHost implements AutoCloseable {
     private RatisPointHost(RaftPeerId localId, Consumer<RaftProperties> tuning, FailStop processStop,
             Duration retireDeadline, long settledMillis, PeerServer peers, ProcessLimits limits, KeyspaceMap map,
             int scanPageLimit, boolean scanRpc, java.util.concurrent.atomic.AtomicReference<SnapshotPeers> snapshots,
-            ConcurrentMap<ByteString, Founding.Served> ranges, int peerPort) {
+            ConcurrentMap<ByteString, Founding.Served> ranges, int peerPort, long placesMillis) {
         this.snapshots = snapshots;
         this.ranges = ranges;
         this.peerPort = peerPort;
@@ -211,6 +219,23 @@ final class RatisPointHost implements AutoCloseable {
         this.map = map;
         this.scanPageLimit = scanPageLimit;
         this.scanRpc = scanRpc;
+        this.places = map == null ? null : new RangePlaces(map, localId.toString(), new RangePlaces.Own() {
+            @Override
+            public Succession newest(UUID range) {
+                var served = ranges.get(HostRpcService.bytes(range));
+                return served == null ? null : served.range().newest();
+            }
+
+            @Override
+            public boolean passes(UUID range, String from, String to) {
+                var served = ranges.get(HostRpcService.bytes(range));
+                return served == null
+                        || served.allowPeerMessage().test(RaftPeerId.valueOf(from), RaftPeerId.valueOf(to));
+            }
+        }, ASK_DEADLINE);
+        if (places != null) {
+            places.start(Duration.ofMillis(placesMillis));
+        }
     }
 
     /**
@@ -268,22 +293,42 @@ final class RatisPointHost implements AutoCloseable {
         }
         var snapshots = map == null || !properties.getBoolean(SNAPSHOTS_KEY, false) ? null
                 : new java.util.concurrent.atomic.AtomicReference<SnapshotPeers>();
+        long interval = properties.getLong(PLACES_KEY, DEFAULT_PLACES_MILLIS);
+        if (interval < 10 || interval > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException("Nodes tell where the ranges are every 10 ms to one day");
+        }
         var limits = ProcessLimits.shared(voters, properties);
         var ranges = new ConcurrentHashMap<ByteString, Founding.Served>();
+        var opened = new java.util.concurrent.atomic.AtomicReference<RatisPointHost>();
         PeerServer peers;
         try {
             peers = PeerServer.empty(localId, properties, nothing,
                     properties.getBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true),
-                    snapshots == null ? null : snapshots::get, map == null ? null : ranges::get);
+                    snapshots == null ? null : snapshots::get, map == null ? null : ranges::get,
+                    () -> opened.get() == null ? null : opened.get().places);
         } catch (IOException | RuntimeException | Error failure) {
             limits.close();
             throw failure;
         }
-        return new RatisPointHost(localId, tuning,
+        opened.set(new RatisPointHost(localId, tuning,
                 processStop == null ? RatisPointNode.failStop(properties) : processStop, Duration.ofMillis(deadline),
                 properties.getLong(SETTLED_KEY, CheckpointBackoff.MAX.toMillis()), peers, limits, map,
                 RatisPointNode.scanPageLimit(properties),
-                properties.getBoolean(RatisPointNode.SCAN_RPC_KEY, true), snapshots, ranges, port);
+                properties.getBoolean(RatisPointNode.SCAN_RPC_KEY, true), snapshots, ranges, port, interval));
+        return opened.get();
+    }
+
+    /**
+     * Tells this node where to reach other nodes of the cluster, by their IDs. It knows those of its own voters' groups.
+     * With the others, it also learns of ranges that it has no voter of, and it can ask them before a founding.
+     */
+    void introduce(java.util.Map<String, String> addresses) {
+        places.introduce(addresses);
+    }
+
+    /** Where the ranges are now, or null without a keyspace map. */
+    RangePlaces places() {
+        return places;
     }
 
     /** This node's part in snapshots over several groups, or null while it takes none. */
@@ -299,7 +344,8 @@ final class RatisPointHost implements AutoCloseable {
         if (snapshots == null) {
             throw new IllegalStateException("Snapshots over several groups need a keyspace map and " + SNAPSHOTS_KEY);
         }
-        var started = new SnapshotPeers(map, id(), this::node, addresses);
+        places.introduce(addresses);
+        var started = new SnapshotPeers(map, id(), this::node, addresses, places);
         synchronized (this) {
             if (!closed && snapshots.compareAndSet(null, started)) {
                 return started;
@@ -327,7 +373,29 @@ final class RatisPointHost implements AutoCloseable {
         if (map == null) {
             throw new IllegalArgumentException("Only a range of a keyspace map is founded");
         }
+        requireNeverGoneOn(voter);
         add(voter, StartupOption.RECOVER, Request.FOUND);
+    }
+
+    /**
+     * A range whose voters were all replaced may have none of its first ones left. The others then know where it is. A
+     * node that does not answer is no reason to refuse: the three first voters each ask.
+     */
+    private void requireNeverGoneOn(Voter voter) throws IOException {
+        voter.group().getPeers().forEach(peer -> places.introduce(java.util.Map.of(peer.getId().toString(),
+                peer.getAddress())));
+        try {
+            places.exchange();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new java.io.InterruptedIOException("Interrupted while asking whether the range exists");
+        }
+        var newest = places.newest(voter.group().getGroupId().getUuid());
+        if (newest != null) {
+            throw new StorageErrors.CheckFailed("The range " + newest.rangeId() + " exists and has gone on in the group "
+                    + newest.number() + " with voters on " + newest.membership().voters().keySet()
+                    + ", so it is not founded again");
+        }
     }
 
     /**
@@ -487,6 +555,11 @@ final class RatisPointHost implements AutoCloseable {
                     steps.add(own);
                 }
                 steps.forEach(step -> step.voters().forEach(other -> addresses.add(other.address())));
+            }
+            var elsewhere = places.newest(rangeId);
+            if (elsewhere != null) {
+                steps.add(elsewhere);
+                elsewhere.voters().forEach(other -> addresses.add(other.address()));
             }
             addresses.remove(address());
             var answers = NewestGroup.answers(newestGroups.ask(voter.ownership(), voter.incarnation(), addresses));
@@ -735,6 +808,10 @@ final class RatisPointHost implements AutoCloseable {
                         + ", and node " + id() + " was told to hold one of " + peers);
             }
         }
+        if (map != null) {
+            voter.group().getPeers().forEach(peer -> places.introduce(java.util.Map.of(peer.getId().toString(),
+                    peer.getAddress())));
+        }
         var slot = new Slot(voter, false);
         synchronized (this) {
             if (closed) {
@@ -870,6 +947,7 @@ final class RatisPointHost implements AutoCloseable {
         }
         if (newestGroups != null) {
             newestGroups.close();
+            places.close();
         }
         if (snapshots != null && snapshots.get() != null) {
             snapshots.get().close();
@@ -1007,6 +1085,11 @@ final class RatisPointHost implements AutoCloseable {
 
         /** Asks every node that this voter knows of: the first ones, those of its group and those of later groups. */
         NewestGroup.Asked ask() {
+            // All that this voter knew of may be gone, while another node of the map knows where the range is.
+            var elsewhere = places.newest(groupId().getUuid());
+            if (elsewhere != null) {
+                range.hear(elsewhere);
+            }
             var addresses = new java.util.TreeSet<String>();
             var known = new ArrayList<>(voter.group().getPeers());
             if (range.group() != null) {
