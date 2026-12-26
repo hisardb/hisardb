@@ -120,6 +120,7 @@ class SnapshotRoundsIT {
                 return complete;
             }, task -> Thread.ofVirtual().start(task));
             Thread.sleep(300);
+            stopped = first;
             cluster.hosts[first].close();
             cluster.hosts[first] = null;
             for (int group = 0; group < GROUPS; group++) {
@@ -254,6 +255,9 @@ class SnapshotRoundsIT {
     }
 
     /** Takes one snapshot, compares it with the chain of writes and gives its views back. */
+    /** The node that the test stops while scans go on, or -1. */
+    private volatile int stopped = -1;
+
     private void check(HostCluster cluster, SnapshotPeers node, int from, int count) throws Exception {
         int[] before;
         synchronized (written) {
@@ -269,11 +273,19 @@ class SnapshotRoundsIT {
             while (!cluster.id(host).toString().equals(part.node())) {
                 host++;
             }
-            var voter = cluster.node(host, from + i);
-            var view = voter.pages().resolve(part.token()).view();
-            read.add(value(voter, view.scanId()));
-            // Other scans of the round read the same snapshot and are not disturbed.
-            voter.scans().release(view.scanId());
+            try {
+                var voter = cluster.node(host, from + i);
+                var view = voter.pages().resolve(part.token()).view();
+                read.add(value(voter, view.scanId()));
+                // Other scans of the round read the same snapshot and are not disturbed.
+                voter.scans().release(view.scanId());
+            } catch (Exception failed) {
+                if (host != stopped) {
+                    throw failed;
+                }
+                // It had given its part. A client would find nobody there, and ask for a new snapshot.
+                throw new ExecutionException(new SnapshotRouter.SnapshotUnavailable("The node was stopped: " + failed));
+            }
         }
         for (int i = 0; i < count; i++) {
             assertTrue(read.get(i) >= before[from + i], "a snapshot has every write before its scan: " + read);
