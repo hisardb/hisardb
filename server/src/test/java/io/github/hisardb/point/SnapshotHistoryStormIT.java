@@ -71,7 +71,15 @@ class SnapshotHistoryStormIT {
         GROUP_LEADER_CUT_OFF,
         /** The coordinator and another node do not hear each other. The third one reaches both. */
         COORDINATOR_PARTED_FROM_A_LEADER,
-        GROUP_WITHOUT_QUORUM
+        GROUP_WITHOUT_QUORUM,
+        /** The operator moves a voter of a group to the node that has none (ADR 0014, M2B-06). */
+        VOTER_MOVED,
+        /** The same with the leader of the first group, whose node coordinates. */
+        COORDINATOR_MOVED,
+        /** The same, and any of the four nodes dies meanwhile. */
+        VOTER_MOVED_AND_NODE_KILLED,
+        /** A node loses what it has of a group for good, and gets a new voter of it. */
+        DISK_LOST
     }
 
     @TempDir
@@ -158,12 +166,12 @@ class SnapshotHistoryStormIT {
         private int starts;
         private final LongAdder noSnapshot = new LongAdder();
         private final LongAdder lostParts = new LongAdder();
-        private final long[] coordinated = new long[NODES];
+        private final long[] coordinated = new long[count];
         private final Map<Fault, Integer> met = new EnumMap<>(Fault.class);
         private volatile boolean ended;
 
         Run(Path directory, long seed) throws Exception {
-            super(directory, SECONDS + 1_200);
+            super(directory, SECONDS + 1_200, 1);
             this.seed = seed;
             random = new Random(seed);
         }
@@ -218,12 +226,12 @@ class SnapshotHistoryStormIT {
             for (int i = 0; i < WRITERS; i++) {
                 start(threads, "writer-" + i, new Writer(i));
             }
-            for (int i = 0; i < NODES * SCANNERS; i++) {
-                int node = i % NODES;
+            for (int i = 0; i < count * SCANNERS; i++) {
+                int node = i % count;
                 String name = "s" + i;
                 start(threads, "scanner-" + i, own -> scan(name, node, own));
             }
-            for (int i = 0; i < NODES; i++) {
+            for (int i = 0; i < count; i++) {
                 int node = i;
                 start(threads, "single-" + i, own -> scanOneGroup("o" + node, own));
                 start(threads, "reader-" + i, own -> get("g" + node, node, own));
@@ -241,11 +249,11 @@ class SnapshotHistoryStormIT {
         }
 
         private void check() throws Exception {
-            for (int node = 0; node < NODES; node++) {
+            for (int node = 0; node < count; node++) {
                 int asked = node;
                 until(() -> scan("last", asked, 0, LETTERS.length(), new Random(seed)), "node " + node + " opens a scan");
             }
-            for (int node = 0; node < NODES; node++) {
+            for (int node = 0; node < count; node++) {
                 count(node, true);
                 int asked = node;
                 until(() -> nodes.get(asked).ask("snapshots").startsWith("1 "), "nothing of a snapshot is left on node "
@@ -259,7 +267,8 @@ class SnapshotHistoryStormIT {
                     + writes.stream().filter(write -> write.end() == SnapshotHistory.UNKNOWN).count() + " scans="
                     + scans.size() + " of several groups=" + wide + " gets=" + gets.size() + " no snapshot=" + noSnapshot
                     + " lost parts=" + lostParts + " coordinated=" + Arrays.toString(coordinated) + " refused=" + refused
-                    + " faults=" + met + " dead path from=" + deadPathFrom + " draws=" + deadPaths
+                    + " faults=" + met + " groups="
+                    + Arrays.stream(places).map(Place::number).toList() + " commands repeated=" + commands + " dead path from=" + deadPathFrom + " draws=" + deadPaths
                     + " longest time without a snapshot=" + pause() + "ms checked in " + millis(System.nanoTime() - started) + "ms");
             assertTrue(violation.isEmpty(), () -> violation.orElseThrow());
             oneLeaderPerTerm();
@@ -346,7 +355,7 @@ class SnapshotHistoryStormIT {
 
         private void apply(Fault fault, int group, int pause) throws Exception {
             int coordinator = leaderOf(0);
-            int other = (coordinator + 1 + random.nextInt(NODES - 1)) % NODES;
+            int other = (coordinator + 1 + random.nextInt(count - 1)) % count;
             switch (fault) {
                 case COORDINATOR_KILLED -> {
                     count(coordinator, false);
@@ -359,7 +368,7 @@ class SnapshotHistoryStormIT {
                 case COORDINATOR_STANDS_STILL -> standStill(coordinator);
                 case OTHER_NODE_STANDS_STILL -> standStill(other);
                 case NODE_CUT_OFF -> {
-                    int node = random.nextInt(NODES);
+                    int node = random.nextInt(count);
                     for (int g = 0; g < LETTERS.length(); g++) {
                         cut(g, node);
                     }
@@ -380,9 +389,21 @@ class SnapshotHistoryStormIT {
                 }
                 case GROUP_WITHOUT_QUORUM -> {
                     int leader = leaderOf(group);
-                    cut(group, leader, (leader + 1) % NODES);
+                    cut(group, leader, otherVoter(group, leader));
                     TimeUnit.MILLISECONDS.sleep(1_500 + pause);
                     cut(group);
+                }
+                case VOTER_MOVED -> moveVoter(group, random);
+                case COORDINATOR_MOVED -> replace(0, coordinator, away(0), -1, 0);
+                case VOTER_MOVED_AND_NODE_KILLED -> {
+                    int dies = random.nextInt(count);
+                    count(dies, false);
+                    replace(group, voters(group)[random.nextInt(NODES)], away(group), dies, random.nextInt(3_000));
+                }
+                case DISK_LOST -> {
+                    int node = voters(group)[random.nextInt(NODES)];
+                    count(node, false);
+                    loseVoter(group, node, pause);
                 }
             }
         }
@@ -400,7 +421,7 @@ class SnapshotHistoryStormIT {
             for (int node : pair) {
                 command.append(' ').append(peers.get(node).getId());
             }
-            for (int node = 0; node < NODES; node++) {
+            for (int node = 0; node < count; node++) {
                 assertEquals("ok", nodes.get(node).ask(command.toString()));
             }
         }
@@ -410,7 +431,7 @@ class SnapshotHistoryStormIT {
         private void scan(String client, int node, Random random) throws Exception {
             int from = random.nextInt(LETTERS.length());
             boolean all = random.nextInt(3) == 0;
-            scan(client, random.nextInt(10) == 0 ? random.nextInt(NODES) : node, all ? 0 : from,
+            scan(client, random.nextInt(10) == 0 ? random.nextInt(count) : node, all ? 0 : from,
                     all ? LETTERS.length() : from + 1 + random.nextInt(LETTERS.length() - from), random);
             TimeUnit.MILLISECONDS.sleep(random.nextInt(30));
         }
@@ -441,7 +462,7 @@ class SnapshotHistoryStormIT {
                     TimeUnit.MILLISECONDS.sleep(random.nextInt(150));
                 }
                 var part = left.getLast();
-                var holder = nodes.get(IntStream.range(0, NODES).filter(i -> peers.get(i).getId().toString()
+                var holder = nodes.get(IntStream.range(0, count).filter(i -> peers.get(i).getId().toString()
                         .equals(part.getNode())).findFirst().orElseThrow());
                 try {
                     var ofPart = new HashMap<String, Integer>();
@@ -479,7 +500,7 @@ class SnapshotHistoryStormIT {
 
         /** What this does not reach ends with its lease. */
         private void close(ScanPart part) {
-            for (int i = 0; i < NODES; i++) {
+            for (int i = 0; i < count; i++) {
                 if (peers.get(i).getId().toString().equals(part.getNode())) {
                     try {
                         nodes.get(i).stub().withDeadlineAfter(1, TimeUnit.SECONDS).closeScan(CloseScanRequest.newBuilder()
@@ -570,7 +591,7 @@ class SnapshotHistoryStormIT {
                         return;
                     } catch (StatusRuntimeException unanswered) {
                         int hint = requireUsual(process, unanswered, millis(now() - start));
-                        node = hint >= 0 ? hint : random.nextInt(NODES);
+                        node = hint >= 0 ? hint : random.nextInt(count);
                         TimeUnit.MILLISECONDS.sleep(5 + random.nextInt(20));
                     }
                 }

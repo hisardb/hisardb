@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
@@ -42,6 +43,13 @@ abstract class PlacementProcesses implements AutoCloseable {
     /** What a node says about one of its voters. */
     record Voter(boolean leads, long term, long flushed, long applied, long reloads) {}
 
+    /** Where a group is now. */
+    record Place(long number, String raftGroup, int[] voters) {
+        boolean has(int node) {
+            return Arrays.stream(voters).anyMatch(voter -> voter == node);
+        }
+    }
+
     interface Condition {
         boolean holds() throws Exception;
     }
@@ -59,6 +67,9 @@ abstract class PlacementProcesses implements AutoCloseable {
     final Map<Status.Code, LongAdder> refused = new java.util.concurrent.ConcurrentHashMap<>();
     final long began = System.nanoTime();
     long installs;
+    final Place[] places = new Place[LETTERS.length()];
+    /** How often the operator had to repeat a command. */
+    final LongAdder commands = new LongAdder();
     private final int lifeSeconds;
 
     /** Options for the JVM of a node that starts now. */
@@ -88,6 +99,9 @@ abstract class PlacementProcesses implements AutoCloseable {
         var others = spares == 0 ? List.<RaftPeer>of() : PointFaultCluster.newPeers();
         for (int i = 0; i < spares; i++) {
             peers.add(RaftPeer.newBuilder().setId("spare-" + i).setAddress(others.get(i).getAddress()).build());
+        }
+        for (int group = 0; group < places.length; group++) {
+            places[group] = new Place(1, id(group), new int[] {0, 1, 2});
         }
         mapFile = Files.writeString(directory.resolve("map.yaml"), yaml(map));
     }
@@ -208,7 +222,77 @@ abstract class PlacementProcesses implements AutoCloseable {
 
     /** The nodes with the voters of a group. */
     int[] voters(int group) {
-        return IntStream.range(0, NODES).toArray();
+        return places[group].voters();
+    }
+
+    /** The node without a voter that counts for the group. It may have one that has ended, or one that waits. */
+    int away(int group) {
+        return IntStream.range(0, count).filter(node -> !places[group].has(node)).findFirst().orElseThrow();
+    }
+
+    int otherVoter(int group, int than) {
+        return Arrays.stream(voters(group)).filter(node -> node != than).findFirst().orElseThrow();
+    }
+
+    /** The operator's command, repeated until it says that it is done. {@code dies} is a node or -1. */
+    void replace(int group, int gone, int host, int dies, int after) throws Exception {
+        var before = places[group];
+        String command = "replace " + id(group) + " " + before.raftGroup() + " " + peers.get(gone).getId() + " 30";
+        var said = new java.util.concurrent.atomic.AtomicReference<String>();
+        assertEquals("ok", nodes.get(host).ask(command));
+        if (dies >= 0) {
+            TimeUnit.MILLISECONDS.sleep(after);
+            System.out.println("Node " + dies + " dies during the replacement of " + gone + " by " + host);
+            restart(200 + after / 4, dies);
+        }
+        until(() -> {
+            String result = nodes.get(host).ask("result " + id(group));
+            if (result.startsWith("ok")) {
+                said.set(result);
+                return true;
+            }
+            if (!result.equals("running")) {
+                assertFalse(result.contains("Refused"), result);
+                commands.increment();
+                assertEquals("ok", nodes.get(host).ask(command));
+            }
+            return false;
+        }, "group " + group + " has a voter on node " + host + " and not the one on " + gone);
+        String[] words = said.get().split(" ");
+        var now = Arrays.stream(words[3].split(",")).mapToInt(node -> IntStream.range(0, count)
+                .filter(i -> peers.get(i).getId().toString().equals(node)).findFirst().orElseThrow()).sorted().toArray();
+        places[group] = new Place(Long.parseLong(words[1]), words[2], now);
+        assertEquals(before.number() + 1, places[group].number(), "one step for one command");
+        assertTrue(places[group].has(host) && (gone == host || !places[group].has(gone)), said.get());
+    }
+
+    private void delete(int group, int node) throws Exception {
+        until(() -> {
+            if (!nodes.get(node).ask("voter " + id(group)).equals("ENDED")) {
+                return false;
+            }
+            assertEquals("ok", nodes.get(node).ask("delete " + id(group)));
+            until(() -> !nodes.get(node).ask("result " + id(group)).equals("running"), "the deletion ends");
+            return nodes.get(node).ask("voter " + id(group)).equals("NONE");
+        }, "the voter of group " + group + " on node " + node + " is deleted");
+    }
+
+    /** To the node that has none. The one that is left behind may be deleted. */
+    void moveVoter(int group, java.util.Random random) throws Exception {
+        int gone = voters(group)[random.nextInt(NODES)];
+        replace(group, gone, away(group), -1, 0);
+        if (random.nextBoolean()) {
+            delete(group, gone);
+        }
+    }
+
+    /** The node loses for good what it has of the group, and gets a new voter of it. */
+    void loseVoter(int group, int node, int pause) throws Exception {
+        nodes.get(node).kill();
+        CheckpointStage.deleteTree(root(node).resolve(id(group)));
+        TimeUnit.MILLISECONDS.sleep(pause);
+        start(node);
+        replace(group, node, node, -1, 0);
     }
 
     void awaitCaughtUp() throws Exception {

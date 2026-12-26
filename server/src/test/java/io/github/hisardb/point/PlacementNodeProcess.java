@@ -349,7 +349,8 @@ final class PlacementNodeProcess implements AutoCloseable {
             boolean idle = host.snapshots().ask(SnapshotCoordinator::idle);
             for (var range : map.ranges()) {
                 var node = host.node(range.groupId()).orElse(null);
-                idle &= node != null && !node.scans().hold().holds() && node.liveSnapshots() == 0;
+                // A node may have no voter of a range.
+                idle &= node == null || !node.scans().hold().holds() && node.liveSnapshots() == 0;
             }
             return (idle ? 1 : 0) + " " + host.snapshots().ask(SnapshotCoordinator::counters).taken();
         }
