@@ -49,8 +49,10 @@ abstract class PlacementProcesses implements AutoCloseable {
     final Path directory;
     final Path mapFile;
     final KeyspaceMap map;
-    final List<RaftPeer> peers = PointFaultCluster.newPeers();
-    final AtomicReferenceArray<PlacementNodeProcess> nodes = new AtomicReferenceArray<>(NODES);
+    /** The three nodes of the map, and then the spare ones. */
+    final List<RaftPeer> peers = new ArrayList<>(PointFaultCluster.newPeers());
+    final int count;
+    final AtomicReferenceArray<PlacementNodeProcess> nodes;
     final List<PlacementNodeProcess> everStarted = new ArrayList<>();
     final AtomicReference<Throwable> failure = new AtomicReference<>();
     final LongAdder hints = new LongAdder();
@@ -66,7 +68,14 @@ abstract class PlacementProcesses implements AutoCloseable {
 
     /** Every process ends by itself after {@code lifeSeconds}. */
     PlacementProcesses(Path directory, int lifeSeconds) throws Exception {
+        this(directory, lifeSeconds, 0);
+    }
+
+    /** With up to three {@code spares}, nodes that the map does not name and that get voters later. */
+    PlacementProcesses(Path directory, int lifeSeconds, int spares) throws Exception {
         this.directory = directory;
+        count = NODES + spares;
+        nodes = new AtomicReferenceArray<>(count);
         this.lifeSeconds = lifeSeconds;
         var ranges = new ArrayList<KeyspaceMap.Range>();
         var ids = peers.stream().map(peer -> peer.getId().toString()).toList();
@@ -76,6 +85,10 @@ abstract class PlacementProcesses implements AutoCloseable {
                     ids, ids.get(g % NODES)));
         }
         map = new KeyspaceMap(PointFaultCluster.newIncarnation(), 1, ranges);
+        var others = spares == 0 ? List.<RaftPeer>of() : PointFaultCluster.newPeers();
+        for (int i = 0; i < spares; i++) {
+            peers.add(RaftPeer.newBuilder().setId("spare-" + i).setAddress(others.get(i).getAddress()).build());
+        }
         mapFile = Files.writeString(directory.resolve("map.yaml"), yaml(map));
     }
 
@@ -98,7 +111,7 @@ abstract class PlacementProcesses implements AutoCloseable {
     }
 
     void startAll() throws Exception {
-        restart(0, 0, 1, 2);
+        restart(0, IntStream.range(0, count).toArray());
     }
 
     /** Kills the nodes and starts them at the same time: a node alone cannot elect anybody. */
@@ -165,7 +178,7 @@ abstract class PlacementProcesses implements AutoCloseable {
         var found = new AtomicInteger(-1);
         until(() -> {
             long term = -1;
-            for (int node = 0; node < NODES; node++) {
+            for (int node = 0; node < count; node++) {
                 var voter = state(node).get(group);
                 if (voter.leads() && voter.term() > term) {
                     term = voter.term();
@@ -178,7 +191,7 @@ abstract class PlacementProcesses implements AutoCloseable {
     }
 
     int busiest() {
-        return IntStream.range(0, NODES).boxed().max(java.util.Comparator.comparingLong(node ->
+        return IntStream.range(0, count).boxed().max(java.util.Comparator.comparingLong(node ->
                 state(node).stream().filter(Voter::leads).count())).orElseThrow();
     }
 
@@ -188,17 +201,23 @@ abstract class PlacementProcesses implements AutoCloseable {
         for (int node : away) {
             command.append(' ').append(peers.get(node).getId());
         }
-        for (int node = 0; node < NODES; node++) {
+        for (int node = 0; node < count; node++) {
             assertEquals("ok", nodes.get(node).ask(command.toString()));
         }
     }
 
+    /** The nodes with the voters of a group. */
+    int[] voters(int group) {
+        return IntStream.range(0, NODES).toArray();
+    }
+
     void awaitCaughtUp() throws Exception {
         until(() -> {
-            var states = IntStream.range(0, NODES).mapToObj(this::state).toList();
+            var states = IntStream.range(0, count).mapToObj(this::state).toList();
             for (int group = 0; group < LETTERS.length(); group++) {
                 int g = group;
-                if (states.getFirst().get(g).applied() < 0 || states.stream().map(state -> state.get(g))
+                var here = Arrays.stream(voters(g)).mapToObj(node -> states.get(node).get(g)).toList();
+                if (here.getFirst().applied() < 0 || here.stream()
                         .flatMapToLong(voter -> LongStream.of(voter.flushed(), voter.applied())).distinct()
                         .count() != 1) {
                     return false;
@@ -206,7 +225,7 @@ abstract class PlacementProcesses implements AutoCloseable {
             }
             return true;
         }, "every voter has applied everything");
-        IntStream.range(0, NODES).forEach(this::count);
+        IntStream.range(0, count).forEach(this::count);
     }
 
     void until(Condition condition, String what) throws Exception {
@@ -214,7 +233,7 @@ abstract class PlacementProcesses implements AutoCloseable {
         while (!condition.holds()) {
             throwFailure();
             assertTrue(System.nanoTime() < until, () -> "Timed out until " + what + "; nodes "
-                    + IntStream.range(0, NODES).mapToObj(this::state).toList());
+                    + IntStream.range(0, count).mapToObj(this::state).toList());
             TimeUnit.MILLISECONDS.sleep(50);
         }
     }
@@ -254,7 +273,7 @@ abstract class PlacementProcesses implements AutoCloseable {
             String leader = trailers == null ? null : trailers.get(PointRpcService.LEADER_HINT);
             if (leader != null) {
                 hints.increment();
-                return IntStream.range(0, NODES).filter(i -> peers.get(i).getId().toString().equals(leader))
+                return IntStream.range(0, count).filter(i -> peers.get(i).getId().toString().equals(leader))
                         .findFirst().orElseThrow();
             }
             return -1;
@@ -306,7 +325,7 @@ abstract class PlacementProcesses implements AutoCloseable {
             }
         }
         long groups = leaders.keySet().stream().map(key -> key.split(" ")[0]).distinct().count();
-        assertEquals(LETTERS.length(), groups, "the consoles name the leaders of every group");
+        assertTrue(groups >= LETTERS.length(), "the consoles name the leaders of every group: " + groups);
         int returns = 0;
         for (var process : everStarted) {
             returns += Files.readString(process.console()).split("which the keyspace map prefers", -1).length - 1;

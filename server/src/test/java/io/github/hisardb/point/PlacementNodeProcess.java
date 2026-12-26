@@ -181,6 +181,8 @@ final class PlacementNodeProcess implements AutoCloseable {
         }
 
         private static void run(String[] arguments) throws Exception {
+            // A voter is founded once, with its node. One that is gone later has lost its disk, and an operator replaces it.
+            boolean first = Files.notExists(Path.of(arguments[0]));
             Path root = Files.createDirectories(Path.of(arguments[0]));
             var map = KeyspaceMapFile.read(Path.of(arguments[1]),
                     ByteString.copyFrom(HexFormat.of().parseHex(arguments[2])));
@@ -198,6 +200,8 @@ final class PlacementNodeProcess implements AutoCloseable {
             var host = RatisPointHost.open(root, id, Integer.parseInt(own.substring(own.indexOf(':') + 1)), map,
                     properties -> {
                         HostCluster.installing(properties);
+                        properties.setInt(RatisPointHost.VOTERS_KEY, map.ranges().size());
+                        properties.setLong(RatisPointHost.PLACES_KEY, 1_000);
                         properties.setLong(RatisPointNode.PREFERRED_LEADER_AFTER_KEY, 3_000);
                         if (Boolean.getBoolean(SNAPSHOTS)) {
                             properties.setBoolean(RatisPointHost.SNAPSHOTS_KEY, true);
@@ -212,7 +216,10 @@ final class PlacementNodeProcess implements AutoCloseable {
                         RaftServerConfigKeys.Rpc.setTimeoutMin(properties, TimeDuration.valueOf(1, TimeUnit.SECONDS));
                         RaftServerConfigKeys.Rpc.setTimeoutMax(properties, TimeDuration.valueOf(2, TimeUnit.SECONDS));
                     }, null);
+            host.introduce(addresses);
             Map<UUID, Set<String>> cut = new ConcurrentHashMap<>();
+            var voters = new ConcurrentHashMap<UUID, RatisPointHost.Voter>();
+            var commands = new ConcurrentHashMap<UUID, String>();
             // Two nodes that do not hear each other, in every group.
             Set<String> parted = ConcurrentHashMap.newKeySet();
             var starting = new ArrayList<java.util.concurrent.FutureTask<Void>>();
@@ -226,11 +233,14 @@ final class PlacementNodeProcess implements AutoCloseable {
                                 && !cut.get(range.groupId()).contains(receiver.toString())
                                 && !(parted.contains(sender.toString()) && parted.contains(receiver.toString())
                                         && !sender.equals(receiver)));
+                voters.put(range.groupId(), voter);
                 // All at the same time, so that a node with many voters is not away for the sum of their starts.
                 var start = new java.util.concurrent.FutureTask<Void>(() -> {
-                    if (Files.exists(voter.directory().resolve(RangeDirectory.RECORD))) {
+                    if (Files.exists(voter.directory().resolve(RangeDirectory.DELETED))) {
+                        host.delete(voter);
+                    } else if (Files.exists(voter.directory().resolve(RangeDirectory.RECORD))) {
                         host.recover(voter);
-                    } else {
+                    } else if (first && range.voters().contains(id.toString())) {
                         host.found(voter);
                     }
                     return null;
@@ -258,8 +268,8 @@ final class PlacementNodeProcess implements AutoCloseable {
             }
             var server = host.serveLoopback(Clock.systemUTC());
             System.out.println(ANSWER + server.getPort());
-            var commands = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-            for (String line = commands.readLine(); line != null; line = commands.readLine()) {
+            var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+            for (String line = input.readLine(); line != null; line = input.readLine()) {
                 String[] words = line.split(" ");
                 switch (words[0]) {
                     // Every node hears which nodes are cut off from one group: "cut <group> [<node>...]".
@@ -284,6 +294,32 @@ final class PlacementNodeProcess implements AutoCloseable {
                         }
                         System.out.println(ANSWER + result);
                     }
+                    // The operator's commands take long, so they run aside: "replace <range> <group> <node> <seconds>".
+                    case "replace", "delete" -> {
+                        var range = UUID.fromString(words[1]);
+                        commands.put(range, "running");
+                        Thread.ofPlatform().daemon().name("operator-" + range).start(() -> {
+                            String result;
+                            try {
+                                if (words[0].equals("delete")) {
+                                    host.delete(voters.get(range));
+                                    result = "ok";
+                                } else {
+                                    var step = host.replace(voters.get(range), UUID.fromString(words[2]), words[3],
+                                            java.time.Duration.ofSeconds(Long.parseLong(words[4])));
+                                    result = "ok " + step.number() + " " + step.successor() + " " + String.join(",",
+                                            step.voters().stream().map(Succession.Voter::node).toList());
+                                }
+                            } catch (Exception failed) {
+                                result = "failed " + String.valueOf(failed).replace('\n', ' ');
+                            }
+                            System.out.println("The operator's " + String.join(" ", words) + ": " + result);
+                            commands.put(range, result);
+                        });
+                        System.out.println(ANSWER + "ok");
+                    }
+                    case "result" -> System.out.println(ANSWER + commands.getOrDefault(UUID.fromString(words[1]), "none"));
+                    case "voter" -> System.out.println(ANSWER + voterState(host, UUID.fromString(words[1])));
                     case "state" -> System.out.println(ANSWER + state(host, map));
                     case "checkpoint" -> {
                         String result = "ok";
@@ -316,6 +352,14 @@ final class PlacementNodeProcess implements AutoCloseable {
                 idle &= node != null && !node.scans().hold().holds() && node.liveSnapshots() == 0;
             }
             return (idle ? 1 : 0) + " " + host.snapshots().ask(SnapshotCoordinator::counters).taken();
+        }
+
+        private static String voterState(RatisPointHost host, UUID range) {
+            try {
+                return host.status(RaftGroupId.valueOf(range)).state().toString();
+            } catch (NullPointerException none) {
+                return "NONE";
+            }
         }
 
         /** For each group in key order: leader or not, term, flushed, applied, reloads of an installed base. */
