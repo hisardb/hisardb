@@ -2413,6 +2413,22 @@ final class RatisPointStateMachine extends BaseStateMachine {
     }
 
     /**
+     * Reads the base if the start did not do it, before the older copies of the state go. If it is damaged, this voter
+     * alone restarts and gets another one from a peer. Returns whether the base is whole, false also if given up.
+     */
+    boolean baseIsWhole(java.util.function.BooleanSupplier givenUp) throws IOException {
+        try {
+            checkpoints.readUnread(givenUp);
+            return true;
+        } catch (RatisPointNode.UnavailableException notWanted) {
+            return false;
+        } catch (StorageErrors.BaseDamaged | StorageErrors.CheckFailed damaged) {
+            failStopDivision("The base with which the voter went on is damaged", damaged);
+            return false;
+        }
+    }
+
+    /**
      * A close of a running node that the node did not start: Ratis closed the division by itself, for example after an
      * {@code Error} reached its state machine updater. The process would stay up without serving, so it fails stop (M1-04j).
      * A group removal already failed stop. A JVM pause beyond the Ratis close threshold closes the division too, so it

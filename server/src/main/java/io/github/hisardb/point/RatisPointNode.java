@@ -546,7 +546,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         }
     }
 
-    /** Says what a restart spent its time on. A large base is read more than once. */
+    /** Says what a restart spent its time on. */
     private static void logStart(RaftGroup group, Optional<CheckpointPublisher.Published> base, List<Long> at) {
         at.add(System.nanoTime());
         var took = new ArrayList<String>();

@@ -2071,7 +2071,7 @@ final class RatisPointHost implements AutoCloseable {
         /**
          * Runs on a thread of its own for an instance of a later group. Once this group has committed an entry it says so
          * to those who ask, and deletes the directories of the older groups (ADR 0014 decision 8). Until then one voter
-         * may hold the only copy of the state at the end.
+         * may hold the only copy of the state at the end. Before that it reads its base if the start did not.
          */
         private void forgetOlder(RatisPointNode serving) {
             try {
@@ -2089,6 +2089,9 @@ final class RatisPointHost implements AutoCloseable {
                         }
                         TimeUnit.MILLISECONDS.timedWait(this, 200);
                     }
+                }
+                if (!serving.machine().baseIsWhole(() -> closed || node != serving)) {
+                    return;
                 }
                 if (range.settled(number)) {
                     hook.at(groupId(), Step.FORGOTTEN);

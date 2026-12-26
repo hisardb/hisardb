@@ -99,9 +99,10 @@ final class CheckpointPublisher implements AutoCloseable {
     /**
      * What the process that published an image knows of it: its name, the digest of its manifest, and the stamps of its
      * files when they were read or matched. It lives in memory only, so it says nothing after a restart of the process.
+     * {@code allRead} is false if tables were matched with an older image: nobody may have read those for long.
      */
     record Evidence(String image, com.google.protobuf.ByteString manifestDigest,
-            Map<String, CheckpointStage.Stamp> stamps) {}
+            Map<String, CheckpointStage.Stamp> stamps, boolean allRead) {}
 
     /** Keeps one image in place, for example while it is transferred. */
     final class Pin implements AutoCloseable {
@@ -144,6 +145,23 @@ final class CheckpointPublisher implements AutoCloseable {
             }
         }
 
+        /**
+         * Reads the whole image and compares it with its manifest, without keeping others from this publisher.
+         * {@code givenUp} is asked before each file.
+         */
+        void read(java.util.function.BooleanSupplier givenUp) throws IOException {
+            synchronized (CheckpointPublisher.this) {
+                ensureUsable();
+                if (released) {
+                    throw new StorageErrors.Inactive("Checkpoint pin is closed");
+                }
+            }
+            if (!CheckpointStage.verify(published.directory(), identity, maxBytes, givenUp).manifest()
+                    .equals(published.manifest())) {
+                throw new StorageErrors.CheckFailed("The pinned checkpoint manifest changed after publication");
+            }
+        }
+
         @Override
         public void close() {
             synchronized (CheckpointPublisher.this) {
@@ -178,6 +196,9 @@ final class CheckpointPublisher implements AutoCloseable {
     private Map<String, CheckpointStage.Stamp> justRead;
     /** The stamps of the files of {@link #current} when each of them was read, or matched, or null if nobody knows. */
     private Map<String, CheckpointStage.Stamp> stamps;
+    /** Whether all files of {@link #current} were read when they had these stamps. */
+    private boolean allRead;
+    private boolean openedUnread;
     private final AtomicLong generation = new AtomicLong();
     private IOException failure;
     private boolean closed;
@@ -392,7 +413,7 @@ final class CheckpointPublisher implements AutoCloseable {
     }
 
     private Published publishChecked(Ticket ticket, Path realStage, CheckpointManifest manifest, boolean replaceEqual,
-            ImageCheck afterMove, boolean allRead) throws IOException {
+            ImageCheck afterMove, boolean readAll) throws IOException {
         if (manifest.totalBytes() > maxBytes) {
             throw new StorageErrors.CheckFailed("Checkpoint manifest exceeds the size limit");
         }
@@ -453,7 +474,8 @@ final class CheckpointPublisher implements AutoCloseable {
         }
         current = new Published(manifest.term(), manifest.index(), name, image, manifest);
         stamps = checked;
-        justRead = allRead ? checked : null;
+        allRead = readAll;
+        justRead = readAll ? checked : null;
         pruneSuperseded();
         return current;
     }
@@ -493,7 +515,12 @@ final class CheckpointPublisher implements AutoCloseable {
     synchronized Evidence evidence() throws IOException {
         ensureUsable();
         return current == null || stamps == null ? null : new Evidence(current.imageName(),
-                com.google.protobuf.ByteString.copyFrom(manifestDigest(current.directory())), stamps);
+                com.google.protobuf.ByteString.copyFrom(manifestDigest(current.directory())), stamps, allRead);
+    }
+
+    /** Whether this owner opened an image with evidence that names tables which nobody may have read for long. */
+    synchronized boolean openedUnread() {
+        return openedUnread;
     }
 
     private void recover(boolean pruneOnOpen, Evidence evidence) throws IOException {
@@ -524,6 +551,8 @@ final class CheckpointPublisher implements AutoCloseable {
             throw new StorageErrors.BaseDamaged("The published pointer names a missing checkpoint image");
         }
         var verified = trusted(evidence, record, image);
+        openedUnread = verified != null && !evidence.allRead();
+        allRead = !openedUnread;
         if (verified == null) {
             verified = CheckpointStage.verifyPublished(image, identity, legacyIdentity, maxBytes);
         }

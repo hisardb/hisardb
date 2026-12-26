@@ -311,14 +311,27 @@ class CheckpointPublisherTest {
         try (var publisher = open(root, evidence)) {
             assertEquals(published, publisher.current().orElseThrow());
             assertEquals(evidence, publisher.evidence());
+            assertFalse(evidence.allRead());
+            assertTrue(publisher.openedUnread());
+            try (var pin = publisher.pin()) {
+                assertThrows(RatisPointNode.UnavailableException.class, () -> pin.read(() -> true));
+                assertThrows(StorageErrors.BaseDamaged.class, () -> pin.read(() -> false));
+            }
         }
         assertThrows(StorageErrors.BaseDamaged.class, () -> open(root, null));
         assertThrows(StorageErrors.BaseDamaged.class, () -> open(root, older), "it is about another image");
         assertThrows(StorageErrors.BaseDamaged.class, () -> open(root, new CheckpointPublisher.Evidence(evidence.image(),
-                older.manifestDigest(), evidence.stamps())), "it is about another manifest");
+                older.manifestDigest(), evidence.stamps(), false)), "it is about another manifest");
         damage(published, true);
         try (var publisher = open(root, evidence)) {
             assertEquals(published, publisher.current().orElseThrow());
+            try (var pin = publisher.pin()) {
+                pin.read(() -> false);
+            }
+        }
+        try (var publisher = open(root, null)) {
+            assertFalse(publisher.openedUnread());
+            assertTrue(publisher.evidence().allRead());
         }
         damage(published, false);
         assertThrows(StorageErrors.BaseDamaged.class, () -> open(root, evidence), "a stamp differs");

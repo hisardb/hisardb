@@ -218,7 +218,9 @@ class SuccessorDirectoryTest {
             var written = range.takeWrittenBase();
             try (var images = CheckpointPublisher.open(range.groupDirectory().resolve(BaseRebuild.ROOT),
                     LocalCheckpoints.identity(range.group(), CLUSTER, OWNERSHIP), LocalCheckpoints.MAX_BYTES)) {
-                assertEquals(images.evidence(), written);
+                var read = images.evidence();
+                assertEquals(new CheckpointPublisher.Evidence(read.image(), read.manifestDigest(), read.stamps(), false),
+                        written);
             }
             assertNull(range.takeWrittenBase(), "only the first start goes without reading the base");
             requireSecondGroup(voter, range);

@@ -90,6 +90,71 @@ class ReplaceVoterIT {
         return java.util.Arrays.stream(hosts).mapToObj(host -> cluster.id(host).toString()).sorted().toList();
     }
 
+    /** Changes a byte of the largest table of the voter's image, in the first group, so that no stamp shows it. */
+    private static void damage(HostCluster cluster, int host) throws java.io.IOException {
+        try (var files = Files.walk(cluster.voterRoot(host, A).resolve("checkpoints"))) {
+            var table = files.filter(file -> file.toString().endsWith(".sst"))
+                    .max(java.util.Comparator.comparingLong(file -> file.toFile().length())).orElseThrow();
+            var modified = Files.getLastModifiedTime(table);
+            byte[] bytes = Files.readAllBytes(table);
+            bytes[bytes.length / 4] ^= 1;
+            Files.write(table, bytes);
+            Files.setLastModifiedTime(table, modified);
+        }
+    }
+
+    /**
+     * A voter that stays takes the digests of its tables from the image before and starts at once, so it does not notice
+     * that a table is damaged. It reads its base before it lets the older group go, and then gets another one from a peer.
+     */
+    @Test
+    void aDamagedTableIsFoundBeforeTheOldGroupGoes() throws Exception {
+        var written = new TreeMap<String, String>();
+        try (var cluster = started(written)) {
+            // Values that no compression makes smaller, so that the largest table is the one that holds them.
+            var random = new java.util.Random(1);
+            for (int i = 1; i <= 200; i++) {
+                byte[] noise = new byte[1_500];
+                random.nextBytes(noise);
+                String value = java.util.Base64.getEncoder().encodeToString(noise);
+                cluster.put(A, "a-noise-" + i, value, 1_000 + i);
+                written.put("a-noise-" + i, value);
+            }
+            cluster.awaitQuiet();
+            int leader = cluster.awaitLeader(A, -1);
+            int damaged = (leader + 1) % 3;
+            cluster.node(damaged, A).takeCheckpoint(30).orElseThrow();
+            var steps = new java.util.concurrent.ConcurrentLinkedQueue<RatisPointHost.Step>();
+            cluster.steps = (host, step) -> {
+                if (host == damaged) {
+                    if (step == RatisPointHost.Step.ENDED && steps.isEmpty()) {
+                        damage(cluster, damaged);
+                    }
+                    steps.add(step);
+                }
+            };
+            var step = replace(cluster, (leader + 2) % 3, SPARE, first(cluster));
+            cluster.await(() -> steps.contains(RatisPointHost.Step.FORGOTTEN), "the first group is deleted");
+            var order = List.copyOf(steps);
+            System.out.println("M2B-06 steps with a damaged table: " + order);
+            assertEquals(List.of(RatisPointHost.Step.ENDED, RatisPointHost.Step.FILLED, RatisPointHost.Step.LEFT,
+                    RatisPointHost.Step.MOVED), order.subList(0, 4), "nothing was noticed before it served");
+            assertTrue(order.contains(RatisPointHost.Step.RECOVERED), "it restarted: " + order);
+            cluster.fill(A, 2_000, 5, 100, written);
+            cluster.requireAll(A, written);
+            // Its new base is whole.
+            var voter = cluster.voter(damaged, A);
+            try (var images = Files.list(cluster.rangeRoot(damaged, A).resolve(RangeDirectory.GROUP_PREFIX + 2)
+                    .resolve("checkpoints").resolve("images"))) {
+                for (Path image : images.toList()) {
+                    CheckpointStage.verify(image, LocalCheckpoints.identity(step.group(), voter.incarnation(),
+                            voter.ownership()), LocalCheckpoints.MAX_BYTES);
+                }
+            }
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
     /** The leader itself goes, while a writer runs. Then the node that was left takes the place of another one. */
     @Test
     void oneCommandReplacesAVoterAndSaysSoAgain() throws Exception {

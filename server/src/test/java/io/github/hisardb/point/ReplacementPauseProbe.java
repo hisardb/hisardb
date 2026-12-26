@@ -121,6 +121,8 @@ final class ReplacementPauseProbe extends PlacementProcesses {
                 + ", command " + millis(serves - asked) + " ms, repeated " + (commands.sum() - repeated) + ", sizes MiB "
                 + sizes());
         report(kind + " copy", asked, from - TimeUnit.MILLISECONDS.toNanos(200));
+        // Meanwhile the voters that stay read their bases. The writes that waited are over after a second.
+        report(kind + " afterwards", from + pause + TimeUnit.SECONDS.toNanos(1), serves + TimeUnit.SECONDS.toNanos(5));
         // The voter that was left behind makes room for the next round.
         if (host != gone) {
             delete(0, gone);

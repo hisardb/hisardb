@@ -303,6 +303,18 @@ final class LocalCheckpoints implements AutoCloseable {
         return publisher.pinIfPublished();
     }
 
+    /**
+     * Makes up for a start that did not read its base: reads the published image, which is that base or shares its
+     * tables. Does nothing after a start that read it.
+     */
+    void readUnread(java.util.function.BooleanSupplier givenUp) throws IOException {
+        if (publisher.openedUnread()) {
+            try (var pin = publisher.pin()) {
+                pin.read(givenUp);
+            }
+        }
+    }
+
     Identity identity() {
         return identity;
     }
