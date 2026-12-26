@@ -254,13 +254,13 @@ class CopyInAdvanceIT {
                 CheckpointFetcher.fetch(address, identity, cluster.id(gone).toString(), 0,
                         directory.resolve("member-" + host), 1L << 30, Duration.ofSeconds(30));
                 for (var stranger : List.of(ByteString.EMPTY, ByteString.copyFromUtf8("short"))) {
-                    assertThrows(StorageErrors.TransferFailed.class, () -> CheckpointFetcher.fetch(address, identity,
+                    denied(() -> CheckpointFetcher.fetch(address, identity,
                             "stranger", 0, directory.resolve("stranger"), 1L << 30, Duration.ofSeconds(10),
                             Duration.ofSeconds(30), 0, ProcessLimits.single(), () -> false,
                             new CheckpointFetcher.Wish(stranger, CheckpointFetcher.Known.NOTHING)));
                 }
                 var other = LocalCheckpoints.identity(group, cluster.incarnation);
-                assertThrows(StorageErrors.TransferFailed.class, () -> CheckpointFetcher.fetch(address, other, "stranger", 0,
+                denied(() -> CheckpointFetcher.fetch(address, other, "stranger", 0,
                         directory.resolve("stranger"), 1L << 30, Duration.ofSeconds(10), Duration.ofSeconds(30), 0,
                         ProcessLimits.single(), () -> false, new CheckpointFetcher.Wish(id, CheckpointFetcher.Known.NOTHING)));
             }
@@ -277,6 +277,12 @@ class CopyInAdvanceIT {
             cluster.requireAll(A, written);
             assertEquals(List.of(), cluster.processStops);
         }
+    }
+
+    /** The source says no. The requester would find an image of another group out too, but only after it was sent. */
+    private static void denied(org.junit.jupiter.api.function.Executable fetch) {
+        var failure = assertThrows(StorageErrors.TransferFailed.class, fetch);
+        assertTrue(failure.getMessage().contains("PERMISSION_DENIED"), failure.getMessage());
     }
 
     /** A voter that was replaced comes back later: it copies the state of a group that it is not in. */
