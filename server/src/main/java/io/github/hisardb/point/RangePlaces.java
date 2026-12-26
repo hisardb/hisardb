@@ -233,8 +233,11 @@ final class RangePlaces implements AutoCloseable {
                 try {
                     var channel = channels.computeIfAbsent(target.getValue(),
                             address -> ManagedChannelBuilder.forTarget(address).usePlaintext().build());
+                    // As in NewestGroup.askOnce: a node that was away long is reached as soon as it is back.
+                    channel.resetConnectBackoff();
                     asked.put(target.getKey(), ClientCalls.futureUnaryCall(channel.newCall(CALL, CallOptions.DEFAULT
-                            .withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS)), request.toByteArray()));
+                            .withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS).withWaitForReady()),
+                            request.toByteArray()));
                 } catch (IllegalArgumentException noAddress) {
                     // gRPC takes less than a step does. The others are told.
                 }

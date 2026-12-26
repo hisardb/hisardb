@@ -131,6 +131,21 @@ class RangePlacesTest {
         assertTrue(known.getAsBoolean(), "the steps arrive");
     }
 
+    /** After some failures gRPC waits longer and longer before it connects again. One question gets through anyway. */
+    @Test
+    void aNodeThatWasAwayHearsTheFirstTimeAfterItIsBack() throws Exception {
+        var one = open("n1", incarnation);
+        one.introduce(Map.of("n2", addresses.get("n2")));
+        one.places().learn(step(LEFT, 2, "n1", "n2", "n4"));
+        for (long until = System.nanoTime() + 6_000_000_000L; System.nanoTime() < until;) {
+            one.places().exchange();
+            Thread.sleep(100);
+        }
+        var two = open("n2", incarnation);
+        one.places().exchange();
+        assertEquals(2, two.places().at(LEFT).number());
+    }
+
     /** The interval of these nodes is an hour. */
     @Test
     void whatAVoterHearsIsToldAtOnce() throws Exception {

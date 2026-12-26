@@ -965,6 +965,8 @@ The keyspace map keeps the first voters of each range for ever. After a replacem
 
 **Telling each other.** Every 10 s (`hisardb.point.places.interval-ms`), and at once when one of its voters hears of a step, a node sends the step to the newest group of each range that it knows to all nodes that it can reach (`hisardb.v1.RangePlaces/Exchange`). The answer has what the other one knows better. The higher number wins. A node can reach the first voters of its own voters' ranges, the voters that a step names, and the nodes that `RatisPointHost.introduce` or `startSnapshots` told it of. After a restart the voters of a range know its newest group and say so again. Only a node that [deleted its voter](#deleting-a-voter) has written it down.
 
+**A node that was away** is reached as soon as it is back, however long that took. The question that a waiting voter repeats every 500 ms may miss it once. The exchange here, and a question that counts by itself, as before a deletion, wait up to a second for the connection. gRPC alone would try again only after a growing time, up to two minutes (M1-61).
+
 **It is only a hint.** A step is committed before anybody tells of it, so what is said is never wrong and only possibly old. Whoever follows an old one reaches a node that refuses, or a group that has ended and answers nothing, and tries again.
 
 **Who uses it.**
@@ -982,6 +984,7 @@ The keyspace map keeps the first voters of each range for ever. After a replacem
 | A group ends twice while scans run from every node | `RangePlacesIT` |
 | A founding on a node whose voter was replaced and deleted, and on one that nobody of the range knows | `RangePlacesIT`, `RangePlacesTest` |
 | Old and new steps, a node that starts again, another cluster | `RangePlacesTest` |
+| A node that was away for some seconds is asked and told again | `NewestGroupTest`, `RangePlacesTest` |
 
 ### Requests, leaders and shared limits
 

@@ -128,6 +128,8 @@ final class Founding implements AutoCloseable {
     private Map<String, RangeDirectory.Held> ask() throws InterruptedException {
         refusals.clear();
         var calls = new LinkedHashMap<String, Future<byte[]>>();
+        // As in NewestGroup: a node that was away long is reached as soon as it is back.
+        others.values().forEach(ManagedChannel::resetConnectBackoff);
         others.forEach((node, channel) -> calls.put(node, ClientCalls.futureUnaryCall(channel.newCall(CALL,
                 CallOptions.DEFAULT.withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS)), request)));
         var answers = new HashMap<String, RangeDirectory.Held>();

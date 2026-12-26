@@ -73,13 +73,21 @@ final class NewestGroup implements AutoCloseable {
         }
     }
 
-    /** Sends the question to the nodes at {@code addresses} and does not wait. */
+    /**
+     * Sends the question to the nodes at {@code addresses} and does not wait. For one that is asked again soon: a node
+     * that was away may miss the first question after it is back.
+     */
     Asked ask(RangeDirectory range, Collection<String> addresses) {
-        return ask(range.ownership(), range.incarnation(), addresses);
+        return ask(range.ownership(), range.incarnation(), addresses, false);
+    }
+
+    /** The same for a question that counts by itself. A node that is away costs the whole deadline. */
+    Asked askOnce(RangeDirectory range, Collection<String> addresses) {
+        return ask(range.ownership(), range.incarnation(), addresses, true);
     }
 
     /** Also for a node that has nothing of the range. */
-    synchronized Asked ask(Ownership range, ByteString incarnation, Collection<String> addresses) {
+    synchronized Asked ask(Ownership range, ByteString incarnation, Collection<String> addresses, boolean once) {
         byte[] request = NewestGroupRequest.newBuilder().setRangeId(bytes(range.rangeId()))
                 .setIncarnation(incarnation).setMapDigest(range.mapDigest())
                 .setRequesterId(localId.toString()).build().toByteArray();
@@ -88,8 +96,11 @@ final class NewestGroup implements AutoCloseable {
             try {
                 var channel = channels.computeIfAbsent(address,
                         target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build());
-                answers.put(address, ClientCalls.futureUnaryCall(channel.newCall(CALL,
-                        CallOptions.DEFAULT.withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS)), request));
+                // Without this a node that comes back is not tried again for a growing time, up to two minutes.
+                channel.resetConnectBackoff();
+                var options = CallOptions.DEFAULT.withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS);
+                answers.put(address, ClientCalls.futureUnaryCall(
+                        channel.newCall(CALL, once ? options.withWaitForReady() : options), request));
             } catch (IllegalArgumentException noAddress) {
                 // gRPC takes less than a step does. This node gives no answer then, and the others are asked.
             }

@@ -588,7 +588,7 @@ final class RatisPointHost implements AutoCloseable {
                 elsewhere.voters().forEach(other -> addresses.add(other.address()));
             }
             addresses.remove(address());
-            var answers = NewestGroup.answers(newestGroups.ask(voter.ownership(), voter.incarnation(), addresses));
+            var answers = NewestGroup.answers(newestGroups.ask(voter.ownership(), voter.incarnation(), addresses, false));
             obstacle = null;
             if (answers.isEmpty()) {
                 // None of the first voters may be left. Their nodes know where the range went, and the next round asks there.
@@ -896,7 +896,7 @@ final class RatisPointHost implements AutoCloseable {
                 var asked = new java.util.LinkedHashMap<Slot, NewestGroup.Asked>();
                 for (var slot : slots.values()) {
                     if (slot.asksForNewest(round % roundsForEnded == 0)) {
-                        asked.put(slot, slot.ask());
+                        asked.put(slot, slot.ask(false));
                     }
                 }
                 for (var question : asked.entrySet()) {
@@ -1130,7 +1130,7 @@ final class RatisPointHost implements AutoCloseable {
         }
 
         /** Asks every node that this voter knows of: the first ones, those of its group and those of later groups. */
-        NewestGroup.Asked ask() {
+        NewestGroup.Asked ask(boolean once) {
             // All that this voter knew of may be gone, while another node of the map knows where the range is.
             var elsewhere = places.newest(groupId().getUuid());
             if (elsewhere != null) {
@@ -1143,7 +1143,7 @@ final class RatisPointHost implements AutoCloseable {
             }
             range.heard().forEach(step -> known.addAll(step.group().getPeers()));
             known.stream().filter(peer -> !peer.getId().equals(localId)).forEach(peer -> addresses.add(peer.getAddress()));
-            return newestGroups.ask(range, addresses);
+            return once ? newestGroups.askOnce(range, addresses) : newestGroups.ask(range, addresses);
         }
 
         /**
@@ -1152,7 +1152,7 @@ final class RatisPointHost implements AutoCloseable {
          */
         private boolean waitsForOne(Succession step, java.util.Set<String> unaware) throws InterruptedException {
             var asked = step.voters().stream().filter(voter -> unaware.contains(voter.node())).toList();
-            var answers = NewestGroup.answers(newestGroups.ask(range, asked.stream().map(Succession.Voter::address)
+            var answers = NewestGroup.answers(newestGroups.askOnce(range, asked.stream().map(Succession.Voter::address)
                     .toList()));
             boolean waits = false;
             for (var voter : asked) {
@@ -1525,7 +1525,7 @@ final class RatisPointHost implements AutoCloseable {
                     state = State.STARTING;
                 }
                 try {
-                    hear(NewestGroup.answers(ask()));
+                    hear(NewestGroup.answers(ask(true)));
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 }
@@ -1668,7 +1668,7 @@ final class RatisPointHost implements AutoCloseable {
          */
         private String objection() throws InterruptedException {
             var held = range.held();
-            var answers = NewestGroup.answers(ask());
+            var answers = NewestGroup.answers(ask(true));
             for (var answer : answers.values()) {
                 if (answer.newest() != null) {
                     range.hear(answer.newest());
