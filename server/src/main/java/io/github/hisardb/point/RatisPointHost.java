@@ -350,6 +350,32 @@ final class RatisPointHost implements AutoCloseable {
     }
 
     /**
+     * The operator's request that a voter which waits to be named copies the state of its range in advance, from a voter
+     * that stays when the one on node {@code gone} is replaced (ADR 0014 decision 6). The range goes on meanwhile. Asking
+     * again brings the copy up to date, which costs only the files that are new. It goes on in the background until
+     * {@link #copyOf} says that it ended; one that runs already is left alone.
+     */
+    void copyInAdvance(RaftGroupId range, String gone) throws IOException {
+        requireVoter(range).copyInAdvance(gone);
+    }
+
+    /** What a voter has copied in advance, whether it copies now, and why the last try failed. */
+    CopyStatus copyOf(RaftGroupId range) {
+        return requireVoter(range).copyStatus();
+    }
+
+    /** {@code copied} is null before the first copy is whole, and {@code failure} after a success. */
+    record CopyStatus(boolean running, RangeDirectory.Copy copied, Throwable failure) {}
+
+    private Slot requireVoter(RaftGroupId range) {
+        var slot = slots.get(range);
+        if (slot == null) {
+            throw new IllegalArgumentException("The node has no voter of the range " + range);
+        }
+        return slot;
+    }
+
+    /**
      * Recovers a voter from its directory, as a process start does. A founding that was under way goes on. Without a
      * voter here it fails: a node never gets one by itself.
      */
@@ -644,7 +670,10 @@ final class RatisPointHost implements AutoCloseable {
         /** The founding thread should end, because the operator gives up the voter. */
         private boolean stopFounding;
         /** A thread is about to join a later group. */
-        private boolean following;
+        private volatile boolean following;
+        /** The thread that copies a state in advance. */
+        private Thread copier;
+        private Throwable copyFailure;
         /** The step to a group that did not give this voter its state yet, once that was logged. */
         private Succession toldOf;
         /** The later groups whose state another node gave to this voter when it was asked last, the newest first. */
@@ -820,6 +849,10 @@ final class RatisPointHost implements AutoCloseable {
                 }
                 final State before;
                 synchronized (this) {
+                    while (copier != null) {
+                        // It gives up as soon as it sees that the voter joins.
+                        wait();
+                    }
                     before = state;
                     if (closed || before != State.PREPARED && before != State.FOUNDING && before != State.SERVING
                             && before != State.ENDED) {
@@ -874,6 +907,74 @@ final class RatisPointHost implements AutoCloseable {
             }
         }
 
+        void copyInAdvance(String gone) throws StorageErrors.Inactive {
+            synchronized (this) {
+                if (closed || following || state != State.PREPARED && state != State.ENDED) {
+                    throw new StorageErrors.Inactive("The voter of " + groupId() + " does not wait to be named: " + state);
+                }
+                if (copier == null) {
+                    copyFailure = null;
+                    copier = Thread.ofPlatform().daemon().name("hisardb-voter-copies-" + groupId())
+                            .start(() -> copy(gone));
+                }
+            }
+        }
+
+        synchronized CopyStatus copyStatus() {
+            return new CopyStatus(copier != null, range == null ? null : range.copied(), copyFailure);
+        }
+
+        private void copy(String gone) {
+            Throwable failure = null;
+            try {
+                var newest = range.newest();
+                var group = newest == null ? voter.group() : newest.group();
+                var sources = new ArrayList<>(group.getPeers().stream().filter(peer -> !peer.getId().equals(localId)
+                        && !peer.getId().toString().equals(gone)).toList());
+                preferSourceOfCopy(sources, peer -> peer.getId().toString());
+                for (var peer : sources) {
+                    try {
+                        range.copy(newest, peer.getId().toString(), RatisPointNode.copyFrom(peer.getAddress(), localId,
+                                range.held().voterId(), voter.directory(), tuning, limits, () -> closed || following));
+                        failure = null;
+                        break;
+                    } catch (IOException | RuntimeException failed) {
+                        if (StorageErrors.isIoError(failed)) {
+                            throw failed;
+                        }
+                        if (failure != null) {
+                            failed.addSuppressed(failure);
+                        }
+                        failure = failed;
+                        if (closed || following) {
+                            break;
+                        }
+                    }
+                }
+                if (failure != null) {
+                    LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " did not get a copy in advance",
+                            failure);
+                }
+            } catch (Throwable failed) {
+                failure = failed;
+                processStop.stop("The voter of " + groupId() + " could not copy a state in advance", failed);
+            } finally {
+                synchronized (this) {
+                    copyFailure = failure;
+                    copier = null;
+                    notifyAll();
+                }
+            }
+        }
+
+        /** The node that gave the copy in advance comes first, because its images share files with it. */
+        private <T> void preferSourceOfCopy(List<T> sources, java.util.function.Function<T, String> node) {
+            var copied = range.copied();
+            if (copied != null) {
+                sources.sort(java.util.Comparator.comparing(source -> !node.apply(source).equals(copied.node())));
+            }
+        }
+
         /**
          * Gets the state of one of these groups, of the newest one if possible. An I/O error of the own storage is thrown.
          */
@@ -882,8 +983,9 @@ final class RatisPointHost implements AutoCloseable {
                 if (closed || givenUp.getAsBoolean()) {
                     break;
                 }
-                var addresses = step.voters().stream().filter(other -> !other.node().equals(id()))
-                        .map(Succession.Voter::address).toList();
+                var others = new ArrayList<>(step.voters().stream().filter(other -> !other.node().equals(id())).toList());
+                preferSourceOfCopy(others, Succession.Voter::node);
+                var addresses = others.stream().map(Succession.Voter::address).toList();
                 try {
                     range.follow(step, RatisPointNode.sourceFrom(addresses, localId, voter.directory(), tuning, limits,
                             () -> closed || givenUp.getAsBoolean()));
@@ -1497,7 +1599,7 @@ final class RatisPointHost implements AutoCloseable {
                 RatisPointNode ending;
                 synchronized (this) {
                     notifyAll();
-                    while (supervisor != null || state == State.STARTING) {
+                    while (supervisor != null || copier != null || state == State.STARTING) {
                         wait();
                     }
                     state = State.CLOSED;

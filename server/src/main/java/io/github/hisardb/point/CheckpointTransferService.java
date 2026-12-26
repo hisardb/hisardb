@@ -31,7 +31,8 @@ import org.apache.ratis.thirdparty.io.grpc.stub.StreamObserver;
 /**
  * Serves the published checkpoint of this voter to a peer (ADR 0003). Ratis shades its gRPC, so the service is built
  * from the shaded types around a byte array marshaller and carries serialized Protobuf messages. A transfer pins the
- * image so a newer publication cannot remove it, and one transfer runs at a time.
+ * image so a newer publication cannot remove it. One transfer to a member runs at a time, and next to it one to a voter
+ * that copies the state before it is named (ADR 0014 decision 6).
  *
  * <p>The requester id is a claim: the peer endpoint has no transport authentication yet.
  */
@@ -54,6 +55,8 @@ final class CheckpointTransferService {
     private final Set<String> members;
     private volatile Hook hook;
     private final Semaphore transfers = new Semaphore(1);
+    /** Apart from the transfers to members: a copy in advance may take hours, and a member that installs cannot wait. */
+    private final Semaphore copies = new Semaphore(1);
     private final java.util.function.Consumer<Throwable> storageIoError;
     private volatile java.util.function.LongPredicate captureNewer = minimum -> false;
     private volatile StatusSource status;
@@ -133,8 +136,26 @@ final class CheckpointTransferService {
     }
 
     private boolean isMember(ByteString groupId, ByteString incarnation, ByteString voterDigest, String requester) {
+        return isThisGroup(groupId, incarnation, voterDigest) && members.contains(requester);
+    }
+
+    private boolean isThisGroup(ByteString groupId, ByteString incarnation, ByteString voterDigest) {
         return groupId.equals(identity.groupId()) && incarnation.equals(identity.incarnation())
-                && voterDigest.equals(identity.voterDigest()) && members.contains(requester);
+                && voterDigest.equals(identity.voterDigest());
+    }
+
+    /** A voter that may be named later takes a copy. Its node may be one of the group, with a new disk. */
+    private static boolean copies(CheckpointFetchRequest request) {
+        return !request.getPreparedVoterId().isEmpty();
+    }
+
+    private boolean mayFetch(CheckpointFetchRequest request) {
+        return copies(request)
+                ? isThisGroup(request.getGroupId(), request.getIncarnation(), request.getVoterDigest())
+                        && request.getPreparedVoterId().size() == VoterId.BYTES
+                        && io.github.hisardb.placement.KeyspaceMap.isNodeId(request.getRequesterId())
+                : isMember(request.getGroupId(), request.getIncarnation(), request.getVoterDigest(),
+                        request.getRequesterId());
     }
 
     private static void status(java.util.function.Function<ByteString, CheckpointTransferService> voters,
@@ -187,9 +208,12 @@ final class CheckpointTransferService {
             out.onError(Status.INVALID_ARGUMENT.withDescription("Malformed request").asRuntimeException());
             return;
         }
+        if (request.getKnownSha256Count() > CheckpointManifest.MAX_FILES) {
+            out.onError(Status.INVALID_ARGUMENT.withDescription("Too many known files").asRuntimeException());
+            return;
+        }
         var voter = voters.apply(request.getGroupId());
-        if (voter == null || !voter.isMember(request.getGroupId(), request.getIncarnation(), request.getVoterDigest(),
-                request.getRequesterId())) {
+        if (voter == null || !voter.mayFetch(request)) {
             out.onError(NOT_A_MEMBER.asRuntimeException());
             return;
         }
@@ -208,7 +232,8 @@ final class CheckpointTransferService {
             out.onError(Status.INTERNAL.withDescription("Could not serve the checkpoint").asRuntimeException());
             return;
         }
-        if (!transfers.tryAcquire()) {
+        var slot = copies(request) ? copies : transfers;
+        if (!slot.tryAcquire()) {
             out.onError(Status.UNAVAILABLE.withDescription("A transfer is already running").asRuntimeException());
             return;
         }
@@ -221,8 +246,9 @@ final class CheckpointTransferService {
             send(out, CheckpointFetchResponse.newBuilder().setHeader(CheckpointHeader.newBuilder()
                     .setTerm(published.term()).setIndex(published.index())
                     .setManifest(ByteString.copyFrom(published.manifest().encode()))).build());
+            var known = Set.copyOf(request.getKnownSha256List());
             for (var file : published.manifest().files()) {
-                if (!stream(out, published.data().resolve(file.name()), file)) {
+                if (!known.contains(file.sha256()) && !stream(out, published.data().resolve(file.name()), file)) {
                     return;
                 }
             }
@@ -237,7 +263,7 @@ final class CheckpointTransferService {
                 out.onError(Status.INTERNAL.withDescription("Could not serve the checkpoint").asRuntimeException());
             }
         } finally {
-            transfers.release();
+            slot.release();
         }
     }
 

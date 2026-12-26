@@ -606,14 +606,26 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     /** How a voter gets the state of a group that it joins: with the limits of a rebuild. */
     static SuccessorDirectory.Source sourceFrom(List<String> addresses, RaftPeerId localId, Path directory,
             Consumer<RaftProperties> tuning, ProcessLimits limits, java.util.function.BooleanSupplier givenUp) {
+        return sourceFrom(addresses, localId, directory, tuning, limits, limits.rebuilds(), ByteString.EMPTY, givenUp);
+    }
+
+    /** How a voter that was prepared copies a state before it is named (ADR 0014 decision 6). */
+    static SuccessorDirectory.Source copyFrom(String address, RaftPeerId localId, ByteString preparedId, Path directory,
+            Consumer<RaftProperties> tuning, ProcessLimits limits, java.util.function.BooleanSupplier givenUp) {
+        return sourceFrom(List.of(address), localId, directory, tuning, limits, limits.copies(), preparedId, givenUp);
+    }
+
+    private static SuccessorDirectory.Source sourceFrom(List<String> addresses, RaftPeerId localId, Path directory,
+            Consumer<RaftProperties> tuning, ProcessLimits limits, Turns turns, ByteString preparedId,
+            java.util.function.BooleanSupplier givenUp) {
         var properties = properties(directory, 0, tuning);
         var settings = rebuildSettings(properties, directory, limits.ofAll(storageReserve(properties)), limits,
                 givenUp);
-        return (identity, stage, maxBytes) -> {
+        return (identity, stage, maxBytes, known) -> {
             long until = System.nanoTime() + settings.deadline().toNanos();
             java.util.function.BooleanSupplier over = () -> givenUp.getAsBoolean() || System.nanoTime() - until >= 0;
             IOException failure = null;
-            try (var turn = limits.rebuilds().take(over)) {
+            try (var turn = turns.take(over)) {
                 if (turn == null) {
                     throw new UnavailableException("Another voter of this process fetches a state");
                 }
@@ -621,9 +633,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                     try {
                         return CheckpointFetcher.fetch(address, identity, localId.toString(), 1, stage, maxBytes,
                                 settings.idleTimeout(), Duration.ofNanos(Math.max(1, until - System.nanoTime())),
-                                settings.reserveBytes(), limits, givenUp);
+                                settings.reserveBytes(), limits, givenUp, new CheckpointFetcher.Wish(preparedId, known));
                     } catch (IOException failed) {
-                        if (StorageErrors.isIoError(failed)) {
+                        if (StorageErrors.isIoError(failed) || failed instanceof CheckpointFetcher.KnownDamaged) {
                             throw failed;
                         }
                         if (failure == null) {

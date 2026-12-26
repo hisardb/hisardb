@@ -19,6 +19,11 @@ message CheckpointFetchRequest {
   string requester_id = 4;
   // The lowest checkpoint index that is useful to the follower.
   int64 minimum_index = 5;
+  // Set by a voter that was prepared and copies the state before a next group names it (ADR 0014 decision 6): its voter
+  // ID. It is no member of the group yet, and nothing starts from what it gets.
+  bytes prepared_voter_id = 6;
+  // SHA-256 digests of files that the requester has already. The manifest still lists them, and they are not sent.
+  repeated bytes known_sha256 = 7;
 }
 
 message CheckpointFetchResponse {
@@ -36,7 +41,7 @@ message CheckpointHeader {
   bytes manifest = 3;
 }
 
-// Files follow in manifest order, each in consecutive chunks from offset zero.
+// Files follow in manifest order, each in consecutive chunks from offset zero. Known files are left out.
 message CheckpointFileChunk {
   string name = 1;
   int64 offset = 2;

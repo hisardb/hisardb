@@ -37,10 +37,11 @@ final class SuccessorDirectory {
         return beginAt(directory, successor, incarnation, new PointRecoveryWitness.Position(last.term(), last.index()));
     }
 
-    /** Gets a base of the group from one of its voters. */
+    /** Gets a base of the group from one of its voters. What is {@code known} need not be sent. */
     @FunctionalInterface
     interface Source {
-        CheckpointStage.Staged fetch(CheckpointManifest.Identity identity, Path stage, long maxBytes) throws IOException;
+        CheckpointStage.Staged fetch(CheckpointManifest.Identity identity, Path stage, long maxBytes,
+                CheckpointFetcher.Known known) throws IOException;
     }
 
     /**
@@ -48,7 +49,7 @@ final class SuccessorDirectory {
      * group before or a later one, because every voter of the new group begins with a base at that entry.
      */
     static PointRecoveryWitness.Position fetch(Path directory, Succession step, RaftPeerId localId, ByteString incarnation,
-            Ownership ownership, ByteString voterId, Source source) throws IOException {
+            Ownership ownership, ByteString voterId, Source source, CheckpointFetcher.Known known) throws IOException {
         var successor = step.group();
         VoterGenesis.writeSuccessor(directory, localId, successor, incarnation, ownership, voterId);
         PointRecoveryWitness.Position from;
@@ -56,7 +57,7 @@ final class SuccessorDirectory {
                 LocalCheckpoints.identity(successor, incarnation, ownership), LocalCheckpoints.MAX_BYTES)) {
             // The fetch compares the identity, which covers the group, and the digest of every file.
             var staged = source.fetch(LocalCheckpoints.identity(successor, incarnation, ownership),
-                    publisher.stagingDirectory().resolve("first-" + java.util.UUID.randomUUID()), publisher.maxBytes());
+                    publisher.stagingDirectory().resolve("first-" + java.util.UUID.randomUUID()), publisher.maxBytes(), known);
             var published = publisher.publish(publisher.begin(), staged.directory());
             from = new PointRecoveryWitness.Position(published.term(), published.index());
         }

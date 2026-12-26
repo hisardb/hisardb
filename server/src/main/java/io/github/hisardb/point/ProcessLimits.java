@@ -65,6 +65,8 @@ final class ProcessLimits implements AutoCloseable {
     private final Turns fetches = new Turns(1);
     /** Apart from the installs: the fetch of a rebuild may take half an hour, and a waiting install stops a voter. */
     private final Turns rebuilds = new Turns(1);
+    /** Apart from the rebuilds: a copy in advance may take hours, and a voter that rebuilds is one less in its group. */
+    private final Turns copies = new Turns(1);
     /** One, because the writes of a group wait while its leadership moves. */
     private final Turns handovers = new Turns(1);
     /** The answers that rounds of snapshots over several groups keep back. */
@@ -79,6 +81,10 @@ final class ProcessLimits implements AutoCloseable {
     private int images;
     /** Whether a compaction step runs, which may use all the room it found. Guarded by this. */
     private boolean stepRuns;
+    /** Whether an image kept a compaction step off since the last one began. Guarded by this. */
+    private boolean stepWaits;
+    /** A step that was refused looks again within this time, or it is not needed any more. */
+    private static final long STEP_LOOKS_AGAIN_NANOS = java.time.Duration.ofSeconds(2).toNanos();
 
     /** The free space that an arriving image will use. */
     final class Claim implements AutoCloseable {
@@ -205,6 +211,10 @@ final class ProcessLimits implements AutoCloseable {
         return rebuilds;
     }
 
+    Turns copies() {
+        return copies;
+    }
+
     Turns handovers() {
         return handovers;
     }
@@ -258,10 +268,22 @@ final class ProcessLimits implements AutoCloseable {
     /** Whether a compaction step may use the free space now. If so, {@link #endStep} must follow. */
     synchronized boolean beginStep() {
         if (stepRuns || images > 0) {
+            stepWaits |= images > 0;
             return false;
         }
         stepRuns = true;
+        stepWaits = false;
+        notifyAll();
         return true;
+    }
+
+    /** Between two claims of a copy that is not urgent: lets a compaction step begin that they kept off. */
+    synchronized void letStepGoFirst(java.util.function.BooleanSupplier givenUp) throws InterruptedException {
+        long until = System.nanoTime() + STEP_LOOKS_AGAIN_NANOS;
+        while (stepWaits && System.nanoTime() - until < 0 && !givenUp.getAsBoolean()) {
+            wait(50);
+        }
+        stepWaits = false;
     }
 
     synchronized void endStep() {
@@ -271,7 +293,7 @@ final class ProcessLimits implements AutoCloseable {
 
     /** Whether no voter holds or waits for a turn or claims space. */
     boolean idle() {
-        return checkpoints.idle() && compactions.idle() && fetches.idle() && rebuilds.idle()
+        return checkpoints.idle() && compactions.idle() && fetches.idle() && rebuilds.idle() && copies.idle()
                 && handovers.idle() && spaceIsFree();
     }
 

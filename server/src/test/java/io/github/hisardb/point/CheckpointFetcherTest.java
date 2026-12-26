@@ -255,6 +255,71 @@ class CheckpointFetcherTest {
         assertEquals("mine", Files.readString(stage.resolve("keep")));
     }
 
+    private CheckpointStage.Staged receive(List<CheckpointFetchResponse> messages, Path stage, ByteString preparedId,
+            CheckpointFetcher.Known known) throws IOException {
+        return CheckpointFetcher.receive(messages.iterator(), IDENTITY, 0, stage, LIMIT, 1L << 20, ProcessLimits.single(),
+                () -> false, new CheckpointFetcher.Wish(preparedId, known));
+    }
+
+    /** The files of an earlier copy are linked. One that is known and sent anyway is an error, as is one left out. */
+    @Test
+    void knownFilesAreLinkedAndNotExpected() throws Exception {
+        for (var prepared : List.of(ByteString.EMPTY, id(1, 1))) {
+            Path earlier = temp.resolve("earlier-" + prepared.size());
+            receive(messages(), earlier, prepared, CheckpointFetcher.Known.NOTHING);
+            var table = files().stream().filter(file -> file.name().endsWith(".sst")).findFirst().orElseThrow();
+            // Under another name, because names of different images may differ.
+            Path data = Files.createDirectory(temp.resolve("known-" + prepared.size()));
+            Files.createLink(data.resolve("000777.sst"), earlier.resolve(CheckpointStage.DATA).resolve(table.name()));
+            var known = new CheckpointFetcher.Known(data,
+                    List.of(new CheckpointManifest.FileEntry("000777.sst", table.length(), table.sha256())));
+            var without = messages();
+            without.removeIf(message -> message.hasChunk() && message.getChunk().getName().equals(table.name()));
+            Path stage = temp.resolve("linked-" + prepared.size());
+            assertEquals(published.manifest(), receive(without, stage, prepared, known).manifest());
+            assertEquals(fingerprint(published.directory()), fingerprint(stage));
+            assertTrue(Files.isSameFile(data.resolve("000777.sst"),
+                    stage.resolve(CheckpointStage.DATA).resolve(table.name())));
+
+            Path refused = temp.resolve("refused-" + prepared.size());
+            assertThrows(StorageErrors.TransferFailed.class, () -> receive(messages(), refused, prepared, known));
+            assertFalse(Files.exists(refused));
+            assertThrows(StorageErrors.TransferFailed.class,
+                    () -> receive(without, refused, prepared, CheckpointFetcher.Known.NOTHING));
+            assertFalse(Files.exists(refused));
+        }
+    }
+
+    /** Damage of a known file is told from damage of what arrives, because only a transfer without it can succeed. */
+    @Test
+    void aKnownFileThatIsDamagedOrLostIsNamed() throws Exception {
+        var table = files().stream().filter(file -> file.name().endsWith(".sst")).findFirst().orElseThrow();
+        var without = messages();
+        without.removeIf(message -> message.hasChunk() && message.getChunk().getName().equals(table.name()));
+        Path data = Files.createDirectory(temp.resolve("known"));
+        byte[] bytes = Files.readAllBytes(published.data().resolve(table.name()));
+        bytes[bytes.length / 2] ^= 1;
+        Files.write(data.resolve(table.name()), bytes);
+        var known = new CheckpointFetcher.Known(data, List.of(table));
+        Path stage = temp.resolve("stage");
+        assertThrows(CheckpointFetcher.KnownDamaged.class, () -> receive(without, stage, ByteString.EMPTY, known));
+        assertFalse(Files.exists(stage));
+        Files.delete(data.resolve(table.name()));
+        assertThrows(CheckpointFetcher.KnownDamaged.class, () -> receive(without, stage, ByteString.EMPTY, known));
+        assertFalse(Files.exists(stage));
+    }
+
+    /** A copy in advance needs the room for all of it before the first file. */
+    @Test
+    void aCopyInAdvanceThatDoesNotFitIsRefusedAtOnce() throws Exception {
+        Path stage = temp.resolve("full");
+        long usable = Files.getFileStore(temp).getUsableSpace();
+        assertThrows(StorageSpace.SpaceLow.class, () -> CheckpointFetcher.receive(stream(), IDENTITY, 0, stage, LIMIT,
+                usable * 2, ProcessLimits.single(), () -> false,
+                new CheckpointFetcher.Wish(id(1, 1), CheckpointFetcher.Known.NOTHING)));
+        assertFalse(Files.exists(stage));
+    }
+
     private void assertDoesNotThrowReceive(long minimum, String name) throws Exception {
         var staged = CheckpointFetcher.receive(stream(), IDENTITY, minimum, temp.resolve(name), LIMIT);
         assertEquals(published.index(), staged.manifest().index());

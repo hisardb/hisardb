@@ -42,6 +42,10 @@ import org.apache.ratis.protocol.RaftPeerId;
  * <p>A first voter goes through four durable steps, and a stop between any two is continued: the founding was asked for,
  * the voter has its ID, it has fixed the IDs of all three first voters, it has begun.
  *
+ * <p>Next to the groups there may be one copy of a group's state that this voter was not in, fetched before a step names it
+ * (ADR 0014 decision 6). Nothing ever starts from it. It only saves the transfer of the files that the state of the next
+ * group still has.
+ *
  * <p>A voter that comes later is prepared instead: it only draws its ID, and waits until a step to a next group names it.
  */
 final class RangeDirectory implements AutoCloseable {
@@ -59,6 +63,8 @@ final class RangeDirectory implements AutoCloseable {
     private static final String ABANDONED_PREFIX = "abandoned-";
     /** The directory of a next group while it is filled. Nobody has begun in it. */
     static final String NEXT_PREFIX = "next-";
+    static final String COPY_PREFIX = "copied-";
+    private static final String COPYING = "copying";
     private static final String TEMP = ".tmp";
     private static final int RECORD_MAGIC = 0x48535252; // HSRR
     private static final int VOTERS_MAGIC = 0x48535256; // HSRV
@@ -70,7 +76,7 @@ final class RangeDirectory implements AutoCloseable {
     private static final int MAX_VOTERS_BYTES = 64 * 1024;
 
     /** The durable steps of a founding, of giving one up, and of going on in the next group. */
-    enum Step { ASKED, PREPARED, FIXED, BEGUN, MOVED, FORGOTTEN, FILLED, APPEARED, RAISED }
+    enum Step { ASKED, PREPARED, FIXED, BEGUN, MOVED, FORGOTTEN, FILLED, APPEARED, RAISED, COPIED }
 
     /** Test seam: runs after a step is durable, and before anybody can learn of it. */
     @FunctionalInterface
@@ -100,6 +106,26 @@ final class RangeDirectory implements AutoCloseable {
         }
     }
 
+    /**
+     * A copy in advance, whole and verified when it came.
+     *
+     * @param number of the group whose state it is
+     * @param serial higher than that of the copy before
+     * @param node that gave it: its next image shares most files with it, the one of another node none
+     */
+    record Copy(long number, long serial, String node, Path directory, CheckpointManifest manifest) {
+        private static final java.util.regex.Pattern NAME =
+                java.util.regex.Pattern.compile(COPY_PREFIX + "([1-9][0-9]{0,17})-([1-9][0-9]{0,17})-(.+)");
+
+        CheckpointFetcher.Known known() {
+            return new CheckpointFetcher.Known(directory.resolve(CheckpointStage.DATA), manifest.files());
+        }
+
+        private static String name(long number, long serial, String node) {
+            return COPY_PREFIX + number + "-" + serial + "-" + node;
+        }
+    }
+
     private final Path root;
     private final DirectoryLock lock;
     private final RaftPeerId localId;
@@ -119,6 +145,8 @@ final class RangeDirectory implements AutoCloseable {
     private volatile long serving;
     /** The step that ended the group with the number before its own, as far as this voter knows. Not durable. */
     private volatile Succession end;
+    /** The copy in advance that is here, or null. */
+    private volatile Copy copy;
     /** Whoever owned the directory does not change it any more: another owner may have it. */
     private boolean closed;
 
@@ -349,6 +377,94 @@ final class RangeDirectory implements AutoCloseable {
 
     private void waitToBeNamed() throws IOException {
         place = new Place(0, null, null, null, new Held(readWaiting(), null, false, 0));
+        findCopy();
+    }
+
+    /**
+     * Copies the state of {@code step}'s group, or of the first one if that is null, before this voter is named. An
+     * earlier copy makes this cheap if {@code node} gave it too, and is replaced only by a whole one. It holds no lock
+     * while it copies. The caller makes sure that nobody else copies meanwhile and that the voter joins no group.
+     */
+    void copy(Succession step, String node, SuccessorDirectory.Source source) throws IOException {
+        long number = step == null ? 1 : step.number();
+        var group = step == null ? first : step.group();
+        Path copying = root.resolve(COPYING);
+        final Copy earlier;
+        synchronized (this) {
+            requireOpen();
+            var now = held();
+            if (now == null || number <= now.number() || step != null && !step.rangeId().equals(ownership.rangeId())) {
+                throw new StorageErrors.CheckFailed("The voter of " + ownership.rangeId() + " needs no copy of the group "
+                        + number);
+            }
+            CheckpointStage.deleteTree(copying);
+            earlier = copy;
+        }
+        final CheckpointStage.Staged staged;
+        try {
+            staged = source.fetch(LocalCheckpoints.identity(group, incarnation, ownership), copying,
+                    LocalCheckpoints.MAX_BYTES, known(earlier));
+        } catch (CheckpointFetcher.KnownDamaged damaged) {
+            dropCopy();
+            throw damaged;
+        }
+        synchronized (this) {
+            requireOpen();
+            long serial = earlier == null ? 1 : earlier.serial() + 1;
+            Path target = root.resolve(Copy.name(number, serial, node));
+            Files.move(copying, target, ATOMIC_MOVE);
+            StoreGenerations.syncDirectory(root);
+            hook.at(Step.COPIED);
+            copy = new Copy(number, serial, node, target, staged.manifest());
+            if (earlier != null) {
+                CheckpointStage.deleteTree(earlier.directory());
+            }
+        }
+    }
+
+    private static CheckpointFetcher.Known known(Copy copy) {
+        return copy == null ? CheckpointFetcher.Known.NOTHING : copy.known();
+    }
+
+    /** The copy in advance that is here, or null. */
+    Copy copied() {
+        return copy;
+    }
+
+    private synchronized void dropCopy() throws IOException {
+        requireOpen();
+        copy = null;
+        removeAll(COPY_PREFIX);
+    }
+
+    /** Takes the newest copy that can still help, and removes the others and what a stop left of one. */
+    private void findCopy() throws IOException {
+        copy = null;
+        var found = new ArrayList<Copy>();
+        try (var directories = Files.newDirectoryStream(root, COPY_PREFIX + "*")) {
+            for (Path directory : directories) {
+                var name = Copy.NAME.matcher(directory.getFileName().toString());
+                if (name.matches() && Long.parseLong(name.group(1)) > place.number()) {
+                    try {
+                        // The files are compared when they are used.
+                        found.add(new Copy(Long.parseLong(name.group(1)), Long.parseLong(name.group(2)), name.group(3),
+                                directory, CheckpointManifest.decode(Files.readAllBytes(directory.resolve(
+                                        CheckpointStage.MANIFEST)))));
+                        continue;
+                    } catch (StorageErrors.CheckFailed | StorageErrors.BaseDamaged | NoSuchFileException useless) {
+                        LOG.log(System.Logger.Level.WARNING, "A copy in advance is damaged and is removed: " + directory,
+                                useless);
+                    }
+                }
+                CheckpointStage.deleteTree(directory);
+            }
+        }
+        found.sort(java.util.Comparator.comparingLong(Copy::serial));
+        for (var older : found.subList(0, Math.max(0, found.size() - 1))) {
+            CheckpointStage.deleteTree(older.directory());
+        }
+        CheckpointStage.deleteTree(root.resolve(COPYING));
+        copy = found.isEmpty() ? null : found.getLast();
     }
 
     /** For a voter whose record says that it never began. */
@@ -501,8 +617,14 @@ final class RangeDirectory implements AutoCloseable {
         }
         if (!exists(groupDirectory(step.number()))) {
             appear(step, filling -> {
-                var from = SuccessorDirectory.fetch(filling, step, localId, incarnation, ownership, now.voterId(),
-                        source);
+                final PointRecoveryWitness.Position from;
+                try {
+                    from = SuccessorDirectory.fetch(filling, step, localId, incarnation, ownership, now.voterId(), source,
+                            known(copy));
+                } catch (CheckpointFetcher.KnownDamaged damaged) {
+                    dropCopy();
+                    throw damaged;
+                }
                 if (!now.begun() && now.number() > 0) {
                     // It will never begin in the first group. Without this, a record of 0 next to a later group is refused.
                     storeWaiting(now.voterId());
@@ -715,6 +837,7 @@ final class RangeDirectory implements AutoCloseable {
             StoreGenerations.syncDirectory(root);
         }
         place = next.with(entered);
+        findCopy();
     }
 
     /** The step that led to a group and the position of the state that it began with. */

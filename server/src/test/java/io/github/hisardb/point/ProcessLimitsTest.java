@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import com.google.protobuf.ByteString;
 import java.nio.file.Path;
@@ -212,6 +213,36 @@ class ProcessLimitsTest {
             }
             assertTrue(limits.beginStep());
             limits.endStep();
+            assertTrue(limits.idle());
+        }
+    }
+
+    /** A copy that takes hours claims file by file, and a compaction step that it kept off runs between two files. */
+    @Test
+    void aCopyInAdvanceLetsAWaitingStepGoFirst() throws Exception {
+        try (var limits = ProcessLimits.shared(2, new RaftProperties())) {
+            limits.letStepGoFirst(() -> fail("nobody waits"));
+            try (var file = limits.claim(() -> 100, 10, () -> false)) {
+                assertFalse(limits.beginStep());
+            }
+            var next = new java.util.concurrent.FutureTask<>(() -> {
+                limits.letStepGoFirst(() -> false);
+                return limits.claim(() -> 100, 10, () -> false);
+            });
+            Thread.ofPlatform().start(next);
+            Thread.sleep(200);
+            assertFalse(next.isDone());
+            assertTrue(limits.beginStep(), "the copy keeps off until the step has begun");
+            limits.endStep();
+            next.get(10, java.util.concurrent.TimeUnit.SECONDS).close();
+            limits.letStepGoFirst(() -> fail("the step had its turn"));
+
+            // A step that is not needed any more does not hold the copy up for good.
+            try (var file = limits.claim(() -> 100, 10, () -> false)) {
+                assertFalse(limits.beginStep());
+            }
+            limits.letStepGoFirst(() -> false);
+            limits.letStepGoFirst(() -> fail("nobody waits any more"));
             assertTrue(limits.idle());
         }
     }

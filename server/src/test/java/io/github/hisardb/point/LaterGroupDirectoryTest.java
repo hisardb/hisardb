@@ -15,8 +15,10 @@ import static io.github.hisardb.point.SuccessorDirectoryTest.refused;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import com.google.protobuf.ByteString;
 import java.io.IOException;
@@ -81,7 +83,8 @@ class LaterGroupDirectoryTest {
         }
 
         /** What the voter on node a has published in the second group, as a transfer brings it. */
-        CheckpointStage.Staged fetch(CheckpointManifest.Identity identity, Path stage, long maxBytes) throws IOException {
+        CheckpointStage.Staged fetch(CheckpointManifest.Identity identity, Path stage, long maxBytes,
+                CheckpointFetcher.Known known) throws IOException {
             try (var images = CheckpointPublisher.open(other.root.resolve("group-2").resolve(BaseRebuild.ROOT), identity,
                     maxBytes)) {
                 Path image = images.current().orElseThrow().directory();
@@ -175,6 +178,116 @@ class LaterGroupDirectoryTest {
         }
     }
 
+    /** What the voter on node a has published in the first group. */
+    private static CheckpointStage.Staged firstGroup(Joining joining, CheckpointManifest.Identity identity, Path stage)
+            throws IOException {
+        Path image = joining.other.image().published().directory();
+        try (var walk = Files.walk(image)) {
+            for (Path file : walk.toList()) {
+                Files.copy(file, stage.resolve(image.relativize(file).toString()));
+            }
+        }
+        return CheckpointStage.verify(stage, identity, LocalCheckpoints.MAX_BYTES);
+    }
+
+    private static List<String> copies(Path root) throws IOException {
+        try (var names = Files.list(root)) {
+            return names.map(file -> file.getFileName().toString()).filter(name -> name.startsWith("cop")).sorted().toList();
+        }
+    }
+
+    /** A copy in advance is no state to begin with. It outlives a restart, and goes when the voter has joined. */
+    @Test
+    void aCopyInAdvanceIsKnownWhenTheVoterJoins() throws Exception {
+        try (var joining = joining(Kind.PREPARED)) {
+            final CheckpointManifest manifest;
+            try (var range = joining.open(NO_HOOK)) {
+                assertNull(range.copied());
+                assertThrows(StorageErrors.TransferFailed.class, () -> range.copy(null, "a", (identity, stage, max, known) -> {
+                    Files.createDirectory(stage);
+                    throw new StorageErrors.TransferFailed("gone", null);
+                }));
+                assertNull(range.copied());
+                range.copy(null, "a", (identity, stage, max, known) -> {
+                    assertEquals(CheckpointFetcher.Known.NOTHING, known);
+                    assertEquals(LocalCheckpoints.identity(FIRST, CLUSTER, OWNERSHIP), identity);
+                    return firstGroup(joining, identity, stage);
+                });
+                manifest = range.copied().manifest();
+                assertEquals(List.of("copied-1-1-a"), copies(joining.root));
+                assertEquals(new RangeDirectory.Held(joining.id, null, false, 0), range.held(), "it is in no group");
+                // One that fails leaves the earlier one.
+                assertThrows(StorageErrors.TransferFailed.class, () -> range.copy(null, "a", (identity, stage, max, known) -> {
+                    assertEquals(manifest.files(), known.files());
+                    throw new StorageErrors.TransferFailed("gone", null);
+                }));
+                assertEquals(1, range.copied().serial());
+                range.copy(null, "node-b", (identity, stage, max, known) -> firstGroup(joining, identity, stage));
+                assertEquals(List.of("copied-1-2-node-b"), copies(joining.root));
+                // What it was named for later is its own group's state, never this one.
+                refused("needs no copy", () -> range.copy(new Succession(THIRD, THIRD, SECOND, 2, joining.step.voters(), "b"),
+                        "a", (identity, stage, max, known) -> fail()));
+            }
+            try (var range = joining.open(NO_HOOK)) {
+                assertEquals(new RangeDirectory.Copy(1, 2, "node-b", joining.root.toAbsolutePath()
+                        .resolve("copied-1-2-node-b"), manifest), range.copied());
+                range.follow(joining.step, (identity, stage, max, known) -> {
+                    assertEquals(manifest.files(), known.files());
+                    assertTrue(Files.exists(known.data().resolve(manifest.files().getFirst().name())));
+                    return joining.fetch(identity, stage, max, known);
+                });
+                joining.requireJoined(range);
+                assertNull(range.copied());
+                assertEquals(List.of(), copies(joining.root));
+                refused("needs no copy", () -> range.copy(null, "a", (identity, stage, max, known) -> fail()));
+                refused("needs no copy", () -> range.copy(joining.step, "a", (identity, stage, max, known) -> fail()));
+            }
+        }
+    }
+
+    /** What a stop can leave, and what a disk can do to a copy that nothing reads for a long time. */
+    @Test
+    void aCopyThatIsOfNoUseIsRemoved() throws Exception {
+        try (var joining = joining(Kind.PREPARED)) {
+            try (var range = joining.open(step -> {
+                if (step == RangeDirectory.Step.COPIED) {
+                    throw new IOException("stop");
+                }
+            })) {
+                assertEquals("stop", assertThrows(IOException.class, () -> range.copy(null, "a",
+                        (identity, stage, max, known) -> firstGroup(joining, identity, stage))).getMessage());
+            }
+            try (var range = joining.open(NO_HOOK)) {
+                assertEquals(1, range.copied().serial(), "it was whole");
+            }
+            // A stop before the older one was deleted, and one in the middle of a copy.
+            Path one = joining.root.resolve("copied-1-1-a");
+            Path two = joining.root.resolve("copied-1-2-a");
+            Files.createDirectory(two);
+            Files.copy(one.resolve(CheckpointStage.MANIFEST), two.resolve(CheckpointStage.MANIFEST));
+            Files.createDirectory(joining.root.resolve("copying"));
+            try (var range = joining.open(NO_HOOK)) {
+                assertEquals(2, range.copied().serial());
+                assertEquals(List.of("copied-1-2-a"), copies(joining.root));
+                refused("damaged", () -> range.follow(joining.step, (identity, stage, max, known) -> {
+                    throw new CheckpointFetcher.KnownDamaged(new IOException("damaged"));
+                }));
+                assertNull(range.copied(), "the next try takes every file");
+                assertEquals(List.of(), copies(joining.root));
+                range.copy(null, "a", (identity, stage, max, known) -> firstGroup(joining, identity, stage));
+            }
+            byte[] manifest = Files.readAllBytes(one.resolve(CheckpointStage.MANIFEST));
+            manifest[manifest.length / 2] ^= 1;
+            Files.write(one.resolve(CheckpointStage.MANIFEST), manifest);
+            try (var range = joining.open(NO_HOOK)) {
+                assertNull(range.copied());
+                assertEquals(List.of(), copies(joining.root));
+                joining.follow(range);
+                joining.requireJoined(range);
+            }
+        }
+    }
+
     /** Until the state is here and whole the voter is what it was. */
     @ParameterizedTest
     @EnumSource(Kind.class)
@@ -185,12 +298,12 @@ class LaterGroupDirectoryTest {
             try (var range = joining.open(NO_HOOK)) {
                 var held = range.held();
                 assertEquals("gone", assertThrows(StorageErrors.TransferFailed.class, () -> range.follow(joining.step,
-                        (identity, stage, maxBytes) -> {
+                        (identity, stage, maxBytes, known) -> {
                             throw new StorageErrors.TransferFailed("gone", null);
                         })).getMessage());
-                refused("", () -> range.follow(joining.step, (identity, stage, maxBytes) -> {
+                refused("", () -> range.follow(joining.step, (identity, stage, maxBytes, known) -> {
                     // The state of the group that ended.
-                    return joining.fetch(LocalCheckpoints.identity(FIRST, CLUSTER, OWNERSHIP), stage, maxBytes);
+                    return joining.fetch(LocalCheckpoints.identity(FIRST, CLUSTER, OWNERSHIP), stage, maxBytes, known);
                 }));
                 assertEquals(held, range.held());
             }
