@@ -249,7 +249,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2B-03c is done** (December 26, 2026): a voter that the step names goes on in the next group by itself, also after a crash or a restart in the middle ([going on in the next group](features/point-reference.md#going-on-in-the-next-group)).
 
-**Resume:** M2B-03d, the new voter and the one that missed the end (branch `m2b-03d`, in verification). Then the rest of M2B in the [backlog](BACKLOG.md), beginning with the copy in advance (branch `m2b-04a`). Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
+**M2B-03, M2B-04 and M2B-05 are done** (December 26, 2026): an operator replaces a voter with one command, deletes what is left behind, and nodes and clients find the range where it is now ([replacing a voter](features/point-reference.md#replacing-a-voter)).
+
+**Resume:** M2B-06 on branch `m2b-06`. The pause of a replacement grows with the state, 10 to 14.5 s with 2 GiB, against what [ADR 0014](adr/0014-membership-change.md) expects ([measurement](research/2026-12-26-replacement-pause.md)). First action: time each step between the end of the group and the first write of the next one. Also check the disk fault run of the newest push to `main`. Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
