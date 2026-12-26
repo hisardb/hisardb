@@ -81,14 +81,19 @@ final class LocalCheckpoints implements AutoCloseable {
 
     static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation, Ownership ownership,
             CheckpointPublisher.Hook hook) throws IOException {
+        return openPublisher(root, group, incarnation, ownership, hook, null);
+    }
+
+    static CheckpointPublisher openPublisher(Path root, RaftGroup group, ByteString incarnation, Ownership ownership,
+            CheckpointPublisher.Hook hook, CheckpointPublisher.Evidence evidence) throws IOException {
         // A manifest v1 names no range. No build wrote one for a group with a keyspace map.
         return CheckpointPublisher.open(root, identity(group, incarnation, ownership),
-                ownership == null ? legacyIdentity(group, incarnation) : null, MAX_BYTES, hook, false);
+                ownership == null ? legacyIdentity(group, incarnation) : null, MAX_BYTES, hook, false, evidence);
     }
 
     /** For an identity with a range, which no old build wrote. */
     static CheckpointPublisher openPublisher(Path root, Identity identity) throws IOException {
-        return CheckpointPublisher.open(root, identity, null, MAX_BYTES, cut -> {}, false);
+        return CheckpointPublisher.open(root, identity, null, MAX_BYTES, cut -> {}, false, null);
     }
 
     /** {@link #identity(RaftGroup, ByteString, Ownership)} for a cluster without a keyspace map. */

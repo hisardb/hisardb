@@ -96,6 +96,13 @@ final class CheckpointPublisher implements AutoCloseable {
         }
     }
 
+    /**
+     * What the process that published an image knows of it: its name, the digest of its manifest, and the stamps of its
+     * files when they were read or matched. It lives in memory only, so it says nothing after a restart of the process.
+     */
+    record Evidence(String image, com.google.protobuf.ByteString manifestDigest,
+            Map<String, CheckpointStage.Stamp> stamps) {}
+
     /** Keeps one image in place, for example while it is transferred. */
     final class Pin implements AutoCloseable {
         private final Published published;
@@ -169,6 +176,8 @@ final class CheckpointPublisher implements AutoCloseable {
     private Published current;
     /** The stamps of the files of {@link #current} if all of them were read just now, for its first use; otherwise null. */
     private Map<String, CheckpointStage.Stamp> justRead;
+    /** The stamps of the files of {@link #current} when each of them was read, or matched, or null if nobody knows. */
+    private Map<String, CheckpointStage.Stamp> stamps;
     private final AtomicLong generation = new AtomicLong();
     private IOException failure;
     private boolean closed;
@@ -225,12 +234,16 @@ final class CheckpointPublisher implements AutoCloseable {
      */
     static CheckpointPublisher open(Path root, Identity identity, long maxBytes, Hook hook, boolean pruneOnOpen)
             throws IOException {
-        return open(root, identity, null, maxBytes, hook, pruneOnOpen);
+        return open(root, identity, null, maxBytes, hook, pruneOnOpen, null);
     }
 
-    /** Supplies the legacy identity only for validating a base already named by this root's pointer. */
+    /**
+     * Supplies the legacy identity only for validating a base already named by this root's pointer. With {@code evidence}
+     * of the published image, only the stamps of its files are compared; if they differ, or it is about another image,
+     * the image is read as always.
+     */
     static CheckpointPublisher open(Path root, Identity identity, Identity legacyIdentity, long maxBytes, Hook hook,
-            boolean pruneOnOpen) throws IOException {
+            boolean pruneOnOpen, Evidence evidence) throws IOException {
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(hook, "hook");
         if (legacyIdentity != null && (!legacyIdentity.groupId().equals(identity.groupId())
@@ -244,7 +257,7 @@ final class CheckpointPublisher implements AutoCloseable {
         CheckpointPublisher owner = acquire(absolute, identity, legacyIdentity, maxBytes, hook);
         try {
             owner.requireOwnedDirectories();
-            owner.recover(pruneOnOpen);
+            owner.recover(pruneOnOpen, evidence);
             return owner;
         } catch (IOException | RuntimeException | Error failure) {
             owner.release(failure);
@@ -319,7 +332,7 @@ final class CheckpointPublisher implements AutoCloseable {
                 throw new StorageErrors.CheckFailed("The staged image changed after its manifest was checked");
             }
             return verified.stamps();
-        });
+        }, true);
     }
 
     /**
@@ -334,7 +347,7 @@ final class CheckpointPublisher implements AutoCloseable {
         return publishChecked(ticket, realStage, verified.manifest(), false, image -> {
             CheckpointStage.checkStamps(image, identity, verified.manifest(), verified.stamps());
             return verified.stamps();
-        });
+        }, true);
     }
 
     /**
@@ -360,14 +373,13 @@ final class CheckpointPublisher implements AutoCloseable {
         CheckpointStage.checkSealed(realStage, identity, sealed);
         return publishChecked(ticket, realStage, sealed.manifest(), replaceEqual, image -> {
             CheckpointStage.checkSealed(image, identity, sealed);
-            // The tables that it shares with the image before were not read.
-            return null;
-        });
+            return sealed.stamps();
+        }, false);
     }
 
     @FunctionalInterface
     private interface ImageCheck {
-        /** Returns the stamps of the files if all of them were read, otherwise null. */
+        /** Returns the stamps of the files. */
         Map<String, CheckpointStage.Stamp> check(Path image) throws IOException;
     }
 
@@ -380,7 +392,7 @@ final class CheckpointPublisher implements AutoCloseable {
     }
 
     private Published publishChecked(Ticket ticket, Path realStage, CheckpointManifest manifest, boolean replaceEqual,
-            ImageCheck afterMove) throws IOException {
+            ImageCheck afterMove, boolean allRead) throws IOException {
         if (manifest.totalBytes() > maxBytes) {
             throw new StorageErrors.CheckFailed("Checkpoint manifest exceeds the size limit");
         }
@@ -408,12 +420,12 @@ final class CheckpointPublisher implements AutoCloseable {
         String name = "image-" + String.format("%020d", manifest.index()) + "-" + UUID.randomUUID();
         Path image = images.resolve(name);
         Path pointerTmp = root.resolve(POINTER_TMP);
-        final Map<String, CheckpointStage.Stamp> read;
+        final Map<String, CheckpointStage.Stamp> checked;
         try {
             CheckpointStage.deleteTree(pointerTmp);
             Files.move(realStage, image, ATOMIC_MOVE);
             hook.at(Cut.IMAGE_MOVED);
-            read = afterMove.check(image);
+            checked = afterMove.check(image);
             CheckpointStage.syncImage(image);
             force(images);
             force(staging);
@@ -440,7 +452,8 @@ final class CheckpointPublisher implements AutoCloseable {
             throw failure;
         }
         current = new Published(manifest.term(), manifest.index(), name, image, manifest);
-        justRead = read;
+        stamps = checked;
+        justRead = allRead ? checked : null;
         pruneSuperseded();
         return current;
     }
@@ -473,7 +486,17 @@ final class CheckpointPublisher implements AutoCloseable {
         }
     }
 
-    private void recover(boolean pruneOnOpen) throws IOException {
+    /**
+     * What a later owner in the same process needs to open the published image without reading it, or null. The caller
+     * closes this publisher and hands it over at once.
+     */
+    synchronized Evidence evidence() throws IOException {
+        ensureUsable();
+        return current == null || stamps == null ? null : new Evidence(current.imageName(),
+                com.google.protobuf.ByteString.copyFrom(manifestDigest(current.directory())), stamps);
+    }
+
+    private void recover(boolean pruneOnOpen, Evidence evidence) throws IOException {
         CheckpointStage.deleteTree(root.resolve(POINTER_TMP));
         // Anything under staging was never published, including a RocksDB checkpoint.tmp left by a crash.
         try (var entries = Files.newDirectoryStream(staging)) {
@@ -500,7 +523,10 @@ final class CheckpointPublisher implements AutoCloseable {
         } catch (java.nio.file.NoSuchFileException missing) {
             throw new StorageErrors.BaseDamaged("The published pointer names a missing checkpoint image");
         }
-        var verified = CheckpointStage.verifyPublished(image, identity, legacyIdentity, maxBytes);
+        var verified = trusted(evidence, record, image);
+        if (verified == null) {
+            verified = CheckpointStage.verifyPublished(image, identity, legacyIdentity, maxBytes);
+        }
         CheckpointManifest manifest = verified.manifest();
         if (manifest.term() != record.term() || manifest.index() != record.index()
                 || !MessageDigest.isEqual(manifestDigest(image), record.manifestDigest())) {
@@ -509,8 +535,29 @@ final class CheckpointPublisher implements AutoCloseable {
         current = new Published(record.term(), record.index(), record.imageName(), image, manifest);
         // A legacy manifest has another identity than this publisher, so its image is read again.
         justRead = manifest.isLegacy() ? null : verified.stamps();
+        stamps = verified.stamps();
         if (pruneOnOpen) {
             pruneSuperseded();
+        }
+    }
+
+    /** The image as {@code evidence} describes it, or null if it has to be read. An I/O error is thrown. */
+    private CheckpointStage.Staged trusted(Evidence evidence, PointerRecord record, Path image) throws IOException {
+        if (evidence == null || !evidence.image().equals(record.imageName())
+                || !MessageDigest.isEqual(evidence.manifestDigest().toByteArray(), record.manifestDigest())) {
+            return null;
+        }
+        try {
+            var manifest = CheckpointStage.readManifest(image, identity);
+            CheckpointStage.checkStamps(image, identity, manifest, evidence.stamps());
+            return manifest.totalBytes() > maxBytes ? null
+                    : new CheckpointStage.Staged(image, manifest, evidence.stamps());
+        } catch (IOException changed) {
+            if (StorageErrors.isIoError(changed)) {
+                throw changed;
+            }
+            // Reading it finds out what is wrong with it.
+            return null;
         }
     }
 

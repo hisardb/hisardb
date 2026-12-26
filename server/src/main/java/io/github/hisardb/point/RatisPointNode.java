@@ -184,7 +184,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      * the group has ended, maybe more than once, and must not block.
      */
     record Hosting(PeerServer peers, FailStop failStop, ProcessLimits limits, String preferredLeader,
-            Membership membership, Consumer<Succession> ended, java.util.function.BooleanSupplier baseNotNeeded) {}
+            Membership membership, Consumer<Succession> ended, java.util.function.BooleanSupplier baseNotNeeded,
+            CheckpointPublisher.Evidence writtenBase) {}
 
     /**
      * A failure after Ratis was asked to add the division. Its files and threads may be in use, so nothing was closed:
@@ -296,7 +297,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                     // ADR 0011 decision 9: a new token starts a new limit window without any edit of the record.
                     RebuildRecord.applyReset(directory, resetToken, rebuild.clock().millis(), rebuild.events());
                 }
-                publisher = openOrRebuild(directory, log, localId, group, incarnation, ownership, publisherHook, rebuild);
+                publisher = openOrRebuild(directory, log, localId, group, incarnation, ownership, publisherHook, rebuild,
+                        hosting == null ? null : hosting.writtenBase());
                 base = publisher.current();
                 started.add(System.nanoTime());
                 // Without a pointer the images may belong to a lost base. The specification allows an empty base
@@ -586,8 +588,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      * purge allows without a published base (ADR 0011 decision 2). Every other failure is thrown as before.
      */
     private static CheckpointPublisher openOrRebuild(Path directory, Path log, RaftPeerId localId, RaftGroup group,
-            ByteString incarnation, Ownership ownership, CheckpointPublisher.Hook hook, BaseRebuild.Settings settings)
-            throws IOException {
+            ByteString incarnation, Ownership ownership, CheckpointPublisher.Hook hook, BaseRebuild.Settings settings,
+            CheckpointPublisher.Evidence evidence) throws IOException {
         Path root = directory.resolve(BaseRebuild.ROOT);
         if (BaseRebuild.prepare(directory)) {
             BaseRebuild.rebuild(directory, log, group, incarnation, ownership, localId, LOG_BATCH_BYTES,
@@ -595,7 +597,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         }
         CheckpointPublisher publisher;
         try {
-            publisher = LocalCheckpoints.openPublisher(root, group, incarnation, ownership, hook);
+            publisher = LocalCheckpoints.openPublisher(root, group, incarnation, ownership, hook, evidence);
         } catch (StorageErrors.BaseDamaged damaged) {
             BaseRebuild.rebuild(directory, log, group, incarnation, ownership, localId, LOG_BATCH_BYTES, damaged.getMessage(),
                     settings);

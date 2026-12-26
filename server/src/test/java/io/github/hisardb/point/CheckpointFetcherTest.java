@@ -312,7 +312,7 @@ class CheckpointFetcherTest {
     /** Reading a large image again takes long, and a voter that closes or joins does not wait for it. */
     @Test
     void anImageThatIsNotWantedAnyMoreIsNotVerified() throws Exception {
-        for (int asks : List.of(0, files().size(), 2 * files().size())) {
+        for (int asks : List.of(0, files().size(), 2 * files().size() - 1)) {
             var left = messages().iterator();
             var asked = new java.util.concurrent.atomic.AtomicInteger();
             Path stage = temp.resolve("unwanted-" + asks);

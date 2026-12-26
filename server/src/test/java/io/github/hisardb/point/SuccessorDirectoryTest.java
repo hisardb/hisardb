@@ -3,6 +3,7 @@ package io.github.hisardb.point;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -214,9 +215,16 @@ class SuccessorDirectoryTest {
             var before = files(voter.root.resolve("group-1"));
             voter.succeed(range);
             assertEquals(before, files(voter.root.resolve("group-1")));
+            var written = range.takeWrittenBase();
+            try (var images = CheckpointPublisher.open(range.groupDirectory().resolve(BaseRebuild.ROOT),
+                    LocalCheckpoints.identity(range.group(), CLUSTER, OWNERSHIP), LocalCheckpoints.MAX_BYTES)) {
+                assertEquals(images.evidence(), written);
+            }
+            assertNull(range.takeWrittenBase(), "only the first start goes without reading the base");
             requireSecondGroup(voter, range);
             range.close();
             try (var again = voter.open(NO_HOOK)) {
+                assertNull(again.takeWrittenBase());
                 requireSecondGroup(voter, again);
                 assertThrows(IllegalStateException.class, again::begin);
                 assertThrows(StorageErrors.CheckFailed.class, again::abandon);

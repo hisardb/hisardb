@@ -24,17 +24,21 @@ final class SuccessorDirectory {
      */
     record Image(CheckpointPublisher.Published published, CheckpointManifest.Identity identity) {}
 
+    /** Where the state that the group begins with ends, and what this process knows of the base that holds it. */
+    record Begin(PointRecoveryWitness.Position from, CheckpointPublisher.Evidence base) {}
+
     /**
      * Fills {@code directory}, which exists and is empty. Everything in it is durable when this returns; the name of the
      * directory itself is up to the caller. The tables of the image are linked, not copied.
      */
-    static PointRecoveryWitness.Position fill(Path directory, Succession step, RaftPeerId localId, ByteString incarnation,
+    static Begin fill(Path directory, Succession step, RaftPeerId localId, ByteString incarnation,
             Ownership ownership, ByteString voterId, Image image, StoreMemory memory) throws IOException {
         var successor = step.group();
         VoterGenesis.writeSuccessor(directory, localId, successor, incarnation, ownership, voterId);
         var last = image.published();
-        base(directory, step, LocalCheckpoints.identity(successor, incarnation, ownership), image, memory);
-        return beginAt(directory, successor, incarnation, new PointRecoveryWitness.Position(last.term(), last.index()));
+        var base = base(directory, step, LocalCheckpoints.identity(successor, incarnation, ownership), image, memory);
+        return new Begin(beginAt(directory, successor, incarnation,
+                new PointRecoveryWitness.Position(last.term(), last.index())), base);
     }
 
     /** Gets a base of the group from one of its voters. What is {@code known} need not be sent. */
@@ -48,11 +52,12 @@ final class SuccessorDirectory {
      * Like {@link #fill}, but with a base that a voter of the new group has published. It holds the last entry of the
      * group before or a later one, because every voter of the new group begins with a base at that entry.
      */
-    static PointRecoveryWitness.Position fetch(Path directory, Succession step, RaftPeerId localId, ByteString incarnation,
+    static Begin fetch(Path directory, Succession step, RaftPeerId localId, ByteString incarnation,
             Ownership ownership, ByteString voterId, Source source, CheckpointFetcher.Known known) throws IOException {
         var successor = step.group();
         VoterGenesis.writeSuccessor(directory, localId, successor, incarnation, ownership, voterId);
-        PointRecoveryWitness.Position from;
+        final PointRecoveryWitness.Position from;
+        final CheckpointPublisher.Evidence base;
         try (var publisher = CheckpointPublisher.create(directory.resolve(BaseRebuild.ROOT),
                 LocalCheckpoints.identity(successor, incarnation, ownership), LocalCheckpoints.MAX_BYTES)) {
             // The fetch compares the identity, which covers the group, and the digest of every file.
@@ -60,8 +65,9 @@ final class SuccessorDirectory {
                     publisher.stagingDirectory().resolve("first-" + java.util.UUID.randomUUID()), publisher.maxBytes(), known);
             var published = publisher.publish(publisher.begin(), staged);
             from = new PointRecoveryWitness.Position(published.term(), published.index());
+            base = publisher.evidence();
         }
-        return beginAt(directory, successor, incarnation, from);
+        return new Begin(beginAt(directory, successor, incarnation, from), base);
     }
 
     private static PointRecoveryWitness.Position beginAt(Path directory, org.apache.ratis.protocol.RaftGroup successor,
@@ -74,10 +80,11 @@ final class SuccessorDirectory {
         return from;
     }
 
-    private static void base(Path directory, Succession step, CheckpointManifest.Identity identity, Image image,
+    private static CheckpointPublisher.Evidence base(Path directory, Succession step, CheckpointManifest.Identity identity, Image image,
             StoreMemory memory) throws IOException {
         var last = image.published();
         Path build = directory.resolve(BUILD);
+        final CheckpointPublisher.Evidence evidence;
         try (var publisher = CheckpointPublisher.create(directory.resolve(BaseRebuild.ROOT), identity,
                 LocalCheckpoints.MAX_BYTES)) {
             try (var store = RocksPointStore.restore(build, last.data(), identity.incarnation(), last.term(), last.index(),
@@ -88,8 +95,10 @@ final class SuccessorDirectory {
                 var sealed = CheckpointStage.seal(stage, publisher.stagingDirectory(), identity, publisher.maxBytes(), last,
                         () -> false, CheckpointStage.ReadObserver.NONE);
                 publisher.publish(publisher.begin(), sealed);
+                evidence = publisher.evidence();
             }
         }
         CheckpointStage.deleteTree(build);
+        return evidence;
     }
 }

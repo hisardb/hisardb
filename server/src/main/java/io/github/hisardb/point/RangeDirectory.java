@@ -153,6 +153,8 @@ final class RangeDirectory implements AutoCloseable {
     private volatile long settled;
     /** The copy in advance that is here, or null. */
     private volatile Copy copy;
+    /** See {@link #takeWrittenBase}. */
+    private CheckpointPublisher.Evidence writtenBase;
     /** Whoever owned the directory does not change it any more: another owner may have it. */
     private boolean closed;
 
@@ -674,7 +676,7 @@ final class RangeDirectory implements AutoCloseable {
         }
         if (!exists(groupDirectory(step.number()))) {
             appear(step, filling -> {
-                final PointRecoveryWitness.Position from;
+                final SuccessorDirectory.Begin from;
                 try {
                     from = SuccessorDirectory.fetch(filling, step, localId, incarnation, ownership, now.voterId(), source,
                             known(copy));
@@ -699,20 +701,32 @@ final class RangeDirectory implements AutoCloseable {
     @FunctionalInterface
     private interface Filler {
         /** Returns the position of the state that the group begins with here. */
-        PointRecoveryWitness.Position fill(Path filling) throws IOException;
+        SuccessorDirectory.Begin fill(Path filling) throws IOException;
     }
 
     private void appear(Succession step, Filler filler) throws IOException {
         removeUnfinished();
         Path filling = Files.createDirectory(root.resolve(NEXT_PREFIX + step.number()));
-        var from = filler.fill(filling);
+        var begin = filler.fill(filling);
+        var from = begin.from();
         var encoded = step.encode();
         store(filling, STEP, seal(ByteBuffer.allocate(2 * Integer.BYTES + 2 * Long.BYTES + encoded.size())
                 .putInt(STEP_MAGIC).putLong(from.term()).putLong(from.index()).put(encoded.asReadOnlyByteBuffer())));
         hook.at(Step.FILLED);
         Files.move(filling, groupDirectory(step.number()), ATOMIC_MOVE);
         StoreGenerations.syncDirectory(root);
+        writtenBase = begin.base();
         hook.at(Step.APPEARED);
+    }
+
+    /**
+     * What this process knows of the base that it has just written for the voter's group, for the first start there: that
+     * one need not read it. Null for every other start.
+     */
+    synchronized CheckpointPublisher.Evidence takeWrittenBase() {
+        var base = writtenBase;
+        writtenBase = null;
+        return base;
     }
 
     /** Remembers a step that was committed, for those who ask. Takes no lock. */

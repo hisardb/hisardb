@@ -51,6 +51,8 @@ class FollowerInstallTest {
     @AfterEach
     void close() throws Exception {
         install.close();
+        // An attempt that still runs would write while the directory of the test is deleted.
+        assertTrue(install.awaitEnded(System.nanoTime() + Duration.ofSeconds(10).toNanos()));
         machine.close();
         publisher.close();
     }

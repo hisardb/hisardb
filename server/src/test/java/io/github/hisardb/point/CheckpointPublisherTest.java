@@ -128,7 +128,7 @@ class CheckpointPublisherTest {
                 (term, index, command) -> {}, Files::createLink, null, IDENTITY, false,
                 StoreMemory.DEFAULTS));
         assertFalse(Files.exists(missingBinding));
-        try (var publisher = CheckpointPublisher.open(root, IDENTITY, legacyIdentity, LIMIT, cut -> {}, false);
+        try (var publisher = CheckpointPublisher.open(root, IDENTITY, legacyIdentity, LIMIT, cut -> {}, false, null);
                 var restored = CheckpointRestore.restore(publisher, temp.resolve("from-v1"), IDENTITY, LIMIT,
                         (term, index, command) -> {})) {
             assertEquals(legacy, publisher.current().orElseThrow().manifest());
@@ -242,6 +242,86 @@ class CheckpointPublisherTest {
             assertEquals(published.imageName(), again.imageName());
             assertEquals(published.manifest(), again.manifest());
         }
+    }
+
+    /** Damage that no stamp shows tells whether an image was read. */
+    private static void damage(CheckpointPublisher.Published published, boolean keepStamp) throws IOException {
+        Path table = published.data().resolve(published.manifest().files().stream().map(CheckpointManifest.FileEntry::name)
+                .filter(name -> name.endsWith(".sst")).findFirst().orElseThrow());
+        var modified = Files.getLastModifiedTime(table);
+        flipByte(table);
+        Files.setLastModifiedTime(table, keepStamp ? modified
+                : java.nio.file.attribute.FileTime.fromMillis(modified.toMillis() + 5_000));
+    }
+
+    private static CheckpointPublisher open(Path root, CheckpointPublisher.Evidence evidence) throws IOException {
+        return CheckpointPublisher.open(root, IDENTITY, null, LIMIT, cut -> {}, false, evidence);
+    }
+
+    /** The open read all of it, so the first use compares the stamps. Every later use reads it again. */
+    @Test
+    void anImageThatWasJustReadIsNotReadForItsFirstUse() throws Exception {
+        var chain = new Chain("live", 1).through(5);
+        Path root = temp.resolve("root");
+        try (var publisher = CheckpointPublisher.create(root, IDENTITY, LIMIT)) {
+            publisher.publish(publisher.begin(), chain.stage(publisher, "s5"));
+        }
+        try (var publisher = open(root, null); var pin = publisher.pin()) {
+            damage(pin.published(), true);
+            pin.verify(IDENTITY, LIMIT);
+            assertThrows(StorageErrors.BaseDamaged.class, () -> pin.verify(IDENTITY, LIMIT));
+            damage(pin.published(), true);
+            pin.verify(IDENTITY, LIMIT);
+        }
+        try (var publisher = open(root, null); var pin = publisher.pin()) {
+            damage(pin.published(), false);
+            assertThrows(StorageErrors.CheckFailed.class, () -> pin.verify(IDENTITY, LIMIT));
+        }
+    }
+
+    /** One that this process sealed was not read as a whole, so its first use reads it. */
+    @Test
+    void aSealedImageIsReadForItsFirstUse() throws Exception {
+        var chain = new Chain("live", 1).through(5);
+        try (var publisher = CheckpointPublisher.create(temp.resolve("root"), IDENTITY, LIMIT)) {
+            publisher.publish(publisher.begin(), chain.seal(publisher, "s5"));
+            try (var pin = publisher.pin()) {
+                damage(pin.published(), true);
+                assertThrows(StorageErrors.BaseDamaged.class, () -> pin.verify(IDENTITY, LIMIT));
+            }
+        }
+    }
+
+    /** The owner that wrote an image tells the next one of the same process. A change of a file is found all the same. */
+    @Test
+    void anOwnerWithEvidenceOfTheImageDoesNotReadIt() throws Exception {
+        var chain = new Chain("live", 1).through(5);
+        Path root = temp.resolve("root");
+        final CheckpointPublisher.Published published;
+        final CheckpointPublisher.Evidence evidence;
+        final CheckpointPublisher.Evidence older;
+        try (var publisher = CheckpointPublisher.create(root, IDENTITY, LIMIT)) {
+            assertNull(publisher.evidence());
+            publisher.publish(publisher.begin(), chain.seal(publisher, "s5"));
+            older = publisher.evidence();
+            published = publisher.publish(publisher.begin(), chain.through(9).seal(publisher, "s9"));
+            evidence = publisher.evidence();
+        }
+        damage(published, true);
+        try (var publisher = open(root, evidence)) {
+            assertEquals(published, publisher.current().orElseThrow());
+            assertEquals(evidence, publisher.evidence());
+        }
+        assertThrows(StorageErrors.BaseDamaged.class, () -> open(root, null));
+        assertThrows(StorageErrors.BaseDamaged.class, () -> open(root, older), "it is about another image");
+        assertThrows(StorageErrors.BaseDamaged.class, () -> open(root, new CheckpointPublisher.Evidence(evidence.image(),
+                older.manifestDigest(), evidence.stamps())), "it is about another manifest");
+        damage(published, true);
+        try (var publisher = open(root, evidence)) {
+            assertEquals(published, publisher.current().orElseThrow());
+        }
+        damage(published, false);
+        assertThrows(StorageErrors.BaseDamaged.class, () -> open(root, evidence), "a stamp differs");
     }
 
     @Test
