@@ -1,0 +1,161 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.TreeMap;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * M2B-06: a power loss right after a voter was prepared, after each step of giving up a founding and after the
+ * directories of older groups were deleted (ADR 0014 decisions 3, 4 and 8). The device drops every write that was not
+ * synced by then. Runs only on Linux with passwordless sudo, through {@code .github/workflows/disk-faults.yml}.
+ */
+class VoterDirectoryDiskFaultIT {
+    private static final RaftPeerId NODE = RaftPeerId.valueOf("a");
+
+    @TempDir
+    Path directory;
+
+    /** What a test does with the directory of a range before the power goes and after it is back. */
+    private interface Body {
+        void run(Path root, Loss loss) throws Exception;
+    }
+
+    private record Loss(DiskFaultDevice device, String filesystem, String what) {
+        RangeDirectory.Hook after(RangeDirectory.Step last) {
+            return step -> {
+                if (step == last) {
+                    drop();
+                    throw new IOException("power loss");
+                }
+            };
+        }
+
+        void drop() throws IOException {
+            try {
+                device.dropWrites();
+            } catch (InterruptedException interrupted) {
+                throw new IOException(interrupted);
+            }
+        }
+
+        void powerIsBack() throws Exception {
+            System.out.println("M2B-06 " + filesystem + " " + what + " " + device.cut());
+            if (filesystem.equals("ext4-nojournal")) {
+                // Without a journal the file system is checked before it is written to again.
+                System.out.println(device.repair());
+            }
+        }
+    }
+
+    private void onDisk(String filesystem, String what, Body body) throws Exception {
+        DiskFaultDevice.requireAvailable();
+        Assumptions.assumeTrue(DiskFaultDevice.canMake(filesystem), "mkfs." + filesystem + " is not installed");
+        Path mount = Files.createDirectory(directory.resolve("disk"));
+        try (var device = DiskFaultDevice.create(directory.resolve("image"), mount, 512, filesystem);
+                var hold = device.holdWriteback()) {
+            device.sync();
+            body.run(mount.resolve("range"), new Loss(device, filesystem, what));
+        }
+    }
+
+    private static RangeDirectory open(Path root) throws IOException {
+        return RangeDirectory.open(root, NODE, SuccessorDirectoryTest.FIRST, SuccessorDirectoryTest.CLUSTER,
+                SuccessorDirectoryTest.OWNERSHIP, step -> {});
+    }
+
+    private static RangeDirectory found(Path root) throws IOException {
+        return RangeDirectory.found(root, NODE, SuccessorDirectoryTest.FIRST, SuccessorDirectoryTest.CLUSTER,
+                SuccessorDirectoryTest.OWNERSHIP, step -> {});
+    }
+
+    /** The operator may have heard the ID, and a step may name it. */
+    @ParameterizedTest
+    @ValueSource(strings = {"ext4", "xfs", "ext4-nojournal"})
+    @Timeout(180)
+    void aPreparedVoterKeepsItsId(String filesystem) throws Exception {
+        onDisk(filesystem, "PREPARED", (root, loss) -> {
+            var id = new byte[1][];
+            assertEquals("power loss", assertThrows(IOException.class, () -> RangeDirectory.prepareToBeNamed(root, NODE,
+                    SuccessorDirectoryTest.FIRST, SuccessorDirectoryTest.CLUSTER, SuccessorDirectoryTest.OWNERSHIP,
+                    step -> {
+                        id[0] = Files.readAllBytes(root.resolve(RangeDirectory.WAITING));
+                        loss.after(RangeDirectory.Step.PREPARED).at(step);
+                    })).getMessage());
+            loss.powerIsBack();
+            assertArrayEquals(id[0], Files.readAllBytes(root.resolve(RangeDirectory.WAITING)));
+            try (var range = open(root)) {
+                assertEquals(0, range.held().number());
+                assertFalse(range.held().begun());
+            }
+        });
+    }
+
+    /** The others hold the old ID, so no later voter of this node may have it. */
+    @ParameterizedTest
+    @ValueSource(strings = {"ext4 MOVED", "ext4 FORGOTTEN", "xfs MOVED", "xfs FORGOTTEN", "ext4-nojournal MOVED",
+            "ext4-nojournal FORGOTTEN"})
+    @Timeout(180)
+    void aVoterThatWasGivenUpDoesNotComeBack(String filesystemAndStep) throws Exception {
+        var last = RangeDirectory.Step.valueOf(filesystemAndStep.split(" ")[1]);
+        onDisk(filesystemAndStep.split(" ")[0], last.name(), (root, loss) -> {
+            ByteString id;
+            try (var range = found(root)) {
+                id = range.held().voterId();
+                range.fix(new TreeMap<>(Map.of("a", id, "b", SuccessorDirectoryTest.id(2), "c",
+                        SuccessorDirectoryTest.id(3))));
+            }
+            try (var range = RangeDirectory.openToAbandon(root, NODE, SuccessorDirectoryTest.FIRST,
+                    SuccessorDirectoryTest.CLUSTER, SuccessorDirectoryTest.OWNERSHIP, loss.after(last))) {
+                assertEquals("power loss", assertThrows(IOException.class, range::abandon).getMessage());
+            }
+            loss.powerIsBack();
+            if (last == RangeDirectory.Step.FORGOTTEN) {
+                assertThrows(StorageErrors.CheckFailed.class, () -> open(root), "there is no founding to go on with");
+            }
+            try (var range = last == RangeDirectory.Step.MOVED ? open(root) : found(root)) {
+                assertNotEquals(id, range.held().voterId());
+                assertNull(range.held().voters());
+                assertFalse(range.held().begun());
+            }
+        });
+    }
+
+    /** Some files of the older group may be back, and the voter goes on in the newer one all the same. */
+    @ParameterizedTest
+    @ValueSource(strings = {"ext4", "xfs", "ext4-nojournal"})
+    @Timeout(180)
+    void theNewerGroupIsWholeWhenTheOlderOneIsHalfDeleted(String filesystem) throws Exception {
+        onDisk(filesystem, "SETTLED", (root, loss) -> {
+            try (var voter = new SuccessorDirectoryTest.Voter(root)) {
+                try (var range = voter.open(step -> {})) {
+                    voter.succeed(range);
+                    voter.release();
+                    range.settled(2);
+                    loss.drop();
+                }
+                loss.powerIsBack();
+                try (var range = voter.open(step -> {})) {
+                    SuccessorDirectoryTest.requireSecondGroup(voter, range);
+                    range.settled(2);
+                    assertFalse(Files.exists(root.resolve("group-1")));
+                }
+            }
+        });
+    }
+}
