@@ -48,7 +48,7 @@ final class NewestGroup implements AutoCloseable {
     }
 
     /** The question about one range, sent to the nodes at several addresses. */
-    record Asked(RangeDirectory range, Map<String, Future<byte[]>> answers) {
+    record Asked(java.util.UUID range, Map<String, Future<byte[]>> answers) {
     }
 
     /**
@@ -69,9 +69,14 @@ final class NewestGroup implements AutoCloseable {
     }
 
     /** Sends the question to the nodes at {@code addresses} and does not wait. */
-    synchronized Asked ask(RangeDirectory range, Collection<String> addresses) {
-        byte[] request = NewestGroupRequest.newBuilder().setRangeId(bytes(range.ownership().rangeId()))
-                .setIncarnation(range.incarnation()).setMapDigest(range.ownership().mapDigest())
+    Asked ask(RangeDirectory range, Collection<String> addresses) {
+        return ask(range.ownership(), range.incarnation(), addresses);
+    }
+
+    /** Also for a node that has nothing of the range. */
+    synchronized Asked ask(Ownership range, ByteString incarnation, Collection<String> addresses) {
+        byte[] request = NewestGroupRequest.newBuilder().setRangeId(bytes(range.rangeId()))
+                .setIncarnation(incarnation).setMapDigest(range.mapDigest())
                 .setRequesterId(localId.toString()).build().toByteArray();
         var answers = new LinkedHashMap<String, Future<byte[]>>();
         for (String address : closed ? List.<String>of() : addresses) {
@@ -84,7 +89,7 @@ final class NewestGroup implements AutoCloseable {
                 // gRPC takes less than a step does. This node gives no answer then, and the others are asked.
             }
         }
-        return new Asked(range, answers);
+        return new Asked(range.rangeId(), answers);
     }
 
     /** What the nodes say, by address. Waits until all have answered or were too late, and leaves out what is unusable. */
@@ -107,7 +112,7 @@ final class NewestGroup implements AutoCloseable {
             return null;
         }
         var step = Succession.decode(encoded);
-        if (!step.rangeId().equals(asked.range().ownership().rangeId())) {
+        if (!step.rangeId().equals(asked.range())) {
             throw new IllegalArgumentException("A step of another range");
         }
         return step;

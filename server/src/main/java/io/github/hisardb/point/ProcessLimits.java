@@ -67,6 +67,8 @@ final class ProcessLimits implements AutoCloseable {
     private final Turns rebuilds = new Turns(1);
     /** Apart from the rebuilds: a copy in advance may take hours, and a voter that rebuilds is one less in its group. */
     private final Turns copies = new Turns(1);
+    /** One voter of this node replaces another one at a time, so that few ranges have only two voters (ADR 0014). */
+    private final Turns replacements = new Turns(1);
     /** One, because the writes of a group wait while its leadership moves. */
     private final Turns handovers = new Turns(1);
     /** The answers that rounds of snapshots over several groups keep back. */
@@ -215,6 +217,10 @@ final class ProcessLimits implements AutoCloseable {
         return copies;
     }
 
+    Turns replacements() {
+        return replacements;
+    }
+
     Turns handovers() {
         return handovers;
     }
@@ -293,7 +299,7 @@ final class ProcessLimits implements AutoCloseable {
 
     /** Whether no voter holds or waits for a turn or claims space. */
     boolean idle() {
-        return checkpoints.idle() && compactions.idle() && fetches.idle() && rebuilds.idle() && copies.idle()
+        return checkpoints.idle() && compactions.idle() && fetches.idle() && rebuilds.idle() && copies.idle() && replacements.idle()
                 && handovers.idle() && spaceIsFree();
     }
 

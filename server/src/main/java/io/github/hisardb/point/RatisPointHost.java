@@ -364,6 +364,212 @@ final class RatisPointHost implements AutoCloseable {
         return requireVoter(range).copyStatus();
     }
 
+    /** A copy that took longer than this is brought up to date before the step, so that little is left after it. */
+    private static final Duration COPY_IS_OLD = Duration.ofMinutes(1);
+    /** So often at most, or a range that changes fast would never be replaced. */
+    private static final int COPIES = 4;
+    private static final Duration END_DEADLINE = Duration.ofSeconds(40);
+
+    /**
+     * The operator's command that gives the range another voter, on this node, in the place of the one on node
+     * {@code gone} (ADR 0014 decision 7). {@code group} is the Raft group that the range has now, as the operator knows it.
+     * It prepares the voter, copies the state, lets the leader end the group and returns once the new voter serves.
+     *
+     * <p>The command can be repeated after any failure, a stop of this process included, and goes on where it was. If the
+     * replacement has happened, it says so. {@link Replacement.Refused} says that the range changed otherwise or that the
+     * replacement is not possible, {@link Replacement.Unfinished} that {@code limit} ended first.
+     *
+     * @param voter as for {@link #prepare}
+     * @return the step to the newest group of the range, which names the voter
+     */
+    Succession replace(Voter voter, java.util.UUID group, String gone, Duration limit)
+            throws IOException, InterruptedException {
+        if (map == null || voter.ownership() == null) {
+            throw new IllegalArgumentException("Only a range of a keyspace map gets another voter");
+        }
+        long until = System.nanoTime() + limit.toNanos();
+        java.util.function.BooleanSupplier over = () -> closed || System.nanoTime() - until >= 0;
+        var change = new Change(voter, group, gone, over);
+        try (var turn = limits.replacements().take(over)) {
+            while (turn != null && !over.getAsBoolean()) {
+                var done = change.goOn();
+                if (done != null) {
+                    return done;
+                }
+                Thread.sleep(ASK_INTERVAL.toMillis());
+            }
+        }
+        throw new Replacement.Unfinished(change.obstacle + ". The same command goes on from here", change.cause);
+    }
+
+    /** What one run of {@link #replace} knows. All of it can be found out again. */
+    private final class Change {
+        private final Voter voter;
+        private final java.util.UUID rangeId;
+        private final java.util.UUID group;
+        private final String gone;
+        private final java.util.function.BooleanSupplier over;
+        private boolean copied;
+        private String obstacle = "Another voter of this node is being replaced or replaces one";
+        private Throwable cause;
+
+        Change(Voter voter, java.util.UUID group, String gone, java.util.function.BooleanSupplier over) {
+            this.voter = voter;
+            this.rangeId = voter.group().getGroupId().getUuid();
+            this.group = group;
+            this.gone = gone;
+            this.over = over;
+        }
+
+        /** One try. Returns the step once all is done, and null if there is something to wait for. */
+        Succession goOn() throws IOException, InterruptedException {
+            var slot = slots.get(voter.group().getGroupId());
+            var held = slot == null || slot.range == null ? null : slot.range.held();
+            var newest = newest(slot);
+            if (newest == null && obstacle != null) {
+                return null;
+            }
+            var members = newest == null ? map.range(rangeId).voters()
+                    : List.copyOf(newest.membership().voters().keySet());
+            var current = newest == null ? rangeId : newest.successor();
+            boolean named = held != null && newest != null
+                    && held.voterId().equals(newest.membership().voters().get(id()));
+            if (named && !current.equals(group) && (gone.equals(id()) || !members.contains(gone))) {
+                slot.range.hear(newest);
+                if (held.number() >= newest.number() && slot.status().state() == State.SERVING) {
+                    return newest;
+                }
+                return waits("The voter is named, and does not serve in the group " + newest.number() + " yet",
+                        slot.status().failure());
+            }
+            if (!current.equals(group)) {
+                throw new Replacement.Refused("The range " + rangeId + " is in the group " + current + " now, with voters on "
+                        + members + ", and not in " + group);
+            }
+            boolean founded = held != null && newest == null && held.number() == 1;
+            if (!members.contains(gone) || named || founded || members.contains(id()) && !gone.equals(id())) {
+                throw new Replacement.Refused("The group " + group + " has voters on " + members + ", so the one on " + gone
+                        + " cannot be replaced by one on " + id());
+            }
+            if (slot == null) {
+                prepare(voter);
+                return waits("The voter was prepared", null);
+            }
+            if (newest != null) {
+                slot.range.hear(newest);
+            }
+            slot.requirePlace();
+            if (!copied && !copy(slot, newest)) {
+                return null;
+            }
+            return end(slot, newest, members);
+        }
+
+        private Succession waits(String why, Throwable failure) {
+            obstacle = why;
+            cause = failure;
+            return null;
+        }
+
+        /** The step to the newest group that anybody knows, or null for the first one. Without an answer it waits. */
+        private Succession newest(Slot slot) throws InterruptedException {
+            var addresses = new java.util.TreeSet<String>();
+            var steps = new ArrayList<Succession>();
+            voter.group().getPeers().forEach(peer -> addresses.add(peer.getAddress()));
+            if (slot != null && slot.range != null) {
+                steps.addAll(slot.range.heard());
+                var own = slot.range.newest();
+                if (own != null) {
+                    steps.add(own);
+                }
+                steps.forEach(step -> step.voters().forEach(other -> addresses.add(other.address())));
+            }
+            addresses.remove(address());
+            var answers = NewestGroup.answers(newestGroups.ask(voter.ownership(), voter.incarnation(), addresses));
+            obstacle = null;
+            if (answers.isEmpty()) {
+                return waits("No node says which group the range " + rangeId + " has now", null);
+            }
+            for (var answer : answers.values()) {
+                for (var step : new Succession[] {answer.newest(), answer.begun()}) {
+                    if (step != null) {
+                        steps.add(step);
+                    }
+                }
+            }
+            return steps.stream().max(java.util.Comparator.comparingLong(Succession::number)).orElse(null);
+        }
+
+        /** Whether the copy in advance is here and as fresh as it can get. */
+        private boolean copy(Slot slot, Succession newest) throws IOException, InterruptedException {
+            var state = slot.status().state();
+            if (state != State.PREPARED && state != State.ENDED) {
+                waits("The voter on this node is " + state, slot.status().failure());
+                return false;
+            }
+            for (int round = 0; round < COPIES; round++) {
+                long started = System.nanoTime();
+                slot.copyInAdvance(gone);
+                while (slot.copyStatus().running()) {
+                    if (over.getAsBoolean()) {
+                        waits("The state is being copied, which goes on", null);
+                        return false;
+                    }
+                    Thread.sleep(50);
+                }
+                var status = slot.copyStatus();
+                if (status.failure() != null) {
+                    if (status.failure() instanceof StorageSpace.SpaceLow || java.util.Arrays.stream(status.failure()
+                            .getSuppressed()).anyMatch(StorageSpace.SpaceLow.class::isInstance)) {
+                        throw new Replacement.Refused("This node has no room for the state of the range " + rangeId);
+                    }
+                    waits("The state could not be copied", status.failure());
+                    return false;
+                }
+                if (System.nanoTime() - started < COPY_IS_OLD.toNanos()) {
+                    break;
+                }
+            }
+            copied = slot.copyStatus().copied() != null
+                    && slot.copyStatus().copied().number() == (newest == null ? 1 : newest.number());
+            if (!copied) {
+                waits("The copy is one of an earlier group", null);
+            }
+            return copied;
+        }
+
+        /** Asks one voter after the other, because only the leader does it. */
+        private Succession end(Slot slot, Succession newest, List<String> members) throws IOException {
+            var wish = new Replacement.Wish(group, gone, id(), slot.range.held().voterId(), address(), group);
+            var reasons = new java.util.LinkedHashMap<String, String>();
+            var peers = newest == null ? voter.group() : newest.group();
+            Throwable last = null;
+            for (var peer : peers.getPeers()) {
+                if (over.getAsBoolean() || peer.getId().equals(localId)) {
+                    continue;
+                }
+                try {
+                    var step = Replacement.end(peer.getAddress(), voter.ownership(), voter.incarnation(), wish,
+                            END_DEADLINE);
+                    // Whether it names this voter is seen in the next round, as after an answer that was lost.
+                    slot.range.hear(step);
+                    return waits("The group " + group + " has ended", null);
+                } catch (Replacement.Refused refused) {
+                    throw refused;
+                } catch (IOException failed) {
+                    reasons.put(peer.getId().toString(), failed.getMessage());
+                    last = failed;
+                }
+            }
+            return waits("No voter of the group " + group + " could end it: " + reasons, last);
+        }
+    }
+
+    /** Where the other nodes reach this one. */
+    private String address() {
+        return "127.0.0.1:" + peerPort;
+    }
+
     /** {@code copied} is null before the first copy is whole, and {@code failure} after a success. */
     record CopyStatus(boolean running, RangeDirectory.Copy copied, Throwable failure) {}
 
@@ -714,7 +920,7 @@ final class RatisPointHost implements AutoCloseable {
                         voter.ownership(), foundingHook);
             };
             range = opened;
-            served = new Founding.Served(opened, voter.group(), voter.allowPeerMessage());
+            served = new Founding.Served(opened, voter.group(), voter.allowPeerMessage(), this::end);
             ranges.put(rangeKey(), served);
             if (opened.held().begun()) {
                 finishStep();
@@ -904,6 +1110,89 @@ final class RatisPointHost implements AutoCloseable {
                     }
                     notifyAll();
                 }
+            }
+        }
+
+        /** A voter that has ended takes no place of its node, and needs one again when it is named. */
+        void requirePlace() throws Replacement.Refused {
+            if (!counts() && slots.values().stream().filter(Slot::counts).count() >= limits.voters()) {
+                throw new Replacement.Refused("This node was opened for " + limits.voters() + " voters and has them");
+            }
+        }
+
+        /** Checks a replacement and ends the group with it, if this voter leads (ADR 0014 decisions 6 and 7). */
+        private Succession end(Replacement.Wish wish) throws IOException, InterruptedException {
+            final RatisPointNode serving;
+            synchronized (this) {
+                serving = closed || state != State.SERVING ? null : node;
+            }
+            if (serving == null || !serving.leads()) {
+                throw new RatisPointNode.UnavailableException("This voter does not lead");
+            }
+            var membership = serving.machine().membership();
+            var peers = range.group();
+            if (membership == null || peers == null || !membership.groupId().equals(wish.group())
+                    || !peers.getGroupId().getUuid().equals(wish.group())) {
+                throw new RatisPointNode.UnavailableException("This voter is in another group than " + wish.group());
+            }
+            if (!wish.group().equals(wish.copied())) {
+                throw new Replacement.Refused("The new voter has no copy of the state of the group " + wish.group());
+            }
+            var voters = new ArrayList<Succession.Voter>();
+            for (var peer : peers.getPeers()) {
+                String node = peer.getId().toString();
+                if (!node.equals(wish.gone())) {
+                    // The addresses of this group, never what somebody says.
+                    voters.add(new Succession.Voter(node, membership.voters().get(node), peer.getAddress()));
+                }
+            }
+            var staying = voters.stream().map(Succession.Voter::node).toList();
+            final Succession step;
+            try {
+                voters.add(new Succession.Voter(wish.node(), wish.voterId(), wish.address()));
+                String preferred = preferredLeader();
+                step = new Succession(membership.rangeId(), membership.groupId(), java.util.UUID.randomUUID(),
+                        membership.number() + 1, voters, staying.contains(preferred) ? preferred : staying.getFirst());
+            } catch (IllegalArgumentException malformed) {
+                throw new Replacement.Refused(malformed.getMessage());
+            }
+            var refusal = membership.refusal(step);
+            if (refusal != null) {
+                throw new Replacement.Refused("The group " + wish.group() + " cannot end so: " + refusal);
+            }
+            // After the end there is no way back: a group with a voter that nobody reaches, or whose address this build
+            // cannot use, would never begin.
+            for (var each : voters) {
+                String unusable = RatisPointNode.unusable(each.address());
+                if (unusable != null) {
+                    throw new Replacement.Refused("The voter on " + each.node() + " at " + each.address() + ": " + unusable);
+                }
+                if (!each.node().equals(id())) {
+                    var found = Replacement.identify(each.address(), voter.ownership(), voter.incarnation(),
+                            id(), ASK_DEADLINE);
+                    if (!found.equals(new Replacement.Identity(each.node(), each.id()))) {
+                        throw new Replacement.Refused("At " + each.address() + " is another voter than the one on "
+                                + each.node() + " that the step would name");
+                    }
+                }
+            }
+            var behind = serving.behind(staying);
+            if (!behind.isEmpty()) {
+                throw new RatisPointNode.UnavailableException("The voters on " + behind
+                        + " stay and do not serve or are behind");
+            }
+            LOG.log(System.Logger.Level.INFO, "Ends the group " + wish.group() + " with " + step);
+            try {
+                return switch (serving.submit(new PointCommand.Succeed(step)).get()) {
+                    case PointResult.Ack _ -> step;
+                    case PointResult.Ended before -> before.succession();
+                    case PointResult.NotEnded why ->
+                            throw new Replacement.Refused("The group " + wish.group() + " did not end: " + why);
+                    case PointResult other -> throw new RatisPointNode.UnavailableException("Unexpected " + other);
+                };
+            } catch (java.util.concurrent.ExecutionException failed) {
+                throw new IOException("It is unknown whether the group has ended: " + failed.getCause().getMessage(),
+                        failed.getCause());
             }
         }
 

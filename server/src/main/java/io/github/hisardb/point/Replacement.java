@@ -1,0 +1,238 @@
+package io.github.hisardb.point;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
+import io.github.hisardb.v1.EndGroupRequest;
+import io.github.hisardb.v1.EndGroupResponse;
+import io.github.hisardb.v1.IdentifyRequest;
+import io.github.hisardb.v1.IdentifyResponse;
+import io.grpc.CallOptions;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.StatusRuntimeException;
+import io.grpc.stub.ClientCalls;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.thirdparty.io.grpc.MethodDescriptor;
+import org.apache.ratis.thirdparty.io.grpc.ServerServiceDefinition;
+import org.apache.ratis.thirdparty.io.grpc.Status;
+import org.apache.ratis.thirdparty.io.grpc.stub.ServerCalls;
+import org.apache.ratis.thirdparty.io.grpc.stub.StreamObserver;
+
+/**
+ * What nodes say to each other when an operator replaces a voter (ADR 0014 decision 7). The node that gets the new voter
+ * runs the command, {@link RatisPointHost#replace}, and asks the leader of the group to end it.
+ */
+final class Replacement {
+    static final String SERVICE = "hisardb.v1.Replacement";
+    static final String IDENTIFY = SERVICE + "/Identify";
+    static final String END_GROUP = SERVICE + "/EndGroup";
+
+    private Replacement() {}
+
+    /** The replacement cannot be done as it was asked for. Nothing changed because of it. */
+    static final class Refused extends IOException {
+        Refused(String message) {
+            super(message);
+        }
+    }
+
+    /** The command ended before the replacement did. The same command goes on with it. */
+    static final class Unfinished extends IOException {
+        Unfinished(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /** The voter on {@code node} is to take the place of the one on {@code gone}. */
+    record Wish(UUID group, String gone, String node, ByteString voterId, String address, UUID copied) {}
+
+    /** Ends the group of a range as its leader. */
+    @FunctionalInterface
+    interface Leader {
+        /** Returns the step that ended the group. Any failure but {@link Refused} leaves it open whether it has ended. */
+        Succession end(Wish wish) throws IOException, InterruptedException;
+    }
+
+    /** The voter of a node. */
+    record Identity(String node, ByteString voterId) {}
+
+    /** Who is behind {@code address}. */
+    static Identity identify(String address, Ownership range, ByteString incarnation, String requester, Duration deadline)
+            throws IOException {
+        var request = IdentifyRequest.newBuilder().setRangeId(bytes(range.rangeId()))
+                .setIncarnation(incarnation).setMapDigest(range.mapDigest())
+                .setRequesterId(requester).build();
+        var answer = IdentifyResponse.parseFrom(call(IDENTIFY, address, request.toByteArray(), deadline));
+        return new Identity(answer.getNodeId(), answer.getVoterId());
+    }
+
+    /** Asks the node at {@code address} to end the group. */
+    static Succession end(String address, Ownership range, ByteString incarnation, Wish wish, Duration deadline)
+            throws IOException {
+        var request = EndGroupRequest.newBuilder().setRangeId(bytes(range.rangeId()))
+                .setIncarnation(incarnation).setMapDigest(range.mapDigest())
+                .setRequesterId(wish.node()).setGroupId(bytes(wish.group())).setReplacedNodeId(wish.gone())
+                .setVoterId(wish.voterId()).setAddress(wish.address()).setCopiedGroupId(bytes(wish.copied())).build();
+        try {
+            return Succession.decode(EndGroupResponse.parseFrom(call(END_GROUP, address, request.toByteArray(), deadline))
+                    .getStep());
+        } catch (IllegalArgumentException malformed) {
+            throw new StorageErrors.TransferFailed("Malformed step", malformed);
+        }
+    }
+
+    private static byte[] call(String method, String address, byte[] request, Duration deadline) throws IOException {
+        final io.grpc.ManagedChannel channel;
+        try {
+            channel = ManagedChannelBuilder.forTarget(address).usePlaintext().build();
+        } catch (IllegalArgumentException noAddress) {
+            throw new Refused("gRPC cannot use the address " + address);
+        }
+        try {
+            return ClientCalls.blockingUnaryCall(channel, clientMethod(method), CallOptions.DEFAULT
+                    .withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS), request);
+        } catch (StatusRuntimeException failed) {
+            String said = failed.getStatus().getDescription();
+            if (failed.getStatus().getCode() == io.grpc.Status.Code.FAILED_PRECONDITION) {
+                throw new Refused(said);
+            }
+            throw new StorageErrors.TransferFailed(address + " did not answer or could not: "
+                    + (said == null ? failed.getStatus().getCode() : said), failed);
+        } finally {
+            channel.shutdownNow();
+        }
+    }
+
+    static ServerServiceDefinition definition(RaftPeerId localId, Function<ByteString, Founding.Served> ranges) {
+        return ServerServiceDefinition.builder(SERVICE)
+                .addMethod(serverMethod(IDENTIFY), ServerCalls.asyncUnaryCall(
+                        (encoded, out) -> identify(localId, ranges, encoded, out)))
+                .addMethod(serverMethod(END_GROUP), ServerCalls.asyncUnaryCall(
+                        // It waits for other nodes and for the commit, so not on a thread of the endpoint.
+                        (encoded, out) -> Thread.ofVirtual().name("hisardb-ends-group")
+                                .start(() -> end(localId, ranges, encoded, out))))
+                .build();
+    }
+
+    private static void identify(RaftPeerId localId, Function<ByteString, Founding.Served> ranges, byte[] encoded,
+            StreamObserver<byte[]> out) {
+        try {
+            var request = IdentifyRequest.parseFrom(encoded);
+            var served = served(localId, ranges, request.getRangeId(), request.getIncarnation(), request.getMapDigest(),
+                    request.getRequesterId());
+            var held = served.range().held();
+            if (held == null) {
+                throw Status.NOT_FOUND.withDescription("No voter of this range here").asRuntimeException();
+            }
+            out.onNext(IdentifyResponse.newBuilder().setNodeId(localId.toString()).setVoterId(held.voterId()).build()
+                    .toByteArray());
+            out.onCompleted();
+        } catch (InvalidProtocolBufferException malformed) {
+            out.onError(Status.INVALID_ARGUMENT.withDescription("Malformed request").asRuntimeException());
+        } catch (org.apache.ratis.thirdparty.io.grpc.StatusRuntimeException refused) {
+            out.onError(refused);
+        }
+    }
+
+    private static void end(RaftPeerId localId, Function<ByteString, Founding.Served> ranges, byte[] encoded,
+            StreamObserver<byte[]> out) {
+        try {
+            var request = EndGroupRequest.parseFrom(encoded);
+            var served = served(localId, ranges, request.getRangeId(), request.getIncarnation(), request.getMapDigest(),
+                    request.getRequesterId());
+            var step = served.leader().end(new Wish(id(request.getGroupId()), request.getReplacedNodeId(),
+                    request.getRequesterId(), request.getVoterId(), request.getAddress(), id(request.getCopiedGroupId())));
+            out.onNext(EndGroupResponse.newBuilder().setStep(step.encode()).build().toByteArray());
+            out.onCompleted();
+        } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
+            out.onError(Status.INVALID_ARGUMENT.withDescription("Malformed request").asRuntimeException());
+        } catch (org.apache.ratis.thirdparty.io.grpc.StatusRuntimeException refused) {
+            out.onError(refused);
+        } catch (Refused refused) {
+            out.onError(Status.FAILED_PRECONDITION.withDescription(refused.getMessage()).asRuntimeException());
+        } catch (InterruptedException closing) {
+            Thread.currentThread().interrupt();
+            out.onError(Status.UNAVAILABLE.withDescription("The voter is closing").asRuntimeException());
+        } catch (IOException | RuntimeException failed) {
+            out.onError(Status.UNAVAILABLE.withDescription(String.valueOf(failed.getMessage())).asRuntimeException());
+        }
+    }
+
+    private static Founding.Served served(RaftPeerId localId, Function<ByteString, Founding.Served> ranges,
+            ByteString rangeId, ByteString incarnation, ByteString mapDigest, String requester) {
+        var served = ranges.apply(rangeId);
+        if (served == null) {
+            throw Status.NOT_FOUND.withDescription("Nothing of this range here").asRuntimeException();
+        }
+        if (requester.isEmpty() || !incarnation.equals(served.range().incarnation())
+                || !mapDigest.equals(served.range().ownership().mapDigest())) {
+            throw Status.FAILED_PRECONDITION.withDescription("Another cluster or keyspace map").asRuntimeException();
+        }
+        if (!served.allowPeerMessage().test(RaftPeerId.valueOf(requester), localId)) {
+            throw Status.UNAVAILABLE.withDescription("Raft peer path is unavailable").asRuntimeException();
+        }
+        return served;
+    }
+
+    private static MethodDescriptor<byte[], byte[]> serverMethod(String name) {
+        var marshaller = new MethodDescriptor.Marshaller<byte[]>() {
+            @Override
+            public InputStream stream(byte[] value) {
+                return new ByteArrayInputStream(value);
+            }
+
+            @Override
+            public byte[] parse(InputStream stream) {
+                return all(stream);
+            }
+        };
+        return MethodDescriptor.<byte[], byte[]>newBuilder().setType(MethodDescriptor.MethodType.UNARY)
+                .setFullMethodName(name).setRequestMarshaller(marshaller).setResponseMarshaller(marshaller).build();
+    }
+
+    private static io.grpc.MethodDescriptor<byte[], byte[]> clientMethod(String name) {
+        var marshaller = new io.grpc.MethodDescriptor.Marshaller<byte[]>() {
+            @Override
+            public InputStream stream(byte[] value) {
+                return new ByteArrayInputStream(value);
+            }
+
+            @Override
+            public byte[] parse(InputStream stream) {
+                return all(stream);
+            }
+        };
+        return io.grpc.MethodDescriptor.<byte[], byte[]>newBuilder()
+                .setType(io.grpc.MethodDescriptor.MethodType.UNARY).setFullMethodName(name)
+                .setRequestMarshaller(marshaller).setResponseMarshaller(marshaller).build();
+    }
+
+    private static byte[] all(InputStream stream) {
+        try {
+            return stream.readAllBytes();
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+    }
+
+    private static ByteString bytes(UUID id) {
+        return ByteString.copyFrom(ByteBuffer.allocate(16).putLong(id.getMostSignificantBits())
+                .putLong(id.getLeastSignificantBits()).flip());
+    }
+
+    private static UUID id(ByteString bytes) {
+        if (bytes.size() != 16) {
+            throw new IllegalArgumentException("An ID has 16 bytes");
+        }
+        var buffer = bytes.asReadOnlyByteBuffer();
+        return new UUID(buffer.getLong(), buffer.getLong());
+    }
+}

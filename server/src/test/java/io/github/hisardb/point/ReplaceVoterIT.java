@@ -1,0 +1,345 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+/** The operator's command that replaces a voter (ADR 0014 decision 7, M2B-04b). */
+@Timeout(300)
+class ReplaceVoterIT {
+    private static final int A = 0;
+    private static final int SPARE = HostCluster.SPARE;
+    private static final Duration LIMIT = Duration.ofSeconds(60);
+
+    @TempDir
+    Path directory;
+
+    private HostCluster started(TreeMap<String, String> written) throws Exception {
+        var cluster = new HostCluster(directory, 2, HostCluster::installing, "m");
+        try {
+            cluster.startAll();
+            cluster.fill(A, 1, 20, 500, written);
+            cluster.awaitQuiet();
+            for (int host = 0; host < 3; host++) {
+                cluster.node(host, A).takeCheckpoint(30).orElseThrow();
+            }
+            cluster.openSpare();
+            return cluster;
+        } catch (Throwable failed) {
+            cluster.close();
+            throw failed;
+        }
+    }
+
+    private static UUID first(HostCluster cluster) {
+        return cluster.groupId(A).getUuid();
+    }
+
+    private static Succession replace(HostCluster cluster, int gone, int host, UUID group) throws Exception {
+        return cluster.hosts[host].replace(cluster.voter(host, A), group, cluster.id(gone).toString(), LIMIT);
+    }
+
+    private static CompletableFuture<Succession> replacing(HostCluster cluster, int gone, int host, UUID group) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return replace(cluster, gone, host, group);
+            } catch (Exception failed) {
+                throw new java.util.concurrent.CompletionException(failed);
+            }
+        });
+    }
+
+    private static String refused(org.junit.jupiter.api.function.Executable action) {
+        return assertThrows(Replacement.Refused.class, action).getMessage();
+    }
+
+    private static void loseDisk(HostCluster cluster, int host) throws Exception {
+        cluster.hosts[host].close();
+        CheckpointStage.deleteTree(cluster.hostRoot(host));
+        Files.createDirectories(cluster.hostRoot(host));
+        cluster.openHost(host);
+    }
+
+    private static List<String> nodes(Succession step) {
+        return step.voters().stream().map(Succession.Voter::node).sorted().toList();
+    }
+
+    private static List<String> ids(HostCluster cluster, int... hosts) {
+        return java.util.Arrays.stream(hosts).mapToObj(host -> cluster.id(host).toString()).sorted().toList();
+    }
+
+    /** The leader itself goes, while a writer runs. Then the node that was left takes the place of another one. */
+    @Test
+    void oneCommandReplacesAVoterAndSaysSoAgain() throws Exception {
+        var written = new TreeMap<String, String>();
+        try (var cluster = started(written)) {
+            int gone = cluster.awaitLeader(A, -1);
+            var stop = new AtomicBoolean();
+            var next = new AtomicInteger(100);
+            var writer = CompletableFuture.runAsync(() -> {
+                while (!stop.get()) {
+                    try {
+                        cluster.fill(A, next.getAndIncrement(), 1, 500, written);
+                    } catch (Exception failed) {
+                        throw new AssertionError(failed);
+                    }
+                }
+            });
+            var step = replace(cluster, gone, SPARE, first(cluster));
+            assertEquals(ids(cluster, (gone + 1) % 3, (gone + 2) % 3, SPARE), nodes(step));
+            assertEquals(2, step.number());
+            assertEquals(RatisPointHost.State.SERVING, cluster.status(SPARE, A).state());
+            // The answer was lost, or the operator is not sure.
+            assertEquals(step, replace(cluster, gone, SPARE, first(cluster)));
+            assertTrue(refused(() -> replace(cluster, (gone + 1) % 3, SPARE, first(cluster))).contains("is in the group "
+                    + step.successor()));
+            assertTrue(refused(() -> replace(cluster, (gone + 1) % 3, SPARE, step.successor())).contains("cannot be replaced"));
+
+            cluster.await(() -> cluster.status(gone, A).state() == RatisPointHost.State.ENDED, "the replaced voter ended");
+            int left = (gone + 1) % 3;
+            var back = replace(cluster, left, gone, step.successor());
+            assertEquals(3, back.number());
+            assertEquals(ids(cluster, gone, (gone + 2) % 3, SPARE), nodes(back));
+            stop.set(true);
+            writer.get(60, TimeUnit.SECONDS);
+            // What the first command did is history: its voter is still named.
+            assertEquals(back, replace(cluster, left, SPARE, step.ended()));
+            cluster.requireAll(A, written);
+            assertTrue(cluster.hosts[SPARE].limits().replacements().idle());
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** The process of the command stops at a durable step. Its next one starts what it has, and the operator asks again. */
+    @ParameterizedTest
+    @EnumSource(value = RangeDirectory.Step.class, names = {"PREPARED", "COPIED", "FILLED", "APPEARED", "RAISED"})
+    void theSameCommandGoesOnAfterAStop(RangeDirectory.Step at) throws Exception {
+        var written = new TreeMap<String, String>();
+        try (var cluster = started(written)) {
+            int gone = cluster.awaitLeader(A, -1);
+            var closing = new CompletableFuture<Void>();
+            var once = new AtomicBoolean();
+            cluster.hosts[SPARE].onFounding(step -> {
+                if (step == at && once.compareAndSet(false, true)) {
+                    CompletableFuture.runAsync(() -> {
+                        try {
+                            cluster.hosts[SPARE].close();
+                            closing.complete(null);
+                        } catch (Throwable failed) {
+                            closing.completeExceptionally(failed);
+                        }
+                    });
+                    try {
+                        // The close has begun, and waits for this step.
+                        Thread.sleep(200);
+                    } catch (InterruptedException interrupted) {
+                        throw new IOException(interrupted);
+                    }
+                }
+            });
+            var first = replacing(cluster, gone, SPARE, first(cluster));
+            var failure = assertThrows(ExecutionException.class, () -> first.get(120, TimeUnit.SECONDS)).getCause();
+            assertTrue(failure instanceof Replacement.Unfinished || failure instanceof StorageErrors.Inactive
+                    || failure instanceof StorageErrors.CheckFailed, String.valueOf(failure));
+            closing.get(60, TimeUnit.SECONDS);
+            cluster.recover(SPARE);
+            var step = replace(cluster, gone, SPARE, first(cluster));
+            assertEquals(ids(cluster, (gone + 1) % 3, (gone + 2) % 3, SPARE), nodes(step));
+            assertEquals(2, step.number(), "one step");
+            cluster.fill(A, 100, 5, 500, written);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** A dead voter that stays keeps the command waiting. It may be replaced itself instead, then the first command ends. */
+    @Test
+    void twoOperatorsWhoAskForDifferentReplacements() throws Exception {
+        var written = new TreeMap<String, String>();
+        try (var cluster = started(written)) {
+            int leader = cluster.awaitLeader(A, -1);
+            int one = (leader + 1) % 3;
+            int two = (leader + 2) % 3;
+            cluster.hosts[two].close();
+            cluster.hosts[two] = null;
+            var waits = assertThrows(Replacement.Unfinished.class, () -> cluster.hosts[SPARE].replace(
+                    cluster.voter(SPARE, A), first(cluster), cluster.id(one).toString(), Duration.ofSeconds(15)));
+            assertTrue(waits.getMessage().contains("could end it"), waits.getMessage());
+            assertEquals(1, cluster.node(leader, A).machine().membership().number());
+            assertNotNull(cluster.hosts[SPARE].copyOf(cluster.groupId(A)).copied());
+
+            var first = replacing(cluster, one, SPARE, first(cluster));
+            // The other operator gives the dead node a new disk.
+            CheckpointStage.deleteTree(cluster.hostRoot(two));
+            Files.createDirectories(cluster.hostRoot(two));
+            cluster.openHost(two);
+            var second = replace(cluster, two, two, first(cluster));
+            assertEquals(ids(cluster, 0, 1, 2), nodes(second));
+            var failure = assertThrows(ExecutionException.class, () -> first.get(120, TimeUnit.SECONDS)).getCause();
+            assertInstanceOf(Replacement.Refused.class, failure);
+            // By the leader, which finds another voter on the node with the new disk, or because the group has ended.
+            assertTrue(failure.getMessage().contains(second.successor().toString())
+                    || failure.getMessage().contains("another voter than the one on " + cluster.id(two)), failure.getMessage());
+            assertTrue(refused(() -> replace(cluster, one, SPARE, first(cluster))).contains(second.successor().toString()));
+            assertEquals(RatisPointHost.State.PREPARED, cluster.status(SPARE, A).state());
+
+            // It may still get in, by the group that is there now.
+            var third = replace(cluster, one, SPARE, second.successor());
+            assertEquals(ids(cluster, leader, two, SPARE), nodes(third));
+            cluster.fill(A, 100, 5, 500, written);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** After the end there is no way back, so the leader believes no address and no voter that it did not look at. */
+    @Test
+    void theLeaderEndsNoGroupThatCouldNotGoOn() throws Exception {
+        var written = new TreeMap<String, String>();
+        try (var cluster = started(written)) {
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            int stays = (leader + 2) % 3;
+            var id = cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A));
+            var group = first(cluster);
+            String node = cluster.id(SPARE).toString();
+            String goes = cluster.id(gone).toString();
+            String address = cluster.peer(SPARE).getAddress();
+            var knows = new Asker(cluster, id);
+            var good = new Replacement.Wish(group, goes, node, id, address, group);
+
+            assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, goes, node, id, address,
+                    UUID.randomUUID()))).contains("no copy"));
+            assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, goes, node, id, "localhost:1234",
+                    group))).contains("mutual TLS"));
+            assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, goes, node, id, "nonsense", group)))
+                    .contains("address"));
+            assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, goes, node, VoterId.draw(), address,
+                    group))).contains("another voter"));
+            assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, goes, node, id,
+                    cluster.peer(stays).getAddress(), group))).contains("SHARED_NODE"));
+            assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, goes, cluster.id(stays).toString(), id,
+                    address, group))).contains("SHARED_NODE"));
+            assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, "nobody", node, id, address, group)))
+                    .length() > 0);
+            // These may pass, so they are no refusals.
+            assertTrue(open(() -> knows.ask(leader, new Replacement.Wish(group, goes, node, id, "127.0.0.1:9", group)))
+                    .contains("did not answer"));
+            assertTrue(open(() -> knows.ask(stays, good)).contains("does not lead"));
+            assertTrue(open(() -> knows.ask(leader, new Replacement.Wish(UUID.randomUUID(), goes, node, id, address,
+                    group))).contains("another group"));
+            // The voter that stays cannot be reached, and then it answers but is behind.
+            cluster.isolate(stays, A);
+            assertTrue(open(() -> knows.ask(leader, good)).contains("path is unavailable"));
+            cluster.heal(stays, A);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            cluster.node(stays, A).machine().beforeApply(() -> {
+                try {
+                    release.await(60, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
+                }
+            });
+            cluster.lead(A, leader);
+            cluster.fill(A, 100, 1, 500, written);
+            assertTrue(open(() -> knows.ask(leader, good)).contains("are behind"));
+            release.countDown();
+            cluster.fill(A, 101, 1, 500, written);
+            for (int host = 0; host < 3; host++) {
+                assertEquals(1, cluster.node(host, A).machine().membership().number());
+                assertEquals(RatisPointHost.State.SERVING, cluster.status(host, A).state());
+            }
+
+            // Two at once: one of them ends the group, and the other one hears of it or gets no answer.
+            int now = cluster.awaitLeader(A, -1);
+            var others = java.util.stream.IntStream.range(0, 3).filter(host -> host != now).toArray();
+            cluster.awaitQuiet();
+            var asked = java.util.Arrays.stream(others).mapToObj(host -> CompletableFuture.supplyAsync(() -> {
+                try {
+                    return knows.ask(now, new Replacement.Wish(group, cluster.id(host).toString(), node, id, address, group));
+                } catch (Replacement.Refused refused) {
+                    throw new AssertionError(refused);
+                } catch (IOException unknown) {
+                    return null;
+                }
+            })).toList();
+            var steps = new java.util.HashSet<Succession>();
+            for (var answer : asked) {
+                var step = answer.get(60, TimeUnit.SECONDS);
+                if (step != null) {
+                    steps.add(step);
+                }
+            }
+            assertEquals(1, steps.size(), steps.toString());
+            var step = steps.iterator().next();
+            cluster.await(() -> cluster.status(SPARE, A).state() == RatisPointHost.State.SERVING, "the new voter joins");
+            assertEquals(step.successor(), cluster.node(SPARE, A).machine().membership().groupId());
+            cluster.fill(A, 200, 5, 500, written);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    private static String open(org.junit.jupiter.api.function.Executable action) {
+        var failure = assertThrows(IOException.class, action);
+        assertFalse(failure instanceof Replacement.Refused, failure.toString());
+        return failure.getMessage();
+    }
+
+    /** Sends what a node with the prepared voter would send. */
+    private record Asker(HostCluster cluster, ByteString id) {
+        Succession ask(int host, Replacement.Wish wish) throws IOException {
+            return Replacement.end(cluster.peer(host).getAddress(), cluster.voter(SPARE, A).ownership(),
+                    cluster.incarnation, wish, Duration.ofSeconds(40));
+        }
+    }
+
+    /** Each node lost its disk once, and the leadership moves while the commands run. */
+    @Test
+    void lostDisksAndLeaderChanges() throws Exception {
+        var written = new TreeMap<String, String>();
+        try (var cluster = started(written)) {
+            var group = first(cluster);
+            for (int lost = 0; lost < 3; lost++) {
+                loseDisk(cluster, lost);
+                var command = replacing(cluster, lost, lost, group);
+                for (int i = 0; i < 3 && !command.isDone(); i++) {
+                    int host = (lost + 1 + i % 2) % 3;
+                    cluster.isolate(host, A);
+                    Thread.sleep(700);
+                    cluster.heal(host, A);
+                    Thread.sleep(700);
+                }
+                var step = command.get(120, TimeUnit.SECONDS);
+                assertEquals(lost + 2, step.number());
+                assertEquals(ids(cluster, 0, 1, 2), nodes(step));
+                group = step.successor();
+                cluster.fill(A, 100 * (lost + 1), 5, 500, written);
+            }
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+}

@@ -1208,6 +1208,23 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 .setSyncNanos(sync).build();
     }
 
+    /**
+     * Which of the voters on {@code nodes} do not serve or have not applied what is committed now. Each has a moment for
+     * it. The one of this node leads, so it is up to date.
+     */
+    java.util.Set<String> behind(java.util.Collection<String> nodes) throws IOException, InterruptedException {
+        long committed = logProgress().committed();
+        var asked = new java.util.TreeMap<>(others);
+        asked.keySet().retainAll(nodes);
+        var behind = new java.util.TreeSet<>(asked.keySet());
+        for (var voter : VoterStatusClient.ask(asked, identity, server.getId().toString(), committed, STATUS_DEADLINE)) {
+            if (voter.serving() && voter.applied() >= committed) {
+                behind.remove(voter.id());
+            }
+        }
+        return behind;
+    }
+
     /** What {@link LeaderHandover} needs from this node. */
     private final class HandoverNode implements LeaderHandover.Node {
         @Override
@@ -1687,7 +1704,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     }
 
     /** Whether this voter leads now. One that does not answers with the leader that it knows, without the check. */
-    private boolean leads() {
+    boolean leads() {
         try {
             return isLeader();
         } catch (IOException closed) {
@@ -2527,6 +2544,16 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     static boolean purgePastFollowers(RaftProperties properties) {
         return properties.getBoolean(FOLLOWER_INSTALL_KEY, true)
                 && properties.getBoolean(CHECKPOINT_TRANSFER_KEY, true);
+    }
+
+    /** Why no voter of this build can start in a group with a voter at {@code address}, or null. */
+    static String unusable(String address) {
+        try {
+            loopbackPort(RaftPeer.newBuilder().setId("any").setAddress(address).build());
+            return null;
+        } catch (IllegalArgumentException refused) {
+            return refused.getMessage();
+        }
     }
 
     private static int loopbackPort(RaftPeer peer) {

@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package hisardb.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "ReplacementProto";
+option java_package = "io.github.hisardb.v1";
+
+// Internal peer protocol of the command that replaces a voter of a range (ADR 0014 decision 7). The node that gets the new
+// voter runs the command. It is framed by hand on the Ratis peer endpoint, because Ratis shades its gRPC. It is not a client
+// API, and the sender is not authenticated yet.
+
+// The unary method hisardb.v1.Replacement/Identify: which voter of the range is behind an address. It changes nothing.
+message IdentifyRequest {
+  // The range, which is also the ID of its first Raft group.
+  bytes range_id = 1;
+  bytes incarnation = 2;
+  // The digest of the keyspace map, which covers its epoch.
+  bytes map_digest = 3;
+  // The node that asks.
+  string requester_id = 4;
+}
+
+message IdentifyResponse {
+  string node_id = 1;
+  bytes voter_id = 2;
+}
+
+// The unary method hisardb.v1.Replacement/EndGroup: the leader of the group checks the replacement and ends the group with
+// a step that names the new voter. Answered with FAILED_PRECONDITION if asking again cannot help. After any other failure
+// the outcome is unknown: the requester asks for the newest group first and may then ask again.
+message EndGroupRequest {
+  bytes range_id = 1;
+  bytes incarnation = 2;
+  bytes map_digest = 3;
+  // The node that gets the new voter.
+  string requester_id = 4;
+  // The Raft group that ends.
+  bytes group_id = 5;
+  // The node whose voter goes. It may be the requester itself, if that lost its disk.
+  string replaced_node_id = 6;
+  // The ID that the new voter drew, and where its node listens for peers.
+  bytes voter_id = 7;
+  string address = 8;
+  // The Raft group whose state the new voter has copied in advance.
+  bytes copied_group_id = 9;
+}
+
+message EndGroupResponse {
+  // The step that ended the group, in the form of the log. It may be the one of another replacement that came first.
+  bytes step = 1;
+}
