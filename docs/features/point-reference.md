@@ -936,7 +936,7 @@ A replacement may be the way out for a full disk, so the step is not held to the
 
 `RatisPointHost.delete` removes a voter with all that it has ([ADR 0014](../adr/0014-membership-change.md) decision 8, M2B-04d): one that `ENDED`, or one that was `PREPARED` and is not wanted. Nothing else deletes them. It refuses a voter in any other state, and it refuses unless:
 
-- two of the voters of the newest group answer. One alone may not know the newest step;
+- two of the voters of the newest group answer. One alone may not know the newest step. A new voter that waits to be named on the node of a lost one does not count;
 - the newest group does not name the voter;
 - for a voter that was in a group, another one says that a later group has committed an entry of its own. Until then this voter may have the only copy of the state at the end. After a restart the others say so again once they have applied such an entry.
 

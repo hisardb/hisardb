@@ -112,6 +112,30 @@ class DeleteVoterIT {
         cluster.requireAll(A, written);
     }
 
+    /** A node that lost its disk answers again as soon as it has a new voter, which knows nothing of the range. */
+    @Test
+    void aVoterWithoutAGroupDoesNotCount() throws Exception {
+        cluster.openSpare();
+        cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A));
+        int cut = (leader + 1) % 3;
+        int lost = (leader + 2) % 3;
+        cluster.isolate(cut, A);
+        cluster.hosts[lost].close();
+        kept(SPARE, "Fewer than two");
+        CheckpointStage.deleteTree(cluster.hostRoot(lost));
+        Files.createDirectories(cluster.hostRoot(lost));
+        cluster.openHost(lost);
+        cluster.hosts[lost].prepare(cluster.voter(lost, A));
+        // The connection to a node that was away comes back after a second or two.
+        for (long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(8); System.nanoTime() < until;) {
+            kept(SPARE, "Fewer than two");
+            Thread.sleep(200);
+        }
+        cluster.heal(cut, A);
+        cluster.await(() -> cluster.awaitLeader(A, -1) >= 0, "a leader");
+        delete(SPARE);
+    }
+
     /** The step commits, and the operator asks for the deletion before the voter has heard of it. */
     @Test
     void aVoterThatWasJustNamed() throws Exception {
