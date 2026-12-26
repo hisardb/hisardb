@@ -427,6 +427,29 @@ class ReplaceVoterIT {
         }
     }
 
+    /** The node of the lost voter gets the new one. It has nothing in the old group, so nobody there waits for it. */
+    @Test
+    void theRangeServesSoonAfterALostDisk() throws Exception {
+        var written = new TreeMap<String, String>();
+        try (var cluster = started(written)) {
+            int lost = (cluster.awaitLeader(A, -1) + 1) % 3;
+            loseDisk(cluster, lost);
+            var command = replacing(cluster, lost, lost, first(cluster));
+            long longest = 0;
+            for (int i = 100; !command.isDone() || i < 105; i++) {
+                long start = System.nanoTime();
+                cluster.fill(A, i, 1, 500, written);
+                longest = Math.max(longest, System.nanoTime() - start);
+            }
+            assertEquals(2, command.get().number());
+            long pause = TimeUnit.NANOSECONDS.toMillis(longest);
+            System.out.println("M2B-06 longest write during the replacement of a lost voter " + pause + " ms");
+            assertTrue(pause < 20_000, "no wait of 30 s for a voter that is gone: " + pause + " ms");
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
     /** Each node lost its disk once, and the leadership moves while the commands run. */
     @Test
     void lostDisksAndLeaderChanges() throws Exception {

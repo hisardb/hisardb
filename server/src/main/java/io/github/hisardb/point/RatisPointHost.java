@@ -1980,8 +1980,14 @@ final class RatisPointHost implements AutoCloseable {
                         pause.succeeded();
                     }
                     hook.at(groupId(), Step.FILLED);
-                    var staying = new java.util.HashSet<>(step.membership().voters().keySet());
-                    staying.retainAll(ending.machine().membership().voters().keySet());
+                    // By voter and not by node: a node that got a new voter for a lost one has none in the ended group.
+                    var own = ending.machine().membership().voters();
+                    var staying = new java.util.HashSet<String>();
+                    step.membership().voters().forEach((node, id) -> {
+                        if (id.equals(own.get(node))) {
+                            staying.add(node);
+                        }
+                    });
                     long until = System.nanoTime() + END_KNOWN_DEADLINE.toNanos();
                     java.util.Set<String> unaware = staying;
                     do {
