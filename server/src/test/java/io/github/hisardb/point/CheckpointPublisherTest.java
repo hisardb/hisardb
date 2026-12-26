@@ -337,6 +337,34 @@ class CheckpointPublisherTest {
         assertThrows(StorageErrors.BaseDamaged.class, () -> open(root, evidence), "a stamp differs");
     }
 
+    /** The next owner may delete an image that somebody still reads for an owner that is closed. */
+    @Test
+    void anImageThatGoesWithItsOwnerIsNoFailureOfTheDevice() throws Exception {
+        for (boolean closed : new boolean[] {true, false}) {
+            var chain = new Chain("live-" + closed, 1).through(5);
+            try (var publisher = CheckpointPublisher.create(temp.resolve("root-" + closed), IDENTITY, LIMIT)) {
+                var published = publisher.publish(publisher.begin(), chain.seal(publisher, "s5"));
+                var pin = publisher.pin();
+                var asked = new java.util.concurrent.atomic.AtomicBoolean();
+                java.util.function.BooleanSupplier goes = () -> {
+                    if (asked.compareAndSet(false, true)) {
+                        try {
+                            if (closed) {
+                                publisher.close();
+                            }
+                            CheckpointStage.deleteTree(published.directory());
+                        } catch (IOException failed) {
+                            throw new java.io.UncheckedIOException(failed);
+                        }
+                    }
+                    return false;
+                };
+                var failed = assertThrows(IOException.class, () -> pin.read(goes));
+                assertEquals(!closed, StorageErrors.isIoError(failed), failed.toString());
+            }
+        }
+    }
+
     @Test
     void laterPublicationSupersedesAndAPinKeepsTheOlderImage() throws Exception {
         var chain = new Chain("live", 1).through(4);

@@ -37,7 +37,7 @@ import java.util.regex.Pattern;
  * <p>Pins do not outlive their owner: closing the owner releases the root, and a successor may prune a pinned
  * image. Layout: {@code publisher.lock}, {@code staging/} for unpublished stages, {@code images/} for published and
  * superseded images, {@code pointer} and a transient {@code pointer.tmp}. All callers go through one monitor. Every
- * publication re-verifies its stage under that monitor and rechecks its ticket and the published position
+ * publication compares its stage with what was read of it under that monitor and rechecks its ticket and the published position
  * immediately before the switch. If the switch may have happened but cannot be confirmed durable, the owner fences
  * itself and a restart decides from the surviving pointer.
  */
@@ -147,7 +147,8 @@ final class CheckpointPublisher implements AutoCloseable {
 
         /**
          * Reads the whole image and compares it with its manifest, without keeping others from this publisher.
-         * {@code givenUp} is asked before each file.
+         * {@code givenUp} is asked before each file. A pin does not outlive its publisher: once that is closed, the next
+         * owner may delete the image, which is not a failure of the device.
          */
         void read(java.util.function.BooleanSupplier givenUp) throws IOException {
             synchronized (CheckpointPublisher.this) {
@@ -156,9 +157,16 @@ final class CheckpointPublisher implements AutoCloseable {
                     throw new StorageErrors.Inactive("Checkpoint pin is closed");
                 }
             }
-            if (!CheckpointStage.verify(published.directory(), identity, maxBytes, givenUp).manifest()
-                    .equals(published.manifest())) {
-                throw new StorageErrors.CheckFailed("The pinned checkpoint manifest changed after publication");
+            try {
+                if (!CheckpointStage.verify(published.directory(), identity, maxBytes, givenUp).manifest()
+                        .equals(published.manifest())) {
+                    throw new StorageErrors.CheckFailed("The pinned checkpoint manifest changed after publication");
+                }
+            } catch (IOException failed) {
+                synchronized (CheckpointPublisher.this) {
+                    ensureUsable();
+                }
+                throw failed;
             }
         }
 

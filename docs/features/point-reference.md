@@ -148,7 +148,7 @@ Tests:
 
 M1-02d1 adds an internal, unpublished checkpoint stage. `RocksPointStore.checkpointTo` holds the store monitor, so ordered application cannot advance while RocksDB creates a checkpoint. The returned term/index equals the checkpoint's embedded marker. A closed or fenced store, a store with no applied entry, and a target on a different filesystem than the live store all refuse the request. A failed attempt does not fence a healthy store. A test holds an apply in its batch gate and shows that the checkpoint waits and then includes that entry.
 
-`CheckpointStage` then works on the immutable image. It hashes each file with SHA-256, syncs each file, the checkpoint directory, the stage directory and the staging root, and writes the `manifest` file last. A stage is a directory with exactly `checkpoint/` and `manifest`. The manifest records the group ID, incarnation, a 32-byte fixed-voter digest, the point-state format, command version, comparator name, term, index and the sorted file inventory with lengths and digests. Total file length is capped at 1 TiB. A final SHA-256 over the manifest detects truncation and edits. It is not authentication. Verification takes a size limit and checks the digest, identity, formats, exact inventory and every hash before opening the checkpoint read-only. It then requires the embedded marker to equal the manifest position and hashes the files again to show that the open changed nothing. A verified stage describes the files only at that moment.
+`CheckpointStage` then works on the immutable image. It hashes each file with SHA-256, syncs each file, the checkpoint directory, the stage directory and the staging root, and writes the `manifest` file last. A stage is a directory with exactly `checkpoint/` and `manifest`. The manifest records the group ID, incarnation, a 32-byte fixed-voter digest, the point-state format, command version, comparator name, term, index and the sorted file inventory with lengths and digests. Total file length is capped at 1 TiB. A final SHA-256 over the manifest detects truncation and edits. It is not authentication. Verification takes a size limit and checks the digest, identity, formats, exact inventory and every hash before opening the checkpoint read-only. It then requires the embedded marker to equal the manifest position and compares the key, size and modification time of each file with those from before its read, which shows that the open changed nothing. A verified stage describes the files only at that moment.
 
 The stage is not a recovery base. Nothing publishes it, advertises it, or lets Ratis purge against it. Publication and guarded replacement belong to M1-02d2, and restart from a base belongs to M1-02d3.
 
@@ -178,7 +178,7 @@ A root holds `publisher.lock`, `staging/` for unpublished stages, `images/` for 
 1. rejects a retired or foreign ticket;
 2. reads only the stage's manifest and rejects a position below the published one, a different term at the same index, and a lower term at a higher index;
 3. discards a stage at the published position after re-verifying the published image;
-4. moves the stage into the private `images/` directory, re-verifies it there, requires the same manifest and syncs every file and directory;
+4. moves the stage into the private `images/` directory, compares it there with what was read or matched before the move, requires the same manifest and syncs every file and directory;
 5. writes and syncs `pointer.tmp` and rechecks the ticket;
 6. replaces `pointer` atomically and syncs the root directory.
 
@@ -219,7 +219,7 @@ mvn -pl server -am -Dtest=CheckpointPublisherTest -Dsurefire.failIfNoSpecifiedTe
 
 M1-02d3a adds `CheckpointRestore`, which builds a fresh writable point-store generation from the published base. It is internal and not yet connected to the node, and nothing purges the Raft log on its strength.
 
-`CheckpointRestore.restore` pins the published image, verifies it again with `CheckpointStage.verify` (publication proves the image only at the moment it was published) and passes its term and index to `RocksPointStore.restore`. That method requires the target directory not to exist, then builds the generation without opening the image in place. `.sst` files are hard-linked, with a copy when linking fails (any `IOException` or unsupported operation from the link, including a permission refusal, silently selects the copy). Every other file is copied, because RocksDB rewrites MANIFEST, CURRENT and the log on a writable open. It forces each file, the generation directory and its parent before opening RocksDB with `createIfMissing=false`, paranoid checks and absolute-consistency WAL recovery, as in the recovery witness. It then validates the persisted state before the store accepts any entry:
+`CheckpointRestore.restore` pins the published image and verifies it with `CheckpointStage.verify`, because publication proves the image only at the moment it was published. If the same publisher has just read all of the image, when it opened it or took it over from a peer, the first restore compares only the stamps of the files. It passes its term and index to `RocksPointStore.restore`. That method requires the target directory not to exist, then builds the generation without opening the image in place. `.sst` files are hard-linked, with a copy when linking fails (any `IOException` or unsupported operation from the link, including a permission refusal, silently selects the copy). Every other file is copied, because RocksDB rewrites MANIFEST, CURRENT and the log on a writable open. It forces each file, the generation directory and its parent before opening RocksDB with `createIfMissing=false`, paranoid checks and absolute-consistency WAL recovery, as in the recovery witness. It then validates the persisted state before the store accepts any entry:
 
 - the point-state format, the incarnation, a positive term, and a watermark and counter within their bounds;
 - a term and index equal to the manifest position;
@@ -306,7 +306,7 @@ Ratis skips a snapshot request while the applied index minus the reported base i
 - It reads every other file once, computing SHA-256 and CRC32C, with stamps (file key, size, modification time) taken before and after the read.
 - After the read-only open and after the move into `images/`, the publisher checks names and stamps instead of rehashing.
 - Writable generations enable RocksDB's CRC32C file checksums through an options string.
-- Fetched install images, restore, start and transfers keep the full SHA-256 verification.
+- Fetched images, restores, starts and transfers read every file and compare its SHA-256. A start and its restore share one read, and so do the receipt of an image and the restore that follows. The one start that reads its base only afterwards is the one [in the next group](#going-on-in-the-next-group).
 
 **Replay debt** (decision C):
 - The leader samples the Raft log after its published base at each new term, when the base moves, and at least once a second, and adds what it admits.
@@ -822,7 +822,11 @@ The host moves each voter by itself ([ADR 0014](../adr/0014-membership-change.md
 2. **It waits until the voters that go on know the end too**, at most 30 s. A follower hears only from a later message that an entry is committed. If the third voter is dead and the leader left at once, the follower could never learn it from the old group. The wait is that long because a follower that was cut off for a moment heard of the end only 10 s after the path was back. If the wait ends without an answer, the host logs who may not know the end. Knowing is not durable: a follower that stops before it has an image at S is left behind and [joins the next group](#joining-a-later-group) when it is back. For a voter that does not even answer, that has begun in the next group or that knows the end itself, the wait lasts about 2 to 4 s. A node that got a new voter for a lost one is not waited for: it has no voter in the group that ended.
 3. **It leaves the old group.** The instance ends as one that failed stop does: only after nothing of it can write any more. If it fails before that, it leaves at once, and a fresh one starts from what is durable.
 4. **It serves in the next group** (`SERVING`). Two voters are enough.
-5. **The directories of older groups go** once the voter has applied an entry of the new group. Until then a voter may hold the only copy of the state at S.
+   It does not read its base first, because the range takes no write meanwhile: it wrote the base itself a moment ago and compares only the key, size and modification time of each file. A start after a stop in between reads the whole base.
+5. **It reads its base** once it has applied an entry of the new group. Most tables come from the image before, whose digests the new one took over, so nobody may have read them for long. If one is damaged, this voter restarts and gets another base [from a peer](#rebuild-a-damaged-base-from-a-peer). It needs one that holds the entries of the new group, so it may have to wait until the new voter has joined and the group has a majority again.
+6. **The directories of older groups go** when the base was whole. Until then a voter may hold the only copy of the state at S.
+
+The log says how long each step took (`serves in the group … It took: …`), and what a start spent its time on (`started with a base of … It took: …`).
 
 A voter that the step does not name becomes `ENDED`. It keeps its state, answers its old group and does not count as serving or among the voters that the node has room for. The host never deletes it by itself; the operator [does](#deleting-a-voter).
 
@@ -838,6 +842,8 @@ If the next group cannot be prepared, for example because the volume is full, th
 | The third voter is dead and the follower does not know the end when the leader is ready | `NextGroupIT` |
 | Two steps in a row; the older directories go | `NextGroupIT` |
 | Both hosts close at each step; the process of one dies at each step | `NextGroupIT` |
+| A table of the voter's image is damaged when the group ends | `ReplaceVoterIT` |
+| Which start reads its base, and which compares stamps | `CheckpointPublisherTest`, `SuccessorDirectoryTest` |
 | The own image holds the end, or is damaged: each kind of file lost, cut and changed | `SuccessorDirectoryTest` |
 
 ### Joining a later group
@@ -888,7 +894,7 @@ Until a new voter has the state, its range has only two voters. So the voter get
 - An image keeps the compaction of all voters of its node off while it arrives. A copy does so for one file at a time, and a compaction step that waited goes first: a voter whose step was refused asks again after a second, and the copy waits up to two seconds for it.
 - If the voter is named while a copy is under way, or its old instance starts again, the copy is given up and the voter goes on. While the image is verified, that is noticed between two files. The deadline of a transfer ends with its last byte: an image that is here is verified and used, however late it is.
 
-**Limits.** A copy may take a day from one voter (`hisardb.point.copy.deadline-ms`, at most 30 days), counted from its turn. One that needs longer never ends. The source believes the requester: any node that knows the group's identity can take a copy, as long as peers do not use mutual TLS (M3-04). A copy that breaks off starts again with the files of the copy before, not with those that had arrived. The source keeps the image that it sends for as long as that takes, and with it the space of tables that were compacted since. Verifying reads the image twice; the time with a large store is measured in M2B-06.
+**Limits.** A copy may take a day from one voter (`hisardb.point.copy.deadline-ms`, at most 30 days), counted from its turn. One that needs longer never ends. The source believes the requester: any node that knows the group's identity can take a copy, as long as peers do not use mutual TLS (M3-04). A copy that breaks off starts again with the files of the copy before, not with those that had arrived. The source keeps the image that it sends for as long as that takes, and with it the space of tables that were compacted since. Verifying reads the whole image; with 2 GiB on Linux the copy in advance took 11.5 to 20.7 s ([measurement](../research/2026-12-26-replacement-pause.md)).
 
 | Case | Test |
 | --- | --- |
@@ -938,7 +944,7 @@ A replacement may be the way out for a full disk, so the step is not held to the
 
 - two of the voters of the newest group answer. One alone may not know the newest step. A new voter that waits to be named on the node of a lost one does not count;
 - the newest group does not name the voter;
-- for a voter that was in a group, another one says that a later group has committed an entry of its own. Until then this voter may have the only copy of the state at the end. After a restart the others say so again once they have applied such an entry.
+- for a voter that was in a group, another one says that a later group has committed an entry of its own. Until then this voter may have the only copy of the state at the end. They say so after they have [read their base](#going-on-in-the-next-group), so right after a replacement with a large state the request may be refused for some seconds more. After a restart the others say so again once they have applied such an entry.
 
 A marker, `voter-deleted`, is written before anything goes and is removed last. While it is there, nothing starts from the rest: opening, preparing and founding refuse, and the same request goes on. Afterwards the node may prepare another voter of the range, which gets another ID.
 

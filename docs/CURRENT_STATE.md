@@ -251,7 +251,7 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2B-03, M2B-04 and M2B-05 are done** (December 26, 2026): an operator replaces a voter with one command, deletes what is left behind, and nodes and clients find the range where it is now ([replacing a voter](features/point-reference.md#replacing-a-voter)).
 
-**Resume:** M2B-06 on branch `m2b-06`. The pause of a replacement grows with the state, 10 to 14.5 s with 2 GiB, against what [ADR 0014](adr/0014-membership-change.md) expects ([measurement](research/2026-12-26-replacement-pause.md)). First action: time each step between the end of the group and the first write of the next one. Also check the disk fault run of the newest push to `main`. Independent Ready work is M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
+**Resume:** M2B-06 on branches `m2b-06` (tests and log lines) and `m2b-06-reads` (the shorter pause). First action: the maintainer's decision on the [amendment of ADR 0009](adr/0009-checkpoint-off-the-apply-path.md) proposed on December 26, 2026; without it `m2b-06-reads` does not go to `main`. Then M2B-EXIT. Independent Ready work is M2B-07, M2-04 (before M3), M2-05 (the description for the patent question), M1-49 and M1-50 (elections on a slow disk).
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

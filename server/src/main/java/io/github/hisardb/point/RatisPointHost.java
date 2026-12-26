@@ -2090,7 +2090,7 @@ final class RatisPointHost implements AutoCloseable {
                         TimeUnit.MILLISECONDS.timedWait(this, 200);
                     }
                 }
-                if (!serving.machine().baseIsWhole(() -> closed || node != serving)) {
+                if (!serving.machine().baseIsWhole(() -> closed || node() != serving)) {
                     return;
                 }
                 if (range.settled(number)) {
