@@ -54,6 +54,19 @@ class DeleteVoterIT {
         }
     }
 
+    /** The command may end a moment before a voter says that the next group has committed an entry. */
+    private void deleteOnceSettled(int host) throws Exception {
+        cluster.await(() -> {
+            try {
+                delete(host);
+                return true;
+            } catch (StorageErrors.CheckFailed soon) {
+                assertTrue(soon.getMessage().contains("only copy"), soon.getMessage());
+                return false;
+            }
+        }, "a voter says that the next group has committed");
+    }
+
     private void delete(int host) throws Exception {
         cluster.hosts[host].delete(cluster.voter(host, A));
         try (var left = Files.list(cluster.voter(host, A).directory())) {
@@ -178,15 +191,7 @@ class DeleteVoterIT {
         release.get().countDown();
         var step = command.get(120, TimeUnit.SECONDS);
         cluster.fill(A, 100, 5, 500, written);
-        cluster.await(() -> {
-            try {
-                delete(gone);
-                return true;
-            } catch (StorageErrors.CheckFailed soon) {
-                assertTrue(soon.getMessage().contains("only copy"), soon.getMessage());
-                return false;
-            }
-        }, "a voter says that the next group has committed");
+        deleteOnceSettled(gone);
         assertThrows(StorageErrors.CheckFailed.class, () -> cluster.hosts[gone].recover(cluster.voter(gone, A)));
 
         // The same with a voter of the second group, which has committed entries of its own. They say nothing here.
@@ -209,7 +214,7 @@ class DeleteVoterIT {
         cluster.hosts[SPARE].close();
         cluster.recover(SPARE);
         cluster.await(() -> cluster.status(SPARE, A).state() == RatisPointHost.State.ENDED, "it is still ended");
-        delete(SPARE);
+        deleteOnceSettled(SPARE);
         cluster.requireAll(A, written);
     }
 

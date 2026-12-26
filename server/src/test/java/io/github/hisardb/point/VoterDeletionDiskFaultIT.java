@@ -35,7 +35,7 @@ class VoterDeletionDiskFaultIT {
         var cases = new ArrayList<Arguments>();
         for (String filesystem : List.of("ext4", "xfs", "ext4-nojournal")) {
             for (var last : List.of(RangeDirectory.Step.COPIED, RangeDirectory.Step.ASKED, RangeDirectory.Step.MARKED,
-                    RangeDirectory.Step.DELETED)) {
+                    RangeDirectory.Step.EMPTIED, RangeDirectory.Step.DELETED)) {
                 cases.add(Arguments.of(filesystem, last));
             }
         }
@@ -96,7 +96,7 @@ class VoterDeletionDiskFaultIT {
                 assertEquals(joining.step, places(mount).newest(joining.step.rangeId()));
                 switch (last) {
                     case ASKED -> joining.open(step -> {}).close();
-                    case MARKED -> {
+                    case MARKED, EMPTIED -> {
                         assertTrue(assertThrows(StorageErrors.CheckFailed.class, () -> joining.open(step -> {}))
                                 .getMessage().contains("The same request goes on"));
                         assertTrue(finish(joining));

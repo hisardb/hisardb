@@ -268,11 +268,13 @@ class SnapshotHistoryStormIT {
                     + scans.size() + " of several groups=" + wide + " gets=" + gets.size() + " no snapshot=" + noSnapshot
                     + " lost parts=" + lostParts + " coordinated=" + Arrays.toString(coordinated) + " refused=" + refused
                     + " faults=" + met + " groups="
-                    + Arrays.stream(places).map(Place::number).toList() + " commands repeated=" + commands + " dead path from=" + deadPathFrom + " draws=" + deadPaths
+                    + Arrays.stream(places).map(Place::number).toList() + " commands repeated=" + commands + " met by a kill=" + killsMetACommand + " dead path from=" + deadPathFrom + " draws=" + deadPaths
                     + " longest time without a snapshot=" + pause() + "ms checked in " + millis(System.nanoTime() - started) + "ms");
             assertTrue(violation.isEmpty(), () -> violation.orElseThrow());
             oneLeaderPerTerm();
             assertTrue(met.keySet().containsAll(List.of(Fault.values())), "every kind of fault happened: " + met);
+            assertTrue(killsMetACommand.sum() > 0 || met.get(Fault.VOTER_MOVED_AND_NODE_KILLED) < 3,
+                    "no node died while a voter was replaced");
             // On slow paths many rounds fail. This only says that the run was worth something.
             assertTrue(wide > SECONDS, "snapshots of several groups went on: " + wide);
             assertTrue(Arrays.stream(coordinated).filter(taken -> taken > 0).count() > 1, "another node took over: "

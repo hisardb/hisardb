@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
 import java.io.IOException;
@@ -146,10 +147,17 @@ class VoterDirectoryDiskFaultIT {
                 try (var range = voter.open(step -> {})) {
                     voter.succeed(range);
                     voter.release();
-                    range.settled(2);
+                    // The deletion has begun and is on the disk, and the power goes before it ends.
+                    Path older = root.resolve("group-1");
+                    Files.delete(older.resolve(VoterGenesis.MANIFEST));
+                    CheckpointStage.deleteTree(older.resolve(BaseRebuild.ROOT).resolve("images"));
+                    loss.device().sync();
                     loss.drop();
+                    range.settled(2);
+                    assertFalse(Files.exists(older));
                 }
                 loss.powerIsBack();
+                assertTrue(Files.exists(root.resolve("group-1")), "some of it is back");
                 try (var range = voter.open(step -> {})) {
                     assertEquals(voter.step.membership(), range.membership());
                     Path own = range.groupDirectory();

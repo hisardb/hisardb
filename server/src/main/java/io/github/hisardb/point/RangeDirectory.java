@@ -80,7 +80,8 @@ final class RangeDirectory implements AutoCloseable {
     private static final int MAX_VOTERS_BYTES = 64 * 1024;
 
     /** The durable steps of a founding, of giving one up, and of going on in the next group. */
-    enum Step { ASKED, PREPARED, FIXED, BEGUN, MOVED, FORGOTTEN, FILLED, APPEARED, RAISED, COPIED, MARKED, DELETED }
+    enum Step { ASKED, PREPARED, FIXED, BEGUN, MOVED, FORGOTTEN, FILLED, APPEARED, RAISED, COPIED, MARKED, EMPTIED,
+        DELETED }
 
     /** Test seam: runs after a step is durable, and before anybody can learn of it. */
     @FunctionalInterface
@@ -897,6 +898,7 @@ final class RangeDirectory implements AutoCloseable {
             }
         }
         StoreGenerations.syncDirectory(root);
+        hook.at(Step.EMPTIED);
         Files.delete(root.resolve(DELETED));
         StoreGenerations.syncDirectory(root);
     }
