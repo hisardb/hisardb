@@ -15,6 +15,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -130,11 +131,11 @@ class DeleteVoterIT {
     /** Two nodes know that the group has ended, and none has a commit of the next one yet. */
     @Test
     void theVoterThatWasReplacedStaysUntilTheNextGroupHasCommitted() throws Exception {
-        var release = new CountDownLatch(1);
+        var release = new AtomicReference<>(new CountDownLatch(1));
         cluster.steps = (host, step) -> {
             if (step == RatisPointHost.Step.LEFT) {
                 try {
-                    release.await(60, TimeUnit.SECONDS);
+                    release.get().await(60, TimeUnit.SECONDS);
                 } catch (InterruptedException interrupted) {
                     throw new AssertionError(interrupted);
                 }
@@ -149,7 +150,7 @@ class DeleteVoterIT {
         var command = replacing(gone, SPARE);
         cluster.await(() -> cluster.status(gone, A).state() == RatisPointHost.State.ENDED, "the replaced voter ended");
         kept(gone, "only copy");
-        release.countDown();
+        release.get().countDown();
         var step = command.get(120, TimeUnit.SECONDS);
         cluster.fill(A, 100, 5, 500, written);
         cluster.await(() -> {
@@ -163,7 +164,19 @@ class DeleteVoterIT {
         }, "a voter says that the next group has committed");
         assertThrows(StorageErrors.CheckFailed.class, () -> cluster.hosts[gone].recover(cluster.voter(gone, A)));
 
-        var back = replace(SPARE, gone, step.successor());
+        // The same with a voter of the second group, which has committed entries of its own. They say nothing here.
+        release.set(new CountDownLatch(1));
+        var again = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+            try {
+                return replace(SPARE, gone, step.successor());
+            } catch (Exception failed) {
+                throw new AssertionError(failed);
+            }
+        });
+        cluster.await(() -> cluster.status(SPARE, A).state() == RatisPointHost.State.ENDED, "the spare voter ended");
+        kept(SPARE, "only copy");
+        release.get().countDown();
+        var back = again.get(120, TimeUnit.SECONDS);
         assertEquals(3, back.number());
         assertTrue(back.membership().voters().containsKey(cluster.id(gone).toString()));
         cluster.await(() -> cluster.status(SPARE, A).state() == RatisPointHost.State.ENDED, "the spare voter ended");

@@ -672,9 +672,9 @@ In a cluster with a keyspace map a new voter first goes through a [founding](#fo
 
 **Limits.** A voter that an older build created and that died in its first start is still refused; its directory has to be removed by hand. Ratis only logs a failed write of `raft-meta.conf`; the file of the first start then stays, and a restart accepts it.
 
-## A lost voter cannot be replaced
+## A lost voter is replaced by an operator
 
-The three voters of a group are fixed. A voter whose disk is lost for good stays out: with an empty disk it does not start again ([founding](#founding-the-ranges)), and no other voter can take its place. The group goes on with two voters and stops serving if one of them fails ([known limit](../research/2026-12-22-m1-guarantees.md#known-limit-a-lost-voter-cannot-be-replaced)). Replacement is the milestone [M2B](../ROADMAP.md).
+The three voters of a Raft group are fixed. A voter whose disk is lost for good stays out: with an empty disk it does not start again ([founding](#founding-the-ranges)). The group goes on with two voters and stops serving if one of them fails, until an operator [replaces the voter](#replacing-a-voter). That works for the ranges of a keyspace map. A group without one, which only tests use, keeps its voters.
 
 ## Several voters in one process
 
@@ -762,7 +762,7 @@ A voter that waits does not show that no other one serves.
 
 ### The end of a group
 
-A range keeps its ID for ever, while the Raft groups that hold it can follow each other ([ADR 0014](../adr/0014-membership-change.md) decisions 1 and 2, M2B-03a). **This is a part of the replacement of a voter: a group can end, and the voters that stay go on in the next one. Nothing sends the command yet, and the new voter cannot join yet.**
+A range keeps its ID for ever, while the Raft groups that hold it can follow each other ([ADR 0014](../adr/0014-membership-change.md) decisions 1 and 2, M2B-03a). **This is a part of the replacement of a voter: a group can end, and the voters that stay go on in the next one. The operator starts it with [one command](#replacing-a-voter).**
 
 `Succeed` is a command of the log. It names the range, the group that it ends, the successor with its number, three voters with the addresses of their nodes, and the preferred leader. Every voter decides alike when it applies the command at an index S (`Membership.refusal`). If a rule is broken, the entry changes nothing and the answer names the rule:
 
@@ -824,7 +824,7 @@ The host moves each voter by itself ([ADR 0014](../adr/0014-membership-change.md
 4. **It serves in the next group** (`SERVING`). Two voters are enough.
 5. **The directories of older groups go** once the voter has applied an entry of the new group. Until then a voter may hold the only copy of the state at S.
 
-A voter that the step does not name becomes `ENDED`. It keeps its state, answers its old group and does not count as serving or among the voters that the node has room for. The host never deletes it; the command for that comes with M2B-04.
+A voter that the step does not name becomes `ENDED`. It keeps its state, answers its old group and does not count as serving or among the voters that the node has room for. The host never deletes it by itself; the operator [does](#deleting-a-voter).
 
 A stop at any point is finished at the next start. Before it starts anything of the old group, the host looks for the end in the voter's own image; if it is there, the old group does not start again and its log is not read. Without such an image the old group starts, and the voter finds the end in its log. A damaged image is left to the start of the old group, which gets another one from a peer.
 
@@ -901,6 +901,55 @@ Until a new voter has the state, its range has only two voters. So the voter get
 | Files that are linked, sent anyway, left out, damaged or lost; no room | `CheckpointFetcherTest` |
 | A compaction step between two files | `ProcessLimitsTest`, `PointImageRecaptureIT` |
 
+### Replacing a voter
+
+`RatisPointHost.replace` is the operator's command, given to the node that gets the new voter ([ADR 0014](../adr/0014-membership-change.md) decision 7, M2B-04b). It names the range, the Raft group that the range has now, the node whose voter goes, and how long to try. The new voter may be on the same node, after its disk was lost, or on another one. The command returns once the new voter serves. So far this is a method of the host; an operator tool comes with M3.
+
+**What it does.** It asks the other nodes for the newest group of the range, [prepares](#joining-a-later-group) the voter, lets it [copy the state](#copying-the-state-in-advance), and asks the leader to end the group. A copy that took more than a minute is brought up to date first, at most three times. Then it waits until the voter serves.
+
+**What the leader checks.** `hisardb.v1.Replacement/EndGroup` goes to the voters of the group, and only the leader acts. After the end there is no way back, so it proposes the step only if:
+
+- the group is the one that the command names, and the new voter has a copy of its state;
+- the step is one that the [group accepts](#the-end-of-a-group);
+- this build can use the addresses of all three voters. Those of the voters that stay are the ones of the group, never what somebody says;
+- at each address the expected voter answers with its ID (`Replacement/Identify`);
+- both voters that stay answer, serve, have applied what is committed and have [room](#a-full-disk) to go on.
+
+**Repeating it.** The same command goes on after any failure, also after a stop of the node. If the replacement has happened, it says so and changes nothing. That is also how it learns of a step whose answer was lost. `Refused` says that the range has changed in another way or that the replacement is not possible; `Unfinished` says that the time ended and what was missing. A command that names an earlier group is refused, so two operators cannot replace two voters by accident: the first step wins, and the other one gets the group that the range has now. One command after another runs on a node.
+
+**Limits.** The leader believes the requester as long as peers do not use mutual TLS (M3-04). The checks and the step are not one action: a voter that fails between them is not noticed, and then the range waits for it or for another replacement. No command forces a range that lost two disks (decision of the maintainer, December 25, 2026).
+
+#### A full disk
+
+A replacement may be the way out for a full disk, so the step is not held to the limits of ordinary commands (M2B-04c). A leader below its [space reserve](#storage-space-levels) and one at the bound of its replay debt still propose it. A voter that stays has to start again in the next group, and one without room would not. So it needs the reserve of one voter and a quarter of the headroom free. If it has less, the command names it and waits: then that voter has to go first, or its disk gets room. With two such voters none of them can be replaced before the other one has room.
+
+| Case | Test |
+| --- | --- |
+| A voter moves to another node; the command again; a named voter that does not serve yet | `ReplaceVoterIT` |
+| A stop of the node at each durable step, then the same command | `ReplaceVoterIT` |
+| Two operators; one voter after the other on a node; no place; no room | `ReplaceVoterIT` |
+| What the leader refuses, one rule at a time | `ReplaceVoterIT` |
+| A lost disk on the same node; the leader changes; the voter of the leader goes | `ReplaceVoterIT` |
+| The leader's disk is full, or its replay debt is at the bound; a follower's disk is full; two disks are full | `ReplaceFullDiskIT` |
+
+### Deleting a voter
+
+`RatisPointHost.delete` removes a voter with all that it has ([ADR 0014](../adr/0014-membership-change.md) decision 8, M2B-04d): one that `ENDED`, or one that was `PREPARED` and is not wanted. Nothing else deletes them. It refuses a voter in any other state, and it refuses unless:
+
+- two of the voters of the newest group answer. One alone may not know the newest step;
+- the newest group does not name the voter;
+- for a voter that was in a group, another one says that a later group has committed an entry of its own. Until then this voter may have the only copy of the state at the end. After a restart the others say so again once they have applied such an entry.
+
+A marker, `voter-deleted`, is written before anything goes and is removed last. While it is there, nothing starts from the rest: opening, preparing and founding refuse, and the same request goes on. Afterwards the node may prepare another voter of the range, which gets another ID.
+
+**Limits.** A voter that cannot be opened, for example because its record is damaged, is not deleted this way; its directory is removed by hand. A replacement that ended with `Unfinished` may have left a step that commits later. If its new voter is deleted before that, the range goes on with the two others and needs another replacement. So the command is repeated until it says what happened, and only then is the voter deleted. A replacement and a deletion on one node exclude each other while they run.
+
+| Case | Test |
+| --- | --- |
+| A voter that serves; a prepared one with a copy; one answer only; a voter that was just named | `DeleteVoterIT` |
+| A replaced voter before and after the next group has committed; one that was opened again | `DeleteVoterIT` |
+| A stop after the marker, and what it may leave | `DeleteVoterIT`, `LaterGroupDirectoryTest` |
+
 ### Requests, leaders and shared limits
 
 **Client endpoint.** `RatisPointHost.serveLoopback` opens one endpoint for all groups of the node. It does not forward: a request for a group that is led elsewhere gets `UNAVAILABLE` with a hint, and the [other answers](../specifications/point-api.md#deadlines-results-and-sdk-retries) are typed. A `Scan` must stay inside one range; [`OpenScan`](#scans-over-several-groups) reaches over several and is switched off by default. Each group has its own page slots: 64 divided by the voters of the node, at least 2 and at most 16.
@@ -938,7 +987,7 @@ One compaction step, one image fetch for an install, one for a rebuild at the st
 
 **What a fault costs.** A follower that restarts has to receive and replay its log first. If a second node dies before that, the group waits for the first one, as with a single group. In the history test on macOS that took up to about 10 s.
 
-**Not covered:** voters on separate machines, a real disk for each node, 48 voters with full stores, and power loss with several groups in one process. A map cannot be changed and a voter cannot be replaced (M2B).
+**Not covered:** voters on separate machines, a real disk for each node, 48 voters with full stores, and power loss with several groups in one process. A map cannot be changed. Clients, routing and scans do not follow a replaced voter to a node outside the map yet (M2B-05).
 
 ## Holding the answers of a group
 

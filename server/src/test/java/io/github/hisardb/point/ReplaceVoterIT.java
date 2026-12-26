@@ -258,6 +258,44 @@ class ReplaceVoterIT {
         }
     }
 
+    /** The new node's disk is too small for a voter, or has not enough room for the state. The range goes on as before. */
+    @Test
+    void aNodeWithoutRoomTakesNoVoter() throws Exception {
+        var full = new java.util.concurrent.atomic.AtomicBoolean(true);
+        try (var cluster = new HostCluster(directory, 2, properties -> {
+            HostCluster.installing(properties);
+            if (properties.getInt(RatisPointHost.VOTERS_KEY, 0) == 2 && full.get()) {
+                // Only the spare node is given this number.
+                properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, 1L << 60);
+            }
+        }, "m")) {
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 20, 500, written);
+            cluster.awaitQuiet();
+            cluster.openSpare();
+            var group = first(cluster);
+            String gone = cluster.id(cluster.awaitLeader(A, -1)).toString();
+            for (boolean prepared : new boolean[] {false, true}) {
+                if (prepared) {
+                    full.set(false);
+                    cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A));
+                    full.set(true);
+                }
+                String refused = refused(() -> cluster.hosts[SPARE].replace(cluster.voter(SPARE, A), group, gone, LIMIT));
+                assertTrue(refused.contains(prepared ? "no room for the state" : "reserve"), refused);
+                if (!prepared) {
+                    assertThrows(IllegalArgumentException.class, () -> cluster.hosts[SPARE].copyOf(cluster.groupId(A)),
+                            "no voter was made");
+                }
+            }
+            full.set(false);
+            assertEquals(2, cluster.hosts[SPARE].replace(cluster.voter(SPARE, A), group, gone, LIMIT).number());
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
     /** After the end there is no way back, so the leader believes no address and no voter that it did not look at. */
     @Test
     void theLeaderEndsNoGroupThatCouldNotGoOn() throws Exception {
