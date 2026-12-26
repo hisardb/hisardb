@@ -266,9 +266,12 @@ class CopyInAdvanceIT {
             }
 
             var step = cluster.replacing(membership(cluster, leader), gone, SPARE, id);
+            long ended = System.nanoTime();
             assertEquals(PointResult.Ack.OK, cluster.node(leader, A).submit(new PointCommand.Succeed(step))
                     .get(20, TimeUnit.SECONDS));
             awaitServing(cluster, SPARE, step);
+            // The copy still hangs. It is given up, and nobody waits until it has been silent for a minute.
+            assertTrue(System.nanoTime() - ended < Duration.ofSeconds(45).toNanos());
             release.countDown();
             assertFalse(cluster.hosts[SPARE].copyOf(cluster.groupId(A)).running());
             assertThrows(StorageErrors.Inactive.class, () -> cluster.hosts[SPARE].copyInAdvance(cluster.groupId(A),
