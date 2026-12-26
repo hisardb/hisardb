@@ -70,6 +70,8 @@ abstract class PlacementProcesses implements AutoCloseable {
     final Place[] places = new Place[LETTERS.length()];
     /** How often the operator had to repeat a command. */
     final LongAdder commands = new LongAdder();
+    /** Kills that came before the command that they were to meet had ended. */
+    final LongAdder killsMetACommand = new LongAdder();
     private final int lifeSeconds;
 
     /** Options for the JVM of a node that starts now. */
@@ -242,7 +244,12 @@ abstract class PlacementProcesses implements AutoCloseable {
         assertEquals("ok", nodes.get(host).ask(command));
         if (dies >= 0) {
             TimeUnit.MILLISECONDS.sleep(after);
-            System.out.println("Node " + dies + " dies during the replacement of " + gone + " by " + host);
+            boolean meets = nodes.get(host).ask("result " + id(group)).equals("running");
+            if (meets) {
+                killsMetACommand.increment();
+            }
+            System.out.println("Node " + dies + " dies " + (meets ? "during" : "after") + " the replacement of " + gone
+                    + " by " + host);
             restart(200 + after / 4, dies);
         }
         until(() -> {
@@ -408,8 +415,15 @@ abstract class PlacementProcesses implements AutoCloseable {
                 assertEquals(null, other, "a second leader of " + matcher.group(2) + " in term " + matcher.group(3));
             }
         }
-        long groups = leaders.keySet().stream().map(key -> key.split(" ")[0]).distinct().count();
-        assertTrue(groups >= LETTERS.length(), "the consoles name the leaders of every group: " + groups);
+        // A range has had as many groups as the number of the newest one says, and each of them had a leader.
+        var groups = leaders.keySet().stream().map(key -> key.split(" ")[0]).collect(java.util.stream.Collectors.toSet());
+        for (var place : places) {
+            String name = org.apache.ratis.protocol.RaftGroupId.valueOf(java.util.UUID.fromString(place.raftGroup()))
+                    .toString();
+            assertTrue(groups.contains(name), "the consoles name a leader of " + name + ": " + groups);
+        }
+        assertEquals(Arrays.stream(places).mapToLong(Place::number).sum(), groups.size(),
+                "the consoles name the leaders of every group: " + groups);
         int returns = 0;
         for (var process : everStarted) {
             returns += Files.readString(process.console()).split("which the keyspace map prefers", -1).length - 1;

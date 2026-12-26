@@ -170,7 +170,7 @@ class PlacementHistoryStormIT {
             System.out.println("PLACEMENT seed=" + seed + " operations=" + operations.size() + " unknown outcomes="
                     + unknown + " sent again=" + resent + " leader hints=" + hints + " refused=" + refused + " faults="
                     + met + " installs=" + installs + " groups=" + Arrays.stream(places).map(Place::number).toList()
-                    + " commands repeated=" + commands + " longest pauses=" + pauses(operations)
+                    + " commands repeated=" + commands + " met by a kill=" + killsMetACommand + " longest pauses=" + pauses(operations)
                     + " checked in " + millis(System.nanoTime() - started) + "ms");
             assertTrue(violation.isEmpty(), () -> violation.orElseThrow().toString());
 
@@ -200,6 +200,8 @@ class PlacementHistoryStormIT {
                         + installs);
             }
             assertTrue(met.keySet().containsAll(List.of(Fault.values())), "every kind of fault happened: " + met);
+            assertTrue(killsMetACommand.sum() > 0 || met.get(Fault.VOTER_MOVED_AND_NODE_KILLED) < 3,
+                    "no node died while a voter was replaced");
             assertTrue(unknown > 0 && resent.sum() > 0 && hints.sum() > 0, "outcomes were unknown, mutations were sent"
                     + " again and nodes named the leader");
         }
