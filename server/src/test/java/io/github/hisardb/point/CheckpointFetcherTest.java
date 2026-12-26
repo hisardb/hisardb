@@ -386,11 +386,15 @@ class CheckpointFetcherTest {
 
     /** The complete stream the service would send for the published image. */
     private List<CheckpointFetchResponse> messages() throws IOException {
+        return messages(published);
+    }
+
+    static List<CheckpointFetchResponse> messages(CheckpointPublisher.Published published) throws IOException {
         var out = new ArrayList<CheckpointFetchResponse>();
         out.add(CheckpointFetchResponse.newBuilder().setHeader(CheckpointHeader.newBuilder()
                 .setTerm(published.term()).setIndex(published.index())
                 .setManifest(ByteString.copyFrom(published.manifest().encode()))).build());
-        for (var file : files()) {
+        for (var file : published.manifest().files()) {
             byte[] content = Files.readAllBytes(published.data().resolve(file.name()));
             assertEquals(file.length(), content.length);
             for (int offset = 0; offset < content.length; offset += CHUNK) {

@@ -68,8 +68,10 @@ class VoterDeletionDiskFaultIT {
                 };
                 try (var range = joining.open(loss)) {
                     assertEquals("power loss", assertThrows(IOException.class, () -> {
-                        range.copy(null, "a", (identity, stage, max, known) ->
-                                LaterGroupDirectoryTest.firstGroup(joining, identity, stage));
+                        // Received as from a peer: the receiver has to sync what it writes.
+                        range.copy(null, "a", (identity, stage, max, known) -> CheckpointFetcher.receive(
+                                CheckpointFetcherTest.messages(joining.other.image().published()).iterator(), identity,
+                                0, stage, max, 0));
                         places(mount).writeDown(joining.step);
                         loss.at(RangeDirectory.Step.ASKED);
                         range.delete();

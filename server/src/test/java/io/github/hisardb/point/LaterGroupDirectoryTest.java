@@ -179,7 +179,7 @@ class LaterGroupDirectoryTest {
     }
 
     /** What the voter on node a has published in the first group. */
-    static CheckpointStage.Staged firstGroup(Joining joining, CheckpointManifest.Identity identity, Path stage)
+    private static CheckpointStage.Staged firstGroup(Joining joining, CheckpointManifest.Identity identity, Path stage)
             throws IOException {
         Path image = joining.other.image().published().directory();
         try (var walk = Files.walk(image)) {
