@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
@@ -239,10 +240,10 @@ class NextGroupIT {
             // The third node lost its disk, and somebody asks it for a founding.
             cluster.hosts[gone].close();
             CheckpointStage.deleteTree(cluster.hostRoot(gone));
-            cluster.start(gone);
-            cluster.await(() -> String.valueOf(cluster.status(gone, A).failure()).contains("is in the group 3 of the range"),
-                    "the founding hears of the later group");
-            assertEquals(RatisPointHost.State.FOUNDING, cluster.status(gone, A).state());
+            var refused = org.junit.jupiter.api.Assertions.assertThrows(StorageErrors.CheckFailed.class,
+                    () -> cluster.start(gone));
+            assertTrue(refused.getMessage().contains("has gone on in the group 3 with voters on"), refused.getMessage());
+            assertFalse(Files.exists(cluster.rangeRoot(gone, A).resolve(RangeDirectory.RECORD)), "nothing is founded");
             assertEquals(List.of(), cluster.processStops);
         }
     }
