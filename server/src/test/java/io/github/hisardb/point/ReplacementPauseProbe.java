@@ -15,8 +15,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * M2B-06: what the replacement of a voter costs the clients of a large range under load (ADR 0014, how we check it,
- * point 5). Four processes on the disk of the machine. The first group gets the state, and writes at a fixed rate
- * overwrite its keys. The latency of a write counts from the moment at which it was due.
+ * point 5). Four processes on the disk of the machine. The first group gets the state in values of 64 KiB, because it
+ * remembers at most 65,536 writes of the last minute. Then writes of 4 KiB at a fixed rate overwrite other keys of the
+ * same group. The latency of a write counts from the moment at which it was due.
  *
  * <pre>ReplacementPauseProbe DIRECTORY STATE_MIB WRITES_PER_SECOND ROUNDS</pre>
  *
@@ -24,7 +25,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * longest time without an acknowledged write, and from its begin until the new voter serves, the time with two voters.
  */
 final class ReplacementPauseProbe extends PlacementProcesses {
-    private static final int VALUE = 4096;
+    private static final int FILLED = 64 << 10;
+    private static final int WRITTEN = 4 << 10;
+    private static final int WRITTEN_KEYS = 20_000;
 
     private enum Kind {
         A_FOLLOWER_MOVES,
@@ -43,7 +46,7 @@ final class ReplacementPauseProbe extends PlacementProcesses {
 
     private ReplacementPauseProbe(Path directory, int mebibytes) throws Exception {
         super(directory, 3_600, 1);
-        keys = (int) ((long) mebibytes * (1 << 20) / VALUE);
+        keys = (int) ((long) mebibytes * (1 << 20) / FILLED);
         // Values that no compression makes smaller.
         new Random(1).nextBytes(noise);
     }
@@ -156,7 +159,7 @@ final class ReplacementPauseProbe extends PlacementProcesses {
             threads.add(Thread.ofPlatform().start(() -> {
                 try {
                     for (int key = next.getAndIncrement(); key < keys; key = next.getAndIncrement()) {
-                        put(key);
+                        put("filled-" + key, FILLED);
                     }
                 } catch (Throwable failed) {
                     failure.compareAndSet(null, failed);
@@ -182,11 +185,11 @@ final class ReplacementPauseProbe extends PlacementProcesses {
                 due = Math.max(due + 1_000_000_000L / rate, System.nanoTime() - 1_000_000_000L);
                 TimeUnit.NANOSECONDS.sleep(due - System.nanoTime());
                 places.acquire();
-                int key = random.nextInt(keys);
+                int key = random.nextInt(WRITTEN_KEYS);
                 long at = due - began;
                 clients.execute(() -> {
                     try {
-                        put(key);
+                        put("written-" + key, WRITTEN);
                         acks.add(new Ack(at, now()));
                     } catch (Throwable failed) {
                         failure.compareAndSet(null, failed);
@@ -200,12 +203,13 @@ final class ReplacementPauseProbe extends PlacementProcesses {
         }
     }
 
-    private void put(int key) throws Exception {
+    private void put(String key, int length) throws Exception {
         int mutation = mutations.incrementAndGet();
         var request = PutRequest.newBuilder().setKey(bytes(LETTERS.charAt(0) + "-" + key))
                 .setClusterIncarnation(map.incarnation())
                 .setMutationId(PointFaultCluster.uuidV7(System.currentTimeMillis(), mutation))
-                .setValue(com.google.protobuf.ByteString.copyFrom(noise, (mutation * 31) % (noise.length - VALUE), VALUE))
+                .setValue(com.google.protobuf.ByteString.copyFrom(noise,
+                        (int) (mutation * 31L % (noise.length - length)), length))
                 .build();
         long start = now();
         while (true) {
