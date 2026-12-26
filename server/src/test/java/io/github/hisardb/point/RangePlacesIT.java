@@ -139,8 +139,6 @@ class RangePlacesIT {
     @Test
     void clientsAndScansFollowARangeToANodeOutsideTheMap() throws Exception {
         try (var cluster = cluster(); var clients = new OpenScanIT.Clients(cluster)) {
-            // Nobody has asked these nodes anything yet, so the nodes that give the parts were never asked for their ranges.
-            requireAll(cluster, clients, SPARE);
             int gone = cluster.awaitLeader(0, -1);
             var first = replace(cluster, 0, gone, SPARE, cluster.groupId(0).getUuid());
             // It hears of it from the others, also as a node whose voter is not named any more.
@@ -151,10 +149,12 @@ class RangePlacesIT {
             assertEquals(first.preferredLeader(), refused.getTrailers().get(PointRpcService.LEADER_HINT));
 
             // Whatever node the client begins with, and also if the new one leads.
-            for (int leader : new int[] {(gone + 1) % 3, SPARE}) {
+            for (int leader : new int[] {SPARE, (gone + 1) % 3}) {
                 cluster.await(() -> cluster.node(SPARE, 0) != null && cluster.node(SPARE, 0).logProgress().committed() > 0,
                         "the new voter follows");
                 cluster.lead(0, leader);
+                // The new node gives a part of a scan before any client has asked it for a key.
+                requireAll(cluster, clients, (gone + 1) % 3);
                 for (int host = 0; host <= SPARE; host++) {
                     assertEquals("value 0-1", follow(cluster, clients, host, "0-1").getValue().toStringUtf8());
                     requireAll(cluster, clients, host);
