@@ -172,6 +172,25 @@ class RangePlacesTest {
         assertNull(stranger.places().newest(RIGHT));
     }
 
+    /** Nobody was told of the new node, so nobody tells it anything. It asks the nodes of the first voters. */
+    @Test
+    void aReplacementOnANewNodeAsksWhereTheRangeIs() throws Exception {
+        var one = open("n1", incarnation);
+        var six = open("n6", incarnation);
+        var step = step(LEFT, 4, "n3", "n4", "n5");
+        one.places().learn(step);
+        assertThrows(Replacement.Unfinished.class, () -> six.replace(voter("n6"), step.successor(), "n4",
+                Duration.ofSeconds(3)));
+        assertEquals(step, six.places().newest(LEFT));
+    }
+
+    private RatisPointHost.Voter voter(String node) {
+        var peers = FIRST.stream().map(first -> RaftPeer.newBuilder().setId(first).setAddress(addresses.get(first))
+                .build()).toList();
+        return new RatisPointHost.Voter(directory.resolve(node).resolve("left"), RaftGroup.valueOf(
+                RaftGroupId.valueOf(LEFT), peers), incarnation, Ownership.of(map(incarnation), LEFT));
+    }
+
     /** None of the first voters is left, and only a node that never had one knows it. */
     @Test
     void aFoundingAsksEveryNodeThatThisOneWasToldOf() throws Exception {
@@ -179,11 +198,7 @@ class RangePlacesTest {
         var six = open("n6", incarnation);
         six.places().learn(step(LEFT, 4, "n4", "n5", "n6"));
         one.introduce(addresses);
-        var peers = FIRST.stream().map(node -> RaftPeer.newBuilder().setId(node).setAddress(addresses.get(node)).build())
-                .toList();
-        var voter = new RatisPointHost.Voter(directory.resolve("n1").resolve("left"), RaftGroup.valueOf(
-                RaftGroupId.valueOf(LEFT), peers), incarnation, Ownership.of(map(incarnation), LEFT));
-        var refused = assertThrows(StorageErrors.CheckFailed.class, () -> one.found(voter));
+        var refused = assertThrows(StorageErrors.CheckFailed.class, () -> one.found(voter("n1")));
         assertTrue(refused.getMessage().contains("has gone on in the group 4"), refused.getMessage());
         assertTrue(Files.notExists(directory.resolve("n1").resolve("left")));
     }
