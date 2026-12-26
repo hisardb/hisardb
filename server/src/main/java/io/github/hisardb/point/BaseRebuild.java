@@ -348,7 +348,7 @@ final class BaseRebuild {
             InstallRecord.replace(voterRoot, offered.term(), offered.index());
             RebuildRecord.writeBase(voterRoot, offered);
             settings.hook().at(Step.RECORDED);
-            var published = publisher.publish(publisher.begin(), staged.directory());
+            var published = publisher.publish(publisher.begin(), staged);
             if (published.term() != offered.term() || published.index() != offered.index()) {
                 throw new StorageErrors.CheckFailed("The published base differs from the verified offer");
             }

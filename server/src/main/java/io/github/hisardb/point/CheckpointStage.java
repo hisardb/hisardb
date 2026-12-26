@@ -42,8 +42,15 @@ final class CheckpointStage {
     private static final int READ_BUFFER_BYTES = 64 * 1024;
     private static final Pattern STAGE_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
 
-    /** A stage whose files, manifest and embedded marker agreed at the time of verification. */
-    record Staged(Path directory, CheckpointManifest manifest) {
+    /**
+     * A stage whose files, manifest and embedded marker agreed at the time of verification. The {@code stamps} are those
+     * of the files when they were read.
+     */
+    record Staged(Path directory, CheckpointManifest manifest, Map<String, Stamp> stamps) {
+        Staged {
+            stamps = Map.copyOf(stamps);
+        }
+
         Path data() {
             return directory.resolve(DATA);
         }
@@ -220,16 +227,22 @@ final class CheckpointStage {
      * matched. It reads no table.
      */
     static void checkSealed(Path stage, Identity identity, Sealed sealed) throws IOException {
+        checkStamps(stage, identity, sealed.manifest(), sealed.stamps());
+    }
+
+    /** The same for an image whose files were read, or matched, when they had these stamps. */
+    static void checkStamps(Path stage, Identity identity, CheckpointManifest manifest, Map<String, Stamp> stamps)
+            throws IOException {
         requireDirectory(stage);
         if (!names(stage).equals(Set.of(DATA, MANIFEST))) {
             throw new StorageErrors.CheckFailed("A checkpoint stage requires exactly a data directory and a manifest");
         }
-        if (!readManifest(stage, identity).equals(sealed.manifest())) {
+        if (!readManifest(stage, identity).equals(manifest)) {
             throw new StorageErrors.CheckFailed("The stage's manifest differs from the one it was sealed with");
         }
         Path data = stage.resolve(DATA);
         requireDirectory(data);
-        requireStamps(data, sealed.stamps(), "A checkpoint file changed after it was hashed");
+        requireStamps(data, stamps, "A checkpoint file changed after it was hashed");
     }
 
     private static void requireStamps(Path data, Map<String, Stamp> stamps, String message) throws IOException {
@@ -295,7 +308,7 @@ final class CheckpointStage {
         Files.createDirectory(stage);
         try {
             PointRecoveryWitness.Position captured = store.checkpointTo(stage.resolve(DATA));
-            List<FileEntry> files = inventory(stage.resolve(DATA), maxBytes);
+            List<FileEntry> files = inventory(stage.resolve(DATA), maxBytes, () -> false).files();
             for (FileEntry file : files) {
                 force(stage.resolve(DATA).resolve(file.name()));
             }
@@ -328,8 +341,9 @@ final class CheckpointStage {
     /**
      * Validates a stage against the identity this node expects. It checks the manifest digest, formats, inventory and
      * every file hash before opening the checkpoint, then requires the embedded marker to equal the manifest position
-     * and re-hashes the files to show that opening them changed nothing. The manifest's total size and the hashed bytes
-     * are bounded by {@code maxBytes}. The result describes the stage only at the time of verification.
+     * and compares the stamps of the files, which shows that opening them changed nothing. So every file is read once.
+     * The manifest's total size and the hashed bytes are bounded by {@code maxBytes}. The result describes the stage only
+     * at the time of verification.
      */
     static Staged verify(Path stage, Identity expected, long maxBytes) throws IOException {
         return verify(stage, expected, maxBytes, () -> false);
@@ -358,20 +372,18 @@ final class CheckpointStage {
         }
         Path data = stage.resolve(DATA);
         requireDirectory(data);
-        List<FileEntry> actual = inventory(data, maxBytes, givenUp);
-        if (!actual.equals(manifest.files())) {
+        var actual = inventory(data, maxBytes, givenUp);
+        if (!actual.files().equals(manifest.files())) {
             throw new StorageErrors.BaseDamaged("Checkpoint files differ from the manifest inventory: "
-                    + differing(actual, manifest.files()));
+                    + differing(actual.files(), manifest.files()));
         }
         var position = PointRecoveryWitness.readCheckpointPosition(data, expected.incarnation(),
                 manifest.isLegacy() ? null : expected);
         if (position.term() != manifest.term() || position.index() != manifest.index()) {
             throw new StorageErrors.CheckFailed("Manifest position disagrees with the embedded point-state marker");
         }
-        if (!inventory(data, maxBytes, givenUp).equals(manifest.files())) {
-            throw new StorageErrors.CheckFailed("Opening the checkpoint changed its files");
-        }
-        return new Staged(stage, manifest);
+        requireStamps(data, actual.stamps(), "Opening the checkpoint changed its files");
+        return new Staged(stage, manifest, actual.stamps());
     }
 
     /** Names the files whose entries differ between two inventories, at most eight, for an operator's message. */
@@ -468,11 +480,9 @@ final class CheckpointStage {
         }
     }
 
-    private static List<FileEntry> inventory(Path data, long maxBytes) throws IOException {
-        return inventory(data, maxBytes, () -> false);
-    }
+    private record Inventory(List<FileEntry> files, Map<String, Stamp> stamps) {}
 
-    private static List<FileEntry> inventory(Path data, long maxBytes, BooleanSupplier givenUp) throws IOException {
+    private static Inventory inventory(Path data, long maxBytes, BooleanSupplier givenUp) throws IOException {
         List<String> sorted = names(data).stream().sorted(Comparator.naturalOrder()).toList();
         // Check the limits from the sizes alone first, so an oversized checkpoint fails before any file is hashed.
         long total = 0;
@@ -486,12 +496,13 @@ final class CheckpointStage {
             }
         }
         var files = new ArrayList<FileEntry>();
+        var stamps = new HashMap<String, Stamp>();
         total = 0;
         for (String name : sorted) {
             requireWanted(givenUp);
             Path file = data.resolve(name);
-            requireRegular(file);
-            long length = Files.size(file);
+            Stamp before = stamp(file);
+            long length = before.size();
             total += length;
             if (total > maxBytes || files.size() == CheckpointManifest.MAX_FILES) {
                 throw new StorageErrors.CheckFailed("Checkpoint exceeds its file or size limit");
@@ -501,11 +512,15 @@ final class CheckpointStage {
             } catch (IllegalArgumentException e) {
                 throw new StorageErrors.CheckFailed("Unexpected checkpoint file name: " + name, e);
             }
+            if (!before.equals(stamp(file))) {
+                throw new StorageErrors.CheckFailed("Checkpoint file changed while it was hashed: " + name);
+            }
+            stamps.put(name, before);
         }
         if (files.isEmpty()) {
             throw new StorageErrors.CheckFailed("Checkpoint contains no files");
         }
-        return files;
+        return new Inventory(files, stamps);
     }
 
     private static Set<String> names(Path directory) throws IOException {

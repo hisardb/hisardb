@@ -456,7 +456,7 @@ final class FollowerInstall implements AutoCloseable {
         CheckpointPublisher.Published published;
         try {
             var ticket = publisher.begin();
-            published = publisher.publish(ticket, staged.directory());
+            published = publisher.publish(ticket, staged);
         } catch (IOException | RuntimeException | Error failure) {
             try {
                 CheckpointStage.deleteTree(staged.directory());
