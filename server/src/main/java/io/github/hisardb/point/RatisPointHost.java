@@ -204,7 +204,8 @@ final class RatisPointHost implements AutoCloseable {
     private RatisPointHost(RaftPeerId localId, Consumer<RaftProperties> tuning, FailStop processStop,
             Duration retireDeadline, long settledMillis, PeerServer peers, ProcessLimits limits, KeyspaceMap map,
             int scanPageLimit, boolean scanRpc, java.util.concurrent.atomic.AtomicReference<SnapshotPeers> snapshots,
-            ConcurrentMap<ByteString, Founding.Served> ranges, int peerPort, long placesMillis) {
+            ConcurrentMap<ByteString, Founding.Served> ranges, int peerPort, long placesMillis, Path directory)
+            throws IOException {
         this.snapshots = snapshots;
         this.ranges = ranges;
         this.peerPort = peerPort;
@@ -219,7 +220,7 @@ final class RatisPointHost implements AutoCloseable {
         this.map = map;
         this.scanPageLimit = scanPageLimit;
         this.scanRpc = scanRpc;
-        this.places = map == null ? null : new RangePlaces(map, localId.toString(), new RangePlaces.Own() {
+        this.places = map == null ? null : new RangePlaces(map, directory, localId.toString(), new RangePlaces.Own() {
             @Override
             public Succession newest(UUID range) {
                 var served = ranges.get(HostRpcService.bytes(range));
@@ -310,11 +311,21 @@ final class RatisPointHost implements AutoCloseable {
             limits.close();
             throw failure;
         }
-        opened.set(new RatisPointHost(localId, tuning,
-                processStop == null ? RatisPointNode.failStop(properties) : processStop, Duration.ofMillis(deadline),
-                properties.getLong(SETTLED_KEY, CheckpointBackoff.MAX.toMillis()), peers, limits, map,
-                RatisPointNode.scanPageLimit(properties),
-                properties.getBoolean(RatisPointNode.SCAN_RPC_KEY, true), snapshots, ranges, port, interval));
+        try {
+            opened.set(new RatisPointHost(localId, tuning,
+                    processStop == null ? RatisPointNode.failStop(properties) : processStop, Duration.ofMillis(deadline),
+                    properties.getLong(SETTLED_KEY, CheckpointBackoff.MAX.toMillis()), peers, limits, map,
+                    RatisPointNode.scanPageLimit(properties), properties.getBoolean(RatisPointNode.SCAN_RPC_KEY, true),
+                    snapshots, ranges, port, interval, directory));
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                peers.close();
+            } catch (IOException | RuntimeException notClosed) {
+                failure.addSuppressed(notClosed);
+            }
+            limits.close();
+            throw failure;
+        }
         return opened.get();
     }
 
@@ -382,8 +393,8 @@ final class RatisPointHost implements AutoCloseable {
      * node that does not answer is no reason to refuse: the three first voters each ask.
      */
     private void requireNeverGoneOn(Voter voter) throws IOException {
-        voter.group().getPeers().forEach(peer -> places.introduce(java.util.Map.of(peer.getId().toString(),
-                peer.getAddress())));
+        places.requireReadable(voter.group().getGroupId().getUuid());
+        introduceFirst(voter);
         try {
             places.exchange();
         } catch (InterruptedException interrupted) {
@@ -396,6 +407,12 @@ final class RatisPointHost implements AutoCloseable {
                     + newest.number() + " with voters on " + newest.membership().voters().keySet()
                     + ", so it is not founded again");
         }
+    }
+
+    /** The nodes of the first voters. */
+    private void introduceFirst(Voter voter) {
+        voter.group().getPeers().forEach(peer -> places.introduce(java.util.Map.of(peer.getId().toString(),
+                peer.getAddress())));
     }
 
     /**
@@ -432,8 +449,8 @@ final class RatisPointHost implements AutoCloseable {
         return requireVoter(range).copyStatus();
     }
 
-    /** A copy that took longer than this is brought up to date before the step, so that little is left after it. */
-    private static final Duration COPY_IS_OLD = Duration.ofMinutes(1);
+    /** A copy that is older than this is brought up to date before the step, so that little is left after it. */
+    volatile Duration copyIsOld = Duration.ofMinutes(1);
     /** So often at most, or a range that changes fast would never be replaced. */
     private static final int COPIES = 4;
     private static final Duration END_DEADLINE = Duration.ofSeconds(40);
@@ -446,6 +463,10 @@ final class RatisPointHost implements AutoCloseable {
      * <p>The command can be repeated after any failure, a stop of this process included, and goes on where it was. If the
      * replacement has happened, it says so. {@link Replacement.Refused} says that the range changed otherwise or that the
      * replacement is not possible, {@link Replacement.Unfinished} that {@code limit} ended first.
+     *
+     * <p>That it has happened means: the group that follows {@code group} has a voter on this node and none on
+     * {@code gone}, or this one is {@code gone} itself. It does not mean that the one took the place of the other: the
+     * step does not say so.
      *
      * @param voter as for {@link #prepare}
      * @return the step to the newest group of the range, which names the voter
@@ -477,7 +498,8 @@ final class RatisPointHost implements AutoCloseable {
         private final java.util.UUID group;
         private final String gone;
         private final java.util.function.BooleanSupplier over;
-        private boolean copied;
+        /** When the copy that is here was begun, or null without one of the group that the range has now. */
+        private Long copiedAt;
         private String obstacle = "Another voter of this node is being replaced or replaces one";
         private Throwable cause;
 
@@ -502,7 +524,7 @@ final class RatisPointHost implements AutoCloseable {
             var current = newest == null ? rangeId : newest.successor();
             boolean named = held != null && newest != null
                     && held.voterId().equals(newest.membership().voters().get(id()));
-            if (named && !current.equals(group) && (gone.equals(id()) || !members.contains(gone))) {
+            if (named && newest.ended().equals(group) && (gone.equals(id()) || !members.contains(gone))) {
                 slot.range.hear(newest);
                 if (held.number() >= newest.number() && slot.status().state() == State.SERVING) {
                     return newest;
@@ -531,7 +553,8 @@ final class RatisPointHost implements AutoCloseable {
                 slot.range.hear(newest);
             }
             slot.requirePlace();
-            if (!copied && !copy(slot, newest)) {
+            // It also asks again whether there is room for it. The voters that stay may have been waited for long.
+            if ((copiedAt == null || System.nanoTime() - copiedAt >= copyIsOld.toNanos()) && !copy(slot, newest)) {
                 return null;
             }
             return end(slot, newest, members);
@@ -565,6 +588,9 @@ final class RatisPointHost implements AutoCloseable {
             var answers = NewestGroup.answers(newestGroups.ask(voter.ownership(), voter.incarnation(), addresses));
             obstacle = null;
             if (answers.isEmpty()) {
+                // None of the first voters may be left. Their nodes know where the range went, and the next round asks there.
+                introduceFirst(voter);
+                places.exchange();
                 return waits("No node says which group the range " + rangeId + " has now", null);
             }
             for (var answer : answers.values()) {
@@ -584,8 +610,10 @@ final class RatisPointHost implements AutoCloseable {
                 waits("The voter on this node is " + state, slot.status().failure());
                 return false;
             }
+            copiedAt = null;
+            long started = 0;
             for (int round = 0; round < COPIES; round++) {
-                long started = System.nanoTime();
+                started = System.nanoTime();
                 slot.copyInAdvance(gone);
                 while (slot.copyStatus().running()) {
                     if (over.getAsBoolean()) {
@@ -603,16 +631,17 @@ final class RatisPointHost implements AutoCloseable {
                     waits("The state could not be copied", status.failure());
                     return false;
                 }
-                if (System.nanoTime() - started < COPY_IS_OLD.toNanos()) {
+                if (System.nanoTime() - started < copyIsOld.toNanos()) {
                     break;
                 }
             }
-            copied = slot.copyStatus().copied() != null
-                    && slot.copyStatus().copied().number() == (newest == null ? 1 : newest.number());
-            if (!copied) {
+            if (slot.copyStatus().copied() == null
+                    || slot.copyStatus().copied().number() != (newest == null ? 1 : newest.number())) {
                 waits("The copy is one of an earlier group", null);
+                return false;
             }
-            return copied;
+            copiedAt = started;
+            return true;
         }
 
         /** Asks one voter after the other, because only the leader does it. */
@@ -653,7 +682,8 @@ final class RatisPointHost implements AutoCloseable {
     /**
      * The operator's request to delete a voter of this node with all that it has (ADR 0014 decision 8): one that has
      * ended, or one that was prepared and is not wanted. Nothing else deletes them. It is refused while the range may
-     * need the voter. After a stop the same request goes on, and {@link #recover} refuses until then.
+     * need the voter. What the node knows of the range's newest group stays ({@link RangePlaces#writeDown}). After a
+     * stop the same request goes on, and {@link #recover} refuses until then.
      */
     void delete(Voter voter) throws IOException, InterruptedException {
         if (map == null || voter.ownership() == null) {
@@ -809,8 +839,7 @@ final class RatisPointHost implements AutoCloseable {
             }
         }
         if (map != null) {
-            voter.group().getPeers().forEach(peer -> places.introduce(java.util.Map.of(peer.getId().toString(),
-                    peer.getAddress())));
+            introduceFirst(voter);
         }
         var slot = new Slot(voter, false);
         synchronized (this) {
@@ -1567,6 +1596,10 @@ final class RatisPointHost implements AutoCloseable {
             try {
                 if (ending != null) {
                     retire(ending, ending.logOpen() ? (Long) System.nanoTime() : instance.logOpenAt);
+                }
+                var newest = places.newest(groupId().getUuid());
+                if (newest != null) {
+                    places.writeDown(newest);
                 }
                 range.delete();
             } catch (Throwable failed) {

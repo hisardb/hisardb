@@ -121,9 +121,26 @@ class RangePlacesIT {
         return OpenScanRequest.newBuilder().setStart(ScanStart.newBuilder().setLimit(100)).build();
     }
 
+    /** One scan of all groups, opened by {@code host}, gives everything. */
+    private void requireAll(HostCluster cluster, OpenScanIT.Clients clients, int host) throws Exception {
+        var rows = new java.util.concurrent.atomic.AtomicReference<List<String>>();
+        cluster.await(() -> {
+            try {
+                rows.set(rows(clients, clients.stub(host).openScan(everything())));
+                return true;
+            } catch (StatusRuntimeException soon) {
+                requireRetryable(soon);
+                return false;
+            }
+        }, "a scan from host " + host);
+        assertEquals(written.entrySet().stream().map(row -> row.getKey() + "=" + row.getValue()).toList(), rows.get());
+    }
+
     @Test
     void clientsAndScansFollowARangeToANodeOutsideTheMap() throws Exception {
         try (var cluster = cluster(); var clients = new OpenScanIT.Clients(cluster)) {
+            // Nobody has asked these nodes anything yet, so the nodes that give the parts were never asked for their ranges.
+            requireAll(cluster, clients, SPARE);
             int gone = cluster.awaitLeader(0, -1);
             var first = replace(cluster, 0, gone, SPARE, cluster.groupId(0).getUuid());
             // It hears of it from the others, also as a node whose voter is not named any more.
@@ -140,19 +157,7 @@ class RangePlacesIT {
                 cluster.lead(0, leader);
                 for (int host = 0; host <= SPARE; host++) {
                     assertEquals("value 0-1", follow(cluster, clients, host, "0-1").getValue().toStringUtf8());
-                    int from = host;
-                    var rows = new java.util.concurrent.atomic.AtomicReference<List<String>>();
-                    cluster.await(() -> {
-                        try {
-                            rows.set(rows(clients, clients.stub(from).openScan(everything())));
-                            return true;
-                        } catch (StatusRuntimeException soon) {
-                            requireRetryable(soon);
-                            return false;
-                        }
-                    }, "a scan from host " + from + " while " + leader + " leads");
-                    assertEquals(written.entrySet().stream().map(row -> row.getKey() + "=" + row.getValue()).toList(),
-                            rows.get());
+                    requireAll(cluster, clients, host);
                 }
             }
             assertEquals(List.of(), cluster.processStops);

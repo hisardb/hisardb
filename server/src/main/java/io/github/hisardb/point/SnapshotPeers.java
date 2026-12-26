@@ -100,7 +100,11 @@ final class SnapshotPeers implements AutoCloseable {
     /** For tests: {@code connect} makes the connection to an address. */
     SnapshotPeers(KeyspaceMap map, String node, Function<UUID, Optional<? extends RoundGroup>> voters,
             Map<String, String> addresses, Function<String, ManagedChannel> connect) {
-        this(map, node, voters, addresses, new RangePlaces(map, node, new RangePlaces.Own() {
+        this(map, node, voters, addresses, nowhereElse(map, node), connect);
+    }
+
+    private static RangePlaces nowhereElse(KeyspaceMap map, String node) {
+        var own = new RangePlaces.Own() {
             @Override
             public Succession newest(UUID range) {
                 return null;
@@ -110,7 +114,12 @@ final class SnapshotPeers implements AutoCloseable {
             public boolean passes(UUID range, String from, String to) {
                 return true;
             }
-        }, LAST), connect);
+        };
+        try {
+            return new RangePlaces(map, null, node, own, LAST);
+        } catch (java.io.IOException impossible) {
+            throw new java.io.UncheckedIOException(impossible);
+        }
     }
 
     private SnapshotPeers(KeyspaceMap map, String node, Function<UUID, Optional<? extends RoundGroup>> voters,

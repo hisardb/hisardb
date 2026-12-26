@@ -67,6 +67,8 @@ final class RangeDirectory implements AutoCloseable {
     static final String NEXT_PREFIX = "next-";
     static final String COPY_PREFIX = "copied-";
     private static final String COPYING = "copying";
+    /** A copy that is of no use any more. It gets this name first, so that one that cannot be deleted is not used again. */
+    private static final String USELESS_PREFIX = "useless-";
     private static final String TEMP = ".tmp";
     private static final int RECORD_MAGIC = 0x48535252; // HSRR
     private static final int VOTERS_MAGIC = 0x48535256; // HSRV
@@ -460,9 +462,28 @@ final class RangeDirectory implements AutoCloseable {
         try {
             requireOpen();
             copy = null;
-            removeAll(COPY_PREFIX);
+            removeCopy(used.directory());
         } catch (IOException kept) {
             failed.addSuppressed(kept);
+        }
+    }
+
+    /** Fails only if the copy keeps its name. That it cannot be deleted costs its space, and the voter does not need it. */
+    private void removeCopy(Path directory) throws IOException {
+        if (exists(directory)) {
+            Path useless = root.resolve(USELESS_PREFIX + UUID.randomUUID());
+            Files.move(directory, useless, ATOMIC_MOVE);
+            StoreGenerations.syncDirectory(root);
+            deleteUseless(useless);
+        }
+    }
+
+    private static void deleteUseless(Path directory) {
+        try {
+            CheckpointStage.deleteTree(directory);
+        } catch (IOException kept) {
+            LOG.log(System.Logger.Level.WARNING, "A copy in advance that is of no use cannot be deleted and takes space: "
+                    + directory, kept);
         }
     }
 
@@ -486,14 +507,19 @@ final class RangeDirectory implements AutoCloseable {
                                 useless);
                     }
                 }
-                CheckpointStage.deleteTree(directory);
+                removeCopy(directory);
             }
         }
         found.sort(java.util.Comparator.comparingLong(Copy::serial));
         for (var older : found.subList(0, Math.max(0, found.size() - 1))) {
-            CheckpointStage.deleteTree(older.directory());
+            removeCopy(older.directory());
         }
-        CheckpointStage.deleteTree(root.resolve(COPYING));
+        removeCopy(root.resolve(COPYING));
+        try (var useless = Files.newDirectoryStream(root, USELESS_PREFIX + "*")) {
+            for (Path directory : useless) {
+                deleteUseless(directory);
+            }
+        }
         copy = found.isEmpty() ? null : found.getLast();
     }
 
@@ -1150,13 +1176,14 @@ final class RangeDirectory implements AutoCloseable {
     }
 
     /** Puts a checksum into the last four bytes. */
-    private static byte[] seal(ByteBuffer body) {
+    /** With a checksum in its last four bytes. */
+    static byte[] seal(ByteBuffer body) {
         var crc = new CRC32C();
         crc.update(body.array(), 0, body.capacity() - Integer.BYTES);
         return body.putInt((int) crc.getValue()).array();
     }
 
-    private static ByteBuffer unseal(Path file, int maxBytes, String damaged) throws IOException {
+    static ByteBuffer unseal(Path file, int maxBytes, String damaged) throws IOException {
         var attributes = attributes(file);
         if (attributes == null || !attributes.isRegularFile() || attributes.size() > maxBytes
                 || attributes.size() < Integer.BYTES) {
@@ -1172,7 +1199,8 @@ final class RangeDirectory implements AutoCloseable {
         return body.limit(bytes.length - Integer.BYTES);
     }
 
-    private static void store(Path directory, String name, byte[] bytes) throws IOException {
+    /** Durable once this returns, and whole or not there after a stop. */
+    static void store(Path directory, String name, byte[] bytes) throws IOException {
         Path temp = directory.resolve(name + TEMP);
         Files.deleteIfExists(temp);
         try (var out = FileChannel.open(temp, CREATE_NEW, WRITE)) {
