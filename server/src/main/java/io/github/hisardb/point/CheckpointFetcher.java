@@ -251,12 +251,19 @@ final class CheckpointFetcher {
     static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
             long minimumIndex, Path stage, long maxBytes, long freeAfter, ProcessLimits limits,
             java.util.function.BooleanSupplier givenUp, Wish wish) throws IOException {
+        var volume = Files.getFileStore(stage.toAbsolutePath().getParent());
+        return receive(stream, identity, minimumIndex, stage, maxBytes, () -> usable(volume) - freeAfter, limits, givenUp,
+                wish);
+    }
+
+    /** {@code room} is how many bytes the image may take now. */
+    static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
+            long minimumIndex, Path stage, long maxBytes, java.util.function.LongSupplier room, ProcessLimits limits,
+            java.util.function.BooleanSupplier givenUp, Wish wish) throws IOException {
         Files.createDirectory(stage);
         try {
             CheckpointManifest manifest = receiveHeader(stream, identity, minimumIndex, stage, maxBytes);
             Path data = Files.createDirectory(stage.resolve(CheckpointStage.DATA));
-            var volume = Files.getFileStore(stage);
-            java.util.function.LongSupplier room = () -> usable(volume) - freeAfter;
             var arriving = link(manifest, wish.known(), data);
             long bytes = arriving.stream().mapToLong(CheckpointManifest.FileEntry::length).sum();
             try {
