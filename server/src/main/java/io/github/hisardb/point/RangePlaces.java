@@ -230,7 +230,7 @@ final class RangePlaces implements AutoCloseable {
                 try {
                     var channel = channels.computeIfAbsent(target.getValue(),
                             address -> ManagedChannelBuilder.forTarget(address).usePlaintext().build());
-                    asked.put(target.getKey(), PeerQuestion.send(channel, CALL, request.toByteArray(), deadline, true));
+                    asked.put(target.getKey(), PeerQuestion.send(channel, CALL, request.toByteArray(), deadline));
                 } catch (IllegalArgumentException noAddress) {
                     // gRPC takes less than a step does. The others are told.
                 }

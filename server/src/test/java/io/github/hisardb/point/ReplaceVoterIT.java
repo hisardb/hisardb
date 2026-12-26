@@ -331,8 +331,18 @@ class ReplaceVoterIT {
             for (int host : new int[] {stays, (behind + 2) % 3, SPARE}) {
                 cluster.recover(host);
             }
-            assertEquals(3, replace(cluster, stays, SPARE + 1, second.successor()).number());
+            var third = replace(cluster, stays, SPARE + 1, second.successor());
+            assertEquals(3, third.number());
             cluster.requireAll(A, written);
+
+            // Two of the three voters are outside the map, and this node has never heard of them.
+            cluster.openSpare(SPARE + 2);
+            assertTrue(refused(() -> replace(cluster, SPARE, SPARE + 2, UUID.randomUUID())).contains("is in the group "
+                    + third.successor()));
+            // This node has one of the two voters that are left.
+            close(cluster, SPARE + 1);
+            assertTrue(refused(() -> replace(cluster, SPARE + 1, SPARE, UUID.randomUUID())).contains("is in the group "
+                    + third.successor()));
             assertEquals(List.of(), cluster.processStops);
         }
     }

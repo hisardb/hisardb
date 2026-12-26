@@ -594,7 +594,7 @@ final class RatisPointHost implements AutoCloseable {
                 elsewhere.voters().forEach(other -> addresses.add(other.address()));
             }
             addresses.remove(address());
-            var asked = newestGroups.ask(voter.ownership(), voter.incarnation(), addresses, true);
+            var asked = newestGroups.ask(voter.ownership(), voter.incarnation(), addresses);
             var answers = NewestGroup.answers(asked);
             obstacle = null;
             if (answers.isEmpty()) {
@@ -612,8 +612,14 @@ final class RatisPointHost implements AutoCloseable {
             }
             var newest = steps.stream().max(java.util.Comparator.comparingLong(Succession::number)).orElse(null);
             // Whether the range went beyond the named group is certain once a step says so.
+            var held = slot == null || slot.range == null ? null : slot.range.held();
             notKnown = steps.stream().anyMatch(step -> step.ended().equals(group)) ? null
-                    : unheard(newest == null ? voter.group() : newest.group(), asked, answers);
+                    : unheard(newest == null ? voter.group() : newest.group(), held != null && held.number() > 0, asked,
+                            answers);
+            if (newest != null) {
+                // The next try also asks the voters that it names.
+                places.learn(newest);
+            }
             return newest;
         }
 
@@ -907,7 +913,7 @@ final class RatisPointHost implements AutoCloseable {
                 var asked = new java.util.LinkedHashMap<Slot, NewestGroup.Asked>();
                 for (var slot : slots.values()) {
                     if (slot.asksForNewest(round % roundsForEnded == 0)) {
-                        asked.put(slot, slot.ask(false));
+                        asked.put(slot, slot.ask());
                     }
                 }
                 for (var question : asked.entrySet()) {
@@ -932,15 +938,18 @@ final class RatisPointHost implements AutoCloseable {
     }
 
     /**
-     * Why it is not known what a range has now, or null. {@code newest} is the newest group that was found. Two other
-     * voters of it have to answer, because one alone may not know that it has ended. A node that lost its disk and only
-     * has a new voter that waits to be named knows nothing, so it does not count.
+     * Why it is not known what a range has now, or null. {@code newest} is the newest group that was found. Two voters of
+     * it have to say so, because one alone may not know that it has ended. A node that lost its disk and only has a new
+     * voter that waits to be named knows nothing, so it does not count. {@code own} says whether the voter of this node
+     * counts if it is one of them.
      */
-    private String unheard(RaftGroup newest, NewestGroup.Asked asked, java.util.Map<String, NewestGroup.Answer> answers) {
+    private String unheard(RaftGroup newest, boolean own, NewestGroup.Asked asked,
+            java.util.Map<String, NewestGroup.Answer> answers) {
         var silent = new java.util.TreeMap<String, String>();
         int heard = 0;
         for (var peer : newest.getPeers()) {
             if (peer.getId().equals(localId)) {
+                heard += own ? 1 : 0;
                 continue;
             }
             var answer = answers.get(peer.getAddress());
@@ -1165,7 +1174,7 @@ final class RatisPointHost implements AutoCloseable {
         }
 
         /** Asks every node that this voter knows of: the first ones, those of its group and those of later groups. */
-        NewestGroup.Asked ask(boolean once) {
+        NewestGroup.Asked ask() {
             // All that this voter knew of may be gone, while another node of the map knows where the range is.
             var elsewhere = places.newest(groupId().getUuid());
             if (elsewhere != null) {
@@ -1178,7 +1187,7 @@ final class RatisPointHost implements AutoCloseable {
             }
             range.heard().forEach(step -> known.addAll(step.group().getPeers()));
             known.stream().filter(peer -> !peer.getId().equals(localId)).forEach(peer -> addresses.add(peer.getAddress()));
-            return once ? newestGroups.askOnce(range, addresses) : newestGroups.ask(range, addresses);
+            return newestGroups.ask(range, addresses);
         }
 
         /**
@@ -1187,7 +1196,7 @@ final class RatisPointHost implements AutoCloseable {
          */
         private boolean waitsForOne(Succession step, java.util.Set<String> unaware) throws InterruptedException {
             var asked = step.voters().stream().filter(voter -> unaware.contains(voter.node())).toList();
-            var answers = NewestGroup.answers(newestGroups.askOnce(range, asked.stream().map(Succession.Voter::address)
+            var answers = NewestGroup.answers(newestGroups.ask(range, asked.stream().map(Succession.Voter::address)
                     .toList()));
             boolean waits = false;
             for (var voter : asked) {
@@ -1560,7 +1569,7 @@ final class RatisPointHost implements AutoCloseable {
                     state = State.STARTING;
                 }
                 try {
-                    hear(NewestGroup.answers(ask(true)));
+                    hear(NewestGroup.answers(ask()));
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 }
@@ -1702,7 +1711,7 @@ final class RatisPointHost implements AutoCloseable {
          */
         private String objection() throws InterruptedException {
             var held = range.held();
-            var asked = ask(true);
+            var asked = ask();
             var answers = NewestGroup.answers(asked);
             for (var answer : answers.values()) {
                 if (answer.newest() != null) {
@@ -1713,7 +1722,7 @@ final class RatisPointHost implements AutoCloseable {
             if (newest != null && held.voterId().equals(newest.membership().voters().get(id()))) {
                 return "The group " + newest.number() + " of the range names it.";
             }
-            String unheard = unheard(newest == null ? voter.group() : newest.group(), asked, answers);
+            String unheard = unheard(newest == null ? voter.group() : newest.group(), false, asked, answers);
             if (unheard != null) {
                 return unheard;
             }

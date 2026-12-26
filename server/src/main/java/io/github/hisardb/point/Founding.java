@@ -125,7 +125,7 @@ final class Founding implements AutoCloseable {
     private Map<String, RangeDirectory.Held> ask() throws InterruptedException {
         refusals.clear();
         var calls = new LinkedHashMap<String, Future<byte[]>>();
-        others.forEach((node, channel) -> calls.put(node, PeerQuestion.send(channel, CALL, request, deadline, false)));
+        others.forEach((node, channel) -> calls.put(node, PeerQuestion.send(channel, CALL, request, deadline)));
         var answers = new HashMap<String, RangeDirectory.Held>();
         for (var call : calls.entrySet()) {
             try {

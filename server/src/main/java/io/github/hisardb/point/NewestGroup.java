@@ -70,21 +70,13 @@ final class NewestGroup implements AutoCloseable {
         }
     }
 
-    /**
-     * Sends the question to the nodes at {@code addresses} and does not wait. For one that is asked again soon, see
-     * {@link PeerQuestion}.
-     */
+    /** Sends the question to the nodes at {@code addresses} and does not wait. */
     Asked ask(RangeDirectory range, Collection<String> addresses) {
-        return ask(range.ownership(), range.incarnation(), addresses, false);
-    }
-
-    /** The same for a question that counts by itself. A node that is away costs the whole deadline. */
-    Asked askOnce(RangeDirectory range, Collection<String> addresses) {
-        return ask(range.ownership(), range.incarnation(), addresses, true);
+        return ask(range.ownership(), range.incarnation(), addresses);
     }
 
     /** Also for a node that has nothing of the range. */
-    synchronized Asked ask(Ownership range, ByteString incarnation, Collection<String> addresses, boolean once) {
+    synchronized Asked ask(Ownership range, ByteString incarnation, Collection<String> addresses) {
         byte[] request = NewestGroupRequest.newBuilder().setRangeId(bytes(range.rangeId()))
                 .setIncarnation(incarnation).setMapDigest(range.mapDigest())
                 .setRequesterId(localId.toString()).build().toByteArray();
@@ -93,7 +85,7 @@ final class NewestGroup implements AutoCloseable {
             try {
                 var channel = channels.computeIfAbsent(address,
                         target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build());
-                answers.put(address, PeerQuestion.send(channel, CALL, request, deadline, once));
+                answers.put(address, PeerQuestion.send(channel, CALL, request, deadline));
             } catch (IllegalArgumentException noAddress) {
                 // gRPC takes less than a step does. This node gives no answer then, and the others are asked.
             }
