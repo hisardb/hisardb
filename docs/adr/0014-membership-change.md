@@ -144,7 +144,7 @@ The nodes tell each other for each range the number, the ID and the voters of it
 
 ## Consequences
 
-- Each change stops one range. The slow steps took 1.8 to 2.2 s with a small store in memory. A real disk, a large store and load add to that and are not measured. A node with 12 voters that is lost needs 12 changes, each for its own range.
+- Each change stops one range. The slow steps took 1.8 to 2.2 s with a small store in memory. On Linux under load the pause was 2.2 to 4.8 s with 512 MiB and 2 GiB, after a voter that stays no longer read its base before it served ([measurement](../research/2026-12-26-replacement-pause.md), M2B-06). A node with 12 voters that is lost needs 12 changes, each for its own range.
 - Scans of the range start again.
 - While a voter with a lost disk is replaced, the range cannot survive another failure until the copy is done, as today.
 - The Raft group and the range are no longer the same thing in the code. The [note](../research/2026-12-25-membership-change.md#what-changes-in-hisardb) lists the places. No version has been released, so there is no migration.

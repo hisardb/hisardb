@@ -21,7 +21,7 @@ Run [51947065931](https://github.com/hisardb/hisardb/actions/runs/51947065931) a
 
 ## After the change
 
-The proposed [amendment of ADR 0009](../adr/0009-checkpoint-off-the-apply-path.md) reads an image once for each use, and the base of a voter that stays only after it serves. Two rounds on two machines for each size, at 7f553e2, run [51950127231](https://github.com/hisardb/hisardb/actions/runs/51950127231).
+The [amendment of ADR 0009](../adr/0009-checkpoint-off-the-apply-path.md) reads an image once for each use, and the base of a voter that stays only after it serves. Two rounds on two machines for each size, at 7f553e2, run [51950127231](https://github.com/hisardb/hisardb/actions/runs/51950127231).
 
 | State | Copy before the pause | Pause | From the begin of the pause until the new voter serves | p99 of a write from 1 s after the pause until 5 s after the new voter serves |
 | --- | --- | --- | --- | --- |
