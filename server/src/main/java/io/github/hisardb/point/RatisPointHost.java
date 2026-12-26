@@ -900,7 +900,7 @@ final class RatisPointHost implements AutoCloseable {
         private final Voter voter;
         private final CheckpointBackoff pause = new CheckpointBackoff(CheckpointBackoff.INITIAL, CheckpointBackoff.MAX,
                 System::nanoTime);
-        private State state = State.STARTING;
+        private volatile State state = State.STARTING;
         private RatisPointNode node;
         private Instance current;
         private long servingSince;
@@ -930,7 +930,7 @@ final class RatisPointHost implements AutoCloseable {
         /** The voter's own log holds the end, so its next start needs no other voter's state. */
         private boolean knowsEnd;
         /** The operator gives up the founding, so the voter joins nothing meanwhile. */
-        private boolean beingGivenUp;
+        private volatile boolean beingGivenUp;
         /** An instance could not be stopped, so nobody else may take the directory while the process lives. */
         private volatile boolean notReleased;
         /** No voter: it only keeps the place while a founding is given up. */
@@ -1263,8 +1263,7 @@ final class RatisPointHost implements AutoCloseable {
                 for (var peer : sources) {
                     try {
                         range.copy(newest, peer.getId().toString(), RatisPointNode.copyFrom(peer.getAddress(), localId,
-                                range.held().voterId(), voter.directory(), tuning, limits,
-                            () -> closed || following || beingGivenUp));
+                                range.held().voterId(), voter.directory(), tuning, limits, this::needsNoCopy));
                         failure = null;
                         break;
                     } catch (IOException | RuntimeException failed) {
@@ -1275,7 +1274,7 @@ final class RatisPointHost implements AutoCloseable {
                             failed.addSuppressed(failure);
                         }
                         failure = failed;
-                        if (closed || following) {
+                        if (needsNoCopy()) {
                             break;
                         }
                     }
@@ -1294,6 +1293,12 @@ final class RatisPointHost implements AutoCloseable {
                     notifyAll();
                 }
             }
+        }
+
+        /** Its voter joins a group or starts again, which may find it named. Both wait until the copy was given up. */
+        private boolean needsNoCopy() {
+            var now = state;
+            return closed || following || beingGivenUp || now != State.PREPARED && now != State.ENDED;
         }
 
         /** The node that gave the copy in advance comes first, because its images share files with it. */
@@ -1991,7 +1996,7 @@ final class RatisPointHost implements AutoCloseable {
                 synchronized (this) {
                     state = State.RECOVERING;
                     notifyAll();
-                    while (!closed && !pause.ready()) {
+                    while (copier != null || !closed && !pause.ready()) {
                         TimeUnit.MILLISECONDS.timedWait(this, 50);
                     }
                     if (closed) {

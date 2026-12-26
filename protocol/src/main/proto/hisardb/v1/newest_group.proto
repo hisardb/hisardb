@@ -33,4 +33,6 @@ message NewestGroupResponse {
   // The number of the newest later group of which this voter has applied an entry of its own. A majority of that group
   // then holds all that the groups before it acknowledged, and what is left of those may go. 0 if there is none.
   uint64 settled_number = 4;
+  // The number of the group whose directory this voter has, also while it does not run there. 0 if it waits to be named.
+  uint64 group_number = 5;
 }

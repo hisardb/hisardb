@@ -197,42 +197,70 @@ class LaterGroupDirectoryTest {
     }
 
     /** The marker decides, whatever a stop has left next to it. */
-    @Test
-    void aDeletionGoesOnAfterAStop() throws Exception {
-        for (var kind : List.of(Kind.PREPARED, Kind.MISSED_THE_END)) {
-            for (int left = 0; left < 3; left++) {
-                try (var joining = joining(kind)) {
-                    try (var range = joining.open(step -> {
-                        if (step == RangeDirectory.Step.MARKED) {
-                            throw new IOException("stop");
-                        }
-                    })) {
-                        assertEquals("stop", assertThrows(IOException.class, range::delete).getMessage());
-                        assertNull(range.held(), "nobody is told of the voter any more");
-                    }
-                    if (left > 0) {
-                        Files.deleteIfExists(joining.root.resolve(RangeDirectory.WAITING));
-                        CheckpointStage.deleteTree(joining.root.resolve("group-1"));
-                    }
-                    if (left > 1) {
-                        Files.delete(joining.root.resolve(RangeDirectory.RECORD));
-                    }
-                    refused("The same request goes on", () -> joining.open(NO_HOOK));
-                    refused("The same request goes on", () -> RangeDirectory.found(joining.root, joining.node, FIRST, CLUSTER,
-                            OWNERSHIP, NO_HOOK));
-                    refused("The same request goes on", () -> RangeDirectory.prepareToBeNamed(joining.root, joining.node, FIRST,
-                            CLUSTER, OWNERSHIP, NO_HOOK));
-                    assertTrue(RangeDirectory.finishDeletion(joining.root, joining.node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
-                    try (var names = Files.list(joining.root)) {
-                        assertEquals(List.of(joining.root.resolve(RangeDirectory.LOCK_FILE)), names.toList());
-                    }
-                    assertFalse(RangeDirectory.finishDeletion(joining.root, joining.node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
-                    refused("has no voter", () -> joining.open(NO_HOOK));
-                    try (var fresh = RangeDirectory.prepareToBeNamed(joining.root, joining.node, FIRST, CLUSTER, OWNERSHIP,
-                            NO_HOOK)) {
-                        assertNotEquals(joining.id, fresh.held().voterId());
-                    }
+    @ParameterizedTest
+    @CsvSource({"PREPARED, 0", "PREPARED, 1", "PREPARED, 2", "MISSED_THE_END, 0", "MISSED_THE_END, 1", "MISSED_THE_END, 2"})
+    void aDeletionGoesOnAfterAStop(Kind kind, int gone) throws Exception {
+        try (var joining = joining(kind)) {
+            try (var range = joining.open(step -> {
+                if (step == RangeDirectory.Step.MARKED) {
+                    throw new IOException("stop");
                 }
+            })) {
+                assertEquals("stop", assertThrows(IOException.class, range::delete).getMessage());
+                assertNull(range.held(), "nobody is told of the voter any more");
+            }
+            Path root = joining.root;
+            var node = joining.node;
+            if (gone > 0) {
+                Files.deleteIfExists(root.resolve(RangeDirectory.WAITING));
+                CheckpointStage.deleteTree(root.resolve("group-1"));
+            }
+            if (gone > 1) {
+                Files.delete(root.resolve(RangeDirectory.RECORD));
+            }
+            String same = "The same request goes on";
+            refused(same, () -> joining.open(NO_HOOK));
+            refused(same, () -> RangeDirectory.found(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
+            refused(same, () -> RangeDirectory.prepareToBeNamed(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
+            assertTrue(RangeDirectory.finishDeletion(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
+            try (var names = Files.list(root)) {
+                assertEquals(List.of(root.resolve(RangeDirectory.LOCK_FILE)), names.toList());
+            }
+            assertFalse(RangeDirectory.finishDeletion(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
+            refused("has no voter", () -> joining.open(NO_HOOK));
+            try (var fresh = RangeDirectory.prepareToBeNamed(root, node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK)) {
+                assertNotEquals(joining.id, fresh.held().voterId());
+            }
+        }
+    }
+
+    /** The voter joined on another way while the copy came. It must not appear then, and one that is unreadable goes. */
+    @Test
+    void aCopyThatComesTooLateOrCannotBeRead() throws Exception {
+        try (var joining = joining(Kind.PREPARED)) {
+            try (var range = joining.open(NO_HOOK)) {
+                range.copy(null, "a", (identity, stage, max, known) -> firstGroup(joining, identity, stage));
+                assertThrows(java.nio.file.AccessDeniedException.class, () -> range.copy(null, "a",
+                        (identity, stage, max, known) -> {
+                            throw new java.nio.file.AccessDeniedException("a file");
+                        }));
+                assertNull(range.copied());
+                assertEquals(List.of(), copies(joining.root));
+                range.copy(null, "a", (identity, stage, max, known) -> firstGroup(joining, identity, stage));
+                // The manifest cannot be read: a directory is in its place.
+                Path manifest = range.copied().directory().resolve(CheckpointStage.MANIFEST);
+                Files.delete(manifest);
+                Files.createDirectory(manifest);
+            }
+            try (var range = joining.open(NO_HOOK)) {
+                assertNull(range.copied());
+                refused("while it copied", () -> range.copy(null, "a", (identity, stage, max, known) -> {
+                    joining.follow(range);
+                    return firstGroup(joining, identity, stage);
+                }));
+                assertNull(range.copied());
+                assertEquals(List.of(), copies(joining.root));
+                joining.requireJoined(range);
             }
         }
     }
@@ -414,11 +442,11 @@ class LaterGroupDirectoryTest {
             var ended = new NewestGroup.Answer(third, second, true);
             assertEquals(List.of(second), range.offers(List.of(ended)));
             assertEquals(List.of(third, second), range.offers(List.of(ended, new NewestGroup.Answer(third, third, false))));
-            assertEquals(new NewestGroup.Answer(third, null, false), range.answer());
+            assertEquals(new NewestGroup.Answer(third, null, false, 0, 0), range.answer());
             // The end of the group before says nothing about the one that the voter joins.
             range.ended(second);
             joining.follow(range);
-            assertEquals(new NewestGroup.Answer(third, null, false), range.answer(), "nothing runs here yet");
+            assertEquals(new NewestGroup.Answer(third, null, false, 0, 2), range.answer(), "nothing runs here yet");
             range.serves(2);
             assertEquals(new NewestGroup.Answer(third, second, false), range.answer());
             assertEquals(List.of(), range.offers(List.of(ended)));
@@ -439,6 +467,8 @@ class LaterGroupDirectoryTest {
             assertTrue(new NewestGroup.Answer(second, null, true).isDoneBefore(second), "its group told it");
             assertTrue(new NewestGroup.Answer(second, second, false).isDoneBefore(second), "it has begun in the next one");
             assertFalse(new NewestGroup.Answer(third, second, false).isDoneBefore(third));
+            assertTrue(new NewestGroup.Answer(second, null, false, 0, 2).isDoneBefore(second), "it cannot start there yet");
+            assertFalse(new NewestGroup.Answer(second, null, false, 0, 0).isDoneBefore(second), "it waits to be named");
             assertFalse(new NewestGroup.Answer(third, null, true).isDoneBefore(third), "it knows the end of the first");
             assertTrue(new NewestGroup.Answer(third, second, true).isDoneBefore(third));
         }

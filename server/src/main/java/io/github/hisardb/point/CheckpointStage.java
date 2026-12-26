@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 import java.util.zip.CRC32C;
 
@@ -331,11 +332,21 @@ final class CheckpointStage {
      * are bounded by {@code maxBytes}. The result describes the stage only at the time of verification.
      */
     static Staged verify(Path stage, Identity expected, long maxBytes) throws IOException {
-        return verifyPublished(stage, expected, null, maxBytes);
+        return verify(stage, expected, maxBytes, () -> false);
+    }
+
+    /** {@code givenUp} is asked before each file, because reading a large image takes long. */
+    static Staged verify(Path stage, Identity expected, long maxBytes, BooleanSupplier givenUp) throws IOException {
+        return verifyPublished(stage, expected, null, maxBytes, givenUp);
     }
 
     /** A pointer-owning caller may supply the exact legacy identity for an already published image. */
     static Staged verifyPublished(Path stage, Identity expected, Identity legacy, long maxBytes) throws IOException {
+        return verifyPublished(stage, expected, legacy, maxBytes, () -> false);
+    }
+
+    private static Staged verifyPublished(Path stage, Identity expected, Identity legacy, long maxBytes,
+            BooleanSupplier givenUp) throws IOException {
         requireDirectory(stage);
         Set<String> entries = names(stage);
         if (!entries.equals(Set.of(DATA, MANIFEST))) {
@@ -347,7 +358,7 @@ final class CheckpointStage {
         }
         Path data = stage.resolve(DATA);
         requireDirectory(data);
-        List<FileEntry> actual = inventory(data, maxBytes);
+        List<FileEntry> actual = inventory(data, maxBytes, givenUp);
         if (!actual.equals(manifest.files())) {
             throw new StorageErrors.BaseDamaged("Checkpoint files differ from the manifest inventory: "
                     + differing(actual, manifest.files()));
@@ -357,7 +368,7 @@ final class CheckpointStage {
         if (position.term() != manifest.term() || position.index() != manifest.index()) {
             throw new StorageErrors.CheckFailed("Manifest position disagrees with the embedded point-state marker");
         }
-        if (!inventory(data, maxBytes).equals(manifest.files())) {
+        if (!inventory(data, maxBytes, givenUp).equals(manifest.files())) {
             throw new StorageErrors.CheckFailed("Opening the checkpoint changed its files");
         }
         return new Staged(stage, manifest);
@@ -413,8 +424,14 @@ final class CheckpointStage {
 
     /** Forces every file of a checkpoint image, its data directory and the image directory itself. */
     static void syncImage(Path image) throws IOException {
+        syncImage(image, () -> false);
+    }
+
+    /** {@code givenUp} is asked before each file. */
+    static void syncImage(Path image, BooleanSupplier givenUp) throws IOException {
         Path data = image.resolve(DATA);
         for (String name : names(data)) {
+            requireWanted(givenUp);
             force(data.resolve(name));
         }
         force(data);
@@ -445,7 +462,17 @@ final class CheckpointStage {
         });
     }
 
+    private static void requireWanted(BooleanSupplier givenUp) throws IOException {
+        if (givenUp.getAsBoolean()) {
+            throw new RatisPointNode.UnavailableException("The image is not wanted any more");
+        }
+    }
+
     private static List<FileEntry> inventory(Path data, long maxBytes) throws IOException {
+        return inventory(data, maxBytes, () -> false);
+    }
+
+    private static List<FileEntry> inventory(Path data, long maxBytes, BooleanSupplier givenUp) throws IOException {
         List<String> sorted = names(data).stream().sorted(Comparator.naturalOrder()).toList();
         // Check the limits from the sizes alone first, so an oversized checkpoint fails before any file is hashed.
         long total = 0;
@@ -461,6 +488,7 @@ final class CheckpointStage {
         var files = new ArrayList<FileEntry>();
         total = 0;
         for (String name : sorted) {
+            requireWanted(givenUp);
             Path file = data.resolve(name);
             requireRegular(file);
             long length = Files.size(file);

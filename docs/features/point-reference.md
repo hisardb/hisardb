@@ -875,30 +875,31 @@ Three kinds of voters cannot go on by themselves: a new one, one that was away w
 
 Until a new voter has the state, its range has only two voters. So the voter gets most of it before the step names it ([ADR 0014](../adr/0014-membership-change.md) decision 6, M2B-04a).
 
-**Asking for it.** `RatisPointHost.copyInAdvance` is the request of an operator to a node whose voter is `PREPARED`, or `ENDED` and to be named again. It names the node of the voter that will go. The copy comes from another voter of the newest group that the node knows of: from the one that gave the copy before, if it stays, and otherwise from the next one that gives it. The request returns at once. `copyOf` says whether a copy is under way, what is here, and why the last try failed. The range serves meanwhile, and nothing in its group changes.
+**Asking for it.** `RatisPointHost.copyInAdvance` is the request of an operator to a node whose voter is `PREPARED`, or `ENDED` and to be named again. It names the node of the voter that will go. The copy comes from another voter of the newest group that the node knows of: from the one that gave the copy before, if it stays, and otherwise from the next one that gives it. The request returns at once. `copyOf` says whether a copy is under way, what is here, and why the last try failed. A voter that has published no checkpoint yet refuses the request and takes one, so the first request for a small range may fail and is repeated. The range serves meanwhile, and nothing in its group changes.
 
 **What it is.** The copy is a published base of the running group, whole and verified, in `copied-<number of the group>-<serial>-<node>` next to the directories of the groups. Nothing ever starts from it. A new one replaces it only when it is whole, and a restart of the node keeps it. It goes when the voter has begun in a later group.
 
-**Only new files.** Whoever fetches lists the SHA-256 digests of the files that it has. The source sends the whole manifest and leaves those files out, and the node links them into the new image. This holds for bringing the copy up to date and for the fetch after the step. That one asks the source of the copy first: its next images share the tables that were not compacted since, and those of another voter share none. The image is then verified like any other, which reads all of it. A copy that is damaged is deleted, and the next try fetches every file.
+**Only new files.** Whoever fetches lists the SHA-256 digests of the files that it has. The source sends the whole manifest and leaves those files out, and the node links them into the new image. This holds for bringing the copy up to date and for the fetch after the step. That one asks the source of the copy first: its next images share the tables that were not compacted since, and those of another voter share none. The image is then verified like any other, which reads all of it. A copy that is damaged is deleted, and the next try fetches every file. One with a file that cannot be read stops the process, like every I/O error of the own disk ([local storage I/O errors](#local-storage-io-errors)). The copy is deleted before that, so the next start goes on without it.
 
 **Who waits for whom.** A copy may take hours.
 
 - At the source it has a turn of its own, next to the one for the voters of the group, so a voter that installs or rebuilds is not refused because of it.
 - At the node it has a turn of its own too: one copy at a time, next to one rebuild.
-- An image keeps the compaction of all voters of its node off while it arrives. A copy does so for one file at a time, and a compaction step that waited goes first.
-- If the voter is named while a copy is under way, the copy is given up and the voter joins.
+- An image keeps the compaction of all voters of its node off while it arrives. A copy does so for one file at a time, and a compaction step that waited goes first: a voter whose step was refused asks again after a second, and the copy waits up to two seconds for it.
+- If the voter is named while a copy is under way, or its old instance starts again, the copy is given up and the voter goes on. While the image is verified, that is noticed between two files.
 
-**Limits.** The source believes the requester: any node that knows the group's identity can take a copy, as long as peers do not use mutual TLS (M3-04). A copy that breaks off starts again with the files of the copy before, not with those that had arrived. The source keeps the image that it sends for as long as that takes, and with it the space of tables that were compacted since. Verifying reads the image twice; the time with a large store is measured in M2B-06.
+**Limits.** A copy may take a day from one voter (`hisardb.point.copy.deadline-ms`, at most 30 days), counted from its turn. One that needs longer never ends. The source believes the requester: any node that knows the group's identity can take a copy, as long as peers do not use mutual TLS (M3-04). A copy that breaks off starts again with the files of the copy before, not with those that had arrived. The source keeps the image that it sends for as long as that takes, and with it the space of tables that were compacted since. Verifying reads the image twice; the time with a large store is measured in M2B-06.
 
 | Case | Test |
 | --- | --- |
+| The voter joins from its recovery while it copies; a file of the copy that cannot be read; a copy that takes longer than a rebuild may | `CopyFaultIT` |
 | A second copy and the join take only new files; a restart between them; the voter that goes is not asked | `CopyInAdvanceIT` |
 | The source fails; both fail; the copy from before stays | `CopyInAdvanceIT` |
 | Next to a copy that hangs: a voter of the group fetches, and the prepared voter joins; strangers are refused | `CopyInAdvanceIT` |
 | A voter that ended copies the state of a later group and returns | `CopyInAdvanceIT` |
 | A stop after the copy or in the middle of one; a damaged copy | `LaterGroupDirectoryTest` |
 | Files that are linked, sent anyway, left out, damaged or lost; no room | `CheckpointFetcherTest` |
-| A compaction step between two files | `ProcessLimitsTest` |
+| A compaction step between two files | `ProcessLimitsTest`, `PointImageRecaptureIT` |
 
 ### Requests, leaders and shared limits
 

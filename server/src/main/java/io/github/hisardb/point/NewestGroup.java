@@ -55,21 +55,21 @@ final class NewestGroup implements AutoCloseable {
      * What one node says. {@code newest} is the step to the newest group that it knows, and {@code begun} the one to the
      * group that its voter has begun in, whose state it gives. Either is null if there is only the first group.
      * {@code ended} says whether that voter knows that its group has ended. {@code settled} is the number of the newest
-     * later group that has committed an entry of its own, as far as that voter has applied, or 0.
+     * later group that has committed an entry of its own, as far as that voter has applied, or 0. {@code group} is
+     * the number of the group that the voter is in, whether it runs or not.
      */
-    record Answer(Succession newest, Succession begun, boolean ended, long settled) {
+    record Answer(Succession newest, Succession begun, boolean ended, long settled, long group) {
         Answer(Succession newest, Succession begun, boolean ended) {
-            this(newest, begun, ended, 0);
+            this(newest, begun, ended, 0, begun == null ? 1 : begun.number());
         }
 
         /**
-         * Whether that voter needs nothing more of the group that {@code step} ended: it has begun in a later one, or its
-         * own group told it of the end. To have heard of the step from another node is not enough, because then it would
+         * Whether that voter needs nothing more of the group that {@code step} ended: it is in a later one, perhaps
+         * without a start there yet, or its own group told it of the end. To have heard of the step from another node is not enough, because then it would
          * have to copy the state although it may have all of it.
          */
         boolean isDoneBefore(Succession step) {
-            return begun != null && begun.number() >= step.number()
-                    || ended && (begun == null ? 1 : begun.number()) == step.number() - 1;
+            return group >= step.number() || ended && group == step.number() - 1;
         }
     }
 
@@ -104,7 +104,7 @@ final class NewestGroup implements AutoCloseable {
             try {
                 var said = NewestGroupResponse.parseFrom(answer.getValue().get());
                 usable.put(answer.getKey(), new Answer(step(asked, said.getStep()), step(asked, said.getBegunStep()),
-                        said.getEnded(), said.getSettledNumber()));
+                        said.getEnded(), said.getSettledNumber(), said.getGroupNumber()));
             } catch (ExecutionException | InvalidProtocolBufferException | IllegalArgumentException unusable) {
                 // Asked again later.
             }
@@ -172,7 +172,8 @@ final class NewestGroup implements AutoCloseable {
             return;
         }
         var said = served.range().answer();
-        var response = NewestGroupResponse.newBuilder().setEnded(said.ended()).setSettledNumber(said.settled());
+        var response = NewestGroupResponse.newBuilder().setEnded(said.ended()).setSettledNumber(said.settled())
+                .setGroupNumber(said.group());
         if (said.newest() != null) {
             response.setStep(said.newest().encode());
         }

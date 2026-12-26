@@ -286,11 +286,19 @@ final class RangeDirectory implements AutoCloseable {
             return false;
         }
         requireDirectory(root);
+        requireNotDeleted(root);
         if (exists(root.resolve(RECORD))) {
             return true;
         }
         requireNothingBegun(root);
         return false;
+    }
+
+    private static void requireNotDeleted(Path root) throws IOException {
+        if (exists(root.resolve(DELETED))) {
+            throw new StorageErrors.CheckFailed("The operator had the voter in " + root + " deleted, and a stop cut that"
+                    + " short. The same request goes on with it.");
+        }
     }
 
     @FunctionalInterface
@@ -301,10 +309,7 @@ final class RangeDirectory implements AutoCloseable {
     private static RangeDirectory owning(Path root, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             Ownership ownership, Hook hook, Setup setup) throws IOException {
         Objects.requireNonNull(ownership, "ownership");
-        if (exists(root.resolve(DELETED))) {
-            throw new StorageErrors.CheckFailed("The operator had the voter in " + root + " deleted, and a stop cut that"
-                    + " short. The same request goes on with it.");
-        }
+        requireNotDeleted(root);
         if (!exists(root.resolve(LOCK_FILE))) {
             throw new StorageErrors.CheckFailed("The range's directory lost its lock file: " + root);
         }
@@ -412,12 +417,17 @@ final class RangeDirectory implements AutoCloseable {
         try {
             staged = source.fetch(LocalCheckpoints.identity(group, incarnation, ownership), copying,
                     LocalCheckpoints.MAX_BYTES, known(earlier));
-        } catch (CheckpointFetcher.KnownDamaged damaged) {
-            dropCopy();
-            throw damaged;
+        } catch (IOException failed) {
+            dropIfUseless(earlier, failed);
+            throw failed;
         }
         synchronized (this) {
             requireOpen();
+            if (number <= held().number()) {
+                CheckpointStage.deleteTree(copying);
+                throw new StorageErrors.CheckFailed("The voter of " + ownership.rangeId() + " joined the group "
+                        + held().number() + " while it copied the state of the group " + number);
+            }
             long serial = earlier == null ? 1 : earlier.serial() + 1;
             Path target = root.resolve(Copy.name(number, serial, node));
             Files.move(copying, target, ATOMIC_MOVE);
@@ -439,10 +449,21 @@ final class RangeDirectory implements AutoCloseable {
         return copy;
     }
 
-    private synchronized void dropCopy() throws IOException {
-        requireOpen();
-        copy = null;
-        removeAll(COPY_PREFIX);
+    /**
+     * Deletes the copy if it is damaged, and also after an I/O error, which may come from one of its files. That error
+     * stops the process, and with the copy still here it would do so again at every start.
+     */
+    private synchronized void dropIfUseless(Copy used, IOException failed) {
+        if (used == null || !(failed instanceof CheckpointFetcher.KnownDamaged) && !StorageErrors.isIoError(failed)) {
+            return;
+        }
+        try {
+            requireOpen();
+            copy = null;
+            removeAll(COPY_PREFIX);
+        } catch (IOException kept) {
+            failed.addSuppressed(kept);
+        }
     }
 
     /** Takes the newest copy that can still help, and removes the others and what a stop left of one. */
@@ -459,7 +480,8 @@ final class RangeDirectory implements AutoCloseable {
                                 directory, CheckpointManifest.decode(Files.readAllBytes(directory.resolve(
                                         CheckpointStage.MANIFEST)))));
                         continue;
-                    } catch (StorageErrors.CheckFailed | StorageErrors.BaseDamaged | NoSuchFileException useless) {
+                    } catch (IOException useless) {
+                        // Also one that cannot be read: it only saves a transfer.
                         LOG.log(System.Logger.Level.WARNING, "A copy in advance is damaged and is removed: " + directory,
                                 useless);
                     }
@@ -629,9 +651,9 @@ final class RangeDirectory implements AutoCloseable {
                 try {
                     from = SuccessorDirectory.fetch(filling, step, localId, incarnation, ownership, now.voterId(), source,
                             known(copy));
-                } catch (CheckpointFetcher.KnownDamaged damaged) {
-                    dropCopy();
-                    throw damaged;
+                } catch (IOException failed) {
+                    dropIfUseless(copy, failed);
+                    throw failed;
                 }
                 if (!now.begun() && now.number() > 0) {
                     // It will never begin in the first group. Without this, a record of 0 next to a later group is refused.
@@ -708,7 +730,7 @@ final class RangeDirectory implements AutoCloseable {
     NewestGroup.Answer answer() {
         var in = place;
         return new NewestGroup.Answer(newest(), serving == in.number() ? in.step() : null, knowsEndOf(in.number()),
-                settled);
+                settled, in.number());
     }
 
     /**

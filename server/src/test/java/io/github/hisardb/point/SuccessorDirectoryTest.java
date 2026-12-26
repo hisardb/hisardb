@@ -557,7 +557,7 @@ class SuccessorDirectoryTest {
                 assertFalse(range.succeedFromBase(StoreMemory.DEFAULTS));
                 assertEquals(2, range.membership().number(), "it stays");
                 assertTrue(range.knowsEndOf(2));
-                assertEquals(new NewestGroup.Answer(third, null, true), range.answer());
+                assertEquals(new NewestGroup.Answer(third, null, true, 0, 2), range.answer());
             }
         }
     }

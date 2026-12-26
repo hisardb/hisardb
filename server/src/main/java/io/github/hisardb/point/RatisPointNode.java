@@ -607,29 +607,40 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     /** How a voter gets the state of a group that it joins: with the limits of a rebuild. */
     static SuccessorDirectory.Source sourceFrom(List<String> addresses, RaftPeerId localId, Path directory,
             Consumer<RaftProperties> tuning, ProcessLimits limits, java.util.function.BooleanSupplier givenUp) {
-        return sourceFrom(addresses, localId, directory, tuning, limits, limits.rebuilds(), ByteString.EMPTY, givenUp);
+        return sourceFrom(addresses, localId, directory, tuning, limits, limits.rebuilds(), ByteString.EMPTY, null,
+                givenUp);
     }
 
-    /** How a voter that was prepared copies a state before it is named (ADR 0014 decision 6). */
+    /**
+     * How a voter that was prepared copies a state before it is named (ADR 0014 decision 6). Nothing waits for it, so it
+     * has a deadline of its own, which starts when it gets its turn.
+     */
     static SuccessorDirectory.Source copyFrom(String address, RaftPeerId localId, ByteString preparedId, Path directory,
             Consumer<RaftProperties> tuning, ProcessLimits limits, java.util.function.BooleanSupplier givenUp) {
-        return sourceFrom(List.of(address), localId, directory, tuning, limits, limits.copies(), preparedId, givenUp);
+        long deadline = properties(directory, 0, tuning).getLong(COPY_DEADLINE_KEY, DEFAULT_COPY_DEADLINE_MILLIS);
+        if (deadline <= 0 || deadline > Duration.ofDays(30).toMillis()) {
+            throw new IllegalArgumentException("The deadline of a copy in advance must be at most 30 days");
+        }
+        return sourceFrom(List.of(address), localId, directory, tuning, limits, limits.copies(), preparedId,
+                Duration.ofMillis(deadline), givenUp);
     }
 
     private static SuccessorDirectory.Source sourceFrom(List<String> addresses, RaftPeerId localId, Path directory,
             Consumer<RaftProperties> tuning, ProcessLimits limits, Turns turns, ByteString preparedId,
-            java.util.function.BooleanSupplier givenUp) {
+            Duration fromTurn, java.util.function.BooleanSupplier givenUp) {
         var properties = properties(directory, 0, tuning);
         var settings = rebuildSettings(properties, directory, limits.ofAll(storageReserve(properties)), limits,
                 givenUp);
         return (identity, stage, maxBytes, known) -> {
-            long until = System.nanoTime() + settings.deadline().toNanos();
-            java.util.function.BooleanSupplier over = () -> givenUp.getAsBoolean() || System.nanoTime() - until >= 0;
+            long asked = System.nanoTime();
             IOException failure = null;
-            try (var turn = turns.take(over)) {
+            try (var turn = turns.take(() -> givenUp.getAsBoolean()
+                    || fromTurn == null && System.nanoTime() - asked >= settings.deadline().toNanos())) {
                 if (turn == null) {
                     throw new UnavailableException("Another voter of this process fetches a state");
                 }
+                long until = fromTurn == null ? asked + settings.deadline().toNanos()
+                        : System.nanoTime() + fromTurn.toNanos();
                 for (String address : addresses) {
                     try {
                         return CheckpointFetcher.fetch(address, identity, localId.toString(), 1, stage, maxBytes,
@@ -691,6 +702,13 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     /** How long a rebuild may try the peers before the start is refused, in milliseconds (default 30 minutes). */
     static final String REBUILD_DEADLINE_KEY = "hisardb.point.rebuild.deadline-ms";
 
+    /**
+     * How long a copy in advance may take from one voter, in milliseconds (default one day). One that needs longer never
+     * ends, because only a whole copy is kept. The idle timeout of a rebuild covers a source that hangs.
+     */
+    static final String COPY_DEADLINE_KEY = "hisardb.point.copy.deadline-ms";
+
+    static final long DEFAULT_COPY_DEADLINE_MILLIS = Duration.ofDays(1).toMillis();
     static final long DEFAULT_REBUILD_IDLE_TIMEOUT_MILLIS = 60_000;
     static final long DEFAULT_REBUILD_DEADLINE_MILLIS = Duration.ofMinutes(30).toMillis();
 
@@ -790,8 +808,11 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                     imagesAtRoundEnd = stateMachine.imagesPublished();
                     nextRoundUntil = System.nanoTime() + NEXT_ROUND_NANOS;
                 } else if (outcome == ValueCompactor.Outcome.BUSY) {
-                    // A capture came first, or RocksDB compacts by itself, perhaps only what the new image flushed.
+                    // A capture came first, or an image that arrives, or RocksDB compacts by itself, perhaps only what
+                    // the new image flushed. Asked again in a second: a copy in advance leaves a step only a moment
+                    // between two files.
                     nextRoundUntil = until;
+                    compactionRequested.set(true);
                 }
                 compacting.set(false);
                 if (compacted) {

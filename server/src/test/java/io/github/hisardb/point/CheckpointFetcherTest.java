@@ -309,6 +309,22 @@ class CheckpointFetcherTest {
         assertFalse(Files.exists(stage));
     }
 
+    /** Reading a large image again takes long, and a voter that closes or joins does not wait for it. */
+    @Test
+    void anImageThatIsNotWantedAnyMoreIsNotVerified() throws Exception {
+        for (int asks : List.of(0, files().size(), 2 * files().size())) {
+            var left = messages().iterator();
+            var asked = new java.util.concurrent.atomic.AtomicInteger();
+            Path stage = temp.resolve("unwanted-" + asks);
+            var failure = assertThrows(RatisPointNode.UnavailableException.class, () -> CheckpointFetcher.receive(left,
+                    IDENTITY, 0, stage, LIMIT, 1L << 20, ProcessLimits.single(),
+                    () -> !left.hasNext() && asked.getAndIncrement() >= asks, CheckpointFetcher.Wish.MEMBER));
+            assertTrue(failure.getMessage().contains("not wanted"), failure.getMessage());
+            assertEquals(asks + 1, asked.get());
+            assertFalse(Files.exists(stage));
+        }
+    }
+
     /** A copy in advance needs the room for all of it before the first file. */
     @Test
     void aCopyInAdvanceThatDoesNotFitIsRefusedAtOnce() throws Exception {
