@@ -149,7 +149,8 @@ final class CheckpointFetcher {
         long until = System.nanoTime() + deadline.toNanos();
         try (Stream stream = open(target, identity, requesterId, minimumIndex, deadline)) {
             return receive(stream.responses, identity, minimumIndex, stage, maxBytes, Math.max(SPACE_MARGIN,
-                    reserveBytes), limits, () -> System.nanoTime() - until >= 0 || givenUp.getAsBoolean(), Wish.MEMBER);
+                    reserveBytes), limits, () -> System.nanoTime() - until >= 0 || givenUp.getAsBoolean(), givenUp,
+                    Wish.MEMBER);
         } catch (StatusRuntimeException failed) {
             CheckpointStage.deleteTree(stage);
             throw new StorageErrors.TransferFailed(
@@ -222,7 +223,7 @@ final class CheckpointFetcher {
             };
             try {
                 return receive(watched, identity, minimumIndex, stage, maxBytes, Math.max(SPACE_MARGIN, reserveBytes),
-                        limits, () -> System.nanoTime() - until >= 0 || givenUp.getAsBoolean(), wish);
+                        limits, () -> System.nanoTime() - until >= 0 || givenUp.getAsBoolean(), givenUp, wish);
             } catch (StatusRuntimeException failed) {
                 CheckpointStage.deleteTree(stage);
                 throw new StorageErrors.TransferFailed((idled.get() ? "The peer sent nothing for " + idle.toMillis()
@@ -245,21 +246,24 @@ final class CheckpointFetcher {
     static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
             long minimumIndex, Path stage, long maxBytes, long freeAfter) throws IOException {
         return receive(stream, identity, minimumIndex, stage, maxBytes, freeAfter, ProcessLimits.single(), () -> false,
-                Wish.MEMBER);
+                () -> false, Wish.MEMBER);
     }
 
     static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
             long minimumIndex, Path stage, long maxBytes, long freeAfter, ProcessLimits limits,
-            java.util.function.BooleanSupplier givenUp, Wish wish) throws IOException {
+            java.util.function.BooleanSupplier late, java.util.function.BooleanSupplier givenUp, Wish wish) throws IOException {
         var volume = Files.getFileStore(stage.toAbsolutePath().getParent());
-        return receive(stream, identity, minimumIndex, stage, maxBytes, () -> usable(volume) - freeAfter, limits, givenUp,
-                wish);
+        return receive(stream, identity, minimumIndex, stage, maxBytes, () -> usable(volume) - freeAfter, limits, late,
+                givenUp, wish);
     }
 
-    /** {@code room} is how many bytes the image may take now. */
+    /**
+     * {@code room} is how many bytes the image may take now. {@code late} ends the waits before the last byte. After it
+     * only {@code givenUp} does: an image that is here is not thrown away because its transfer took long.
+     */
     static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
             long minimumIndex, Path stage, long maxBytes, java.util.function.LongSupplier room, ProcessLimits limits,
-            java.util.function.BooleanSupplier givenUp, Wish wish) throws IOException {
+            java.util.function.BooleanSupplier late, java.util.function.BooleanSupplier givenUp, Wish wish) throws IOException {
         Files.createDirectory(stage);
         try {
             CheckpointManifest manifest = receiveHeader(stream, identity, minimumIndex, stage, maxBytes);
@@ -274,13 +278,13 @@ final class CheckpointFetcher {
                         throw noRoom();
                     }
                     for (var file : arriving) {
-                        limits.letStepGoFirst(givenUp);
-                        try (var space = limits.claim(room, file.length(), givenUp)) {
+                        limits.letStepGoFirst(late);
+                        try (var space = limits.claim(room, file.length(), late)) {
                             receiveFile(stream, file, data.resolve(file.name()), space);
                         }
                     }
                 } else {
-                    try (var space = limits.claim(room, bytes, givenUp)) {
+                    try (var space = limits.claim(room, bytes, late)) {
                         for (var file : arriving) {
                             receiveFile(stream, file, data.resolve(file.name()), space);
                         }
