@@ -452,7 +452,11 @@ final class RatisPointHost implements AutoCloseable {
                         + " cannot be replaced by one on " + id());
             }
             if (slot == null) {
-                prepare(voter);
+                try {
+                    prepare(voter);
+                } catch (StorageSpace.VolumeTooSmall | NoPlace refused) {
+                    throw new Replacement.Refused(refused.getMessage());
+                }
                 return waits("The voter was prepared", null);
             }
             if (newest != null) {
@@ -674,6 +678,12 @@ final class RatisPointHost implements AutoCloseable {
         }
     }
 
+    private static final class NoPlace extends IllegalStateException {
+        NoPlace(String message) {
+            super(message);
+        }
+    }
+
     /** What is asked for when a voter is added. */
     private enum Request { RECOVER, FOUND, PREPARE }
 
@@ -710,7 +720,7 @@ final class RatisPointHost implements AutoCloseable {
             // not refused. Only new voters are.
             if ((map == null || request != Request.RECOVER)
                     && slots.values().stream().filter(Slot::counts).count() >= limits.voters()) {
-                throw new IllegalStateException("The host was opened for " + limits.voters() + " voters");
+                throw new NoPlace("The host was opened for " + limits.voters() + " voters and has them");
             }
             slots.put(slot.groupId(), slot);
             if (map != null && watch == null) {
@@ -1116,7 +1126,7 @@ final class RatisPointHost implements AutoCloseable {
         /** A voter that has ended takes no place of its node, and needs one again when it is named. */
         void requirePlace() throws Replacement.Refused {
             if (!counts() && slots.values().stream().filter(Slot::counts).count() >= limits.voters()) {
-                throw new Replacement.Refused("This node was opened for " + limits.voters() + " voters and has them");
+                throw new Replacement.Refused("The host was opened for " + limits.voters() + " voters and has them");
             }
         }
 

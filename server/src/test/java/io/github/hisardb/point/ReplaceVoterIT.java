@@ -214,6 +214,50 @@ class ReplaceVoterIT {
         }
     }
 
+    /** One voter after the other, so that few ranges have only two voters, and no more than the node was opened for. */
+    @Test
+    void aNodeTakesOneVoterAfterTheOtherWhileItHasPlace() throws Exception {
+        var places = new AtomicInteger(1);
+        try (var cluster = new HostCluster(directory, 2, properties -> {
+            HostCluster.installing(properties);
+            if (properties.getInt(RatisPointHost.VOTERS_KEY, 0) == 2 && places.get() == 1) {
+                // Only the spare node is given this number.
+                properties.setInt(RatisPointHost.VOTERS_KEY, 1);
+            }
+        }, "m")) {
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(A, 1, 20, 500, written);
+            cluster.awaitQuiet();
+            cluster.openSpare();
+            var second = cluster.groupId(1).getUuid();
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            int stays = (leader + 2) % 3;
+            cluster.isolate(stays, A);
+            var first = replacing(cluster, gone, SPARE, first(cluster));
+            cluster.await(() -> !cluster.hosts[SPARE].limits().replacements().idle(), "the first command runs");
+            var waits = assertThrows(Replacement.Unfinished.class, () -> cluster.hosts[SPARE].replace(
+                    cluster.voter(SPARE, 1), second, cluster.id(gone).toString(), Duration.ofSeconds(4)));
+            assertTrue(waits.getMessage().contains("Another voter of this node"), waits.getMessage());
+            cluster.heal(stays, A);
+            first.get(120, TimeUnit.SECONDS);
+            assertTrue(refused(() -> cluster.hosts[SPARE].replace(cluster.voter(SPARE, 1), second,
+                    cluster.id(gone).toString(), LIMIT)).contains("opened for 1 voters"));
+
+            cluster.hosts[SPARE].close();
+            places.set(2);
+            cluster.recover(SPARE);
+            assertEquals(2, cluster.hosts[SPARE].replace(cluster.voter(SPARE, 1), second, cluster.id(gone).toString(),
+                    LIMIT).number());
+            // The voters of the node that was replaced twice have ended and take no place. It gets one of them back.
+            cluster.await(() -> cluster.status(gone, A).state() == RatisPointHost.State.ENDED, "the replaced voter ended");
+            cluster.fill(A, 100, 5, 500, written);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
     /** After the end there is no way back, so the leader believes no address and no voter that it did not look at. */
     @Test
     void theLeaderEndsNoGroupThatCouldNotGoOn() throws Exception {
@@ -264,7 +308,7 @@ class ReplaceVoterIT {
             });
             cluster.lead(A, leader);
             cluster.fill(A, 100, 1, 500, written);
-            assertTrue(open(() -> knows.ask(leader, good)).contains("are behind"));
+            assertTrue(open(() -> knows.ask(leader, good)).contains("=is behind"));
             release.countDown();
             cluster.fill(A, 101, 1, 500, written);
             for (int host = 0; host < 3; host++) {

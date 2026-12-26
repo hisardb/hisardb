@@ -4,10 +4,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.protobuf.ByteString;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.TreeMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -31,7 +35,12 @@ class ReplaceFullDiskIT {
 
     @BeforeEach
     void start() throws Exception {
-        cluster = new HostCluster(directory, 2, HostCluster::installing, "m");
+        cluster = new HostCluster(directory, 2, properties -> {
+            HostCluster.installing(properties);
+            properties.setLong(RatisPointNode.REPLAY_DEBT_MAX_KEY, 256 << 10);
+            properties.setLong(RatisPointNode.REPLAY_DEBT_READ_ALLOWANCE_KEY, 4 << 10);
+            properties.setLong(RatisPointNode.LEADER_HANDOVER_AFTER_KEY, Duration.ofHours(1).toMillis());
+        }, "m");
         cluster.startAll();
         cluster.fill(A, 1, 20, 500, written);
         cluster.awaitQuiet();
@@ -82,9 +91,43 @@ class ReplaceFullDiskIT {
     void aLeaderWithAFullDiskEndsItsGroupAndLeaves() throws Exception {
         free(leader, 0);
         var refused = assertThrows(Exception.class, () -> cluster.node(leader, A).submit(
-                new PointCommand.Get(com.google.protobuf.ByteString.copyFromUtf8("a"))).get());
+                new PointCommand.Get(ByteString.copyFromUtf8("a"))).get());
         assertTrue(refused.getCause() instanceof StorageSpace.SpaceLow, refused.toString());
         goesOn(leader);
+    }
+
+    /** With a full disk no checkpoint may be published, so the log grows until the leader takes nothing more. */
+    @Test
+    void aLeaderAtTheBoundOfItsReplayDebtEndsItsGroup() throws Exception {
+        var failing = new AtomicBoolean(true);
+        for (int host = 0; host < 3; host++) {
+            cluster.node(host, A).onLocalCheckpointCut(cut -> {
+                if (failing.get()) {
+                    throw new StorageErrors.CheckFailed("Injected publication failure");
+                }
+            });
+        }
+        var key = ByteString.copyFromUtf8("a");
+        var value = ByteString.copyFrom(new byte[2_000]);
+        // Puts are held first, then everything else.
+        untilHeld(i -> new PointCommand.Put(key, value, cluster.incarnation,
+                PointFaultCluster.uuidV7(PointFaultCluster.NOW, 10_000 + i), PointFaultCluster.NOW));
+        untilHeld(i -> new PointCommand.Get(key));
+        var voter = cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A));
+        var node = cluster.node(leader, A);
+        var step = cluster.replacing(node.machine().membership(), (leader + 1) % 3, SPARE, voter);
+        assertEquals(PointResult.Ack.OK, node.submit(new PointCommand.Succeed(step)).get(20, TimeUnit.SECONDS));
+        failing.set(false);
+        cluster.await(() -> cluster.status(SPARE, A).state() == RatisPointHost.State.SERVING, "the new voter joins");
+    }
+
+    private void untilHeld(java.util.function.IntFunction<PointCommand> command) {
+        var held = assertThrows(ExecutionException.class, () -> {
+            for (int i = 0; i < 2_000; i++) {
+                cluster.node(leader, A).submit(command.apply(i)).get(20, TimeUnit.SECONDS);
+            }
+        });
+        assertTrue(held.getCause() instanceof ReplayDebt.Backlog, held.toString());
     }
 
     /** It could not start in the next group, so it is to get room or be replaced itself. */
