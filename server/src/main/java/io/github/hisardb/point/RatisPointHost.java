@@ -502,6 +502,8 @@ final class RatisPointHost implements AutoCloseable {
         private Long copiedAt;
         /** Without a change it still takes as long as reading the state. A large one would be copied without an end. */
         private long copyTook;
+        /** Why the newest group that was found may not be the one that the range has now, or null. */
+        private String notKnown;
         private String obstacle = "Another voter of this node is being replaced or replaces one";
         private Throwable cause;
 
@@ -533,6 +535,10 @@ final class RatisPointHost implements AutoCloseable {
                 }
                 return waits("The voter is named, and does not serve in the group " + newest.number() + " yet",
                         slot.status().failure());
+            }
+            if (!current.equals(group) && notKnown != null) {
+                // Those that answer may only be behind.
+                return waits("The range " + rangeId + " may be in a later group than " + current + ". " + notKnown, null);
             }
             if (!current.equals(group)) {
                 throw new Replacement.Refused("The range " + rangeId + " is in the group " + current + " now, with voters on "
@@ -588,7 +594,8 @@ final class RatisPointHost implements AutoCloseable {
                 elsewhere.voters().forEach(other -> addresses.add(other.address()));
             }
             addresses.remove(address());
-            var answers = NewestGroup.answers(newestGroups.ask(voter.ownership(), voter.incarnation(), addresses, false));
+            var asked = newestGroups.ask(voter.ownership(), voter.incarnation(), addresses, true);
+            var answers = NewestGroup.answers(asked);
             obstacle = null;
             if (answers.isEmpty()) {
                 // None of the first voters may be left. Their nodes know where the range went, and the next round asks there.
@@ -603,7 +610,11 @@ final class RatisPointHost implements AutoCloseable {
                     }
                 }
             }
-            return steps.stream().max(java.util.Comparator.comparingLong(Succession::number)).orElse(null);
+            var newest = steps.stream().max(java.util.Comparator.comparingLong(Succession::number)).orElse(null);
+            // Whether the range went beyond the named group is certain once a step says so.
+            notKnown = steps.stream().anyMatch(step -> step.ended().equals(group)) ? null
+                    : unheard(newest == null ? voter.group() : newest.group(), asked, answers);
+            return newest;
         }
 
         /** Whether the copy in advance is here and as fresh as it can get. */
@@ -918,6 +929,30 @@ final class RatisPointHost implements AutoCloseable {
         } catch (Throwable failed) {
             processStop.stop("The node cannot ask for the newest groups of its ranges any more", failed);
         }
+    }
+
+    /**
+     * Why it is not known what a range has now, or null. {@code newest} is the newest group that was found. Two other
+     * voters of it have to answer, because one alone may not know that it has ended. A node that lost its disk and only
+     * has a new voter that waits to be named knows nothing, so it does not count.
+     */
+    private String unheard(RaftGroup newest, NewestGroup.Asked asked, java.util.Map<String, NewestGroup.Answer> answers) {
+        var silent = new java.util.TreeMap<String, String>();
+        int heard = 0;
+        for (var peer : newest.getPeers()) {
+            if (peer.getId().equals(localId)) {
+                continue;
+            }
+            var answer = answers.get(peer.getAddress());
+            if (answer != null && answer.group() > 0) {
+                heard++;
+            } else {
+                silent.put(peer.getId().toString(), answer != null ? "in no group"
+                        : PeerQuestion.failure(asked.answers().get(peer.getAddress())));
+            }
+        }
+        return heard >= 2 ? null
+                : "Fewer than two voters of the newest group say what the range has now. Not heard: " + silent + ".";
     }
 
     /** The instance of a group that serves now, or empty while the group has none. */
@@ -1663,12 +1698,12 @@ final class RatisPointHost implements AutoCloseable {
         /**
          * Why the voter must stay, or null. The range must not count on it, and if it was in a group then a later one
          * must have committed an entry of its own: until then this voter may have the only copy of the state at the end.
-         * Two of the three voters of the newest group have to answer. One alone may not know the newest step. A node that
-         * lost its disk and only has a new voter that waits to be named knows nothing, so it does not count.
+         * Two voters of the newest group have to answer, see {@link #unheard}.
          */
         private String objection() throws InterruptedException {
             var held = range.held();
-            var answers = NewestGroup.answers(ask(true));
+            var asked = ask(true);
+            var answers = NewestGroup.answers(asked);
             for (var answer : answers.values()) {
                 if (answer.newest() != null) {
                     range.hear(answer.newest());
@@ -1678,11 +1713,9 @@ final class RatisPointHost implements AutoCloseable {
             if (newest != null && held.voterId().equals(newest.membership().voters().get(id()))) {
                 return "The group " + newest.number() + " of the range names it.";
             }
-            var voters = (newest == null ? voter.group() : newest.group()).getPeers().stream()
-                    .filter(peer -> !peer.getId().equals(localId)).map(org.apache.ratis.protocol.RaftPeer::getAddress).toList();
-            if (voters.stream().filter(address -> answers.containsKey(address) && answers.get(address).group() > 0)
-                    .count() < 2) {
-                return "Fewer than two voters of the newest group say what the range has now.";
+            String unheard = unheard(newest == null ? voter.group() : newest.group(), asked, answers);
+            if (unheard != null) {
+                return unheard;
             }
             if (held.number() > 0 && answers.values().stream().noneMatch(answer -> answer.settled() > held.number())) {
                 return "No voter says that a later group has committed an entry, so this one may have the only copy of the"

@@ -5,10 +5,8 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import io.github.hisardb.v1.FoundingRequest;
 import io.github.hisardb.v1.FoundingState;
 import io.github.hisardb.v1.FoundingVoter;
-import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
-import io.grpc.stub.ClientCalls;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -21,7 +19,6 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 import org.apache.ratis.protocol.RaftGroup;
@@ -128,10 +125,7 @@ final class Founding implements AutoCloseable {
     private Map<String, RangeDirectory.Held> ask() throws InterruptedException {
         refusals.clear();
         var calls = new LinkedHashMap<String, Future<byte[]>>();
-        // As in NewestGroup: a node that was away long is reached as soon as it is back.
-        others.values().forEach(ManagedChannel::resetConnectBackoff);
-        others.forEach((node, channel) -> calls.put(node, ClientCalls.futureUnaryCall(channel.newCall(CALL,
-                CallOptions.DEFAULT.withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS)), request)));
+        others.forEach((node, channel) -> calls.put(node, PeerQuestion.send(channel, CALL, request, deadline, false)));
         var answers = new HashMap<String, RangeDirectory.Held>();
         for (var call : calls.entrySet()) {
             try {

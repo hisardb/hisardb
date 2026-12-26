@@ -3,10 +3,8 @@ package io.github.hisardb.point;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.github.hisardb.placement.KeyspaceMap;
-import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
-import io.grpc.stub.ClientCalls;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -21,7 +19,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 import org.apache.ratis.thirdparty.io.grpc.MethodDescriptor;
 import org.apache.ratis.thirdparty.io.grpc.ServerServiceDefinition;
 import org.apache.ratis.thirdparty.io.grpc.Status;
@@ -233,11 +230,7 @@ final class RangePlaces implements AutoCloseable {
                 try {
                     var channel = channels.computeIfAbsent(target.getValue(),
                             address -> ManagedChannelBuilder.forTarget(address).usePlaintext().build());
-                    // As in NewestGroup.askOnce: a node that was away long is reached as soon as it is back.
-                    channel.resetConnectBackoff();
-                    asked.put(target.getKey(), ClientCalls.futureUnaryCall(channel.newCall(CALL, CallOptions.DEFAULT
-                            .withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS).withWaitForReady()),
-                            request.toByteArray()));
+                    asked.put(target.getKey(), PeerQuestion.send(channel, CALL, request.toByteArray(), deadline, true));
                 } catch (IllegalArgumentException noAddress) {
                     // gRPC takes less than a step does. The others are told.
                 }

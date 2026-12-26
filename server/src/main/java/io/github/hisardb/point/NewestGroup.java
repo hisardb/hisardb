@@ -4,10 +4,8 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.github.hisardb.v1.NewestGroupRequest;
 import io.github.hisardb.v1.NewestGroupResponse;
-import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
-import io.grpc.stub.ClientCalls;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -20,7 +18,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.thirdparty.io.grpc.MethodDescriptor;
@@ -74,8 +71,8 @@ final class NewestGroup implements AutoCloseable {
     }
 
     /**
-     * Sends the question to the nodes at {@code addresses} and does not wait. For one that is asked again soon: a node
-     * that was away may miss the first question after it is back.
+     * Sends the question to the nodes at {@code addresses} and does not wait. For one that is asked again soon, see
+     * {@link PeerQuestion}.
      */
     Asked ask(RangeDirectory range, Collection<String> addresses) {
         return ask(range.ownership(), range.incarnation(), addresses, false);
@@ -96,11 +93,7 @@ final class NewestGroup implements AutoCloseable {
             try {
                 var channel = channels.computeIfAbsent(address,
                         target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build());
-                // Without this a node that comes back is not tried again for a growing time, up to two minutes.
-                channel.resetConnectBackoff();
-                var options = CallOptions.DEFAULT.withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS);
-                answers.put(address, ClientCalls.futureUnaryCall(
-                        channel.newCall(CALL, once ? options.withWaitForReady() : options), request));
+                answers.put(address, PeerQuestion.send(channel, CALL, request, deadline, once));
             } catch (IllegalArgumentException noAddress) {
                 // gRPC takes less than a step does. This node gives no answer then, and the others are asked.
             }

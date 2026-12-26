@@ -142,8 +142,10 @@ class RangePlacesTest {
             Thread.sleep(100);
         }
         var two = open("n2", incarnation);
-        one.places().exchange();
-        assertEquals(2, two.places().at(LEFT).number());
+        long back = System.nanoTime();
+        exchange(one, () -> two.places().at(LEFT).number() == 2);
+        long took = System.nanoTime() - back;
+        assertTrue(took < 1_500_000_000L, "without the wait of gRPC: " + took / 1_000_000 + " ms");
     }
 
     /** The interval of these nodes is an hour. */

@@ -310,6 +310,38 @@ class ReplaceVoterIT {
         }
     }
 
+    /** The only node that answers was away when the range went on. The operator is right, and it does not know. */
+    @Test
+    void oneNodeThatIsBehindRefusesNoCommand() throws Exception {
+        var written = new TreeMap<String, String>();
+        try (var cluster = started(written)) {
+            int behind = (cluster.awaitLeader(A, -1) + 1) % 3;
+            int stays = (behind + 1) % 3;
+            close(cluster, behind);
+            var second = replace(cluster, behind, SPARE, first(cluster));
+            for (int host : new int[] {stays, (behind + 2) % 3, SPARE}) {
+                close(cluster, host);
+            }
+            cluster.recover(behind);
+            cluster.openSpare(SPARE + 1);
+            var waits = assertThrows(Replacement.Unfinished.class, () -> cluster.hosts[SPARE + 1].replace(
+                    cluster.voter(SPARE + 1, A), second.successor(), cluster.id(stays).toString(), Duration.ofSeconds(8)));
+            assertTrue(waits.getMessage().contains("may be in a later group"), waits.getMessage());
+
+            for (int host : new int[] {stays, (behind + 2) % 3, SPARE}) {
+                cluster.recover(host);
+            }
+            assertEquals(3, replace(cluster, stays, SPARE + 1, second.successor()).number());
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    private static void close(HostCluster cluster, int host) throws Exception {
+        cluster.hosts[host].close();
+        cluster.hosts[host] = null;
+    }
+
     /** One voter after the other, so that few ranges have only two voters, and no more than the node was opened for. */
     @Test
     void aNodeTakesOneVoterAfterTheOtherWhileItHasPlace() throws Exception {
