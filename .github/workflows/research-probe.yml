@@ -33,6 +33,7 @@ on:
           - ScanPageLoad
           - SnapshotAcceptance
           - MarkWrite
+          - ReplacementPause
       sizes:
         description: 'Comma-separated store sizes in MiB, or numbers of groups (GroupCountProbe)'
         default: '1024,4096'
@@ -87,7 +88,7 @@ jobs:
     if: inputs.probe != 'UncheckedMountProbe' && inputs.probe != 'GroupCountDisks'
       && inputs.probe != 'NodeLossDisks' && inputs.probe != 'NetworkCheck' && inputs.probe != 'ScanViewTime'
       && inputs.probe != 'SnapshotAcceptance'
-      && inputs.probe != 'MarkWrite' && inputs.probe != 'ScanPageLoad'
+      && inputs.probe != 'MarkWrite' && inputs.probe != 'ScanPageLoad' && inputs.probe != 'ReplacementPause'
     name: Checkpoint cost (Linux x86-64, JDK 25)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
@@ -281,6 +282,53 @@ jobs:
           java --enable-native-access=ALL-UNNAMED -Xmx6g -cp "$classpath" "${arguments[@]}" 2>&1 \
             | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/result.txt"
           grep -e '^LOAD' -e '^RESULT' -e '^ERROR' "$RUNNER_TEMP/result.txt" >> "$GITHUB_STEP_SUMMARY"
+
+  # What the replacement of a voter costs the clients of a large range (M2B-06). sizes are MiB of state, puts the writes
+  # in a second, samples the rounds of three replacements.
+  replacement-pause:
+    if: inputs.probe == 'ReplacementPause'
+    name: Replacement pause, ${{ matrix.size }} MiB, machine ${{ matrix.machine }} (Linux x86-64, JDK 25)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ${{ fromJSON(format('[{0}]', inputs.sizes)) }}
+        machine: [1, 2]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 25 and the Maven dependency cache
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h "$RUNNER_TEMP"; nproc; free -m
+      - name: Build the server and test classes
+        run: |
+          mvn -B -ntp -q -pl server -am test-compile dependency:build-classpath -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
+      - name: Measure
+        shell: bash
+        env:
+          SIZE: ${{ matrix.size }}
+          RATE: ${{ inputs.puts }}
+          ROUNDS: ${{ inputs.samples }}
+        run: |
+          set -o pipefail
+          java --enable-native-access=ALL-UNNAMED -Xmx2g \
+            -cp "server/target/test-classes:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
+            io.github.hisardb.point.ReplacementPauseProbe "$RUNNER_TEMP/pause" "$SIZE" "$RATE" "$ROUNDS" 2>&1 \
+            | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/result.txt"
+          grep '^RESULT' "$RUNNER_TEMP/result.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Show the ends of the consoles
+        if: failure()
+        run: tail -n 60 "$RUNNER_TEMP"/pause/console-*.log | cut -c1-300
 
   # What large pages of a scan cost the Gets and Puts of the same group (M2-07). samples is the number of machines.
   scan-page-load:

@@ -266,7 +266,7 @@ abstract class PlacementProcesses implements AutoCloseable {
         assertTrue(places[group].has(host) && (gone == host || !places[group].has(gone)), said.get());
     }
 
-    private void delete(int group, int node) throws Exception {
+    void delete(int group, int node) throws Exception {
         until(() -> {
             if (!nodes.get(node).ask("voter " + id(group)).equals("ENDED")) {
                 return false;

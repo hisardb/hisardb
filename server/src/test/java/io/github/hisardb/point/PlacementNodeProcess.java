@@ -41,6 +41,8 @@ final class PlacementNodeProcess implements AutoCloseable {
     static final String DEAD_PATH = "hisardb.test.dead-path";
     /** A seed: what this node sends to the other ones for snapshots, and their answers, take the {@link SlowPath}. */
     static final String SLOW_PATHS = "hisardb.test.slow-paths";
+    /** The node keeps the settings that a server has by default. The tests need a short log and other times. */
+    static final String AS_SERVED = "hisardb.test.as-served";
     private static final String ANSWER = "@@";
 
     private final Process process;
@@ -199,10 +201,12 @@ final class PlacementNodeProcess implements AutoCloseable {
             String own = addresses.get(id.toString());
             var host = RatisPointHost.open(root, id, Integer.parseInt(own.substring(own.indexOf(':') + 1)), map,
                     properties -> {
-                        HostCluster.installing(properties);
                         properties.setInt(RatisPointHost.VOTERS_KEY, map.ranges().size());
-                        properties.setLong(RatisPointHost.PLACES_KEY, 1_000);
-                        properties.setLong(RatisPointNode.PREFERRED_LEADER_AFTER_KEY, 3_000);
+                        if (!Boolean.getBoolean(AS_SERVED)) {
+                            HostCluster.installing(properties);
+                            properties.setLong(RatisPointHost.PLACES_KEY, 1_000);
+                            properties.setLong(RatisPointNode.PREFERRED_LEADER_AFTER_KEY, 3_000);
+                        }
                         if (Boolean.getBoolean(SNAPSHOTS)) {
                             properties.setBoolean(RatisPointHost.SNAPSHOTS_KEY, true);
                             properties.setLong(RatisPointNode.SCAN_LEASE_KEY, 5_000);
@@ -211,6 +215,9 @@ final class PlacementNodeProcess implements AutoCloseable {
                         System.getProperties().stringPropertyNames().stream().filter(name ->
                                 name.startsWith("hisardb.point.")).forEach(name ->
                                         properties.set(name, System.getProperty(name)));
+                        if (Boolean.getBoolean(AS_SERVED)) {
+                            return;
+                        }
                         // A vote is synced before it is sent. On macOS, where a full sync is slow, a group finds no leader
                         // with 150 to 300 ms while the other groups keep the disk busy. On Linux it does (M1-28).
                         RaftServerConfigKeys.Rpc.setTimeoutMin(properties, TimeDuration.valueOf(1, TimeUnit.SECONDS));
