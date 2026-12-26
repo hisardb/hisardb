@@ -1557,6 +1557,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
     /** What this voter shares with the others of its process. Set once, before the division starts. */
     private volatile ProcessLimits limits = ProcessLimits.single();
 
+    /** Test seam: what this voter shares with the others of its process. */
+    ProcessLimits limits() {
+        return limits;
+    }
+
     void useLimits(ProcessLimits limits) {
         this.limits = limits;
     }

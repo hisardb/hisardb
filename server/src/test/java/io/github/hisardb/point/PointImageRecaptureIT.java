@@ -464,6 +464,44 @@ class PointImageRecaptureIT {
         default void beforeWrite(long term, long index, PointCommand command) {}
     }
 
+    /**
+     * A copy in advance that takes hours leaves a step only a moment between two files. The step has to be asked for
+     * again soon, not with the next request of the sampler after 30 s (M2B-04a).
+     */
+    @Test
+    @Timeout(180)
+    void aStepRunsBetweenTwoFilesOfACopyInAdvance() throws Exception {
+        try (var cluster = start(step -> {}, 30_000)) {
+            fillAndDelete(cluster, cluster.awaitLeader(), VALUES / 2);
+            settledBases(cluster);
+            var node = cluster.nodes().getFirst();
+            var limits = node.machine().limits();
+            var stop = new AtomicBoolean();
+            var files = new AtomicInteger();
+            var copy = CompletableFuture.runAsync(() -> {
+                try {
+                    // As CheckpointFetcher does; each file takes a second to arrive.
+                    while (!stop.get()) {
+                        limits.letStepGoFirst(stop::get);
+                        try (var space = limits.claim(() -> 1L << 50, 1 << 20, stop::get)) {
+                            Thread.sleep(1_000);
+                        }
+                        files.incrementAndGet();
+                    }
+                } catch (InterruptedException | IOException failed) {
+                    throw new AssertionError(failed);
+                }
+            });
+            await(() -> files.get() > 0, "the copy runs");
+            node.storage().useProbe(() -> R + H - 1);
+            long since = System.nanoTime();
+            await(() -> node.compactions() > 0, "a step");
+            assertTrue(System.nanoTime() - since < Duration.ofSeconds(20).toNanos(), "only the next request brought it");
+            stop.set(true);
+            copy.get(20, TimeUnit.SECONDS);
+        }
+    }
+
     private PointFaultCluster start() throws IOException {
         return start(step -> {});
     }

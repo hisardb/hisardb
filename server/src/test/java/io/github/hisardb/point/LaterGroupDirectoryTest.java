@@ -196,6 +196,37 @@ class LaterGroupDirectoryTest {
         }
     }
 
+    /** The voter joined on another way while the copy came. It must not appear then, and one that is unreadable goes. */
+    @Test
+    void aCopyThatComesTooLateOrCannotBeRead() throws Exception {
+        try (var joining = joining(Kind.PREPARED)) {
+            try (var range = joining.open(NO_HOOK)) {
+                range.copy(null, "a", (identity, stage, max, known) -> firstGroup(joining, identity, stage));
+                assertThrows(java.nio.file.AccessDeniedException.class, () -> range.copy(null, "a",
+                        (identity, stage, max, known) -> {
+                            throw new java.nio.file.AccessDeniedException("a file");
+                        }));
+                assertNull(range.copied());
+                assertEquals(List.of(), copies(joining.root));
+                range.copy(null, "a", (identity, stage, max, known) -> firstGroup(joining, identity, stage));
+                // The manifest cannot be read: a directory is in its place.
+                Path manifest = range.copied().directory().resolve(CheckpointStage.MANIFEST);
+                Files.delete(manifest);
+                Files.createDirectory(manifest);
+            }
+            try (var range = joining.open(NO_HOOK)) {
+                assertNull(range.copied());
+                refused("while it copied", () -> range.copy(null, "a", (identity, stage, max, known) -> {
+                    joining.follow(range);
+                    return firstGroup(joining, identity, stage);
+                }));
+                assertNull(range.copied());
+                assertEquals(List.of(), copies(joining.root));
+                joining.requireJoined(range);
+            }
+        }
+    }
+
     /** A copy in advance is no state to begin with. It outlives a restart, and goes when the voter has joined. */
     @Test
     void aCopyInAdvanceIsKnownWhenTheVoterJoins() throws Exception {

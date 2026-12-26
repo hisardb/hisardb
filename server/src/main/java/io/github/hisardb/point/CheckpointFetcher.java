@@ -297,9 +297,9 @@ final class CheckpointFetcher {
             if (stream.hasNext()) {
                 throw new StorageErrors.TransferFailed("The checkpoint stream continued after its footer");
             }
-            CheckpointStage.syncImage(stage);
+            CheckpointStage.syncImage(stage, givenUp);
             try {
-                return CheckpointStage.verify(stage, identity, maxBytes);
+                return CheckpointStage.verify(stage, identity, maxBytes, givenUp);
             } catch (StorageErrors.BaseDamaged damaged) {
                 // What arrived was compared with its digests on the way.
                 throw arriving.size() < manifest.files().size() ? new KnownDamaged(damaged) : damaged;
