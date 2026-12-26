@@ -879,14 +879,14 @@ Until a new voter has the state, its range has only two voters. So the voter get
 
 **What it is.** The copy is a published base of the running group, whole and verified, in `copied-<number of the group>-<serial>-<node>` next to the directories of the groups. Nothing ever starts from it. A new one replaces it only when it is whole, and a restart of the node keeps it. It goes when the voter has begun in a later group.
 
-**Only new files.** Whoever fetches lists the SHA-256 digests of the files that it has. The source sends the whole manifest and leaves those files out, and the node links them into the new image. This holds for bringing the copy up to date and for the fetch after the step. That one asks the source of the copy first: its next images share the tables that were not compacted since, and those of another voter share none. The image is then verified like any other, which reads all of it. A copy that is damaged is deleted, and the next try fetches every file. One with a file that cannot be read stops the process, like every I/O error of the own disk ([local storage I/O errors](#local-storage-io-errors)). The copy is deleted before that, so the next start goes on without it.
+**Only new files.** Whoever fetches lists the SHA-256 digests of the files that it has. The source sends the whole manifest and leaves those files out, and the node links them into the new image. This holds for bringing the copy up to date and for the fetch after the step. That one asks the source of the copy first: its next images share the tables that were not compacted since, and those of another voter share none. The image is then verified like any other, which reads all of it. A copy that is damaged is deleted, and the next try fetches every file. One with a file that cannot be read stops the process, like every I/O error of the own disk ([local storage I/O errors](#local-storage-io-errors)). The copy gets another name before that and is deleted, so the next start goes on without it. If it cannot be deleted, it only takes space: the node says so in its log and tries again at the next start.
 
 **Who waits for whom.** A copy may take hours.
 
 - At the source it has a turn of its own, next to the one for the voters of the group, so a voter that installs or rebuilds is not refused because of it.
 - At the node it has a turn of its own too: one copy at a time, next to one rebuild.
 - An image keeps the compaction of all voters of its node off while it arrives. A copy does so for one file at a time, and a compaction step that waited goes first: a voter whose step was refused asks again after a second, and the copy waits up to two seconds for it.
-- If the voter is named while a copy is under way, or its old instance starts again, the copy is given up and the voter goes on. While the image is verified, that is noticed between two files.
+- If the voter is named while a copy is under way, or its old instance starts again, the copy is given up and the voter goes on. While the image is verified, that is noticed between two files. The deadline of a transfer ends with its last byte: an image that is here is verified and used, however late it is.
 
 **Limits.** A copy may take a day from one voter (`hisardb.point.copy.deadline-ms`, at most 30 days), counted from its turn. One that needs longer never ends. The source believes the requester: any node that knows the group's identity can take a copy, as long as peers do not use mutual TLS (M3-04). A copy that breaks off starts again with the files of the copy before, not with those that had arrived. The source keeps the image that it sends for as long as that takes, and with it the space of tables that were compacted since. Verifying reads the image twice; the time with a large store is measured in M2B-06.
 
@@ -897,7 +897,7 @@ Until a new voter has the state, its range has only two voters. So the voter get
 | The source fails; both fail; the copy from before stays | `CopyInAdvanceIT` |
 | Next to a copy that hangs: a voter of the group fetches, and the prepared voter joins; strangers are refused | `CopyInAdvanceIT` |
 | A voter that ended copies the state of a later group and returns | `CopyInAdvanceIT` |
-| A stop after the copy or in the middle of one; a damaged copy | `LaterGroupDirectoryTest` |
+| A stop after the copy or in the middle of one; a damaged copy, and one that cannot be deleted | `LaterGroupDirectoryTest` |
 | Files that are linked, sent anyway, left out, damaged or lost; no room | `CheckpointFetcherTest` |
 | A compaction step between two files | `ProcessLimitsTest`, `PointImageRecaptureIT` |
 

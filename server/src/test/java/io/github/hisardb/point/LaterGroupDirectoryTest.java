@@ -265,6 +265,54 @@ class LaterGroupDirectoryTest {
         }
     }
 
+    /** It costs its space, and nothing more: the voter opens, copies again and joins. */
+    @Test
+    void aCopyThatCannotBeDeletedIsLeftBehind() throws Exception {
+        try (var joining = joining(Kind.PREPARED)) {
+            try (var range = joining.open(NO_HOOK)) {
+                range.copy(null, "a", (identity, stage, max, known) -> firstGroup(joining, identity, stage));
+                lock(range);
+                assertThrows(java.nio.file.AccessDeniedException.class, () -> range.copy(null, "a",
+                        (identity, stage, max, known) -> {
+                            throw new java.nio.file.AccessDeniedException("a file");
+                        }));
+                assertNull(range.copied());
+                range.copy(null, "a", (identity, stage, max, known) -> firstGroup(joining, identity, stage));
+                lock(range);
+                Path manifest = range.copied().directory().resolve(CheckpointStage.MANIFEST);
+                Files.delete(manifest);
+                Files.createDirectory(manifest);
+            }
+            for (int start = 0; start < 2; start++) {
+                try (var range = joining.open(NO_HOOK)) {
+                    assertNull(range.copied());
+                    assertEquals(List.of(), copies(joining.root));
+                    assertEquals(2, useless(joining.root).size());
+                }
+            }
+            try (var range = joining.open(NO_HOOK)) {
+                joining.follow(range);
+                joining.requireJoined(range);
+            }
+            for (Path directory : useless(joining.root)) {
+                assertTrue(directory.resolve(CheckpointStage.DATA).toFile().setWritable(true));
+            }
+            joining.open(NO_HOOK).close();
+            assertEquals(List.of(), useless(joining.root));
+        }
+    }
+
+    /** Nothing in the copy's data can be deleted from now on. */
+    private static void lock(RangeDirectory range) {
+        assertTrue(range.copied().directory().resolve(CheckpointStage.DATA).toFile().setWritable(false));
+    }
+
+    private static List<Path> useless(Path root) throws IOException {
+        try (var files = Files.list(root)) {
+            return files.filter(file -> file.getFileName().toString().startsWith("useless-")).toList();
+        }
+    }
+
     /** A copy in advance is no state to begin with. It outlives a restart, and goes when the voter has joined. */
     @Test
     void aCopyInAdvanceIsKnownWhenTheVoterJoins() throws Exception {
