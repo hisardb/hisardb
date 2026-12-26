@@ -151,7 +151,20 @@ class VoterDirectoryDiskFaultIT {
                 }
                 loss.powerIsBack();
                 try (var range = voter.open(step -> {})) {
-                    SuccessorDirectoryTest.requireSecondGroup(voter, range);
+                    assertEquals(voter.step.membership(), range.membership());
+                    Path own = range.groupDirectory();
+                    var identity = LocalCheckpoints.identity(range.group(), SuccessorDirectoryTest.CLUSTER,
+                            SuccessorDirectoryTest.OWNERSHIP);
+                    // Opening reads and compares every file of the base.
+                    try (var images = CheckpointPublisher.open(own.resolve(BaseRebuild.ROOT), identity,
+                            LocalCheckpoints.MAX_BYTES);
+                            var store = CheckpointRestore.restore(images, own.resolve("try"), null, identity,
+                                    LocalCheckpoints.MAX_BYTES, (term, index, command) -> {}, StoreMemory.DEFAULTS)) {
+                        store.advance(5, images.current().orElseThrow().index() + 1);
+                        assertEquals(new PointResult.Found(ByteString.copyFromUtf8("another")), store.apply(5,
+                                images.current().orElseThrow().index() + 2,
+                                new PointCommand.Get(ByteString.copyFromUtf8("key-2"))));
+                    }
                     range.settled(2);
                     assertFalse(Files.exists(root.resolve("group-1")));
                 }
