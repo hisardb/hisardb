@@ -110,6 +110,23 @@ class DeleteVoterIT {
         cluster.requireAll(A, written);
     }
 
+    /** The step commits, and the operator asks for the deletion before the voter has heard of it. */
+    @Test
+    void aVoterThatWasJustNamed() throws Exception {
+        cluster.openSpare();
+        var id = cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A));
+        int gone = (leader + 1) % 3;
+        var step = cluster.replacing(cluster.node(leader, A).machine().membership(), gone, SPARE, id);
+        assertEquals(PointResult.Ack.OK, cluster.node(leader, A).submit(new PointCommand.Succeed(step))
+                .get(20, TimeUnit.SECONDS));
+        var refused = assertThrows(StorageErrors.CheckFailed.class,
+                () -> cluster.hosts[SPARE].delete(cluster.voter(SPARE, A))).getMessage();
+        System.out.println("JUST NAMED: " + refused);
+        assertTrue(refused.contains("names it") || refused.contains("Only one that was never named"), refused);
+        cluster.await(() -> cluster.status(SPARE, A).state() == RatisPointHost.State.SERVING, "it joins");
+        cluster.requireAll(A, written);
+    }
+
     /** Two nodes know that the group has ended, and none has a commit of the next one yet. */
     @Test
     void theVoterThatWasReplacedStaysUntilTheNextGroupHasCommitted() throws Exception {
