@@ -424,19 +424,21 @@ class SuccessorDirectoryTest {
         try (var voter = new Voter(directory.resolve("range"))) {
             voter.release();
             try (var range = voter.open(NO_HOOK)) {
-                assertTrue(range.keepsOlderUntilBeyond(1).isEmpty(), "the first group has none before it");
+                assertTrue(range.settlesBeyond(1).isEmpty(), "the first group has none before it");
                 assertTrue(range.succeedFromBase(StoreMemory.DEFAULTS));
                 voter.take();
                 requireSecondGroup(voter, range);
                 voter.release();
                 assertFalse(range.succeedFromBase(StoreMemory.DEFAULTS), "the next group has not ended");
-                assertEquals(END.index(), range.keepsOlderUntilBeyond(2).orElseThrow());
+                assertEquals(END.index(), range.settlesBeyond(2).orElseThrow());
             }
             try (var range = voter.open(NO_HOOK)) {
-                assertEquals(END.index(), range.keepsOlderUntilBeyond(2).orElseThrow(), "also after a restart");
-                range.removeOlder(2);
+                assertEquals(END.index(), range.settlesBeyond(2).orElseThrow(), "also after a restart");
+                assertEquals(0, range.answer().settled(), "nobody has seen an entry of it since the restart");
+                assertTrue(range.settled(2));
                 assertFalse(Files.exists(voter.root.resolve("group-1")));
-                assertTrue(range.keepsOlderUntilBeyond(2).isEmpty());
+                assertEquals(2, range.answer().settled());
+                assertFalse(range.settled(2), "nothing is left to delete");
             }
             try (var range = voter.open(NO_HOOK)) {
                 assertEquals(2, range.membership().number());
@@ -509,11 +511,11 @@ class SuccessorDirectoryTest {
                 }
                 assertEquals(3, range.membership().number());
                 // An instance of the second group that is late knows nothing of the third one.
-                assertTrue(range.keepsOlderUntilBeyond(2).isEmpty());
-                range.removeOlder(2);
+                assertTrue(range.settlesBeyond(2).isEmpty());
+                assertTrue(range.settled(2));
                 assertFalse(Files.exists(voter.root.resolve("group-1")));
                 assertTrue(Files.exists(own), "the second group may still run");
-                assertEquals(6, range.keepsOlderUntilBeyond(3).orElseThrow());
+                assertEquals(6, range.settlesBeyond(3).orElseThrow());
             }
             try (var range = voter.open(NO_HOOK)) {
                 assertEquals(described(group(THIRD, "a", "c", "d")), described(range.group()));

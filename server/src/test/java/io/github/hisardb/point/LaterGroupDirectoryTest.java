@@ -171,7 +171,7 @@ class LaterGroupDirectoryTest {
             }
             try (var again = joining.open(NO_HOOK)) {
                 joining.requireJoined(again);
-                again.removeOlder(2);
+                again.settled(2);
                 assertFalse(Files.exists(joining.root.resolve("group-1")));
             }
             joining.open(NO_HOOK).close();
@@ -193,6 +193,47 @@ class LaterGroupDirectoryTest {
     private static List<String> copies(Path root) throws IOException {
         try (var names = Files.list(root)) {
             return names.map(file -> file.getFileName().toString()).filter(name -> name.startsWith("cop")).sorted().toList();
+        }
+    }
+
+    /** The marker decides, whatever a stop has left next to it. */
+    @Test
+    void aDeletionGoesOnAfterAStop() throws Exception {
+        for (var kind : List.of(Kind.PREPARED, Kind.MISSED_THE_END)) {
+            for (int left = 0; left < 3; left++) {
+                try (var joining = joining(kind)) {
+                    try (var range = joining.open(step -> {
+                        if (step == RangeDirectory.Step.MARKED) {
+                            throw new IOException("stop");
+                        }
+                    })) {
+                        assertEquals("stop", assertThrows(IOException.class, range::delete).getMessage());
+                        assertNull(range.held(), "nobody is told of the voter any more");
+                    }
+                    if (left > 0) {
+                        Files.deleteIfExists(joining.root.resolve(RangeDirectory.WAITING));
+                        CheckpointStage.deleteTree(joining.root.resolve("group-1"));
+                    }
+                    if (left > 1) {
+                        Files.delete(joining.root.resolve(RangeDirectory.RECORD));
+                    }
+                    refused("The same request goes on", () -> joining.open(NO_HOOK));
+                    refused("The same request goes on", () -> RangeDirectory.found(joining.root, joining.node, FIRST, CLUSTER,
+                            OWNERSHIP, NO_HOOK));
+                    refused("The same request goes on", () -> RangeDirectory.prepareToBeNamed(joining.root, joining.node, FIRST,
+                            CLUSTER, OWNERSHIP, NO_HOOK));
+                    assertTrue(RangeDirectory.finishDeletion(joining.root, joining.node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
+                    try (var names = Files.list(joining.root)) {
+                        assertEquals(List.of(joining.root.resolve(RangeDirectory.LOCK_FILE)), names.toList());
+                    }
+                    assertFalse(RangeDirectory.finishDeletion(joining.root, joining.node, FIRST, CLUSTER, OWNERSHIP, NO_HOOK));
+                    refused("has no voter", () -> joining.open(NO_HOOK));
+                    try (var fresh = RangeDirectory.prepareToBeNamed(joining.root, joining.node, FIRST, CLUSTER, OWNERSHIP,
+                            NO_HOOK)) {
+                        assertNotEquals(joining.id, fresh.held().voterId());
+                    }
+                }
+            }
         }
     }
 

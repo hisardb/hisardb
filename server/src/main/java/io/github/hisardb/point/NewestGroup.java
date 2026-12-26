@@ -54,9 +54,14 @@ final class NewestGroup implements AutoCloseable {
     /**
      * What one node says. {@code newest} is the step to the newest group that it knows, and {@code begun} the one to the
      * group that its voter has begun in, whose state it gives. Either is null if there is only the first group.
-     * {@code ended} says whether that voter knows that its group has ended.
+     * {@code ended} says whether that voter knows that its group has ended. {@code settled} is the number of the newest
+     * later group that has committed an entry of its own, as far as that voter has applied, or 0.
      */
-    record Answer(Succession newest, Succession begun, boolean ended) {
+    record Answer(Succession newest, Succession begun, boolean ended, long settled) {
+        Answer(Succession newest, Succession begun, boolean ended) {
+            this(newest, begun, ended, 0);
+        }
+
         /**
          * Whether that voter needs nothing more of the group that {@code step} ended: it has begun in a later one, or its
          * own group told it of the end. To have heard of the step from another node is not enough, because then it would
@@ -99,7 +104,7 @@ final class NewestGroup implements AutoCloseable {
             try {
                 var said = NewestGroupResponse.parseFrom(answer.getValue().get());
                 usable.put(answer.getKey(), new Answer(step(asked, said.getStep()), step(asked, said.getBegunStep()),
-                        said.getEnded()));
+                        said.getEnded(), said.getSettledNumber()));
             } catch (ExecutionException | InvalidProtocolBufferException | IllegalArgumentException unusable) {
                 // Asked again later.
             }
@@ -167,7 +172,7 @@ final class NewestGroup implements AutoCloseable {
             return;
         }
         var said = served.range().answer();
-        var response = NewestGroupResponse.newBuilder().setEnded(said.ended());
+        var response = NewestGroupResponse.newBuilder().setEnded(said.ended()).setSettledNumber(said.settled());
         if (said.newest() != null) {
             response.setStep(said.newest().encode());
         }

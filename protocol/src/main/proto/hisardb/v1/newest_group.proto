@@ -30,4 +30,7 @@ message NewestGroupResponse {
   bytes begun_step = 2;
   // Whether the asked node's voter knows that its group has ended.
   bool ended = 3;
+  // The number of the newest later group of which this voter has applied an entry of its own. A majority of that group
+  // then holds all that the groups before it acknowledged, and what is left of those may go. 0 if there is none.
+  uint64 settled_number = 4;
 }

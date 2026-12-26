@@ -55,6 +55,8 @@ final class RangeDirectory implements AutoCloseable {
     static final String RECORD = "range-record";
     /** The ID of a voter that is in no group yet and can only be named by a step to a next group. */
     static final String WAITING = "voter-prepared";
+    /** The operator had the voter deleted. Empty; there from the first step of that to the last one. */
+    static final String DELETED = "voter-deleted";
     /** In the directory of a group: its voters by node and ID, written once. */
     static final String VOTERS = "group-voters";
     /** In the directory of every group but the first: the step that led to it, which says what the group is. */
@@ -76,7 +78,7 @@ final class RangeDirectory implements AutoCloseable {
     private static final int MAX_VOTERS_BYTES = 64 * 1024;
 
     /** The durable steps of a founding, of giving one up, and of going on in the next group. */
-    enum Step { ASKED, PREPARED, FIXED, BEGUN, MOVED, FORGOTTEN, FILLED, APPEARED, RAISED, COPIED }
+    enum Step { ASKED, PREPARED, FIXED, BEGUN, MOVED, FORGOTTEN, FILLED, APPEARED, RAISED, COPIED, MARKED, DELETED }
 
     /** Test seam: runs after a step is durable, and before anybody can learn of it. */
     @FunctionalInterface
@@ -145,6 +147,8 @@ final class RangeDirectory implements AutoCloseable {
     private volatile long serving;
     /** The step that ended the group with the number before its own, as far as this voter knows. Not durable. */
     private volatile Succession end;
+    /** The number of the newest later group that has committed an entry of its own, or 0. Not durable. */
+    private volatile long settled;
     /** The copy in advance that is here, or null. */
     private volatile Copy copy;
     /** Whoever owned the directory does not change it any more: another owner may have it. */
@@ -297,6 +301,10 @@ final class RangeDirectory implements AutoCloseable {
     private static RangeDirectory owning(Path root, RaftPeerId localId, RaftGroup group, ByteString incarnation,
             Ownership ownership, Hook hook, Setup setup) throws IOException {
         Objects.requireNonNull(ownership, "ownership");
+        if (exists(root.resolve(DELETED))) {
+            throw new StorageErrors.CheckFailed("The operator had the voter in " + root + " deleted, and a stop cut that"
+                    + " short. The same request goes on with it.");
+        }
         if (!exists(root.resolve(LOCK_FILE))) {
             throw new StorageErrors.CheckFailed("The range's directory lost its lock file: " + root);
         }
@@ -699,7 +707,8 @@ final class RangeDirectory implements AutoCloseable {
     /** What this node says to one that asks for the newest group. */
     NewestGroup.Answer answer() {
         var in = place;
-        return new NewestGroup.Answer(newest(), serving == in.number() ? in.step() : null, knowsEndOf(in.number()));
+        return new NewestGroup.Answer(newest(), serving == in.number() ? in.step() : null, knowsEndOf(in.number()),
+                settled);
     }
 
     /**
@@ -785,25 +794,77 @@ final class RangeDirectory implements AutoCloseable {
     }
 
     /**
-     * The index of the entry that the group with this number began with, if the voter is in it and the directories of
-     * older groups are still here; otherwise empty. They may go once the group has committed a later entry (ADR 0014
-     * decision 8).
+     * The index of the entry that the group with this number began with, if the voter is in it; otherwise empty. Once the
+     * group has committed a later entry, what is left of the older groups may go (ADR 0014 decision 8).
      */
-    synchronized java.util.OptionalLong keepsOlderUntilBeyond(long number) throws IOException {
+    synchronized java.util.OptionalLong settlesBeyond(long number) {
         var in = place;
-        if (closed || in.number() != number || in.from() == null || olderThan(number).isEmpty()) {
-            return java.util.OptionalLong.empty();
-        }
-        return java.util.OptionalLong.of(in.from().index());
+        return closed || in.number() != number || in.from() == null ? java.util.OptionalLong.empty()
+                : java.util.OptionalLong.of(in.from().index());
     }
 
-    /** Deletes the directories of the groups before this one. Only for a caller that knows that this one has committed. */
-    synchronized void removeOlder(long number) throws IOException {
+    /**
+     * Tells the other nodes that the group with this number has committed an entry of its own, and deletes the
+     * directories of the groups before it. Returns whether there were any. Only for a caller that has applied such an
+     * entry.
+     */
+    synchronized boolean settled(long number) throws IOException {
         requireOpen();
-        for (Path directory : olderThan(number)) {
+        settled = Math.max(settled, number);
+        var older = olderThan(number);
+        for (Path directory : older) {
             CheckpointStage.deleteTree(directory);
         }
+        if (!older.isEmpty()) {
+            StoreGenerations.syncDirectory(root);
+        }
+        return !older.isEmpty();
+    }
+
+    /**
+     * Deletes everything of the voter, which the operator does not want any more. The caller knows that nothing runs and
+     * that nobody needs it. The marker comes first and goes last: after a stop in between nothing starts from what is
+     * left, and {@link #finishDeletion} goes on.
+     */
+    synchronized void delete() throws IOException {
+        requireOpen();
+        place = place.with(null);
+        copy = null;
+        store(root, DELETED, new byte[0]);
+        hook.at(Step.MARKED);
+        deleteMarked();
+        hook.at(Step.DELETED);
+    }
+
+    private void deleteMarked() throws IOException {
+        try (var files = Files.newDirectoryStream(root)) {
+            for (Path file : files) {
+                String name = file.getFileName().toString();
+                if (Files.isDirectory(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    CheckpointStage.deleteTree(file);
+                } else if (!name.equals(LOCK_FILE) && !name.equals(DELETED)) {
+                    Files.delete(file);
+                }
+            }
+        }
         StoreGenerations.syncDirectory(root);
+        Files.delete(root.resolve(DELETED));
+        StoreGenerations.syncDirectory(root);
+    }
+
+    /** Goes on with a {@link #delete} that a stop cut short. Returns whether there was one. */
+    static boolean finishDeletion(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            Ownership ownership, Hook hook) throws IOException {
+        Path root = directory.toAbsolutePath();
+        if (!exists(root.resolve(DELETED))) {
+            return false;
+        }
+        try (var range = new RangeDirectory(root, DirectoryLock.acquire(root.resolve(LOCK_FILE)), localId, group,
+                incarnation, ownership, hook)) {
+            range.deleteMarked();
+            hook.at(Step.DELETED);
+            return true;
+        }
     }
 
     private List<Path> olderThan(long number) throws IOException {

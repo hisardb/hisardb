@@ -577,6 +577,36 @@ final class RatisPointHost implements AutoCloseable {
     /** {@code copied} is null before the first copy is whole, and {@code failure} after a success. */
     record CopyStatus(boolean running, RangeDirectory.Copy copied, Throwable failure) {}
 
+    /**
+     * The operator's request to delete a voter of this node with all that it has (ADR 0014 decision 8): one that has
+     * ended, or one that was prepared and is not wanted. Nothing else deletes them. It is refused while the range may
+     * need the voter. After a stop the same request goes on, and {@link #recover} refuses until then.
+     */
+    void delete(Voter voter) throws IOException, InterruptedException {
+        if (map == null || voter.ownership() == null) {
+            throw new IllegalArgumentException("Only a voter of a range of a keyspace map is deleted");
+        }
+        // Not while a command of this node may have it named.
+        try (var turn = limits.replacements().take(() -> true)) {
+            if (turn == null) {
+                throw new StorageErrors.CheckFailed("A voter of this node is being replaced or replaces one. Try again.");
+            }
+            var slot = slots.get(voter.group().getGroupId());
+            if (slot == null) {
+                if (!RangeDirectory.finishDeletion(voter.directory(), localId, voter.group(), voter.incarnation(),
+                        voter.ownership(), foundingHook)) {
+                    throw new IllegalArgumentException("The node has no voter of the range "
+                            + voter.group().getGroupId() + ". One that is not open is opened first.");
+                }
+                return;
+            }
+            if (slot.range == null || !slot.voter.directory().equals(voter.directory())) {
+                throw new IllegalArgumentException("The voter's directory is " + slot.voter.directory());
+            }
+            slot.delete();
+        }
+    }
+
     private Slot requireVoter(RaftGroupId range) {
         var slot = slots.get(range);
         if (slot == null) {
@@ -1207,7 +1237,7 @@ final class RatisPointHost implements AutoCloseable {
 
         void copyInAdvance(String gone) throws StorageErrors.Inactive {
             synchronized (this) {
-                if (closed || following || state != State.PREPARED && state != State.ENDED) {
+                if (closed || following || beingGivenUp || state != State.PREPARED && state != State.ENDED) {
                     throw new StorageErrors.Inactive("The voter of " + groupId() + " does not wait to be named: " + state);
                 }
                 if (copier == null) {
@@ -1233,7 +1263,8 @@ final class RatisPointHost implements AutoCloseable {
                 for (var peer : sources) {
                     try {
                         range.copy(newest, peer.getId().toString(), RatisPointNode.copyFrom(peer.getAddress(), localId,
-                                range.held().voterId(), voter.directory(), tuning, limits, () -> closed || following));
+                                range.held().voterId(), voter.directory(), tuning, limits,
+                            () -> closed || following || beingGivenUp));
                         failure = null;
                         break;
                     } catch (IOException | RuntimeException failed) {
@@ -1416,6 +1447,107 @@ final class RatisPointHost implements AutoCloseable {
                 LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " goes on in the group "
                         + range.membership().number());
             }
+        }
+
+        /** See {@link RatisPointHost#delete}. */
+        void delete() throws IOException, InterruptedException {
+            stopForDeletion();
+            final RatisPointNode ending;
+            final Instance instance;
+            try {
+                String objection = objection();
+                if (objection != null) {
+                    throw new StorageErrors.CheckFailed("The voter of " + groupId() + " is kept: " + objection);
+                }
+                synchronized (this) {
+                    if (closed || state != State.PREPARED && state != State.ENDED) {
+                        throw new StorageErrors.Inactive("The voter of " + groupId() + " is " + state);
+                    }
+                    // An ended voter may still run, without a leader. A close of the host waits from here.
+                    state = State.MOVING;
+                    supervisor = Thread.currentThread();
+                    ending = node;
+                    instance = current;
+                    node = null;
+                    range.serves(0);
+                    notifyAll();
+                }
+            } catch (IOException | InterruptedException | RuntimeException refused) {
+                kept();
+                throw refused;
+            }
+            try {
+                if (ending != null) {
+                    retire(ending, ending.logOpen() ? (Long) System.nanoTime() : instance.logOpenAt);
+                }
+                range.delete();
+            } catch (Throwable failed) {
+                notReleased |= failed instanceof RatisPointNode.NotReleased || failed instanceof TimeoutException;
+                if (notReleased || StorageErrors.isIoError(failed)) {
+                    processStop.stop("The voter of " + groupId() + " could not be deleted", failed);
+                }
+                switch (failed) {
+                    case IOException storage -> throw storage;
+                    case InterruptedException interrupted -> throw interrupted;
+                    case RuntimeException wrong -> throw wrong;
+                    default -> throw new IOException("The voter could not be deleted", failed);
+                }
+            } finally {
+                // Also after a failure: then the directory says whether there still is a voter to open.
+                synchronized (this) {
+                    supervisor = null;
+                }
+                givenUp();
+            }
+        }
+
+        /** Keeps the voter from joining and copying. Refused unless it waits to be named or has ended. */
+        private synchronized void stopForDeletion() throws IOException, InterruptedException {
+            if (closed || beingGivenUp) {
+                throw new StorageErrors.Inactive("The host is closing or the voter is being deleted");
+            }
+            if (following || state != State.PREPARED && state != State.ENDED) {
+                throw new StorageErrors.CheckFailed("The voter of " + groupId() + " is " + (following ? State.MOVING : state)
+                        + ". Only one that was never named or is not named any more is deleted.");
+            }
+            beingGivenUp = true;
+            try {
+                while (copier != null) {
+                    wait();
+                }
+            } catch (InterruptedException interrupted) {
+                beingGivenUp = false;
+                throw interrupted;
+            }
+        }
+
+        /**
+         * Why the voter must stay, or null. The range must not count on it, and if it was in a group then a later one
+         * must have committed an entry of its own: until then this voter may have the only copy of the state at the end.
+         * Two of the three voters of the newest group have to answer. One alone may not know the newest step.
+         */
+        private String objection() throws InterruptedException {
+            var held = range.held();
+            var answers = NewestGroup.answers(ask());
+            for (var answer : answers.values()) {
+                if (answer.newest() != null) {
+                    range.hear(answer.newest());
+                }
+            }
+            var newest = range.newest();
+            if (newest != null && held.voterId().equals(newest.membership().voters().get(id()))) {
+                return "The group " + newest.number() + " of the range names it.";
+            }
+            var voters = (newest == null ? voter.group() : newest.group()).getPeers().stream()
+                    .filter(peer -> !peer.getId().equals(localId)).map(org.apache.ratis.protocol.RaftPeer::getAddress).toList();
+            if (voters.stream().filter(answers::containsKey).count() < 2) {
+                return "Fewer than two voters of the newest group say what the range has now.";
+            }
+            if (held.number() > 0 && answers.values().stream().noneMatch(answer -> answer.settled() > held.number())) {
+                return "No voter says that a later group has committed an entry, so this one may have the only copy of the"
+                        + " state.";
+            }
+            return null;
         }
 
         /** Either the operator gives up the founding or the voter joins a later group, never both. */
@@ -1790,15 +1922,15 @@ final class RatisPointHost implements AutoCloseable {
         }
 
         /**
-         * Runs on a thread of its own for an instance of a later group, and deletes the directories of the older groups
-         * once this group has committed an entry (ADR 0014 decision 8). Until then one voter may hold the only copy of
-         * the state at the end.
+         * Runs on a thread of its own for an instance of a later group. Once this group has committed an entry it says so
+         * to those who ask, and deletes the directories of the older groups (ADR 0014 decision 8). Until then one voter
+         * may hold the only copy of the state at the end.
          */
         private void forgetOlder(RatisPointNode serving) {
             try {
                 // Of the group of this instance: the voter may go on in a later one meanwhile.
                 long number = serving.machine().membership().number();
-                var from = range.keepsOlderUntilBeyond(number);
+                var from = range.settlesBeyond(number);
                 if (from.isEmpty()) {
                     return;
                 }
@@ -1811,8 +1943,9 @@ final class RatisPointHost implements AutoCloseable {
                         TimeUnit.MILLISECONDS.timedWait(this, 200);
                     }
                 }
-                range.removeOlder(number);
-                hook.at(groupId(), Step.FORGOTTEN);
+                if (range.settled(number)) {
+                    hook.at(groupId(), Step.FORGOTTEN);
+                }
             } catch (StorageErrors.Inactive closing) {
                 // The next start does it.
             } catch (Throwable failed) {

@@ -1,0 +1,184 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+/** What the operator deletes, and what stays because the range may need it (ADR 0014 decision 8, M2B-04d). */
+@Timeout(240)
+class DeleteVoterIT {
+    private static final int A = 0;
+    private static final int SPARE = HostCluster.SPARE;
+
+    @TempDir
+    Path directory;
+
+    private final TreeMap<String, String> written = new TreeMap<>();
+    private HostCluster cluster;
+    private int leader;
+
+    @BeforeEach
+    void start() throws Exception {
+        cluster = new HostCluster(directory, 2, HostCluster::installing, "m");
+        cluster.startAll();
+        cluster.fill(A, 1, 20, 500, written);
+        cluster.awaitQuiet();
+        leader = cluster.awaitLeader(A, -1);
+    }
+
+    @AfterEach
+    void stop() throws Exception {
+        try {
+            assertEquals(List.of(), cluster.processStops);
+        } finally {
+            cluster.close();
+        }
+    }
+
+    private void delete(int host) throws Exception {
+        cluster.hosts[host].delete(cluster.voter(host, A));
+        try (var left = Files.list(cluster.voter(host, A).directory())) {
+            assertEquals(List.of("range.lock"), left.map(file -> file.getFileName().toString()).toList());
+        }
+        assertThrows(NullPointerException.class, () -> cluster.status(host, A));
+    }
+
+    private void kept(int host, String why) {
+        var refused = assertThrows(StorageErrors.CheckFailed.class,
+                () -> cluster.hosts[host].delete(cluster.voter(host, A)));
+        assertTrue(refused.getMessage().contains(why), refused.getMessage());
+    }
+
+    private Succession replace(int gone, int host, UUID group) throws Exception {
+        return cluster.hosts[host].replace(cluster.voter(host, A), group, cluster.id(gone).toString(),
+                Duration.ofSeconds(60));
+    }
+
+    private CompletableFuture<Succession> replacing(int gone, int host) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return replace(gone, host, cluster.groupId(A).getUuid());
+            } catch (Exception failed) {
+                throw new java.util.concurrent.CompletionException(failed);
+            }
+        });
+    }
+
+    /** It was prepared and has a copy. One node alone may not know that a step names it. */
+    @Test
+    void aPreparedVoterThatNobodyWants() throws Exception {
+        cluster.openSpare();
+        kept(leader, "SERVING");
+        var id = cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A));
+        cluster.await(() -> {
+            // The first request may only make the source take a checkpoint.
+            cluster.hosts[SPARE].copyInAdvance(cluster.groupId(A), cluster.id(leader).toString());
+            Thread.sleep(100);
+            return cluster.hosts[SPARE].copyOf(cluster.groupId(A)).copied() != null;
+        }, "the copy");
+        int one = (leader + 1) % 3;
+        int two = (leader + 2) % 3;
+        cluster.isolate(one, A);
+        cluster.isolate(two, A);
+        kept(SPARE, "Fewer than two");
+        assertEquals(RatisPointHost.State.PREPARED, cluster.status(SPARE, A).state());
+        cluster.heal(two, A);
+        delete(SPARE);
+        cluster.heal(one, A);
+        assertThrows(IllegalArgumentException.class, () -> cluster.hosts[SPARE].delete(cluster.voter(SPARE, A)));
+
+        assertNotEquals(id, cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A)), "another voter");
+        replace(leader, SPARE, cluster.groupId(A).getUuid());
+        kept(SPARE, "SERVING");
+        cluster.requireAll(A, written);
+    }
+
+    /** Two nodes know that the group has ended, and none has a commit of the next one yet. */
+    @Test
+    void theVoterThatWasReplacedStaysUntilTheNextGroupHasCommitted() throws Exception {
+        var release = new CountDownLatch(1);
+        cluster.steps = (host, step) -> {
+            if (step == RatisPointHost.Step.LEFT) {
+                try {
+                    release.await(60, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
+                }
+            }
+        };
+        for (int host = 0; host < 3; host++) {
+            cluster.hosts[host].close();
+            cluster.recover(host);
+        }
+        cluster.openSpare();
+        int gone = cluster.awaitLeader(A, -1);
+        var command = replacing(gone, SPARE);
+        cluster.await(() -> cluster.status(gone, A).state() == RatisPointHost.State.ENDED, "the replaced voter ended");
+        kept(gone, "only copy");
+        release.countDown();
+        var step = command.get(120, TimeUnit.SECONDS);
+        cluster.fill(A, 100, 5, 500, written);
+        cluster.await(() -> {
+            try {
+                delete(gone);
+                return true;
+            } catch (StorageErrors.CheckFailed soon) {
+                assertTrue(soon.getMessage().contains("only copy"), soon.getMessage());
+                return false;
+            }
+        }, "a voter says that the next group has committed");
+        assertThrows(StorageErrors.CheckFailed.class, () -> cluster.hosts[gone].recover(cluster.voter(gone, A)));
+
+        var back = replace(SPARE, gone, step.successor());
+        assertEquals(3, back.number());
+        assertTrue(back.membership().voters().containsKey(cluster.id(gone).toString()));
+        cluster.await(() -> cluster.status(SPARE, A).state() == RatisPointHost.State.ENDED, "the spare voter ended");
+        // Also one that ended and was opened again.
+        cluster.hosts[SPARE].close();
+        cluster.recover(SPARE);
+        cluster.await(() -> cluster.status(SPARE, A).state() == RatisPointHost.State.ENDED, "it is still ended");
+        delete(SPARE);
+        cluster.requireAll(A, written);
+    }
+
+    /** The process stops in the middle. Nothing starts from the rest, and the same request ends it. */
+    @Test
+    void aStopInTheMiddle() throws Exception {
+        cluster.openSpare();
+        cluster.hosts[SPARE].onFounding(step -> {
+            if (step == RangeDirectory.Step.MARKED) {
+                throw new StorageErrors.CheckFailed("stop");
+            }
+        });
+        cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A));
+        assertEquals("stop", assertThrows(StorageErrors.CheckFailed.class,
+                () -> cluster.hosts[SPARE].delete(cluster.voter(SPARE, A))).getMessage());
+        cluster.hosts[SPARE].close();
+        cluster.openHost(SPARE);
+        assertTrue(assertThrows(StorageErrors.CheckFailed.class, () -> cluster.hosts[SPARE].recover(
+                cluster.voter(SPARE, A))).getMessage().contains("The same request goes on"));
+        assertTrue(assertThrows(StorageErrors.CheckFailed.class, () -> cluster.hosts[SPARE].prepare(
+                cluster.voter(SPARE, A))).getMessage().contains("The same request goes on"));
+        delete(SPARE);
+        assertNull(cluster.hosts[SPARE].node(cluster.groupId(A)).orElse(null));
+        replace(leader, SPARE, cluster.groupId(A).getUuid());
+        cluster.requireAll(A, written);
+    }
+}
