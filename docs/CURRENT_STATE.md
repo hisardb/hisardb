@@ -251,7 +251,7 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2B-03, M2B-04 and M2B-05 are done** (December 26, 2026): an operator replaces a voter with one command, deletes what is left behind, and nodes and clients find the range where it is now ([replacing a voter](features/point-reference.md#replacing-a-voter)).
 
-**Resume:** M2-04 (maintainer decision, December 26, 2026). First action: read its row in the [backlog](BACKLOG.md) and measure what space a node with 12 voters needs. Before it, check in the row of M2B-EXIT that the runs on `main` were clean and the milestone is Done. Before the first release: M2B-07, M2B-08, M1-62, M2-05 and M3-06. Other Ready work: M1-60, M1-49 and M1-50.
+**Resume:** M2-04 (maintainer decision, December 26, 2026). First action: read its row in the [backlog](BACKLOG.md) and measure what space a node with 12 voters needs. M2B is closed. Before the first release: M2B-07, M2B-08, M1-62, M2-05 and M3-06. Other Ready work: M1-60, M1-49 and M1-50.
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
