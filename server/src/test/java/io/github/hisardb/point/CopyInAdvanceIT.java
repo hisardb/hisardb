@@ -222,17 +222,17 @@ class CopyInAdvanceIT {
             load(cluster, 10, written);
             cluster.awaitQuiet();
             int leader = cluster.awaitLeader(A, -1);
-            int gone = (leader + 1) % 3;
-            int stays = (leader + 2) % 3;
+            int one = (leader + 1) % 3;
+            int two = (leader + 2) % 3;
             cluster.openSpare();
             var id = cluster.hosts[SPARE].prepare(cluster.voter(SPARE, A));
             var hangs = new CountDownLatch(1);
             var release = new CountDownLatch(1);
-            var first = new AtomicBoolean(true);
-            for (int host : List.of(leader, stays)) {
+            var source = new java.util.concurrent.atomic.AtomicInteger(-1);
+            for (int host : List.of(one, two)) {
                 cluster.node(host, A).takeCheckpoint(30).orElseThrow();
                 cluster.node(host, A).onTransferChunk((file, offset) -> {
-                    if (first.compareAndSet(true, false)) {
+                    if (source.compareAndSet(-1, host)) {
                         hangs.countDown();
                         try {
                             release.await(60, TimeUnit.SECONDS);
@@ -242,16 +242,16 @@ class CopyInAdvanceIT {
                     }
                 });
             }
-            cluster.hosts[SPARE].copyInAdvance(cluster.groupId(A), cluster.id(gone).toString());
+            cluster.hosts[SPARE].copyInAdvance(cluster.groupId(A), cluster.id(leader).toString());
             assertTrue(hangs.await(60, TimeUnit.SECONDS));
             assertTrue(cluster.hosts[SPARE].copyOf(cluster.groupId(A)).running());
-            cluster.hosts[SPARE].copyInAdvance(cluster.groupId(A), cluster.id(gone).toString());
+            cluster.hosts[SPARE].copyInAdvance(cluster.groupId(A), cluster.id(leader).toString());
 
             var group = cluster.groups.get(A);
             var identity = LocalCheckpoints.identity(group, cluster.incarnation, cluster.voter(leader, A).ownership());
-            for (int host : List.of(leader, stays)) {
+            for (int host : List.of(one, two)) {
                 String address = cluster.peer(host).getAddress();
-                CheckpointFetcher.fetch(address, identity, cluster.id(gone).toString(), 0,
+                CheckpointFetcher.fetch(address, identity, cluster.id(leader).toString(), 0,
                         directory.resolve("member-" + host), 1L << 30, Duration.ofSeconds(30));
                 for (var stranger : List.of(ByteString.EMPTY, ByteString.copyFromUtf8("short"))) {
                     denied(() -> CheckpointFetcher.fetch(address, identity,
@@ -265,7 +265,9 @@ class CopyInAdvanceIT {
                         ProcessLimits.single(), () -> false, new CheckpointFetcher.Wish(id, CheckpointFetcher.Known.NOTHING)));
             }
 
-            var step = cluster.replacing(membership(cluster, leader), gone, SPARE, id);
+            // The source does not hear of the end, so its side of the copy goes on.
+            cluster.isolate(source.get(), A);
+            var step = cluster.replacing(membership(cluster, leader), leader, SPARE, id);
             long ended = System.nanoTime();
             assertEquals(PointResult.Ack.OK, cluster.node(leader, A).submit(new PointCommand.Succeed(step))
                     .get(20, TimeUnit.SECONDS));
@@ -273,9 +275,10 @@ class CopyInAdvanceIT {
             // The copy still hangs. It is given up, and nobody waits until it has been silent for a minute.
             assertTrue(System.nanoTime() - ended < Duration.ofSeconds(45).toNanos());
             release.countDown();
+            cluster.heal(source.get(), A);
             assertFalse(cluster.hosts[SPARE].copyOf(cluster.groupId(A)).running());
             assertThrows(StorageErrors.Inactive.class, () -> cluster.hosts[SPARE].copyInAdvance(cluster.groupId(A),
-                    cluster.id(gone).toString()));
+                    cluster.id(leader).toString()));
             cluster.fill(A, 100, 5, 500, written);
             cluster.requireAll(A, written);
             assertEquals(List.of(), cluster.processStops);
