@@ -434,6 +434,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                     scans);
             node.raftLog = (org.apache.ratis.server.raftlog.RaftLogBase) node.division().getRaftLog();
             node.storage = storage;
+            node.limits = limits;
             node.voterRoot = directory;
             nodeReference.set(node);
             if (debtLimits != null) {
@@ -713,6 +714,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     private CheckpointTransferService transferService;
     private volatile Path voterRoot;
     private volatile StorageSpace storage;
+    private volatile ProcessLimits limits;
     private volatile ReplayDebt replayDebt;
 
     /** The free-space level of this voter (ADR 0006). Package-private for tests, which may replace its probe. */
@@ -1187,6 +1189,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             SyncProbe.ROUNDS * ELECTION_TIMEOUT_MAX.toLong(TimeUnit.MILLISECONDS) + 500);
     /** Longer than the two together. */
     static final Duration STATUS_DEADLINE = SYNC_PROBE_LIMIT.plusNanos(STATUS_APPLY_WAIT_NANOS).plusMillis(500);
+    private static final String NO_ROOM = "has no room on its disk to start again";
     /** The peer addresses of the other voters. Filled before the node is handed out. */
     private final java.util.Map<String, String> others = new java.util.concurrent.ConcurrentSkipListMap<>();
     private volatile CheckpointManifest.Identity identity;
@@ -1205,24 +1208,47 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 .setServing(health().serving() && !stateMachine.installTryRunning())
                 .setReplayDebtBytes(replayDebt()).setAppliedIndex(applied)
                 .setSpaceNormal(space == null || space.level() == StorageSpace.Level.NORMAL)
-                .setSyncNanos(sync).build();
+                .setSyncNanos(sync).setRoomForNextGroup(hasRoomForNextGroup()).build();
     }
 
     /**
-     * Which of the voters on {@code nodes} do not serve or have not applied what is committed now. Each has a moment for
-     * it. The one of this node leads, so it is up to date.
+     * Whether the voter can end its group and start in the next one. What it writes before that start is the memtable and
+     * a write-ahead log, about 135 MiB with the defaults. A quarter of its headroom covers it. The levels count the
+     * reserve and the headroom of every voter of the process; here it is about one of them.
      */
-    java.util.Set<String> behind(java.util.Collection<String> nodes) throws IOException, InterruptedException {
+    private boolean hasRoomForNextGroup() {
+        var space = storage;
+        return space == null || space.hasFree(limits.toStartAgain(space.reserveBytes() / limits.voters())
+                + space.headroomBytes() / limits.voters() / 4);
+    }
+
+    /**
+     * Which of the voters on {@code nodes} cannot go on in a next group now, and why: they do not serve, have not applied
+     * what is committed now, for which each has a moment, or have no room. The one of this node leads, so it is up to
+     * date.
+     */
+    java.util.Map<String, String> notReady(java.util.Collection<String> nodes)
+            throws IOException, InterruptedException {
         long committed = logProgress().committed();
         var asked = new java.util.TreeMap<>(others);
         asked.keySet().retainAll(nodes);
-        var behind = new java.util.TreeSet<>(asked.keySet());
+        var reasons = new java.util.TreeMap<String, String>();
+        asked.keySet().forEach(node -> reasons.put(node, "does not answer"));
         for (var voter : VoterStatusClient.ask(asked, identity, server.getId().toString(), committed, STATUS_DEADLINE)) {
-            if (voter.serving() && voter.applied() >= committed) {
-                behind.remove(voter.id());
+            if (!voter.serving()) {
+                reasons.put(voter.id(), "does not serve");
+            } else if (voter.applied() < committed) {
+                reasons.put(voter.id(), "is behind");
+            } else if (!voter.roomForNextGroup()) {
+                reasons.put(voter.id(), NO_ROOM);
+            } else {
+                reasons.remove(voter.id());
             }
         }
-        return behind;
+        if (nodes.contains(server.getId().toString()) && !hasRoomForNextGroup()) {
+            reasons.put(server.getId().toString(), NO_ROOM);
+        }
+        return reasons;
     }
 
     /** What {@link LeaderHandover} needs from this node. */
@@ -1741,7 +1767,11 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 // ADR 0009 decision C2: the same leader-only, before-proposing rule as the space levels. The first
                 // admission of a term samples the log on this thread.
                 try {
-                    debt.admit(currentTerm(), command instanceof PointCommand.Put, encoded.size());
+                    if (command instanceof PointCommand.Succeed) {
+                        debt.admitLast(currentTerm(), encoded.size());
+                    } else {
+                        debt.admit(currentTerm(), command instanceof PointCommand.Put, encoded.size());
+                    }
                 } catch (IOException sampling) {
                     failStopOnSampling(sampling);
                     throw sampling;

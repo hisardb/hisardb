@@ -237,6 +237,11 @@ final class ProcessLimits implements AutoCloseable {
      */
     synchronized long toStart(RaftGroupId group, long bytesOfOne) {
         admitted.add(group);
+        return toStartAgain(bytesOfOne);
+    }
+
+    /** What must be free for a voter that runs now to start again. */
+    synchronized long toStartAgain(long bytesOfOne) {
         return Math.multiplyExact(bytesOfOne, 1 + Math.max(0, voters - admitted.size()));
     }
 

@@ -119,11 +119,23 @@ final class ReplayDebt {
      * step, so concurrent admissions never pass the limit together.
      */
     void admit(long term, boolean put, long commandBytes) throws IOException {
+        admitUpTo(term, put ? limits.maxBytes() : limits.maxBytes() + limits.readAllowanceBytes(), commandBytes);
+    }
+
+    /**
+     * Admits the entry that ends the group, whatever the debt. A leader whose disk is full may not publish the
+     * checkpoint that its debt waits for. It is one small entry, and nothing follows it.
+     */
+    void admitLast(long term, long commandBytes) throws IOException {
+        admitUpTo(term, Long.MAX_VALUE, commandBytes);
+    }
+
+    private void admitUpTo(long term, long limit, long commandBytes) throws IOException {
         long giveUp = System.nanoTime() + FIRST_SAMPLE_WAIT_NANOS;
         do {
             requireNotHeld();
             sampleIfStale(term);
-        } while (!reserve(term, put, commandBytes, giveUp));
+        } while (!reserve(term, limit, commandBytes, giveUp));
     }
 
     private synchronized void requireNotHeld() throws IOException {
@@ -136,7 +148,7 @@ final class ReplayDebt {
     }
 
     /** Returns false if the term has no sample and no thread takes one, so that the caller must. */
-    private synchronized boolean reserve(long term, boolean put, long commandBytes, long giveUp) throws IOException {
+    private synchronized boolean reserve(long term, long limit, long commandBytes, long giveUp) throws IOException {
         while (!sampled || term != sampleTerm) {
             long left = giveUp - System.nanoTime();
             if (left <= 0) {
@@ -156,7 +168,6 @@ final class ReplayDebt {
         // Again, in the same step as the reservation: a handover waits for what is in flight.
         requireNotHeld();
         long size = Math.addExact(commandBytes, limits.entryOverheadBytes());
-        long limit = put ? limits.maxBytes() : limits.maxBytes() + limits.readAllowanceBytes();
         if (estimate + size > limit) {
             if (!blocked) {
                 blocked = true;

@@ -62,7 +62,12 @@ final class LeaderHandover {
     record Preference(String voter, Duration after, Duration syncLimit, Turns turns, Duration scans) {}
 
     /** What a voter answered. {@code debt} is negative when it does not bound its debt. */
-    record Voter(String id, boolean serving, long debt, long applied, boolean spaceNormal, long syncNanos) {}
+    record Voter(String id, boolean serving, long debt, long applied, boolean spaceNormal, long syncNanos,
+            boolean roomForNextGroup) {
+        Voter(String id, boolean serving, long debt, long applied, boolean spaceNormal, long syncNanos) {
+            this(id, serving, debt, applied, spaceNormal, syncNanos, true);
+        }
+    }
 
     enum Outcome {
         /** Not a leader, or not held for long enough. */

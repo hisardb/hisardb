@@ -107,6 +107,10 @@ final class StorageSpace implements AutoCloseable {
         return reserveBytes;
     }
 
+    long headroomBytes() {
+        return headroomBytes;
+    }
+
     Level level() {
         return level;
     }
@@ -125,6 +129,15 @@ final class StorageSpace implements AutoCloseable {
             return Math.max(0, usable.getAsLong() - reserveBytes);
         } catch (RuntimeException unavailable) {
             return 0;
+        }
+    }
+
+    /** Whether {@code needed} bytes are free. The volume is asked now, and one that cannot be asked has no room. */
+    boolean hasFree(long needed) {
+        try {
+            return usable.getAsLong() >= needed;
+        } catch (RuntimeException unavailable) {
+            return false;
         }
     }
 
@@ -192,6 +205,11 @@ final class StorageSpace implements AutoCloseable {
             return;
         }
         Level now = level;
+        if (command instanceof PointCommand.Succeed) {
+            // One small entry, the last one of the group. Without it a voter with a full disk that leads could not be
+            // replaced (M2B-04c). The leader has looked at the disks of the voters that stay.
+            return;
+        }
         if (now == Level.CRITICAL || (now == Level.LOW && command instanceof PointCommand.Put)) {
             throw new SpaceLow("Storage space is " + now.name().toLowerCase(java.util.Locale.ROOT)
                     + " on the leader (" + lastUsable + " usable bytes, reserve " + reserveBytes + ", headroom "

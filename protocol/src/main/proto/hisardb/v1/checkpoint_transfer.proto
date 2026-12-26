@@ -73,4 +73,6 @@ message VoterStatusResponse {
   bool space_normal = 4;
   // The longest of a few durable writes on the volume that holds its vote.
   int64 sync_nanos = 5;
+  // Whether the volume has room to end the group and to start in the next one (ADR 0014).
+  bool room_for_next_group = 6;
 }

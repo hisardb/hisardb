@@ -24,6 +24,8 @@ class StorageSpaceTest {
     private static final PointCommand DELETE = new PointCommand.Delete(KEY, ID, MUTATION, PointFaultCluster.NOW);
     private static final PointCommand GET = new PointCommand.Get(KEY);
     private static final PointCommand MARKER = new PointCommand.ScanMarker(ID);
+    private static final PointCommand END = new PointCommand.Succeed(new Succession(new java.util.UUID(1, 1),
+            new java.util.UUID(1, 1), new java.util.UUID(2, 2), 2, List.of(voter("a"), voter("b"), voter("c")), "a"));
 
     private final AtomicLong usable = new AtomicLong();
     private final AtomicLong now = new AtomicLong();
@@ -137,6 +139,7 @@ class StorageSpaceTest {
             var rejected = assertThrows(StorageSpace.SpaceLow.class, () -> space.requireAdmits(command));
             assertTrue(rejected.getMessage().contains("critical"), rejected::toString);
         }
+        assertDoesNotThrow(() -> space.requireAdmits(END), "the last entry of the group");
         usable.set(R + H);
         assertEquals(StorageSpace.Level.NORMAL, space.sample());
         assertDoesNotThrow(() -> space.requireAdmits(PUT));
@@ -205,5 +208,9 @@ class StorageSpaceTest {
         assertThrows(StorageSpace.VolumeTooSmall.class, () -> StorageSpace.requireVolume(needed, needed - 1, 3, 5, true));
         StorageSpace.requireVolume(needed, 0, 3, 5, false);
         StorageSpace.requireVolume(needed, needed, 3, 5, true);
+    }
+
+    private static Succession.Voter voter(String node) {
+        return new Succession.Voter(node, VoterId.draw(), "127.0.0.1:1");
     }
 }

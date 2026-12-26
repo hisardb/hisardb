@@ -46,6 +46,9 @@ class ReplayDebtTest {
         debt.admit(1, false, 190);
         assertEquals(1_190, debt.estimate(), "a Delete or a read marker still fits in G");
         assertThrows(ReplayDebt.Backlog.class, () -> debt.admit(1, false, 1));
+        debt.admitLast(1, 90);
+        assertEquals(1_290, debt.estimate(), "the end of the group counts, and nothing holds it");
+        debt.release(90);
         debt.release(190);
         assertEquals(990, debt.estimate());
     }

@@ -1,0 +1,110 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.TreeMap;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+/** A replacement while disks are full (M2B-04c). The free space that a voter sees comes from a probe. */
+@Timeout(240)
+class ReplaceFullDiskIT {
+    private static final int A = 0;
+    private static final int SPARE = HostCluster.SPARE;
+    private static final long R = StorageSpace.DEFAULT_RESERVE_BYTES;
+    private static final long H = StorageSpace.DEFAULT_HEADROOM_BYTES;
+
+    @TempDir
+    Path directory;
+
+    private final TreeMap<String, String> written = new TreeMap<>();
+    private HostCluster cluster;
+    private int leader;
+
+    @BeforeEach
+    void start() throws Exception {
+        cluster = new HostCluster(directory, 2, HostCluster::installing, "m");
+        cluster.startAll();
+        cluster.fill(A, 1, 20, 500, written);
+        cluster.awaitQuiet();
+        cluster.openSpare();
+        leader = cluster.awaitLeader(A, -1);
+    }
+
+    @AfterEach
+    void stop() throws Exception {
+        try {
+            assertEquals(List.of(), cluster.processStops);
+        } finally {
+            cluster.close();
+        }
+    }
+
+    /** Below the reserves of both voters of the host, so a leader refuses every request. */
+    private void free(int host, long bytes) throws Exception {
+        var space = cluster.node(host, A).storage();
+        space.useProbe(() -> bytes);
+        assertEquals(StorageSpace.Level.CRITICAL, space.sample());
+    }
+
+    private Succession replace(int gone, Duration limit) throws Exception {
+        return cluster.hosts[SPARE].replace(cluster.voter(SPARE, A), cluster.groupId(A).getUuid(),
+                cluster.id(gone).toString(), limit);
+    }
+
+    private void waitsForRoom(int gone, int... full) {
+        var waits = assertThrows(Replacement.Unfinished.class, () -> replace(gone, Duration.ofSeconds(12)));
+        for (int host : full) {
+            assertTrue(waits.getMessage().contains(cluster.id(host) + "=has no room"), waits.getMessage());
+        }
+        for (int host = 0; host < 3; host++) {
+            assertEquals(1, cluster.node(host, A).machine().membership().number());
+        }
+    }
+
+    private void goesOn(int gone) throws Exception {
+        var step = replace(gone, Duration.ofSeconds(60));
+        assertEquals(2, step.number());
+        assertTrue(step.voters().stream().noneMatch(voter -> voter.node().equals(cluster.id(gone).toString())));
+        cluster.fill(A, 100, 5, 500, written);
+        cluster.requireAll(A, written);
+    }
+
+    @Test
+    void aLeaderWithAFullDiskEndsItsGroupAndLeaves() throws Exception {
+        free(leader, 0);
+        var refused = assertThrows(Exception.class, () -> cluster.node(leader, A).submit(
+                new PointCommand.Get(com.google.protobuf.ByteString.copyFromUtf8("a"))).get());
+        assertTrue(refused.getCause() instanceof StorageSpace.SpaceLow, refused.toString());
+        goesOn(leader);
+    }
+
+    /** It could not start in the next group, so it is to get room or be replaced itself. */
+    @Test
+    void aFollowerWithAFullDiskIsReplacedButDoesNotStay() throws Exception {
+        int full = (leader + 1) % 3;
+        free(full, R - 1);
+        waitsForRoom((leader + 2) % 3, full);
+        goesOn(full);
+    }
+
+    @Test
+    void withTwoFullDisksOneOfThemNeedsRoomFirst() throws Exception {
+        int other = (leader + 1) % 3;
+        // The reserve is free, but what is written at the end would come out of it.
+        free(leader, R + H / 4 - 1);
+        free(other, 0);
+        waitsForRoom((leader + 2) % 3, leader, other);
+        waitsForRoom(other, leader);
+        free(leader, R + H / 4);
+        goesOn(other);
+    }
+}

@@ -1176,10 +1176,9 @@ final class RatisPointHost implements AutoCloseable {
                     }
                 }
             }
-            var behind = serving.behind(staying);
-            if (!behind.isEmpty()) {
-                throw new RatisPointNode.UnavailableException("The voters on " + behind
-                        + " stay and do not serve or are behind");
+            var notReady = serving.notReady(staying);
+            if (!notReady.isEmpty()) {
+                throw new RatisPointNode.UnavailableException("These voters stay and cannot go on yet: " + notReady);
             }
             LOG.log(System.Logger.Level.INFO, "Ends the group " + wish.group() + " with " + step);
             try {
