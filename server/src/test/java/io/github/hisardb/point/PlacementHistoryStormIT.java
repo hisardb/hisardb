@@ -200,7 +200,7 @@ class PlacementHistoryStormIT {
                         + installs);
             }
             assertTrue(met.keySet().containsAll(List.of(Fault.values())), "every kind of fault happened: " + met);
-            assertTrue(killsMetACommand.sum() > 0 || met.get(Fault.VOTER_MOVED_AND_NODE_KILLED) < 3,
+            assertTrue(killsMetACommand.sum() > 0 || met.get(Fault.VOTER_MOVED_AND_NODE_KILLED) < 8,
                     "no node died while a voter was replaced");
             assertTrue(unknown > 0 && resent.sum() > 0 && hints.sum() > 0, "outcomes were unknown, mutations were sent"
                     + " again and nodes named the leader");

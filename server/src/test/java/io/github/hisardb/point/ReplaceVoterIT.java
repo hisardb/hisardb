@@ -119,6 +119,8 @@ class ReplaceVoterIT {
 
             cluster.await(() -> cluster.status(gone, A).state() == RatisPointHost.State.ENDED, "the replaced voter ended");
             int left = (gone + 1) % 3;
+            // It asks at once and not at the next of its rare turns, because the range has two voters until it serves.
+            cluster.hosts[gone].roundsForEnded = Integer.MAX_VALUE;
             var back = replace(cluster, left, gone, step.successor());
             assertEquals(3, back.number());
             assertEquals(ids(cluster, gone, (gone + 2) % 3, SPARE), nodes(back));

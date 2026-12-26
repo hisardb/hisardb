@@ -97,6 +97,13 @@ class VoterDeletionDiskFaultIT {
                 switch (last) {
                     case ASKED -> joining.open(step -> {}).close();
                     case MARKED, EMPTIED -> {
+                        if (last == RangeDirectory.Step.EMPTIED) {
+                            try (var left = Files.list(root)) {
+                                assertEquals(java.util.Set.of(root.resolve(RangeDirectory.LOCK_FILE),
+                                        root.resolve(RangeDirectory.DELETED)), left.collect(
+                                                java.util.stream.Collectors.toSet()), "the marker goes last");
+                            }
+                        }
                         assertTrue(assertThrows(StorageErrors.CheckFailed.class, () -> joining.open(step -> {}))
                                 .getMessage().contains("The same request goes on"));
                         assertTrue(finish(joining));

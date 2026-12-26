@@ -71,7 +71,7 @@ final class RatisPointHost implements AutoCloseable {
     private static final Duration ASK_INTERVAL = Duration.ofMillis(500);
     private static final Duration ASK_DEADLINE = Duration.ofSeconds(1);
     /** One that is not named by the newest group asks only in every so many rounds, for a group that still needs it. */
-    private static final int ROUNDS_FOR_ENDED = 20;
+    volatile int roundsForEnded = 20;
     /** After a later group could not give its state, a rebuild for the old group may go on this long, then longer. */
     private static final Duration REBUILD_UNDISTURBED = Duration.ofSeconds(10);
     /** The longest deadline that a rebuild can have. A shorter limit here could cut every rebuild short. */
@@ -895,14 +895,14 @@ final class RatisPointHost implements AutoCloseable {
             for (int round = 0; !closed; round++) {
                 var asked = new java.util.LinkedHashMap<Slot, NewestGroup.Asked>();
                 for (var slot : slots.values()) {
-                    if (slot.asksForNewest(round % ROUNDS_FOR_ENDED == 0)) {
+                    if (slot.asksForNewest(round % roundsForEnded == 0)) {
                         asked.put(slot, slot.ask());
                     }
                 }
                 for (var question : asked.entrySet()) {
                     question.getKey().hear(NewestGroup.answers(question.getValue()));
                 }
-                if (!crowded && round % ROUNDS_FOR_ENDED == 1) {
+                if (!crowded && round % roundsForEnded == 1) {
                     long voters = slots.values().stream().filter(Slot::counts).count();
                     crowded = voters > limits.voters();
                     if (crowded) {
@@ -1098,7 +1098,9 @@ final class RatisPointHost implements AutoCloseable {
         /** Whether other nodes may know a newer group than this voter does. */
         boolean asksForNewest(boolean alsoEnded) {
             final RatisPointNode serving;
+            final boolean ended;
             synchronized (this) {
+                ended = state == State.ENDED;
                 if (closed || staysInEndedGroups || onlyToGiveUp || range == null) {
                     return false;
                 }
@@ -1106,16 +1108,25 @@ final class RatisPointHost implements AutoCloseable {
                     case STARTING, PREPARED, FOUNDING, RECOVERING -> {
                         return true;
                     }
-                    case ENDED -> {
-                        return alsoEnded;
-                    }
+                    case ENDED -> serving = null;
                     case SERVING -> serving = node;
                     default -> {
                         return false;
                     }
                 }
             }
+            if (ended) {
+                // It may be named again by a command of its own node. The range waits for it then.
+                return alsoEnded || isNamedAgain();
+            }
             return serving != null && serving.leaderless();
+        }
+
+        private boolean isNamedAgain() {
+            var held = range.held();
+            var newest = range.newest();
+            return held != null && newest != null && newest.number() > held.number()
+                    && held.voterId().equals(newest.membership().voters().get(id()));
         }
 
         /** Asks every node that this voter knows of: the first ones, those of its group and those of later groups. */
