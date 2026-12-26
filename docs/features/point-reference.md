@@ -966,7 +966,7 @@ The keyspace map keeps the first voters of each range for ever. After a replacem
 
 **Telling each other.** Every 10 s (`hisardb.point.places.interval-ms`), and at once when one of its voters hears of a step, a node sends the step to the newest group of each range that it knows to all nodes that it can reach (`hisardb.v1.RangePlaces/Exchange`). The answer has what the other one knows better. The higher number wins. A node can reach the first voters of its own voters' ranges, the voters that a step names, and the nodes that `RatisPointHost.introduce` or `startSnapshots` told it of. After a restart the voters of a range know its newest group and say so again. Only a node that [deleted its voter](#deleting-a-voter) has written it down.
 
-**A node that was away** is reached by the first question after it is back (`PeerQuestion`, M1-61). A question that fails, at the latest after a second, gives its connection up, and the next one opens another. gRPC alone would try a node that refused connections again only after a growing time, up to two minutes, and would keep a connection to one that went silent. A voter that waits asks every 500 ms, so it hears within about two seconds. The exchange here comes every 10 s.
+**A node that was away** is reached by the first question that is sent after it is back and after the ones before have failed, at the latest after a second (`PeerChannels`, M1-61). A question that does not reach its node takes the channel out of use, and the next one opens another. gRPC alone would try a node that refused connections again only after a growing time, up to two minutes, and would keep a connection to one that went silent. A voter that waits asks every 500 ms, so it hears within about two seconds. The exchange here comes every 10 s.
 
 **It is only a hint.** A step is committed before anybody tells of it, so what is said is never wrong and only possibly old. Whoever follows an old one reaches a node that refuses, or a group that has ended and answers nothing, and tries again.
 
@@ -985,7 +985,7 @@ The keyspace map keeps the first voters of each range for ever. After a replacem
 | A group ends twice while scans run from every node | `RangePlacesIT` |
 | A founding on a node whose voter was replaced and deleted, and on one that nobody of the range knows | `RangePlacesIT`, `RangePlacesTest` |
 | Old and new steps, a node that starts again, another cluster | `RangePlacesTest` |
-| A node that refused connections or went silent is asked and told again | `NewestGroupTest`, `RangePlacesTest` |
+| A node that refused connections or went silent is asked and told again | `NewestGroupTest`, `RangePlacesTest`, `PeerChannelsTest` |
 
 ### Requests, leaders and shared limits
 

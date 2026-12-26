@@ -4,17 +4,13 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.github.hisardb.v1.NewestGroupRequest;
 import io.github.hisardb.v1.NewestGroupResponse;
-import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -35,13 +31,11 @@ final class NewestGroup implements AutoCloseable {
     static final String ASK = SERVICE + "/Ask";
 
     private final RaftPeerId localId;
-    private final Duration deadline;
-    private final Map<String, ManagedChannel> channels = new HashMap<>();
-    private boolean closed;
+    private final PeerChannels channels;
 
     NewestGroup(RaftPeerId localId, Duration deadline) {
         this.localId = localId;
-        this.deadline = deadline;
+        this.channels = new PeerChannels(deadline);
     }
 
     /** The question about one range, sent to the nodes at several addresses. */
@@ -76,16 +70,14 @@ final class NewestGroup implements AutoCloseable {
     }
 
     /** Also for a node that has nothing of the range. */
-    synchronized Asked ask(Ownership range, ByteString incarnation, Collection<String> addresses) {
+    Asked ask(Ownership range, ByteString incarnation, Collection<String> addresses) {
         byte[] request = NewestGroupRequest.newBuilder().setRangeId(bytes(range.rangeId()))
                 .setIncarnation(incarnation).setMapDigest(range.mapDigest())
                 .setRequesterId(localId.toString()).build().toByteArray();
         var answers = new LinkedHashMap<String, Future<byte[]>>();
-        for (String address : closed ? List.<String>of() : addresses) {
+        for (String address : addresses) {
             try {
-                var channel = channels.computeIfAbsent(address,
-                        target -> ManagedChannelBuilder.forTarget(target).usePlaintext().build());
-                answers.put(address, PeerQuestion.send(channel, CALL, request, deadline));
+                answers.put(address, channels.ask(address, CALL, request));
             } catch (IllegalArgumentException noAddress) {
                 // gRPC takes less than a step does. This node gives no answer then, and the others are asked.
             }
@@ -120,9 +112,8 @@ final class NewestGroup implements AutoCloseable {
     }
 
     @Override
-    public synchronized void close() {
-        closed = true;
-        channels.values().forEach(ManagedChannel::shutdownNow);
+    public void close() {
+        channels.close();
     }
 
     static ServerServiceDefinition definition(RaftPeerId localId, Function<ByteString, Founding.Served> ranges) {

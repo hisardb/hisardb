@@ -957,7 +957,7 @@ final class RatisPointHost implements AutoCloseable {
                 heard++;
             } else {
                 silent.put(peer.getId().toString(), answer != null ? "in no group"
-                        : PeerQuestion.failure(asked.answers().get(peer.getAddress())));
+                        : PeerChannels.failure(asked.answers().get(peer.getAddress())));
             }
         }
         return heard >= 2 ? null

@@ -3,8 +3,6 @@ package io.github.hisardb.point;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.github.hisardb.placement.KeyspaceMap;
-import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -65,11 +63,10 @@ final class RangePlaces implements AutoCloseable {
     private final Map<UUID, IOException> unreadable = new ConcurrentHashMap<>();
     private final String node;
     private final Own own;
-    private final Duration deadline;
     private final Map<UUID, Succession> learned = new ConcurrentHashMap<>();
     /** The peer endpoints of the nodes that this one was told of. A step names those of its voters. */
     private final Map<String, String> introduced = new ConcurrentHashMap<>();
-    private final Map<String, ManagedChannel> channels = new HashMap<>();
+    private final PeerChannels channels;
     private Thread thread;
     private volatile boolean closed;
 
@@ -80,7 +77,7 @@ final class RangePlaces implements AutoCloseable {
         this.left = directory == null ? null : directory.toAbsolutePath().resolve(LEFT);
         this.node = node;
         this.own = own;
-        this.deadline = deadline;
+        this.channels = new PeerChannels(deadline);
         for (var range : map.ranges()) {
             if (left == null) {
                 continue;
@@ -228,9 +225,7 @@ final class RangePlaces implements AutoCloseable {
                     return;
                 }
                 try {
-                    var channel = channels.computeIfAbsent(target.getValue(),
-                            address -> ManagedChannelBuilder.forTarget(address).usePlaintext().build());
-                    asked.put(target.getKey(), PeerQuestion.send(channel, CALL, request.toByteArray(), deadline));
+                    asked.put(target.getKey(), channels.ask(target.getValue(), CALL, request.toByteArray()));
                 } catch (IllegalArgumentException noAddress) {
                     // gRPC takes less than a step does. The others are told.
                 }
@@ -307,7 +302,7 @@ final class RangePlaces implements AutoCloseable {
         synchronized (this) {
             closed = true;
             ending = thread;
-            channels.values().forEach(ManagedChannel::shutdownNow);
+            channels.close();
         }
         if (ending != null) {
             ending.interrupt();

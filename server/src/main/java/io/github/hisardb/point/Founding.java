@@ -5,8 +5,6 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import io.github.hisardb.v1.FoundingRequest;
 import io.github.hisardb.v1.FoundingState;
 import io.github.hisardb.v1.FoundingVoter;
-import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -50,9 +48,10 @@ final class Founding implements AutoCloseable {
 
     private final RaftPeerId localId;
     private final RangeDirectory range;
-    private final Duration deadline;
     private final byte[] request;
-    private final Map<String, ManagedChannel> others = new LinkedHashMap<>();
+    private final PeerChannels channels;
+    /** The addresses of the others by node. */
+    private final Map<String, String> others = new LinkedHashMap<>();
 
     /** Why others refused to answer when they were asked last. */
     private final Map<String, String> refusals = new java.util.TreeMap<>();
@@ -61,15 +60,14 @@ final class Founding implements AutoCloseable {
     Founding(RaftPeerId localId, RangeDirectory range, RaftGroup group, Duration deadline) {
         this.localId = localId;
         this.range = range;
-        this.deadline = deadline;
+        this.channels = new PeerChannels(deadline);
         this.request = FoundingRequest.newBuilder()
                 .setGroupId(ByteString.copyFrom(group.getGroupId().toByteString().asReadOnlyByteBuffer()))
                 .setIncarnation(range.incarnation()).setMapDigest(range.ownership().mapDigest())
                 .setRequesterId(localId.toString()).build().toByteArray();
         for (var peer : group.getPeers()) {
             if (!peer.getId().equals(localId)) {
-                others.put(peer.getId().toString(),
-                        ManagedChannelBuilder.forTarget(peer.getAddress()).usePlaintext().build());
+                others.put(peer.getId().toString(), peer.getAddress());
             }
         }
     }
@@ -125,7 +123,7 @@ final class Founding implements AutoCloseable {
     private Map<String, RangeDirectory.Held> ask() throws InterruptedException {
         refusals.clear();
         var calls = new LinkedHashMap<String, Future<byte[]>>();
-        others.forEach((node, channel) -> calls.put(node, PeerQuestion.send(channel, CALL, request, deadline)));
+        others.forEach((node, address) -> calls.put(node, channels.ask(address, CALL, request)));
         var answers = new HashMap<String, RangeDirectory.Held>();
         for (var call : calls.entrySet()) {
             try {
@@ -250,7 +248,7 @@ final class Founding implements AutoCloseable {
 
     @Override
     public void close() {
-        others.values().forEach(ManagedChannel::shutdownNow);
+        channels.close();
     }
 
     static ServerServiceDefinition definition(RaftPeerId localId, Function<ByteString, Served> ranges) {
