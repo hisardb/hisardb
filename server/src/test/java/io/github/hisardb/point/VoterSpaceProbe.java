@@ -84,6 +84,8 @@ public final class VoterSpaceProbe {
             RaftServerConfigKeys.Write.setByteLimit(properties, pending);
             RaftServerConfigKeys.Log.setQueueByteLimit(properties, (int) pending.getSize());
         }
+        // Ratis keeps this many entries that a base covers, 1,024 by default.
+        RaftServerConfigKeys.Log.setPurgeGap(properties, Integer.getInteger("space.purge-gap", 1024));
         if (Long.getLong("space.segment") != null) {
             RaftServerConfigKeys.Log.setSegmentSizeMax(properties, SizeInBytes.valueOf(mib("segment", 0)));
         }
