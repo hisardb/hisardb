@@ -51,7 +51,16 @@ public final class VoterSpaceProbe {
     private VoterSpaceProbe() {
     }
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) {
+        try {
+            run(args);
+        } catch (Throwable failure) {
+            failure.printStackTrace();
+            System.exit(1);
+        }
+    }
+
+    private static void run(String[] args) throws Exception {
         if (args[0].equals("full")) {
             new Run(Path.of(args[1]), Path.of(args[2]), Integer.parseInt(args[3]), Long.parseLong(args[4]) * MIB,
                     Integer.parseInt(args[5]), Integer.parseInt(args[6])).fillVolumes();
@@ -188,6 +197,10 @@ public final class VoterSpaceProbe {
                 }
                 led++;
                 await(() -> {
+                    if (!node.isLeader()) {
+                        // The group begins with its new leader, whose Puts fail until then.
+                        return true;
+                    }
                     node.submit(new PointCommand.Bootstrap(incarnation, PointFaultCluster.NOW, node.clusterProfile()))
                             .get(5, TimeUnit.SECONDS);
                     return true;
