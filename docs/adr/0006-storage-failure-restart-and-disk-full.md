@@ -109,12 +109,15 @@ A full disk:
 
 *Amendment (M1-27, December 22, 2026).* Below Normal the voter compacts deleted and overwritten values itself, in steps that fit above `R` ([ADR 0009 decision F](0009-checkpoint-off-the-apply-path.md#f-compacting-deleted-and-overwritten-values-below-normal)). With the default sizes a step of a lower level needs about 400 to 730 MiB and one of level 0 up to about 920 MiB, so `H` should not be set much below its default of 1 GiB.
 
-*Proposed amendment (M2-04, December 28, 2026; waits for the maintainer).* It changes decisions 4, 7, 8 and 9 for nodes with more than one voter ([measurements](../research/2026-12-28-space-of-many-voters.md)):
+*Amendment (M2-04, approved by the maintainer on December 29, 2026, with a condition; built with M2-08).* The condition: a node that ended at Critical must be able to start again if it really has the room. Point 3 follows from it. The amendment changes decisions 4, 7, 8 and 9 ([measurements](../research/2026-12-28-space-of-many-voters.md)):
 
 1. The reserve of a node is the larger of `R` (1 GiB) and the sum over its voters of `2.5 × L + F`. `L` is the Raft log that a restart of the voter would replay now, `F` what its new store takes before it holds data. It follows the logs, so it shrinks when checkpoints succeed.
 2. The headroom of a node is `H` (1 GiB), whatever the number of voters.
-3. A restart, an image fetch and a compaction step use the reserve of the node in the same way as today. The node counts the logs of all its voters before the first one serves.
-4. The check that the bound on the log of one voter fits `R` stays ([ADR 0009](0009-checkpoint-off-the-apply-path.md) decision C4). A node with one voter keeps its rule.
+3. The reserve of the node decides the level, and image fetches and compaction steps leave it free as before. It does not decide whether a voter starts. A voter starts if the volume has the `2.5 × L + F` of this voter free, after its old store is gone, and this holds for a node with one voter too. So that this is safe:
+   - The node counts the logs of all its voters before the first one serves. At Critical and Low the voters that serve take no Puts, so they leave the room to the others.
+   - What a voter that replays its log may still take is not free for the next one. If the room is not enough for all at once, they replay one after the other, on every node in the order of their ranges.
+   - A voter that starts below the reserve of the node does not let RocksDB compact by itself until the node is above it again. A compaction rewrites files that the checkpoint image keeps, and what it takes does not follow from the log.
+4. The check that the bound on the log of one voter fits `R` stays ([ADR 0009](0009-checkpoint-off-the-apply-path.md) decision C4). The levels of a node with one voter stay as they are.
 5. Ratis removes the log that a checkpoint covers at every checkpoint (purge gap 1), not only after 1,024 entries. This replaces the default that [ADR 0003](0003-follower-checkpoint-install.md) names.
 
 With 12 voters the node then needs 2.2 GiB free at rest instead of 24 GiB, and at most 9.7 GiB when no checkpoint succeeds.
