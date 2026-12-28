@@ -160,6 +160,8 @@ class RestartRoomTest {
         stillWaits(given);
         closed.set(true);
         assertTrue(given.get(10, TimeUnit.SECONDS) instanceof RatisPointNode.UnavailableException);
+        room.ended(A);
+        room.admit(B, 0, Long.MAX_VALUE, BASE, free::get, true, () -> true);
     }
 
     @Test

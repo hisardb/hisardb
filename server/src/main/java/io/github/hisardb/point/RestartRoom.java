@@ -273,9 +273,6 @@ final class RestartRoom {
         }
         try {
             while (true) {
-                if (givenUp.getAsBoolean()) {
-                    throw new RatisPointNode.UnavailableException("The wait for free space was given up");
-                }
                 final long seen;
                 synchronized (this) {
                     seen = version;
@@ -305,6 +302,10 @@ final class RestartRoom {
                                 + (others + first));
                     }
                     TimeUnit.MILLISECONDS.timedWait(this, 100);
+                }
+                // Only one that lacks room: a voter that may go on in a later group starts in its own one if it can.
+                if (givenUp.getAsBoolean()) {
+                    throw new RatisPointNode.UnavailableException("The wait for free space was given up");
                 }
             }
         } catch (InterruptedException interrupted) {

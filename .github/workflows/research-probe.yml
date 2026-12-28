@@ -381,14 +381,30 @@ jobs:
           for volume in "${volumes[@]}"; do
             image="$RUNNER_TEMP/image-${volume//\//-}"
             truncate -s "${size}G" "$image"
-            mkfs.ext4 -q -m 0 -E lazy_itable_init=0,lazy_journal_init=0 "$image"
+            # -Dspace.fs=xfs, -Dspace.mount=OPTIONS and -Dspace.direct=on (the loop device without a cache of its own)
+            # tell what of the volume a result depends on.
+            if [[ $SERIES == *space.fs=xfs* ]]; then mkfs.xfs -q "$image"; else
+              mkfs.ext4 -q -m 0 -E lazy_itable_init=0,lazy_journal_init=0 "$image"
+            fi
             mkdir -p "$RUNNER_TEMP/$volume"
-            # -Dspace.discard=false keeps freed blocks in the image.
-            options=loop,discard
-            if [[ $SERIES == *space.discard=false* ]]; then options=loop; fi
-            sudo mount -o "$options" "$image" "$RUNNER_TEMP/$volume"
+            options=discard
+            if [[ $SERIES =~ space.mount=([a-z0-9,=_]+) ]]; then options=${BASH_REMATCH[1]}; fi
+            direct=off
+            if [[ $SERIES == *space.direct=on* ]]; then direct=on; fi
+            device=$(sudo losetup --find --show --direct-io=$direct "$image")
+            sudo mount -o "$options" "$device" "$RUNNER_TEMP/$volume"
             sudo chown "$(id -u)" "$RUNNER_TEMP/$volume"
           done
+          uname -r
+          # -Dspace.raw=0|1 writes files without HisarDB, with or without taking their space before.
+          if [[ $properties =~ space.raw=([01]) ]]; then
+            for volume in "${volumes[@]}"; do
+              python3 scripts/research/full_volume_writes.py "$RUNNER_TEMP/$volume" "$seconds" 700 "${BASH_REMATCH[1]}" &
+            done
+            wait
+            sudo dmesg | tail -n 5
+            exit 0
+          fi
           # One disk carries three nodes. Without the syncs it keeps up, and what the files take is the same.
           sudo apt-get install -y -q eatmydata > /dev/null
           # The runs take up to 15 minutes. One that hangs shows what its nodes do.
