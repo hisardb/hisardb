@@ -383,7 +383,10 @@ jobs:
             truncate -s "${size}G" "$image"
             mkfs.ext4 -q -m 0 -E lazy_itable_init=0,lazy_journal_init=0 "$image"
             mkdir -p "$RUNNER_TEMP/$volume"
-            sudo mount -o loop,discard "$image" "$RUNNER_TEMP/$volume"
+            # -Dspace.discard=false keeps freed blocks in the image.
+            options=loop,discard
+            if [[ $SERIES == *space.discard=false* ]]; then options=loop; fi
+            sudo mount -o "$options" "$image" "$RUNNER_TEMP/$volume"
             sudo chown "$(id -u)" "$RUNNER_TEMP/$volume"
           done
           # One disk carries three nodes. Without the syncs it keeps up, and what the files take is the same.
@@ -407,7 +410,15 @@ jobs:
       - name: Show the end of the consoles
         if: failure()
         run: |
-          cat "$RUNNER_TEMP/hang.txt"; df -h
+          cat "$RUNNER_TEMP/hang.txt"; df -h; df -i | grep loop
+          sudo dmesg | tail -n 60
+          # A table that differs from its checksum: where it holds pages of zeros, or how it ends.
+          for table in $(grep -h -o 'Checkpoint table [0-9]*.sst' /tmp/voter-space-*.log | awk '{print $3}' | sort -u); do
+            find "$RUNNER_TEMP/measured" "$RUNNER_TEMP/others" -name "$table" | while read -r file; do
+              python3 scripts/research/zero_pages.py "$file"
+            done
+          done
+          grep -h -A12 -e 'Publishing a checkpoint failed' -e 'No space' /tmp/voter-space-*.log | head -n 80
           for console in /tmp/voter-space-*.log; do grep -v -e '^SLF4J' -e '^WARNING' "$console" | tail -n 60 | cut -c1-400; done
           for stack in "$RUNNER_TEMP"/stack-*; do echo "Stack $stack"; head -c 150000 "$stack"; done
 

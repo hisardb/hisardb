@@ -130,6 +130,12 @@ public final class VoterSpaceProbe {
             Files.createDirectories(root);
             host = RatisPointHost.open(root, id, port, groups.size(), VoterSpaceProbe::tune, (reason, cause) -> {
                 System.out.println("STOP " + reason + " " + cause);
+                for (Throwable link = cause; link != null; link = link.getCause()) {
+                    System.out.println("STOP cause " + link);
+                    for (var other : link.getSuppressed()) {
+                        System.out.println("STOP suppressed " + other);
+                    }
+                }
                 Runtime.getRuntime().halt(3);
             });
             var orders = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
@@ -208,8 +214,15 @@ public final class VoterSpaceProbe {
                         // The group begins with its new leader, whose Puts fail until then.
                         return true;
                     }
-                    node.submit(new PointCommand.Bootstrap(incarnation, PointFaultCluster.NOW, node.clusterProfile()))
-                            .get(5, TimeUnit.SECONDS);
+                    try {
+                        node.submit(new PointCommand.Bootstrap(incarnation, PointFaultCluster.NOW, node.clusterProfile()))
+                                .get(5, TimeUnit.SECONDS);
+                    } catch (ExecutionException failure) {
+                        // At Critical not even this is taken. The group has been bootstrapped long before.
+                        if (!(failure.getCause() instanceof StorageSpace.SpaceLow)) {
+                            throw failure;
+                        }
+                    }
                     return true;
                 });
                 var next = new AtomicInteger();
