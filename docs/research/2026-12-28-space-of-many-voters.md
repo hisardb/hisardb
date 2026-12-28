@@ -81,11 +81,18 @@ Ratis removes the log that a checkpoint covers only once 1,024 entries have come
 
 This is so today, whatever the reserve. A purge gap of 1 removes the log at every checkpoint. The price: a follower that was away for a short time finds its entries gone sooner and takes an image instead.
 
-## What an implementation must add
+## Starting with what is there (M2-08)
 
-- The prototype counts a voter's log once that voter starts. A node must count the logs of all its voters before the first one serves. Otherwise a voter that serves could use up the room of one that has not started.
-- The reserve is read by each voter's sampler, so all of them must see the same sum.
-- A new voter needs `F` and its share of the headroom free, not 2 GiB.
+The maintainer approved the rule on the condition that a node that ended at Critical can start again if it really has the room. The prototype asked at the start only for the need of the voter that starts. The proposal asked for the sum over the node, and in the run with 1 MiB values and a gap of 1,024 (4,354 MiB free, reserve 4,782 MiB) that would have kept the node from starting. The rule of the prototype alone is not safe either, because voters that start together could count on the same free bytes. So a start now asks for the need of its voter beyond what the others may still take.
+
+**A replay takes more if RocksDB compacts meanwhile.** [`ReplaySpace`](../../scripts/research/ReplaySpace.java) builds a store of 1 GiB, takes an image and replays a log into a copy that shares its files. The table shows the most that the copy took of its own (macOS, two runs each).
+
+| Log | Values | With RocksDB's compactions | Without |
+| --- | --- | --- | --- |
+| 200 MiB | 32 KiB | 930 and 815 MiB (4.65 and 4.08 times the log) | 380 and 380 MiB (1.90 times) |
+| 200 MiB | 512 bytes | 888 and 908 MiB (4.44 and 4.54 times) | 318 and 320 MiB (1.60 times) |
+
+`2.5 × L + F` is 645 MiB here. It holds only without the compactions. So a store does without them until its replay has ended, whatever is free at the start. That also corrects the rule of today for one voter: its check counts on the factor of 2.5 with the compactions on.
 
 ## Limits
 

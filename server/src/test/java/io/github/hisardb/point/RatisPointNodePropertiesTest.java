@@ -29,7 +29,7 @@ class RatisPointNodePropertiesTest {
         assertTrue(RaftServerConfigKeys.Snapshot.autoTriggerEnabled(properties));
         assertEquals(RaftServerConfigKeys.Snapshot.AUTO_TRIGGER_THRESHOLD_DEFAULT,
                 RaftServerConfigKeys.Snapshot.autoTriggerThreshold(properties));
-        assertEquals(RaftServerConfigKeys.Log.PURGE_GAP_DEFAULT, RaftServerConfigKeys.Log.purgeGap(properties));
+        assertEquals(1, RaftServerConfigKeys.Log.purgeGap(properties), "a purge follows every published base");
         assertFalse(RaftServerConfigKeys.Log.Appender.installSnapshotEnabled(properties), "notification mode");
     }
 

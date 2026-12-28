@@ -38,9 +38,10 @@ class PointCheckpointIT {
     @Test
     @Timeout(120)
     void everyVoterPublishesItsAppliedPrefixAndKeepsTheWholeLog() throws Exception {
-        // Purging up to the snapshot index is on, so only the node's own purge gap keeps the prefix.
+        // Purging up to the snapshot index is on, so only the purge gap keeps the prefix. The node's own is 1.
         Consumer<RaftProperties> eager = properties -> {
             smallSegments().accept(properties);
+            RaftServerConfigKeys.Log.setPurgeGap(properties, 1024);
             RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, true);
         };
         try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, eager)) {
@@ -92,7 +93,6 @@ class PointCheckpointIT {
     void theSameSegmentsAreRemovedWhenPurgeFollowsTheSnapshot() throws Exception {
         Consumer<RaftProperties> purging = properties -> {
             smallSegments().accept(properties);
-            RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
             RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, true);
         };
         try (var cluster = PointFaultCluster.start(directory, noHooks(), (a, b) -> true, purging)) {

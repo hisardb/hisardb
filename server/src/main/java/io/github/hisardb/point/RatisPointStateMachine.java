@@ -880,10 +880,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
         return store.compactionHeld();
     }
 
-    /** Lets RocksDB compact again once {@code allowed} says so, after a start that kept it from that. */
+    /** Lets RocksDB compact again once the replay of the start has ended and {@code allowed} says so. */
     void releaseCompaction(java.util.function.BooleanSupplier allowed) {
         var held = store;
-        if (!held.compactionHeld() || !allowed.getAsBoolean()) {
+        if (!held.compactionHeld() || getLastAppliedTermIndex().getIndex() < replayThroughIndex
+                || !allowed.getAsBoolean()) {
             return;
         }
         try {

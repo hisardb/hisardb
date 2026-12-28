@@ -333,8 +333,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                     LOG.log(System.Logger.Level.WARNING, "The voter of " + group.getGroupId() + " starts with "
                             + room.usableBytes() + " usable bytes, less than the reserve of the node, and does not compact"
                             + " until there are more");
-                    memory = memory.holdingCompaction();
                 }
+                // What a replay takes follows from the log only without RocksDB's own compactions (M2-08).
+                memory = memory.holdingCompaction();
             } else {
                 publisher = LocalCheckpoints.createPublisher(checkpointRoot, identity, publisherHook);
             }

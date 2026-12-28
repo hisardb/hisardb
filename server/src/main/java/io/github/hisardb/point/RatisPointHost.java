@@ -1624,8 +1624,8 @@ final class RatisPointHost implements AutoCloseable {
         private void recoverLater() {
             try {
                 if (recover()) {
-                    LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " serves in the group "
-                            + range.membership().number());
+                    LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " serves"
+                            + (range == null ? "" : " in the group " + range.membership().number()));
                     hook.at(groupId(), Step.RECOVERED);
                 }
             } catch (Throwable failed) {

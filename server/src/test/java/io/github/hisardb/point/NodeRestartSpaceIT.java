@@ -16,7 +16,6 @@ import java.util.List;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -39,13 +38,12 @@ class NodeRestartSpaceIT {
     private final List<TreeMap<String, String>> written = List.of(new TreeMap<>(), new TreeMap<>(), new TreeMap<>());
     private HostCluster cluster;
 
-    @BeforeEach
-    void fillLogs() throws Exception {
+    private void fillLogs(String... bounds) throws Exception {
         cluster = new HostCluster(directory, GROUPS, properties -> {
             properties.setLong(ProcessLimits.MEMTABLES_KEY, GROUPS * 8 * MIB);
             properties.setLong(RatisPointNode.STORAGE_SAMPLE_KEY, 100);
             properties.setLong(RatisPointNode.STORAGE_CHECKPOINT_SPACING_KEY, 1000);
-        }, "h", "q");
+        }, bounds);
         for (int h = 0; h < HostCluster.HOSTS; h++) {
             int host = h;
             volumes[h] = new AtomicLong(1L << 40);
@@ -150,6 +148,7 @@ class NodeRestartSpaceIT {
     /** The room is enough for one voter after the other, but not for all at once. */
     @Test
     void aNodeBelowItsReserveStartsOneVoterAfterTheOther() throws Exception {
+        fillLogs("h", "q");
         for (int h = 0; h < HostCluster.HOSTS; h++) {
             volumes[h].set(logs(h) + 2 * need(h) - 10 * MIB);
         }
@@ -189,6 +188,17 @@ class NodeRestartSpaceIT {
     /** Without the room for one voter none starts. The node waits, loses nothing and serves once there is room. */
     @Test
     void aNodeWithoutTheRoomForOneVoterStartsOnceItHasIt() throws Exception {
+        waitsForRoom("h", "q");
+    }
+
+    /** Voters without the directory of a range wait and go on in the same way. */
+    @Test
+    void votersWithoutARangeDirectoryWaitForRoomToo() throws Exception {
+        waitsForRoom();
+    }
+
+    private void waitsForRoom(String... bounds) throws Exception {
+        fillLogs(bounds);
         for (int h = 0; h < HostCluster.HOSTS; h++) {
             volumes[h].set(logs(h) + need(h) / 2);
             cluster.recover(h);

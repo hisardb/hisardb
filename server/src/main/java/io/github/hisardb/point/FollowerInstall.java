@@ -153,7 +153,7 @@ final class FollowerInstall implements AutoCloseable {
         this.mayCompact = mayCompact;
     }
 
-    /** Whether the new store may compact by itself at once, as in a start ({@link RestartRoom}). */
+    /** Whether the new store may compact by itself at once: not on a node below its reserve ({@link RestartRoom}). */
     private volatile java.util.function.BooleanSupplier mayCompact = () -> true;
 
     private volatile ProcessLimits limits = ProcessLimits.single();
