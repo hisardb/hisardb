@@ -109,6 +109,16 @@ A full disk:
 
 *Amendment (M1-27, December 22, 2026).* Below Normal the voter compacts deleted and overwritten values itself, in steps that fit above `R` ([ADR 0009 decision F](0009-checkpoint-off-the-apply-path.md#f-compacting-deleted-and-overwritten-values-below-normal)). With the default sizes a step of a lower level needs about 400 to 730 MiB and one of level 0 up to about 920 MiB, so `H` should not be set much below its default of 1 GiB.
 
+*Proposed amendment (M2-04, December 28, 2026; waits for the maintainer).* It changes decisions 4, 7, 8 and 9 for nodes with more than one voter ([measurements](../research/2026-12-28-space-of-many-voters.md)):
+
+1. The reserve of a node is the larger of `R` (1 GiB) and the sum over its voters of `2.5 × L + F`. `L` is the Raft log that a restart of the voter would replay now, `F` what its new store takes before it holds data. It follows the logs, so it shrinks when checkpoints succeed.
+2. The headroom of a node is `H` (1 GiB), whatever the number of voters.
+3. A restart, an image fetch and a compaction step use the reserve of the node in the same way as today. The node counts the logs of all its voters before the first one serves.
+4. The check that the bound on the log of one voter fits `R` stays ([ADR 0009](0009-checkpoint-off-the-apply-path.md) decision C4). A node with one voter keeps its rule.
+5. Ratis removes the log that a checkpoint covers at every checkpoint (purge gap 1), not only after 1,024 entries. This replaces the default that [ADR 0003](0003-follower-checkpoint-install.md) names.
+
+With 12 voters the node then needs 2.2 GiB free at rest instead of 24 GiB, and at most 9.7 GiB when no checkpoint succeeds.
+
 ## Acceptance tests
 
 - Unit tests through `PointRecoveryWitness`, one per damage shape of the probe, including damage inside the last block before an intact record. Tail damage is accepted at the last intact position. Damage before the tail, damage in an earlier WAL file, an unknown record type, an I/O error and a damaged MANIFEST refuse.
