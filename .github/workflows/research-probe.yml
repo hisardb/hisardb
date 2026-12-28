@@ -376,8 +376,10 @@ jobs:
           mkdir "$RUNNER_TEMP/measured"
           sudo mount -o loop,discard "$RUNNER_TEMP/volume" "$RUNNER_TEMP/measured"
           sudo chown "$(id -u)" "$RUNNER_TEMP/measured"
+          # One disk carries three nodes. Without the syncs it keeps up, and what the files take is the same.
+          sudo apt-get install -y -q eatmydata > /dev/null
           # shellcheck disable=SC2086
-          timeout 60m java --enable-native-access=ALL-UNNAMED -Xmx1g $properties \
+          timeout 60m eatmydata java --enable-native-access=ALL-UNNAMED -Xmx1g $properties \
             -cp "server/target/test-classes:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
             io.github.hisardb.point.VoterSpaceProbe run "$RUNNER_TEMP/measured/node" "$RUNNER_TEMP/others" \
             "$voters" "$live" "$value" "$seconds" 2>&1 \

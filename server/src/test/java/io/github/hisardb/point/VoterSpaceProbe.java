@@ -183,7 +183,7 @@ public final class VoterSpaceProbe {
                 });
                 var next = new AtomicInteger();
                 int group = g;
-                for (int w = 0; w < 4; w++) {
+                for (int w = 0; w < Integer.getInteger("space.writers", 4); w++) {
                     int writer = w;
                     threads.add(Thread.ofPlatform().start(() -> {
                         var random = new Random(group * 31L + writer);
@@ -381,10 +381,38 @@ public final class VoterSpaceProbe {
             }
         }
 
+        /** What the files of the node take. A file that a store shares with an image counts for the store. */
+        private String parts() throws IOException {
+            var sizes = new java.util.HashMap<Object, long[]>();
+            try (Stream<Path> files = Files.walk(measured)) {
+                for (var file : (Iterable<Path>) files::iterator) {
+                    try {
+                        var found = Files.readAttributes(file, "unix:ino,size,isRegularFile");
+                        if ((Boolean) found.get("isRegularFile")) {
+                            String path = file.toString();
+                            int part = path.contains("/raft/") ? 0 : path.contains("/checkpoints/") ? 2
+                                    : path.endsWith(".log") ? 3 : 1;
+                            long[] entry = sizes.computeIfAbsent(found.get("ino"), any -> new long[] {part, 0});
+                            entry[0] = entry[0] == 2 ? part : entry[0];
+                            entry[1] = (Long) found.get("size");
+                        }
+                    } catch (IOException gone) {
+                        // It was deleted meanwhile.
+                    }
+                }
+            } catch (java.io.UncheckedIOException gone) {
+                return "files changed";
+            }
+            var sums = new long[4];
+            sizes.values().forEach(entry -> sums[(int) entry[0]] += entry[1]);
+            return "logs " + sums[0] / MIB + ", stores " + sums[1] / MIB + ", images alone " + sums[2] / MIB
+                    + ", write-ahead logs " + sums[3] / MIB + " MiB";
+        }
+
         private void say(String phase, String text) throws IOException {
-            System.out.printf("%s %s: free %d MiB, logs %d MiB; %s%n",
+            System.out.printf("%s %s: free %d MiB; %s; %s%n",
                     java.time.LocalTime.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS), phase, usable() / MIB,
-                    logBytes() / MIB, text);
+                    parts(), text);
         }
 
         private long least(long from) {
