@@ -38,6 +38,10 @@ import org.apache.ratis.util.SizeInBytes;
  * {@code space.*} set the sizes of every voter in MiB: {@code debt}, {@code allowance}, {@code pending}, {@code segment},
  * {@code reserve}, {@code headroom}; {@code space.java} holds options for the JVM of each node.
  *
+ * <p>{@code full} instead of {@code run} writes new keys until the volumes are full, and restarts all voters then, first
+ * with checkpoints and then without. Each node needs a volume of its own, of the same size, because a follower cannot
+ * refuse what the leader sends: {@code OTHERS_DIR/node-1} and {@code OTHERS_DIR/node-2}.
+ *
  * <p>Not a test: it does not run in the Maven build. See docs/research/2026-12-28-space-of-many-voters.md.
  */
 public final class VoterSpaceProbe {
@@ -48,7 +52,10 @@ public final class VoterSpaceProbe {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args[0].equals("node")) {
+        if (args[0].equals("full")) {
+            new Run(Path.of(args[1]), Path.of(args[2]), Integer.parseInt(args[3]), Long.parseLong(args[4]) * MIB,
+                    Integer.parseInt(args[5]), Integer.parseInt(args[6])).fillVolumes();
+        } else if (args[0].equals("node")) {
             new Node(Path.of(args[1]), Integer.parseInt(args[2]), args[3].split(","), Integer.parseInt(args[4]),
                     ByteString.copyFrom(HexFormat.of().parseHex(args[5]))).serve();
         } else {
@@ -66,6 +73,8 @@ public final class VoterSpaceProbe {
     private static void tune(RaftProperties properties) {
         properties.setLong(RatisPointNode.PREFERRED_LEADER_AFTER_KEY, 0);
         properties.setLong(RatisPointNode.LEADER_HANDOVER_AFTER_KEY, TimeUnit.HOURS.toMillis(20));
+        // One disk carries three nodes, so an entry may wait longer than a disk of its own would let it.
+        properties.setLong(RatisPointNode.LEADER_STALL_LIMIT_KEY, TimeUnit.MINUTES.toMillis(10));
         properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, mib("reserve", 1024));
         properties.setLong(RatisPointNode.STORAGE_HEADROOM_KEY, mib("headroom", 1024));
         properties.setLong(RatisPointNode.REPLAY_DEBT_MAX_KEY, mib("debt", 204));
@@ -240,6 +249,9 @@ public final class VoterSpaceProbe {
                 var progress = node.logProgress();
                 behind += progress.applied() < progress.flushed() ? 1 : 0;
                 led += node.isLeader() ? 1 : 0;
+                if (g == 0) {
+                    text.append("reserve ").append(node.storage().reserveBytes() / MIB).append(" MiB,");
+                }
                 levels.merge(node.storage().level().toString(), 1, Integer::sum);
                 node.storage().restartCheck().ifPresent(check -> text.append(check.atMillis()).append('/')
                         .append(check.usableBytes() / MIB).append(','));
@@ -443,7 +455,7 @@ public final class VoterSpaceProbe {
             return most;
         }
 
-        void measure() throws Exception {
+        private void sample() {
             Thread.ofPlatform().daemon().start(() -> {
                 try {
                     while (true) {
@@ -454,6 +466,52 @@ public final class VoterSpaceProbe {
                     System.out.println("No more samples: " + ended);
                 }
             });
+        }
+
+        void fillVolumes() throws Exception {
+            sample();
+            for (int n = 0; n < NODES; n++) {
+                open(n);
+            }
+            all("start");
+            quiet();
+            say("empty", nodes[0].ask("state"));
+            for (String checkpoints : List.of("with", "without")) {
+                long began = System.currentTimeMillis();
+                if (checkpoints.equals("without")) {
+                    all("hold");
+                }
+                for (int round = 0; round < 4; round++) {
+                    var filled = all("fill 10000000 " + valueBytes + " " + seconds + " false");
+                    say(checkpoints + " checkpoints, writes", "least " + least(began) / MIB + " MiB; "
+                            + nodes[0].ask("state") + " " + filled);
+                }
+                quiet();
+                Thread.sleep(5_000);
+                long before = usable();
+                for (var node : nodes) {
+                    node.process.destroyForcibly().waitFor();
+                }
+                long restarted = System.currentTimeMillis();
+                for (int n = 0; n < NODES; n++) {
+                    open(n);
+                }
+                if (checkpoints.equals("without")) {
+                    all("hold");
+                }
+                all("recover");
+                quiet();
+                Thread.sleep(5_000);
+                say(checkpoints + " checkpoints, restart of all nodes", "free before " + before / MIB + ", least "
+                        + least(restarted) / MIB + " MiB; " + all("state"));
+            }
+            all("release");
+            Thread.sleep(40_000);
+            say("end", "least of all " + least(0) / MIB + " MiB; " + all("state"));
+        }
+
+        void measure() throws Exception {
+            sample();
             long empty = usable();
             for (int n = 0; n < NODES; n++) {
                 open(n);

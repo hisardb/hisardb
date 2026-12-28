@@ -1,0 +1,243 @@
+diff --git a/server/src/main/java/io/github/hisardb/point/FollowerInstall.java b/server/src/main/java/io/github/hisardb/point/FollowerInstall.java
+index 88c4791..4b3fbdf 100644
+--- a/server/src/main/java/io/github/hisardb/point/FollowerInstall.java
++++ b/server/src/main/java/io/github/hisardb/point/FollowerInstall.java
+@@ -145,11 +145,11 @@ final class FollowerInstall implements AutoCloseable {
+         });
+     }
+ 
+-    private volatile long reserveBytes;
++    private volatile java.util.function.LongSupplier reserve = () -> 0;
+ 
+     /** ADR 0006 decision 8: a fetched image must leave at least this much free. */
+-    void useReserve(long reserveBytes) {
+-        this.reserveBytes = reserveBytes;
++    void useReserve(java.util.function.LongSupplier reserve) {
++        this.reserve = reserve;
+     }
+ 
+     private volatile ProcessLimits limits = ProcessLimits.single();
+@@ -416,7 +416,7 @@ final class FollowerInstall implements AutoCloseable {
+         }
+         Path stage = publisher.stagingDirectory().resolve("install-" + UUID.randomUUID());
+         return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need(), stage,
+-                publisher.maxBytes(), fetchDeadline, reserveBytes, limits, () -> givenUp(attempt));
++                publisher.maxBytes(), fetchDeadline, reserve.getAsLong(), limits, () -> givenUp(attempt));
+     }
+ 
+     private TermIndex publishFetched(CheckpointStage.Staged staged) throws IOException, InterruptedException {
+diff --git a/server/src/main/java/io/github/hisardb/point/ProcessLimits.java b/server/src/main/java/io/github/hisardb/point/ProcessLimits.java
+index 098b14c..4423683 100644
+--- a/server/src/main/java/io/github/hisardb/point/ProcessLimits.java
++++ b/server/src/main/java/io/github/hisardb/point/ProcessLimits.java
+@@ -176,6 +176,32 @@ final class ProcessLimits implements AutoCloseable {
+         return value;
+     }
+ 
++    /** The Raft log that a restart of each voter would replay, in bytes. Guarded by this. */
++    private final java.util.Map<Object, Long> replay = new java.util.HashMap<>();
++
++    synchronized void holdReplay(Object voter, long bytes) {
++        replay.put(voter, bytes);
++    }
++
++    synchronized void releaseReplay(Object voter) {
++        replay.remove(voter);
++    }
++
++    /** What a restart of one voter may take that replays {@code log} bytes (ADR 0009 decision C4). */
++    long restartNeed(long log) {
++        long wal = memory.blockCache() == null ? 64L << 20 : Math.min(64L << 20, memory.memtableBytes());
++        return (long) (ReplayDebt.RESTART_FACTOR * log) + 2 * (wal + wal / 10) + (4L << 20);
++    }
++
++    /** The reserve of the process now: {@code base}, or what a restart of all its voters would take if that is more. */
++    synchronized long reserve(long base) {
++        long log = 0;
++        for (long bytes : replay.values()) {
++            log += bytes;
++        }
++        return voters == 1 ? base : Math.max(base, restartNeed(log) + (voters - 1) * restartNeed(0));
++    }
++
+     int voters() {
+         return voters;
+     }
+diff --git a/server/src/main/java/io/github/hisardb/point/RatisPointNode.java b/server/src/main/java/io/github/hisardb/point/RatisPointNode.java
+index 41b5153..2c7eb79 100644
+--- a/server/src/main/java/io/github/hisardb/point/RatisPointNode.java
++++ b/server/src/main/java/io/github/hisardb/point/RatisPointNode.java
+@@ -319,7 +319,11 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
+                         base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())));
+                 retireOldGenerations(directory, checkpointRoot, incarnation, loaded, witnesses, accepted, base);
+                 // ADR 0006 decision 7: the new generation needs the reserve, now that the old ones are gone.
+-                storage.requireRestartReserve(limits.toStart(limitsKey(group, ownership), storageReserve(raftProperties)));
++                long replayed = ReplayDebt.sample(
++                        log.resolve(group.getGroupId().getUuid().toString()).resolve("current"), base.map(b -> b.index()).orElse(-1L));
++                limits.holdReplay(limitsKey(group, ownership), replayed);
++                limits.toStart(limitsKey(group, ownership), 0);
++                storage.requireRestartReserve(limits.restartNeed(replayed));
+             } else {
+                 publisher = LocalCheckpoints.createPublisher(checkpointRoot, identity, publisherHook);
+             }
+@@ -404,7 +408,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
+                 }
+                 var install = new FollowerInstall(machine, publisher, group, identity, localId, directory,
+                         beforeWrite, Duration.ofSeconds(60), Duration.ofMillis(reloadDeadline));
+-                install.useReserve(storage.reserveBytes());
++                install.useReserve(storage::reserveBytes);
+                 install.useLimits(limits);
+                 machine.useInstall(install);
+             }
+@@ -443,6 +447,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
+             node.raftLog = (org.apache.ratis.server.raftlog.RaftLogBase) node.division().getRaftLog();
+             node.storage = storage;
+             node.limits = limits;
++            node.limitsKey = limitsKey(group, ownership);
+             node.voterRoot = directory;
+             nodeReference.set(node);
+             if (debtLimits != null) {
+@@ -757,6 +762,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
+     private volatile Path voterRoot;
+     private volatile StorageSpace storage;
+     private volatile ProcessLimits limits;
++    private volatile RaftGroupId limitsKey;
+     private volatile ReplayDebt replayDebt;
+ 
+     /** The free-space level of this voter (ADR 0006). Package-private for tests, which may replace its probe. */
+@@ -1120,6 +1126,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
+         } finally {
+             // Only this thread notes them, so nothing notes them again.
+             stateMachine.releaseLogEntries();
++            limits.releaseReplay(limitsKey);
+         }
+     }
+ 
+@@ -1181,6 +1188,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
+         }
+         try {
+             long estimate = debt.refresh(currentTerm());
++            limits.holdReplay(limitsKey, estimate);
+             long base = stateMachine.publishedBase().map(TermIndex::getIndex).orElse(-1L);
+             if (estimate >= debt.limits().markBytes() && !stateMachine.publicationPending()
+                     && stateMachine.storedIndex() > base) {
+@@ -1263,8 +1271,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
+      */
+     private boolean hasRoomForNextGroup() {
+         var space = storage;
+-        return space == null || space.hasFree(limits.toStartAgain(space.reserveBytes() / limits.voters())
+-                + space.headroomBytes() / limits.voters() / 4);
++        return space == null || space.hasFree(space.reserveBytes() + space.headroomBytes() / 4);
+     }
+ 
+     /**
+@@ -2423,10 +2430,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
+     /** The checks of a voter's volume, which holds what every voter of the process needs. */
+     private static void requireVolume(Path directory, RaftProperties properties, ProcessLimits limits,
+             RaftGroupId group, boolean creating) throws IOException {
+-        long needed = Math.addExact(storageReserve(properties), storageHeadroom(properties));
+         // A voter that recovers is checked once its old generations are gone.
+-        StorageSpace.requireVolume(directory, limits.ofAll(storageReserve(properties)),
+-                limits.ofAll(storageHeadroom(properties)), creating ? limits.toStart(group, needed) : 0, creating);
++        StorageSpace.requireVolume(directory, limits.reserve(storageReserve(properties)),
++                storageHeadroom(properties), creating ? limits.toStart(group, limits.restartNeed(0)) : 0, creating);
+     }
+ 
+     /**
+@@ -2434,15 +2440,17 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
+      * levels of all of them follow from the reserves and headrooms of all, and from the same free space.
+      */
+     private static StorageSpace storageSpace(RaftProperties properties, Path directory, ProcessLimits limits) {
+-        long reserve = limits.ofAll(storageReserve(properties));
+-        long headroom = limits.ofAll(storageHeadroom(properties));
++        long reserve = storageReserve(properties);
++        long headroom = storageHeadroom(properties);
+         long spacing = properties.getLong(STORAGE_CHECKPOINT_SPACING_KEY,
+                 StorageSpace.DEFAULT_CHECKPOINT_SPACING.toMillis());
+         if (spacing <= 0 || spacing > Duration.ofDays(1).toMillis()) {
+             throw new IllegalArgumentException("The checkpoint spacing must be between 1 ms and one day");
+         }
+-        return new StorageSpace(directory, reserve, headroom, properties.getBoolean(STORAGE_ADMISSION_KEY, true),
++        var space = new StorageSpace(directory, reserve, headroom, properties.getBoolean(STORAGE_ADMISSION_KEY, true),
+                 Duration.ofMillis(spacing));
++        space.useReserve(() -> limits.reserve(reserve));
++        return space;
+     }
+ 
+     private static Duration storageSampleInterval(RaftProperties properties) {
+diff --git a/server/src/main/java/io/github/hisardb/point/StorageSpace.java b/server/src/main/java/io/github/hisardb/point/StorageSpace.java
+index 2722500..3d246cf 100644
+--- a/server/src/main/java/io/github/hisardb/point/StorageSpace.java
++++ b/server/src/main/java/io/github/hisardb/point/StorageSpace.java
+@@ -66,7 +66,7 @@ final class StorageSpace implements AutoCloseable {
+         default void cancelCompaction() {}
+     }
+ 
+-    private final long reserveBytes;
++    private volatile LongSupplier reserve;
+     private final long headroomBytes;
+     private final boolean admission;
+     private final LongSupplier clock;
+@@ -96,15 +96,19 @@ final class StorageSpace implements AutoCloseable {
+             throw new IllegalArgumentException("The storage reserve and headroom must be non-negative");
+         }
+         this.usable = Objects.requireNonNull(usable, "usable");
+-        this.reserveBytes = reserveBytes;
++        this.reserve = () -> reserveBytes;
+         this.headroomBytes = headroomBytes;
+         this.admission = admission;
+         this.checkpointSpacingNanos = checkpointSpacing.toNanos();
+         this.clock = clock;
+     }
+ 
++    void useReserve(LongSupplier reserve) {
++        this.reserve = reserve;
++    }
++
+     long reserveBytes() {
+-        return reserveBytes;
++        return reserve.getAsLong();
+     }
+ 
+     long headroomBytes() {
+@@ -126,7 +130,7 @@ final class StorageSpace implements AutoCloseable {
+      */
+     long roomAboveReserve() {
+         try {
+-            return Math.max(0, usable.getAsLong() - reserveBytes);
++            return Math.max(0, usable.getAsLong() - reserveBytes());
+         } catch (RuntimeException unavailable) {
+             return 0;
+         }
+@@ -151,10 +155,11 @@ final class StorageSpace implements AutoCloseable {
+     }
+ 
+     Level levelFor(long usableBytes) {
+-        if (usableBytes < reserveBytes) {
++        long needed = reserveBytes();
++        if (usableBytes < needed) {
+             return Level.CRITICAL;
+         }
+-        return usableBytes - reserveBytes < headroomBytes ? Level.LOW : Level.NORMAL;
++        return usableBytes - needed < headroomBytes ? Level.LOW : Level.NORMAL;
+     }
+ 
+     /** Takes a sample, updates the level and runs the actions the level asks for. Returns the new level. */
+@@ -212,7 +217,7 @@ final class StorageSpace implements AutoCloseable {
+         }
+         if (now == Level.CRITICAL || (now == Level.LOW && command instanceof PointCommand.Put)) {
+             throw new SpaceLow("Storage space is " + now.name().toLowerCase(java.util.Locale.ROOT)
+-                    + " on the leader (" + lastUsable + " usable bytes, reserve " + reserveBytes + ", headroom "
++                    + " on the leader (" + lastUsable + " usable bytes, reserve " + reserveBytes() + ", headroom "
+                     + headroomBytes + ")");
+         }
+     }
+@@ -229,7 +234,7 @@ final class StorageSpace implements AutoCloseable {
+ 
+     /** ADR 0006 decision 7: before a restart builds its generation, at least the reserve must be free. */
+     void requireRestartReserve() throws IOException {
+-        requireRestartReserve(reserveBytes);
++        requireRestartReserve(reserveBytes());
+     }
+ 
+     /** With {@code needed} for this voter and those that start after it (ADR 0012 decision 4). */
