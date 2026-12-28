@@ -340,7 +340,8 @@ jobs:
   voter-space:
     if: inputs.probe == 'VoterSpace'
     name: Voter space, ${{ matrix.series }} (Linux x86-64, JDK 25)
-    runs-on: ubuntu-24.04
+    # -Dspace.os=22 runs on an image with an older kernel.
+    runs-on: ${{ contains(matrix.series, 'space.os=22') && 'ubuntu-22.04' || 'ubuntu-24.04' }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -378,6 +379,7 @@ jobs:
           if [[ $properties =~ space.volume=([0-9]+) ]]; then
             mode=full; size=${BASH_REMATCH[1]}; volumes=(measured others/node-1 others/node-2)
           fi
+          ram=0
           for volume in "${volumes[@]}"; do
             image="$RUNNER_TEMP/image-${volume//\//-}"
             truncate -s "${size}G" "$image"
@@ -392,6 +394,18 @@ jobs:
             direct=off
             if [[ $SERIES == *space.direct=on* ]]; then direct=on; fi
             device=$(sudo losetup --find --show --direct-io=$direct "$image")
+            # -Dspace.ram=on keeps the volume in memory, without a loop device.
+            if [[ $SERIES == *space.ram=on* ]]; then
+              sudo losetup --detach "$device"
+              if [[ ! -b /dev/ram0 ]]; then
+                sudo modprobe brd rd_nr=3 rd_size=$((size << 20)) || {
+                  sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" > /dev/null
+                  sudo modprobe brd rd_nr=3 rd_size=$((size << 20))
+                }
+              fi
+              device=/dev/ram$((ram++))
+              sudo mkfs.ext4 -q -m 0 -E lazy_itable_init=0,lazy_journal_init=0 "$device"
+            fi
             sudo mount -o "$options" "$device" "$RUNNER_TEMP/$volume"
             sudo chown "$(id -u)" "$RUNNER_TEMP/$volume"
           done
@@ -400,11 +414,13 @@ jobs:
           sync=0; without_syncs=eatmydata
           if [[ $properties == *space.sync=on* ]]; then sync=1; without_syncs=; fi
           if [[ $properties =~ space.raw=([01]) ]]; then
+            raw=${BASH_REMATCH[1]}; left=700
+            if [[ $properties =~ space.left=([0-9]+) ]]; then left=${BASH_REMATCH[1]}; fi
             for volume in "${volumes[@]}"; do
-              python3 scripts/research/full_volume_writes.py "$RUNNER_TEMP/$volume" "$seconds" 700 "${BASH_REMATCH[1]}" "$sync" &
+              python3 scripts/research/full_volume_writes.py "$RUNNER_TEMP/$volume" "$seconds" "$left" "$raw" "$sync" &
             done
             wait
-            sudo dmesg | tail -n 5
+            sudo dmesg | tail -n 5; findmnt -t ext4,xfs -o TARGET,SOURCE,FSTYPE,OPTIONS
             exit 0
           fi
           # One disk carries three nodes. Without the syncs it keeps up, and what the files take is the same.

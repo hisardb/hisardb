@@ -258,13 +258,15 @@ final class ProcessLimits implements AutoCloseable {
                 synchronized (this) {
                     // So that no voter is admitted to the same space meanwhile.
                     synchronized (restarts) {
-                        if (seen != restarts.version()) {
-                            continue;
+                        if (seen == restarts.version()) {
+                            long room = free - Math.max(arriving, claimed);
+                            claims = room - left.applyAsLong(room) >= bytes;
+                            return claims ? new Claim(bytes) : null;
                         }
-                        long room = free - Math.max(arriving, claimed);
-                        claims = room - left.applyAsLong(room) >= bytes;
-                        return claims ? new Claim(bytes) : null;
                     }
+                }
+                if (givenUp.getAsBoolean()) {
+                    throw new RatisPointNode.UnavailableException("The wait for free space was given up");
                 }
             }
         } finally {

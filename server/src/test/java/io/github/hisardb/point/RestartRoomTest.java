@@ -204,9 +204,44 @@ class RestartRoomTest {
         room.running(A, 0);
         assertTrue(room.mayCompact(B, 50 * MIB, Long.MAX_VALUE, BASE, () -> left + 50 * MIB));
 
-        assertTrue(room.mayCompact(B, MIB, Long.MAX_VALUE, 10 * MIB, () -> 11 * MIB), "the reserve is always enough");
+        room.running(B, 0);
+        assertTrue(room.mayCompact(B, MIB, Long.MAX_VALUE, 10 * MIB, () -> 11 * MIB), "no more than the reserve stays");
         room.ended(B);
         assertFalse(room.mayCompact(B, 0, Long.MAX_VALUE, BASE, () -> 1L << 40));
+    }
+
+    /** The reserve does not contain the first compactions, so each one that was allowed comes on top of it. */
+    @Test
+    void compactionsThatWereAllowedAreNotFreeAboveTheReserveEither() throws Exception {
+        free.set(4L << 30);
+        admit(A, 200 * MIB);
+        admit(B, 100 * MIB);
+        room.running(A, 0);
+        room.running(B, 0);
+        long reserve = 300 * MIB;
+        assertTrue(room.mayCompact(A, 50 * MIB, Long.MAX_VALUE, reserve, () -> reserve + 50 * MIB));
+        assertFalse(room.mayCompact(B, 50 * MIB, Long.MAX_VALUE, reserve, () -> reserve + 100 * MIB - 1));
+        assertTrue(room.mayCompact(B, 50 * MIB, Long.MAX_VALUE, reserve, () -> reserve + 100 * MIB));
+
+        var image = room.leftByImage(B, Long.MAX_VALUE, BASE);
+        assertEquals(500 * MIB + F + WAL + 100 * MIB, image.applyAsLong(900 * MIB), "its own compaction counts too");
+        long node = room.reserve(BASE);
+        assertEquals(node + 100 * MIB, image.applyAsLong(node));
+        assertEquals(node + 100 * MIB, room.leftByCopy(BASE));
+        room.ended(A);
+        assertEquals(node + 50 * MIB, room.leftByCopy(BASE));
+    }
+
+    /** A volume that answers more slowly than the claims fall must not keep a voter from closing. */
+    @Test
+    void aSlowVolumeDoesNotKeepAVoterFromClosing() throws Exception {
+        free.set(4L << 30);
+        admit(A, 200 * MIB);
+        var left = new java.util.concurrent.atomic.AtomicLong(200 * MIB);
+        assertThrows(RatisPointNode.UnavailableException.class, () -> room.admit(B, 0, Long.MAX_VALUE, BASE, () -> {
+            room.running(A, left.addAndGet(-1));
+            return 4L << 30;
+        }, true, () -> true));
     }
 
     @Test

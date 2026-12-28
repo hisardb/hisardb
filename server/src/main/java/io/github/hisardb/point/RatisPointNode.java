@@ -671,7 +671,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         }
         long reserve = storageReserve(properties(directory, 0, tuning));
         return sourceFrom(List.of(address), localId, directory, tuning, limits, limits.copies(), preparedId,
-                Duration.ofMillis(deadline), givenUp, free -> limits.restarts().reserve(reserve));
+                Duration.ofMillis(deadline), givenUp, free -> limits.restarts().leftByCopy(reserve));
     }
 
     private static SuccessorDirectory.Source sourceFrom(List<String> addresses, RaftPeerId localId, Path directory,

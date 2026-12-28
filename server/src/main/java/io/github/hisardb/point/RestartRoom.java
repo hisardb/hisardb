@@ -174,7 +174,8 @@ final class RestartRoom {
     /**
      * What must stay free when the voter takes an image that it cannot go on without. Above the reserve of the node that
      * is the reserve, because at Critical the other voters would stop to serve. A node that is below it already must only
-     * be able to start again, one voter after the other.
+     * be able to start again, one voter after the other. The compactions that were allowed come on top in both cases, also
+     * the voter's own: the reserve does not contain them.
      *
      * @param most see {@link #admit}
      * @return what must stay free, for what is free now
@@ -183,9 +184,15 @@ final class RestartRoom {
         return free -> {
             synchronized (this) {
                 long reserve = reserve(base);
-                return free >= reserve ? reserve : Math.min(reserve, toStartAgain(most) + othersMayTake(voter));
+                return compactions(null)
+                        + (free >= reserve ? reserve : Math.min(reserve, toStartAgain(most) + othersClaim(voter)));
             }
         };
+    }
+
+    /** What must stay free when a voter copies a state before it is named: nothing waits for it. */
+    synchronized long leftByCopy(long base) {
+        return reserve(base) + compactions(null);
     }
 
     /** What the node needs to start one voter after the other. */
@@ -203,7 +210,7 @@ final class RestartRoom {
      * If so, the bytes are not free for others for {@link #COMPACTS}.
      *
      * @param most see {@link #admit}
-     * @param reserve the reserve of the node, which is enough in any case
+     * @param reserve the reserve of the node. More need not stay free, except for the compactions of the others.
      */
     boolean mayCompact(RaftGroupId voter, long bytes, long most, long reserve, LongSupplier usable) {
         final long seen;
@@ -217,7 +224,7 @@ final class RestartRoom {
             if (seen != version || entry == null || entry.claim < 0) {
                 return false;
             }
-            long left = Math.min(reserve, toStartAgain(most) + othersMayTake(voter) + entry.claim);
+            long left = Math.min(reserve, toStartAgain(most) + othersClaim(voter) + entry.claim) + compactions(voter);
             if (free - Math.max(arriving, images.getAsLong()) - left < bytes) {
                 return false;
             }
@@ -228,10 +235,26 @@ final class RestartRoom {
     }
 
     private long othersMayTake(RaftGroupId voter) {
+        return othersClaim(voter) + compactions(voter);
+    }
+
+    /** What the others that run may still take for their logs. */
+    private long othersClaim(RaftGroupId voter) {
         long bytes = 0;
         for (var other : entries.entrySet()) {
             if (!other.getKey().equals(voter)) {
-                bytes += Math.max(0, other.getValue().claim) + other.getValue().compaction;
+                bytes += Math.max(0, other.getValue().claim);
+            }
+        }
+        return bytes;
+    }
+
+    /** What the compactions that were allowed may still take, without those of {@code except}. */
+    private long compactions(RaftGroupId except) {
+        long bytes = 0;
+        for (var other : entries.entrySet()) {
+            if (!other.getKey().equals(except)) {
+                bytes += other.getValue().compaction;
             }
         }
         return bytes;
@@ -271,6 +294,7 @@ final class RestartRoom {
             entry.need = Math.min(most, need(log));
             entry.waits = true;
         }
+        int tries = 0;
         try {
             while (true) {
                 final long seen;
@@ -283,25 +307,29 @@ final class RestartRoom {
                 long free = usable.getAsLong();
                 synchronized (this) {
                     if (seen != version) {
-                        continue;
+                        // The volume may answer so slowly that this happens each time. Closing must end it.
+                        if (++tries % 10 != 0) {
+                            continue;
+                        }
+                    } else {
+                        long now = clock.getAsLong();
+                        long others = Math.max(arriving, images.getAsLong()) + othersMayTake(voter);
+                        long left = free - others;
+                        long first = firstNeed(voter, left, now);
+                        if (left - first >= entry.need) {
+                            entry.claim = entry.need;
+                            changedAt = now;
+                            return new Admission(free, free < reserve(base));
+                        }
+                        boolean othersRun = entries.values().stream().anyMatch(other -> other.claim >= 0);
+                        boolean quiet = now - Math.max(asked, changedAt) >= QUIET.toNanos();
+                        if (!waits || first == 0 && (!othersRun || quiet)) {
+                            throw new NoRoom("Storage space below the restart reserve: " + free + " usable bytes, reserve "
+                                    + entry.need + " for this voter, and other voters of the node may still take "
+                                    + (others + first));
+                        }
+                        TimeUnit.MILLISECONDS.timedWait(this, 100);
                     }
-                    long now = clock.getAsLong();
-                    long others = Math.max(arriving, images.getAsLong()) + othersMayTake(voter);
-                    long left = free - others;
-                    long first = firstNeed(voter, left, now);
-                    if (left - first >= entry.need) {
-                        entry.claim = entry.need;
-                        changedAt = now;
-                        return new Admission(free, free < reserve(base));
-                    }
-                    boolean othersRun = entries.values().stream().anyMatch(other -> other.claim >= 0);
-                    boolean quiet = now - Math.max(asked, changedAt) >= QUIET.toNanos();
-                    if (!waits || first == 0 && (!othersRun || quiet)) {
-                        throw new NoRoom("Storage space below the restart reserve: " + free + " usable bytes, reserve "
-                                + entry.need + " for this voter, and other voters of the node may still take "
-                                + (others + first));
-                    }
-                    TimeUnit.MILLISECONDS.timedWait(this, 100);
                 }
                 // Only one that lacks room: a voter that may go on in a later group starts in its own one if it can.
                 if (givenUp.getAsBoolean()) {
