@@ -34,6 +34,7 @@ on:
           - SnapshotAcceptance
           - MarkWrite
           - ReplacementPause
+          - VoterSpace
       sizes:
         description: 'Comma-separated store sizes in MiB, or numbers of groups (GroupCountProbe)'
         default: '1024,4096'
@@ -72,7 +73,7 @@ on:
         type: string
 
       series:
-        description: 'SnapshotAcceptance: a JSON list of "MODE NODES ROUND_TRIP_US", each with samples as the number of machines'
+        description: 'SnapshotAcceptance: a JSON list of "MODE NODES ROUND_TRIP_US", each with samples as the number of machines. VoterSpace: a JSON list of "VOTERS LIVE_MIB VALUE_BYTES SECONDS JVM_PROPERTIES"'
         default: '["load 3 2000"]'
         type: string
       node_options:
@@ -89,6 +90,7 @@ jobs:
       && inputs.probe != 'NodeLossDisks' && inputs.probe != 'NetworkCheck' && inputs.probe != 'ScanViewTime'
       && inputs.probe != 'SnapshotAcceptance'
       && inputs.probe != 'MarkWrite' && inputs.probe != 'ScanPageLoad' && inputs.probe != 'ReplacementPause'
+      && inputs.probe != 'VoterSpace'
     name: Checkpoint cost (Linux x86-64, JDK 25)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
@@ -332,6 +334,58 @@ jobs:
       - name: Show the ends of the consoles
         if: failure()
         run: tail -n 60 "$RUNNER_TEMP"/pause/console-*.log | cut -c1-300
+
+  # What a node with many voters needs beyond what it holds (M2-04). The measured node has an ext4 volume in a sparse file,
+  # so its free space is its own, however full the runner is.
+  voter-space:
+    if: inputs.probe == 'VoterSpace'
+    name: Voter space, ${{ matrix.series }} (Linux x86-64, JDK 25)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        series: ${{ fromJSON(inputs.series) }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 25 and the Maven dependency cache
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h "$RUNNER_TEMP"; nproc; free -m
+      - name: Build the server and test classes
+        run: |
+          mvn -B -ntp -q -pl server -am test-compile dependency:build-classpath -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
+      - name: Measure
+        shell: bash
+        env:
+          SERIES: ${{ matrix.series }}
+        run: |
+          set -o pipefail
+          read -r voters live value seconds properties <<< "$SERIES"
+          truncate -s "${VOLUME:-300G}" "$RUNNER_TEMP/volume"
+          mkfs.ext4 -q -m 0 -E lazy_itable_init=0,lazy_journal_init=0 "$RUNNER_TEMP/volume"
+          mkdir "$RUNNER_TEMP/measured"
+          sudo mount -o loop,discard "$RUNNER_TEMP/volume" "$RUNNER_TEMP/measured"
+          sudo chown "$(id -u)" "$RUNNER_TEMP/measured"
+          # shellcheck disable=SC2086
+          timeout 60m java --enable-native-access=ALL-UNNAMED -Xmx1g $properties \
+            -cp "server/target/test-classes:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
+            io.github.hisardb.point.VoterSpaceProbe run "$RUNNER_TEMP/measured/node" "$RUNNER_TEMP/others" \
+            "$voters" "$live" "$value" "$seconds" 2>&1 \
+            | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/result.txt"
+          grep '^[0-9]' "$RUNNER_TEMP/result.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Show the end of the consoles
+        if: failure()
+        run: df -h; tail -n 40 /tmp/voter-space-*.log | cut -c1-400
 
   # What large pages of a scan cost the Gets and Puts of the same group (M2-07). samples is the number of machines.
   scan-page-load:
