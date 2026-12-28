@@ -270,6 +270,8 @@ class PointBaseRestartIT {
             RaftServerConfigKeys.Log.setWriteBufferSize(properties, SizeInBytes.valueOf("8KB"));
             RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, SizeInBytes.valueOf("4KB"));
             RaftServerConfigKeys.Log.setPreallocatedSize(properties, SizeInBytes.valueOf("4KB"));
+            // These tests replay from the first entry too, so a checkpoint must not remove it.
+            RaftServerConfigKeys.Log.setPurgeGap(properties, 1024);
         };
     }
 
