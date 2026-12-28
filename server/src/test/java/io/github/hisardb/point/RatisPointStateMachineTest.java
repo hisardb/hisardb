@@ -964,6 +964,7 @@ final class RatisPointStateMachineTest {
             assertFalse(store.captureWouldWait());
             store.checkpointTo(root.resolve("capture"));
             assertTrue(store.compactionHeld());
+            assertTrue(store.firstCompactionBytes() > 0);
             store.releaseCompaction();
             assertFalse(store.compactionHeld());
             long until = System.nanoTime() + java.time.Duration.ofSeconds(60).toNanos();
@@ -1091,7 +1092,7 @@ final class RatisPointStateMachineTest {
             try (var other = limits.compactions().tryTake()) {
                 assertEquals(ValueCompactor.Outcome.BUSY, machine.compactDeletedValues(() -> Long.MAX_VALUE));
             }
-            try (var image = limits.claim(() -> 10, 10, () -> false)) {
+            try (var image = limits.claim(() -> 10, now -> 0, 10, () -> false)) {
                 assertEquals(ValueCompactor.Outcome.BUSY, machine.compactDeletedValues(() -> Long.MAX_VALUE));
             }
             assertEquals(0, machine.compactions());

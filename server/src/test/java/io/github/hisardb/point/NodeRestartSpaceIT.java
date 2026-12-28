@@ -54,7 +54,10 @@ class NodeRestartSpaceIT {
         for (int g = 0; g < GROUPS; g++) {
             for (int i = 0; i < 2 * LOG_MIB; i++) {
                 String key = List.of("a", "k", "t").get(g) + i % 30;
-                String value = i + "-" + "v".repeat(512 << 10);
+                // The tables would hold almost nothing of a value that compresses.
+                var random = new byte[256 << 10];
+                new java.util.Random(31L * g + i).nextBytes(random);
+                String value = i + "-" + java.util.HexFormat.of().formatHex(random);
                 cluster.put(g, key, value, 1 + i);
                 written.get(g).put(key, value);
             }
@@ -160,7 +163,6 @@ class NodeRestartSpaceIT {
                 int group = g;
                 cluster.await(() -> cluster.status(host, group).state() == RatisPointHost.State.SERVING,
                         "the voter " + g + " of host " + h + " has started");
-                assertTrue(cluster.node(h, g).machine().compactionHeld(), "it does not compact by itself");
             }
         }
         allServe();
@@ -169,18 +171,22 @@ class NodeRestartSpaceIT {
                     volumes[h].get() / MIB, cluster.node(h, 0).storage().reserveBytes() / MIB);
             assertTrue(least[h].get() > 0, "the volume of host " + h + " would have been full");
             assertEquals(StorageSpace.Level.CRITICAL, cluster.node(h, 0).storage().sample());
+            // The checkpoints after the replay remove the logs, and then there is the room for that too.
+            for (int g = 0; g < GROUPS; g++) {
+                int host = h;
+                int group = g;
+                cluster.await(() -> !cluster.node(host, group).machine().compactionHeld(),
+                        "host " + h + " compacts group " + g + " below its reserve");
+            }
+            assertEquals(StorageSpace.Level.CRITICAL, cluster.node(h, 0).storage().sample());
+            assertTrue(least[h].get() > 0, "the volume of host " + h + " would have been full");
         }
 
         for (var volume : volumes) {
             volume.set(1L << 40);
         }
         for (int g = 0; g < GROUPS; g++) {
-            int group = g;
             cluster.requireAll(g, written.get(g));
-            for (int h = 0; h < HostCluster.HOSTS; h++) {
-                int host = h;
-                cluster.await(() -> !cluster.node(host, group).machine().compactionHeld(), "it compacts again");
-            }
             cluster.put(g, List.of("a", "k", "t").get(g) + "-after", "value", 1000);
         }
     }

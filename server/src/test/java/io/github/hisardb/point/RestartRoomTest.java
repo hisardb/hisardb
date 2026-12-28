@@ -178,10 +178,33 @@ class RestartRoomTest {
         admit(A, 200 * MIB);
         admit(B, 100 * MIB);
         room.running(A, 0);
-        assertEquals(750 * MIB + 3 * F, room.leftByImage(B, Long.MAX_VALUE, BASE, () -> 750 * MIB + 3 * F));
-        assertEquals(500 * MIB + F + WAL, room.leftByImage(B, Long.MAX_VALUE, BASE, () -> 900 * MIB),
+        assertEquals(750 * MIB + 3 * F, room.leftByImage(B, Long.MAX_VALUE, BASE).applyAsLong(750 * MIB + 3 * F));
+        assertEquals(500 * MIB + F + WAL, room.leftByImage(B, Long.MAX_VALUE, BASE).applyAsLong(900 * MIB),
                 "the largest restart, and what the other one may still take");
-        assertEquals(400 * MIB + WAL, room.leftByImage(B, 400 * MIB, BASE, () -> 900 * MIB));
+        assertEquals(400 * MIB + WAL, room.leftByImage(B, 400 * MIB, BASE).applyAsLong(900 * MIB));
+    }
+
+    /** A store that never compacted would grow for ever on a node just below its reserve. */
+    @Test
+    void aStoreCompactsAgainIfTheNodeCouldStartAgainAfterIt() throws Exception {
+        free.set(4L << 30);
+        admit(A, 200 * MIB);
+        admit(B, 100 * MIB);
+        room.running(A, 0);
+        room.running(B, 0);
+        long left = 500 * MIB + F + 2 * WAL;
+        assertFalse(room.mayCompact(A, 50 * MIB, Long.MAX_VALUE, BASE, () -> left + 50 * MIB - 1));
+        assertTrue(room.mayCompact(A, 50 * MIB, Long.MAX_VALUE, BASE, () -> left + 50 * MIB));
+        assertFalse(room.mayCompact(B, 50 * MIB, Long.MAX_VALUE, BASE, () -> left + 100 * MIB - 1),
+                "the first one may not have written its tables yet");
+        assertTrue(room.mayCompact(B, 50 * MIB, Long.MAX_VALUE, BASE, () -> left + 100 * MIB));
+        clock.addAndGet(RestartRoom.COMPACTS.toNanos());
+        room.running(A, 0);
+        assertTrue(room.mayCompact(B, 50 * MIB, Long.MAX_VALUE, BASE, () -> left + 50 * MIB));
+
+        assertTrue(room.mayCompact(B, MIB, Long.MAX_VALUE, 10 * MIB, () -> 11 * MIB), "the reserve is always enough");
+        room.ended(B);
+        assertFalse(room.mayCompact(B, 0, Long.MAX_VALUE, BASE, () -> 1L << 40));
     }
 
     @Test

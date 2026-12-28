@@ -820,6 +820,26 @@ final class RocksPointStore implements AutoCloseable {
         return compactionHeld;
     }
 
+    /**
+     * What the compactions write that begin once RocksDB compacts again, at most: all of levels 0 and 1, and one of a
+     * deeper level. The tables that they replace may stay, because an image has them.
+     */
+    synchronized long firstCompactionBytes() throws IOException {
+        ensureHealthy();
+        long upper = 0;
+        long deeper = 0;
+        for (var family : families) {
+            for (var level : db.getColumnFamilyMetaData(family).levels()) {
+                if (level.level() <= 1) {
+                    upper += level.size();
+                } else {
+                    deeper += level.size();
+                }
+            }
+        }
+        return upper + Math.min(deeper, ValueCompactor.REACH_BYTES);
+    }
+
     /** Lets RocksDB compact by itself from now on. */
     synchronized void releaseCompaction() throws IOException {
         ensureHealthy();

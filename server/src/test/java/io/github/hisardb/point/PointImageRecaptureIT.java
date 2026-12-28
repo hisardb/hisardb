@@ -483,7 +483,7 @@ class PointImageRecaptureIT {
                     // As CheckpointFetcher does; each file takes a second to arrive.
                     while (!stop.get()) {
                         limits.letStepGoFirst(stop::get);
-                        try (var space = limits.claim(() -> 1L << 50, 1 << 20, stop::get)) {
+                        try (var space = limits.claim(() -> 1L << 50, now -> 0, 1 << 20, stop::get)) {
                             Thread.sleep(1_000);
                         }
                         files.incrementAndGet();

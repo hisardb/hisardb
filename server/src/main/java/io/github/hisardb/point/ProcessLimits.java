@@ -228,30 +228,50 @@ final class ProcessLimits implements AutoCloseable {
     }
 
     /**
-     * Claims {@code bytes} of the free space {@code room} for an image, or returns null if other images leave less. Two
-     * voters could otherwise both count on the same free bytes. An image goes before compaction steps, as within one
-     * voter: a voter that installs takes no entries. So this waits for a running step and keeps further ones off. It
-     * fails when {@code givenUp} says so, asked about every 50 ms.
+     * Claims {@code bytes} of the free space for an image, or returns null if there is less. Two voters could otherwise
+     * both count on the same free bytes. An image goes before compaction steps, as within one voter: a voter that
+     * installs takes no entries. So this waits for a running step and keeps further ones off. It fails when
+     * {@code givenUp} says so, asked about every 50 ms.
+     *
+     * @param left what must stay free after the image, asked for each claim with what is free now
      */
-    synchronized Claim claim(java.util.function.LongSupplier room, long bytes,
+    Claim claim(java.util.function.LongSupplier usable, java.util.function.LongUnaryOperator left, long bytes,
             java.util.function.BooleanSupplier givenUp) throws InterruptedException, IOException {
-        images++;
         boolean claims = false;
+        synchronized (this) {
+            images++;
+        }
         try {
-            while (stepRuns) {
-                if (givenUp.getAsBoolean()) {
-                    throw new RatisPointNode.UnavailableException("The wait for a compaction step was given up");
+            synchronized (this) {
+                while (stepRuns) {
+                    if (givenUp.getAsBoolean()) {
+                        throw new RatisPointNode.UnavailableException("The wait for a compaction step was given up");
+                    }
+                    wait(50);
                 }
-                wait(50);
             }
-            // So that no voter is admitted to the same space meanwhile.
-            synchronized (restarts) {
-                claims = room.getAsLong() - claimed >= bytes;
-                return claims ? new Claim(bytes) : null;
+            while (true) {
+                long seen = restarts.version();
+                long arriving = claimed;
+                // Without a monitor, as in RestartRoom.admit: a volume that does not answer must not hold up the others.
+                long free = usable.getAsLong();
+                synchronized (this) {
+                    // So that no voter is admitted to the same space meanwhile.
+                    synchronized (restarts) {
+                        if (seen != restarts.version()) {
+                            continue;
+                        }
+                        long room = free - Math.max(arriving, claimed);
+                        claims = room - left.applyAsLong(room) >= bytes;
+                        return claims ? new Claim(bytes) : null;
+                    }
+                }
             }
         } finally {
             if (!claims) {
-                images--;
+                synchronized (this) {
+                    images--;
+                }
             }
         }
     }

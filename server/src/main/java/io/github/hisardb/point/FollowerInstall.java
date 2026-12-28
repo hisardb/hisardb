@@ -145,11 +145,11 @@ final class FollowerInstall implements AutoCloseable {
         });
     }
 
-    private volatile java.util.function.LongSupplier reserve = () -> 0;
+    private volatile java.util.function.LongUnaryOperator left = free -> 0;
 
-    /** ADR 0006 decision 8: a fetched image must leave at least this much free. */
-    void useRoom(java.util.function.LongSupplier reserve, java.util.function.BooleanSupplier mayCompact) {
-        this.reserve = reserve;
+    /** ADR 0006 decision 8: a fetched image must leave at least {@code left} of what is free now. */
+    void useRoom(java.util.function.LongUnaryOperator left, java.util.function.BooleanSupplier mayCompact) {
+        this.left = left;
         this.mayCompact = mayCompact;
     }
 
@@ -420,7 +420,7 @@ final class FollowerInstall implements AutoCloseable {
         }
         Path stage = publisher.stagingDirectory().resolve("install-" + UUID.randomUUID());
         return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need(), stage,
-                publisher.maxBytes(), fetchDeadline, reserve.getAsLong(), limits, () -> givenUp(attempt));
+                publisher.maxBytes(), fetchDeadline, left, limits, () -> givenUp(attempt));
     }
 
     private TermIndex publishFetched(CheckpointStage.Staged staged) throws IOException, InterruptedException {

@@ -294,7 +294,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 // As in an install.
                 var rebuild = rebuildSettings(raftProperties, directory, limits.restarts().leftByImage(
                                 limitsKey(group, ownership), mostToStart(raftProperties, debtLimits),
-                                storageReserve(raftProperties), storage::usable),
+                                storageReserve(raftProperties)),
                         limits, hosting == null ? () -> false : hosting.baseNotNeeded());
                 String resetToken = raftProperties.get(REBUILD_LIMIT_RESET_KEY);
                 if (resetToken != null) {
@@ -422,8 +422,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                         beforeWrite, Duration.ofSeconds(60), Duration.ofMillis(reloadDeadline));
                 var space = storage;
                 long most = mostToStart(raftProperties, debtLimits);
-                install.useRoom(() -> limits.restarts().leftByImage(limitsKey(group, ownership), most,
-                        storageReserve(raftProperties), space::usable), () -> space.hasFree(space.reserveBytes()));
+                install.useRoom(limits.restarts().leftByImage(limitsKey(group, ownership), most,
+                        storageReserve(raftProperties)), () -> space.hasFree(space.reserveBytes()));
                 install.useLimits(limits);
                 machine.useInstall(install);
             }
@@ -655,9 +655,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             java.util.function.BooleanSupplier givenUp) {
         var properties = properties(directory, 0, tuning);
         long most = mostToStart(properties, replayDebtLimits(properties));
-        var volume = StorageSpace.volume(directory);
         return sourceFrom(addresses, localId, directory, tuning, limits, limits.rebuilds(), ByteString.EMPTY, null,
-                givenUp, () -> limits.restarts().leftByImage(range, most, storageReserve(properties), volume));
+                givenUp, limits.restarts().leftByImage(range, most, storageReserve(properties)));
     }
 
     /**
@@ -672,13 +671,13 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         }
         long reserve = storageReserve(properties(directory, 0, tuning));
         return sourceFrom(List.of(address), localId, directory, tuning, limits, limits.copies(), preparedId,
-                Duration.ofMillis(deadline), givenUp, () -> limits.restarts().reserve(reserve));
+                Duration.ofMillis(deadline), givenUp, free -> limits.restarts().reserve(reserve));
     }
 
     private static SuccessorDirectory.Source sourceFrom(List<String> addresses, RaftPeerId localId, Path directory,
             Consumer<RaftProperties> tuning, ProcessLimits limits, Turns turns, ByteString preparedId,
-            Duration fromTurn, java.util.function.BooleanSupplier givenUp, java.util.function.LongSupplier left) {
-        var settings = rebuildSettings(properties(directory, 0, tuning), directory, 0, limits, givenUp);
+            Duration fromTurn, java.util.function.BooleanSupplier givenUp, java.util.function.LongUnaryOperator left) {
+        var settings = rebuildSettings(properties(directory, 0, tuning), directory, left, limits, givenUp);
         return (identity, stage, maxBytes, known) -> {
             long asked = System.nanoTime();
             IOException failure = null;
@@ -693,7 +692,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                     try {
                         return CheckpointFetcher.fetch(address, identity, localId.toString(), 1, stage, maxBytes,
                                 settings.idleTimeout(), Duration.ofNanos(Math.max(1, until - System.nanoTime())),
-                                left.getAsLong(), limits, givenUp, new CheckpointFetcher.Wish(preparedId, known));
+                                left, limits, givenUp, new CheckpointFetcher.Wish(preparedId, known));
                     } catch (IOException failed) {
                         if (StorageErrors.isIoError(failed) || failed instanceof CheckpointFetcher.KnownDamaged) {
                             throw failed;
@@ -712,8 +711,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         };
     }
 
-    private static BaseRebuild.Settings rebuildSettings(RaftProperties properties, Path directory, long reserveBytes,
-            ProcessLimits limits, java.util.function.BooleanSupplier givenUp) {
+    private static BaseRebuild.Settings rebuildSettings(RaftProperties properties, Path directory,
+            java.util.function.LongUnaryOperator left, ProcessLimits limits, java.util.function.BooleanSupplier givenUp) {
         String mode = properties.get(REBUILD_KEY, "automatic");
         if (!mode.equals("automatic") && !mode.equals("never")) {
             throw new IllegalArgumentException("The rebuild mode must be automatic or never");
@@ -729,7 +728,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         Consumer<String> standard = BaseRebuild.Settings.standardError();
         Consumer<String> events = seam == null ? standard : standard.andThen(seam.events());
         return new BaseRebuild.Settings(mode.equals("automatic"), Duration.ofMillis(idle), Duration.ofMillis(deadline),
-                reserveBytes, limits, java.time.Clock.systemUTC(), seam == null ? step -> {} : seam.hook(), events, givenUp);
+                left, limits, java.time.Clock.systemUTC(), seam == null ? step -> {} : seam.hook(), events, givenUp);
     }
 
     /**
@@ -1159,7 +1158,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         while (reporting) {
             checkDebtMark();
             noteRestartNeed();
-            stateMachine.releaseCompaction(this::aboveReserve);
+            stateMachine.releaseCompaction(this::roomToCompact);
             if (stateMachine.requestCheckpointForLogEntries()) {
                 sendSnapshotRequest();
             }
@@ -1246,9 +1245,21 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 : ReplayDebt.sample(division().getRaftStorage().getStorageDir().getCurrentDir().toPath(), index);
     }
 
-    private boolean aboveReserve() {
+    /**
+     * Whether RocksDB may compact again after the replay of a start. The first compactions take up to {@code bytes}, and
+     * the node must be able to start again after them. It need not be above its reserve: a store that never compacts
+     * grows with every value that it replaces, so a node just below the reserve would fill up.
+     */
+    private boolean roomToCompact(long bytes) {
         var space = storage;
-        return space != null && space.hasFree(space.reserveBytes());
+        var limits = this.limits;
+        try {
+            return space != null && limits != null && limits.restarts().mayCompact(limitsKey, bytes, mostToStart,
+                    space.reserveBytes(), space::usable);
+        } catch (RuntimeException unavailable) {
+            // Asked again on the next round.
+            return false;
+        }
     }
 
     /** ADR 0007: an I/O error reading the Raft log directory is not retried. Anything else is sampled again. */

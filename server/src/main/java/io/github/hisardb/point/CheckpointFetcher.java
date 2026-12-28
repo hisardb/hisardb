@@ -23,6 +23,7 @@ import java.time.Duration;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongUnaryOperator;
 
 /**
  * Receives a peer's published checkpoint into a new stage directory and verifies it (ADR 0003). Nothing becomes
@@ -133,23 +134,23 @@ final class CheckpointFetcher {
     /** Fetches from {@code target} into {@code stage}, which must not exist. */
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
             Path stage, long maxBytes, Duration deadline) throws IOException {
-        return fetch(target, identity, requesterId, minimumIndex, stage, maxBytes, deadline, SPACE_MARGIN,
+        return fetch(target, identity, requesterId, minimumIndex, stage, maxBytes, deadline, free -> 0,
                 ProcessLimits.single(), () -> false);
     }
 
     /**
-     * Like the variant above, but the image is accepted only if at least {@code reserveBytes} stay free after it
+     * Like the variant above, but the image is accepted only if at least {@code left} stays free after it
      * (ADR 0006 decision 8), and never less than the fixed margin. What has not arrived yet is claimed in
      * {@code limits}, so that no other voter of the process uses it meanwhile. The wait for that ends with the deadline
      * or when {@code givenUp} says so.
      */
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
-            Path stage, long maxBytes, Duration deadline, long reserveBytes, ProcessLimits limits,
+            Path stage, long maxBytes, Duration deadline, LongUnaryOperator left, ProcessLimits limits,
             java.util.function.BooleanSupplier givenUp) throws IOException {
         long until = System.nanoTime() + deadline.toNanos();
         try (Stream stream = open(target, identity, requesterId, minimumIndex, deadline)) {
-            return receive(stream.responses, identity, minimumIndex, stage, maxBytes, Math.max(SPACE_MARGIN,
-                    reserveBytes), limits, () -> System.nanoTime() - until >= 0 || givenUp.getAsBoolean(), givenUp,
+            return receive(stream.responses, identity, minimumIndex, stage, maxBytes, StorageSpace.volume(parent(stage)),
+                    withMargin(left), limits, () -> System.nanoTime() - until >= 0 || givenUp.getAsBoolean(), givenUp,
                     Wish.MEMBER);
         } catch (StatusRuntimeException failed) {
             CheckpointStage.deleteTree(stage);
@@ -164,21 +165,21 @@ final class CheckpointFetcher {
      * stalled peer is left. {@code deadline} still bounds the whole call.
      */
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
-            Path stage, long maxBytes, Duration idle, Duration deadline, long reserveBytes, ProcessLimits limits)
+            Path stage, long maxBytes, Duration idle, Duration deadline, LongUnaryOperator left, ProcessLimits limits)
             throws IOException {
-        return fetch(target, identity, requesterId, minimumIndex, stage, maxBytes, idle, deadline, reserveBytes, limits,
+        return fetch(target, identity, requesterId, minimumIndex, stage, maxBytes, idle, deadline, left, limits,
                 () -> false);
     }
 
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
-            Path stage, long maxBytes, Duration idle, Duration deadline, long reserveBytes, ProcessLimits limits,
+            Path stage, long maxBytes, Duration idle, Duration deadline, LongUnaryOperator left, ProcessLimits limits,
             java.util.function.BooleanSupplier givenUp) throws IOException {
-        return fetch(target, identity, requesterId, minimumIndex, stage, maxBytes, idle, deadline, reserveBytes, limits,
+        return fetch(target, identity, requesterId, minimumIndex, stage, maxBytes, idle, deadline, left, limits,
                 givenUp, Wish.MEMBER);
     }
 
     static CheckpointStage.Staged fetch(String target, Identity identity, String requesterId, long minimumIndex,
-            Path stage, long maxBytes, Duration idle, Duration deadline, long reserveBytes, ProcessLimits limits,
+            Path stage, long maxBytes, Duration idle, Duration deadline, LongUnaryOperator left, ProcessLimits limits,
             java.util.function.BooleanSupplier givenUp, Wish wish) throws IOException {
         long until = System.nanoTime() + deadline.toNanos();
         var watchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
@@ -222,8 +223,8 @@ final class CheckpointFetcher {
                 }
             };
             try {
-                return receive(watched, identity, minimumIndex, stage, maxBytes, Math.max(SPACE_MARGIN, reserveBytes),
-                        limits, () -> System.nanoTime() - until >= 0 || givenUp.getAsBoolean(), givenUp, wish);
+                return receive(watched, identity, minimumIndex, stage, maxBytes, StorageSpace.volume(parent(stage)),
+                        withMargin(left), limits, () -> System.nanoTime() - until >= 0 || givenUp.getAsBoolean(), givenUp, wish);
             } catch (StatusRuntimeException failed) {
                 CheckpointStage.deleteTree(stage);
                 throw new StorageErrors.TransferFailed((idled.get() ? "The peer sent nothing for " + idle.toMillis()
@@ -245,25 +246,26 @@ final class CheckpointFetcher {
 
     static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
             long minimumIndex, Path stage, long maxBytes, long freeAfter) throws IOException {
-        return receive(stream, identity, minimumIndex, stage, maxBytes, freeAfter, ProcessLimits.single(), () -> false,
-                () -> false, Wish.MEMBER);
+        return receive(stream, identity, minimumIndex, stage, maxBytes, StorageSpace.volume(parent(stage)),
+                free -> freeAfter, ProcessLimits.single(), () -> false, () -> false, Wish.MEMBER);
     }
 
-    static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
-            long minimumIndex, Path stage, long maxBytes, long freeAfter, ProcessLimits limits,
-            java.util.function.BooleanSupplier late, java.util.function.BooleanSupplier givenUp, Wish wish) throws IOException {
-        var volume = StorageSpace.volume(stage.toAbsolutePath().getParent());
-        return receive(stream, identity, minimumIndex, stage, maxBytes, () -> volume.getAsLong() - freeAfter, limits, late,
-                givenUp, wish);
+    private static Path parent(Path stage) {
+        return stage.toAbsolutePath().getParent();
+    }
+
+    private static LongUnaryOperator withMargin(LongUnaryOperator left) {
+        return free -> Math.max(SPACE_MARGIN, left.applyAsLong(free));
     }
 
     /**
-     * {@code room} is how many bytes the image may take now. {@code late} ends the waits before the last byte. After it
+     * {@code left} is what must stay free of the {@code usable} bytes, asked before each claim: other voters may have
+     * started and logs may have grown since the fetch began. {@code late} ends the waits before the last byte. After it
      * only {@code givenUp} does: an image that is here is not thrown away because its transfer took long.
      */
     static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
-            long minimumIndex, Path stage, long maxBytes, java.util.function.LongSupplier room, ProcessLimits limits,
-            java.util.function.BooleanSupplier late, java.util.function.BooleanSupplier givenUp, Wish wish) throws IOException {
+            long minimumIndex, Path stage, long maxBytes, java.util.function.LongSupplier usable, LongUnaryOperator left,
+            ProcessLimits limits, java.util.function.BooleanSupplier late, java.util.function.BooleanSupplier givenUp, Wish wish) throws IOException {
         Files.createDirectory(stage);
         try {
             CheckpointManifest manifest = receiveHeader(stream, identity, minimumIndex, stage, maxBytes);
@@ -274,17 +276,18 @@ final class CheckpointFetcher {
                 if (wish.inAdvance()) {
                     // It may take hours. A claim keeps off the compaction of every voter of this node, so it covers one
                     // file, and a step that waits goes first.
-                    if (room.getAsLong() < bytes) {
+                    long free = usable.getAsLong();
+                    if (free - left.applyAsLong(free) < bytes) {
                         throw noRoom();
                     }
                     for (var file : arriving) {
                         limits.letStepGoFirst(late);
-                        try (var space = limits.claim(room, file.length(), late)) {
+                        try (var space = limits.claim(usable, left, file.length(), late)) {
                             receiveFile(stream, file, data.resolve(file.name()), space);
                         }
                     }
                 } else {
-                    try (var space = limits.claim(room, bytes, late)) {
+                    try (var space = limits.claim(usable, left, bytes, late)) {
                         for (var file : arriving) {
                             receiveFile(stream, file, data.resolve(file.name()), space);
                         }

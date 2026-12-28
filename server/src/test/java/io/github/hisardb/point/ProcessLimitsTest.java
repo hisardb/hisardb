@@ -185,28 +185,28 @@ class ProcessLimitsTest {
         var limits = ProcessLimits.shared(2, new RaftProperties());
         try (limits) {
             var free = new java.util.concurrent.atomic.AtomicLong(100);
-            try (var image = limits.claim(free::get, 70, () -> false)) {
-                assertNull(limits.claim(free::get, 31, () -> false));
+            try (var image = limits.claim(free::get, now -> 0, 70, () -> false)) {
+                assertNull(limits.claim(free::get, now -> 0, 31, () -> false));
                 assertFalse(limits.beginStep(), "no compaction while an image arrives");
                 // 50 bytes of the image arrive: the volume shows them, and the claim shrinks with them.
                 free.set(50);
                 image.used(50);
-                limits.claim(free::get, 30, () -> false).close();
-                assertNull(limits.claim(free::get, 31, () -> false));
+                limits.claim(free::get, now -> 0, 30, () -> false).close();
+                assertNull(limits.claim(free::get, now -> 0, 31, () -> false));
                 assertFalse(limits.idle());
             }
-            limits.claim(free::get, 50, () -> false).close();
+            limits.claim(free::get, now -> 0, 50, () -> false).close();
             assertTrue(limits.idle());
 
             // An image that comes while a step runs waits for it, and no further step starts before it.
             assertTrue(limits.beginStep());
             assertFalse(limits.beginStep());
-            var arrives = new java.util.concurrent.FutureTask<>(() -> limits.claim(free::get, 50, () -> false));
+            var arrives = new java.util.concurrent.FutureTask<>(() -> limits.claim(free::get, now -> 0, 50, () -> false));
             var thread = Thread.ofPlatform().start(arrives);
             while (thread.getState() != Thread.State.TIMED_WAITING) {
                 Thread.sleep(1);
             }
-            assertThrows(RatisPointNode.UnavailableException.class, () -> limits.claim(free::get, 50, () -> true));
+            assertThrows(RatisPointNode.UnavailableException.class, () -> limits.claim(free::get, now -> 0, 50, () -> true));
             limits.endStep();
             try (var image = arrives.get()) {
                 assertFalse(limits.beginStep());
@@ -217,17 +217,51 @@ class ProcessLimitsTest {
         }
     }
 
+    /** A voter that is admitted while an image asks for room leaves less for it. */
+    @Test
+    void anImageCountsTheVotersThatWereAdmittedBeforeItsClaim() throws Exception {
+        try (var limits = ProcessLimits.shared(3, new RaftProperties())) {
+            var room = limits.restarts();
+            long mib = 1L << 20;
+            long base = 1L << 30;
+            var voters = java.util.stream.IntStream.range(0, 3).mapToObj(i -> org.apache.ratis.protocol.RaftGroupId.valueOf(
+                    new java.util.UUID(1, i))).toList();
+            voters.forEach(voter -> room.announce(voter, 200 * mib));
+            long need = room.need(200 * mib);
+            long free = 2 * need + 10 * mib;
+            var left = room.leftByImage(voters.get(0), Long.MAX_VALUE, base);
+            assertEquals(need, left.applyAsLong(free), "nobody has started");
+            limits.claim(() -> free, left, need, () -> false).close();
+
+            var admitted = new AtomicBoolean();
+            // The second voter starts between the look at the volume and the claim.
+            assertNull(limits.claim(() -> {
+                if (admitted.compareAndSet(false, true)) {
+                    try {
+                        room.admit(voters.get(1), 200 * mib, Long.MAX_VALUE, base, () -> 4 * free, false, () -> false);
+                    } catch (java.io.IOException impossible) {
+                        throw new java.io.UncheckedIOException(impossible);
+                    }
+                }
+                return free;
+            }, left, need, () -> false));
+            assertTrue(limits.idle());
+            room.ended(voters.get(1));
+            limits.claim(() -> free, left, need, () -> false).close();
+        }
+    }
+
     /** A copy that takes hours claims file by file, and a compaction step that it kept off runs between two files. */
     @Test
     void aCopyInAdvanceLetsAWaitingStepGoFirst() throws Exception {
         try (var limits = ProcessLimits.shared(2, new RaftProperties())) {
             limits.letStepGoFirst(() -> fail("nobody waits"));
-            try (var file = limits.claim(() -> 100, 10, () -> false)) {
+            try (var file = limits.claim(() -> 100, now -> 0, 10, () -> false)) {
                 assertFalse(limits.beginStep());
             }
             var next = new java.util.concurrent.FutureTask<>(() -> {
                 limits.letStepGoFirst(() -> false);
-                return limits.claim(() -> 100, 10, () -> false);
+                return limits.claim(() -> 100, now -> 0, 10, () -> false);
             });
             Thread.ofPlatform().start(next);
             Thread.sleep(200);
@@ -238,7 +272,7 @@ class ProcessLimitsTest {
             limits.letStepGoFirst(() -> fail("the step had its turn"));
 
             // A step that is not needed any more does not hold the copy up for good.
-            try (var file = limits.claim(() -> 100, 10, () -> false)) {
+            try (var file = limits.claim(() -> 100, now -> 0, 10, () -> false)) {
                 assertFalse(limits.beginStep());
             }
             limits.letStepGoFirst(() -> false);

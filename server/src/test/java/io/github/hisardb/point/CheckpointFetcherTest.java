@@ -257,7 +257,7 @@ class CheckpointFetcherTest {
 
     private CheckpointStage.Staged receive(List<CheckpointFetchResponse> messages, Path stage, ByteString preparedId,
             CheckpointFetcher.Known known) throws IOException {
-        return CheckpointFetcher.receive(messages.iterator(), IDENTITY, 0, stage, LIMIT, 1L << 20, ProcessLimits.single(), () -> false,
+        return CheckpointFetcher.receive(messages.iterator(), IDENTITY, 0, stage, LIMIT, () -> LIMIT, free -> 0, ProcessLimits.single(), () -> false,
                 () -> false, new CheckpointFetcher.Wish(preparedId, known));
     }
 
@@ -317,7 +317,7 @@ class CheckpointFetcherTest {
             var asked = new java.util.concurrent.atomic.AtomicInteger();
             Path stage = temp.resolve("unwanted-" + asks);
             var failure = assertThrows(RatisPointNode.UnavailableException.class, () -> CheckpointFetcher.receive(left,
-                    IDENTITY, 0, stage, LIMIT, 1L << 20, ProcessLimits.single(), () -> false,
+                    IDENTITY, 0, stage, LIMIT, () -> LIMIT, free -> 0, ProcessLimits.single(), () -> false,
                     () -> !left.hasNext() && asked.getAndIncrement() >= asks, CheckpointFetcher.Wish.MEMBER));
             assertTrue(failure.getMessage().contains("not wanted"), failure.getMessage());
             assertEquals(asks + 1, asked.get());
@@ -329,8 +329,8 @@ class CheckpointFetcherTest {
     @Test
     void anImageThatHasArrivedIsNotLate() throws Exception {
         var left = messages().iterator();
-        CheckpointFetcher.receive(left, IDENTITY, 0, temp.resolve("late"), LIMIT, () -> LIMIT, ProcessLimits.single(),
-                () -> !left.hasNext(), () -> false, CheckpointFetcher.Wish.MEMBER);
+        CheckpointFetcher.receive(left, IDENTITY, 0, temp.resolve("late"), LIMIT, () -> LIMIT, free -> 0,
+                ProcessLimits.single(), () -> !left.hasNext(), () -> false, CheckpointFetcher.Wish.MEMBER);
     }
 
     /** A copy in advance needs the room for all of it before the first file. */
@@ -343,15 +343,30 @@ class CheckpointFetcherTest {
         var tooMuch = messages();
         var left = tooMuch.iterator();
         assertThrows(StorageSpace.SpaceLow.class, () -> CheckpointFetcher.receive(left, IDENTITY, 0, stage, LIMIT,
-                () -> all - 1, ProcessLimits.single(), () -> false, () -> false, wish));
+                () -> all - 1, free -> 0, ProcessLimits.single(), () -> false, () -> false, wish));
         assertFalse(Files.exists(stage));
         int remaining = 0;
         for (; left.hasNext(); left.next()) {
             remaining++;
         }
         assertEquals(tooMuch.size() - 1, remaining);
-        CheckpointFetcher.receive(stream(), IDENTITY, 0, stage, LIMIT, () -> all, ProcessLimits.single(), () -> false,
-                () -> false, wish);
+        CheckpointFetcher.receive(stream(), IDENTITY, 0, stage, LIMIT, () -> all, free -> 0, ProcessLimits.single(),
+                () -> false, () -> false, wish);
+    }
+
+    /** What must stay free can grow while a copy arrives for hours, because the logs of the voters do. */
+    @Test
+    void aCopyAsksForEachFileWhatMustStayFree() throws Exception {
+        assertTrue(files().size() > 1);
+        var wish = new CheckpointFetcher.Wish(id(1, 1), CheckpointFetcher.Known.NOTHING);
+        var asked = new java.util.concurrent.atomic.AtomicInteger();
+        Path stage = temp.resolve("grown");
+        // The first question is about the whole image, the second one about its first file.
+        assertThrows(StorageSpace.SpaceLow.class, () -> CheckpointFetcher.receive(stream(), IDENTITY, 0, stage, LIMIT,
+                () -> LIMIT, free -> asked.incrementAndGet() <= 2 ? 0 : free, ProcessLimits.single(), () -> false,
+                () -> false, wish));
+        assertEquals(3, asked.get());
+        assertFalse(Files.exists(stage));
     }
 
     private void assertDoesNotThrowReceive(long minimum, String name) throws Exception {

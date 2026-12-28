@@ -256,13 +256,13 @@ class CopyInAdvanceIT {
                 for (var stranger : List.of(ByteString.EMPTY, ByteString.copyFromUtf8("short"))) {
                     denied(() -> CheckpointFetcher.fetch(address, identity,
                             "stranger", 0, directory.resolve("stranger"), 1L << 30, Duration.ofSeconds(10),
-                            Duration.ofSeconds(30), 0, ProcessLimits.single(), () -> false,
+                            Duration.ofSeconds(30), free -> 0, ProcessLimits.single(), () -> false,
                             new CheckpointFetcher.Wish(stranger, CheckpointFetcher.Known.NOTHING)));
                 }
                 var other = LocalCheckpoints.identity(group, cluster.incarnation);
                 denied(() -> CheckpointFetcher.fetch(address, other, "stranger", 0,
-                        directory.resolve("stranger"), 1L << 30, Duration.ofSeconds(10), Duration.ofSeconds(30), 0,
-                        ProcessLimits.single(), () -> false, new CheckpointFetcher.Wish(id, CheckpointFetcher.Known.NOTHING)));
+                        directory.resolve("stranger"), 1L << 30, Duration.ofSeconds(10), Duration.ofSeconds(30),
+                        free -> 0, ProcessLimits.single(), () -> false, new CheckpointFetcher.Wish(id, CheckpointFetcher.Known.NOTHING)));
             }
 
             // The source does not hear of the end, so its side of the copy goes on.

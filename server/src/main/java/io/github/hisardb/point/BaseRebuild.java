@@ -57,14 +57,16 @@ final class BaseRebuild {
 
     /**
      * How rebuilds run. {@code automatic} false refuses every rebuild ({@code hisardb.point.rebuild: never}).
-     * {@code events} receives the fixed-prefix event lines. {@code givenUp} says that the voter does not need the base any
+     * {@code left} is what an image must leave free of what is free now. {@code events} receives the fixed-prefix event lines. {@code givenUp} says that the voter does not need the base any
      * more, because it goes on in a later group of its range or closes.
      */
-    record Settings(boolean automatic, Duration idleTimeout, Duration deadline, long reserveBytes, ProcessLimits limits,
+    record Settings(boolean automatic, Duration idleTimeout, Duration deadline,
+            java.util.function.LongUnaryOperator left, ProcessLimits limits,
             Clock clock, Hook hook, Consumer<String> events, java.util.function.BooleanSupplier givenUp) {
         Settings {
             Objects.requireNonNull(idleTimeout, "idleTimeout");
             Objects.requireNonNull(deadline, "deadline");
+            Objects.requireNonNull(left, "left");
             Objects.requireNonNull(limits, "limits");
             Objects.requireNonNull(clock, "clock");
             Objects.requireNonNull(hook, "hook");
@@ -289,14 +291,14 @@ final class BaseRebuild {
             throws IOException {
         try {
             return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage, maxBytes,
-                    settings.idleTimeout(), remaining, settings.reserveBytes(), settings.limits(), settings.givenUp());
+                    settings.idleTimeout(), remaining, settings.left(), settings.limits(), settings.givenUp());
         } catch (StorageSpace.SpaceLow low) {
             // The set-aside roots are only diagnostic: free their space and try once more.
             if (!clearDamaged(voterRoot)) {
                 throw low;
             }
             return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need, stage, maxBytes,
-                    settings.idleTimeout(), remaining, settings.reserveBytes(), settings.limits(), settings.givenUp());
+                    settings.idleTimeout(), remaining, settings.left(), settings.limits(), settings.givenUp());
         }
     }
 

@@ -7,6 +7,7 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
+import java.util.function.LongUnaryOperator;
 import org.apache.ratis.protocol.RaftGroupId;
 
 /**
@@ -41,6 +42,8 @@ final class RestartRoom {
     static final Duration QUIET = Duration.ofSeconds(60);
     /** How long a voter that was announced goes before a later one although it has not asked yet. */
     static final Duration ANNOUNCED = Duration.ofSeconds(60);
+    /** How long the first compactions after a start count. RocksDB begins them at once. */
+    static final Duration COMPACTS = Duration.ofSeconds(60);
     /** A replay that went on by less than this is no news for those that wait. */
     private static final long PROGRESS_BYTES = 1L << 20;
 
@@ -50,6 +53,9 @@ final class RestartRoom {
         private long log;
         /** What the voter may still take, or -1 while it does not run. */
         private long claim = -1;
+        /** What the first compactions after its start may still take, and when they were allowed. */
+        private long compaction;
+        private long compactsSince;
         private long leastUnapplied = Long.MAX_VALUE;
         /** What it needs to start, while it waits for that. */
         private long need;
@@ -171,19 +177,53 @@ final class RestartRoom {
      * be able to start again, one voter after the other.
      *
      * @param most see {@link #admit}
+     * @return what must stay free, for what is free now
      */
-    long leftByImage(RaftGroupId voter, long most, long base, LongSupplier usable) {
+    LongUnaryOperator leftByImage(RaftGroupId voter, long most, long base) {
+        return free -> {
+            synchronized (this) {
+                long reserve = reserve(base);
+                return free >= reserve ? reserve : Math.min(reserve, toStartAgain(most) + othersMayTake(voter));
+            }
+        };
+    }
+
+    /** What the node needs to start one voter after the other. */
+    private long toStartAgain(long most) {
+        long largest = need(0);
+        for (var entry : entries.values()) {
+            largest = Math.max(largest, need(entry.log));
+        }
+        return Math.min(most, largest);
+    }
+
+    /**
+     * Whether the store of a voter that has replayed its log may compact by itself again, which takes {@code bytes} at
+     * first. The node must be able to start again after that, one voter after the other. It need not reach its reserve.
+     * If so, the bytes are not free for others for {@link #COMPACTS}.
+     *
+     * @param most see {@link #admit}
+     * @param reserve the reserve of the node, which is enough in any case
+     */
+    boolean mayCompact(RaftGroupId voter, long bytes, long most, long reserve, LongSupplier usable) {
+        final long seen;
+        synchronized (this) {
+            seen = version;
+        }
+        long arriving = images.getAsLong();
         long free = usable.getAsLong();
         synchronized (this) {
-            long reserve = reserve(base);
-            if (free >= reserve) {
-                return reserve;
+            var entry = entries.get(voter);
+            if (seen != version || entry == null || entry.claim < 0) {
+                return false;
             }
-            long largest = need(0);
-            for (var entry : entries.values()) {
-                largest = Math.max(largest, need(entry.log));
+            long left = Math.min(reserve, toStartAgain(most) + othersMayTake(voter) + entry.claim);
+            if (free - Math.max(arriving, images.getAsLong()) - left < bytes) {
+                return false;
             }
-            return Math.min(reserve, Math.min(most, largest) + othersMayTake(voter));
+            entry.compaction = bytes;
+            entry.compactsSince = clock.getAsLong();
+            return true;
         }
     }
 
@@ -191,7 +231,7 @@ final class RestartRoom {
         long bytes = 0;
         for (var other : entries.entrySet()) {
             if (!other.getKey().equals(voter)) {
-                bytes += Math.max(0, other.getValue().claim);
+                bytes += Math.max(0, other.getValue().claim) + other.getValue().compaction;
             }
         }
         return bytes;
@@ -292,6 +332,10 @@ final class RestartRoom {
         long claim = replayBytes(unapplied) + walBytes;
         boolean lower = claim < entry.claim;
         entry.claim = claim;
+        if (entry.compaction > 0 && clock.getAsLong() - entry.compactsSince >= COMPACTS.toNanos()) {
+            entry.compaction = 0;
+            lower = true;
+        }
         if (lower) {
             version++;
             notifyAll();
@@ -308,8 +352,14 @@ final class RestartRoom {
         var entry = entries.get(voter);
         if (entry != null && entry.claim >= 0) {
             entry.claim = -1;
+            entry.compaction = 0;
             changed();
         }
+    }
+
+    /** See the field. */
+    synchronized long version() {
+        return version;
     }
 
     private void changed() {
