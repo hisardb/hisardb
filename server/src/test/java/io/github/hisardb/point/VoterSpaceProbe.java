@@ -495,6 +495,10 @@ public final class VoterSpaceProbe {
                 try {
                     while (true) {
                         samples.add(new long[] {System.currentTimeMillis(), usable()});
+                        for (int n = 1; mode != null && n < NODES; n++) {
+                            leastOfOthers[n] = Math.min(leastOfOthers[n],
+                                    Files.getFileStore(others.resolve("node-" + n)).getUsableSpace());
+                        }
                         Thread.sleep(10);
                     }
                 } catch (IOException | InterruptedException ended) {
@@ -503,7 +507,16 @@ public final class VoterSpaceProbe {
             });
         }
 
+        /** The least free space of the other nodes, whose volumes are their own only if these are filled. */
+        private final long[] leastOfOthers = {Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE};
+        private String mode;
+
+        private String others() {
+            return "least of the other nodes " + leastOfOthers[1] / MIB + " and " + leastOfOthers[2] / MIB + " MiB";
+        }
+
         void fillVolumes() throws Exception {
+            mode = "full";
             sample();
             for (int n = 0; n < NODES; n++) {
                 open(n);
@@ -544,8 +557,8 @@ public final class VoterSpaceProbe {
                     say("the nodes answer", all("state").toString());
                 }
                 quiet();
-                System.out.printf("All voters serve %.1f s after the start%n",
-                        (System.currentTimeMillis() - restarted) / 1e3);
+                System.out.printf("All voters serve %.1f s after the start; free at the least %d MiB, %s%n",
+                        (System.currentTimeMillis() - restarted) / 1e3, least(restarted) / MIB, others());
                 Thread.sleep(5_000);
                 say(checkpoints + " checkpoints, restart of all nodes", "free before " + before / MIB + ", least "
                         + least(restarted) / MIB + " MiB; " + all("state"));
@@ -558,7 +571,7 @@ public final class VoterSpaceProbe {
                 }
             }
             Thread.sleep(40_000);
-            say("end", "least of all " + least(0) / MIB + " MiB; " + all("state"));
+            say("end", "least of all " + least(0) / MIB + " MiB, " + others() + "; " + all("state"));
         }
 
         private static final String BALLAST = "ballast";
