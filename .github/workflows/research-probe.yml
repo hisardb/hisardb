@@ -389,8 +389,17 @@ jobs:
           done
           # One disk carries three nodes. Without the syncs it keeps up, and what the files take is the same.
           sudo apt-get install -y -q eatmydata > /dev/null
+          # The runs take up to 15 minutes. One that hangs shows what its nodes do.
+          (
+            sleep 1150
+            free -m; df -h | grep loop
+            for node in $(pgrep -f 'VoterSpaceProbe node'); do
+              jstat -gcutil "$node"
+              jstack "$node" > "$RUNNER_TEMP/stack-$node"
+            done
+          ) > "$RUNNER_TEMP/hang.txt" 2>&1 &
           # shellcheck disable=SC2086
-          timeout 60m eatmydata java --enable-native-access=ALL-UNNAMED -Xmx1g $properties \
+          timeout 20m eatmydata java --enable-native-access=ALL-UNNAMED -Xmx1g $properties \
             -cp "server/target/test-classes:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
             io.github.hisardb.point.VoterSpaceProbe "$mode" "$RUNNER_TEMP/measured/node" "$RUNNER_TEMP/others" \
             "$voters" "$live" "$value" "$seconds" 2>&1 \
@@ -398,7 +407,10 @@ jobs:
           grep '^[0-9]' "$RUNNER_TEMP/result.txt" >> "$GITHUB_STEP_SUMMARY"
       - name: Show the end of the consoles
         if: failure()
-        run: df -h; tail -n 40 /tmp/voter-space-*.log | cut -c1-400
+        run: |
+          cat "$RUNNER_TEMP/hang.txt"; df -h
+          for console in /tmp/voter-space-*.log; do grep -v -e '^SLF4J' -e '^WARNING' "$console" | tail -n 60 | cut -c1-400; done
+          for stack in "$RUNNER_TEMP"/stack-*; do echo "Stack $stack"; head -c 150000 "$stack"; done
 
   # What large pages of a scan cost the Gets and Puts of the same group (M2-07). samples is the number of machines.
   scan-page-load:
