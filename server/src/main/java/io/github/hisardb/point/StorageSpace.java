@@ -66,7 +66,7 @@ final class StorageSpace implements AutoCloseable {
         default void cancelCompaction() {}
     }
 
-    private final long reserveBytes;
+    private volatile LongSupplier reserve;
     private final long headroomBytes;
     private final boolean admission;
     private final LongSupplier clock;
@@ -86,8 +86,11 @@ final class StorageSpace implements AutoCloseable {
     private ScheduledExecutorService sampler;
     private boolean closed;
 
+    /** Test seam: the usable bytes of the volume that a directory and all below it seem to be on, by its path. */
+    static final java.util.Map<Path, LongSupplier> VOLUMES = new java.util.concurrent.ConcurrentHashMap<>();
+
     StorageSpace(Path root, long reserveBytes, long headroomBytes, boolean admission, Duration checkpointSpacing) {
-        this(() -> usableSpace(root), reserveBytes, headroomBytes, admission, checkpointSpacing, System::nanoTime);
+        this(volume(root), reserveBytes, headroomBytes, admission, checkpointSpacing, System::nanoTime);
     }
 
     StorageSpace(LongSupplier usable, long reserveBytes, long headroomBytes, boolean admission,
@@ -96,15 +99,20 @@ final class StorageSpace implements AutoCloseable {
             throw new IllegalArgumentException("The storage reserve and headroom must be non-negative");
         }
         this.usable = Objects.requireNonNull(usable, "usable");
-        this.reserveBytes = reserveBytes;
+        this.reserve = () -> reserveBytes;
         this.headroomBytes = headroomBytes;
         this.admission = admission;
         this.checkpointSpacingNanos = checkpointSpacing.toNanos();
         this.clock = clock;
     }
 
+    /** The reserve of the node, which follows the logs of its voters. It must not block. */
+    void useReserve(LongSupplier reserve) {
+        this.reserve = Objects.requireNonNull(reserve, "reserve");
+    }
+
     long reserveBytes() {
-        return reserveBytes;
+        return reserve.getAsLong();
     }
 
     long headroomBytes() {
@@ -126,7 +134,7 @@ final class StorageSpace implements AutoCloseable {
      */
     long roomAboveReserve() {
         try {
-            return Math.max(0, usable.getAsLong() - reserveBytes);
+            return Math.max(0, usable.getAsLong() - reserveBytes());
         } catch (RuntimeException unavailable) {
             return 0;
         }
@@ -151,10 +159,11 @@ final class StorageSpace implements AutoCloseable {
     }
 
     Level levelFor(long usableBytes) {
-        if (usableBytes < reserveBytes) {
+        long needed = reserveBytes();
+        if (usableBytes < needed) {
             return Level.CRITICAL;
         }
-        return usableBytes - reserveBytes < headroomBytes ? Level.LOW : Level.NORMAL;
+        return usableBytes - needed < headroomBytes ? Level.LOW : Level.NORMAL;
     }
 
     /** Takes a sample, updates the level and runs the actions the level asks for. Returns the new level. */
@@ -212,36 +221,29 @@ final class StorageSpace implements AutoCloseable {
         }
         if (now == Level.CRITICAL || (now == Level.LOW && command instanceof PointCommand.Put)) {
             throw new SpaceLow("Storage space is " + now.name().toLowerCase(java.util.Locale.ROOT)
-                    + " on the leader (" + lastUsable + " usable bytes, reserve " + reserveBytes + ", headroom "
+                    + " on the leader (" + lastUsable + " usable bytes, reserve " + reserveBytes() + ", headroom "
                     + headroomBytes + ")");
         }
     }
 
-    /** The usable bytes at the restart reserve check and the wall-clock time of that check. */
+    /** The usable bytes when a voter that starts again was admitted ({@link RestartRoom}) and the wall-clock time of that check. */
     record RestartCheck(long usableBytes, long atMillis) {}
 
     private volatile RestartCheck restartCheck;
 
-    /** The restart reserve check of this start, if it ran: what a restart may use from there is bounded by R. */
+    /** The check of this start, if it ran: what a restart may use from there is bounded by its need. */
     java.util.Optional<RestartCheck> restartCheck() {
         return java.util.Optional.ofNullable(restartCheck);
     }
 
-    /** ADR 0006 decision 7: before a restart builds its generation, at least the reserve must be free. */
-    void requireRestartReserve() throws IOException {
-        requireRestartReserve(reserveBytes);
+    void checkedForRestart(long usableBytes) {
+        lastUsable = usableBytes;
+        restartCheck = new RestartCheck(usableBytes, System.currentTimeMillis());
     }
 
-    /** With {@code needed} for this voter and those that start after it (ADR 0012 decision 4). */
-    void requireRestartReserve(long needed) throws IOException {
-        long bytes = usable.getAsLong();
-        lastUsable = bytes;
-        restartCheck = new RestartCheck(bytes, System.currentTimeMillis());
-        if (bytes < needed) {
-            throw new StorageErrors.CheckFailed(
-                    "Storage space below the restart reserve: " + bytes + " usable bytes, reserve "
-                    + needed);
-        }
+    /** The usable bytes, read now. */
+    long usable() {
+        return usable.getAsLong();
     }
 
     /** The voter's volume cannot hold the reserve plus the headroom: the node refuses to start. */
@@ -258,8 +260,8 @@ final class StorageSpace implements AutoCloseable {
 
     /**
      * Refuses a voter whose volume could never reach Normal: one whose total size is below {@code R + H}, and a new
-     * voter whose usable space is below {@code R + H}. A restarting voter needs only {@code R} usable bytes (decision 7,
-     * {@link #requireRestartReserve()}), so that a voter at Low can rejoin and let checkpoints and purges free space.
+     * voter whose usable space is below {@code R + H}. A restarting voter needs only what its own
+     * restart takes ({@link RestartRoom}), so that it can rejoin at any level and let checkpoints and purges free space.
      */
     static void requireVolume(Path directory, long reserveBytes, long headroomBytes, long usableNeeded,
             boolean creating) throws IOException {
@@ -311,6 +313,18 @@ final class StorageSpace implements AutoCloseable {
         if (sampler != null) {
             sampler.shutdownNow();
         }
+    }
+
+    /** The usable bytes of the volume of {@code root}, read at each call. */
+    static LongSupplier volume(Path root) {
+        if (!VOLUMES.isEmpty()) {
+            for (Path at = root.toAbsolutePath().normalize(); at != null; at = at.getParent()) {
+                if (VOLUMES.containsKey(at)) {
+                    return VOLUMES.get(at);
+                }
+            }
+        }
+        return () -> usableSpace(root);
     }
 
     static long usableSpace(Path root) {

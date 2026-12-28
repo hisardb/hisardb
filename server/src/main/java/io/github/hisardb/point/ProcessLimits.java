@@ -2,10 +2,7 @@ package io.github.hisardb.point;
 
 import java.io.IOException;
 import io.github.hisardb.placement.KeyspaceMap;
-import java.util.HashSet;
-import java.util.Set;
 import org.apache.ratis.conf.RaftProperties;
-import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.util.SizeInBytes;
 import org.rocksdb.LRUCache;
@@ -75,10 +72,9 @@ final class ProcessLimits implements AutoCloseable {
     private final HeldBytes heldAnswers = new HeldBytes(HeldBytes.MAX);
     private final ExtendedViews extendedViews = new ExtendedViews();
     private final LogEntries logEntries;
-    /** The voters whose need was checked when they started and that did not end since. Guarded by this. */
-    private final Set<RaftGroupId> admitted = new HashSet<>();
-    /** Free bytes that arriving images will still use, and that nobody else may count on. Guarded by this. */
-    private long claimed;
+    private final RestartRoom restarts;
+    /** Free bytes that arriving images will still use, and that nobody else may count on. Written under this. */
+    private volatile long claimed;
     /** Images that arrive or wait for a running compaction step. Guarded by this. */
     private int images;
     /** Whether a compaction step runs, which may use all the room it found. Guarded by this. */
@@ -125,6 +121,7 @@ final class ProcessLimits implements AutoCloseable {
         this.logEntries = logEntries;
         this.memory = memory;
         this.checkpoints = new Turns(checkpoints);
+        this.restarts = new RestartRoom(voters, memory, () -> claimed, System::nanoTime);
     }
 
     /** For a voter that has the process for itself: nothing is divided, and RocksDB and Ratis keep their defaults. */
@@ -225,29 +222,9 @@ final class ProcessLimits implements AutoCloseable {
         return handovers;
     }
 
-    /** What the voters need together of a size that each of them needs on the volume they share. */
-    long ofAll(long bytesOfOne) {
-        return Math.multiplyExact(bytesOfOne, voters);
-    }
-
-    /**
-     * What must be free for {@code group} to start: its own need and that of every voter that was not admitted yet. The
-     * space for those that were was found when they were, and they may have used it since. This admits the group, so
-     * voters may start at the same time.
-     */
-    synchronized long toStart(RaftGroupId group, long bytesOfOne) {
-        admitted.add(group);
-        return toStartAgain(bytesOfOne);
-    }
-
-    /** What must be free for a voter that runs now to start again. */
-    synchronized long toStartAgain(long bytesOfOne) {
-        return Math.multiplyExact(bytesOfOne, 1 + Math.max(0, voters - admitted.size()));
-    }
-
-    /** The group's voter ended or could not start. Its next start needs its share again. */
-    synchronized void ended(RaftGroupId group) {
-        admitted.remove(group);
+    /** What the voters need to start again, and which of them may. */
+    RestartRoom restarts() {
+        return restarts;
     }
 
     /**
@@ -267,8 +244,11 @@ final class ProcessLimits implements AutoCloseable {
                 }
                 wait(50);
             }
-            claims = room.getAsLong() - claimed >= bytes;
-            return claims ? new Claim(bytes) : null;
+            // So that no voter is admitted to the same space meanwhile.
+            synchronized (restarts) {
+                claims = room.getAsLong() - claimed >= bytes;
+                return claims ? new Claim(bytes) : null;
+            }
         } finally {
             if (!claims) {
                 images--;

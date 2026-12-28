@@ -61,7 +61,7 @@ The last columns are not a demand on an empty volume. If space gets short while 
 
 ## The rule on full volumes
 
-A prototype of the rule ([patch](../../scripts/research/VoterSpaceRule.patch)) ran with a volume of 16 GiB for each of the three nodes. The rule of today would refuse to start 12 voters there. The writers wrote new keys, first with checkpoints, then with all checkpoints held back until every Put was refused. Then all three nodes were killed at once and restarted.
+A prototype of the rule ([patch](https://github.com/hisardb/hisardb/blob/ec090ee/scripts/research/VoterSpaceRule.patch)) ran with a volume of 16 GiB for each of the three nodes. The rule of today would refuse to start 12 voters there. The writers wrote new keys, first with checkpoints, then with all checkpoints held back until every Put was refused. Then all three nodes were killed at once and restarted.
 
 | Voters | Values | Purge gap | Free on the measured node after the Puts stopped | Its reserve then | Least free space in the whole run |
 | --- | --- | --- | --- | --- | --- |

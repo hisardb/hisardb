@@ -60,29 +60,24 @@ class StorageSpaceTest {
         return space;
     }
 
-    /** ADR 0012 decision 4: a restart of the process needs the reserve of every voter that has not started yet. */
+    /** The reserve follows the logs of the node's voters, and the level with it. */
     @Test
-    void aRestartNeedsTheReserveOfTheVotersThatStartAfterIt() {
-        var limits = ProcessLimits.shared(3, new org.apache.ratis.conf.RaftProperties());
-        var groups = java.util.stream.Stream.generate(org.apache.ratis.protocol.RaftGroupId::randomId).limit(3).toList();
-        assertEquals(3 * R, limits.ofAll(R));
-        assertEquals(3 * R, limits.toStart(groups.get(0), R));
-        assertEquals(2 * R, limits.toStart(groups.get(1), R), "the space of the first was found with the check before");
-        assertEquals(2 * R, limits.toStart(groups.get(1), R), "asking again changes nothing");
-        assertEquals(R, limits.toStart(groups.get(2), R));
-        limits.ended(groups.get(1));
-        assertEquals(R, limits.toStart(groups.get(1), R), "a voter that restarts alone needs its own");
-        limits.ended(groups.get(0));
-        limits.ended(groups.get(1));
-        assertEquals(2 * R, limits.toStart(groups.get(1), R), "two that restart need theirs together");
-        assertEquals(R, limits.toStart(groups.get(0), R));
-        limits.close();
-
+    void theLevelFollowsAReserveThatGrows() {
         var space = space(true);
-        usable.set(2 * R - 1);
-        assertThrows(StorageErrors.CheckFailed.class, () -> space.requireRestartReserve(2 * R));
-        usable.set(2 * R);
-        assertDoesNotThrow(() -> space.requireRestartReserve(2 * R));
+        var reserve = new java.util.concurrent.atomic.AtomicLong(R);
+        space.useReserve(reserve::get);
+        usable.set(R + H);
+        assertEquals(StorageSpace.Level.NORMAL, space.sample());
+        reserve.set(R + 1);
+        assertEquals(StorageSpace.Level.LOW, space.sample());
+        assertEquals(H - 1, space.roomAboveReserve());
+        reserve.set(R + H + 1);
+        assertEquals(StorageSpace.Level.CRITICAL, space.sample());
+        assertEquals(0, space.roomAboveReserve());
+    }
+
+    @Test
+    void aNewVoterNeedsWhatTheOthersHaveNotTaken() {
         assertDoesNotThrow(() -> StorageSpace.requireVolume(24, 8, 12, 12, 8, true));
         assertThrows(StorageSpace.VolumeTooSmall.class, () -> StorageSpace.requireVolume(24, 7, 12, 12, 8, true));
     }
@@ -188,23 +183,13 @@ class StorageSpaceTest {
     }
 
     @Test
-    void theRestartPreflightNeedsTheReserve() throws IOException {
-        var space = space(false);
-        usable.set(R - 1);
-        var refused = assertThrows(IOException.class, space::requireRestartReserve);
-        assertTrue(refused.getMessage().contains("Storage space below the restart reserve"), refused::toString);
-        usable.set(R);
-        space.requireRestartReserve();
-    }
-
-    @Test
     void theVolumeMustHoldTheReserveAndHeadroom() throws IOException {
         long needed = 3 + 5;
         assertThrows(StorageSpace.VolumeTooSmall.class,
                 () -> StorageSpace.requireVolume(needed - 1, needed - 1, 3, 5, false));
         assertThrows(StorageSpace.VolumeTooSmall.class,
                 () -> StorageSpace.requireVolume(needed - 1, needed - 1, 3, 5, true));
-        // A new voter needs R + H free; a restart needs only the size, and decision 7 then asks for R.
+        // A new voter needs R + H free; a restart needs only the size, and then its own room.
         assertThrows(StorageSpace.VolumeTooSmall.class, () -> StorageSpace.requireVolume(needed, needed - 1, 3, 5, true));
         StorageSpace.requireVolume(needed, 0, 3, 5, false);
         StorageSpace.requireVolume(needed, needed, 3, 5, true);

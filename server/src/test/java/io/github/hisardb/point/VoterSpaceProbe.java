@@ -40,7 +40,8 @@ import org.apache.ratis.util.SizeInBytes;
  *
  * <p>{@code full} instead of {@code run} writes new keys until the volumes are full, and restarts all voters then, first
  * with checkpoints and then without. Each node needs a volume of its own, of the same size, because a follower cannot
- * refuse what the leader sends: {@code OTHERS_DIR/node-1} and {@code OTHERS_DIR/node-2}.
+ * refuse what the leader sends: {@code OTHERS_DIR/node-1} and {@code OTHERS_DIR/node-2}. With {@code space.left} the last
+ * restart finds only that many MiB free on each volume (M2-08): the rest is taken while no node runs.
  *
  * <p>Not a test: it does not run in the Maven build. See docs/research/2026-12-28-space-of-many-voters.md.
  */
@@ -93,8 +94,8 @@ public final class VoterSpaceProbe {
             RaftServerConfigKeys.Write.setByteLimit(properties, pending);
             RaftServerConfigKeys.Log.setQueueByteLimit(properties, (int) pending.getSize());
         }
-        // Ratis keeps this many entries that a base covers, 1,024 by default.
-        RaftServerConfigKeys.Log.setPurgeGap(properties, Integer.getInteger("space.purge-gap", 1024));
+        // Ratis keeps this many entries that a base covers. Its own default is 1,024.
+        RaftServerConfigKeys.Log.setPurgeGap(properties, Integer.getInteger("space.purge-gap", 1));
         if (Long.getLong("space.segment") != null) {
             RaftServerConfigKeys.Log.setSegmentSizeMax(properties, SizeInBytes.valueOf(mib("segment", 0)));
         }
@@ -149,8 +150,14 @@ public final class VoterSpaceProbe {
         }
 
         private String start(boolean recover) throws IOException {
+            var voters = new ArrayList<RatisPointHost.Voter>();
             for (int g = 0; g < groups.size(); g++) {
-                var voter = new RatisPointHost.Voter(root.resolve("voter-" + g), groups.get(g), incarnation);
+                voters.add(new RatisPointHost.Voter(root.resolve("voter-" + g), groups.get(g), incarnation));
+            }
+            if (recover) {
+                host.announce(voters);
+            }
+            for (var voter : voters) {
                 if (recover) {
                     host.recover(voter);
                 } else {
@@ -507,22 +514,62 @@ public final class VoterSpaceProbe {
                 for (var node : nodes) {
                     node.process.destroyForcibly().waitFor();
                 }
+                boolean tight = checkpoints.equals("without") && Long.getLong("space.left") != null;
+                if (tight) {
+                    leave(mib("left", 0));
+                    say("no node runs", "");
+                }
                 long restarted = System.currentTimeMillis();
                 for (int n = 0; n < NODES; n++) {
                     open(n);
                 }
-                if (checkpoints.equals("without")) {
+                if (checkpoints.equals("without") && !tight) {
                     all("hold");
                 }
                 all("recover");
+                if (tight) {
+                    say("the nodes answer", all("state").toString());
+                }
                 quiet();
+                System.out.printf("All voters serve %.1f s after the start%n",
+                        (System.currentTimeMillis() - restarted) / 1e3);
                 Thread.sleep(5_000);
                 say(checkpoints + " checkpoints, restart of all nodes", "free before " + before / MIB + ", least "
                         + least(restarted) / MIB + " MiB; " + all("state"));
             }
-            all("release");
+            if (Long.getLong("space.left") == null) {
+                all("release");
+            } else {
+                for (var root : roots()) {
+                    Files.delete(root.resolve(BALLAST));
+                }
+            }
             Thread.sleep(40_000);
             say("end", "least of all " + least(0) / MIB + " MiB; " + all("state"));
+        }
+
+        private static final String BALLAST = "ballast";
+
+        private List<Path> roots() {
+            return List.of(measured, others.resolve("node-1"), others.resolve("node-2"));
+        }
+
+        /** Takes all of each volume but {@code bytes}. */
+        private void leave(long bytes) throws IOException {
+            var block = java.nio.ByteBuffer.allocate((int) MIB);
+            for (var root : roots()) {
+                try (var file = java.nio.channels.FileChannel.open(root.resolve(BALLAST),
+                        java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)) {
+                    while (Files.getFileStore(root).getUsableSpace() > bytes) {
+                        block.clear();
+                        file.write(block);
+                        // The free space counts a block once it has its place.
+                        if (file.size() % (64 * MIB) == 0) {
+                            file.force(false);
+                        }
+                    }
+                }
+            }
         }
 
         void measure() throws Exception {

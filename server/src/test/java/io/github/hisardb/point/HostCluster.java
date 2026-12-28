@@ -236,6 +236,13 @@ final class HostCluster implements AutoCloseable {
 
     void recover(int host) throws IOException {
         hosts[host] = open(host);
+        var present = new ArrayList<RatisPointHost.Voter>();
+        for (int g = 0; g < groups.size(); g++) {
+            if (host < SPARE || Files.exists(rangeRoot(host, g))) {
+                present.add(voter(host, g));
+            }
+        }
+        hosts[host].announce(present);
         for (int g = 0; g < groups.size(); g++) {
             if (host < SPARE || Files.exists(rangeRoot(host, g))) {
                 hosts[host].recover(voter(host, g));

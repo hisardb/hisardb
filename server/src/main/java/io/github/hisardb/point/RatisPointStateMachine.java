@@ -875,6 +875,27 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
+    /** Whether the start kept RocksDB from compacting by itself, and still does. */
+    boolean compactionHeld() {
+        return store.compactionHeld();
+    }
+
+    /** Lets RocksDB compact again once {@code allowed} says so, after a start that kept it from that. */
+    void releaseCompaction(java.util.function.BooleanSupplier allowed) {
+        var held = store;
+        if (!held.compactionHeld() || !allowed.getAsBoolean()) {
+            return;
+        }
+        try {
+            held.releaseCompaction();
+        } catch (IOException | RuntimeException failed) {
+            // A store that was closed or replaced meanwhile needs no release.
+            if (StorageErrors.classify(failed) != StorageErrors.Kind.STATE) {
+                failStopLater(COMPACTION_FAILED, failed);
+            }
+        }
+    }
+
     /** Guarded by the snapshot lock, so that an install either keeps a step off or waits for its end. */
     private boolean compactionStepRuns;
 

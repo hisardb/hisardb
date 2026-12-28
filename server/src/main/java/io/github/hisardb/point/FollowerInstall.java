@@ -145,12 +145,16 @@ final class FollowerInstall implements AutoCloseable {
         });
     }
 
-    private volatile long reserveBytes;
+    private volatile java.util.function.LongSupplier reserve = () -> 0;
 
     /** ADR 0006 decision 8: a fetched image must leave at least this much free. */
-    void useReserve(long reserveBytes) {
-        this.reserveBytes = reserveBytes;
+    void useRoom(java.util.function.LongSupplier reserve, java.util.function.BooleanSupplier mayCompact) {
+        this.reserve = reserve;
+        this.mayCompact = mayCompact;
     }
+
+    /** Whether the new store may compact by itself at once, as in a start ({@link RestartRoom}). */
+    private volatile java.util.function.BooleanSupplier mayCompact = () -> true;
 
     private volatile ProcessLimits limits = ProcessLimits.single();
 
@@ -416,7 +420,7 @@ final class FollowerInstall implements AutoCloseable {
         }
         Path stage = publisher.stagingDirectory().resolve("install-" + UUID.randomUUID());
         return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need(), stage,
-                publisher.maxBytes(), fetchDeadline, reserveBytes, limits, () -> givenUp(attempt));
+                publisher.maxBytes(), fetchDeadline, reserve.getAsLong(), limits, () -> givenUp(attempt));
     }
 
     private TermIndex publishFetched(CheckpointStage.Staged staged) throws IOException, InterruptedException {
@@ -513,7 +517,7 @@ final class FollowerInstall implements AutoCloseable {
         }
         return CheckpointRestore.restore(publisher, voterRoot.resolve(GENERATION_PREFIX + UUID.randomUUID()),
                 voterRoot.resolve(RESTORE_PREFIX + UUID.randomUUID()), identity, publisher.maxBytes(),
-                beforeWrite, limits.memory());
+                beforeWrite, mayCompact.getAsBoolean() ? limits.memory() : limits.memory().holdingCompaction());
     }
 
     /**

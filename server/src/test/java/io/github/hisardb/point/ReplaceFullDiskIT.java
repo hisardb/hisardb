@@ -23,8 +23,15 @@ import org.junit.jupiter.api.io.TempDir;
 class ReplaceFullDiskIT {
     private static final int A = 0;
     private static final int SPARE = HostCluster.SPARE;
-    private static final long R = StorageSpace.DEFAULT_RESERVE_BYTES;
     private static final long H = StorageSpace.DEFAULT_HEADROOM_BYTES;
+    /**
+     * What a voter without a log needs to start in the next group: its new store and what the end writes, beyond what the
+     * other voter of the host may take. It is less than the reserve.
+     */
+    private static final long NEED = RocksPointStore.fixedGenerationBytes() + RocksPointStore.walBytes(StoreMemory.DEFAULTS)
+            + H / 4;
+    /** Enough for the small logs of these tests. */
+    private static final long LOGS = 32L << 20;
 
     @TempDir
     Path directory;
@@ -134,7 +141,7 @@ class ReplaceFullDiskIT {
     @Test
     void aFollowerWithAFullDiskIsReplacedButDoesNotStay() throws Exception {
         int full = (leader + 1) % 3;
-        free(full, R - 1);
+        free(full, NEED - 1);
         waitsForRoom((leader + 2) % 3, full);
         goesOn(full);
     }
@@ -142,12 +149,12 @@ class ReplaceFullDiskIT {
     @Test
     void withTwoFullDisksOneOfThemNeedsRoomFirst() throws Exception {
         int other = (leader + 1) % 3;
-        // The reserve is free, but what is written at the end would come out of it.
-        free(leader, R + H / 4 - 1);
+        free(leader, NEED - 1);
         free(other, 0);
         waitsForRoom((leader + 2) % 3, leader, other);
         waitsForRoom(other, leader);
-        free(leader, R + H / 4);
+        // Still below the reserve.
+        free(leader, NEED + LOGS);
         goesOn(other);
     }
 }

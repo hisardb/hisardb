@@ -365,8 +365,7 @@ jobs:
         env:
           SERIES: ${{ matrix.series }}
         run: |
-          # -Dspace.volume=GIB gives each node a volume of that size, and fills it under the proposed rule.
-          if [[ $SERIES == *space.volume=* ]]; then git apply scripts/research/VoterSpaceRule.patch; fi
+          # -Dspace.volume=GIB gives each node a volume of that size, and fills it.
           mvn -B -ntp -q -pl server -am test-compile dependency:build-classpath -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
       - name: Measure
         shell: bash

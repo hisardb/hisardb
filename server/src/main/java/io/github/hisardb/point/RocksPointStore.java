@@ -270,16 +270,25 @@ final class RocksPointStore implements AutoCloseable {
      * 2 × 70.4 + 4 MiB; the restart test on the disk fault runner measured one block and the MANIFEST.
      */
     static long fixedGenerationBytes() {
+        return fixedGenerationBytes(StoreMemory.DEFAULTS);
+    }
+
+    /** The same for a store that has only a share of the memory of its process. */
+    static long fixedGenerationBytes(StoreMemory memory) {
+        RocksDB.loadLibrary();
+        try (var options = writableOptions()) {
+            return Math.addExact(Math.multiplyExact(2, walBytes(memory)), options.manifestPreallocationSize());
+        }
+    }
+
+    /** The bytes that one write-ahead log takes before it holds data. */
+    static long walBytes(StoreMemory memory) {
         RocksDB.loadLibrary();
         try (var options = writableOptions(); var family = familyOptions()) {
-            long wal = family.writeBufferSize() + family.writeBufferSize() / 10;
-            if (options.maxTotalWalSize() > 0) {
-                wal = Math.min(wal, options.maxTotalWalSize());
-            }
-            if (options.dbWriteBufferSize() > 0) {
-                wal = Math.min(wal, options.dbWriteBufferSize());
-            }
-            return Math.addExact(Math.multiplyExact(2, wal), options.manifestPreallocationSize());
+            long buffer = memory.blockCache() == null ? family.writeBufferSize()
+                    : Math.min(family.writeBufferSize(), memory.memtableBytes());
+            long wal = buffer + buffer / 10;
+            return options.maxTotalWalSize() > 0 ? Math.min(wal, options.maxTotalWalSize()) : wal;
         }
     }
 
@@ -344,6 +353,7 @@ final class RocksPointStore implements AutoCloseable {
             opened = RocksDB.open(options, directory.toString(), descriptors, handles);
             var store = new RocksPointStore(directory, incarnation, outcomeBudget, opened, handles, beforeWrite,
                     passes);
+            store.compactionHeld = memory.holdsCompaction();
             try {
                 store.syncWal(SyncPoint.OPENED);
             } catch (IOException failure) {
@@ -447,6 +457,7 @@ final class RocksPointStore implements AutoCloseable {
             }
             var store = new RocksPointStore(directory, incarnation, MAX_OUTCOMES, opened, handles, beforeWrite,
                     passes);
+            store.compactionHeld = memory.holdsCompaction();
             store.state = restored;
             store.storedProfile = readProfile(opened, handles.get(0));
             store.ended = readEnd(opened, handles.get(0)).map(step -> new Ended(step, restored.index())).orElse(null);
@@ -782,6 +793,10 @@ final class RocksPointStore implements AutoCloseable {
      */
     synchronized boolean captureWouldWait() throws IOException {
         ensureHealthy();
+        if (compactionHeld) {
+            // Then RocksDB does not slow writes down for the tables that wait.
+            return false;
+        }
         try {
             for (var family : families) {
                 // Every memtable becomes a table at level 0 first, the active one included.
@@ -795,6 +810,27 @@ final class RocksPointStore implements AutoCloseable {
             return false;
         } catch (RocksDBException e) {
             throw new IOException("Could not read the state of the point store's tables", e);
+        }
+    }
+
+    /** Whether the store was opened without RocksDB's own compactions and still has none. */
+    private volatile boolean compactionHeld;
+
+    boolean compactionHeld() {
+        return compactionHeld;
+    }
+
+    /** Lets RocksDB compact by itself from now on. */
+    synchronized void releaseCompaction() throws IOException {
+        ensureHealthy();
+        if (!compactionHeld) {
+            return;
+        }
+        try {
+            db.enableAutoCompaction(families);
+            compactionHeld = false;
+        } catch (RocksDBException e) {
+            throw new IOException("Could not let the point store compact", e);
         }
     }
 

@@ -742,6 +742,17 @@ final class RatisPointHost implements AutoCloseable {
     }
 
     /**
+     * Tells the node which voters this process start will recover, before the first one starts. Those that serve then
+     * leave the room free that the others need to replay their logs. A voter without the room for now is recovered in the
+     * background, after others, and {@link #recover} returns before it serves.
+     */
+    void announce(java.util.Collection<Voter> voters) throws IOException {
+        for (var voter : voters) {
+            limits.restarts().announce(voter.group().getGroupId(), RatisPointNode.logsIn(voter.directory()));
+        }
+    }
+
+    /**
      * Recovers a voter from its directory, as a process start does. A founding that was under way goes on. Without a
      * voter here it fails: a node never gets one by itself.
      */
@@ -894,7 +905,10 @@ final class RatisPointHost implements AutoCloseable {
             // First: a close of the host may wait for the next line.
             slot.notReleased = failure instanceof RatisPointNode.NotReleased;
             slot.neverStarted();
-            limits.ended(slot.groupId());
+            limits.restarts().ended(slot.groupId());
+            if (request != Request.RECOVER) {
+                limits.restarts().forget(slot.groupId());
+            }
             if (slot.notReleased) {
                 processStop.stop("A voter failed to start and could not be released", failure);
             } else {
@@ -1495,7 +1509,7 @@ final class RatisPointHost implements AutoCloseable {
                 preferSourceOfCopy(others, Succession.Voter::node);
                 var addresses = others.stream().map(Succession.Voter::address).toList();
                 try {
-                    range.follow(step, RatisPointNode.sourceFrom(addresses, localId, voter.directory(), tuning, limits,
+                    range.follow(step, RatisPointNode.sourceFrom(addresses, localId, voter.directory(), groupId(), tuning, limits,
                             () -> closed || givenUp.getAsBoolean()));
                     synchronized (this) {
                         pause.succeeded();
@@ -1555,8 +1569,15 @@ final class RatisPointHost implements AutoCloseable {
          */
         void launchOrFollow(StartupOption option) throws IOException {
             try {
-                launch(option);
+                launch(option, false);
             } catch (IOException | RuntimeException failed) {
+                if (failed instanceof RestartRoom.NoRoom && limits.voters() > 1) {
+                    // The others serve meanwhile, and one of them may be what gives the room.
+                    if (recoverInBackground(failed)) {
+                        return;
+                    }
+                    throw failed;
+                }
                 if (range == null || staysInEndedGroups || failed instanceof RatisPointNode.NotReleased
                         || StorageErrors.isIoError(failed)) {
                     throw failed;
@@ -1580,18 +1601,24 @@ final class RatisPointHost implements AutoCloseable {
                 }
                 LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " cannot start in its group, and a later"
                         + " one names it", failed);
-                synchronized (this) {
-                    failure = failed;
-                    if (closed) {
-                        throw failed;
-                    }
-                    state = State.RECOVERING;
-                    // It cannot overtake the next line, because it needs this monitor.
-                    supervisor = Thread.ofPlatform().daemon().name("hisardb-voter-recovers-" + groupId())
-                            .start(this::recoverLater);
-                    notifyAll();
+                if (!recoverInBackground(failed)) {
+                    throw failed;
                 }
             }
+        }
+
+        /** Goes on trying, after a first start that failed. Returns false if the host is closed. */
+        private synchronized boolean recoverInBackground(Throwable failed) {
+            failure = failed;
+            if (closed) {
+                return false;
+            }
+            state = State.RECOVERING;
+            // It cannot overtake the next line, because it needs this monitor.
+            supervisor = Thread.ofPlatform().daemon().name("hisardb-voter-recovers-" + groupId())
+                    .start(this::recoverLater);
+            notifyAll();
+            return true;
         }
 
         private void recoverLater() {
@@ -1791,7 +1818,7 @@ final class RatisPointHost implements AutoCloseable {
                 state = State.CLOSED;
                 notifyAll();
             }
-            limits.ended(groupId());
+            limits.restarts().forget(groupId());
             releaseRange();
             slots.remove(groupId(), this);
         }
@@ -1912,7 +1939,7 @@ final class RatisPointHost implements AutoCloseable {
         }
 
         /** Starts an instance on the calling thread and makes it the current one. */
-        RatisPointNode launch(StartupOption option) throws IOException {
+        RatisPointNode launch(StartupOption option, boolean waitsForRoom) throws IOException {
             var instance = new Instance(this);
             synchronized (this) {
                 current = instance;
@@ -1924,11 +1951,11 @@ final class RatisPointHost implements AutoCloseable {
                         voter.ownership(), voter.beforeLogFlush(), voter.beforeWrite(), voter.allowPeerMessage(), option, tuning,
                         new RatisPointNode.Hosting(peers, instance, limits, preferredLeader(),
                                 range == null ? null : range.membership(), instance::ended, () -> closed || joinsLater(),
-                                range == null ? null : range.takeWrittenBase()));
+                                range == null ? null : range.takeWrittenBase(), waitsForRoom));
                 return started;
             } finally {
                 if (started == null) {
-                    limits.ended(groupId());
+                    limits.restarts().ended(groupId());
                 }
                 synchronized (this) {
                     node = started;
@@ -1989,7 +2016,7 @@ final class RatisPointHost implements AutoCloseable {
                 LOG.log(System.Logger.Level.WARNING, "Restarting the voter of " + groupId() + ": " + reason, cause);
                 hook.at(groupId(), Step.FENCED);
                 retire(ending, instance.logOpenAt);
-                limits.ended(groupId());
+                limits.restarts().ended(groupId());
                 hook.at(groupId(), Step.RELEASED);
                 if (recover()) {
                     LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " serves again");
@@ -2109,7 +2136,7 @@ final class RatisPointHost implements AutoCloseable {
             }
             if (ending != null) {
                 retire(ending, ending.logOpen() ? (Long) System.nanoTime() : instance.logOpenAt);
-                limits.ended(groupId());
+                limits.restarts().ended(groupId());
             }
             hook.at(groupId(), Step.LEFT);
             took += "old instance gone " + millisSince(began) + " ms, ";
@@ -2206,7 +2233,7 @@ final class RatisPointHost implements AutoCloseable {
                 try {
                     finishStep();
                     followOffered();
-                    launch(StartupOption.RECOVER);
+                    launch(StartupOption.RECOVER, true);
                 } catch (IOException | RuntimeException failed) {
                     if (failed instanceof RatisPointNode.NotReleased || StorageErrors.isIoError(failed)) {
                         // ADR 0007: an I/O error of the local storage concerns the whole process.

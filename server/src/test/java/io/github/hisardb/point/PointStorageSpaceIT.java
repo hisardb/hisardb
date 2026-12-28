@@ -107,7 +107,7 @@ class PointStorageSpaceIT {
 
     @Test
     @Timeout(60)
-    void aRestartBelowTheReserveRefusesAfterRetiringAndStartsOnceSpaceReturns() throws Exception {
+    void aRestartWithoutTheRoomRefusesAfterRetiringAndStartsOnceItIsThere() throws Exception {
         var local = PointFaultCluster.newPeers().getFirst();
         var group = RaftGroup.valueOf(RaftGroupId.randomId(), local);
         var incarnation = PointFaultCluster.newIncarnation();
@@ -118,17 +118,33 @@ class PointStorageSpaceIT {
                     PointFaultCluster.uuidV7(PointFaultCluster.NOW, 1), PointFaultCluster.NOW)).get(10, TimeUnit.SECONDS));
         }
         RocksPointStore.BeforeWrite noGate = (term, index, command) -> {};
-        // A reserve of the whole volume passes the volume check but not the preflight: some of it is always used.
-        long total = java.nio.file.Files.getFileStore(voter).getTotalSpace();
-        var refused = assertThrows(IOException.class, () -> RatisPointNode.recover(voter, local.getId(), group,
-                incarnation, noGate, (s, r) -> true, properties -> {
-                    properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, total);
-                    properties.setLong(RatisPointNode.STORAGE_HEADROOM_KEY, 0);
-                }));
+        long need = RocksPointStore.fixedGenerationBytes()
+                + (long) (ReplayDebt.RESTART_FACTOR * RatisPointNode.logsIn(voter));
+        assertTrue(need < R, "the voter is below its reserve and has the room");
+        var free = new java.util.concurrent.atomic.AtomicLong(need - 1);
+        var volume = directory.toAbsolutePath().normalize();
+        StorageSpace.VOLUMES.put(volume, free::get);
+        try {
+            restartsWithTheRoom(voter, local.getId(), group, incarnation, noGate, free, need);
+        } finally {
+            StorageSpace.VOLUMES.remove(volume);
+        }
+    }
+
+    private void restartsWithTheRoom(Path voter, org.apache.ratis.protocol.RaftPeerId id, RaftGroup group,
+            ByteString incarnation, RocksPointStore.BeforeWrite noGate, java.util.concurrent.atomic.AtomicLong free,
+            long need) throws Exception {
+        var refused = assertThrows(IOException.class, () -> RatisPointNode.recover(voter, id, group, incarnation,
+                noGate, (s, r) -> true, properties -> {}));
         assertTrue(refused.getMessage().contains("Storage space below the restart reserve"), refused::toString);
         assertEquals(List.of(), StoreGenerations.list(voter), "the refused restart built no generation");
         assertTrue(WitnessLedger.read(voter, incarnation).isPresent(), "the ledger holds the retired witnesses");
-        try (var node = RatisPointNode.recover(voter, local.getId(), group, incarnation)) {
+        free.set(need);
+        try (var node = RatisPointNode.recover(voter, id, group, incarnation)) {
+            assertEquals(StorageSpace.Level.CRITICAL, node.storage().sample());
+            assertTrue(node.machine().compactionHeld());
+            free.set(R + H);
+            node.storage().sample();
             long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
             while (true) {
                 try {
@@ -147,8 +163,7 @@ class PointStorageSpaceIT {
 
     /**
      * The defaults of M1-03e2 and the start check on the voter's real volume: a volume smaller than {@code R + H}
-     * refuses every start, a new voter also needs {@code R + H} free, and a restart still needs only {@code R}, so a
-     * voter at Low can rejoin.
+     * refuses every start, a new voter also needs {@code R + H} free, and a restart needs only what it takes.
      */
     @Test
     @Timeout(60)

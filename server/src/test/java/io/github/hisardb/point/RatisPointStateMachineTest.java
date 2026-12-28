@@ -940,6 +940,42 @@ final class RatisPointStateMachineTest {
         }
     }
 
+    /**
+     * A store that starts with little free space does not compact by itself. RocksDB then slows nothing down for the
+     * tables that wait, so writes and captures go on far beyond the numbers at which they would stop otherwise.
+     */
+    @Test
+    @org.junit.jupiter.api.Timeout(120)
+    void aStoreWithoutItsOwnCompactionsWritesAndCapturesOn() throws Exception {
+        org.rocksdb.RocksDB.loadLibrary();
+        var root = java.nio.file.Files.createDirectory(directory.resolve("held"));
+        try (var cache = new org.rocksdb.LRUCache(8 << 20);
+                var store = RocksPointStore.create(root.resolve("points"), root.resolve("staging"), INCARNATION,
+                        (term, index, command) -> {}, new StoreMemory(cache, 1 << 20).holdingCompaction())) {
+            store.advance(1, 0);
+            store.apply(1, 1, new PointCommand.Bootstrap(INCARNATION, 100));
+            var value = ByteString.copyFrom(new byte[600 << 10]);
+            for (int i = 0; i < 180; i++) {
+                store.apply(1, 2 + i, new PointCommand.Put(ByteString.copyFromUtf8("k" + i % 5), value, INCARNATION,
+                        mutationId(100, 1 + i), 100));
+            }
+            int tables = PointStoreInspection.level0Tables(store);
+            assertTrue(tables > 40, tables + " tables: RocksDB stops writes at 36");
+            assertFalse(store.captureWouldWait());
+            store.checkpointTo(root.resolve("capture"));
+            assertTrue(store.compactionHeld());
+            store.releaseCompaction();
+            assertFalse(store.compactionHeld());
+            long until = System.nanoTime() + java.time.Duration.ofSeconds(60).toNanos();
+            while (PointStoreInspection.level0Tables(store) >= 4) {
+                assertTrue(System.nanoTime() < until, "RocksDB compacts by itself again");
+                Thread.sleep(20);
+            }
+            assertEquals(new PointResult.Found(value), store.apply(1, 182,
+                    new PointCommand.Get(ByteString.copyFromUtf8("k4"))));
+        }
+    }
+
     /** What the check stands for: RocksDB itself waits at 19 tables, and at 17 a capture passes without a compaction. */
     @Test
     @org.junit.jupiter.api.Timeout(60)

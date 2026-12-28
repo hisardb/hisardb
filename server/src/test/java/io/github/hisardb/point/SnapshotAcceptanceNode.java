@@ -99,6 +99,7 @@ final class SnapshotAcceptanceNode {
         // How much longer each write of a group's log takes, before its sync.
         Map<UUID, Long> slow = new ConcurrentHashMap<>();
         var starting = new ArrayList<FutureTask<Void>>();
+        var present = new ArrayList<RatisPointHost.Voter>();
         for (var range : map.ranges()) {
             if (!range.voters().contains(id.toString())) {
                 continue;
@@ -121,7 +122,13 @@ final class SnapshotAcceptanceNode {
                     return null;
                 });
             starting.add(start);
-            Thread.ofPlatform().daemon().name("start-" + range.groupId()).start(start);
+            if (Files.exists(voter.directory().resolve(RangeDirectory.RECORD))) {
+                present.add(voter);
+            }
+        }
+        host.announce(present);
+        for (var start : starting) {
+            Thread.ofPlatform().daemon().name("start-voter").start(start);
         }
         for (var start : starting) {
             start.get();

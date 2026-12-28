@@ -252,8 +252,8 @@ final class CheckpointFetcher {
     static CheckpointStage.Staged receive(Iterator<CheckpointFetchResponse> stream, Identity identity,
             long minimumIndex, Path stage, long maxBytes, long freeAfter, ProcessLimits limits,
             java.util.function.BooleanSupplier late, java.util.function.BooleanSupplier givenUp, Wish wish) throws IOException {
-        var volume = Files.getFileStore(stage.toAbsolutePath().getParent());
-        return receive(stream, identity, minimumIndex, stage, maxBytes, () -> usable(volume) - freeAfter, limits, late,
+        var volume = StorageSpace.volume(stage.toAbsolutePath().getParent());
+        return receive(stream, identity, minimumIndex, stage, maxBytes, () -> volume.getAsLong() - freeAfter, limits, late,
                 givenUp, wish);
     }
 
@@ -370,14 +370,6 @@ final class CheckpointFetcher {
         }
         Files.write(stage.resolve(CheckpointStage.MANIFEST), header.getManifest().toByteArray());
         return manifest;
-    }
-
-    private static long usable(java.nio.file.FileStore volume) {
-        try {
-            return volume.getUsableSpace();
-        } catch (IOException failure) {
-            throw new java.io.UncheckedIOException(failure);
-        }
     }
 
     private static void receiveFile(Iterator<CheckpointFetchResponse> stream, CheckpointManifest.FileEntry file,

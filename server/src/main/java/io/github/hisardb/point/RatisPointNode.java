@@ -181,11 +181,12 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     /** The server that a voter joins instead of owning one, and what the voter does once it must stop (M2-00). */
     /**
      * {@code preferredLeader} and {@code membership} are null in a cluster without a keyspace map. {@code ended} hears that
-     * the group has ended, maybe more than once, and must not block.
+     * the group has ended, maybe more than once, and must not block. {@code waitsForRoom} says whether a start waits while
+     * other voters of the process may give the free space that it needs.
      */
     record Hosting(PeerServer peers, FailStop failStop, ProcessLimits limits, String preferredLeader,
             Membership membership, Consumer<Succession> ended, java.util.function.BooleanSupplier baseNotNeeded,
-            CheckpointPublisher.Evidence writtenBase) {}
+            CheckpointPublisher.Evidence writtenBase, boolean waitsForRoom) {}
 
     /**
      * A failure after Ratis was asked to add the division. Its files and threads may be in use, so nothing was closed:
@@ -280,6 +281,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             Path checkpointRoot = directory.resolve("checkpoints");
             long replayThroughIndex = -1;
             RatisLogRecovery.Accepted accepted = null;
+            var memory = limits.memory();
             Optional<CheckpointPublisher.Published> base = Optional.empty();
             if (recovering) {
                 started.add(System.nanoTime());
@@ -289,8 +291,10 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 RatisLogRecovery.cutTornTail(log, group, LOG_BATCH_BYTES);
                 removeStaleRestores(directory);
                 StoreGenerations.removeLeftovers(directory);
-                // The reserve of all voters stays free, as in an install: their levels all follow from it.
-                var rebuild = rebuildSettings(raftProperties, directory, limits.ofAll(storageReserve(raftProperties)),
+                // As in an install.
+                var rebuild = rebuildSettings(raftProperties, directory, limits.restarts().leftByImage(
+                                limitsKey(group, ownership), mostToStart(raftProperties, debtLimits),
+                                storageReserve(raftProperties), storage::usable),
                         limits, hosting == null ? () -> false : hosting.baseNotNeeded());
                 String resetToken = raftProperties.get(REBUILD_LIMIT_RESET_KEY);
                 if (resetToken != null) {
@@ -318,8 +322,19 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 RebuildRecord.retireBase(directory,
                         base.map(b -> new PointRecoveryWitness.Position(b.term(), b.index())));
                 retireOldGenerations(directory, checkpointRoot, incarnation, loaded, witnesses, accepted, base);
-                // ADR 0006 decision 7: the new generation needs the reserve, now that the old ones are gone.
-                storage.requireRestartReserve(limits.toStart(limitsKey(group, ownership), storageReserve(raftProperties)));
+                // ADR 0006 decision 7: the new generation needs its room, now that the old ones are gone.
+                long replayed = replayedLog(log, group, base, accepted);
+                var room = limits.restarts().admit(limitsKey(group, ownership), replayed,
+                        mostToStart(raftProperties, debtLimits), storageReserve(raftProperties), storage::usable,
+                        hosting != null && hosting.waitsForRoom(),
+                        hosting == null ? () -> false : hosting.baseNotNeeded());
+                storage.checkedForRestart(room.usableBytes());
+                if (room.belowReserve()) {
+                    LOG.log(System.Logger.Level.WARNING, "The voter of " + group.getGroupId() + " starts with "
+                            + room.usableBytes() + " usable bytes, less than the reserve of the node, and does not compact"
+                            + " until there are more");
+                    memory = memory.holdingCompaction();
+                }
             } else {
                 publisher = LocalCheckpoints.createPublisher(checkpointRoot, identity, publisherHook);
             }
@@ -329,14 +344,14 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             if (base.isPresent()) {
                 store = CheckpointRestore.restore(publisher, generation,
                         directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), identity,
-                        publisher.maxBytes(), beforeWrite, limits.memory());
+                        publisher.maxBytes(), beforeWrite, memory);
                 if (!publisher.current().equals(base)) {
                     throw new StorageErrors.CheckFailed("The published base changed during restart");
                 }
             } else {
                 store = recovering ? RocksPointStore.create(generation,
                         directory.resolve(RESTORE_PREFIX + UUID.randomUUID()), incarnation, beforeWrite,
-                                limits.memory())
+                                memory)
                         : RocksPointStore.create(generation, incarnation, beforeWrite, limits.memory());
                 // The new generation is a witness for what it applies from now on: its directory entry must survive a
                 // power loss. The restore path syncs it already.
@@ -404,7 +419,10 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 }
                 var install = new FollowerInstall(machine, publisher, group, identity, localId, directory,
                         beforeWrite, Duration.ofSeconds(60), Duration.ofMillis(reloadDeadline));
-                install.useReserve(storage.reserveBytes());
+                var space = storage;
+                long most = mostToStart(raftProperties, debtLimits);
+                install.useRoom(() -> limits.restarts().leftByImage(limitsKey(group, ownership), most,
+                        storageReserve(raftProperties), space::usable), () -> space.hasFree(space.reserveBytes()));
                 install.useLimits(limits);
                 machine.useInstall(install);
             }
@@ -443,6 +461,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             node.raftLog = (org.apache.ratis.server.raftlog.RaftLogBase) node.division().getRaftLog();
             node.storage = storage;
             node.limits = limits;
+            node.limitsKey = limitsKey(group, ownership);
+            node.mostToStart = mostToStart(raftProperties, debtLimits);
             node.voterRoot = directory;
             nodeReference.set(node);
             if (debtLimits != null) {
@@ -628,11 +648,15 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
 
     static final java.util.Map<Path, RebuildSeam> REBUILD_SEAMS = new java.util.concurrent.ConcurrentHashMap<>();
 
-    /** How a voter gets the state of a group that it joins: with the limits of a rebuild. */
+    /** How the voter of {@code range} gets the state of a group that it joins: with the limits of a rebuild. */
     static SuccessorDirectory.Source sourceFrom(List<String> addresses, RaftPeerId localId, Path directory,
-            Consumer<RaftProperties> tuning, ProcessLimits limits, java.util.function.BooleanSupplier givenUp) {
+            RaftGroupId range, Consumer<RaftProperties> tuning, ProcessLimits limits,
+            java.util.function.BooleanSupplier givenUp) {
+        var properties = properties(directory, 0, tuning);
+        long most = mostToStart(properties, replayDebtLimits(properties));
+        var volume = StorageSpace.volume(directory);
         return sourceFrom(addresses, localId, directory, tuning, limits, limits.rebuilds(), ByteString.EMPTY, null,
-                givenUp);
+                givenUp, () -> limits.restarts().leftByImage(range, most, storageReserve(properties), volume));
     }
 
     /**
@@ -645,16 +669,15 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         if (deadline <= 0 || deadline > Duration.ofDays(30).toMillis()) {
             throw new IllegalArgumentException("The deadline of a copy in advance must be at most 30 days");
         }
+        long reserve = storageReserve(properties(directory, 0, tuning));
         return sourceFrom(List.of(address), localId, directory, tuning, limits, limits.copies(), preparedId,
-                Duration.ofMillis(deadline), givenUp);
+                Duration.ofMillis(deadline), givenUp, () -> limits.restarts().reserve(reserve));
     }
 
     private static SuccessorDirectory.Source sourceFrom(List<String> addresses, RaftPeerId localId, Path directory,
             Consumer<RaftProperties> tuning, ProcessLimits limits, Turns turns, ByteString preparedId,
-            Duration fromTurn, java.util.function.BooleanSupplier givenUp) {
-        var properties = properties(directory, 0, tuning);
-        var settings = rebuildSettings(properties, directory, limits.ofAll(storageReserve(properties)), limits,
-                givenUp);
+            Duration fromTurn, java.util.function.BooleanSupplier givenUp, java.util.function.LongSupplier left) {
+        var settings = rebuildSettings(properties(directory, 0, tuning), directory, 0, limits, givenUp);
         return (identity, stage, maxBytes, known) -> {
             long asked = System.nanoTime();
             IOException failure = null;
@@ -669,7 +692,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                     try {
                         return CheckpointFetcher.fetch(address, identity, localId.toString(), 1, stage, maxBytes,
                                 settings.idleTimeout(), Duration.ofNanos(Math.max(1, until - System.nanoTime())),
-                                settings.reserveBytes(), limits, givenUp, new CheckpointFetcher.Wish(preparedId, known));
+                                left.getAsLong(), limits, givenUp, new CheckpointFetcher.Wish(preparedId, known));
                     } catch (IOException failed) {
                         if (StorageErrors.isIoError(failed) || failed instanceof CheckpointFetcher.KnownDamaged) {
                             throw failed;
@@ -757,6 +780,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     private volatile Path voterRoot;
     private volatile StorageSpace storage;
     private volatile ProcessLimits limits;
+    private volatile RaftGroupId limitsKey;
+    private volatile long mostToStart;
     private volatile ReplayDebt replayDebt;
 
     /** The free-space level of this voter (ADR 0006). Package-private for tests, which may replace its probe. */
@@ -1132,6 +1157,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         long spacing = REPORT_SPACING_MIN_NANOS;
         while (reporting) {
             checkDebtMark();
+            noteRestartNeed();
+            stateMachine.releaseCompaction(this::aboveReserve);
             if (stateMachine.requestCheckpointForLogEntries()) {
                 sendSnapshotRequest();
             }
@@ -1191,6 +1218,36 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         } catch (RuntimeException unavailable) {
             // Sampled again on the next round.
         }
+    }
+
+    /** Tells the other voters of the process what a restart of this one would replay, and what it still may take now. */
+    private void noteRestartNeed() {
+        var limits = this.limits;
+        var log = raftLog;
+        if (limits == null || log == null) {
+            return;
+        }
+        try {
+            long base = stateMachine.publishedBase().map(TermIndex::getIndex).orElse(-1L);
+            limits.restarts().holdLog(limitsKey, logAfter(log, base));
+            limits.restarts().running(limitsKey, logAfter(log, stateMachine.getLastAppliedTermIndex().getIndex()));
+        } catch (IOException unavailable) {
+            failStopOnSampling(unavailable);
+        } catch (RuntimeException unavailable) {
+            // Noted again on the next round.
+        }
+    }
+
+    /** The bytes of the log's segments with entries after {@code index}. An open segment counts with its unused end. */
+    private long logAfter(org.apache.ratis.server.raftlog.RaftLogBase log, long index) throws IOException {
+        var last = log.getLastEntryTermIndex();
+        return last == null || last.getIndex() <= index ? 0
+                : ReplayDebt.sample(division().getRaftStorage().getStorageDir().getCurrentDir().toPath(), index);
+    }
+
+    private boolean aboveReserve() {
+        var space = storage;
+        return space != null && space.hasFree(space.reserveBytes());
     }
 
     /** ADR 0007: an I/O error reading the Raft log directory is not retried. Anything else is sampled again. */
@@ -1258,13 +1315,18 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
 
     /**
      * Whether the voter can end its group and start in the next one. What it writes before that start is the memtable and
-     * a write-ahead log, about 135 MiB with the defaults. A quarter of its headroom covers it. The levels count the
-     * reserve and the headroom of every voter of the process; here it is about one of them.
+     * a write-ahead log, about 135 MiB with the defaults. A quarter of the headroom covers it. The reserve of the node
+     * counts for the levels; here it is about one voter.
      */
     private boolean hasRoomForNextGroup() {
         var space = storage;
-        return space == null || space.hasFree(limits.toStartAgain(space.reserveBytes() / limits.voters())
-                + space.headroomBytes() / limits.voters() / 4);
+        try {
+            return space == null || limits.restarts().couldStartAgain(limitsKey, mostToStart, space.headroomBytes() / 4,
+                    space::usable);
+        } catch (RuntimeException unavailable) {
+            // A volume that cannot be asked has no room.
+            return false;
+        }
     }
 
     /**
@@ -2423,26 +2485,66 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     /** The checks of a voter's volume, which holds what every voter of the process needs. */
     private static void requireVolume(Path directory, RaftProperties properties, ProcessLimits limits,
             RaftGroupId group, boolean creating) throws IOException {
-        long needed = Math.addExact(storageReserve(properties), storageHeadroom(properties));
-        // A voter that recovers is checked once its old generations are gone.
-        StorageSpace.requireVolume(directory, limits.ofAll(storageReserve(properties)),
-                limits.ofAll(storageHeadroom(properties)), creating ? limits.toStart(group, needed) : 0, creating);
+        long reserve = storageReserve(properties);
+        long headroom = storageHeadroom(properties);
+        // A voter that recovers is checked once its old generations are gone. The logs do not count here: a node that has
+        // to replay much must not find its volume too small.
+        StorageSpace.requireVolume(directory, limits.restarts().leastReserve(reserve), headroom,
+                creating ? limits.restarts().toCreate(group, reserve, headroom) : 0, creating);
     }
 
     /**
-     * The voters of a process share a volume, and a restart of the process needs the reserve of each of them. So the
-     * levels of all of them follow from the reserves and headrooms of all, and from the same free space.
+     * The voters of a process share a volume, and a restart of the process needs the room for each of them. So the levels
+     * of all of them follow from the same reserve ({@link RestartRoom}), the same headroom and the same free space.
      */
     private static StorageSpace storageSpace(RaftProperties properties, Path directory, ProcessLimits limits) {
-        long reserve = limits.ofAll(storageReserve(properties));
-        long headroom = limits.ofAll(storageHeadroom(properties));
+        long reserve = storageReserve(properties);
+        long headroom = storageHeadroom(properties);
         long spacing = properties.getLong(STORAGE_CHECKPOINT_SPACING_KEY,
                 StorageSpace.DEFAULT_CHECKPOINT_SPACING.toMillis());
         if (spacing <= 0 || spacing > Duration.ofDays(1).toMillis()) {
             throw new IllegalArgumentException("The checkpoint spacing must be between 1 ms and one day");
         }
-        return new StorageSpace(directory, reserve, headroom, properties.getBoolean(STORAGE_ADMISSION_KEY, true),
+        var space = new StorageSpace(directory, reserve, headroom, properties.getBoolean(STORAGE_ADMISSION_KEY, true),
                 Duration.ofMillis(spacing));
+        space.useReserve(() -> limits.restarts().reserve(reserve));
+        return space;
+    }
+
+    /**
+     * What a start asks for at most. With the bound on the log a voter never needs more than the reserve (ADR 0009
+     * decision C4). Tests turn the bound off and use small reserves.
+     */
+    private static long mostToStart(RaftProperties properties, ReplayDebt.Limits debtLimits) {
+        return debtLimits == null ? storageReserve(properties) : Long.MAX_VALUE;
+    }
+
+    /** The bytes of the log that a start replays after {@code base}. */
+    private static long replayedLog(Path log, RaftGroup group, Optional<CheckpointPublisher.Published> base,
+            RatisLogRecovery.Accepted accepted) throws IOException {
+        long after = base.map(CheckpointPublisher.Published::index).orElse(-1L);
+        return accepted.logEnd() == null || accepted.logEnd().index() <= after || !accepted.coveredSegments().isEmpty() ? 0
+                : ReplayDebt.sample(log.resolve(group.getGroupId().getUuid().toString()).resolve("current"), after);
+    }
+
+    /**
+     * The bytes of all Raft logs in the directory of a voter that does not run. It counts what the base covers too, so
+     * it may say more than the start will replay.
+     */
+    static long logsIn(Path directory) throws IOException {
+        if (!java.nio.file.Files.isDirectory(directory)) {
+            return 0;
+        }
+        long bytes = 0;
+        try (var files = java.nio.file.Files.find(directory, 6, (path, attributes) -> attributes.isRegularFile()
+                && path.getFileName().toString().startsWith("log_") && path.getParent().endsWith("current"))) {
+            for (var file : (Iterable<Path>) files::iterator) {
+                bytes += java.nio.file.Files.size(file);
+            }
+        } catch (java.io.UncheckedIOException failed) {
+            throw failed.getCause();
+        }
+        return bytes;
     }
 
     private static Duration storageSampleInterval(RaftProperties properties) {
@@ -2562,10 +2664,12 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         RaftServerConfigKeys.Log.Appender.setBufferElementLimit(properties, LOG_BATCH_ENTRIES);
         RaftServerConfigKeys.Log.Appender.setInstallSnapshotEnabled(properties, false);
         // Ratis purges only up to an index that takeSnapshot returned, which happens after durable publication.
-        // Its default gap and the whole-segment granularity bound the purge, and so do the commit indexes of known
+        // The whole-segment granularity bounds the purge, and so do the commit indexes of known
         // peers unless the purge may pass them (below). The updater checkpoints the applied prefix once the
         // configured number of entries (Ratis default 400000) has been applied since the last base; without a
         // trigger nothing would ever purge the log. A failed automatic attempt is spaced out by CheckpointBackoff.
+        // With the default gap of Ratis, 1,024 entries of 1 MiB that a checkpoint covers would stay (M2-04).
+        RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
         RaftServerConfigKeys.Snapshot.setAutoTriggerEnabled(properties, true);
         RaftServerConfigKeys.Snapshot.setTriggerWhenStopEnabled(properties, false);
         RaftServerConfigKeys.Snapshot.setTriggerWhenRemoveEnabled(properties, false);

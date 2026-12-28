@@ -40,9 +40,8 @@ class PointSharedLimitsIT {
             cluster.awaitQuiet();
             var turns = cluster.hosts[0].limits().checkpoints();
             long reserve = cluster.node(0, 0).storage().reserveBytes();
-            assertEquals(0, reserve % GROUPS);
-            assertEquals(GROUPS * RatisPointNode.storageReserve(new org.apache.ratis.conf.RaftProperties()), reserve,
-                    "the levels of each voter leave room for the restart of all");
+            assertEquals(RatisPointNode.storageReserve(new org.apache.ratis.conf.RaftProperties()), reserve,
+                    "the restart of all with their small logs needs less than the reserve of one node");
             for (int group = 0; group < GROUPS; group++) {
                 assertEquals(MEMTABLE, cluster.node(0, group).machine().memtableLimitBytes(), "group " + group);
             }

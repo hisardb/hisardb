@@ -162,9 +162,13 @@ final class PointHostProcess implements AutoCloseable {
                     ProcessExit.now(KILLED);
                 });
             }
+            var voters = new java.util.ArrayList<RatisPointHost.Voter>();
             for (int g = 0; g < groups.size(); g++) {
-                var voter = new RatisPointHost.Voter(root.resolve("group-" + g), groups.get(g), incarnation,
-                        map == null ? null : Ownership.of(map, groups.get(g).getGroupId().getUuid()));
+                voters.add(new RatisPointHost.Voter(root.resolve("group-" + g), groups.get(g), incarnation,
+                        map == null ? null : Ownership.of(map, groups.get(g).getGroupId().getUuid())));
+            }
+            host.announce(voters);
+            for (var voter : voters) {
                 if (map != null) {
                     // The record exists once the founding was asked for here.
                     if (java.nio.file.Files.exists(voter.directory().resolve(RangeDirectory.RECORD))) {

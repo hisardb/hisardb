@@ -71,6 +71,12 @@ final class PointStoreInspection {
         }
     }
 
+    /** How many tables of the values wait at level 0. */
+    static int level0Tables(RocksPointStore store) throws Exception {
+        var values = (ColumnFamilyHandle) ((List<?>) field(store, "families")).get(1);
+        return Integer.parseInt(((RocksDB) field(store, "db")).getProperty(values, "rocksdb.num-files-at-level0"));
+    }
+
     /** Compacts a running voter's whole store, which replaces its tables, and returns once that is done. */
     static void compact(RatisPointNode node) throws Exception {
         compact((RocksPointStore) field(field(node, "stateMachine"), "store"));
