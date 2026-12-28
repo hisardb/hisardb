@@ -1230,7 +1230,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         try {
             long base = stateMachine.publishedBase().map(TermIndex::getIndex).orElse(-1L);
             limits.restarts().holdLog(limitsKey, logAfter(log, base));
-            limits.restarts().running(limitsKey, logAfter(log, stateMachine.getLastAppliedTermIndex().getIndex()));
+            limits.restarts().running(limitsKey, unapplied(log, stateMachine.getLastAppliedTermIndex().getIndex()));
         } catch (IOException unavailable) {
             failStopOnSampling(unavailable);
         } catch (RuntimeException unavailable) {
@@ -1244,6 +1244,20 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return last == null || last.getIndex() <= index ? 0
                 : ReplayDebt.sample(division().getRaftStorage().getStorageDir().getCurrentDir().toPath(), index);
     }
+
+    /**
+     * At most the bytes of the entries after {@code applied}. A few of them may wait for the other voters for long, and
+     * the whole segment that holds them would keep a voter of this node from its start.
+     */
+    private long unapplied(org.apache.ratis.server.raftlog.RaftLogBase log, long applied) throws IOException {
+        long segments = logAfter(log, applied);
+        var last = log.getLastEntryTermIndex();
+        long entries = last == null ? 0 : Math.max(0, last.getIndex() - applied);
+        return entries > segments / LARGEST_ENTRY_BYTES ? segments : entries * LARGEST_ENTRY_BYTES;
+    }
+
+    /** More than an entry of the log takes in its segment. */
+    private static final long LARGEST_ENTRY_BYTES = PointCommand.MAX_VALUE_BYTES + (64L << 10);
 
     /**
      * Whether RocksDB may compact again after the replay of a start. The first compactions take up to {@code bytes}, and

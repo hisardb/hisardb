@@ -153,7 +153,7 @@ class NodeRestartSpaceIT {
     void aNodeBelowItsReserveStartsOneVoterAfterTheOther() throws Exception {
         fillLogs("h", "q");
         for (int h = 0; h < HostCluster.HOSTS; h++) {
-            volumes[h].set(logs(h) + 2 * need(h) - 10 * MIB);
+            volumes[h].set(logs(h) + 2 * need(h));
         }
         for (int h = 0; h < HostCluster.HOSTS; h++) {
             // The first host has nobody to agree with, and it does not wait for that.
@@ -205,8 +205,11 @@ class NodeRestartSpaceIT {
 
     private void waitsForRoom(String... bounds) throws Exception {
         fillLogs(bounds);
+        // Asked while no host runs: a log changes its files.
+        var needs = new long[HostCluster.HOSTS];
         for (int h = 0; h < HostCluster.HOSTS; h++) {
-            volumes[h].set(logs(h) + need(h) / 2);
+            needs[h] = need(h);
+            volumes[h].set(logs(h) + needs[h] / 2);
             cluster.recover(h);
         }
         for (int h = 0; h < HostCluster.HOSTS; h++) {
@@ -217,7 +220,7 @@ class NodeRestartSpaceIT {
             }
         }
         for (int h = 0; h < HostCluster.HOSTS; h++) {
-            volumes[h].addAndGet(2 * need(h));
+            volumes[h].addAndGet(2 * needs[h]);
         }
         allServe();
         for (var volume : volumes) {

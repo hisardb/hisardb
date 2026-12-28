@@ -218,8 +218,9 @@ public final class VoterSpaceProbe {
                         node.submit(new PointCommand.Bootstrap(incarnation, PointFaultCluster.NOW, node.clusterProfile()))
                                 .get(5, TimeUnit.SECONDS);
                     } catch (ExecutionException failure) {
-                        // At Critical not even this is taken. The group has been bootstrapped long before.
-                        if (!(failure.getCause() instanceof StorageSpace.SpaceLow)) {
+                        // At Critical and at the bound not even this is taken. The group was bootstrapped long before.
+                        if (!(failure.getCause() instanceof StorageSpace.SpaceLow
+                                || failure.getCause() instanceof ReplayDebt.Backlog)) {
                             throw failure;
                         }
                     }
