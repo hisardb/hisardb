@@ -3,7 +3,8 @@
 It has nothing of HisarDB or RocksDB in it. It answers whether the volume itself loses data (M2-08): in the runs with 48
 voters, tables held pages of zeros that nobody wrote. See docs/research/2026-12-28-space-of-many-voters.md.
 
-Arguments: DIRECTORY SECONDS LEFT_MIB PREALLOCATE(0|1). Prints each difference, and a summary.
+Arguments: DIRECTORY SECONDS LEFT_MIB PREALLOCATE(0|1) SYNC(0|1). Before a file is read again its pages leave the memory,
+so that the volume has to answer. With SYNC each file is synced before it is closed. Prints each difference and a summary.
 """
 import collections
 import ctypes
@@ -16,12 +17,16 @@ import time
 MIB = 1 << 20
 PAGE = 4096
 KEEP_SIZE = 1
+# SYNC_FILE_RANGE_WAIT_BEFORE, _WRITE and _WAIT_AFTER: it writes the pages, and reports no lost space like fsync does.
+WRITE_PAGES = 7
 PUNCH_HOLE = 2
 WRITERS = 24
 KEPT = 3
 root, seconds, left, preallocate = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]) * MIB, sys.argv[4] == "1"
+sync = sys.argv[5] == "1"
 libc = ctypes.CDLL(None, use_errno=True)
 libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long]
+libc.sync_file_range.argtypes = [ctypes.c_int, ctypes.c_long, ctypes.c_long, ctypes.c_uint]
 counts = collections.Counter()
 least = [1 << 60]
 
@@ -51,12 +56,17 @@ def write(path, data):
         os.ftruncate(fd, len(data))
         if preallocate:
             fallocate(fd, KEEP_SIZE | PUNCH_HOLE, len(data), 8 * MIB)
+        if sync:
+            os.fsync(fd)
     finally:
         os.close(fd)
 
 
 def compare(path, data, when):
     with open(path, "rb") as file:
+        if libc.sync_file_range(file.fileno(), 0, 0, WRITE_PAGES) != 0:
+            counts[f"write-back failed with {errno.errorcode[ctypes.get_errno()]}"] += 1
+        os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
         found = file.read()
     if found == data:
         return

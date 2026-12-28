@@ -396,10 +396,12 @@ jobs:
             sudo chown "$(id -u)" "$RUNNER_TEMP/$volume"
           done
           uname -r
-          # -Dspace.raw=0|1 writes files without HisarDB, with or without taking their space before.
+          # -Dspace.raw=0|1 writes files without HisarDB, with or without taking their space before. -Dspace.sync=on syncs.
+          sync=0; without_syncs=eatmydata
+          if [[ $properties == *space.sync=on* ]]; then sync=1; without_syncs=; fi
           if [[ $properties =~ space.raw=([01]) ]]; then
             for volume in "${volumes[@]}"; do
-              python3 scripts/research/full_volume_writes.py "$RUNNER_TEMP/$volume" "$seconds" 700 "${BASH_REMATCH[1]}" &
+              python3 scripts/research/full_volume_writes.py "$RUNNER_TEMP/$volume" "$seconds" 700 "${BASH_REMATCH[1]}" "$sync" &
             done
             wait
             sudo dmesg | tail -n 5
@@ -417,7 +419,7 @@ jobs:
             done
           ) > "$RUNNER_TEMP/hang.txt" 2>&1 &
           # shellcheck disable=SC2086
-          timeout 20m eatmydata java --enable-native-access=ALL-UNNAMED -Xmx1g $properties \
+          timeout 25m $without_syncs java --enable-native-access=ALL-UNNAMED -Xmx1g $properties \
             -cp "server/target/test-classes:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
             io.github.hisardb.point.VoterSpaceProbe "$mode" "$RUNNER_TEMP/measured/node" "$RUNNER_TEMP/others" \
             "$voters" "$live" "$value" "$seconds" 2>&1 \
