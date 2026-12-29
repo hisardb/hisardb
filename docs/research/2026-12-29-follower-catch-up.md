@@ -69,6 +69,21 @@ So the memory grows when a follower is away and the caches of the log fill, up t
 - The leader sends at most 8 batches of 4 MiB to a follower without an answer. It also waits before each one until gRPC has sent the one before (`StreamObservers.onNext`), so a follower that does not read holds about two.
 - Each entry that is still in the log takes about 161 bytes of memory (M1-52). The limit of 1,000,000 kept entries bounds that to about 160 MB.
 
+**On Linux** (GitHub runner with 4 cores, runs [52511306345](https://github.com/hisardb/hisardb/actions/runs/52511306345), [52512552781](https://github.com/hisardb/hisardb/actions/runs/52512552781) and [52514635307](https://github.com/hisardb/hisardb/actions/runs/52514635307)). "Used" is without forced collections, so it includes garbage. The slow follower was stopped for 180 of every 200 ms.
+
+| Groups, values | Heap limit | Behind | Heap: all there | node away | stopped | catching up | Resident, most | Kept log, most |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 16, 1 MiB | 1 GiB | 813 entries | 371 MiB | 548 MiB | 571 MiB | 577 MiB | 1,776 MiB | 432 MiB |
+| 16, 1 MiB | 640 MiB, used | 835 entries | 585 MiB | 637 MiB | 636 MiB | 625 MiB | 1,386 MiB | 375 MiB |
+| 8, 1 MiB, slow follower | 1 GiB | 277 entries | 311 MiB | 400 MiB | not stopped | 374 MiB | 1,008 MiB | 171 MiB |
+| 4, 100 B | 1 GiB | 1,339,739 entries | 49 MiB | 808 MiB | 714 MiB | 656 MiB | 1,563 MiB | 159 MiB |
+| 4, 100 B | 1 GiB | 1,401,190 entries | 54 MiB | 730 MiB | 689 MiB | 683 MiB | 1,557 MiB | 131 MiB |
+| 4, 100 B | 800 MiB, used | 1,471,142 entries | 150 MiB | 787 MiB | 727 MiB | 754 MiB | 1,345 MiB | 123 MiB |
+
+No process ran out of memory. A Put failed only in the last run: 12,000 were refused because the leader had lost the leadership of a group for a time, with a heap that was nearly full. In two of the runs with small values the kept log was let go while the follower was stopped. The entries in the logs fell from about 1.4 million to 196,000 and 427,000, and the follower still caught up.
+
+**The many small writes do not fill the heap through the log.** When the log fell from 1,367,797 to 196,076 entries, the heap fell only from 808 to 714 MiB. A list of the classes shows what holds it: the retry cache of Ratis. It keeps the reply of every write for 60 seconds, about half a KiB each, on every voter. With 992,264 replies in it, the live heap was 730 MiB. With `raft.server.retrycache.expirytime=5s` the same load left 1,350,379 entries in the logs and a live heap of 382 MiB, 290 MiB while the follower caught up. With that setting and a heap of 800 MiB no leader lost its leadership and no Put failed. So this memory follows from the rate of the writes, not from a follower that is behind. It was there before M2-11 and is M1-65.
+
 ```bash
 cp scripts/research/LeaderMemoryProbe.java server/src/test/java/io/github/hisardb/point/ && mvn test-compile
 java -Xmx1g --enable-native-access=ALL-UNNAMED -Dprobe.groups=16 -Dprobe.backlog=30 -Dprobe.keys=10 -Dprobe.stopped=8 -Dprobe.set=hisardb.point.replay-debt.max-bytes=33554432,hisardb.point.replay-debt.read-allowance-bytes=4194304,raft.server.log.segment.size.max=4194304 -cp <test classpath of the server module> io.github.hisardb.point.LeaderMemoryProbe <empty directory>
@@ -76,8 +91,8 @@ java -Xmx1g --enable-native-access=ALL-UNNAMED -Dprobe.groups=16 -Dprobe.backlog
 
 ## Not shown
 
-- One Mac, with all nodes on one disk. Larger stores, Linux and a real network were not measured.
-- The limits under load. Tests reach them (`KeptLogTest`, `KeptLogIT`), these measurements do not.
+- One machine for all nodes, a Mac or a Linux runner. Larger stores and a real network were not measured.
+- Which limit made the kept log go in the runs with small values. The program does not print it.
 - More than 16 groups in one process, and the native memory of RocksDB, which the kept log does not change.
 - How long a restart reads a large kept log.
 - A leader that changes meanwhile, and a follower whose replication is slower than the writes.
