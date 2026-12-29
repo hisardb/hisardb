@@ -158,6 +158,7 @@ final class LeaderMemoryProbe {
         away.destroyForcibly().waitFor();
         quota.addAndGet(Math.max(1, ((long) BACKLOG_MIB << 20) / VALUE));
         sample(cluster, "one node away", () -> done(written, quota.get(), failed), 200);
+        classes("one node away");
         long behind = behind(cluster);
         away = follower(cluster, 2, true, directory.resolve("away-again.log"));
         long returned = System.nanoTime();
@@ -194,6 +195,7 @@ final class LeaderMemoryProbe {
         sample(cluster, "catches up from " + behind + " entries", () -> behind(cluster) < 2L * WINDOW * GROUPS, 120);
         System.out.printf("PROBE caught up %.1f s after its start, %d still behind%n",
                 (System.nanoTime() - returned) / 1e9, behind(cluster));
+        classes("caught up");
         long failures = failed.get();
         ended.set(true);
         long images = 0;
@@ -232,6 +234,14 @@ final class LeaderMemoryProbe {
         while (!done(written, quota, failed)) {
             Thread.sleep(20);
         }
+    }
+
+    /** What fills the heap. */
+    private static void classes(String phase) throws Exception {
+        var all = (String) ManagementFactory.getPlatformMBeanServer().invoke(
+                new javax.management.ObjectName("com.sun.management:type=DiagnosticCommand"), "gcClassHistogram",
+                new Object[] {new String[0]}, new String[] {String[].class.getName()});
+        all.lines().skip(2).limit(22).forEach(line -> System.out.println("PROBE classes, " + phase + ": " + line));
     }
 
     /** How often a voter of this process was found not to lead. */
