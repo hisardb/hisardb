@@ -2520,6 +2520,21 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         requireVolume(directory, properties(directory, port, tuning), limits, group, true);
     }
 
+    /**
+     * Refuses {@code directory} if it is on an ext4 volume that can lose synced writes. For a voter that does not start
+     * yet, but keeps something there that others count on.
+     */
+    static void requireSafeVolume(Path directory, int port, Consumer<RaftProperties> tuning, ProcessLimits limits)
+            throws IOException {
+        requireSafeVolume(directory, properties(directory, port, tuning), limits);
+    }
+
+    private static VolumeCheck requireSafeVolume(Path directory, RaftProperties properties, ProcessLimits limits)
+            throws IOException {
+        return VolumeCheck.require(directory, properties.getBoolean(VOLUME_CHECK_KEY, VolumeCheck.onByDefault()),
+                limits.syncedVolumes());
+    }
+
     /** The checks of a voter's volume, which holds what every voter of the process needs. */
     private static VolumeCheck requireVolume(Path directory, RaftProperties properties, ProcessLimits limits,
             RaftGroupId group, boolean creating) throws IOException {
@@ -2529,7 +2544,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         // to replay much must not find its volume too small.
         StorageSpace.requireVolume(directory, limits.restarts().leastReserve(reserve), headroom,
                 creating ? limits.restarts().toCreate(group, reserve, headroom) : 0, creating);
-        return VolumeCheck.require(directory, properties.getBoolean(VOLUME_CHECK_KEY, VolumeCheck.onByDefault()));
+        return requireSafeVolume(directory, properties, limits);
     }
 
     /**

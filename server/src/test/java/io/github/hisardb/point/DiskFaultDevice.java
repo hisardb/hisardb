@@ -25,6 +25,7 @@ final class DiskFaultDevice implements AutoCloseable {
     private final Path mountPoint;
     private final String filesystem;
     private final List<Path[]> binds = new ArrayList<>();
+    private static final java.util.Set<DiskFaultDevice> OPEN = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** ext4 as a voter requires it (ADR 0006, M2-10). With fast commits that option loses data, so they keep the defaults. */
     private String options;
     private boolean mounted;
@@ -37,6 +38,15 @@ final class DiskFaultDevice implements AutoCloseable {
         this.sectors = sectors;
         this.mountPoint = mountPoint;
         this.options = filesystem.equals("ext4") ? "dioread_lock" : "defaults";
+    }
+
+    /**
+     * Whether {@code directory} is on a device that a voter accepts (ADR 0006, M2-10), so that a process of a test can run
+     * with the check. A part of it that is bound to the normal disk would be refused.
+     */
+    static boolean meetsTheRule(Path directory) {
+        return OPEN.stream().anyMatch(device -> directory.startsWith(device.mountPoint) && device.binds.isEmpty()
+                && device.filesystem.equals("ext4") && device.options.equals("dioread_lock"));
     }
 
     /** Mounts the filesystem anew with other options. */
@@ -117,6 +127,7 @@ final class DiskFaultDevice implements AutoCloseable {
             device.closeAfter(failure);
             throw failure;
         }
+        OPEN.add(device);
         return device;
     }
 
@@ -340,6 +351,7 @@ final class DiskFaultDevice implements AutoCloseable {
     }
 
     private void closeAfter(Throwable primary) throws IOException {
+        OPEN.remove(this);
         var failures = new ArrayList<String>();
         try {
             if (suspended) {

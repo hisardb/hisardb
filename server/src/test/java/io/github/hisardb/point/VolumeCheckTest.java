@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.TreeMap;
 import org.junit.jupiter.api.BeforeEach;
@@ -30,7 +31,8 @@ class VolumeCheckTest {
     private final class FakeKernel implements VolumeCheck.Kernel {
         final TreeMap<Path, String> devices = new TreeMap<>();
         final List<Path> synced = new ArrayList<>();
-        /** What the counters show after each sync. */
+        int files;
+        /** What the counters show after each sync of the same file. */
         List<String> counters = List.of();
         IOException syncFailure;
 
@@ -47,14 +49,25 @@ class VolumeCheckTest {
         }
 
         @Override
-        public void sync(Path synced) throws IOException {
-            if (syncFailure != null) {
-                throw syncFailure;
-            }
-            this.synced.add(synced);
-            if (!counters.isEmpty()) {
-                counters("dm-0", counters.get(Math.min(this.synced.size(), counters.size()) - 1));
-            }
+        public VolumeCheck.Synced file(Path directory) {
+            files++;
+            return new VolumeCheck.Synced() {
+                private int syncs;
+
+                @Override
+                public void sync() throws IOException {
+                    if (syncFailure != null) {
+                        throw syncFailure;
+                    }
+                    synced.add(directory);
+                    if (!counters.isEmpty()) {
+                        counters("dm-0", counters.get(Math.min(++syncs, counters.size()) - 1));
+                    }
+                }
+
+                @Override
+                public void close() {}
+            };
         }
     }
 
@@ -93,7 +106,7 @@ class VolumeCheckTest {
     }
 
     private VolumeCheck require() throws IOException {
-        return VolumeCheck.require(voter, true, kernel);
+        return VolumeCheck.require(voter, true, new HashMap<>(), kernel);
     }
 
     private String refused() {
@@ -147,6 +160,32 @@ class VolumeCheckTest {
         kernel.counters = List.of("0 1", "0 2", "0 3", "0 4", "0 5");
         require().look();
         assertEquals(5, kernel.synced.size());
+        assertEquals(1, kernel.files, "a new file for each sync can hide fast commits");
+    }
+
+    @Test
+    void theVotersOfAProcessShareTheSyncsButNotTheCounters() throws IOException {
+        var synced = new HashMap<String, Long>();
+        VolumeCheck.require(voter, true, synced, kernel);
+        VolumeCheck.require(data.resolve("second"), true, synced, kernel);
+        assertEquals(1, kernel.files);
+        counters("dm-0", "1 1");
+        assertThrows(VolumeCheck.UnsafeVolume.class,
+                () -> VolumeCheck.require(data.resolve("third"), true, synced, kernel));
+        counters("dm-0", "0 0");
+        synced.replaceAll((device, at) -> at - Duration.ofMinutes(2).toNanos());
+        VolumeCheck.require(voter, true, synced, kernel);
+        assertEquals(2, kernel.files, "after a while they are made again");
+    }
+
+    @Test
+    void aFilesystemWithOtherNumbersForItsFilesIsFoundByItsPath() throws IOException {
+        Files.writeString(directory.resolve("proc/self/mountinfo"), "");
+        Files.delete(directory.resolve("sys/dev/block/253:0"));
+        volume("0:42", "none", data, "btrfs", "rw");
+        kernel.devices.put(data, "0:43");
+        require().look();
+        assertTrue(kernel.synced.isEmpty());
     }
 
     @Test
@@ -217,7 +256,7 @@ class VolumeCheckTest {
     @Test
     void theSwitchTurnsItOff() throws IOException {
         options("dm-0", "dioread_nolock", "delalloc");
-        VolumeCheck.require(voter, false, kernel).look();
+        VolumeCheck.require(voter, false, new HashMap<>(), kernel).look();
         assertTrue(kernel.synced.isEmpty());
     }
 

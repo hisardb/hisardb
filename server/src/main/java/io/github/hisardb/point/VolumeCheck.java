@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -8,8 +9,10 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Refuses the volumes on which ext4 can lose synced writes (ADR 0006, M2-10). On ext4 a voter needs the mount option
@@ -26,6 +29,9 @@ import java.util.UUID;
 final class VolumeCheck {
     /** Set to 1 for tests on machines whose disk is mounted otherwise. Not for data that matters. */
     static final String OFF_VARIABLE = "HISARDB_TEST_ANY_VOLUME";
+
+    /** The voters of a process that start together need the syncs only once. The counters are read for each of them. */
+    private static final long SYNCS_HOLD_NANOS = TimeUnit.MINUTES.toNanos(1);
 
     /** The first sync after a mount is a full commit, and one that meets another commit does not count. */
     private static final int SYNCS = 5;
@@ -61,12 +67,22 @@ final class VolumeCheck {
             }
 
             @Override
-            public void sync(Path directory) throws IOException {
+            public Synced file(Path directory) throws IOException {
                 // On Linux the JDK removes the name right after it opened the file, so nothing stays after a crash.
-                try (var file = FileChannel.open(directory.resolve(".hisardb-volume-check-" + UUID.randomUUID()),
-                        StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, StandardOpenOption.DELETE_ON_CLOSE)) {
-                    file.force(true);
-                }
+                var file = FileChannel.open(directory.resolve(".hisardb-volume-check-" + UUID.randomUUID()),
+                        StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, StandardOpenOption.DELETE_ON_CLOSE);
+                return new Synced() {
+                    @Override
+                    public void sync() throws IOException {
+                        file.write(ByteBuffer.wrap(new byte[1]), 0);
+                        file.force(true);
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        file.close();
+                    }
+                };
             }
         };
 
@@ -76,8 +92,17 @@ final class VolumeCheck {
         /** The device of {@code path} as {@code major:minor}. */
         String device(Path path) throws IOException;
 
-        /** Syncs a new, empty file without a name in {@code directory}. */
-        void sync(Path directory) throws IOException;
+        /** Makes a file without a name in {@code directory}. */
+        Synced file(Path directory) throws IOException;
+    }
+
+    /** A file that exists only for the check. */
+    interface Synced extends AutoCloseable {
+        /** Writes one byte and syncs. */
+        void sync() throws IOException;
+
+        @Override
+        void close() throws IOException;
     }
 
     /** {@code makedev} of glibc and musl, undone. */
@@ -122,14 +147,17 @@ final class VolumeCheck {
     }
 
     /**
-     * Refuses {@code directory} if it, or anything mounted or linked below it, is on an ext4 volume that can lose synced
-     * writes. Nothing of it needs to exist. Leaves no file behind. The result looks again while the voter runs.
+     * Refuses {@code directory} if it, anything mounted below it, or the target of a link in the place of its
+     * {@code raft} or {@code checkpoints} is on an ext4 volume that can lose synced writes. Nothing of it needs to exist.
+     * Leaves no file behind. The result looks again while the voter runs.
+     *
+     * @param synced when this process made the syncs last, by device ({@link System#nanoTime})
      */
-    static VolumeCheck require(Path directory, boolean on) throws IOException {
-        return require(directory, on, Kernel.LINUX);
+    static VolumeCheck require(Path directory, boolean on, Map<String, Long> synced) throws IOException {
+        return require(directory, on, synced, Kernel.LINUX);
     }
 
-    static VolumeCheck require(Path directory, boolean on, Kernel kernel) throws IOException {
+    static VolumeCheck require(Path directory, boolean on, Map<String, Long> synced, Kernel kernel) throws IOException {
         if (!Files.exists(kernel.root().resolve("proc/self/mountinfo"))) {
             // Not Linux, so not ext4.
             return new VolumeCheck(kernel, List.of());
@@ -146,8 +174,10 @@ final class VolumeCheck {
                         + " Make sure that it does not use fast_commit or buffered_iomap");
             }
             check.requireSafe(volume);
-            if (check.commits(volume) == 0) {
-                check.sync(volume);
+            Long before = synced.get(volume.device());
+            if (check.commits(volume) == 0 && (before == null || System.nanoTime() - before > SYNCS_HOLD_NANOS)
+                    && check.sync(volume)) {
+                synced.put(volume.device(), System.nanoTime());
             }
         }
         check.look();
@@ -184,6 +214,12 @@ final class VolumeCheck {
             String device = kernel.device(place);
             // The newest mount of a device comes last. All of them show the same options of the filesystem.
             var mount = mounts.reversed().stream().filter(each -> each.device().equals(device)).findFirst();
+            if (mount.isEmpty()) {
+                // Some filesystems, such as btrfs, give files another number than their mount.
+                Path real = place.toRealPath();
+                mount = mounts.stream().filter(each -> real.startsWith(each.point()) && !each.type().equals("ext4"))
+                        .reduce((one, other) -> other.point().getNameCount() >= one.point().getNameCount() ? other : one);
+            }
             if (mount.isEmpty()) {
                 LOG.log(System.Logger.Level.WARNING, "The kernel does not show the filesystem of " + place
                         + ", so the voter cannot tell whether it keeps synced writes");
@@ -282,14 +318,19 @@ final class VolumeCheck {
                 + lines);
     }
 
-    private void sync(Volume volume) throws IOException {
+    /** Returns whether the syncs were made. */
+    private boolean sync(Volume volume) throws IOException {
         if (!Files.exists(shown(volume, "fc_info"))) {
-            return;
+            return false;
         }
         try {
-            for (int sync = 0; sync < SYNCS && commits(volume) == 0; sync++) {
-                kernel.sync(volume.directory());
+            // One file for all syncs. A new one may get a security label or an ACL, and then ext4 makes a full commit.
+            try (var file = kernel.file(volume.directory())) {
+                for (int sync = 0; sync < SYNCS && commits(volume) == 0; sync++) {
+                    file.sync();
+                }
             }
+            return true;
         } catch (IOException failure) {
             if (StorageErrors.classify(failure) != StorageErrors.Kind.OUT_OF_SPACE) {
                 throw failure;
@@ -297,6 +338,7 @@ final class VolumeCheck {
             // A full volume must not keep a voter from starting. The samples see the commits of the voter's own syncs.
             LOG.log(System.Logger.Level.WARNING, "The volume " + volume.shown() + " is too full to look for fast commits."
                     + " The voter looks again while it runs");
+            return false;
         }
     }
 }

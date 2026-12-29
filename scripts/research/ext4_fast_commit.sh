@@ -16,6 +16,31 @@ show() { # NAME DEVICE
     "mountinfo [$(awk -v d="/dev/$2" '{ for (i = 1; i < NF; i++) if ($i == "-" && $(i + 2) == d) print $(i + 3) }' /proc/self/mountinfo)]"
 }
 
+# A default ACL marks every new file, as a security label does with SELinux.
+mkdir -p "$directory/volume"
+truncate -s 256M "$directory/image"
+mkfs.ext4 -q -O fast_commit "$directory/image"
+for files in 5 1; do
+  sudo mount -o loop,dioread_lock "$directory/image" "$directory/volume"
+  sudo chown "$(id -u)" "$directory/volume"
+  setfacl -d -m u:nobody:rwx "$directory/volume"
+  python3 - "$directory/volume" "$files" <<'P'
+import os, sys
+files = int(sys.argv[2])
+for number in range(files):
+    path = os.path.join(sys.argv[1], "check")
+    handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    os.unlink(path)
+    for _ in range(5 // files):
+        os.pwrite(handle, b"x", 0)
+        os.fsync(handle)
+    os.close(handle)
+P
+  show "fast_commit with an ACL, 5 syncs of $files files" "$(basename "$(findmnt -n -o SOURCE "$directory/volume")")"
+  sudo umount "$directory/volume"
+done
+rm "$directory/image"
+
 for feature in '^fast_commit' fast_commit; do
   for option in defaults dioread_lock nodelalloc data=journal; do
     name=$feature-$option

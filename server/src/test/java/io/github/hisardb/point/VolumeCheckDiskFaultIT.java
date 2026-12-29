@@ -129,6 +129,11 @@ class VolumeCheckDiskFaultIT {
             // Right after a mount the kernel has counted nothing yet.
             device.mountWith(option);
             refusesANewVoter("^fast_commit");
+            // Each new file gets an ACL now, as it gets a label with SELinux. ext4 makes a full commit for each of them.
+            var acl = new ProcessBuilder("setfacl", "-d", "-m", "u:nobody:rwx", volume.toString()).inheritIO().start();
+            assertEquals(0, acl.waitFor());
+            device.mountWith(option);
+            refusesANewVoter("^fast_commit");
             device.setFeature("^fast_commit");
             try (var node = start()) {
                 runs(node);
@@ -163,6 +168,62 @@ class VolumeCheckDiskFaultIT {
             try (var node = recover()) {
                 runs(node);
             }
+        }
+    }
+
+    /** A voter that waits to be named starts no instance, so its host has to look. */
+    @Test
+    @Timeout(300)
+    void aHostRefusesTheVolumeForAVoterThatIsPreparedOrTakesACopy() throws Exception {
+        int spare = HostCluster.SPARE;
+        try (var device = device("ext4")) {
+            Path spareVolume = Files.createDirectory(volume.resolve("host-" + spare));
+            try (var spareDevice = DiskFaultDevice.create(directory.resolve("spare-image"), spareVolume, 512, "ext4");
+                    var cluster = new HostCluster(volume, 2, properties -> {
+                        HostCluster.installing(properties);
+                        checked(properties);
+                    }, "m")) {
+                cluster.startAll();
+                cluster.fill(0, 1, 20, 500, new java.util.TreeMap<>());
+                cluster.awaitQuiet();
+                for (int host = 0; host < 3; host++) {
+                    cluster.node(host, 0).takeCheckpoint(30).orElseThrow();
+                }
+                spareDevice.remount("dioread_nolock");
+                cluster.openSpare();
+                refusesTheReplacement(cluster);
+                spareDevice.remount("dioread_lock");
+                cluster.hosts[spare].prepare(cluster.voter(spare, 0));
+                spareDevice.remount("dioread_nolock");
+                refusesTheReplacement(cluster);
+                cluster.hosts[spare].close();
+                cluster.hosts[spare] = null;
+                assertThrows(VolumeCheck.UnsafeVolume.class, () -> cluster.recover(spare));
+                cluster.hosts[spare].close();
+                cluster.hosts[spare] = null;
+                spareDevice.remount("dioread_lock");
+                cluster.recover(spare);
+                assertEquals(2, replace(cluster).number());
+                cluster.await(() -> cluster.status(spare, 0).state() == RatisPointHost.State.SERVING, "the voter serves");
+                assertEquals(List.of(), cluster.processStops);
+                spareDevice.remount("dioread_nolock");
+                cluster.await(() -> !cluster.processStops.isEmpty(), "the host stops");
+                assertTrue(cluster.processStops.getFirst().contains(RatisPointStateMachine.VOLUME_UNSAFE),
+                        cluster.processStops::toString);
+            }
+        }
+    }
+
+    private static Succession replace(HostCluster cluster) throws Exception {
+        return cluster.hosts[HostCluster.SPARE].replace(cluster.voter(HostCluster.SPARE, 0), cluster.groupId(0).getUuid(),
+                cluster.id(1).toString(), java.time.Duration.ofSeconds(60));
+    }
+
+    private static void refusesTheReplacement(HostCluster cluster) {
+        String message = assertThrows(Replacement.Refused.class, () -> replace(cluster)).getMessage();
+        assertTrue(message.contains("dioread_lock"), message);
+        for (int host = 0; host < 3; host++) {
+            assertEquals(1, cluster.node(host, 0).machine().membership().number(), "the range goes on as it is");
         }
     }
 

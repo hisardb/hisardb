@@ -645,6 +645,9 @@ final class RatisPointHost implements AutoCloseable {
                     Thread.sleep(50);
                 }
                 var status = slot.copyStatus();
+                if (status.failure() instanceof VolumeCheck.UnsafeVolume unsafe) {
+                    throw new Replacement.Refused(unsafe.getMessage());
+                }
                 if (status.failure() != null) {
                     if (status.failure() instanceof StorageSpace.SpaceLow || java.util.Arrays.stream(status.failure()
                             .getSuppressed()).anyMatch(StorageSpace.SpaceLow.class::isInstance)) {
@@ -1121,6 +1124,9 @@ final class RatisPointHost implements AutoCloseable {
             if (request != Request.RECOVER) {
                 // Before anything is written, so that a refused new voter leaves nothing behind.
                 RatisPointNode.requireRoomForNew(voter.directory(), peerPort, tuning, limits, groupId());
+            } else {
+                // A voter that waits to be named, or whose founding goes on, starts no instance that would look.
+                RatisPointNode.requireSafeVolume(voter.directory(), peerPort, tuning, limits);
             }
             RangeDirectory opened = switch (request) {
                 case FOUND -> RangeDirectory.found(voter.directory(), localId, voter.group(), voter.incarnation(),
@@ -1443,6 +1449,8 @@ final class RatisPointHost implements AutoCloseable {
         private void copy(String gone) {
             Throwable failure = null;
             try {
+                // The range would go on with this voter in the place of one whose volume may be good.
+                RatisPointNode.requireSafeVolume(voter.directory(), peerPort, tuning, limits);
                 var newest = range.newest();
                 var group = newest == null ? voter.group() : newest.group();
                 var sources = new ArrayList<>(group.getPeers().stream().filter(peer -> !peer.getId().equals(localId)
@@ -1471,6 +1479,9 @@ final class RatisPointHost implements AutoCloseable {
                     LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " did not get a copy in advance",
                             failure);
                 }
+            } catch (VolumeCheck.UnsafeVolume refused) {
+                failure = refused;
+                LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " takes no copy", refused);
             } catch (Throwable failed) {
                 failure = failed;
                 processStop.stop("The voter of " + groupId() + " could not copy a state in advance", failed);

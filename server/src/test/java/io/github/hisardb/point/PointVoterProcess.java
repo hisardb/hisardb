@@ -152,6 +152,10 @@ final class PointVoterProcess implements AutoCloseable {
         var builder = new ProcessBuilder(command)
                 .redirectErrorStream(true)
                 .redirectOutput(console.toFile());
+        if (DiskFaultDevice.meetsTheRule(voterDirectory.toAbsolutePath())) {
+            // The other voters are on the disk of the machine, which a voter refuses (ADR 0006, M2-10).
+            builder.environment().remove(VolumeCheck.OFF_VARIABLE);
+        }
         String preload = System.getProperty(PRELOAD_PROPERTY);
         if (preload != null) {
             builder.environment().put("LD_PRELOAD", preload);

@@ -34,6 +34,8 @@ final class StorageSpace implements AutoCloseable {
     /** How long the node waits between two checkpoints it asks for because space is low. */
     static final Duration DEFAULT_CHECKPOINT_SPACING = Duration.ofSeconds(30);
 
+    private static final System.Logger LOG = System.getLogger(StorageSpace.class.getName());
+
     enum Level { NORMAL, LOW, CRITICAL }
 
     /** Rejected for lack of space before anything was proposed (reason {@code STORAGE_SPACE_LOW}). */
@@ -62,7 +64,7 @@ final class StorageSpace implements AutoCloseable {
         /** Reading the free space failed with an I/O error of the local storage, which fails stop (ADR 0007). */
         default void probeFailed(Throwable failure) {}
 
-        /** The volume was mounted anew in a way in which it can lose synced writes, which fails stop (ADR 0006). */
+        /** The volume can lose synced writes, for example because it was mounted anew. That fails stop (ADR 0006). */
         default void volumeUnsafe(VolumeCheck.UnsafeVolume failure) {}
 
         /** Space is below the reserve: a compaction that this node started must stop. */
@@ -85,6 +87,8 @@ final class StorageSpace implements AutoCloseable {
         public void releaseViews() {}
     };
     private volatile VolumeCheck volumeCheck;
+    /** Guarded by this. */
+    private boolean lookFailed;
     private long lastCheckpointRequest;
     private boolean requestedBefore;
     private ScheduledExecutorService sampler;
@@ -184,10 +188,19 @@ final class StorageSpace implements AutoCloseable {
         if (volumeCheck != null) {
             try {
                 volumeCheck.look();
+                if (lookFailed) {
+                    LOG.log(System.Logger.Level.INFO, "The kernel shows again how the volume is mounted");
+                    lookFailed = false;
+                }
             } catch (VolumeCheck.UnsafeVolume unsafe) {
                 runQuietly(() -> actions.volumeUnsafe(unsafe));
             } catch (IOException | RuntimeException unavailable) {
                 // The kernel did not answer, for example for lack of file handles. The next sample asks again.
+                if (!lookFailed) {
+                    LOG.log(System.Logger.Level.WARNING, "The voter cannot see how its volume is mounted, so it would not"
+                            + " notice options with which ext4 can lose synced writes. It tries again", unavailable);
+                    lookFailed = true;
+                }
             }
         }
         long bytes;

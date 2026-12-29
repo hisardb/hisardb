@@ -71,6 +71,8 @@ final class ProcessLimits implements AutoCloseable {
     /** The answers that rounds of snapshots over several groups keep back. */
     private final HeldBytes heldAnswers = new HeldBytes(HeldBytes.MAX);
     private final ExtendedViews extendedViews = new ExtendedViews();
+    /** When this process last looked for fast commits of ext4, by device ({@link VolumeCheck}). */
+    private final java.util.Map<String, Long> syncedVolumes = new java.util.concurrent.ConcurrentHashMap<>();
     private final LogEntries logEntries;
     private final RestartRoom restarts;
     /** Free bytes that arriving images will still use, and that nobody else may count on. Written under this. */
@@ -83,6 +85,10 @@ final class ProcessLimits implements AutoCloseable {
     private boolean stepWaits;
     /** A step that was refused looks again within this time, or it is not needed any more. */
     private static final long STEP_LOOKS_AGAIN_NANOS = java.time.Duration.ofSeconds(2).toNanos();
+
+    java.util.Map<String, Long> syncedVolumes() {
+        return syncedVolumes;
+    }
 
     /** The free space that an arriving image will use. */
     final class Claim implements AutoCloseable {
