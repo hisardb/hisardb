@@ -90,7 +90,17 @@ The maintainer pointed to CVE-2026-157505. ext4 with the feature `fast_commit` c
 
 So ext4 needs one of the two options and no fast commits.
 
-**How to see them.** Neither `/proc/fs/ext4/<device>/options` nor `mountinfo` showed the feature on these kernels. By the source, the first lists it as `fc_debug_force`, and only if the kernel was built with `CONFIG_EXT4_DEBUG`. The counters in `/proc/fs/ext4/<device>/fc_info` show it once something was synced: after three syncs of an empty file without a name, they had 2 commits with fast commits, and 0 without. The number of ineligible commits is no sign: by the source, 5.10 to 5.16 raise it without fast commits too.
+**How to see them.** Neither `/proc/fs/ext4/<device>/options` nor `mountinfo` showed the feature on these kernels. By the source, the first lists it as `fc_debug_force`, and only if the kernel was built with `CONFIG_EXT4_DEBUG`. The counters in `/proc/fs/ext4/<device>/fc_info` show it once something was synced. The number of ineligible commits is no sign: by the source, 5.10 to 5.16 raise it without fast commits too.
+
+What is synced matters. The same script mounted a volume 50 times for each row and kernel (7.0 and 6.8), and made five syncs after each mount ([52482699864](https://github.com/hisardb/hisardb/actions/runs/52482699864)). It counts the mounts after which the number of commits was not 0:
+
+| Five syncs of | With fast commits | With fast commits and a default ACL | Without fast commits, both cases |
+| --- | --- | --- | --- |
+| a new, empty file each | 100 of 100 | **0 of 100** | 0 of 200 |
+| one file, the same byte written again | 96 of 100 | 84 of 100 | 0 of 200 |
+| one file that grows by a byte | 100 of 100 | 100 of 100 | 0 of 200 |
+
+ext4 makes a full commit for each new file with an ACL, and by the source also with a security label, as SELinux gives. The same byte written again within one tick of the clock leaves nothing to commit. So the voter uses the last way.
 
 ## Decision
 
