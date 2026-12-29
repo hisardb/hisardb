@@ -31,6 +31,8 @@ final class LeaderMemoryProbe {
     private static final int KEYS = Integer.getInteger("probe.keys", 100);
     /** For how long the node that comes back does not run at all while it catches up. Its connections stay. */
     private static final int STOPPED_SECONDS = Integer.getInteger("probe.stopped", 0);
+    /** Whether the node that comes back runs only a tenth of the time, so that it reads slowly for long. */
+    private static final boolean SLOW = Boolean.getBoolean("probe.slow");
     /** Whether live memory is measured, by a collection before each sample. */
     private static final boolean COLLECT = Boolean.parseBoolean(System.getProperty("probe.collect", "true"));
 
@@ -117,6 +119,7 @@ final class LeaderMemoryProbe {
         var tail = ByteString.copyFrom(bytes);
         var ended = new AtomicBoolean();
         var failed = new AtomicLong();
+        var why = new java.util.concurrent.ConcurrentHashMap<String, Integer>();
         var written = new AtomicLong[GROUPS];
         var quota = new AtomicLong(writes(60));
         var writers = new ArrayList<Thread>();
@@ -137,6 +140,9 @@ final class LeaderMemoryProbe {
                                 .whenComplete((answer, failure) -> {
                                     window.release();
                                     (failure == null ? written[group] : failed).incrementAndGet();
+                                    if (failure != null) {
+                                        why.merge(String.valueOf(failure.getMessage()).replaceAll("[0-9]+", "N"), 1, Integer::sum);
+                                    }
                                 });
                     } catch (Exception refused) {
                         window.release();
@@ -169,6 +175,22 @@ final class LeaderMemoryProbe {
             sample(cluster, "stopped at " + behind(cluster) + " entries", () -> false, STOPPED_SECONDS);
             signal(away, "-CONT");
         }
+        var slowed = away;
+        var slow = Thread.ofPlatform().daemon().unstarted(() -> {
+            try {
+                while (slowed.isAlive()) {
+                    signal(slowed, "-STOP");
+                    Thread.sleep(180);
+                    signal(slowed, "-CONT");
+                    Thread.sleep(20);
+                }
+            } catch (Exception over) {
+                // The process has ended.
+            }
+        });
+        if (SLOW) {
+            slow.start();
+        }
         sample(cluster, "catches up from " + behind + " entries", () -> behind(cluster) < 2L * WINDOW * GROUPS, 120);
         System.out.printf("PROBE caught up %.1f s after its start, %d still behind%n",
                 (System.nanoTime() - returned) / 1e9, behind(cluster));
@@ -184,6 +206,7 @@ final class LeaderMemoryProbe {
         }
         System.out.printf("PROBE groups %d, value %d, max heap %d MiB: %d failed writes, %d store generations of %d voters%n",
                 GROUPS, VALUE, Runtime.getRuntime().maxMemory() >> 20, failures, images, GROUPS);
+        System.out.println("PROBE failures " + why);
         near.destroyForcibly().waitFor();
         away.destroyForcibly().waitFor();
     }
@@ -232,7 +255,9 @@ final class LeaderMemoryProbe {
         long began = System.nanoTime();
         long heap = 0;
         long direct = 0;
-        long netty = 0;
+        long netty = -1;
+        long resident = 0;
+        long entries = 0;
         long cache = 0;
         long kept = 0;
         int samples = 0;
@@ -249,18 +274,30 @@ final class LeaderMemoryProbe {
             netty = Math.max(netty, org.apache.ratis.thirdparty.io.netty.util.internal.PlatformDependent.usedDirectMemory());
             long cached = 0;
             long keeps = 0;
+            long holds = 0;
+            resident = Math.max(resident, residentKib());
             for (int g = 0; g < GROUPS; g++) {
                 cached += cached(cluster.node(0, g).division().getRaftLog());
                 keeps += cluster.node(0, g).keptLogBytes();
+                var log = cluster.node(0, g).division().getRaftLog();
+                holds += log.getLastEntryTermIndex().getIndex() - log.getStartIndex();
             }
             cache = Math.max(cache, cached);
             kept = Math.max(kept, keeps);
+            entries = Math.max(entries, holds);
             samples++;
         }
-        System.out.printf("PROBE %-32s %5.1f s, %3d samples: %s heap %4d MiB, direct %4d MiB, netty %4d MiB, log cache %4d"
-                + " MiB, kept log %4d MiB%s%n", phase, (System.nanoTime() - began) / 1e9, samples,
-                COLLECT ? "live" : "used", heap >> 20, direct >> 20, netty >> 20, cache >> 20, kept >> 20,
+        System.out.printf("PROBE %-32s %5.1f s, %3d samples: %s heap %4d MiB, direct %4d MiB, netty %d, resident %d MiB, log cache %4d"
+                + " MiB, kept log %4d MiB, %d entries in the logs%s%n", phase, (System.nanoTime() - began) / 1e9, samples,
+                COLLECT ? "live" : "used", heap >> 20, direct >> 20, netty, resident >> 10, cache >> 20, kept >> 20, entries,
                 ends ? "" : ", NOT DONE");
+    }
+
+    private static long residentKib() throws Exception {
+        var process = new ProcessBuilder("ps", "-o", "rss=", "-p", Long.toString(ProcessHandle.current().pid())).start();
+        try (var out = process.inputReader()) {
+            return Long.parseLong(out.readLine().strip());
+        }
     }
 
     /** Ratis does not show the size of its cache, only the number of segments. */
