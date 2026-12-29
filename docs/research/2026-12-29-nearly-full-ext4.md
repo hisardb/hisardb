@@ -43,7 +43,7 @@ A sync commits the journal, which makes the deleted blocks available. That is wh
 
 The last row is the worst case, not what HisarDB does with every file. HisarDB syncs a table or a received file before the next one. The write-ahead log of a store is what fits: RocksDB takes its space before, writes it without a sync, and syncs it at a capture or a flush. The images and tables were not shown to lose data with that much free space.
 
-Most of these losses are both forms together. In 1 of the 27 volumes ext4 had zeroed all that was lost, and nothing else reported it. In the 12 volumes with a loss of the second series ([52472908134](https://github.com/hisardb/hisardb/actions/runs/52472908134)) the kernel log also named each damaged file as one whose conversion had failed, the second form. Six volumes of the first series look the same, but their kernel log was not kept. From Linux 7.3.11 on, `fsync` should fail for such a file, and HisarDB would stop. We did not test that kernel. Three volumes that did not take the space of a file before writing it had no loss in the last case.
+Most of these losses are both forms together. In 1 of the 27 volumes ext4 had zeroed all that was lost, and nothing reported it: the last kernel message of that machine is 28 s older than the two damaged files. In the 12 volumes with a loss of the second series ([52472908134](https://github.com/hisardb/hisardb/actions/runs/52472908134)) the kernel log also named each damaged file as one whose conversion had failed, the second form. Six volumes of the first series look the same, but their kernel log was not kept. From Linux 7.3.11 on, `fsync` should fail for such a file, and HisarDB would stop. We did not test that kernel. Three volumes that did not take the space of a file before writing it had no loss in the last case.
 
 **Mount options and filesystems.**
 
@@ -77,7 +77,7 @@ With the default options five of six such runs with 48 voters had ended with a d
 
 ## Proposal
 
-The text is in [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md), amendment of M2-10. In short: a voter does not start on ext4 unless the volume is mounted with `dioread_lock` or `nodelalloc`, whatever the kernel. The two rules of M2-08 for a node below its reserve stay as they are, because they then never run on a volume that loses writes.
+The text is in [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md), amendment of M2-10. In short: a voter does not start on ext4 unless the volume is mounted with `dioread_lock` or `nodelalloc`, whatever the kernel. The two rules of M2-08 for a node below its reserve stay as they are, because this requirement holds for them too.
 
 Alternatives:
 
@@ -90,7 +90,7 @@ Alternatives:
 ## Limits
 
 - Loop devices on shared machines, kernels 7.0.0-1018-aws, 7.0.0-1020-azure, 7.0.0-1021-aws and 6.8.0-1077-azure. No disk of its own, no cloud volume, and no kernel of Red Hat. M3-01 and M3-06 can repeat it with the program above.
-- "No loss" is a count of files. The source supports it for the zeroing only: with either option that path is not taken for writes through the page cache. It leaves another case with `dioread_lock`, which we read and did not see. If the volume has not one free block, the reserve of ext4 included, writeback drops the data and logs `Data will be lost`. Before 7.3 an `fsync` after that can succeed, on 6.8 too. `nodelalloc` takes the blocks in `write`, so by the source it does not have this case.
+- "No loss" is a count of files. The source supports it for the zeroing only: with either option that path is not taken for writes through the page cache. It leaves another case with `dioread_lock`, which we read and did not see. If the volume has not one free block, the reserve of ext4 included, writeback drops the data and logs `Data will be lost`. On 6.8 and on 7.0 to 7.2 an `fsync` after that can succeed. The current branches 6.12, 6.18 and 7.3 record the error. `nodelalloc` takes the blocks in `write`, so by the source it does not have this case.
 - What `dioread_lock` costs HisarDB itself was not measured, only the program above.
 - **How the options can be read.** `/proc/self/mountinfo` shows only what differs from the defaults of the volume. With `dioread_lock` in the superblock (`tune2fs -E mount_opts=`) it shows nothing. `/proc/fs/ext4/<device>/options` shows every option, and a container without rights can read it ([52472908134](https://github.com/hisardb/hisardb/actions/runs/52472908134), Docker, users 0 and 1000). The kernel writes `dioread_lock` as `nodioread_nolock` in both. A volume behind an overlay or a network filesystem does not show what it is made of.
 - Linux 7.4 will have an option `buffered_iomap` for ext4. By its source it always clears the marks after the write. It was not tested.
