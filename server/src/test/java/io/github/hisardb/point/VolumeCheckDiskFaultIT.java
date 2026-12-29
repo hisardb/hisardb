@@ -146,8 +146,9 @@ class VolumeCheckDiskFaultIT {
     @Timeout(180)
     void theVolumeOfTheRaftLogCountsToo() throws Exception {
         Path otherVolume = Files.createDirectory(directory.resolve("other"));
-        try (var device = device("ext4");
-                var other = DiskFaultDevice.create(directory.resolve("other-image"), otherVolume, 128, "ext4")) {
+        // The voter's device closes first: it holds the bind mount of the other one.
+        try (var other = DiskFaultDevice.create(directory.resolve("other-image"), otherVolume, 128, "ext4");
+                var device = device("ext4")) {
             try (var node = start()) {
                 runs(node);
             }
