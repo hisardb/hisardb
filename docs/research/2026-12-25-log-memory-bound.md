@@ -151,6 +151,17 @@ What stays is the cache of the log, which has a limit. The follower then reads w
 
 The earlier leader had caught up when the probe looked first, after 4 s. No call stayed open in 8 s of refusing, against 8 in the third version. The leader sends such a follower up to 543 heartbeats a second. That is not new: it sent 480 to 700 a second to a follower whose log sync hung, with the code before this change, until its requests had timed out.
 
+**What a write waits that needs this follower.** The review measured it with [`WaitProbeIT`](../../scripts/research/WaitProbeIT.java) on commit `008a0db`: the apply of a follower was held while the group wrote on, then the third voter was closed, one Put was sent, and the apply went on. The limit was 100 and a request held 20 entries.
+
+| Entries that the follower lacked | The Put |
+| --- | --- |
+| 0 (limit of 1,000,000) | 0 ms |
+| 215 to 217 (three runs) | 0.8 to 2.1 s |
+| 951 | 4.2 s |
+| 2,014 and 3,082 | timed out after 4.5 s |
+
+While its process is over the limit, a follower takes about one window of requests in each round of up to a second. With the sizes of production that is at most 8 requests of 2,048 entries or 4 MB, so 16,384 entries or 32 MB a second. This rate is calculated, not measured.
+
 **A follower whose log device hangs** collects entries as well, before they reach the log. With the log sync of one follower held in a scratch copy, the heap grew to about 500 MiB within 200 MB of writes and stayed there for the next 400 MB, about 40 s. From the source, the leader gives up a request that has no answer after 3 s and sends one more, so there may be a slow growth that this run was too short to show.
 
-**Limits of these runs.** One machine, macOS, three voters in one process. The limit of 1,000,000 itself was not reached in a test, and no run had many voters behind at once.
+**Limits of these runs.** One machine, macOS, three voters in one process. The limit of 1,000,000 itself was not reached in a test, and no run had many voters behind at once, or one voter that applies in time beside one that stands still.
