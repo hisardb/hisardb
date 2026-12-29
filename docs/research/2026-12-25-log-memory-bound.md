@@ -122,4 +122,26 @@ The log is not the only thing in Ratis that grows with the writes. Ratis 3.2.1 k
 
 `RepliesAreNotKeptIT` finds no reply on any voter after 200 writes, and again after a restart. Without the change it finds 203.
 
-**What is still without a limit (M1-66).** Ratis also holds each entry in memory, with its value, from the append until it is applied (`TransactionManager`). On a leader the pending requests are limited. On a follower whose apply stands still or is slower than the writes nothing limits it, because the other two voters go on. [`UnappliedMemoryProbeIT`](../../scripts/research/UnappliedMemoryProbeIT.java) held the apply of one follower while 400 values of 1 MB were written. All 400 entries stayed in memory, and the heap of the process with all three voters rose from 335 MiB after the first 100 to 600 MiB. It fell to 312 MiB when the follower had applied them.
+**What was still without a limit (M1-66).** Ratis also holds each entry in memory, with its value, from the append until it is applied (`TransactionManager`). On a leader the pending requests are limited. On a follower whose apply stands still or is slower than the writes nothing limits it, because the other two voters go on. [`UnappliedMemoryProbeIT`](../../scripts/research/UnappliedMemoryProbeIT.java) held the apply of one follower while 400 values of 1 MB were written. All 400 entries stayed in memory, and the heap of the process with all three voters rose from 335 MiB after the first 100 to 600 MiB. It fell to 312 MiB when the follower had applied them.
+
+## What a follower has not applied (M1-66, December 29, 2026)
+
+**The values.** [`UnappliedMemoryProbeIT`](../../scripts/research/UnappliedMemoryProbeIT.java) holds the apply of one follower while the group writes 400 values of 1 MB. The heap of the process with all three voters, after a full collection, one run each, side by side on the same machine:
+
+| Not applied by the follower | As before | No context at the append |
+| --- | --- | --- |
+| 100 MB | 335 MiB | 335 MiB |
+| 200 MB | 437 MiB | 437 MiB |
+| 300 MB | 539 MiB | 440 MiB |
+| 400 MB | 639 MiB | 442 MiB |
+| all applied afterwards | 248 MiB | 247 MiB |
+
+What stays is the cache of the log, which has a limit. The follower then reads what it applies from its log on disk.
+
+**The records.** About 161 bytes for each entry stay in memory until a checkpoint covers it (measured in M2-02e, not again here). With a limit of 200 and at least 400 Puts while the apply was held, a follower held 204 entries that it had not applied, and 800 without the limit. Each Put takes two entries of the log here, because Ratis logs the commits too. The follower caught up from the log within 0.7 s, and the leader stayed the same.
+
+**The first rule was wrong.** It counted every entry past the applied one. A random history (seed 4) with a limit of 30 entries stopped for good after all voters had been killed: the new leader could commit nothing before a follower took its first entry, and both followers refused it. Now only what the follower knows to be committed counts. With a limit of 5 the seeds 4 and 1 passed, 60 s each, with 336 and 373 refusals.
+
+**A follower whose log device hangs** collects entries as well, before they reach the log. With the log sync of one follower held in a scratch copy, the heap grew to about 500 MiB within 200 MB of writes and stayed there for the next 400 MB, about 40 s. From the source, the leader gives up a request that has no answer after 3 s and sends one more, so there may be a slow growth that this run was too short to show.
+
+**Limits of these runs.** One machine, macOS, three voters in one process. The limit of 1,000,000 itself was not reached in a test, and no run had many voters behind at once.

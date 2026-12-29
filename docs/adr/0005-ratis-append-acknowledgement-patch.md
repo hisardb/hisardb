@@ -251,6 +251,23 @@ The server now closes on a thread of its own. Another append can therefore come 
 
 Evidence: three tests of `RaftLogSharedSyncTest`, for a lost write, a lost roll and a lost marker. Each part of the change, taken out, makes at least one of them fail. An independent review found no entry that counts after a lost task. Its probe ran 80 rounds with random rolls, truncations and interrupts: none left a damaged log, against 7 when the worker did not refuse the later tasks.
 
+### Amendment: a follower does not collect what it has not applied (M1-66; proposed on December 29, 2026)
+
+Status: **proposed**, not on `main`.
+
+A follower whose apply is slower than the writes, or stands still, collects entries in memory, because the group goes on with the other voters. Ratis holds each of them twice. A transaction context keeps the entry with its value from the append to the apply (`TransactionManager`). And the log keeps a record of about 161 bytes for each entry, which goes only when a checkpoint covers it, and a checkpoint covers what is applied.
+
+1. **No context at the append.** `SegmentedRaftLog` no longer asks for a context when a follower's log takes an entry. `RaftServerImpl` already creates a missing one from the log when it applies the entry, as it does after each restart. The value then stays only in the log and in its cache, which has a limit. The context carries the role that the server has at the apply, not at the append, also as after a restart.
+2. **A limit on the records.** A follower takes no more entries while the voters of its process together hold more than 1,000,000 entries that are committed and not applied, and it holds more than 4,096 of them itself. It answers with its own next index, one second late, and the leader sends the entries again. `RaftServerImpl` asks the state machine through a new interface, `UnappliedLimit`; the rule itself is in HisarDB (`UnappliedEntries`).
+
+**Why only committed entries count.** A first version counted every entry past the applied one, and a random history with a small limit found that it stops a group for good. A new leader commits the entries of older terms only once a majority took an entry of its own. After a restart of all voters the followers can hold more than the limit without knowing that it is committed, so they never take that entry, and nothing is applied again. An entry that the follower knows to be committed needs nobody else to be applied.
+
+**Consequence.** While a follower refuses, it does not count for the majority of new entries. If the group needs it because another voter is away, writes wait until it has applied enough. Before, they went on until its memory was full. If the leader has to give up the log that the follower needs (M2-11), the follower gets an image.
+
+**Alternatives** (the reactions of the leader are from the 3.2.1 source). Holding the entries back without an answer: the leader gives a request up after 3 s and sends the entries *after* it, so the follower collects those. An error as the answer: the leader pauses for up to 5 s without heartbeats, and the follower starts elections. A limit at the leader: one slow follower would then slow the whole group. Only the first part: the values are gone, but 161 bytes for each entry still grow without a limit, 1.9 MB each second at 12,000 writes.
+
+Evidence: [measurement](../research/2026-12-25-log-memory-bound.md#what-a-follower-has-not-applied-m1-66-december-29-2026), `UnappliedEntriesIT`, `UnappliedEntriesTest`, and random histories in which followers refused entries hundreds of times.
+
 ## Alternatives considered
 
 Evidence and measurements: [research note](../research/2026-12-08-ratis-skipped-append.md#mitigations-compared).

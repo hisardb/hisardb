@@ -102,7 +102,18 @@
      }
      return CompletableFuture.completedFuture(index);
    }
-@@ -524,6 +556,15 @@
+@@ -474,7 +506,9 @@
+       }
+       for (int i = index; i < entries.size(); i++) {
+         final LogEntryProto entry = entries.get(i);
+-        futures.add(appendEntry(entry, server.getTransactionContext(entry, true)));
++        // HisarDB patch (M1-66): do not create a transaction context here. Ratis would hold it, with the entry, until the
++        // entry is applied, and nothing limits how many. It is created from the log when the entry is applied.
++        futures.add(appendEntry(entry, server.getTransactionContext(entry, false)));
+       }
+       return futures;
+     }
+@@ -524,6 +558,15 @@
  
    @Override
    public void close() throws IOException {
@@ -118,7 +129,7 @@
      try(AutoCloseableLock writeLock = writeLock()) {
        super.close();
        cacheEviction.close();
-@@ -534,6 +575,14 @@
+@@ -534,6 +577,14 @@
      getRaftLogMetrics().unregister();
    }
  
