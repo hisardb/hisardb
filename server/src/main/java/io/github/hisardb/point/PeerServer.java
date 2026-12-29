@@ -241,7 +241,7 @@ final class PeerServer implements AutoCloseable {
         returning.start();
     }
 
-    /** The peers of the voters here that know no leader, and the followers that a leader here has not heard for long. */
+    /** The peers of the voters here that know no leader, and the followers of those that lead. */
     private Set<RaftPeerId> peersToReach() {
         var peers = new HashSet<RaftPeerId>();
         for (var member : members.values()) {
@@ -249,14 +249,8 @@ final class PeerServer implements AutoCloseable {
             if (division == null || member.gate.isShut() || !division.getInfo().isAlive()) {
                 continue;
             }
-            if (division.getInfo().getLeaderId() == null) {
+            if (division.getInfo().isLeader() || division.getInfo().getLeaderId() == null) {
                 member.voters.forEach(voter -> peers.add(RaftPeerId.valueOf(voter.getId())));
-            } else if (division.getInfo().isLeader()) {
-                for (var follower : division.getInfo().getRoleInfoProto().getLeaderInfo().getFollowerInfoList()) {
-                    if (follower.getLastRpcElapsedTimeMs() >= PeerReturn.SILENT_MILLIS) {
-                        peers.add(RaftPeerId.valueOf(follower.getId().getId()));
-                    }
-                }
             }
         }
         peers.remove(localId);

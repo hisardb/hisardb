@@ -102,6 +102,66 @@ class PointReturnIT {
         }
     }
 
+    /** The follower goes on to answer heartbeats, which have a connection of their own. */
+    @Test
+    @Timeout(120)
+    void aFollowerGetsEntriesAfterOnlyTheirConnectionWentSilent() throws Exception {
+        try (var cluster = new HostCluster(directory, 1, properties -> {})) {
+            cluster.startAll();
+            int leader = cluster.awaitLeader(0, -1);
+            int follower = (leader + 1) % HostCluster.HOSTS;
+            var written = new TreeMap<String, String>();
+            cluster.fill(0, 0, 5, 100, written);
+            cluster.awaitQuiet();
+            try (var relay = new FreezingRelay(cluster.peers.get(follower).getAddress())) {
+                var channel = org.apache.ratis.thirdparty.io.grpc.netty.NettyChannelBuilder.forTarget(relay.address())
+                        .usePlaintext().build();
+                try {
+                    // The follower is away for a moment, so that the leader opens its next stream through the relay.
+                    stop(cluster, follower);
+                    sendEntriesThrough(channel, cluster, leader, follower);
+                    cluster.recover(follower);
+                    cluster.fill(0, 5, 10, 100, written);
+                    cluster.awaitQuiet();
+                    assertTrue(relay.connections() > 0, "entries go through the relay");
+                    relay.freeze();
+                    cluster.fill(0, 20, 20, 100, written);
+                    long frozen = System.nanoTime();
+                    long target = cluster.node(leader, 0).logProgress().committed();
+                    while (cluster.node(follower, 0).logProgress().applied() < target) {
+                        assertTrue(System.nanoTime() - frozen < TimeUnit.SECONDS.toNanos(25), "caught up within 25 s: "
+                                + cluster.node(follower, 0).raftStateSummary() + ", "
+                                + cluster.node(leader, 0).raftStateSummary());
+                        Thread.sleep(20);
+                    }
+                    System.out.printf("SILENT for entries only: caught up after %d ms%n",
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - frozen));
+                    assertEquals(leader, cluster.awaitLeader(0, -1), "the leader stays");
+                    cluster.requireAll(0, written);
+                } finally {
+                    channel.shutdownNow();
+                }
+            }
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** Ratis has no way to give one of its two connections to a peer another address. */
+    private static void sendEntriesThrough(org.apache.ratis.thirdparty.io.grpc.ManagedChannel channel,
+            HostCluster cluster, int leader, int follower) throws Exception {
+        var rpc = (org.apache.ratis.server.RaftServerRpcWithProxy<?, ?>) cluster.node(leader, 0).division()
+                .getRaftServer().getServerRpc();
+        Object client = rpc.getProxies().getProxy(cluster.id(follower));
+        for (var stub : java.util.Map.of(
+                "asyncStub", org.apache.ratis.proto.grpc.RaftServerProtocolServiceGrpc.newStub(channel),
+                "blockingStub", org.apache.ratis.proto.grpc.RaftServerProtocolServiceGrpc.newBlockingStub(channel))
+                .entrySet()) {
+            var field = client.getClass().getDeclaredField(stub.getKey());
+            field.setAccessible(true);
+            field.set(client, stub.getValue());
+        }
+    }
+
     private static void stop(HostCluster cluster, int host) throws Exception {
         cluster.hosts[host].close();
         cluster.hosts[host] = null;

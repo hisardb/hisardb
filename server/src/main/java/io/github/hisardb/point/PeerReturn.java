@@ -17,16 +17,14 @@ import org.apache.ratis.thirdparty.io.grpc.Status;
  * connection to a node that went silent, for example without power, may hang for as long. If only this voter can win, the
  * group has no leader meanwhile. A leader goes on, but its follower gets no entries on such a silent connection.
  *
- * <p>So while a voter of this process has no leader, its peers get a question on that same connection, and so does a
- * follower that its leader here has not heard for {@link #SILENT_MILLIS}. If one does not answer, Ratis is told to replace
- * the connection. The voters of all groups share it, and it is replaced only when
+ * <p>So while a voter of this process has no leader, its peers get a question on that same connection, and so do the
+ * followers of a leader here. If one does not answer, Ratis is told to replace the connection. How long a leader has not
+ * heard a follower does not tell: heartbeats have a connection of their own, and their answers count too. The voters of all groups share it, and it is replaced only when
  * nothing comes through.
  */
 final class PeerReturn implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(PeerReturn.class.getName());
     static final long INTERVAL_MILLIS = 2_000;
-    /** Longer than a request may take, 3 s. A healthy follower answers a heartbeat several times a second. */
-    static final long SILENT_MILLIS = 5_000;
 
     private final RaftServerRpc rpc;
     private final Supplier<Set<RaftPeerId>> wanted;
@@ -36,7 +34,7 @@ final class PeerReturn implements AutoCloseable {
     private final Set<RaftPeerId> missing = ConcurrentHashMap.newKeySet();
     private final Thread thread;
 
-    /** {@code wanted} names the peers that voters here need and may not reach. */
+    /** {@code wanted} names the peers that voters here send requests to. */
     PeerReturn(RaftServerRpc rpc, Supplier<Set<RaftPeerId>> wanted) {
         this.rpc = rpc;
         this.wanted = wanted;
@@ -53,10 +51,18 @@ final class PeerReturn implements AutoCloseable {
                 TimeUnit.MILLISECONDS.sleep(INTERVAL_MILLIS);
                 try {
                     var peers = wanted.get();
-                    // Once nobody needs a peer it is not asked any more, and its next absence is another one.
-                    missing.retainAll(peers);
+                    for (var peer : Set.copyOf(missing)) {
+                        // Its next absence is another one.
+                        if (!peers.contains(peer) && missing.remove(peer)) {
+                            LOG.log(System.Logger.Level.INFO, "No voter here sends requests to " + peer + " any more");
+                        }
+                    }
                     for (var peer : peers) {
-                        if (asked.add(peer)) {
+                        if (!asked.add(peer)) {
+                            continue;
+                        }
+                        boolean started = false;
+                        try {
                             Thread.ofVirtual().name("hisardb-peer-return-" + peer).start(() -> {
                                 try {
                                     ask(peer);
@@ -64,6 +70,11 @@ final class PeerReturn implements AutoCloseable {
                                     asked.remove(peer);
                                 }
                             });
+                            started = true;
+                        } finally {
+                            if (!started) {
+                                asked.remove(peer);
+                            }
                         }
                     }
                 } catch (RuntimeException unexpected) {
@@ -89,7 +100,7 @@ final class PeerReturn implements AutoCloseable {
                 return;
             }
             if (missing.add(peer)) {
-                LOG.log(System.Logger.Level.INFO, peer + " does not answer (" + code + "), and a voter here needs it. "
+                LOG.log(System.Logger.Level.INFO, peer + " does not answer (" + code + "), and a voter here sends requests to it. "
                         + "Its connection is replaced until it does");
             }
             try {

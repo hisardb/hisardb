@@ -1662,7 +1662,9 @@ M1-28 repeated the measurement on Linux for the loss of a node with 4, 12 and 48
 
 ## A voter that comes back
 
-A voter that was alone reaches a peer that comes back within seconds (`PeerReturn`, M1-62). gRPC waits longer after each refused connection, up to two minutes, and a connection to a node that went silent may hang for as long. Ratis asks for votes on that connection, so a group in which only the asking voter can win had no leader meanwhile. While a voter of the process has no leader, its peers now get a question on the same connection every two seconds. A peer that does not answer within the request timeout gets a new connection. A follower that its leader has not heard for five seconds is asked too (M1-67): on a connection that went silent it would get no entries until TCP gives up. `PointReturnIT` shows the three cases.
+A voter that was alone reaches a peer that comes back within seconds (`PeerReturn`, M1-62). gRPC waits longer after each refused connection, up to two minutes, and a connection to a node that went silent may hang for as long. Ratis asks for votes on that connection, so a group in which only the asking voter can win had no leader meanwhile. While a voter of the process has no leader, its peers now get a question on the same connection every two seconds. A peer that does not answer within the request timeout gets a new connection. With a silent peer one such round takes up to about ten seconds. A leader asks its followers too (M1-67): on a connection that went silent they would get no entries until TCP gives up. `PointReturnIT` shows these cases, also one in which only the connection for entries is silent and the one for heartbeats is good.
+
+Two limits remain. If only the connection for heartbeats goes silent, it is not replaced (M1-68). And a peer that comes back at a new address behind the same name is reached once the name resolves to it, which the caches of the JVM and of the cluster's DNS may delay by about half a minute; this was not tested.
 
 ## A voter whose log is empty
 
