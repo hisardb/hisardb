@@ -373,3 +373,28 @@ The stalled restart found by test 7 was followed up separately as M1-16. It was 
 - A change of a file between two of the reads that are now one is found only if it changes a stamp, as in B3.
 
 **Alternatives.** Only points 1 to 3: no verification moves, and a voter that stays reads its base once. The pause then still grows with the state, by about 2 s for 2 GiB on these machines (a quarter of what the four passes took; not measured). Without the read of point 4: the older copy could go on the word of a base that nobody has read. The independent review reproduced that, and it is why the read is there. Reading the images of both voters that stay before the group ends (M2B-07 in the [backlog](../BACKLOG.md)) would find older damage while the old group still has its majority. It comes on top of the read of point 4 and does not replace it.
+
+## Amendment: read the images of the voters that stay before a group ends (M2B-07; proposed on December 30, 2026)
+
+**Status: proposed, not implemented.** Written from the code and the measurements of M2B-06; nothing here was run yet.
+
+**Why.** After the amendment above, a voter that stays reads the tables that it took from an older image only once the new group runs. If both that stay have a damaged table then, no automatic way may be left, although writes were acknowledged. Older damage has to be found while the old group still goes on.
+
+1. **Both read before the end.** A replacement asks both voters that stay to read their published image whole, next to their clients. A voter remembers for each table when it was last read. A checkpoint that follows takes these times with the tables that it keeps, and reads each new table when it is written, as today. The leader proposes the step only if every table of both images was read recently: the read began at most 10 minutes ago, or twice as long as it took if that is more. So the base at the end consists only of tables that were read shortly before.
+2. **A damaged voter says so and goes on.** It does not restart by itself. RocksDB checks each block that it reads, so a client gets an error and never wrong data, as today for damage that nobody has noticed.
+3. **One is repaired after the other.** The leader lets a damaged voter restart and take a base from a peer only if another voter has just read its own image without a fault. After that the replacement goes on by itself.
+4. **If no voter has a whole image, the group does not end.** The command says which files are damaged on which node. The range goes on in the old group.
+
+**What stays.** The read after the start (point 4 of the amendment above), and every check at a transfer.
+
+**What it costs.**
+
+- A replacement takes longer by one read of the image, on both voters at the same time. For 2 GiB that was about 2 s (calculated in M2B-06, not measured alone). The pause does not grow, because the read ends before it.
+- The reads run next to the clients, twice for each replacement instead of once.
+- If the replaced voter is gone and one of the others is damaged, its repair leaves the range without a majority until it has the base. That grows with the state. It happened after the end before, and could then fail for good.
+
+**What is left.** If the replaced voter is gone and both others have a damaged table, nothing repairs them automatically. The range goes on, but the operator has to act: what can still be read has to be copied out, for which the backup of M3 is the place. Damage on both voters that comes in the minutes between the read and the end is found only afterwards, as today.
+
+**Alternatives.** Each voter reads its image all the time, a little each hour: it finds damage without a replacement and may come later, but says nothing about the last days. The damaged voter restarts at once, as after a start: with the replaced voter gone and both damaged, the range would stop for good. Repairing single tables from another voter: the voters have different tables, so the keys of a damaged one would have to be read there and written here, a mechanism of its own.
+
+**Check.** A damaged table in one and in both images before the command, with the replaced voter there and gone; one that is damaged between the read and the end; the pause measured again.
