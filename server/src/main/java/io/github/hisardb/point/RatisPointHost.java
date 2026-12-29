@@ -552,7 +552,7 @@ final class RatisPointHost implements AutoCloseable {
             if (slot == null) {
                 try {
                     prepare(voter);
-                } catch (StorageSpace.VolumeTooSmall | NoPlace refused) {
+                } catch (StorageSpace.VolumeTooSmall | VolumeCheck.UnsafeVolume | NoPlace refused) {
                     throw new Replacement.Refused(refused.getMessage());
                 }
                 return waits("The voter was prepared", null);

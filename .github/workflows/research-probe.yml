@@ -85,6 +85,10 @@ on:
 permissions:
   contents: read
 
+# The disk of the runner is ext4 with its default options, which a voter refuses (ADR 0006, M2-10).
+env:
+  HISARDB_TEST_ANY_VOLUME: '1'
+
 jobs:
   checkpoint-cost:
     if: inputs.probe != 'UncheckedMountProbe' && inputs.probe != 'GroupCountDisks'

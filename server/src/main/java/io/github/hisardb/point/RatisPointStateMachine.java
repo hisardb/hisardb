@@ -86,6 +86,9 @@ final class RatisPointStateMachine extends BaseStateMachine {
     static final String SYNC_PROBE_FAILED = "Point storage failed while measuring its syncs";
     static final String CLOSE_SYNC_FAILED = "Point storage failed to sync at an orderly close";
     static final String INSTALL_STORAGE_FAILED = "Point storage failed during an install";
+    /** The volume was mounted anew with options with which ext4 can lose synced writes (ADR 0006, M2-10). */
+    static final String VOLUME_UNSAFE = "The volume of the voter does not keep synced writes any more";
+
     static final String SPACE_PROBE_FAILED = "Point storage failed while reading its free space";
     /** A compaction step failed to read or write its tables. */
     static final String COMPACTION_FAILED = "Point storage failed while compacting deleted values";
@@ -2009,6 +2012,11 @@ final class RatisPointStateMachine extends BaseStateMachine {
 
     /** Takes and releases the lock that every apply takes. */
     synchronized void passMonitor() {}
+
+    /** ext4 may lose the next synced write of this voter without an error. Called from the sampler thread. */
+    void volumeUnsafe(VolumeCheck.UnsafeVolume failure) {
+        failStopLater(VOLUME_UNSAFE, failure);
+    }
 
     /** Reading the volume's free space failed. An I/O error fails stop (ADR 0007). Called from the sampler thread. */
     void spaceProbeFailed(Throwable failure) {

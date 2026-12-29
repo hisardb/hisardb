@@ -119,6 +119,11 @@
                          The property is set in the initialize phase; a run outside the Maven lifecycle must pass the
                          agent itself. -->
                     <argLine>--enable-native-access=ALL-UNNAMED -javaagent:${org.mockito:mockito-core:jar}</argLine>
+                    <!-- The disks of the machines that run the tests are ext4 with its default options, which a voter
+                         refuses (ADR 0006, M2-10). VolumeCheckTest and VolumeCheckDiskFaultIT turn the check on. -->
+                    <environmentVariables>
+                        <HISARDB_TEST_ANY_VOLUME>1</HISARDB_TEST_ANY_VOLUME>
+                    </environmentVariables>
                 </configuration>
             </plugin>
             <plugin>
@@ -126,6 +131,11 @@
                 <version>3.5.5</version>
                 <configuration>
                     <argLine>--enable-native-access=ALL-UNNAMED</argLine>
+                    <!-- The disks of the machines that run the tests are ext4 with its default options, which a voter
+                         refuses (ADR 0006, M2-10). VolumeCheckTest and VolumeCheckDiskFaultIT turn the check on. -->
+                    <environmentVariables>
+                        <HISARDB_TEST_ANY_VOLUME>1</HISARDB_TEST_ANY_VOLUME>
+                    </environmentVariables>
                     <!-- The disk fault suites need Linux and root; .github/workflows/disk-faults.yml selects them with
                          -Dit.test, which overrides this exclusion. -->
                     <excludes>

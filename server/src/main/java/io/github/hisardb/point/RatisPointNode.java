@@ -245,7 +245,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
         // Before anything is written, so that a refused new voter leaves nothing behind.
         var limits = hosting == null ? ProcessLimits.single() : hosting.limits();
-        requireVolume(directory, raftProperties, limits, limitsKey(group, ownership), !existing);
+        var volumeCheck = requireVolume(directory, raftProperties, limits, limitsKey(group, ownership), !existing);
         var debtLimits = replayDebtLimits(raftProperties);
         VoterGenesis owner = existing ? VoterGenesis.open(directory, localId, group, incarnation, ownership)
                 : VoterGenesis.create(directory, localId, group, incarnation, ownership);
@@ -277,6 +277,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         PeerServer.Member joined = null;
         try {
             storage = storageSpace(raftProperties, directory, limits);
+            storage.useVolumeCheck(volumeCheck);
             Duration sampleInterval = storageSampleInterval(raftProperties);
             Path checkpointRoot = directory.resolve("checkpoints");
             long replayThroughIndex = -1;
@@ -518,6 +519,11 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 @Override
                 public void probeFailed(Throwable failure) {
                     machine.spaceProbeFailed(failure);
+                }
+
+                @Override
+                public void volumeUnsafe(VolumeCheck.UnsafeVolume failure) {
+                    machine.volumeUnsafe(failure);
                 }
             });
             storage.start(sampleInterval, localId.toString());
@@ -2408,6 +2414,12 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     /** The storage headroom H in bytes (ADR 0006 decisions 4 and 9; default 1 GiB, M1-03e2). */
     static final String STORAGE_HEADROOM_KEY = "hisardb.point.storage.headroom-bytes";
 
+    /**
+     * Whether a voter refuses an ext4 volume that can lose synced writes (ADR 0006, M2-10). Internal: on unless
+     * {@link VolumeCheck#OFF_VARIABLE} is set.
+     */
+    static final String VOLUME_CHECK_KEY = "hisardb.point.storage.volume-check";
+
     /** How often the free space is sampled, in milliseconds (default 1000). Internal, for tests. */
     static final String STORAGE_SAMPLE_KEY = "hisardb.point.storage.sample-ms";
 
@@ -2509,7 +2521,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     }
 
     /** The checks of a voter's volume, which holds what every voter of the process needs. */
-    private static void requireVolume(Path directory, RaftProperties properties, ProcessLimits limits,
+    private static VolumeCheck requireVolume(Path directory, RaftProperties properties, ProcessLimits limits,
             RaftGroupId group, boolean creating) throws IOException {
         long reserve = storageReserve(properties);
         long headroom = storageHeadroom(properties);
@@ -2517,6 +2529,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         // to replay much must not find its volume too small.
         StorageSpace.requireVolume(directory, limits.restarts().leastReserve(reserve), headroom,
                 creating ? limits.restarts().toCreate(group, reserve, headroom) : 0, creating);
+        return VolumeCheck.require(directory, properties.getBoolean(VOLUME_CHECK_KEY, VolumeCheck.onByDefault()));
     }
 
     /**

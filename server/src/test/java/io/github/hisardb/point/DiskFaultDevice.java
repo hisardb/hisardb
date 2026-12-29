@@ -25,6 +25,8 @@ final class DiskFaultDevice implements AutoCloseable {
     private final Path mountPoint;
     private final String filesystem;
     private final List<Path[]> binds = new ArrayList<>();
+    /** ext4 as a voter requires it (ADR 0006, M2-10). With fast commits that option loses data, so they keep the defaults. */
+    private String options;
     private boolean mounted;
     private boolean suspended;
 
@@ -34,6 +36,27 @@ final class DiskFaultDevice implements AutoCloseable {
         this.loop = loop;
         this.sectors = sectors;
         this.mountPoint = mountPoint;
+        this.options = filesystem.equals("ext4") ? "dioread_lock" : "defaults";
+    }
+
+    /** Mounts the filesystem anew with other options. */
+    void mountWith(String options) throws IOException, InterruptedException {
+        this.options = options;
+        unmount();
+        mount();
+    }
+
+    /** Changes the options of the mounted filesystem, also while files are open. */
+    void remount(String options) throws IOException, InterruptedException {
+        this.options = options;
+        sudo("mount", "-o", "remount," + options, mountPoint.toString());
+    }
+
+    /** Turns a feature of the ext4 filesystem on, or off with {@code ^}. */
+    void setFeature(String feature) throws IOException, InterruptedException {
+        unmount();
+        sudo("tune2fs", "-O", feature, path());
+        mount();
     }
 
     /** Fails unless this host can create the device: Linux, passwordless sudo and the dm-flakey module. */
@@ -361,7 +384,7 @@ final class DiskFaultDevice implements AutoCloseable {
             // syncs without a journal, still counts them as unused (scripts/research/disk_faults/unchecked_mount.sh).
             sudo("mount", "-o", "noinit_itable", path(), mountPoint.toString());
         } else {
-            sudo("mount", path(), mountPoint.toString());
+            sudo("mount", "-o", options, path(), mountPoint.toString());
         }
         mounted = true;
         // The voter directory must look like any other: no lost+found next to the Raft storage.

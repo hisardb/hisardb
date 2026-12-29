@@ -62,6 +62,9 @@ final class StorageSpace implements AutoCloseable {
         /** Reading the free space failed with an I/O error of the local storage, which fails stop (ADR 0007). */
         default void probeFailed(Throwable failure) {}
 
+        /** The volume was mounted anew in a way in which it can lose synced writes, which fails stop (ADR 0006). */
+        default void volumeUnsafe(VolumeCheck.UnsafeVolume failure) {}
+
         /** Space is below the reserve: a compaction that this node started must stop. */
         default void cancelCompaction() {}
     }
@@ -81,6 +84,7 @@ final class StorageSpace implements AutoCloseable {
         @Override
         public void releaseViews() {}
     };
+    private volatile VolumeCheck volumeCheck;
     private long lastCheckpointRequest;
     private boolean requestedBefore;
     private ScheduledExecutorService sampler;
@@ -153,6 +157,11 @@ final class StorageSpace implements AutoCloseable {
         this.actions = Objects.requireNonNull(actions, "actions");
     }
 
+    /** Every sample looks again whether the volume still keeps synced writes. */
+    void useVolumeCheck(VolumeCheck volumeCheck) {
+        this.volumeCheck = volumeCheck;
+    }
+
     /** Test seam: where the usable bytes come from. The next sample uses it. */
     void useProbe(LongSupplier usable) {
         this.usable = Objects.requireNonNull(usable, "usable");
@@ -171,6 +180,15 @@ final class StorageSpace implements AutoCloseable {
         if (closed) {
             // A sample already waiting for the monitor when close() ran must not act for a closing node.
             return level;
+        }
+        if (volumeCheck != null) {
+            try {
+                volumeCheck.look();
+            } catch (VolumeCheck.UnsafeVolume unsafe) {
+                runQuietly(() -> actions.volumeUnsafe(unsafe));
+            } catch (IOException | RuntimeException unavailable) {
+                // The kernel did not answer, for example for lack of file handles. The next sample asks again.
+            }
         }
         long bytes;
         try {
