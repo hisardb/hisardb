@@ -42,12 +42,14 @@ Read in the bytecode of Ratis 3.2.1:
 
 ## The finished code
 
-The same probe at `1324f5c`, which has the limits and removes log in every role (`-Dprobe.debt=48`):
+The same probe at `1324f5c`, which has the limits and removes log in every role, and at `50a75dd`, the last change of the code (`-Dprobe.debt=48`, and `-Dprobe.away` in milliseconds):
 
 | Away | Written meanwhile | Images | Caught up |
 | --- | --- | --- | --- |
 | 6 s | 94 and 75 MiB | 0 each | 11.3 and 25.3 s |
 | 20 s | 324 and 294 MiB | 0 each | 34.0 and 38.9 s |
+| 3 s, at `50a75dd` | 49 and 45 MiB | 0 each | 4.4 and 5.3 s |
+| 6 s, at `50a75dd` | 168 and 78 MiB | 0 each | 16.2 and 10.0 s |
 
 The second run of each pair sets the purge gap of Ratis to 1,024 entries, which makes no difference to the images.
 

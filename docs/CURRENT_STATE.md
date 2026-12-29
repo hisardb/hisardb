@@ -253,7 +253,13 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2-10 is done** (December 29, 2026): a voter does not run on an ext4 volume that can lose synced writes ([ext4 volumes](features/point-reference.md#ext4-volumes)).
 
-**Resume:** M2-11 on branch `m2-11`, before the first release. An amendment of [ADR 0003](adr/0003-follower-checkpoint-install.md), decision 7, is approved, on the condition that the memory of the leader is measured while a follower catches up: a leader keeps the log that its followers have not confirmed, within limits ([measurement](research/2026-12-29-follower-catch-up.md)). Nothing of it is built except the prototype in `scripts/research/KeptLog.patch`. First action: the purge on the voter's own thread, with tests on a group without writes. After it comes M2-12, the ext4 loss on the newest mainline kernel; the maintainer sends the report after that.
+**M2-11 is done** (December 29, 2026): a leader keeps the log that a follower has not confirmed, for 10 minutes and within limits, so a short absence costs no image ([log kept for followers](features/point-reference.md#log-kept-for-followers), [measurement](research/2026-12-29-follower-catch-up.md)). The memory of the leader stayed bounded while a follower caught up.
+
+**M2-12 is done** (December 29, 2026): the ext4 loss is there on Linux 7.4 and on master of December 28, 2026 ([measurement](research/2026-12-29-nearly-full-ext4.md#the-newest-mainline-kernel-m2-12)). The [report](research/2026-12-29-ext4-zeroout-report-draft.md) is ready for the maintainer to send.
+
+**M1-65 is done** (December 29, 2026): Ratis keeps no replies of writes any more, so its memory does not grow with their rate ([measurement](research/2026-12-25-log-memory-bound.md#the-replies-that-ratis-kept-m1-65-december-29-2026)).
+
+**Resume:** what is left before the first release: M1-66, M2B-07, M2B-08, M1-62, M2-05 and M3-06. M1-66, the memory of a follower whose apply falls behind, comes before the first release (maintainer, December 29, 2026). A proposal with code, tests and measurement is on branch `m1-66` and needs an amendment of ADR 0005, which waits for the maintainer. First action without it: the test of M1-62, a voter that is back and is asked for its vote.
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
