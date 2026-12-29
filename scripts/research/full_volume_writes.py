@@ -3,9 +3,10 @@
 It has nothing of HisarDB or RocksDB in it. It answers whether the volume itself loses data (M2-08): in the runs with 48
 voters, tables held pages of zeros that nobody wrote. See docs/research/2026-12-28-space-of-many-voters.md.
 
-Arguments: DIRECTORY SECONDS LEFT_MIB PREALLOCATE(0|1) SYNC(0|1|2). Before a file is read again its pages leave the memory,
+Arguments: DIRECTORY SECONDS LEFT_MIB PREALLOCATE(0|1) SYNC(0|1|2|3). Before a file is read again its pages leave the memory,
 so that the volume has to answer. With SYNC each file is synced before it is closed. With SYNC=2 the
-kernel is told to begin to write after each MiB too, as RocksDB does with bytes_per_sync. Prints each difference and a summary.
+kernel is told to begin to write after each MiB too, as RocksDB does with bytes_per_sync. With SYNC=3 a
+writer syncs its files later, TOGETHER (20) at a time, as a checkpoint does, and compares them after that. Prints each difference and a summary.
 
 The environment may change more (M2-10): WRITERS (24), FILE_MIB (7), and FLOOR_MIB. With a floor a file is begun only if
 the volume keeps that much free after it and after all files that are being written. KEPT (3) is how many files a writer
@@ -31,7 +32,8 @@ FLOOR = int(os.environ.get("FLOOR_MIB", "-1")) * MIB
 KEPT = int(os.environ.get("KEPT", "3"))
 PURGE = os.environ.get("PURGE") == "1"
 root, seconds, left, preallocate = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]) * MIB, sys.argv[4] == "1"
-sync, early = sys.argv[5] != "0", sys.argv[5] == "2"
+sync, early, late = sys.argv[5] in "12", sys.argv[5] == "2", sys.argv[5] == "3"
+TOGETHER = int(os.environ.get("TOGETHER", "20"))
 BEGIN_WRITE = 2
 libc = ctypes.CDLL(None, use_errno=True)
 libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long]
@@ -108,13 +110,29 @@ def compare(path, data, when, begun=0.0):
           flush=True)
 
 
+def sync_later(files):
+    """Syncs files that were written a while ago. An error of a sync is no silent loss, so such a file is not compared."""
+    for path, data, begun in files:
+        fd = os.open(path, os.O_RDWR)
+        try:
+            os.fsync(fd)
+            compare(path, data, "at once", begun)
+        except OSError as failed:
+            counts[f"sync failed with {errno.errorcode[failed.errno]}"] += 1
+        finally:
+            os.close(fd)
+    files.clear()
+
+
 def writer(number, until):
     kept = collections.deque()
+    unsynced = []
     turn = purged = 0
     while time.monotonic() < until:
         turn += 1
         if purged != purges[0]:
             purged = purges[0]
+            unsynced.clear()
             while kept:
                 os.unlink(kept.popleft()[0])
         path = os.path.join(root, f"table-{number}-{turn}")
@@ -137,7 +155,12 @@ def writer(number, until):
             finally:
                 written()
             counts["written"] += 1
-            compare(path, data, "at once", begun)
+            if late:
+                unsynced.append((path, data, begun))
+                if len(unsynced) >= TOGETHER:
+                    sync_later(unsynced)
+            else:
+                compare(path, data, "at once", begun)
             kept.append((path, data))
         except OSError as failed:
             if failed.errno != errno.ENOSPC:
@@ -150,6 +173,7 @@ def writer(number, until):
             old, data = kept.popleft()
             compare(old, data, "later")
             os.unlink(old)
+    sync_later(unsynced)
     for old, data in kept:
         compare(old, data, "at the end")
 

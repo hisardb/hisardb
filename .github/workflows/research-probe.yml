@@ -460,7 +460,7 @@ jobs:
 
   # Whether a nearly full volume keeps what is written to it (M2-10). No HisarDB code. VARIABLES are those of
   # full_volume_writes.py and FS=ext4|xfs, MOUNT=OPTIONS, SPACE=0|1 (take the space of a file before it is written),
-  # SYNC=0|1|2, OS=22|24|26, TRACE=1 (show what ext4 zeroes), SIZE=GIB. MOUNT=A/B/C gives each volume its own options, and
+  # SYNC=0|1|2|3, OS=22|24|26, TRACE=1 (show what ext4 zeroes), SIZE=GIB. MOUNT=A/B/C gives each volume its own options, and
   # ONE_BY_ONE=1 writes to one after the other, three times, in turns.
   full-volume:
     if: inputs.probe == 'FullVolume'
