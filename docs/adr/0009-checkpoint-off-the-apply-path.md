@@ -374,16 +374,16 @@ The stalled restart found by test 7 was followed up separately as M1-16. It was 
 
 **Alternatives.** Only points 1 to 3: no verification moves, and a voter that stays reads its base once. The pause then still grows with the state, by about 2 s for 2 GiB on these machines (a quarter of what the four passes took; not measured). Without the read of point 4: the older copy could go on the word of a base that nobody has read. The independent review reproduced that, and it is why the read is there. Reading the images of both voters that stay before the group ends (M2B-07 in the [backlog](../BACKLOG.md)) would find older damage while the old group still has its majority. It comes on top of the read of point 4 and does not replace it.
 
-## Amendment: read the images of the voters that stay before a group ends (M2B-07; proposed on December 30, 2026)
+## Amendment: read the images of the voters that stay before a group ends (M2B-07, December 30, 2026)
 
-**Status: proposed, not implemented.** Written from the code and the measurements of M2B-06; nothing here was run yet.
+**Status: approved by the maintainer on December 30, 2026**, with the two cases that stay open and one correction: the proposal said that a range with two damaged copies goes on and only some reads fail. That was wrong, see points 2 and 4.
 
 **Why.** After the amendment above, a voter that stays reads the tables that it took from an older image only once the new group runs. If both that stay have a damaged table then, no automatic way may be left, although writes were acknowledged. Older damage has to be found while the old group still goes on.
 
 1. **Both read before the end.** A replacement asks both voters that stay to read their published image whole, next to their clients. A voter remembers for each table when it was last read. A checkpoint that follows takes these times with the tables that it keeps, and reads each new table when it is written, as today. The leader proposes the step only if every table of both images was read recently: the read began at most 10 minutes ago, or twice as long as it took if that is more. So the base at the end consists only of tables that were read shortly before.
-2. **A damaged voter says so and goes on.** It does not restart by itself. RocksDB checks each block that it reads, so a client gets an error and never wrong data, as today for damage that nobody has noticed.
+2. **A damaged voter says so and goes on for now.** The read alone does not restart it. That lasts only until something else meets the damaged block: RocksDB checks each block that it reads, and a Get, which every voter applies from the log, a scan page or a step of the compaction that meets it stops the voter for good and with it the process of the node ([ADR 0008](0008-permanent-fences-fail-stop.md)). No client gets wrong data. A compaction needs no client, so this can happen at any time.
 3. **One is repaired after the other.** The leader lets a damaged voter restart and take a base from a peer only if another voter has just read its own image without a fault. After that the replacement goes on by itself.
-4. **If no voter has a whole image, the group does not end.** The command says which files are damaged on which node. The range goes on in the old group.
+4. **If no voter has a whole image, the group does not end.** The command says which files are damaged on which node, and what that means: the old group still serves, but the first operation that meets a damaged block stops that voter, and it cannot come back by itself, because no peer can give it a whole base. If the replaced voter is gone, the range has then lost its majority and stops as a whole.
 
 **What stays.** The read after the start (point 4 of the amendment above), and every check at a transfer.
 
@@ -393,7 +393,7 @@ The stalled restart found by test 7 was followed up separately as M1-16. It was 
 - The reads run next to the clients, twice for each replacement instead of once.
 - If the replaced voter is gone and one of the others is damaged, its repair leaves the range without a majority until it has the base. That grows with the state. It happened after the end before, and could then fail for good.
 
-**What is left.** If the replaced voter is gone and both others have a damaged table, nothing repairs them automatically. The range goes on, but the operator has to act: what can still be read has to be copied out, for which the backup of M3 is the place. Damage on both voters that comes in the minutes between the read and the end is found only afterwards, as today.
+**What is left.** If the replaced voter is gone and both others have a damaged table, nothing repairs them automatically. The range serves only until the first read or compaction meets one of the damaged blocks. Then it stops completely and does not return by itself. The operator has to act before that: the data has to be taken out of the copies. The recovery of data in M3-02 covers this case (maintainer decision, December 30, 2026): if the two copies are damaged in different places, their sound parts can be put together. Damage on both voters that comes in the minutes between the read and the end is found only afterwards, as today.
 
 **Alternatives.** Each voter reads its image all the time, a little each hour: it finds damage without a replacement and may come later, but says nothing about the last days. The damaged voter restarts at once, as after a start: with the replaced voter gone and both damaged, the range would stop for good. Repairing single tables from another voter: the voters have different tables, so the keys of a damaged one would have to be read there and written here, a mechanism of its own.
 
