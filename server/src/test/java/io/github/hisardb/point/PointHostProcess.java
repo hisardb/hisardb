@@ -150,7 +150,10 @@ final class PointHostProcess implements AutoCloseable {
                         for (String directory : first == null ? new String[0] : first) {
                             var candidate = root.resolve("group-0").resolve(directory)
                                     .resolve(path.length > 1 ? path[1] : "").toFile();
-                            if (candidate.exists()) {
+                            // A temporary file may be renamed between two looks. The kill then follows the rename.
+                            String kept = candidate.getName().endsWith(".tmp") ? candidate.getName()
+                                    .substring(0, candidate.getName().length() - ".tmp".length()) : candidate.getName();
+                            if (candidate.exists() || new java.io.File(candidate.getParentFile(), kept).exists()) {
                                 file = candidate;
                             }
                         }
