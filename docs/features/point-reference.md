@@ -1000,6 +1000,7 @@ The keyspace map keeps the first voters of each range for ever. After a replacem
 | `hisardb.point.process.block-cache-bytes` | 512 MiB | One block cache for all stores |
 | `hisardb.point.process.memtable-bytes` | 512 MiB | Divided evenly; at least 4 MiB for each voter |
 | `hisardb.point.process.log-cache-bytes` | 256 MiB | Closed Raft log segments in memory, by their size on disk, divided evenly. A segment takes a quarter of the share, from 4 to 32 MiB, and the open one comes on top |
+| `hisardb.point.process.unapplied-entries` | 1,000,000 | Entries that the voters know to be committed and have not applied. Above it, a follower that holds more than 4,096 of them takes no more until it has applied enough. If the group needs it meanwhile, because another voter is away, writes wait until it has caught up ([M1-66](../adr/0005-ratis-append-acknowledgement-patch.md)) |
 | `hisardb.point.process.log-entries` | 1,000,000 | Entries that the voters' checkpoints could remove from their Raft logs. Above it, the voters that hold many entries for a long time take a checkpoint ([M1-52](../research/2026-12-25-log-memory-bound.md)). A voter without a host has no such limit |
 | `hisardb.point.process.checkpoints` | 2 | Checkpoints that are hashed and published at once |
 | `hisardb.point.preferred-leader.after-ms` | 60000 | How long another voter leads before it looks; 0 turns it off |

@@ -259,7 +259,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1-65 is done** (December 29, 2026): Ratis keeps no replies of writes any more, so its memory does not grow with their rate ([measurement](research/2026-12-25-log-memory-bound.md#the-replies-that-ratis-kept-m1-65-december-29-2026)).
 
-**Resume:** what is left before the first release: M1-66, M2B-07, M2B-08, M1-62, M2-05 and M3-06. M1-66, the memory of a follower whose apply falls behind, comes before the first release (maintainer, December 29, 2026). A proposal with code, tests and measurement is on branch `m1-66` and needs an amendment of ADR 0005, which waits for the maintainer. First action without it: the test of M1-62, a voter that is back and is asked for its vote.
+**M1-66 is done** (December 29, 2026): a follower whose apply falls behind no longer collects entries without a limit ([measurement](research/2026-12-25-log-memory-bound.md#what-a-follower-has-not-applied-m1-66-december-29-2026)). While it refuses entries, a group that needs it waits until it has caught up; the rate with the sizes of production is calculated, not measured.
+
+**Resume:** what is left before the first release: M1-62, M2B-07, M2B-08, M2-05 and M3-06. First action: the test of M1-62, in which two voters are away for a minute or more and only the one that stayed can win the vote. If the wait is real, the fix needs an amendment of ADR 0005 and the maintainer's approval.
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

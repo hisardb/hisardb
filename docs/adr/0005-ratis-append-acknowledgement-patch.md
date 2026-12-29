@@ -251,9 +251,7 @@ The server now closes on a thread of its own. Another append can therefore come 
 
 Evidence: three tests of `RaftLogSharedSyncTest`, for a lost write, a lost roll and a lost marker. Each part of the change, taken out, makes at least one of them fail. An independent review found no entry that counts after a lost task. Its probe ran 80 rounds with random rolls, truncations and interrupts: none left a damaged log, against 7 when the worker did not refuse the later tasks.
 
-### Amendment: a follower does not collect what it has not applied (M1-66; proposed on December 29, 2026)
-
-Status: **proposed**, not on `main`.
+### Amendment: a follower does not collect what it has not applied (M1-66; approved by the maintainer on December 29, 2026)
 
 A follower whose apply is slower than the writes, or stands still, collects entries in memory, because the group goes on with the other voters. Ratis holds each of them twice. A transaction context keeps the entry with its value from the append to the apply (`TransactionManager`). And the log keeps a record of about 161 bytes for each entry, which goes only when a checkpoint covers it, and a checkpoint covers what is applied.
 
