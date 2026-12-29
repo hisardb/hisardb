@@ -37,6 +37,7 @@ on:
           - VoterSpace
           - FullVolume
           - LeaderMemory
+          - MainlineExt4
       sizes:
         description: 'Comma-separated store sizes in MiB, or numbers of groups (GroupCountProbe)'
         default: '1024,4096'
@@ -75,7 +76,7 @@ on:
         type: string
 
       series:
-        description: 'SnapshotAcceptance: a JSON list of "MODE NODES ROUND_TRIP_US", each with samples as the number of machines. VoterSpace: a JSON list of "VOTERS LIVE_MIB VALUE_BYTES SECONDS JVM_PROPERTIES". FullVolume: a JSON list of "SECONDS LEFT_MIB VARIABLES", see the job. LeaderMemory: a JSON list of JVM options'
+        description: 'SnapshotAcceptance: a JSON list of "MODE NODES ROUND_TRIP_US", each with samples as the number of machines. VoterSpace: a JSON list of "VOTERS LIVE_MIB VALUE_BYTES SECONDS JVM_PROPERTIES". FullVolume: a JSON list of "SECONDS LEFT_MIB VARIABLES", see the job. LeaderMemory: a JSON list of JVM options. MainlineExt4: a JSON list of "REF SECONDS LEFT_MIB MOUNT_OPTIONS..."'
         default: '["load 3 2000"]'
         type: string
       node_options:
@@ -98,6 +99,7 @@ jobs:
       && inputs.probe != 'MarkWrite' && inputs.probe != 'ScanPageLoad' && inputs.probe != 'ReplacementPause'
       && inputs.probe != 'VoterSpace'
       && inputs.probe != 'FullVolume' && inputs.probe != 'LeaderMemory'
+      && inputs.probe != 'MainlineExt4'
     name: Checkpoint cost (Linux x86-64, JDK 25)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
@@ -582,6 +584,41 @@ jobs:
             -cp "server/target/test-classes:server/target/classes:protocol/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
             io.github.hisardb.point.LeaderMemoryProbe /dev/shm/volume 2>&1 | tee "$RUNNER_TEMP/result.txt" | tail -n 60 | cut -c1-600
           grep PROBE "$RUNNER_TEMP/result.txt" >> "$GITHUB_STEP_SUMMARY"
+
+  # The ext4 loss of M2-10 on a kernel built from the mainline source (M2-12).
+  mainline-ext4:
+    if: inputs.probe == 'MainlineExt4'
+    name: Mainline ext4, ${{ matrix.series }} (Linux x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        series: ${{ fromJSON(inputs.series) }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the tools
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y -q virtme-ng qemu-system-x86 flex bison libelf-dev libssl-dev bc dwarves > /dev/null
+          ls -l /dev/kvm; sudo chmod 666 /dev/kvm; vng --version; nproc
+      - name: Build the kernel
+        env:
+          SERIES: ${{ matrix.series }}
+        run: |
+          read -r ref _ <<< "$SERIES"
+          scripts/research/ext4_mainline.sh build "$RUNNER_TEMP/mainline" "$ref"
+      - name: Fill volumes on it
+        shell: bash
+        env:
+          SERIES: ${{ matrix.series }}
+        run: |
+          read -r _ seconds left mounts <<< "$SERIES"
+          read -r -a options <<< "$mounts"
+          scripts/research/ext4_mainline.sh run "$RUNNER_TEMP/mainline" "$seconds" "$left" "${options[@]}"
 
   # What large pages of a scan cost the Gets and Puts of the same group (M2-07). samples is the number of machines.
   scan-page-load:
