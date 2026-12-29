@@ -25,7 +25,6 @@ import org.apache.ratis.proto.RaftProtos.InstallSnapshotResult;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.proto.RaftProtos.RaftConfigurationProto;
 import org.apache.ratis.proto.RaftProtos.RaftGroupIdProto;
-import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
 import org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto;
 import org.apache.ratis.proto.RaftProtos.RequestVoteRequestProto;
 import org.apache.ratis.proto.RaftProtos.RoleInfoProto;
@@ -46,7 +45,7 @@ import org.apache.ratis.server.storage.RaftStorage;
 import org.apache.ratis.server.storage.FileInfo;
 import org.apache.ratis.statemachine.SnapshotInfo;
 import org.apache.ratis.statemachine.StateMachine;
-import org.apache.ratis.statemachine.TransactionContext;
+import org.apache.ratis.statemachine.StateMachine.DataStream;
 import org.apache.ratis.statemachine.impl.BaseStateMachine;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.apache.ratis.util.TimeDuration;
@@ -598,7 +597,7 @@ class RatisAppendAcknowledgementTest {
             var first = appendWhenReady(server, request(group, leader, follower, 1, 1, null, 0, 2, 2));
             assertTrue(stateMachine.flushHeld.await(20, TimeUnit.SECONDS), "the first write reaches its flush");
             stateMachine.failAt = 3;
-            var a = server.appendEntriesAsync(request(group, leader, follower, 2, 1, termIndex(1, 2), 3, 4, 2));
+            var a = server.appendEntriesAsync(failing(request(group, leader, follower, 2, 1, termIndex(1, 2), 3, 4, 2), 3));
             var b = server.appendEntriesAsync(request(group, leader, follower, 3, 1, termIndex(1, 4), 5, 5, 2));
             stateMachine.release.complete(null);
 
@@ -632,7 +631,7 @@ class RatisAppendAcknowledgementTest {
             appendWhenReady(server, request(group, first, follower, 1, 1, null, 0, 2, 0)).get(20, TimeUnit.SECONDS);
             stateMachine.holdTruncate = true;
             stateMachine.failAt = 2;
-            var b = server.appendEntriesAsync(request(group, next, follower, 2, 2, termIndex(1, 0), 1, 2, 0));
+            var b = server.appendEntriesAsync(failing(request(group, next, follower, 2, 2, termIndex(1, 0), 1, 2, 0), 2));
             assertThrows(ExecutionException.class, () -> b.get(20, TimeUnit.SECONDS), "B fails at its second entry");
             assertTrue(hasTerm(log, 2, 1), "B's first entry is in the log cache");
 
@@ -802,14 +801,14 @@ class RatisAppendAcknowledgementTest {
         private volatile boolean holdTruncate;
         private volatile long failAt = -1;
 
-        /** The log calls this for each entry that it is about to append. */
+        /** The log calls this just before it takes an entry that {@link #failing} marked. */
         @Override
-        public TransactionContext startTransaction(LogEntryProto entry, RaftPeerRole role) {
+        public CompletableFuture<?> link(DataStream stream, LogEntryProto entry) {
             if (entry.getIndex() == failAt) {
                 failAt = -1;
                 throw new IllegalStateException("Injected failure at index " + entry.getIndex());
             }
-            return super.startTransaction(entry, role);
+            return CompletableFuture.completedFuture(null);
         }
 
         @Override
@@ -943,6 +942,14 @@ class RatisAppendAcknowledgementTest {
                             .setCallId(term * 1000 + index)
                             .setLogData(ByteString.copyFromUtf8(content(term, index)))));
         }
+        return builder.build();
+    }
+
+    /** The request with its entry {@code index} marked, so that a {@link HeldFlushStateMachine} can fail its append. */
+    private static AppendEntriesRequestProto failing(AppendEntriesRequestProto request, long index) {
+        var builder = request.toBuilder();
+        builder.getEntriesBuilderList().stream().filter(entry -> entry.getIndex() == index).forEach(entry -> entry
+                .getStateMachineLogEntryBuilder().setType(StateMachineLogEntryProto.Type.DATASTREAM));
         return builder.build();
     }
 
