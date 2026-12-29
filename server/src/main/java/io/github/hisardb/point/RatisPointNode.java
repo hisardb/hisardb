@@ -1526,25 +1526,54 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     }
 
     /**
-     * Whether the voter would start again from a whole image. With {@code repair}, a voter that has a damaged one and does
-     * not lead restarts and takes another one from a peer. The caller knows that a peer has one.
+     * Whether the voter would start again from a whole image. A voter that is asked to repair a damaged one restarts and
+     * takes another one from a peer. It does so only if the leader knows every entry to be committed that this voter has
+     * applied: a peer that is left alone learns that no more, and could give no image that holds them.
      */
-    ImageRead.Answer image(boolean repair) throws IOException {
+    ImageRead.Answer image(Replacement.ImageWish wish) throws IOException {
         var read = imageRead;
         if (read == null) {
             throw new UnavailableException("This voter publishes no images");
         }
-        var answer = read.ask();
-        if (!repair || answer.state() != ImageRead.State.DAMAGED) {
+        var answer = read.ask(wish.asSource());
+        if (answer.state() == ImageRead.State.NONE) {
+            // It may have to give one to another voter.
+            requestCheckpointQuietly();
+        }
+        if (answer.state() != ImageRead.State.DAMAGED || !answer.notRepaired().isEmpty()) {
             return answer;
         }
-        String kept = leads() ? "this voter leads" : notRepairable();
+        String kept = notRepairable();
+        if (kept == null && wish.repair() == null) {
+            return answer;
+        }
+        if (kept == null && leads()) {
+            kept = "this voter leads";
+        }
+        if (kept == null && (currentTerm() != wish.repair().term()
+                || stateMachine.appliedTermIndex().getIndex() > wish.repair().committed())) {
+            kept = "the leader does not know yet that all is committed which this voter has applied";
+        }
         if (kept != null) {
             return new ImageRead.Answer(answer.state(), answer.damage(), kept);
         }
         stateMachine.failStopDivision("A replacement needs a whole image here, and this one is damaged",
                 new StorageErrors.BaseDamaged(answer.damage()));
         return new ImageRead.Answer(ImageRead.State.REPAIRING, answer.damage(), "");
+    }
+
+    /**
+     * What the leader knows to be committed, or null if this voter does not lead or has not applied an entry of its own
+     * term. Before that, it may not know that the last entries of the leader before it are committed.
+     */
+    Replacement.Position settledPosition() throws IOException {
+        long term = currentTerm();
+        var division = server.getDivision(groupId).getInfo();
+        if (!division.isLeaderReady()) {
+            return null;
+        }
+        long committed = logProgress().committed();
+        return division.isLeaderReady() && currentTerm() == term ? new Replacement.Position(term, committed) : null;
     }
 
     /**
@@ -1572,20 +1601,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return null;
     }
 
-    /**
-     * Asks {@code voter} to lead instead of this one. Proposals wait meanwhile, for some seconds at most. Whether it leads
-     * then is seen at the next question.
-     */
-    void handLeadershipTo(String voter) throws IOException, InterruptedException {
-        var node = new HandoverNode();
-        node.hold(true);
-        try {
-            if (node.awaitQuiet(LeaderHandover.QUIET_LIMIT)) {
-                node.transfer(voter, LeaderHandover.TRANSFER_TIMEOUT);
-            }
-        } finally {
-            node.hold(false);
-        }
+    /** Asks {@code voter} to lead instead of this one. Returns null if it does, and otherwise why not. */
+    String handLeadershipTo(String voter) throws IOException, InterruptedException {
+        return handover == null ? "this voter hands its role to nobody" : handover.handTo(voter);
     }
 
     /** What {@link LeaderHandover} needs from this node. */

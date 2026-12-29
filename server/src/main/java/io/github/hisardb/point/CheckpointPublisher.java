@@ -167,6 +167,9 @@ final class CheckpointPublisher implements AutoCloseable {
             } catch (IOException failed) {
                 synchronized (CheckpointPublisher.this) {
                     ensureUsable();
+                    if (failed instanceof StorageErrors.BaseDamaged found) {
+                        damaged.putAll(found.files);
+                    }
                 }
                 throw failed;
             }
@@ -215,6 +218,8 @@ final class CheckpointPublisher implements AutoCloseable {
      * did not read is missing.
      */
     private Map<String, Long> readAt = Map.of();
+    /** The files that a read found damaged. Later images share them until a compaction replaces them. */
+    private final Map<String, CheckpointStage.Stamp> damaged = new HashMap<>();
     private final AtomicLong generation = new AtomicLong();
     private IOException failure;
     private boolean closed;
@@ -562,6 +567,19 @@ final class CheckpointPublisher implements AutoCloseable {
             }
         });
         readAt = times;
+    }
+
+    /** The files of the published image that a read found damaged, also when they were part of an earlier image then. */
+    synchronized java.util.Set<String> damagedFiles() {
+        var found = new java.util.TreeSet<String>();
+        if (stamps != null) {
+            damaged.forEach((name, stamp) -> {
+                if (stamp.equals(stamps.get(name))) {
+                    found.add(name);
+                }
+            });
+        }
+        return found;
     }
 
     /**

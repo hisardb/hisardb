@@ -71,9 +71,18 @@ final class Replacement {
          */
         Succession end(Wish wish) throws IOException, InterruptedException;
 
-        /** Whether the image is whole from which the voter would leave the group {@code group}, see {@link ImageRead}. */
-        ImageRead.Answer image(UUID group, boolean repair) throws IOException;
+        /** Whether the image is whole from which the voter would leave the group, see {@link ImageRead}. */
+        ImageRead.Answer image(ImageWish wish) throws IOException;
     }
+
+    /**
+     * What the leader asks of a voter's image. With {@code asSource} it is to replace the image of another voter. With
+     * {@code repair}, which is null otherwise, the voter replaces its own if it is damaged.
+     */
+    record ImageWish(UUID group, boolean asSource, Position repair) {}
+
+    /** The term of a leader that has applied an entry of its own in it, and the last entry that it knows to be committed. */
+    record Position(long term, long committed) {}
 
     /** The voter of a node. */
     record Identity(String node, ByteString voterId) {}
@@ -109,17 +118,21 @@ final class Replacement {
     }
 
     /** Asks the voter at {@code address} for its image. */
-    static ImageRead.Answer image(String address, Ownership range, ByteString incarnation, String requester, UUID group,
-            boolean repair, Duration deadline) throws IOException {
+    static ImageRead.Answer image(String address, Ownership range, ByteString incarnation, String requester,
+            ImageWish wish, Duration deadline) throws IOException {
         var request = CheckImageRequest.newBuilder().setRangeId(bytes(range.rangeId())).setIncarnation(incarnation)
-                .setMapDigest(range.mapDigest()).setRequesterId(requester).setGroupId(bytes(group)).setRepair(repair)
-                .build();
-        var answer = CheckImageResponse.parseFrom(call(CHECK_IMAGE, address, request.toByteArray(), deadline));
+                .setMapDigest(range.mapDigest()).setRequesterId(requester).setGroupId(bytes(wish.group()))
+                .setAsSource(wish.asSource());
+        if (wish.repair() != null) {
+            request.setRepair(true).setLeaderTerm(wish.repair().term()).setCommittedIndex(wish.repair().committed());
+        }
+        var answer = CheckImageResponse.parseFrom(call(CHECK_IMAGE, address, request.build().toByteArray(), deadline));
         var state = switch (answer.getState()) {
             case STATE_READING -> ImageRead.State.READING;
             case STATE_WHOLE -> ImageRead.State.WHOLE;
             case STATE_DAMAGED -> ImageRead.State.DAMAGED;
             case STATE_REPAIRING -> ImageRead.State.REPAIRING;
+            case STATE_NONE -> ImageRead.State.NONE;
             case STATE_UNSPECIFIED, UNRECOGNIZED ->
                     throw new StorageErrors.TransferFailed("Unknown state of an image: " + answer.getStateValue());
         };
@@ -215,12 +228,14 @@ final class Replacement {
             var request = CheckImageRequest.parseFrom(encoded);
             var served = served(localId, ranges, request.getRangeId(), request.getIncarnation(), request.getMapDigest(),
                     request.getRequesterId());
-            var answer = served.voter().image(id(request.getGroupId()), request.getRepair());
+            var answer = served.voter().image(new ImageWish(id(request.getGroupId()), request.getAsSource(),
+                    request.getRepair() ? new Position(request.getLeaderTerm(), request.getCommittedIndex()) : null));
             out.onNext(CheckImageResponse.newBuilder().setState(switch (answer.state()) {
                 case READING -> CheckImageResponse.State.STATE_READING;
                 case WHOLE -> CheckImageResponse.State.STATE_WHOLE;
                 case DAMAGED -> CheckImageResponse.State.STATE_DAMAGED;
                 case REPAIRING -> CheckImageResponse.State.STATE_REPAIRING;
+                case NONE -> CheckImageResponse.State.STATE_NONE;
             }).setDamage(answer.damage()).setNotRepaired(answer.notRepaired()).build().toByteArray());
             out.onCompleted();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {

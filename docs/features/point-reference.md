@@ -935,14 +935,18 @@ The leader asks both voters (`Replacement/CheckImage`). Each one knows since whe
 | The images | What happens |
 | --- | --- |
 | Both whole | The group ends |
-| One damaged | That voter restarts and takes a whole one [from a peer](#rebuild-a-damaged-base-from-a-peer), and the command goes on. If it leads, the other one takes the leadership first |
+| One damaged | The other one reads its image again if its last read began more than a minute ago. Then the damaged voter restarts and takes a whole one [from a peer](#rebuild-a-damaged-base-from-a-peer), and the command goes on. If it leads, the other one takes the leadership first |
 | Both damaged, and the replaced voter has a whole one | They are repaired one after the other |
-| None whole | `Refused`, and nothing changes. The message names the node and the files |
+| None known to be whole, also because the replaced voter does not answer | `Refused`, and nothing changes. The message names the nodes and the files |
 | A damaged voter that a restart could not repair: rebuilds are off or at their limit, or there is no room for another image | It keeps serving, and the command ends with `Unfinished` and the reason |
+
+A damaged voter restarts only once the leader has applied an entry of its own term, and only if it has applied nothing that the leader does not know to be committed. Otherwise the peer that is left might not know that the last entries are committed. It could then give no image that holds them, and the range would stay down.
+
+A file that was found damaged stays known in later images that share it. It is forgotten when a compaction replaces it, or when the voter starts again, which reads the image.
 
 If the copy in advance fails, the leader looks at the images too, because the copy can only come from a voter that stays.
 
-**While no voter has a whole image** the range still serves, but not for long. The first read, write or compaction that meets a damaged block stops that voter. It finds no peer that can give it a whole image, so it does not come back by itself. If the replaced voter is gone, the whole range stops then. The damaged image and the files of the live store stay on the disk. HisarDB has no tool yet that takes the data out of them (M3-02).
+**While no voter has a whole image** the range still serves, but not for long. The first read, write or compaction that meets a damaged block stops that voter. It finds no peer that can give it a whole image, so it does not come back by itself. If the replaced voter is gone, the whole range stops then. The files of the live store stay on the disk, and the damaged image too unless a rebuild needs its space. HisarDB has no tool yet that takes the data out of them (M3-02).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -955,9 +959,10 @@ If the copy in advance fails, the leader looks at the images too, because the co
 | One damaged image: of a follower or the leader, with the replaced voter there or gone | `ReplaceDamagedImageIT` |
 | Both damaged, repaired from the replaced voter | `ReplaceDamagedImageIT` |
 | None whole: refused; then a read stops the range, and neither voter comes back | `ReplaceDamagedImageIT` |
+| The leader is damaged and the replaced voter gone, while clients write to slow disks | `ReplaceDamagedImageIT` |
 | Rebuilds are off | `ReplaceDamagedImageIT` |
 | Damage after the read | `ReplaceVoterIT` |
-| Which reads count | `ImageReadTest` |
+| Which reads count, and damage in later images | `ImageReadTest` |
 
 #### A full disk
 

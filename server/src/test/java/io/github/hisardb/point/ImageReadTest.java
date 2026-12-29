@@ -80,7 +80,7 @@ class ImageReadTest {
     void aKeptTableHasTheTimeOfItsOwnRead() throws Exception {
         try (var fixture = new Fixture(directory)) {
             var read = over(fixture.checkpoints);
-            assertEquals(ImageRead.State.WHOLE, read.ask().state(), "without an image, all is read when it is written");
+            assertEquals(ImageRead.State.NONE, read.ask().state(), "nothing to read, and nothing to give");
             fixture.put("a", 1);
             fixture.checkpoint();
             assertEquals(ImageRead.State.WHOLE, read.ask().state(), "it was read when it was written");
@@ -98,7 +98,20 @@ class ImageReadTest {
     }
 
     @Test
-    void aDamagedImageIsReadAgainOnlyOnceAnotherOneIsPublished() throws Exception {
+    void anImageThatIsToReplaceAnotherOneIsReadJustBefore() throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            var read = over(fixture.checkpoints);
+            fixture.put("a", 1);
+            fixture.checkpoint();
+            assertEquals(ImageRead.State.WHOLE, read.ask(true).state());
+            ahead.set(Duration.ofMinutes(2).toNanos());
+            assertEquals(ImageRead.State.WHOLE, read.ask(false).state());
+            assertEquals(ImageRead.State.READING, read.ask(true).state());
+        }
+    }
+
+    @Test
+    void aDamagedTableStaysKnownInLaterImages() throws Exception {
         try (var fixture = new Fixture(directory)) {
             var read = over(fixture.checkpoints);
             var noise = new byte[20_000];
@@ -125,8 +138,13 @@ class ImageReadTest {
 
             fixture.put("b", 2);
             fixture.checkpoint();
-            ahead.set(Duration.ofMinutes(11).toNanos());
-            assertEquals(ImageRead.State.DAMAGED, afterReading(read).state(), "the next image has the same table");
+            answer = read.ask();
+            assertEquals(ImageRead.State.DAMAGED, answer.state(), "the next image has the same table");
+            assertTrue(answer.damage().contains(table.getFileName().toString()), answer.damage());
+
+            // One that begins now, while another image is published before it ends.
+            var later = over(fixture.checkpoints);
+            assertEquals(ImageRead.State.DAMAGED, later.ask().state(), "the publisher knows it");
             read.close();
             assertThrows(StorageErrors.Inactive.class, read::ask);
         }

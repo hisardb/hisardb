@@ -33,6 +33,8 @@ class ReplaceDamagedImageIT {
     Path directory;
 
     private final TreeMap<String, String> written = new TreeMap<>();
+    /** How much longer every sync of a Raft log takes, in milliseconds. */
+    private volatile long slowSync;
     /** The steps of all voters, as "host step". */
     private final ConcurrentLinkedQueue<String> steps = new ConcurrentLinkedQueue<>();
 
@@ -46,6 +48,13 @@ class ReplaceDamagedImageIT {
         }, "m");
         try {
             cluster.steps = (host, step) -> steps.add(host + " " + step);
+            cluster.onLogFlush(A, index -> {
+                try {
+                    Thread.sleep(slowSync);
+                } catch (InterruptedException closing) {
+                    Thread.currentThread().interrupt();
+                }
+            });
             cluster.startAll();
             // Values that no compression makes smaller, so that the largest table is the one that holds them.
             var random = new java.util.Random(1);
@@ -123,6 +132,56 @@ class ReplaceDamagedImageIT {
         }
     }
 
+    /**
+     * A leader that is new may not know yet that the last entries of the one before it are committed. If that one restarts
+     * then, and the replaced voter is gone, nobody could give it an image that holds what it has applied.
+     */
+    @ParameterizedTest
+    @CsvSource({"0", "1", "2"})
+    void aDamagedLeaderComesBackWhileClientsWriteToSlowDisks(int leader) throws Exception {
+        try (var cluster = started("automatic")) {
+            cluster.lead(A, leader);
+            leader = cluster.awaitLeader(A, -1);
+            int other = (leader + 1) % 3;
+            int gone = (leader + 2) % 3;
+            away(cluster, gone);
+            damage(cluster, leader);
+            slowSync = 50;
+            var stop = new java.util.concurrent.atomic.AtomicBoolean();
+            var writers = new java.util.ArrayList<Thread>();
+            var acknowledged = new java.util.concurrent.ConcurrentHashMap<String, String>();
+            for (int w = 0; w < 6; w++) {
+                int writer = w;
+                writers.add(Thread.ofVirtual().start(() -> {
+                    for (int i = 1; !stop.get(); i++) {
+                        String key = "a-writer-" + writer + "-" + i % 20;
+                        try {
+                            cluster.put(A, key, "v" + i, 10_000 * (writer + 1) + i);
+                            acknowledged.put(key, "v" + i);
+                        } catch (Exception | AssertionError ended) {
+                            return;
+                        }
+                    }
+                }));
+            }
+            try {
+                replace(cluster, gone, LIMIT);
+            } finally {
+                stop.set(true);
+                for (var writer : writers) {
+                    writer.join();
+                }
+            }
+            requireRepairedBeforeTheEnd(leader);
+            slowSync = 0;
+            var all = new TreeMap<>(written);
+            all.putAll(acknowledged);
+            assertTrue(acknowledged.size() > 20, "clients wrote: " + acknowledged.size());
+            cluster.requireAll(A, all);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
     @Test
     void twoDamagedVotersAreRepairedFromTheReplacedOneThatStillRuns() throws Exception {
         try (var cluster = started("automatic")) {
@@ -148,7 +207,7 @@ class ReplaceDamagedImageIT {
             damage(cluster, other);
             String said = assertThrows(Replacement.Refused.class, () -> replace(cluster, gone, LIMIT)).getMessage();
             System.out.println("M2B-07 refusal: " + said);
-            assertTrue(said.contains("no voter has a whole image") && said.contains(cluster.id(leader) + "=")
+            assertTrue(said.contains("no voter is known to have a whole image") && said.contains(cluster.id(leader) + "=")
                     && said.contains(cluster.id(other) + "=") && said.contains(".sst"), said);
             assertTrue(said.contains("cannot come back by itself") && said.contains("the whole range stops"), said);
             assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED") || step.endsWith("RECOVERED")),
@@ -167,6 +226,12 @@ class ReplaceDamagedImageIT {
             }
             cluster.await(() -> cluster.processStops.stream().anyMatch(stop -> stop.contains("Point storage failed")),
                     "a damaged block stops a voter");
+            int stopped = Integer.parseInt(cluster.processStops.getFirst().split(":")[0]);
+            cluster.hosts[stopped].close();
+            var left = cluster.node(stopped == leader ? other : leader, A);
+            assertThrows(Exception.class, () -> left.submit(new PointCommand.Put(ByteString.copyFromUtf8("a-late"),
+                    ByteString.copyFromUtf8("x"), cluster.incarnation, PointFaultCluster.uuidV7(PointFaultCluster.NOW, 9_999),
+                    PointFaultCluster.NOW)).get(8, TimeUnit.SECONDS), "the whole range stops with the first voter");
             // Their processes end and start again. Neither finds a peer that gives it a whole image.
             var starts = new java.util.ArrayList<java.util.concurrent.CompletableFuture<String>>();
             for (int host : new int[] {leader, other}) {

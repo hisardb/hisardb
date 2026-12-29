@@ -118,8 +118,16 @@ final class StorageErrors {
      * inventory. Raised only at those checks. A voter rebuilds its base from a peer on this failure alone.
      */
     static final class BaseDamaged extends IOException implements Classified {
+        /** The files whose content is wrong, with the stamps that they had. Empty if the damage is of another kind. */
+        final transient java.util.Map<String, CheckpointStage.Stamp> files;
+
         BaseDamaged(String message) {
+            this(message, java.util.Map.of());
+        }
+
+        BaseDamaged(String message, java.util.Map<String, CheckpointStage.Stamp> files) {
             super(message);
+            this.files = java.util.Map.copyOf(files);
         }
 
         @Override

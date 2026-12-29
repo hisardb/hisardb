@@ -68,6 +68,13 @@ message CheckImageRequest {
   // Another voter has just read its own image without a fault. If the image here is damaged and this voter does not lead,
   // it restarts and takes a whole one from a peer.
   bool repair = 6;
+  // With a repair: the term of the leader, which has applied an entry of its own in it, and what it knows to be committed.
+  // The voter restarts only if it is in that term and has applied no more than that. Otherwise the peers that are left
+  // might not know that its last entries are committed, and could give it no image that holds them.
+  uint64 leader_term = 7;
+  int64 committed_index = 8;
+  // The image is to replace the one of another voter, so it must have been read just now.
+  bool as_source = 9;
 }
 
 message CheckImageResponse {
@@ -79,10 +86,12 @@ message CheckImageResponse {
     STATE_DAMAGED = 3;
     // The voter restarts to take a whole image from a peer.
     STATE_REPAIRING = 4;
+    // The voter has no image yet, and will read the first one when it writes it.
+    STATE_NONE = 5;
   }
   State state = 1;
   // What is wrong with a damaged image.
   string damage = 2;
-  // Why the voter did not begin the repair that was asked for.
+  // Why the voter cannot take another image now.
   string not_repaired = 3;
 }

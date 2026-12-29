@@ -139,6 +139,10 @@ final class LeaderHandover {
     private volatile Consumer<Step> onStep = step -> {};
     private volatile long handovers;
     private volatile Outcome lastAttempt;
+    /** Held while proposals wait for a move, so that no move lets the proposals of another one go on. */
+    private final java.util.concurrent.locks.ReentrantLock moves = new java.util.concurrent.locks.ReentrantLock();
+    /** When a move was last asked for, or null. Guarded by {@link #moves}. */
+    private Long askedAt;
     private boolean attempted;
     private long attemptedAt;
     /** Null when this voter is the preferred leader itself, or without a map. */
@@ -370,8 +374,9 @@ final class LeaderHandover {
 
     private Outcome movePreferred(long now, Voter target) throws IOException, InterruptedException {
         boolean moved = false;
-        node.holdForPreferred();
+        moves.lockInterruptibly();
         try {
+            node.holdForPreferred();
             if (!node.awaitQuiet(QUIET_LIMIT)) {
                 return Outcome.NOT_QUIET;
             }
@@ -383,6 +388,7 @@ final class LeaderHandover {
             onStep.accept(Step.TRANSFERRED);
         } finally {
             node.hold(false);
+            moves.unlock();
             // Whatever came of it: the group refused every request for a moment.
             long max = PREFERRED_MAX.toNanos();
             boolean fresh = !returned || now - returnedAt > 2 * max;
@@ -452,8 +458,9 @@ final class LeaderHandover {
         }
         String voter = target.get().id();
         boolean moved;
-        node.hold(true);
+        moves.lockInterruptibly();
         try {
+            node.hold(true);
             if (!node.awaitQuiet(QUIET_LIMIT)) {
                 LOG.log(System.Logger.Level.WARNING, self + ": the log did not come to rest within "
                         + QUIET_LIMIT.toSeconds() + " s; the leadership stays");
@@ -471,6 +478,7 @@ final class LeaderHandover {
             onStep.accept(Step.TRANSFERRED);
         } finally {
             node.hold(false);
+            moves.unlock();
         }
         if (moved) {
             handovers++;
@@ -481,6 +489,42 @@ final class LeaderHandover {
         var failed = node.leads() ? Outcome.STILL_LEADS : Outcome.LOST;
         LOG.log(System.Logger.Level.WARNING, self + ": the leadership did not go to " + voter + " in time: " + failed);
         return failed;
+    }
+
+    /** The least time between two moves that are asked for: the group refuses every request for some seconds. */
+    static final Duration ASKED_SPACING = Duration.ofSeconds(10);
+
+    /**
+     * Hands the leadership to {@code voter} because a replacement needs this voter to restart. The voter must qualify like
+     * any other one. Returns null if it leads now, and otherwise why it does not.
+     */
+    String handTo(String voter) throws IOException, InterruptedException {
+        if (!moves.tryLock()) {
+            return "another handover is under way";
+        }
+        try {
+            long now = nanoTime.getAsLong();
+            if (askedAt != null && now - askedAt < ASKED_SPACING.toNanos()) {
+                return "the last try was a moment ago";
+            }
+            long committed = node.committed();
+            var others = node.ask(committed);
+            if (qualified(others, node.syncNanos(), committed, syncLimitNanos).noneMatch(each -> each.id().equals(voter))) {
+                return "it cannot take over now: " + others;
+            }
+            askedAt = now;
+            node.hold(true);
+            try {
+                if (!node.awaitQuiet(QUIET_LIMIT)) {
+                    return "the log did not come to rest";
+                }
+                return node.transfer(voter, TRANSFER_TIMEOUT) ? null : "it did not take over in time";
+            } finally {
+                node.hold(false);
+            }
+        } finally {
+            moves.unlock();
+        }
     }
 
     /**

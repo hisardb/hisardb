@@ -378,8 +378,14 @@ final class CheckpointStage {
         requireDirectory(data);
         var actual = inventory(data, maxBytes, givenUp);
         if (!actual.files().equals(manifest.files())) {
+            var damaged = new HashMap<String, Stamp>();
+            for (FileEntry file : actual.files()) {
+                if (!manifest.files().contains(file)) {
+                    damaged.put(file.name(), actual.stamps().get(file.name()));
+                }
+            }
             throw new StorageErrors.BaseDamaged("Checkpoint files differ from the manifest inventory: "
-                    + differing(actual.files(), manifest.files()));
+                    + differing(actual.files(), manifest.files()), damaged);
         }
         var position = PointRecoveryWitness.readCheckpointPosition(data, expected.incarnation(),
                 manifest.isLegacy() ? null : expected);
