@@ -2,6 +2,7 @@ package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.hisardb.point.KeptLog.Follower;
@@ -160,6 +161,18 @@ class KeptLogTest {
                 "the file that ends at the base stays");
         KeptLog.removeBelow(directory, 30);
         assertEquals(List.of("log_21-30", "log_inprogress_31", "raft-meta"), names(directory));
+    }
+
+    /** A removal that ends in the middle leaves a log without a gap, which a restart accepts with its base. */
+    @Test
+    void aRemovalThatIsCutLeavesNoGap(@TempDir Path directory) throws Exception {
+        for (String name : List.of("log_1-10", "log_21-30", "log_31-40", "log_inprogress_41")) {
+            Files.writeString(directory.resolve(name), "12345");
+        }
+        // It cannot be deleted, so the removal ends here.
+        Files.createDirectories(directory.resolve("log_11-20").resolve("in the way"));
+        assertThrows(java.io.IOException.class, () -> KeptLog.removeBelow(directory, 35));
+        assertEquals(List.of("log_11-20", "log_21-30", "log_31-40", "log_inprogress_41"), names(directory));
     }
 
     private static List<String> names(Path directory) throws Exception {

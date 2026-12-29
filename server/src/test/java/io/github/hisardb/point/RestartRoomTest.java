@@ -61,6 +61,17 @@ class RestartRoomTest {
         assertFalse(start.isDone());
     }
 
+    /** A single voter has only the configured reserve, which may be smaller than when its log was written. */
+    @Test
+    void aStartKnowsThatItNeedsMoreThanAReserveThatWasMadeSmaller() throws IOException {
+        var alone = room(1);
+        assertEquals(BASE, alone.reserve(BASE));
+        assertEquals(BASE, alone.toStart(BASE, 0));
+        long need = alone.toStart(BASE, 2 * BASE);
+        assertEquals(alone.need(2 * BASE), need);
+        assertTrue(need > 2 * BASE);
+    }
+
     @Test
     void theReserveFollowsTheLogsOfAllVoters() {
         assertEquals(BASE, room.reserve(BASE), "the stores of three voters need less");
