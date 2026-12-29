@@ -45,6 +45,7 @@ final class DiskFaultCluster implements AutoCloseable {
     private final Set<Integer> wholeOnDevice;
     private final List<PointVoterProcess> voters = new ArrayList<>();
     private final List<PointVoterProcess> everStarted = new ArrayList<>();
+    private PointVoterProcess lastRefused;
     private final Map<Integer, DiskFaultDevice> devices = new TreeMap<>();
     private final Map<Integer, Integer> lastValue = new TreeMap<>();
     private int next = 1;
@@ -141,7 +142,15 @@ final class DiskFaultCluster implements AutoCloseable {
         var refused = PointVoterProcess.start(voterPath(slot), control(), peers.get(slot).getId(), group,
                 incarnation, true, PointVoterProcess.Cut.NONE, ByteString.EMPTY, options, jvmOptions);
         everStarted.add(refused);
+        lastRefused = refused;
         return refused.awaitExitBeforeReady();
+    }
+
+    /** Waits until the last process of {@link #refusedRecover} has ended, so that it cannot hold the voter's lock. */
+    void awaitRefusedEnded() throws Exception {
+        if (lastRefused != null) {
+            lastRefused.awaitExit(java.time.Duration.ofSeconds(30));
+        }
     }
 
     /**
