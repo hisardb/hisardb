@@ -90,7 +90,7 @@ final class VolumeCheck {
                     @Override
                     public void sync() throws IOException {
                         // The size has to change. Else a quick sync may find nothing to commit, which does not count.
-                        // With inline_data a small file has no block, and ext4 makes a full commit for it.
+                        // Whole blocks, so that it does not depend on how ext4 commits a file inside its inode.
                         var content = ByteBuffer.allocate(STEP_BYTES);
                         while (content.hasRemaining()) {
                             file.write(content, file.size());

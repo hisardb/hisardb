@@ -92,15 +92,16 @@ So ext4 needs one of the two options and no fast commits.
 
 **How to see them.** Neither `/proc/fs/ext4/<device>/options` nor `mountinfo` showed the feature on these kernels. By the source, the first lists it as `fc_debug_force`, and only if the kernel was built with `CONFIG_EXT4_DEBUG`. The counters in `/proc/fs/ext4/<device>/fc_info` show it once something was synced. The number of ineligible commits is no sign: by the source, 5.10 to 5.16 raise it without fast commits too.
 
-What is synced matters. The same script mounted a volume 50 times for each row and kernel (7.0 and 6.8), and made five syncs after each mount ([52482699864](https://github.com/hisardb/hisardb/actions/runs/52482699864)). It counts the mounts after which the number of commits was not 0:
+What is synced matters. The same script mounted a volume many times on the kernels 7.0 and 6.8, and made five syncs after each mount ([52482699864](https://github.com/hisardb/hisardb/actions/runs/52482699864) with 50 mounts for each case and kernel, [52483593873](https://github.com/hisardb/hisardb/actions/runs/52483593873) with 30). It counts the mounts after which the number of commits was not 0:
 
-| Five syncs of | With fast commits | With fast commits and a default ACL | Without fast commits, both cases |
-| --- | --- | --- | --- |
-| a new, empty file each | 100 of 100 | **0 of 100** | 0 of 200 |
-| one file, the same byte written again | 96 of 100 | 84 of 100 | 0 of 200 |
-| one file that grows by a byte | 100 of 100 | 100 of 100 | 0 of 200 |
+| Five syncs of | Fast commits | Fast commits, default ACL | Fast commits and `inline_data`, without and with the ACL | No fast commits, without and with the ACL |
+| --- | --- | --- | --- | --- |
+| a new, empty file each | 160 of 160 | **0 of 160** | 60 of 60, **0 of 60** | 0 of 320 |
+| one file, the same byte written again | 156 of 160 | 144 of 160 | 120 of 120 | 0 of 320 |
+| one file that grows by a byte | 160 of 160 | 160 of 160 | 120 of 120 | 0 of 320 |
+| one file that grows by 4 KiB | 60 of 60 | 60 of 60 | 120 of 120 | 0 of 120 |
 
-ext4 makes a full commit for each new file with an ACL, and by the source also with a security label, as SELinux gives. The same byte written again within one tick of the clock leaves nothing to commit. So the voter uses the last way.
+ext4 makes a full commit for each new file with an ACL, and by the source also with a security label, as SELinux gives. We did not run it with SELinux. The misses in the second row all came from the first run. We think that the same byte written again within one tick of the clock leaves nothing to commit, but did not trace it. The voter uses the last way. It does not depend on how ext4 commits a file that `inline_data` keeps inside its inode.
 
 ## Decision
 
