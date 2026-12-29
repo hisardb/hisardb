@@ -7,7 +7,8 @@ Arguments: DIRECTORY SECONDS LEFT_MIB PREALLOCATE(0|1) SYNC(0|1). Before a file 
 so that the volume has to answer. With SYNC each file is synced before it is closed. Prints each difference and a summary.
 
 The environment may change more (M2-10): WRITERS (24), FILE_MIB (7), and FLOOR_MIB. With a floor a file is begun only if
-the volume keeps that much free after it and after all files that are being written.
+the volume keeps that much free after it and after all files that are being written. KEPT (3) is how many files a writer
+keeps. With PURGE=1 all writers delete all of theirs at once when one finds no room, as a database that drops old tables.
 """
 import collections
 import ctypes
@@ -26,7 +27,8 @@ PUNCH_HOLE = 2
 WRITERS = int(os.environ.get("WRITERS", "24"))
 FILE = int(os.environ.get("FILE_MIB", "7")) * MIB
 FLOOR = int(os.environ.get("FLOOR_MIB", "-1")) * MIB
-KEPT = 3
+KEPT = int(os.environ.get("KEPT", "3"))
+PURGE = os.environ.get("PURGE") == "1"
 root, seconds, left, preallocate = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]) * MIB, sys.argv[4] == "1"
 sync = sys.argv[5] == "1"
 libc = ctypes.CDLL(None, use_errno=True)
@@ -35,6 +37,7 @@ libc.sync_file_range.argtypes = [ctypes.c_int, ctypes.c_long, ctypes.c_long, cty
 counts = collections.Counter()
 least = [1 << 60]
 being_written = [0]
+purges = [0]
 room = threading.Lock()
 
 
@@ -103,13 +106,19 @@ def compare(path, data, when, begun=0.0):
 
 def writer(number, until):
     kept = collections.deque()
-    turn = 0
+    turn = purged = 0
     while time.monotonic() < until:
         turn += 1
+        if purged != purges[0]:
+            purged = purges[0]
+            while kept:
+                os.unlink(kept.popleft()[0])
         path = os.path.join(root, f"table-{number}-{turn}")
         if not begin():
             counts["waited"] += 1
-            if kept:
+            if PURGE and kept:
+                purges[0] += 1
+            elif kept:
                 old, data = kept.popleft()
                 compare(old, data, "later")
                 os.unlink(old)
