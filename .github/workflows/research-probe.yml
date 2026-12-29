@@ -506,7 +506,7 @@ jobs:
             for volume in 0 1 2 2 1 0 1 0 2; do
               python3 scripts/research/full_volume_writes.py "$RUNNER_TEMP/volume-$volume" "$seconds" "$left" "${SPACE:-1}" \
                 "${SYNC:-1}" | tee -a "$GITHUB_STEP_SUMMARY"
-              rm -f "$RUNNER_TEMP/volume-$volume"/*; sync; sleep 2
+              rm -f "$RUNNER_TEMP/volume-$volume/ballast" "$RUNNER_TEMP/volume-$volume"/table-*; sync; sleep 2
             done
             findmnt -t ext4,xfs -o TARGET,SOURCE,FSTYPE,OPTIONS; exit 0
           fi
