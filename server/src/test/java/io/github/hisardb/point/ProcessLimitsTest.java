@@ -331,10 +331,10 @@ class ProcessLimitsTest {
                 asked.incrementAndGet();
                 Thread.ofPlatform().start(() -> {
                     free.addAndGet(50);
-                    limits.keptLog().hold("voter", 0, 0);
+                    limits.keptLog().hold("voter", 0);
                 });
             });
-            limits.keptLog().hold("voter", 50, 5);
+            limits.keptLog().hold("voter", 50);
             assertNull(limits.claim(free::get, now -> 0, 151, () -> false));
             assertEquals(0, asked.get(), "it would not be enough");
             limits.claim(free::get, now -> 0, 100, () -> false).close();

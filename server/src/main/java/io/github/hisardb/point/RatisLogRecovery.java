@@ -687,7 +687,7 @@ final class RatisLogRecovery {
         }
     }
 
-    private static void force(Path path) throws IOException {
+    static void force(Path path) throws IOException {
         try (var channel = FileChannel.open(path, READ)) {
             channel.force(true);
         }

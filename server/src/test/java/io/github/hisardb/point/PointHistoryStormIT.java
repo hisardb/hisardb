@@ -136,13 +136,18 @@ class PointHistoryStormIT {
     @MethodSource("seeds")
     @Timeout(value = 4, unit = TimeUnit.HOURS)
     void whatClientsSeeHasOneOrder(long seed) throws Exception {
-        System.out.println("HISTORY seed=" + seed + " seconds=" + SECONDS);
+        // For how long a leader keeps log for a voter that is silent (M2-11): mostly as in production. After a second
+        // most voters that were away need an image, and with 0 all of them do.
+        long[] silences = {600_000, 1_000, 600_000, 0};
+        long silence = silences[(int) (seed % silences.length)];
+        System.out.println("HISTORY seed=" + seed + " seconds=" + SECONDS + " log kept for ms=" + silence);
         long origin = System.currentTimeMillis();
-        try (var cluster = new VoterProcesses(directory, disks(directory), PointVoterProcess.Options.INSTALLING,
+        try (var cluster = new VoterProcesses(directory, disks(directory),
+                PointVoterProcess.Options.INSTALLING.with(RatisPointNode.KEPT_LOG_SILENCE_KEY, silence),
                 List.of("-D" + PointVoterProcess.WATCHDOG_PROPERTY + "=" + (SECONDS + 900),
                         "-D" + PointVoterProcess.CLOCK_ORIGIN_PROPERTY + "=" + origin))) {
             cluster.start();
-            var run = new Run(cluster, seed, origin);
+            var run = new Run(cluster, seed, origin, silence);
             try {
                 run.go();
             } catch (Exception | AssertionError failure) {
@@ -163,6 +168,7 @@ class PointHistoryStormIT {
         private final long began = System.nanoTime();
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
         private final long clockOrigin;
+        private final long silence;
         private final LongAdder expired = new LongAdder();
         private volatile long endedAt;
         private volatile boolean ended;
@@ -171,7 +177,8 @@ class PointHistoryStormIT {
         /** What voters answered that did not lead when they were asked, as far as the test knows. */
         private final LongAdder refused = new LongAdder();
 
-        Run(VoterProcesses cluster, long seed, long clockOrigin) {
+        Run(VoterProcesses cluster, long seed, long clockOrigin, long silence) {
+            this.silence = silence;
             this.clockOrigin = clockOrigin;
             this.cluster = cluster;
             this.seed = seed;
@@ -233,8 +240,9 @@ class PointHistoryStormIT {
             assertTrue(!met.containsValue(0), "every kind of fault took effect: " + met);
             assertTrue(unknown > 0 && resent.sum() > 0 && lastTerm > firstTerm, "outcomes were unknown, mutations were"
                     + " sent again and the leader changed");
-            assertTrue(SECONDS < LONG_SECONDS || cluster.installs() > 0 && expired.sum() > 0,
-                    "a long run also installs a checkpoint and sends a mutation after its outcome expired");
+            assertTrue(SECONDS < LONG_SECONDS || (silence == 600_000 || cluster.installs() > 0)
+                            && expired.sum() > 0,
+                    "a long run also installs a checkpoint, if log is not kept for long, and sends a mutation after its outcome expired");
         }
 
         private void faults() throws Exception {

@@ -263,9 +263,9 @@ class RestartRoomTest {
         room.useKeptLog(kept);
         kept.join(B, () -> {
             free.addAndGet(100 * MIB);
-            kept.hold(B, 0, 0);
+            kept.hold(B, 0);
         });
-        kept.hold(B, 100 * MIB, 10);
+        kept.hold(B, 100 * MIB);
         free.set(150 * MIB + F - 1);
         assertThrows(RestartRoom.NoRoom.class, () -> admit(A, 100 * MIB), "both together are too little");
         assertEquals(100 * MIB, kept.bytes());

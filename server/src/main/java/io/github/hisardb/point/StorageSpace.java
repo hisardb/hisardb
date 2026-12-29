@@ -279,8 +279,12 @@ final class StorageSpace implements AutoCloseable {
 
     /** The voter's volume cannot hold the reserve plus the headroom: the node refuses to start. */
     static final class VolumeTooSmall extends IOException implements StorageErrors.Classified {
-        VolumeTooSmall(String message) {
+        /** How many more bytes have to be free, or 0 if that would not help. */
+        final long missing;
+
+        VolumeTooSmall(String message, long missing) {
             super(message);
+            this.missing = missing;
         }
 
         @Override
@@ -317,11 +321,11 @@ final class StorageSpace implements AutoCloseable {
                 + ") plus the headroom " + headroomBytes + " (" + RatisPointNode.STORAGE_HEADROOM_KEY + ") = " + needed
                 + " bytes. Give the voter a larger volume or configure a smaller reserve and headroom.";
         if (totalBytes < needed) {
-            throw new VolumeTooSmall("The voter volume holds " + totalBytes + " bytes in all, less than" + limits);
+            throw new VolumeTooSmall("The voter volume holds " + totalBytes + " bytes in all, less than" + limits, 0);
         }
         if (creating && usableBytes < usableNeeded) {
             throw new VolumeTooSmall("A new voter needs free space for" + limits + " The volume has only "
-                    + usableBytes + " usable bytes.");
+                    + usableBytes + " usable bytes.", usableNeeded - usableBytes);
         }
     }
 

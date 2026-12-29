@@ -51,9 +51,6 @@ final class ProcessLimits implements AutoCloseable {
      */
     static final String KEPT_ENTRIES_KEY = "hisardb.point.process.kept-log-entries";
 
-    /** How long a claim waits until the voters have removed the log that they keep. */
-    private static final long KEPT_LOG_GOES_NANOS = java.time.Duration.ofSeconds(5).toNanos();
-
     /** How many voters hash and publish a checkpoint at once. */
     static final String CHECKPOINTS_KEY = "hisardb.point.process.checkpoints";
 
@@ -283,7 +280,7 @@ final class ProcessLimits implements AutoCloseable {
             while (true) {
                 long seen = restarts.version();
                 long arriving = claimed;
-                boolean asksKept = false;
+                long missing = 0;
                 // Without a monitor, as in RestartRoom.admit: a volume that does not answer must not hold up the others.
                 long free = usable.getAsLong();
                 synchronized (this) {
@@ -291,25 +288,22 @@ final class ProcessLimits implements AutoCloseable {
                     synchronized (restarts) {
                         if (seen == restarts.version()) {
                             long room = free - Math.max(arriving, claimed);
-                            claims = room - left.applyAsLong(room) >= bytes;
+                            missing = bytes - (room - left.applyAsLong(room));
+                            claims = missing <= 0;
                             if (claims) {
                                 return new Claim(bytes);
-                            }
-                            long more = room + keptLog.bytes();
-                            asksKept = !gaveWay && more > room && more - left.applyAsLong(more) >= bytes;
-                            if (!asksKept) {
-                                return null;
                             }
                         }
                     }
                 }
+                if (missing > 0) {
+                    if (gaveWay || !keptLog.makeRoom(missing, givenUp)) {
+                        return null;
+                    }
+                    gaveWay = true;
+                }
                 if (givenUp.getAsBoolean()) {
                     throw new RatisPointNode.UnavailableException("The wait for free space was given up");
-                }
-                if (asksKept) {
-                    gaveWay = true;
-                    keptLog.giveWay();
-                    keptLog.awaitGone(KEPT_LOG_GOES_NANOS);
                 }
             }
         } finally {

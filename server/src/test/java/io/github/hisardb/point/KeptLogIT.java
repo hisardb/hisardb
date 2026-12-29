@@ -134,9 +134,10 @@ class KeptLogIT {
             writeAndCheckpoint(cluster, away);
             var led = cluster.node(leader, 0);
             cluster.await(() -> led.keptLogBytes() > 0, "the leader keeps log");
-            cluster.heal(away, 0);
-            // It may lose its leadership while it sends the log.
+            // The follower that needs the log is still away, so only the end of the leadership can make it go.
             cluster.isolate(leader, 0);
+            assertTrue(led.keptLogBytes() > 0);
+            cluster.heal(away, 0);
             int now = cluster.awaitLeader(0, leader);
             cluster.heal(leader, 0);
             cluster.await(() -> !led.division().getInfo().isLeader() && removed(led), "the old leader keeps nothing");
@@ -168,12 +169,50 @@ class KeptLogIT {
             Path voter = cluster.voterRoot(leader, 0);
             long all = PointDeadFollowerSpaceIT.logBytes(voter);
             long counted = RatisPointNode.logsIn(voter);
-            assertTrue(all >= kept && counted <= all - kept, () -> all + " bytes of log, kept " + kept + ", counted " + counted);
+            long replayed = ReplayDebt.sample(voter.resolve("raft").resolve(cluster.groupId(0).getUuid().toString())
+                    .resolve("current"), CheckpointPublisher.pointerPosition(voter.resolve("checkpoints")).orElseThrow().index());
+            assertTrue(replayed > 0 && counted >= replayed && counted <= all - kept,
+                    () -> all + " bytes of log, kept " + kept + ", counted " + counted + ", replayed " + replayed);
             cluster.recover(leader);
             cluster.heal(away, 0);
             cluster.awaitLeader(0, -1);
-            cluster.await(() -> cluster.node(leader, 0) != null && removed(cluster.node(leader, 0))
-                    || cluster.node(leader, 0).division().getInfo().isLeader(), "it lets go, unless it leads again");
+            writeAndCheckpoint(cluster, -1);
+            cluster.awaitQuiet();
+            cluster.requireAll(0, written);
+        }
+    }
+
+    /** Only the voter itself can remove its kept log, and it may need that space to start. */
+    @Test
+    @Timeout(180)
+    void aVoterThatStartsWithLittleSpaceRemovesItsKeptLog() throws Exception {
+        var reserve = new java.util.concurrent.atomic.AtomicLong();
+        try (var cluster = cluster(properties -> {
+            if (reserve.get() > 0) {
+                properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, reserve.get());
+                // Without the rule nothing removes the log while the voter runs, so its start must have done it.
+                properties.setLong(RatisPointNode.KEPT_LOG_SILENCE_KEY, 0);
+            }
+        })) {
+            int leader = cluster.awaitLeader(0, -1);
+            int away = (leader + 1) % HostCluster.HOSTS;
+            writeAndCheckpoint(cluster, -1);
+            cluster.isolate(away, 0);
+            writeAndCheckpoint(cluster, away);
+            var leads = cluster.node(leader, 0);
+            cluster.await(() -> leads.keptLogBytes() > 100_000, "the leader keeps log");
+            long base = base(leads);
+            cluster.hosts[leader].close();
+            // Critical, but the voter needs far less to start.
+            reserve.set(java.nio.file.Files.getFileStore(directory).getUsableSpace() + (4L << 30));
+            cluster.recover(leader);
+            cluster.await(() -> cluster.node(leader, 0) != null, "the voter starts");
+            assertTrue(cluster.node(leader, 0).logStartIndex() > base - 30,
+                    () -> "the log begins far below the base " + base);
+            cluster.hosts[leader].close();
+            reserve.set(0);
+            cluster.recover(leader);
+            cluster.heal(away, 0);
             writeAndCheckpoint(cluster, -1);
             cluster.awaitQuiet();
             cluster.requireAll(0, written);

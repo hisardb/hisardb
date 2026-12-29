@@ -325,6 +325,11 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 retireOldGenerations(directory, checkpointRoot, incarnation, loaded, witnesses, accepted, base);
                 // ADR 0006 decision 7: the new generation needs its room, now that the old ones are gone.
                 long replayed = replayedLog(log, group, base, accepted);
+                if (base.isPresent() && accepted.coveredSegments().isEmpty() && storage.usable()
+                        < limits.restarts().reserve(storageReserve(raftProperties)) + storageHeadroom(raftProperties)) {
+                    // It does not lead, so it keeps nothing (ADR 0003 decision 7), and the others cannot remove it.
+                    KeptLog.removeBelow(currentLog(log, group), base.get().index());
+                }
                 var room = limits.restarts().admit(limitsKey(group, ownership), replayed,
                         mostToStart(raftProperties, debtLimits), storageReserve(raftProperties), storage::usable,
                         hosting != null && hosting.waitsForRoom(),
@@ -1315,24 +1320,26 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             var covered = KeptLog.covered(directory, base);
             var kept = limits.keptLog();
             kept.join(limitsKey, () -> java.util.concurrent.locks.LockSupport.unpark(reporter));
-            kept.hold(limitsKey, covered.stream().mapToLong(KeptLog.Segment::bytes).sum(),
-                    covered.stream().mapToLong(KeptLog.Segment::entries).sum());
+            kept.hold(limitsKey, covered.stream().mapToLong(KeptLog.Segment::bytes).sum());
             Optional<List<KeptLog.Follower>> followers = info.isLeader() ? followers(info) : Optional.of(List.of());
             if (covered.isEmpty() || followers.isEmpty()) {
-                keptLogBytes = kept.bytes(limitsKey);
+                keptLogBytes = covered.stream().mapToLong(KeptLog.Segment::bytes).sum();
                 return;
             }
             long most = publisher.imageBytes() + keptLogMost;
-            long room = space.lastUsable() - space.reserveBytes() - space.headroomBytes() - limits.promised();
+            // Asked now: a voter that has just let go gives room to the others.
+            long room = space.usable() - space.reserveBytes() - space.headroomBytes() - limits.promised();
             var plan = KeptLog.plan(covered, base, followers.get(), log.getStartIndex(), keptLogSilence,
                     (bytes, entries) -> bytes <= most && space.level() == StorageSpace.Level.NORMAL
                             && kept.allows(limitsKey, bytes, entries, room));
             keptLogBytes = plan.bytes();
+            kept.keep(limitsKey, plan);
             long start = log.getStartIndex();
             // Files of a purge that has begun stay for a moment.
             if (covered.stream().anyMatch(segment -> segment.end() >= start && segment.end() <= plan.through())) {
                 log.purge(plan.through()).whenComplete((purged, failed) -> {
-                    if (failed == null) {
+                    // One that removed nothing must not wake the thread again and again.
+                    if (failed == null && log.getStartIndex() > start) {
                         java.util.concurrent.locks.LockSupport.unpark(reporter);
                     }
                 });
@@ -2658,8 +2665,17 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         long headroom = storageHeadroom(properties);
         // A voter that recovers is checked once its old generations are gone. The logs do not count here: a node that has
         // to replay much must not find its volume too small.
-        StorageSpace.requireVolume(directory, limits.restarts().leastReserve(reserve), headroom,
-                creating ? limits.restarts().toCreate(group, reserve, headroom) : 0, creating);
+        long least = limits.restarts().leastReserve(reserve);
+        try {
+            StorageSpace.requireVolume(directory, least, headroom,
+                    creating ? limits.restarts().toCreate(group, reserve, headroom) : 0, creating);
+        } catch (StorageSpace.VolumeTooSmall small) {
+            if (!limits.keptLog().makeRoom(small.missing)) {
+                throw small;
+            }
+            StorageSpace.requireVolume(directory, least, headroom, limits.restarts().toCreate(group, reserve, headroom),
+                    true);
+        }
         return requireSafeVolume(directory, properties, limits);
     }
 
@@ -2694,7 +2710,11 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             RatisLogRecovery.Accepted accepted) throws IOException {
         long after = base.map(CheckpointPublisher.Published::index).orElse(-1L);
         return accepted.logEnd() == null || accepted.logEnd().index() <= after || !accepted.coveredSegments().isEmpty() ? 0
-                : ReplayDebt.sample(log.resolve(group.getGroupId().getUuid().toString()).resolve("current"), after);
+                : ReplayDebt.sample(currentLog(log, group), after);
+    }
+
+    private static Path currentLog(Path log, RaftGroup group) {
+        return log.resolve(group.getGroupId().getUuid().toString()).resolve("current");
     }
 
     /**

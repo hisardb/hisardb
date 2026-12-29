@@ -354,6 +354,23 @@ class CheckpointFetcherTest {
                 () -> false, () -> false, wish);
     }
 
+    /** M2-11: log that voters keep for followers goes before a copy in advance is refused. */
+    @Test
+    void aCopyInAdvanceGetsTheSpaceOfTheKeptLog() throws Exception {
+        long all = files().stream().mapToLong(CheckpointManifest.FileEntry::length).sum();
+        var wish = new CheckpointFetcher.Wish(id(1, 1), CheckpointFetcher.Known.NOTHING);
+        var limits = ProcessLimits.single();
+        var free = new java.util.concurrent.atomic.AtomicLong(all - 10);
+        limits.keptLog().join("voter", () -> {
+            free.addAndGet(10);
+            limits.keptLog().hold("voter", 0);
+        });
+        limits.keptLog().hold("voter", 10);
+        CheckpointFetcher.receive(stream(), IDENTITY, 0, temp.resolve("kept"), LIMIT, free::get, now -> 0, limits,
+                () -> false, () -> false, wish);
+        assertEquals(all, free.get());
+    }
+
     /** What must stay free can grow while a copy arrives for hours, because the logs of the voters do. */
     @Test
     void aCopyAsksForEachFileWhatMustStayFree() throws Exception {

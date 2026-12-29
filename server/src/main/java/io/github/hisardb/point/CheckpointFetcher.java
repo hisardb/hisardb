@@ -276,8 +276,11 @@ final class CheckpointFetcher {
                 if (wish.inAdvance()) {
                     // It may take hours. A claim keeps off the compaction of every voter of this node, so it covers one
                     // file, and a step that waits goes first.
-                    long free = usable.getAsLong();
-                    if (free - left.applyAsLong(free) < bytes) {
+                    long missing = missing(usable, left, bytes);
+                    if (missing > 0 && limits.keptLog().makeRoom(missing, late)) {
+                        missing = missing(usable, left, bytes);
+                    }
+                    if (missing > 0) {
                         throw noRoom();
                     }
                     for (var file : arriving) {
@@ -319,6 +322,11 @@ final class CheckpointFetcher {
             }
             throw failure;
         }
+    }
+
+    private static long missing(java.util.function.LongSupplier usable, LongUnaryOperator left, long bytes) {
+        long free = usable.getAsLong();
+        return bytes - (free - left.applyAsLong(free));
     }
 
     /** Links the files of the manifest that are known, and returns the others. */

@@ -19,12 +19,22 @@ import org.junit.jupiter.api.io.TempDir;
 class KeptLogTest {
     private static final long SILENCE = TimeUnit.MINUTES.toMillis(10);
     /** Four files of ten entries and 100 bytes, all below the base 40. */
-    private static final List<Segment> COVERED = List.of(new Segment(1, 10, 100), new Segment(11, 20, 100),
-            new Segment(21, 30, 100), new Segment(31, 40, 100));
+    private static final List<Segment> COVERED = List.of(segment(1, 10, 100), segment(11, 20, 100),
+            segment(21, 30, 100), segment(31, 40, 100));
     private static final KeptLog.Limit ANY = (bytes, entries) -> true;
 
     private final AtomicLong clock = new AtomicLong();
     private final KeptLog kept = new KeptLog(1_000, clock::get);
+
+    private static Segment segment(long start, long end, long bytes) {
+        return new Segment(start, end, bytes, Path.of("log_" + start + "-" + end));
+    }
+
+    /** The voter has and keeps this much. */
+    private void keeps(String voter, long bytes, long entries) {
+        kept.hold(voter, bytes);
+        kept.keep(voter, new Plan(0, bytes, entries));
+    }
 
     private static Follower answering(long match) {
         return new Follower(match, match + 1, 100);
@@ -81,14 +91,18 @@ class KeptLogTest {
         for (var voter : List.of("a", "b", "c")) {
             kept.join(voter, () -> {});
         }
-        kept.hold("a", 100, 10);
-        kept.hold("b", 300, 10);
-        kept.hold("c", 300, 10);
+        keeps("a", 100, 10);
+        keeps("b", 300, 10);
+        keeps("c", 300, 10);
         long room = 1_000;
         assertTrue(kept.allows("a", 100, 10, room));
         assertFalse(kept.allows("b", 300, 10, room), "700 is more than half of 1,000");
         assertTrue(kept.allows("c", 300, 10, room), "only one of two that keep the same");
-        kept.hold("b", 0, 0);
+        // It has decided, and its files are still there. They will be free.
+        kept.keep("b", new Plan(40, 0, 0));
+        assertTrue(kept.allows("c", 300, 10, room - 300));
+        assertTrue(kept.allows("a", 100, 10, room - 300));
+        kept.hold("b", 0);
         assertTrue(kept.allows("c", 300, 10, room));
         assertTrue(kept.allows("c", 400, 10, room));
         assertFalse(kept.allows("c", 401, 10, room));
@@ -99,7 +113,7 @@ class KeptLogTest {
     void theEntriesHaveALimitOfTheirOwn() {
         kept.join("a", () -> {});
         kept.join("b", () -> {});
-        kept.hold("a", 10, 600);
+        keeps("a", 10, 600);
         assertTrue(kept.allows("b", 500, 400, 1L << 40));
         assertTrue(kept.allows("b", 500, 401, 1L << 40), "the other one keeps more entries");
         assertFalse(kept.allows("a", 10, 601, 1L << 40) && kept.allows("b", 500, 700, 1L << 40));
@@ -111,17 +125,18 @@ class KeptLogTest {
         var woken = new AtomicInteger();
         assertFalse(kept.giveWay(), "nothing is kept");
         kept.join("a", woken::incrementAndGet);
-        kept.join("b", () -> kept.hold("b", 0, 0));
-        kept.hold("a", 100, 10);
-        kept.hold("b", 100, 10);
+        kept.join("b", () -> kept.hold("b", 0));
+        keeps("a", 100, 10);
+        keeps("b", 100, 10);
         assertTrue(kept.giveWay());
         assertEquals(1, woken.get());
         assertEquals(100, kept.bytes());
         assertFalse(kept.allows("a", 1, 1, 1L << 40));
-        kept.awaitGone(TimeUnit.MILLISECONDS.toNanos(60));
+        var asked = new AtomicInteger();
+        kept.awaitGone(() -> asked.incrementAndGet() > 2);
         assertEquals(100, kept.bytes(), "the wait ends in any case");
         kept.leave("a");
-        kept.awaitGone(TimeUnit.MINUTES.toNanos(1));
+        kept.awaitGone(() -> false);
         clock.addAndGet(TimeUnit.SECONDS.toNanos(10));
         assertTrue(kept.allows("b", 1, 1, 1L << 40), "after a while log is kept again");
     }
@@ -131,9 +146,21 @@ class KeptLogTest {
         for (var name : List.of("log_1-10", "log_11-20", "log_21-30", "log_inprogress_31", "raft-meta")) {
             Files.writeString(directory.resolve(name), "12345");
         }
-        assertEquals(List.of(new Segment(1, 10, 5), new Segment(11, 20, 5)),
+        assertEquals(List.of(new Segment(1, 10, 5, directory.resolve("log_1-10")),
+                        new Segment(11, 20, 5, directory.resolve("log_11-20"))),
                 KeptLog.covered(directory, 29).stream().sorted(java.util.Comparator.comparing(Segment::start)).toList());
         assertEquals(3, KeptLog.covered(directory, 30).size());
         assertEquals(List.of(), KeptLog.covered(directory, -1));
+        KeptLog.removeBelow(directory, 20);
+        assertEquals(List.of("log_11-20", "log_21-30", "log_inprogress_31", "raft-meta"), names(directory),
+                "the file that ends at the base stays");
+        KeptLog.removeBelow(directory, 30);
+        assertEquals(List.of("log_21-30", "log_inprogress_31", "raft-meta"), names(directory));
+    }
+
+    private static List<String> names(Path directory) throws Exception {
+        try (var files = Files.list(directory)) {
+            return files.map(file -> file.getFileName().toString()).sorted().toList();
+        }
     }
 }

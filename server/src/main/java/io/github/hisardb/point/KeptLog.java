@@ -26,8 +26,11 @@ final class KeptLog {
     /** For how long nothing is kept after the space was needed. The images that arrive then count by themselves. */
     static final long GIVES_WAY_NANOS = 10_000_000_000L;
 
+    /** How long somebody waits until the voters have removed what they keep. */
+    private static final long GOES_NANOS = 5_000_000_000L;
+
     /** A closed file of the log. Ratis removes only whole ones. */
-    record Segment(long start, long end, long bytes) {
+    record Segment(long start, long end, long bytes, Path file) {
         long entries() {
             return end - start + 1;
         }
@@ -58,7 +61,10 @@ final class KeptLog {
     }
 
     private static final class Held {
+        /** What is on the volume below the base, also what is about to be removed. */
         private long bytes;
+        /** What stays of it. */
+        private long kept;
         private long entries;
         private Runnable wake;
     }
@@ -129,7 +135,7 @@ final class KeptLog {
                 if (closed.matches() && Long.parseLong(closed.group(2)) <= base) {
                     try {
                         covered.add(new Segment(Long.parseLong(closed.group(1)), Long.parseLong(closed.group(2)),
-                                Files.size(file)));
+                                Files.size(file), file));
                     } catch (NoSuchFileException purged) {
                         // Removed meanwhile.
                     }
@@ -155,13 +161,15 @@ final class KeptLog {
     /**
      * Whether {@code voter} may keep so much. If all of them together keep too much, the one that keeps the most lets go.
      *
-     * @param room what is free above the reserve and the headroom, without what others were promised
+     * @param room what is free now above the reserve and the headroom, without what others were promised. What is about
+     *     to be removed comes on top, so that one voter that lets go is enough if its log is large enough.
      */
     synchronized boolean allows(Object voter, long bytes, long entries, long room) {
         if (givingWay()) {
             return false;
         }
         long allBytes = bytes;
+        long free = room;
         long allEntries = entries;
         boolean mostBytes = true;
         boolean mostEntries = true;
@@ -169,32 +177,38 @@ final class KeptLog {
         for (var other : voters.entrySet()) {
             if (other.getKey().equals(voter)) {
                 earlier = false;
+                free += Math.max(0, other.getValue().bytes - bytes);
                 continue;
             }
             var held = other.getValue();
-            allBytes += held.bytes;
+            allBytes += held.kept;
+            free += held.bytes - held.kept;
             allEntries += held.entries;
-            mostBytes &= held.bytes < bytes || held.bytes == bytes && !earlier;
+            mostBytes &= held.kept < bytes || held.kept == bytes && !earlier;
             mostEntries &= held.entries < entries || held.entries == entries && !earlier;
         }
-        return !(allBytes > room / 2 && mostBytes) && !(allEntries > maxEntries && mostEntries);
+        return !(allBytes > free / 2 && mostBytes) && !(allEntries > maxEntries && mostEntries);
     }
 
-    /** Notes what is there below the base of {@code voter}, also what is about to be removed. */
-    synchronized void hold(Object voter, long bytes, long entries) {
+    /** Notes the {@code bytes} that are there below the base of {@code voter}, also what is about to be removed. */
+    synchronized void hold(Object voter, long bytes) {
         var held = voters.get(voter);
         if (held != null) {
             held.bytes = bytes;
-            held.entries = entries;
+            held.kept = Math.min(held.kept, bytes);
             if (bytes == 0) {
                 notifyAll();
             }
         }
     }
 
-    synchronized long bytes(Object voter) {
+    /** Notes what the voter keeps. It removes the rest of what is there now. */
+    synchronized void keep(Object voter, Plan plan) {
         var held = voters.get(voter);
-        return held == null ? 0 : held.bytes;
+        if (held != null) {
+            held.kept = plan.bytes();
+            held.entries = plan.entries();
+        }
     }
 
     synchronized long bytes() {
@@ -212,11 +226,47 @@ final class KeptLog {
         return true;
     }
 
-    /** Waits at most {@code nanos} until the voters have removed what they kept. */
-    synchronized void awaitGone(long nanos) throws InterruptedException {
-        long until = System.nanoTime() + nanos;
-        while (bytes() > 0 && System.nanoTime() - until < 0) {
+    /** Waits a few seconds at most until the voters have removed what they kept. */
+    synchronized void awaitGone(java.util.function.BooleanSupplier givenUp) throws InterruptedException {
+        long until = System.nanoTime() + GOES_NANOS;
+        while (bytes() > 0 && System.nanoTime() - until < 0 && !givenUp.getAsBoolean()) {
             wait(50);
+        }
+    }
+
+    /**
+     * Lets the voters remove what they keep if that gives the {@code missing} bytes. Then it waits until they have, and
+     * returns true: the caller looks again at what is free.
+     */
+    boolean makeRoom(long missing, java.util.function.BooleanSupplier givenUp) throws InterruptedException {
+        if (missing <= 0 || bytes() < missing || !giveWay()) {
+            return false;
+        }
+        awaitGone(givenUp);
+        return true;
+    }
+
+    /** {@link #makeRoom(long, java.util.function.BooleanSupplier)} for a caller that nobody can give up. */
+    boolean makeRoom(long missing) throws IOException {
+        try {
+            return makeRoom(missing, () -> false);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new java.io.InterruptedIOException("Interrupted while waiting for free space");
+        }
+    }
+
+    /**
+     * Removes the closed segments in {@code directory} that end before {@code base}, for a voter that does not run yet.
+     * It begins with the lowest one and syncs the directory after each, so a crash leaves a log without a gap. Ratis may
+     * expect the segment that ends at the base.
+     */
+    static void removeBelow(Path directory, long base) throws IOException {
+        var covered = covered(directory, base - 1);
+        covered.sort(java.util.Comparator.comparingLong(Segment::start));
+        for (var segment : covered) {
+            Files.delete(segment.file());
+            RatisLogRecovery.force(directory);
         }
     }
 

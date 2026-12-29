@@ -179,7 +179,8 @@ final class RestartRoom {
         synchronized (this) {
             needed = Math.min(most, need(entry(voter).log)) + othersMayTake(voter) + margin;
         }
-        return usable.getAsLong() - images.getAsLong() >= needed;
+        // Kept log gives way when the voter starts.
+        return usable.getAsLong() + keptLog.bytes() - images.getAsLong() >= needed;
     }
 
     /**
