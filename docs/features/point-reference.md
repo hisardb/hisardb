@@ -376,7 +376,7 @@ Limits of this evidence: A corrupt published image or pointer blocks recovery, w
 
 ## Restart after a purge
 
-M1-02d3b4a lets Ratis purge the log prefix that a published base covers, and lets a voter restart from the base afterwards. The node no longer pins the purge gap. Since M2-08 a purge follows every published base (purge gap 1, before that the 1,024 entries of the Ratis default). It deletes whole closed segments, and without `purge.upto.snapshot.index` stops at the lowest known peer commit index. Ratis purges only up to an index that `takeSnapshot` returned, and the state machine returns one only after durable publication. A failed or uncertain publication throws, so Ratis purges nothing.
+M1-02d3b4a lets Ratis purge the log prefix that a published base covers, and lets a voter restart from the base afterwards. The node no longer pins the purge gap. Since M2-08 a purge follows every published base (purge gap 1, before that the 1,024 entries of the Ratis default). Since M2-11 a leader keeps [the log that its followers still need](#log-kept-for-followers). It deletes whole closed segments, and without `purge.upto.snapshot.index` stops at the lowest known peer commit index. Ratis purges only up to an index that `takeSnapshot` returned, and the state machine returns one only after durable publication. A failed or uncertain publication throws, so Ratis purges nothing.
 
 `RatisLogRecovery.verify` receives the base. Without a base the retained log must start at the first entry. With a base the first segment may start later, but not after the entry that follows the base. A purged persisted configuration entry and purged witnesses are accepted only when the base covers them. When the base entry itself was purged, only the term ordering of the following entries is checked against the base term. A log that starts later without a base and a log that leaves a gap after the base fail before Ratis can touch the log directory or a generation is built.
 
@@ -1185,12 +1185,24 @@ Limits:
 
 - (Superseded by M1-08.) The switches stayed off outside tests until the ADR 0003 decisions on peer authentication and on bandwidth and space limits; a mixed switch configuration had no check.
 - The cost of a checkpoint on the updater thread is not measured. Apply pauses for a memtable flush, hard links and several digest passes over the store. With the default threshold that happens once every 400000 applied entries.
-- No preservation window: a short absence across one checkpoint needs a full install. That can happen to a voter that only restarts later than the others, because they take a checkpoint meanwhile. Whether a follower can be sent into repeated installs under sustained writes is not tested.
+- Until M2-11 a short absence across one checkpoint needed a full install, and a follower could be sent into repeated installs under sustained writes of large values. See [Log kept for followers](#log-kept-for-followers).
 - Real checkpoint failures (full disk, an oversized store) were not produced; failures were injected through the publisher hook. While checkpoints keep failing the log grows without bound.
 - The retry in `takeCheckpoint` for a request answered by a skipped attempt is derived from the Ratis bytecode and not driven by a test.
 - The bounded-log case ran on one machine with in-process voters and loopback.
 
 On December 7, 2026 `mvn clean verify` passed on Java 25.0.2 and macOS ARM64 with six protocol, 114 server unit and 67 integration tests. The same tests passed on Linux x86-64 in [CI run 47811672814](https://github.com/hisardb/hisardb/actions/runs/47811672814) for commit aa545a8.
+
+## Log kept for followers
+
+A leader removes log up to its newest base, but nothing from the last entry on that a follower has confirmed (M2-11, [ADR 0003](../adr/0003-follower-checkpoint-install.md) decision 7). So a follower that was away for a short time, or that restarted, catches up from the log and takes no image. `KeptLog` holds the rule and the limits.
+
+- **Who counts.** A follower that answered within 10 minutes (`hisardb.point.kept-log.silence-ms`; 0 turns the rule off). One that needs an image first counts only while it answers. A voter that does not lead keeps nothing.
+- **Limits.** For a voter the size of its newest image plus the bound on its replay debt. For a node half of what is free above the reserve and the headroom, and nothing below the Normal level. For a process 1,000,000 entries (`hisardb.point.process.kept-log-entries`). Above a limit the follower that is furthest behind does not count, and on a node the voter that keeps the most lets go first.
+- **When it goes.** Each voter looks about once a second, in every role and also without writes. Kept log also goes when an image, a voter that starts or a compaction would otherwise be refused for lack of space. For 10 seconds after that nothing is kept.
+- **At a start** the kept log is read but not replayed, and it does not count for the reserve of the node.
+- **Not covered.** After a change of leader a follower may need an image, because the new leader has only its own log. A copy in advance for a new voter keeps no log.
+
+Evidence: `KeptLogTest` (the rule and the limits), `KeptLogIT` (a short absence without an image; log that goes after the time, at low space, after the leader stepped down, and a restart that does not count it), `ProcessLimitsTest` and `RestartRoomTest` (an image and a start get the space), and the [measurement](../research/2026-12-29-follower-catch-up.md), which also covers the memory of the leader.
 
 ## Install on by default
 

@@ -38,13 +38,48 @@ Read in the bytecode of Ratis 3.2.1:
 - Ratis does not call `takeSnapshot` on a group without writes once its newest base covers all entries. So a node that lets go of kept log has to start the purge itself. `RaftLog.purge` is public, takes the write lock of the log and removes whole segments. A second call with a lower index finds nothing. An install already purges from another thread than the updater.
 - To send entry `M + 1`, the leader needs the term of entry `M`, from the log or from its newest checkpoint if that is exactly at `M`. If `M` itself is gone, the follower gets neither the entry nor an image. A segment can end at `M`, so the purge must stop before it.
 - `match`, the last entry that a follower has confirmed, and the time since its last answer come from the same list of followers. A new leader starts with an unknown `match` for each.
-- When a checkpoint is due follows from the published base. The replay debt, the reserve of the node and the limit on log entries (M1-52) also count from it. So a restart does not replay the kept log, but **nothing counts it on a running node today**, neither its bytes nor its entries in memory (about 161 bytes each, M1-52). A restart does read it: the log recovery and Ratis go through every segment that is there. And before that, `RatisPointNode.logsIn` counts every log file for the reserve of the node, 2.5 times, also what lies below the base. So far there was little of that.
+- When a checkpoint is due follows from the published base. The replay debt, the reserve of the node and the limit on log entries (M1-52) also count from it. So a restart does not replay the kept log, but **nothing counted it on a running node before M2-11**, neither its bytes nor its entries in memory (about 161 bytes each, M1-52). A restart does read it: the log recovery and Ratis go through every segment that is there. And before that, `RatisPointNode.logsIn` counted every log file for the reserve of the node, 2.5 times, also what lies below the base. So far there was little of that.
+
+## The finished code
+
+The same probe at `1324f5c`, which has the limits and removes log in every role (`-Dprobe.debt=48`):
+
+| Away | Written meanwhile | Images | Caught up |
+| --- | --- | --- | --- |
+| 6 s | 94 and 75 MiB | 0 each | 11.3 and 25.3 s |
+| 20 s | 324 and 294 MiB | 0 each | 34.0 and 38.9 s |
+
+The second run of each pair sets the purge gap of Ratis to 1,024 entries, which makes no difference to the images.
+
+## The memory of the leader
+
+This was the condition of the approval. [`LeaderMemoryProbe`](../../scripts/research/LeaderMemoryProbe.java) runs the leaders of all groups in one process and the two other nodes in processes of their own. One of these is killed, the writes go on, and it starts again and catches up while more is written. In most runs it is then stopped with SIGSTOP in the middle, so that its connections stay open and nothing is read from them. The leader's process is sampled about eight times a second, each time after a full collection, so the heap below is what is really in use. A Mac, one disk, a heap of 1 GiB; the runs with a checkpoint while the node is away have a bound of 32 MiB on the replay debt.
+
+| Groups, values | Behind | Live heap: all there | node away | stopped | catching up | Direct buffers, most | Kept log, most |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1, 1 MiB | 535 entries | 275 MiB | 432 MiB | not stopped | 481 MiB | 39 MiB | 279 MiB |
+| 16, 1 MiB | 707 entries | 362 MiB | 546 MiB | 551 MiB | 541 MiB | 191 MiB | 360 MiB |
+| 2, 100 B | 99,086 entries | 37 MiB | 82 MiB | 86 MiB | 95 MiB | 49 MiB | 0 |
+
+Another run of the second case with a heap of 768 MiB and no forced collections ended without an error (`-Dprobe.collect=false`). No follower took an image in these runs. The process with 16 groups refused some Puts at its small bound on the replay debt.
+
+So the memory grows when a follower is away and the caches of the log fill, up to their limit of 256 MiB for the process, and hardly more when it catches up, also with 16 groups at once. The reasons in Ratis 3.2.1:
+
+- The log cache drops segments that all followers have passed. A follower that reads far behind loads old segments again, one after the other. Above the limit the cache drops the one that it has left.
+- The leader sends at most 8 batches of 4 MiB to a follower without an answer. It also waits before each one until gRPC has sent the one before (`StreamObservers.onNext`), so a follower that does not read holds about two.
+- Each entry that is still in the log takes about 161 bytes of memory (M1-52). The limit of 1,000,000 kept entries bounds that to about 160 MB.
+
+```bash
+cp scripts/research/LeaderMemoryProbe.java server/src/test/java/io/github/hisardb/point/ && mvn test-compile
+java -Xmx1g --enable-native-access=ALL-UNNAMED -Dprobe.groups=16 -Dprobe.backlog=30 -Dprobe.keys=10 -Dprobe.stopped=8 -Dprobe.set=hisardb.point.replay-debt.max-bytes=33554432,hisardb.point.replay-debt.read-allowance-bytes=4194304,raft.server.log.segment.size.max=4194304 -cp <test classpath of the server module> io.github.hisardb.point.LeaderMemoryProbe <empty directory>
+```
 
 ## Not shown
 
-- One case, on one Mac, with all nodes on one disk and in one process. Small values, larger stores, Linux and a real network were not measured.
-- The limits of the proposal. The prototype had only the one on silence, at 10 minutes, and no run reached it.
-- How much memory Ratis takes while a follower reads hundreds of MiB behind the leader, and how long a restart reads a large kept log.
+- One Mac, with all nodes on one disk. Larger stores, Linux and a real network were not measured.
+- The limits under load. Tests reach them (`KeptLogTest`, `KeptLogIT`), these measurements do not.
+- More than 16 groups in one process, and the native memory of RocksDB, which the kept log does not change.
+- How long a restart reads a large kept log.
 - A leader that changes meanwhile, and a follower whose replication is slower than the writes.
 
 ## Decision
