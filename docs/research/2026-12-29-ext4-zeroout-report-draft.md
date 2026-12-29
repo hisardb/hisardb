@@ -52,7 +52,17 @@ Nothing was logged for these five files. `fs/ext4/extents.c` in the dev branch o
 
 Not affected in our runs: 6.8, and 7.0, v7.4 and master with `dioread_lock` or `nodelalloc` (21 volumes on v7.4 and master).
 
-**Scripts:** the reproducer is https://github.com/hisardb/hisardb/blob/main/scripts/research/full_volume_writes.py. It fills the volume, so it needs a mounted test volume of its own: `python3 full_volume_writes.py /mnt/test 70 300 1 1`. The kernel build and the VM are in https://github.com/hisardb/hisardb/blob/main/scripts/research/ext4_mainline.sh.
+**Scripts:** the reproducer:
+
+    https://github.com/hisardb/hisardb/blob/main/scripts/research/full_volume_writes.py
+
+It fills the volume, so it needs a mounted test volume of its own:
+
+    python3 full_volume_writes.py /mnt/test 70 300 1 1
+
+The kernel build and the VM:
+
+    https://github.com/hisardb/hisardb/blob/main/scripts/research/ext4_mainline.sh
 
 ## Evidence
 
