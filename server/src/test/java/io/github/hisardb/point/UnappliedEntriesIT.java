@@ -97,7 +97,8 @@ class UnappliedEntriesIT {
             // What was on its way when the limit was reached is on top.
             assertTrue(most < LIMIT + 200, "not applied: " + most);
             assertTrue(most > LIMIT - 40, "not applied: " + most);
-            assertEquals(leader, cluster.awaitLeader(0, -1), "nobody else took the lead");
+            // To ask the follower would wait for its apply.
+            assertEquals(leader, cluster.awaitLeader(0, follower), "nobody else took the lead");
             began = System.nanoTime();
             go.countDown();
             cluster.awaitQuiet();
@@ -175,7 +176,8 @@ class UnappliedEntriesIT {
 
     /**
      * The leader sends what was refused again. All requests in flight are refused together, and only one of the answers
-     * may make it do so. A slow follower would otherwise get hundreds of requests a second.
+     * may make it do so. A slow follower would otherwise get hundreds of requests a second. And no refusal may leave a
+     * stream between the two open.
      */
     @Test
     @Timeout(120)
@@ -201,12 +203,15 @@ class UnappliedEntriesIT {
             cluster.awaitQuiet();
             held.set(cluster.id(follower).toString());
             cluster.fill(0, 5, 400, 100, written);
+            long calls = openCalls();
             counted.set(cluster.id(follower).toString());
-            Thread.sleep(4_000);
+            Thread.sleep(8_000);
             long count = requests.get();
-            System.out.printf("Requests with entries while the follower refuses, in 4 s: %d%n", count);
-            assertTrue(count >= 1, "the leader tries again");
-            assertTrue(count <= 80, "requests: " + count);
+            long more = openCalls() - calls;
+            System.out.printf("While the follower refuses for 8 s: %d requests with entries, %d more calls%n", count, more);
+            assertTrue(count >= 2, "the leader tries again");
+            assertTrue(count <= 160, "requests: " + count);
+            assertTrue(more <= 2, "calls that stay open: " + more);
             go.countDown();
             cluster.awaitQuiet();
             cluster.requireAll(0, written);
@@ -255,6 +260,16 @@ class UnappliedEntriesIT {
             }, "the earlier leader has caught up");
             cluster.requireAll(0, written);
         }
+    }
+
+    /** The calls between the voters that this process holds, after a full collection. */
+    private static long openCalls() throws Exception {
+        String classes = (String) java.lang.management.ManagementFactory.getPlatformMBeanServer().invoke(
+                new javax.management.ObjectName("com.sun.management:type=DiagnosticCommand"), "gcClassHistogram",
+                new Object[] {new String[0]}, new String[] {String[].class.getName()});
+        return classes.lines().map(line -> line.strip().split("\\s+"))
+                .filter(words -> words.length > 3 && words[3].equals(PeerGate.GuardedCall.class.getName()))
+                .mapToLong(words -> Long.parseLong(words[1])).sum();
     }
 
     private static void putWithoutAnswer(HostCluster cluster, int host, int suffix) throws Exception {
