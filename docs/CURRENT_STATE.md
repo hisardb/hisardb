@@ -251,7 +251,7 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2B-03, M2B-04 and M2B-05 are done** (December 26, 2026): an operator replaces a voter with one command, deletes what is left behind, and nodes and clients find the range where it is now ([replacing a voter](features/point-reference.md#replacing-a-voter)).
 
-**Resume:** M2-08 on branch `m2-08`: the free space counts for the node, and a node that ended at Critical starts again if it has the room ([ADR 0006](adr/0006-storage-failure-restart-and-disk-full.md), amendment of M2-04; [note](research/2026-12-28-space-of-many-voters.md)). The code is complete. To do: the maintainer agrees to the changed text of point 3 (images below the reserve, compaction after a replay), then `main` and its runs. Before the first release: M2-10 (a nearly full ext4 volume loses writes), M2B-07, M2B-08, M1-62, M2-05 and M3-06. Other Ready work: M2-09, M2-11, M1-60, M1-49 and M1-50.
+**Resume:** M2-10: find the free space below which ext4 can lose writes, and keep every voter above it, also for images below the reserve and for compactions after a replay ([measurement](research/2026-12-28-space-of-many-voters.md#ext4-can-lose-writes-on-a-nearly-full-volume)). M2-08 is approved and on `main`; it is Done once the CI and Disk faults runs of `main` have succeeded. Before the first release: M2-10, M2-11, M2B-07, M2B-08, M1-62, M2-05 and M3-06. Other Ready work: M2-09, M1-60, M1-49 and M1-50.
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
