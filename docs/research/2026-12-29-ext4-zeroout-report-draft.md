@@ -8,11 +8,13 @@
 
 Since ea96cb5c4ae3 ("ext4: don't split extent before submitting I/O") an unwritten extent is split only when the I/O has completed. If the split fails with -ENOSPC, `ext4_split_extent_zeroout()` zeroes everything in the extent except the range of this io_end and marks the whole extent as written.
 
-Another io_end of the same extent may have completed its I/O already and wait for its own conversion. Its data is then overwritten with zeros. Its conversion finds the extent written and succeeds. `fsync()` returns 0, and nothing is logged. After the pages leave the page cache, the file reads as zeros from the start of that range.
+Another io_end of the same extent may have completed its I/O already and wait for its own conversion. Its data is then overwritten with zeros. Its conversion finds the extent written and succeeds. `fsync()` returns 0, and nothing is logged for it. After the pages leave the page cache, the file reads as zeros from the start of that range.
 
 Before the change the split happened before the I/O was submitted, so the fallback could not hit data.
 
--ENOSPC does not need a full filesystem. `ext4_new_meta_blocks()` fails while blocks that were freed by an unlink wait for the journal commit, although statfs counts them as available, and this path does not retry after a commit. We saw the loss with 1.6 GiB available.
+-ENOSPC does not need a full filesystem. `ext4_new_meta_blocks()` fails while blocks that were freed by an unlink wait for the journal commit, although statfs counts them as available, and this path does not retry after a commit. We saw such a zeroing destroy two synced files with 1.6 GiB available, right after many files had been deleted. By reading, `-ENOMEM` and `-EDQUOT` lead to the same fallback.
+
+This is not the failure that 7b42853f32d9 reports. That one is a conversion that fails, and its data stays behind an unwritten extent. Both can hit the same file. Here the conversions succeed.
 
 **Reproducer:** a Python script that uses only the filesystem: 24 threads write files of 7 MiB in 1 MiB writes after `fallocate(FALLOC_FL_KEEP_SIZE)`, call `fsync()`, drop the pages with `POSIX_FADV_DONTNEED` and compare. ext4 with 4 KiB blocks on a 4 GiB loop device with about 300 MiB left. 7 of 9 volumes had damaged files within a minute on 7.0. A bpftrace script prints each call of `ext4_issue_zeroout()`. In each damaged file the zeros begin at a range that was zeroed from
 
@@ -30,8 +32,8 @@ after `ext4_ext_grow_indepth()` had failed with -ENOSPC.
 
 Not affected in our runs: 6.8, and 7.0 with `dioread_lock` or `nodelalloc`.
 
-**Not tested:** a kernel newer than 7.0. The function is unchanged on master as of December 29, 2026, apart from a parameter. 7b42853f32d9 makes a failed conversion visible to `fsync()`, but here the conversion succeeds.
+**Not tested:** a kernel newer than 7.0. The function is unchanged on master as of December 29, 2026, apart from a parameter.
 
 ## Evidence
 
-[Research note](2026-12-29-nearly-full-ext4.md), [`full_volume_writes.py`](../../scripts/research/full_volume_writes.py), [`ext4_zeroed_writes.bt`](../../scripts/research/ext4_zeroed_writes.bt), run [52468218864](https://github.com/hisardb/hisardb/actions/runs/52468218864).
+[Research note](2026-12-29-nearly-full-ext4.md), [`full_volume_writes.py`](../../scripts/research/full_volume_writes.py), [`ext4_zeroed_writes.bt`](../../scripts/research/ext4_zeroed_writes.bt), run [52468218864](https://github.com/hisardb/hisardb/actions/runs/52468218864): 40 damaged files, in 32 of them the zeroed ranges cover all zeros. With 1.6 GiB available: job 162319330965 of run [52470071773](https://github.com/hisardb/hisardb/actions/runs/52470071773), files `table-12-29` and `table-1-35`.

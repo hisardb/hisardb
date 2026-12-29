@@ -126,11 +126,13 @@ With 12 voters the node then needs 2.2 GiB free at rest instead of 24 GiB, and a
 
 *Proposed amendment (M2-10, December 29, 2026; not approved).* No amount of free space keeps ext4 with its default options from losing synced writes on Linux 7.0 and later ([measurements](../research/2026-12-29-nearly-full-ext4.md)). It lost some with more than 1.1 GiB free at every moment. So the volume must meet a requirement:
 
-1. A voter starts on ext4 only if the volume is mounted with `dioread_lock` or `nodelalloc`, and without `buffered_iomap`. This holds for a new voter and for a restart, and for every kernel version. The check reads the mount options before anything is written. The error names the volume and the option to add. Nothing is changed or deleted, so the voter starts once the volume is mounted with it. `dioread_lock` is the advice: it cost nothing in the measurement, `nodelalloc` about 10%.
-2. There is no floor of free space. The two additions of M2-08, images below the reserve and compactions after a replay, stay as they are, because no voter runs on a volume where they could meet the loss.
-3. An internal switch turns the check off for tests on machines whose disk is mounted otherwise. It is not for data that matters, and each start with it logs a warning.
-4. Other filesystems start as before. XFS had no loss. What an overlay or a network filesystem is made of cannot be seen, and the documentation says so.
-5. The requirement can go for kernels that are known to be repaired, with a further amendment.
+1. A voter runs on ext4 only if the volume is mounted with `dioread_lock` or `nodelalloc`, and without `buffered_iomap`. This holds for every directory that the voter writes to, for a new voter and for a restart, and for every kernel version. The start checks it before anything is written. The error names the volume and the option to add. Nothing is changed or deleted, so the voter starts once the volume is mounted with it. `dioread_lock` is the advice: it cost nothing in the measurement, `nodelalloc` about 10%.
+2. The options are read from `/proc/fs/ext4/<device>/options`, which shows them all, also those that come from the superblock. If that cannot be read, `/proc/self/mountinfo` decides, and the error says that it does not show the defaults of the volume.
+3. A volume can be mounted anew with other options while the voter runs. The voter looks again with its samples of the free space, and fails stop if the requirement is not met any more.
+4. There is no floor of free space. The two additions of M2-08, images below the reserve and compactions after a replay, stay as they are, because this requirement holds for them too.
+5. An internal switch turns the check off for tests on machines whose disk is mounted otherwise. It is not for data that matters, and each start with it logs a warning.
+6. Other filesystems start as before. XFS had no loss. A voter cannot see what an overlay or a network filesystem is made of. It logs a warning then, and the documentation says so.
+7. The requirement can go for kernels that are known to be repaired, with a further amendment.
 
 ## Acceptance tests
 
