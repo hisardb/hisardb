@@ -261,9 +261,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1-66 is done** (December 29, 2026): a follower whose apply falls behind no longer collects entries without a limit ([measurement](research/2026-12-25-log-memory-bound.md#what-a-follower-has-not-applied-m1-66-december-29-2026)). While it refuses entries, a group that needs it waits until it has caught up; the rate with the sizes of production is calculated, not measured.
 
-**M1-62 and M1-67** (December 29, 2026): a peer that comes back is reached within seconds, also by a voter without a leader and on a connection that went silent ([a voter that comes back](features/point-reference.md#a-voter-that-comes-back)). Their status is in the backlog.
+**M1-62 and M1-67 are done** (December 30, 2026): a peer that comes back is reached within seconds, also by a voter without a leader and on a connection that went silent ([a voter that comes back](features/point-reference.md#a-voter-that-comes-back)). If only the connection for heartbeats goes silent, it is not replaced (M1-68).
 
-**Resume:** what is left before the first release: M1-67 until its checks have passed (branch `m1-67`), then M2B-07, M2B-08, M2-05 and M3-06. First action: read the runs of branch `m1-67`.
+**Resume:** what is left before the first release: M2B-07, M2B-08, M2-05 and M3-06. First action: read the row of M2B-07 in the backlog, damage at the two voters that remain, and record what satisfies it.
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
