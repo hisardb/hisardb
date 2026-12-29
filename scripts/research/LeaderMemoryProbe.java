@@ -206,7 +206,7 @@ final class LeaderMemoryProbe {
         }
         System.out.printf("PROBE groups %d, value %d, max heap %d MiB: %d failed writes, %d store generations of %d voters%n",
                 GROUPS, VALUE, Runtime.getRuntime().maxMemory() >> 20, failures, images, GROUPS);
-        System.out.println("PROBE failures " + why);
+        System.out.println("PROBE failures " + why + ", did not lead " + changes);
         near.destroyForcibly().waitFor();
         away.destroyForcibly().waitFor();
     }
@@ -234,6 +234,9 @@ final class LeaderMemoryProbe {
         }
     }
 
+    /** How often a voter of this process was found not to lead. */
+    private static final AtomicLong changes = new AtomicLong();
+
     /** The entries that the node that was away has not confirmed, of all groups. */
     private static long behind(HostCluster cluster) throws Exception {
         long behind = 0;
@@ -241,6 +244,12 @@ final class LeaderMemoryProbe {
             var division = cluster.node(0, g).division();
             var followers = division.getInfo().getRoleInfoProto().getLeaderInfo().getFollowerInfoList();
             long[] match = division.getInfo().getFollowerMatchIndices();
+            if (match == null || match.length != followers.size()) {
+                // It does not lead just now. The node is as far behind as everything.
+                changes.incrementAndGet();
+                behind += division.getRaftLog().getLastEntryTermIndex().getIndex();
+                continue;
+            }
             for (int f = 0; f < match.length; f++) {
                 if (followers.get(f).getId().getId().toStringUtf8().equals(cluster.id(2).toString())) {
                     behind += division.getRaftLog().getLastEntryTermIndex().getIndex() - Math.max(0, match[f]);
@@ -262,11 +271,15 @@ final class LeaderMemoryProbe {
         long kept = 0;
         int samples = 0;
         boolean ends = false;
+        long pause = COLLECT ? 100 : 20;
         while (!ends && System.nanoTime() - began < seconds * 1_000_000_000L) {
-            Thread.sleep(COLLECT ? 100 : 20);
+            Thread.sleep(pause);
             ends = over.call();
             if (COLLECT) {
+                // Collections that follow each other too closely keep the leader from leading.
+                long collects = System.nanoTime();
                 System.gc();
+                pause = Math.max(100, 4 * (System.nanoTime() - collects) / 1_000_000);
             }
             heap = Math.max(heap, Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory());
             direct = Math.max(direct, ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class).stream()
