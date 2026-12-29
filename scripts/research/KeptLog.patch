@@ -1,86 +1,5 @@
---- a/server/src/main/java/io/github/hisardb/point/RatisPointStateMachine.java	2026-12-29 11:23:39
-+++ b/server/src/main/java/io/github/hisardb/point/RatisPointStateMachine.java	2026-12-29 12:38:53
-@@ -209,6 +209,16 @@
-                 reportSignal.notifyAll();
-             }
-             long index = base == null ? RaftLog.INVALID_LOG_INDEX : base.getIndex();
-+            var kept = HOLD ? heldFor : null;
-+            if (kept != null) {
-+                long match = matchOf.applyAsLong(kept);
-+                if (match >= index) {
-+                    heldFor = null;
-+                    LOG.log(System.Logger.Level.INFO, "PROBE released at " + index);
-+                } else {
-+                    index = Math.max(lastReturned, Math.min(index, Math.max(heldFrom, match)));
-+                }
-+            }
-             long now = System.nanoTime();
-             if (index >= 0 && index == lastReturned && now - lastReturnedNanos < REPEAT_NANOS) {
-                 // Ratis already has this base. While a publication is pending, its entry trigger stays true and it
-@@ -219,6 +229,18 @@
-             lastReturned = index;
-             lastReturnedNanos = now;
-             return index;
-+        }
-+    }
-+
-+    static volatile boolean HOLD = true;
-+    volatile String heldFor;
-+    volatile long heldFrom;
-+    volatile java.util.function.ToLongFunction<String> matchOf = any -> -1;
-+
-+    void holdLog(String follower, long base) {
-+        try (var _ = snapshotLock.hold()) {
-+            heldFrom = base;
-+            heldFor = follower;
-         }
-     }
- 
---- a/server/src/main/java/io/github/hisardb/point/CheckpointTransferService.java	2026-12-26 15:22:19
-+++ b/server/src/main/java/io/github/hisardb/point/CheckpointTransferService.java	2026-12-29 12:38:53
-@@ -60,6 +60,7 @@
-     private final java.util.function.Consumer<Throwable> storageIoError;
-     private volatile java.util.function.LongPredicate captureNewer = minimum -> false;
-     private volatile StatusSource status;
-+    volatile java.util.function.ObjLongConsumer<String> serving = (who, index) -> {};
- 
-     /**
-      * {@code storageIoError} receives an I/O error of the local storage met while serving (ADR 0007), on the serving
-@@ -243,6 +244,7 @@
-                 return;
-             }
-             var published = pin.published();
-+            serving.accept(request.getRequesterId(), published.index());
-             send(out, CheckpointFetchResponse.newBuilder().setHeader(CheckpointHeader.newBuilder()
-                     .setTerm(published.term()).setIndex(published.index())
-                     .setManifest(ByteString.copyFrom(published.manifest().encode()))).build());
---- a/server/src/main/java/io/github/hisardb/point/RatisPointNode.java	2026-12-29 11:23:39
-+++ b/server/src/main/java/io/github/hisardb/point/RatisPointNode.java	2026-12-29 12:38:53
-@@ -482,6 +482,22 @@
-             node.syncProbe = new SyncProbe(directory,
-                     failure -> machine.failStopLater(RatisPointStateMachine.SYNC_PROBE_FAILED, failure));
-             if (transfer != null) {
-+                transfer.serving = machine::holdLog;
-+                var probed = server.getDivision(group.getGroupId());
-+                machine.matchOf = who -> {
-+                    var info = probed.getInfo();
-+                    if (!info.isLeader()) {
-+                        return Long.MAX_VALUE;
-+                    }
-+                    var followers = info.getRoleInfoProto().getLeaderInfo().getFollowerInfoList();
-+                    var match = info.getFollowerMatchIndices();
-+                    for (int f = 0; f < followers.size() && f < match.length; f++) {
-+                        if (followers.get(f).getId().getId().toStringUtf8().equals(who)) {
-+                            return match[f];
-+                        }
-+                    }
-+                    return Long.MAX_VALUE;
-+                };
-                 transfer.onStatus(node::voterStatus);
-                 if (debtLimits != null) {
-                     // Without the peer service no voter could answer, and without the bound nothing is held.
---- a/scripts/research/ShortAbsenceProbeIT.java	2026-12-29 01:18:58
-+++ b/server/src/test/java/io/github/hisardb/point/ShortAbsenceProbeIT.java	2026-12-29 12:42:53
+--- a/scripts/research/ShortAbsenceProbeIT.java	2026-12-29 13:09:58
++++ b/scripts/research/ShortAbsenceProbeIT.java	2026-12-29 13:09:58
 @@ -21,19 +21,20 @@
   */
  class ShortAbsenceProbeIT {
@@ -100,13 +19,19 @@
      @ParameterizedTest
 -    @CsvSource({"1", "1024"})
 -    void probe(int gap) throws Exception {
-+    @CsvSource({"1,true", "1,true", "1,true"})
-+    void probe(int gap, boolean hold) throws Exception {
++    @CsvSource({"1,true,6000", "1,true,20000", "1,true,20000"})
++    void probe(int gap, boolean hold, int away_) throws Exception {
 +        RatisPointStateMachine.HOLD = hold;
          var bytes = new byte[(1 << 20) - 64];
          new Random(5).nextBytes(bytes);
          var tail = ByteString.copyFrom(bytes);
-@@ -89,6 +90,11 @@
+@@ -84,13 +85,19 @@
+             var stores = stores(root);
+             long before = written.get();
+             cluster.isolate(away, 0);
+-            Thread.sleep(AWAY_MILLIS);
++            Thread.sleep(away_);
+             cluster.heal(away, 0);
              long healed = System.nanoTime();
              long atHeal = written.get();
              int images = 0;
@@ -116,9 +41,21 @@
 +            Path leaderRoot = cluster.voterRoot(leader, 0);
 +            String awayId = cluster.id(away).toString();
              double caughtUp = -1;
-             while (System.nanoTime() - healed < TimeUnit.SECONDS.toNanos(40)) {
+-            while (System.nanoTime() - healed < TimeUnit.SECONDS.toNanos(40)) {
++            var line = new java.util.ArrayList<Long>();
++            while (System.nanoTime() - healed < TimeUnit.SECONDS.toNanos(80)) {
                  var now = stores(root);
-@@ -103,6 +109,28 @@
+                 now.removeAll(stores);
+                 images += now.size();
+@@ -98,11 +105,36 @@
+                 var node = cluster.node(away, 0);
+                 long applied = node == null ? -1 : node.logProgress().applied();
+                 long behind = cluster.node(leader, 0).logProgress().applied() - applied;
++                if (System.nanoTime() - healed > TimeUnit.SECONDS.toNanos(2L * line.size())) {
++                    line.add(applied < 0 ? -1 : behind);
++                }
+                 if (applied >= 0 && behind < 30) {
+                     caughtUp = caughtUp < 0 ? (System.nanoTime() - healed) / 1e9 : caughtUp;
                  } else {
                      caughtUp = -1;
                  }
@@ -147,13 +84,78 @@
                  Thread.sleep(50);
              }
              double rate = (written.get() - atHeal) / ((System.nanoTime() - healed) / 1e9);
-@@ -110,7 +138,8 @@
+@@ -110,8 +142,10 @@
              for (var writer : writers) {
                  writer.join();
              }
 -            System.out.printf("PROBE gap %d, live %d MiB, away %d ms: %d MiB written meanwhile, then %.0f MiB/s, %d images,"
+-                    + " caught up for good after %.1f s, %d refused%n", gap, LIVE, AWAY_MILLIS, atHeal - before, rate,
++            System.out.println("PROBE behind every 2 s " + line);
 +            System.out.printf("PROBE most log %d MiB, most debt %d MiB, longest silence %d ms%n", most >> 20, mostDebt >> 20, silent);
 +            System.out.printf("PROBE hold " + hold + " gap %d, live %d MiB, away %d ms: %d MiB written meanwhile, then %.0f MiB/s, %d images,"
-                     + " caught up for good after %.1f s, %d refused%n", gap, LIVE, AWAY_MILLIS, atHeal - before, rate,
++                    + " caught up for good after %.1f s, %d refused%n", gap, LIVE, away_, atHeal - before, rate,
                      images, caughtUp, refused.get());
          }
+     }
+--- a/server/src/main/java/io/github/hisardb/point/RatisPointNode.java	2026-12-29 13:09:58
++++ b/server/src/main/java/io/github/hisardb/point/RatisPointNode.java	2026-12-29 13:09:58
+@@ -481,6 +481,22 @@
+             }
+             node.syncProbe = new SyncProbe(directory,
+                     failure -> machine.failStopLater(RatisPointStateMachine.SYNC_PROBE_FAILED, failure));
++            var probed = server.getDivision(group.getGroupId());
++            machine.neededByFollowers = () -> {
++                var info = probed.getInfo();
++                if (!info.isLeader()) {
++                    return Long.MAX_VALUE;
++                }
++                var followers = info.getRoleInfoProto().getLeaderInfo().getFollowerInfoList();
++                var match = info.getFollowerMatchIndices();
++                long least = Long.MAX_VALUE;
++                for (int f = 0; match != null && f < followers.size() && f < match.length; f++) {
++                    if (followers.get(f).getLastRpcElapsedTimeMs() < 600_000) {
++                        least = Math.min(least, match[f] - 1);
++                    }
++                }
++                return least;
++            };
+             if (transfer != null) {
+                 transfer.onStatus(node::voterStatus);
+                 if (debtLimits != null) {
+@@ -1208,6 +1224,13 @@
+      * is ready, so a failing publication is retried at the backoff's pace, for as long as the mark holds.
+      */
+     private void checkDebtMark() {
++        if (RatisPointStateMachine.HOLD && raftLog != null) {
++            long needed = stateMachine.neededByFollowers.getAsLong();
++            long upTo = Math.min(needed, stateMachine.publishedBase().map(TermIndex::getIndex).orElse(-1L));
++            if (needed != Long.MAX_VALUE && upTo >= raftLog.getStartIndex()) {
++                raftLog.purge(upTo);
++            }
++        }
+         var debt = replayDebt;
+         if (debt == null) {
+             return;
+--- a/server/src/main/java/io/github/hisardb/point/RatisPointStateMachine.java	2026-12-29 13:09:58
++++ b/server/src/main/java/io/github/hisardb/point/RatisPointStateMachine.java	2026-12-29 13:09:58
+@@ -209,6 +209,9 @@
+                 reportSignal.notifyAll();
+             }
+             long index = base == null ? RaftLog.INVALID_LOG_INDEX : base.getIndex();
++            if (HOLD && neededByFollowers.getAsLong() < index) {
++                return RaftLog.INVALID_LOG_INDEX;
++            }
+             long now = System.nanoTime();
+             if (index >= 0 && index == lastReturned && now - lastReturnedNanos < REPEAT_NANOS) {
+                 // Ratis already has this base. While a publication is pending, its entry trigger stays true and it
+@@ -221,6 +224,10 @@
+             return index;
+         }
+     }
++
++    static volatile boolean HOLD = true;
++    /** The highest index that every follower that answers has confirmed, less one. */
++    volatile java.util.function.LongSupplier neededByFollowers = () -> Long.MAX_VALUE;
+ 
+     /** How often an unchanged base is returned to Ratis again, so that it purges past followers that caught up. */
+     private static final long REPEAT_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
