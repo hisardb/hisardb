@@ -1662,4 +1662,6 @@ M1-28 repeated the measurement on Linux for the loss of a node with 4, 12 and 48
 
 ## A voter whose log is empty
 
+**A voter that was alone** reaches a peer that comes back within seconds (`PeerReturn`, M1-62). gRPC waits longer after each refused connection, up to two minutes, and a connection to a node that went silent may hang for as long. Ratis asks for votes on that connection, so a group in which only the asking voter can win had no leader meanwhile. While a voter of the process has no leader, its peers now get a question on the same connection every two seconds. A peer that does not answer within the request timeout gets a new connection. `PointReturnElectionIT` shows both cases.
+
 Ratis does not count the vote of a voter with an empty log for a candidate that has committed entries (`LeaderElection.waitForResults`), because such a voter may have lost its disk and with it entries it acknowledged. A new group is therefore not yet tolerant of a failure when its first write succeeds: if the leader fails before the third voter has received its first entry, the two others elect no leader. The group serves again once the old leader returns. No acknowledged write is lost. Before a group takes traffic, an operator should see that every voter holds the bootstrap entry; HisarDB has no command for that yet.

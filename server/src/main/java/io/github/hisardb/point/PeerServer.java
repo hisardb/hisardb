@@ -127,6 +127,7 @@ final class PeerServer implements AutoCloseable {
     /** Where the ranges are now. Null together with {@link #founding}. */
     private java.util.function.Supplier<RangePlaces> places;
     private RaftServer server;
+    private PeerReturn returning;
     private final PeerEventLoops loops = new PeerEventLoops();
 
     private PeerServer(RaftPeerId localId, RaftProperties properties, boolean hosting) {
@@ -236,6 +237,23 @@ final class PeerServer implements AutoCloseable {
             }
             throw failure;
         }
+        returning = new PeerReturn(server.getServerRpc(), this::peersOfLeaderless);
+        returning.start();
+    }
+
+    /** The peers of the voters here that know no leader. */
+    private Set<RaftPeerId> peersOfLeaderless() {
+        var peers = new HashSet<RaftPeerId>();
+        for (var member : members.values()) {
+            var division = member.division;
+            if (division == null || member.gate.isShut() || !division.getInfo().isAlive()
+                    || division.getInfo().getLeaderId() != null) {
+                continue;
+            }
+            member.voters.forEach(voter -> peers.add(RaftPeerId.valueOf(voter.getId())));
+        }
+        peers.remove(localId);
+        return peers;
     }
 
     private CheckpointTransferService transferOf(com.google.protobuf.ByteString groupId) {
@@ -373,6 +391,7 @@ final class PeerServer implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        returning.close();
         try (loops) {
             server.close();
         } finally {
