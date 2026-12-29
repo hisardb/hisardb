@@ -251,7 +251,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2B-03, M2B-04 and M2B-05 are done** (December 26, 2026): an operator replaces a voter with one command, deletes what is left behind, and nodes and clients find the range where it is now ([replacing a voter](features/point-reference.md#replacing-a-voter)).
 
-**Resume:** M2-10 on branch `m2-10`: the maintainer approved the amendment of [ADR 0006](adr/0006-storage-failure-restart-and-disk-full.md), with fast commits covered. `VolumeCheck` refuses ext4 without `dioread_lock` or `nodelalloc`, and with fast commits. Left: the independent review, CI and Disk faults, then `main`. Next is M2-11. M2-08 is done and on `main`.
+**M2-10 is done** (December 29, 2026): a voter does not run on an ext4 volume that can lose synced writes ([ext4 volumes](features/point-reference.md#ext4-volumes)).
+
+**Resume:** M2-11 on branch `m2-11`, before the first release. Nothing is built yet. Idea to check first: Ratis removes the log only up to the index that `RatisPointStateMachine.takeSnapshot` returns, so a leader could return an older base while a follower takes an image, without a Ratis patch. To settle: how much log it may keep, when it lets go of a follower that never finishes, a leader that changes meanwhile, and the reserve of the node. [`ShortAbsenceProbeIT`](../scripts/research/ShortAbsenceProbeIT.java) measures the case.
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
