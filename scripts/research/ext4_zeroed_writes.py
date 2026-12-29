@@ -36,7 +36,8 @@ with open(sys.argv[2]) as result:
         explained += covered
         other += not covered
         device, inode = place.rsplit(":", 1)
-        named = (f"loop{device.split(':')[1]}", inode) in failed
+        minor = int(device.split(":")[1])
+        named = (f"loop{minor}", inode) in failed or (f"vd{chr(ord('a') + minor // 16)}", inode) in failed
         logged += named
         print(f"{path}: blocks {first} to {last} came back as zeros; ext4 zeroed (first, count) {during}"
               f"{'; the kernel log names it' if named else ''}")

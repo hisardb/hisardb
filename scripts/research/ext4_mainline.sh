@@ -21,9 +21,10 @@ build)
   make -s x86_64_defconfig kvm_guest.config
   scripts/config -e EXT4_FS -e VIRTIO_BLK -e VIRTIO_PCI -e VIRTIO_CONSOLE -e NET_9P -e NET_9P_VIRTIO -e 9P_FS \
     -e FUSE_FS -e VIRTIO_FS -e OVERLAY_FS -e TMPFS -e DEVTMPFS -e DEVTMPFS_MOUNT -e KPROBES -e KPROBE_EVENTS -e FTRACE \
-    -e STACKTRACE -e DEBUG_FS -d DRM -d SOUND -d WLAN -d USB_SUPPORT -d DEBUG_INFO_BTF
+    -e STACKTRACE -e DEBUG_FS -d DRM -d SOUND -d WLAN -d USB_SUPPORT -d DEBUG_INFO_NONE -e DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+    -e BPF_SYSCALL -e DEBUG_INFO_BTF
   make -s olddefconfig
-  grep -E '^CONFIG_(EXT4_FS|VIRTIO_BLK|9P_FS|VIRTIO_FS|OVERLAY_FS|KPROBE_EVENTS|PREEMPT[A-Z_]*)=' .config
+  grep -E '^CONFIG_(EXT4_FS|VIRTIO_BLK|9P_FS|VIRTIO_FS|OVERLAY_FS|KPROBE_EVENTS|DEBUG_INFO_BTF|PREEMPT[A-Z_]*)=' .config
   make -s -j"$(nproc)" bzImage
   ls -l arch/x86/boot/bzImage
   ;;
@@ -45,8 +46,18 @@ run)
     cat "$out"/result-*.txt | grep -E '^RAW|DIFFERENT' | head -n 30
     sed -n '1,4p' "$out/kernel.txt" | cut -c1-200
     grep -i 'ext4\|BUG\|WARN' "$out/kernel.txt" | tail -n 8
-    echo "Zeroed ranges by caller:"; grep -c 'zeroout: ' "$out/trace.txt" || true
-    grep -A 14 -m 2 'zeroout: ' "$out/trace.txt" || true
+    # The form that ext4_zeroed_writes.py reads. The free space is not known here.
+    python3 - "$out/trace.txt" > "$out/zeroed.txt" <<'END'
+import re, sys
+for line in open(sys.argv[1]):
+    found = re.search(r" ([0-9]+)\.([0-9]{6}): zeroout: .* dev=(\d+) ino=(\d+) first=(\d+) blocks=(\d+)", line)
+    if found:
+        seconds, micros, dev, ino, first, blocks = found.groups()
+        print(f"ZERO {seconds}{micros}000 {int(dev) >> 20}:{int(dev) & 0xfffff}:{ino} {first} {blocks} 0 0 0")
+END
+    cat "$out"/result-*.txt > "$out/result.txt"
+    python3 "$here/ext4_zeroed_writes.py" "$out/zeroed.txt" "$out/result.txt" "$out/kernel.txt" | cut -c1-400 | tail -n 30
+    echo "The first zeroed range and who asked for it:"; grep -A 24 -m 1 'zeroout: ' "$out/trace.txt" || true
   done
   ;;
 guest)
@@ -54,7 +65,11 @@ guest)
   uname -a
   mount -t tracefs tracefs /sys/kernel/tracing 2> /dev/null || true
   echo 65536 > /sys/kernel/tracing/buffer_size_kb
-  echo 'p:zeroout ext4_issue_zeroout first=%si:u32 blocks=%cx:u64' > /sys/kernel/tracing/kprobe_events
+  # The names of the arguments come from the type information of the kernel. The clock is the one of the Python program.
+  echo mono > /sys/kernel/tracing/trace_clock
+  echo 0 > /proc/sys/debug/kprobes-optimization
+  echo 'p:zeroout ext4_issue_zeroout dev=inode->i_sb->s_dev:u32 ino=inode->i_ino:u64 first=lblk:u32 blocks=len:u32' \
+    > /sys/kernel/tracing/kprobe_events
   echo stacktrace > /sys/kernel/tracing/events/kprobes/zeroout/trigger
   echo 1 > /sys/kernel/tracing/events/kprobes/zeroout/enable
   running=() found=0
