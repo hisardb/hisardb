@@ -33,6 +33,13 @@ class RatisPointNodePropertiesTest {
         assertFalse(RaftServerConfigKeys.Log.Appender.installSnapshotEnabled(properties), "notification mode");
     }
 
+    /** Its memory would grow with the rate of the writes (M1-65). */
+    @Test
+    void ratisKeepsNoReplies() {
+        assertEquals(org.apache.ratis.util.TimeDuration.ZERO,
+                RaftServerConfigKeys.RetryCache.expiryTime(derive(p -> {})));
+    }
+
     @Test
     void installAndTransferTogetherPurgeUpToTheBase() {
         assertTrue(RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(derive(p -> {

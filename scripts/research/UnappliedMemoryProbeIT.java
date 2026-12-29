@@ -1,0 +1,67 @@
+package io.github.hisardb.point;
+
+import java.nio.file.Path;
+import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+/** What a follower holds in memory whose apply stands still (M1-66): docs/research/2026-12-25-log-memory-bound.md. */
+class UnappliedMemoryProbeIT {
+    @TempDir
+    Path directory;
+
+    private static long heap() {
+        System.gc();
+        System.gc();
+        return (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) >> 20;
+    }
+
+    private static int contexts(RatisPointNode node) throws Exception {
+        var division = node.division();
+        var method = division.getClass().getDeclaredMethod("getTransactionContextMapForTesting");
+        method.setAccessible(true);
+        return ((java.util.Map<?, ?>) method.invoke(division)).size();
+    }
+
+    @Test
+    @Timeout(170)
+    void aFollowerThatDoesNotApply() throws Exception {
+        var go = new CountDownLatch(1);
+        var slow = new java.util.concurrent.atomic.AtomicReference<String>("nobody");
+        try (var cluster = new HostCluster(directory, 1, properties -> {})) {
+            cluster.onApply(0, (term, index, command) -> {
+                if (Thread.currentThread().getName().startsWith(slow.get())) {
+                    try {
+                        go.await();
+                    } catch (InterruptedException e) {
+                        throw new java.io.IOException(e);
+                    }
+                }
+            });
+            cluster.startAll();
+            int leader = cluster.awaitLeader(0, -1);
+            int follower = (leader + 1) % HostCluster.HOSTS;
+            var written = new TreeMap<String, String>();
+            cluster.fill(0, 0, 5, 1_000_000, written);
+            cluster.awaitQuiet();
+            System.out.println("PROBE thread names " + Thread.getAllStackTraces().keySet().stream().map(Thread::getName)
+                    .filter(name -> name.contains("Updater")).toList());
+            System.out.println("PROBE before: heap " + heap() + " MiB, contexts " + contexts(cluster.node(follower, 0)));
+            slow.set(cluster.id(follower).toString());
+            for (int round = 1; round <= 4; round++) {
+                cluster.fill(0, round * 100, 100, 1_000_000, written);
+                long other = contexts(cluster.node((leader + 2) % 3, 0));
+                System.out.println("PROBE " + round * 100 + " MiB not applied: heap " + heap() + " MiB, contexts "
+                        + contexts(cluster.node(follower, 0)) + ", other follower " + other + ", leader "
+                        + contexts(cluster.node(leader, 0)));
+            }
+            go.countDown();
+            cluster.awaitQuiet();
+            System.out.println("PROBE applied: heap " + heap() + " MiB, contexts " + contexts(cluster.node(follower, 0)));
+        } finally {
+            go.countDown();
+        }
+    }
+}

@@ -2863,6 +2863,10 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         RaftServerConfigKeys.Log.setQueueElementLimit(properties, LOG_QUEUE_ELEMENTS);
         RaftServerConfigKeys.Write.setByteLimit(properties, PENDING_BYTES);
         RaftServerConfigKeys.Write.setElementLimit(properties, PENDING_ELEMENTS);
+        // Ratis keeps the reply of every write for this long, 60 s by default, on every voter and without a bound, for a
+        // client that sends the same call again. No call is ever sent again here: each submission has a new call ID, and
+        // the store recognizes a repeated mutation by its ID. With 0 nothing is kept (M1-65).
+        RaftServerConfigKeys.RetryCache.setExpiryTime(properties, org.apache.ratis.util.TimeDuration.ZERO);
         RaftServerConfigKeys.Log.setWriteBufferSize(properties, LOG_WRITE_BUFFER_BYTES);
         RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, LOG_BATCH_BYTES);
         RaftServerConfigKeys.Log.Appender.setBufferElementLimit(properties, LOG_BATCH_ENTRIES);
