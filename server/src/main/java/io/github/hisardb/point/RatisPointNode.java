@@ -466,6 +466,12 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             node.limitsKey = limitsKey(group, ownership);
             node.mostToStart = mostToStart(raftProperties, debtLimits);
             node.voterRoot = directory;
+            node.publisher = publisher;
+            node.keptLogSilence = publisher == null ? 0 : keptLogSilence(raftProperties);
+            node.keptLogMost = debtLimits == null ? 0 : debtLimits.maxBytes();
+            if (node.keptLogSilence > 0) {
+                machine.useKeptLog(node::coveredLogMayGo);
+            }
             nodeReference.set(node);
             if (debtLimits != null) {
                 var division = server.getDivision(group.getGroupId());
@@ -1151,6 +1157,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         } finally {
             // Only this thread notes them, so nothing notes them again.
             stateMachine.releaseLogEntries();
+            if (limits != null) {
+                limits.keptLog().leave(limitsKey);
+            }
         }
     }
 
@@ -1164,6 +1173,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         while (reporting) {
             checkDebtMark();
             noteRestartNeed();
+            removeCoveredLog();
             stateMachine.releaseCompaction(this::roomToCompact);
             if (stateMachine.requestCheckpointForLogEntries()) {
                 sendSnapshotRequest();
@@ -1241,6 +1251,96 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             failStopOnSampling(unavailable);
         } catch (RuntimeException unavailable) {
             // Noted again on the next round.
+        }
+    }
+
+    private volatile CheckpointPublisher publisher;
+    private volatile long keptLogSilence;
+    private volatile long keptLogMost;
+    private volatile long keptLogBytes;
+
+    /** The bytes of the log below the published base that this voter keeps for its followers. Exported as a metric. */
+    long keptLogBytes() {
+        return keptLogBytes;
+    }
+
+    /** What the leader knows of its followers, or nothing if this voter does not lead or Ratis changes them just now. */
+    private Optional<List<KeptLog.Follower>> followers(org.apache.ratis.server.DivisionInfo info) {
+        var leader = info.getRoleInfoProto().getLeaderInfo().getFollowerInfoList();
+        long[] match = info.getFollowerMatchIndices();
+        long[] next = info.getFollowerNextIndices();
+        // The three come from the same list of Ratis, but one after the other.
+        if (match == null || next == null || leader.size() != match.length || leader.size() != next.length) {
+            return Optional.empty();
+        }
+        var followers = new java.util.ArrayList<KeptLog.Follower>();
+        for (int f = 0; f < match.length; f++) {
+            followers.add(new KeptLog.Follower(match[f], next[f], leader.get(f).getLastRpcElapsedTimeMs()));
+        }
+        return Optional.of(followers);
+    }
+
+    /** Whether no follower needs log up to {@code base}. Limits do not count here: the report thread applies them. */
+    private boolean coveredLogMayGo(long base) {
+        try {
+            var info = division().getInfo();
+            if (!info.isLeader()) {
+                return true;
+            }
+            var followers = followers(info);
+            return followers.isPresent()
+                    && KeptLog.notNeeded(followers.get(), raftLog.getStartIndex(), keptLogSilence) >= base;
+        } catch (IOException | RuntimeException unavailable) {
+            // The report thread asks again.
+            return false;
+        }
+    }
+
+    /**
+     * Removes the log that the base covers and no follower needs (ADR 0003 decision 7). Ratis itself removes log only
+     * when it takes a checkpoint, and it takes none while nothing is written. So this also lets go when a limit is
+     * passed, and when the voter does not lead any more.
+     */
+    private void removeCoveredLog() {
+        var log = raftLog;
+        var limits = this.limits;
+        var space = storage;
+        if (keptLogSilence == 0 || log == null || limits == null || space == null || stateMachine.isInstalling()) {
+            return;
+        }
+        try {
+            long base = stateMachine.reportedBase().map(TermIndex::getIndex).orElse(-1L);
+            var info = division().getInfo();
+            var directory = division().getRaftStorage().getStorageDir().getCurrentDir().toPath();
+            var covered = KeptLog.covered(directory, base);
+            var kept = limits.keptLog();
+            kept.join(limitsKey, () -> java.util.concurrent.locks.LockSupport.unpark(reporter));
+            kept.hold(limitsKey, covered.stream().mapToLong(KeptLog.Segment::bytes).sum(),
+                    covered.stream().mapToLong(KeptLog.Segment::entries).sum());
+            Optional<List<KeptLog.Follower>> followers = info.isLeader() ? followers(info) : Optional.of(List.of());
+            if (covered.isEmpty() || followers.isEmpty()) {
+                keptLogBytes = kept.bytes(limitsKey);
+                return;
+            }
+            long most = publisher.imageBytes() + keptLogMost;
+            long room = space.lastUsable() - space.reserveBytes() - space.headroomBytes() - limits.promised();
+            var plan = KeptLog.plan(covered, base, followers.get(), log.getStartIndex(), keptLogSilence,
+                    (bytes, entries) -> bytes <= most && space.level() == StorageSpace.Level.NORMAL
+                            && kept.allows(limitsKey, bytes, entries, room));
+            keptLogBytes = plan.bytes();
+            long start = log.getStartIndex();
+            // Files of a purge that has begun stay for a moment.
+            if (covered.stream().anyMatch(segment -> segment.end() >= start && segment.end() <= plan.through())) {
+                log.purge(plan.through()).whenComplete((purged, failed) -> {
+                    if (failed == null) {
+                        java.util.concurrent.locks.LockSupport.unpark(reporter);
+                    }
+                });
+            }
+        } catch (IOException unavailable) {
+            failStopOnSampling(unavailable);
+        } catch (RuntimeException unavailable) {
+            // Looked at again on the next round.
         }
     }
 
@@ -2493,6 +2593,22 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     }
 
     /**
+     * For how long a leader keeps the log for a follower that does not answer (ADR 0003 decision 7, M2-11). 0 keeps
+     * none, so each checkpoint removes what it covers.
+     */
+    static final String KEPT_LOG_SILENCE_KEY = "hisardb.point.kept-log.silence-ms";
+    static final Duration DEFAULT_KEPT_LOG_SILENCE = Duration.ofMinutes(10);
+
+    private static long keptLogSilence(RaftProperties properties) {
+        long millis = properties.getLong(KEPT_LOG_SILENCE_KEY, DEFAULT_KEPT_LOG_SILENCE.toMillis());
+        if (millis < 0 || millis > Duration.ofDays(1).toMillis()) {
+            throw new IllegalArgumentException(KEPT_LOG_SILENCE_KEY + " must be between 0 and one day");
+        }
+        // Without an install Ratis itself keeps what the followers need, without a limit.
+        return RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(properties) ? millis : 0;
+    }
+
+    /**
      * Whether the leader rejects requests by space level (default true). Internal: tests turn it off to show that an
      * out-of-space write still fails stop and that the restart preflight still applies.
      */
@@ -2582,17 +2698,24 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     }
 
     /**
-     * The bytes of all Raft logs in the directory of a voter that does not run. It counts what the base covers too, so
-     * it may say more than the start will replay.
+     * The bytes of the Raft logs in the directory of a voter that does not run, without the files that its base covers.
+     * The start replays at most that. The base is only read here, not verified: a voter whose base is damaged takes
+     * another one, which claims its own space.
      */
     static long logsIn(Path directory) throws IOException {
         if (!java.nio.file.Files.isDirectory(directory)) {
             return 0;
         }
+        long base = CheckpointPublisher.pointerPosition(directory.resolve("checkpoints"))
+                .map(PointRecoveryWitness.Position::index).orElse(-1L);
         long bytes = 0;
         try (var files = java.nio.file.Files.find(directory, 6, (path, attributes) -> attributes.isRegularFile()
                 && path.getFileName().toString().startsWith("log_") && path.getParent().endsWith("current"))) {
             for (var file : (Iterable<Path>) files::iterator) {
+                var closed = ReplayDebt.CLOSED.matcher(file.getFileName().toString());
+                if (closed.matches() && Long.parseLong(closed.group(2)) <= base) {
+                    continue;
+                }
                 bytes += java.nio.file.Files.size(file);
             }
         } catch (java.io.UncheckedIOException failed) {

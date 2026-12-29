@@ -169,6 +169,7 @@ class PointLaggingFollowerIT {
         try (var cluster = start(properties -> {
             smallSegments(properties);
             RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
+            properties.setLong(RatisPointNode.KEPT_LOG_SILENCE_KEY, 0);
             if (starts.getAndIncrement() == 0) {
                 properties.setLong("hisardb.point.checkpoint.max-image-bytes", 1024);
             }
@@ -236,6 +237,7 @@ class PointLaggingFollowerIT {
         smallSegments(properties);
         withoutInstall(properties);
         RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
+        properties.setLong(RatisPointNode.KEPT_LOG_SILENCE_KEY, 0);
         RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, true);
     }
 

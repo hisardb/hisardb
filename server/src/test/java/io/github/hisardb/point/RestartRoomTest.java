@@ -255,4 +255,22 @@ class RestartRoomTest {
         assertTrue(room.couldStartAgain(A, Long.MAX_VALUE, 7, () -> needed));
         assertFalse(room.couldStartAgain(A, Long.MAX_VALUE, 7, () -> needed - 1));
     }
+
+    /** M2-11: a voter that starts gets the space of the log that the others keep for followers. */
+    @Test
+    void aStartGetsTheSpaceOfTheKeptLog() throws Exception {
+        var kept = new KeptLog(1_000, clock::get);
+        room.useKeptLog(kept);
+        kept.join(B, () -> {
+            free.addAndGet(100 * MIB);
+            kept.hold(B, 0, 0);
+        });
+        kept.hold(B, 100 * MIB, 10);
+        free.set(150 * MIB + F - 1);
+        assertThrows(RestartRoom.NoRoom.class, () -> admit(A, 100 * MIB), "both together are too little");
+        assertEquals(100 * MIB, kept.bytes());
+        free.set(150 * MIB + F);
+        assertEquals(250 * MIB + F, admit(A, 100 * MIB).usableBytes());
+        assertEquals(0, kept.bytes());
+    }
 }

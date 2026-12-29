@@ -209,6 +209,15 @@ final class RatisPointStateMachine extends BaseStateMachine {
                 reportSignal.notifyAll();
             }
             long index = base == null ? RaftLog.INVALID_LOG_INDEX : base.getIndex();
+            if (index >= 0 && !coveredLogMayGo.test(index)) {
+                // A follower still needs some of that log (ADR 0003 decision 7). The voter's report thread removes the
+                // rest. An index below the base would do too, but Ratis closes the voter if one is below the last.
+                if (index != lastKept) {
+                    lastKept = index;
+                    reportRequest.run();
+                }
+                return RaftLog.INVALID_LOG_INDEX;
+            }
             long now = System.nanoTime();
             if (index >= 0 && index == lastReturned && now - lastReturnedNanos < REPEAT_NANOS) {
                 // Ratis already has this base. While a publication is pending, its entry trigger stays true and it
@@ -222,12 +231,21 @@ final class RatisPointStateMachine extends BaseStateMachine {
         }
     }
 
+    private volatile java.util.function.LongPredicate coveredLogMayGo = base -> true;
+
+    /** Asks whether Ratis may remove the log up to a base. Called on the updater thread, so it must not block. */
+    void useKeptLog(java.util.function.LongPredicate coveredLogMayGo) {
+        this.coveredLogMayGo = java.util.Objects.requireNonNull(coveredLogMayGo, "coveredLogMayGo");
+    }
+
     /** How often an unchanged base is returned to Ratis again, so that it purges past followers that caught up. */
     private static final long REPEAT_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
 
     /** The index takeSnapshot last returned to Ratis, and when. Under the snapshot lock. */
     private long lastReturned = RaftLog.INVALID_LOG_INDEX;
     private long lastReturnedNanos;
+    /** The last base that was kept from Ratis. Under the snapshot lock. */
+    private long lastKept = RaftLog.INVALID_LOG_INDEX;
 
     /**
      * Publishes a checkpoint that covers the applied index now, outside the backoff, for an install attempt of this

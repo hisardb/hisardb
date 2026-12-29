@@ -326,6 +326,7 @@ class PointInstallRestartIT {
         RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, SizeInBytes.valueOf("4KB"));
         RaftServerConfigKeys.Log.setPreallocatedSize(properties, SizeInBytes.valueOf("4KB"));
         RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
+        properties.setLong(RatisPointNode.KEPT_LOG_SILENCE_KEY, 0);
         RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, true);
     }
 

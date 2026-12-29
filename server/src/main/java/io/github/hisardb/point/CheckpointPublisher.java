@@ -199,7 +199,8 @@ final class CheckpointPublisher implements AutoCloseable {
     private final FileChannel lockChannel;
     private final FileLock lock;
     private final Map<String, Integer> pins = new HashMap<>();
-    private Published current;
+    /** Written under this. */
+    private volatile Published current;
     /** The stamps of the files of {@link #current} if all of them were read just now, for its first use; otherwise null. */
     private Map<String, CheckpointStage.Stamp> justRead;
     /** The stamps of the files of {@link #current} when each of them was read, or matched, or null if nobody knows. */
@@ -324,6 +325,12 @@ final class CheckpointPublisher implements AutoCloseable {
     synchronized java.util.Optional<Published> current() throws IOException {
         ensureUsable();
         return java.util.Optional.ofNullable(current);
+    }
+
+    /** The size of the published image, or 0 without one. It does not wait for a publication that runs. */
+    long imageBytes() {
+        var published = current;
+        return published == null ? 0 : published.manifest().totalBytes();
     }
 
     /** Pins the published base if there is one, in one step. */

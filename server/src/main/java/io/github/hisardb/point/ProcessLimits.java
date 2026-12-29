@@ -45,6 +45,15 @@ final class ProcessLimits implements AutoCloseable {
     /** An open segment stays in memory as a whole, so it gets a part of the share. A new one costs several syncs. */
     static final long MIN_LOG_SEGMENT_BYTES = 4L << 20;
 
+    /**
+     * The entries below their checkpoints that all voters may keep for followers that are behind ({@link KeptLog}). Each
+     * takes about 161 bytes of memory.
+     */
+    static final String KEPT_ENTRIES_KEY = "hisardb.point.process.kept-log-entries";
+
+    /** How long a claim waits until the voters have removed the log that they keep. */
+    private static final long KEPT_LOG_GOES_NANOS = java.time.Duration.ofSeconds(5).toNanos();
+
     /** How many voters hash and publish a checkpoint at once. */
     static final String CHECKPOINTS_KEY = "hisardb.point.process.checkpoints";
 
@@ -74,6 +83,7 @@ final class ProcessLimits implements AutoCloseable {
     /** When this process last looked for fast commits of ext4, by device ({@link VolumeCheck}). */
     private final java.util.Map<String, Long> syncedVolumes = new java.util.concurrent.ConcurrentHashMap<>();
     private final LogEntries logEntries;
+    private final KeptLog keptLog;
     private final RestartRoom restarts;
     /** Free bytes that arriving images will still use, and that nobody else may count on. Written under this. */
     private volatile long claimed;
@@ -122,17 +132,20 @@ final class ProcessLimits implements AutoCloseable {
         }
     }
 
-    private ProcessLimits(int voters, StoreMemory memory, int checkpoints, LogEntries logEntries) {
+    private ProcessLimits(int voters, StoreMemory memory, int checkpoints, LogEntries logEntries, KeptLog keptLog) {
         this.voters = voters;
         this.logEntries = logEntries;
+        this.keptLog = keptLog;
         this.memory = memory;
         this.checkpoints = new Turns(checkpoints);
         this.restarts = new RestartRoom(voters, memory, () -> claimed, System::nanoTime);
+        restarts.useKeptLog(keptLog);
     }
 
     /** For a voter that has the process for itself: nothing is divided, and RocksDB and Ratis keep their defaults. */
     static ProcessLimits single() {
-        return new ProcessLimits(1, StoreMemory.DEFAULTS, 1, LogEntries.unlimited());
+        return new ProcessLimits(1, StoreMemory.DEFAULTS, 1, LogEntries.unlimited(),
+                new KeptLog(KeptLog.DEFAULT_MAX_ENTRIES, System::nanoTime));
     }
 
     static ProcessLimits shared(int voters, RaftProperties properties) {
@@ -152,7 +165,8 @@ final class ProcessLimits implements AutoCloseable {
         long entries = positive(properties, LOG_ENTRIES_KEY, DEFAULT_LOG_ENTRIES);
         RocksDB.loadLibrary();
         return new ProcessLimits(voters, new StoreMemory(new LRUCache(cache, -1, false, 0.5), memtables / voters),
-                checkpoints, new LogEntries(entries, System::nanoTime));
+                checkpoints, new LogEntries(entries, System::nanoTime), new KeptLog(
+                        positive(properties, KEPT_ENTRIES_KEY, KeptLog.DEFAULT_MAX_ENTRIES), System::nanoTime));
     }
 
     /**
@@ -200,6 +214,15 @@ final class ProcessLimits implements AutoCloseable {
         return logEntries;
     }
 
+    KeptLog keptLog() {
+        return keptLog;
+    }
+
+    /** Free bytes that arriving images and allowed compactions will still use. */
+    long promised() {
+        return claimed + restarts.compactions();
+    }
+
     Turns checkpoints() {
         return checkpoints;
     }
@@ -236,8 +259,8 @@ final class ProcessLimits implements AutoCloseable {
     /**
      * Claims {@code bytes} of the free space for an image, or returns null if there is less. Two voters could otherwise
      * both count on the same free bytes. An image goes before compaction steps, as within one voter: a voter that
-     * installs takes no entries. So this waits for a running step and keeps further ones off. It fails when
-     * {@code givenUp} says so, asked about every 50 ms.
+     * installs takes no entries. So this waits for a running step and keeps further ones off. If log that is kept for
+     * followers takes the space, it goes first. It fails when {@code givenUp} says so, asked about every 50 ms.
      *
      * @param left what must stay free after the image, asked for each claim with what is free now
      */
@@ -256,9 +279,11 @@ final class ProcessLimits implements AutoCloseable {
                     wait(50);
                 }
             }
+            boolean gaveWay = false;
             while (true) {
                 long seen = restarts.version();
                 long arriving = claimed;
+                boolean asksKept = false;
                 // Without a monitor, as in RestartRoom.admit: a volume that does not answer must not hold up the others.
                 long free = usable.getAsLong();
                 synchronized (this) {
@@ -267,12 +292,24 @@ final class ProcessLimits implements AutoCloseable {
                         if (seen == restarts.version()) {
                             long room = free - Math.max(arriving, claimed);
                             claims = room - left.applyAsLong(room) >= bytes;
-                            return claims ? new Claim(bytes) : null;
+                            if (claims) {
+                                return new Claim(bytes);
+                            }
+                            long more = room + keptLog.bytes();
+                            asksKept = !gaveWay && more > room && more - left.applyAsLong(more) >= bytes;
+                            if (!asksKept) {
+                                return null;
+                            }
                         }
                     }
                 }
                 if (givenUp.getAsBoolean()) {
                     throw new RatisPointNode.UnavailableException("The wait for free space was given up");
+                }
+                if (asksKept) {
+                    gaveWay = true;
+                    keptLog.giveWay();
+                    keptLog.awaitGone(KEPT_LOG_GOES_NANOS);
                 }
             }
         } finally {

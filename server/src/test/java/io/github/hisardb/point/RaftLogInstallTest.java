@@ -236,6 +236,7 @@ class RaftLogInstallTest {
             RaftServer.Division server) throws Exception {
         var properties = new RaftProperties();
         RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
+        properties.setLong(RatisPointNode.KEPT_LOG_SILENCE_KEY, 0);
         var builder = SegmentedRaftLog.newBuilder()
                 .setMemberId(RaftGroupMemberId.valueOf(RaftPeerId.valueOf("test"), RaftGroupId.randomId()))
                 .setNotifyTruncatedLogEntry(entry -> {}).setGetTransactionContext((entry, create) -> null)

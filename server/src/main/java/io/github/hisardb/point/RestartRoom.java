@@ -73,6 +73,7 @@ final class RestartRoom {
     /** Counts what lowers a claim: free space that was read before is too old then. */
     private long version;
     private long changedAt;
+    private KeptLog keptLog = new KeptLog(Long.MAX_VALUE, System::nanoTime);
 
     /**
      * @param voters how many voters the process was opened for
@@ -85,6 +86,16 @@ final class RestartRoom {
         this.images = images;
         this.clock = clock;
         this.changedAt = clock.getAsLong();
+    }
+
+    /** Log that the voters keep for followers gives way to a start. */
+    void useKeptLog(KeptLog keptLog) {
+        this.keptLog = keptLog;
+    }
+
+    /** What the first compactions after the starts may still take. */
+    synchronized long compactions() {
+        return compactions(null);
     }
 
     /** What a start takes that replays {@code log} bytes (ADR 0009 decision C4). */
@@ -225,7 +236,12 @@ final class RestartRoom {
                 return false;
             }
             long left = Math.min(reserve, toStartAgain(most) + othersClaim(voter) + entry.claim) + compactions(voter);
-            if (free - Math.max(arriving, images.getAsLong()) - left < bytes) {
+            long room = free - Math.max(arriving, images.getAsLong()) - left;
+            if (room < bytes) {
+                if (room + keptLog.bytes() >= bytes) {
+                    // It has gone when the voter asks again.
+                    keptLog.giveWay();
+                }
                 return false;
             }
             entry.compaction = bytes;
@@ -323,7 +339,10 @@ final class RestartRoom {
                         }
                         boolean othersRun = entries.values().stream().anyMatch(other -> other.claim >= 0);
                         boolean quiet = now - Math.max(asked, changedAt) >= QUIET.toNanos();
-                        if (!waits || first == 0 && (!othersRun || quiet)) {
+                        // It takes a voter about a second. One that cannot remove its log must not hold up the start.
+                        boolean gives = now - asked < KeptLog.GIVES_WAY_NANOS
+                                && left - first + keptLog.bytes() >= entry.need && keptLog.giveWay();
+                        if (!gives && (!waits || first == 0 && (!othersRun || quiet))) {
                             throw new NoRoom("Storage space below the restart reserve: " + free + " usable bytes, reserve "
                                     + entry.need + " for this voter, and other voters of the node may still take "
                                     + (others + first));

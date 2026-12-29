@@ -41,7 +41,8 @@ final class ReplayDebt {
     private static final long SAMPLE_INTERVAL_NANOS = 1_000_000_000L;
     /** How long a request waits for the first sample of a term that another thread takes. It usually takes under 1 ms. */
     private static final long FIRST_SAMPLE_WAIT_NANOS = 100_000_000L;
-    private static final Pattern CLOSED = Pattern.compile("log_(\\d+)-(\\d+)");
+    /** The name of a closed log file, with its first and its last entry. */
+    static final Pattern CLOSED = Pattern.compile("log_(\\d+)-(\\d+)");
     private static final Pattern OPEN = Pattern.compile("log_inprogress_(\\d+)");
 
     /** Rejected because the replay debt is at its bound, before anything was proposed (reason CHECKPOINT_BACKLOG). */

@@ -130,6 +130,7 @@ final class HostCluster implements AutoCloseable {
         RaftServerConfigKeys.Log.Appender.setBufferByteLimit(properties, SizeInBytes.valueOf("4KB"));
         RaftServerConfigKeys.Log.setPreallocatedSize(properties, SizeInBytes.valueOf("4KB"));
         RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
+        properties.setLong(RatisPointNode.KEPT_LOG_SILENCE_KEY, 0);
     }
 
     /** Runs on the log worker of every voter of {@code group} in this process. Set it before the voters start. */

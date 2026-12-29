@@ -756,6 +756,7 @@ class PointBackgroundCheckpointIT {
         return properties -> {
             smallSegments().accept(properties);
             RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
+            properties.setLong(RatisPointNode.KEPT_LOG_SILENCE_KEY, 0);
             RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, true);
         };
     }

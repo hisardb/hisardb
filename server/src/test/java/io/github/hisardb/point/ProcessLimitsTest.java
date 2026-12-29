@@ -320,4 +320,28 @@ class ProcessLimitsTest {
     private static ByteString key(int n) {
         return ByteString.copyFromUtf8("key-" + n);
     }
+
+    /** M2-11: log that voters keep for followers goes when an image needs its space, but not for an image too large anyway. */
+    @Test
+    void anImageGetsTheSpaceOfTheKeptLog() throws Exception {
+        try (var limits = ProcessLimits.shared(3, new RaftProperties())) {
+            var free = new java.util.concurrent.atomic.AtomicLong(100);
+            var asked = new java.util.concurrent.atomic.AtomicInteger();
+            limits.keptLog().join("voter", () -> {
+                asked.incrementAndGet();
+                Thread.ofPlatform().start(() -> {
+                    free.addAndGet(50);
+                    limits.keptLog().hold("voter", 0, 0);
+                });
+            });
+            limits.keptLog().hold("voter", 50, 5);
+            assertNull(limits.claim(free::get, now -> 0, 151, () -> false));
+            assertEquals(0, asked.get(), "it would not be enough");
+            limits.claim(free::get, now -> 0, 100, () -> false).close();
+            assertEquals(0, asked.get(), "it is not needed");
+            limits.claim(free::get, now -> 0, 150, () -> false).close();
+            assertEquals(1, asked.get());
+            org.junit.jupiter.api.Assertions.assertTrue(limits.idle());
+        }
+    }
 }
