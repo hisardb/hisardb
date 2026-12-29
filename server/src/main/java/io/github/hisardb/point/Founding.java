@@ -42,9 +42,9 @@ final class Founding implements AutoCloseable {
     static final String SERVICE = "hisardb.v1.Founding";
     static final String ASK = SERVICE + "/Ask";
 
-    /** A range that this node answers for. {@code leader} ends its group if the voter here leads it. */
+    /** A range that this node answers for. {@code voter} answers for the voter here. */
     record Served(RangeDirectory range, RaftGroup group, BiPredicate<RaftPeerId, RaftPeerId> allowPeerMessage,
-            Replacement.Leader leader) {}
+            Replacement.Served voter) {}
 
     private final RaftPeerId localId;
     private final RangeDirectory range;

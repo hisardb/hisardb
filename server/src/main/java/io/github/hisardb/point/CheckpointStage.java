@@ -65,11 +65,13 @@ final class CheckpointStage {
     /**
      * A stage whose manifest was written from one read of each new file and the reused digests of shared tables. The
      * stamps are what the fences compare until publication. {@code hashedBytes} were read, {@code reusedBytes} were not.
+     * {@code readAt} has the time ({@link System#nanoTime}) at which the read of each new file began.
      */
     record Sealed(Path directory, CheckpointManifest manifest, Map<String, Stamp> stamps, long hashedBytes,
-            long reusedBytes) {
+            long reusedBytes, Map<String, Long> readAt) {
         Sealed {
             stamps = Map.copyOf(stamps);
+            readAt = Map.copyOf(readAt);
         }
     }
 
@@ -160,6 +162,7 @@ final class CheckpointStage {
         var files = new ArrayList<FileEntry>();
         var stamps = new HashMap<String, Stamp>();
         var crcs = new HashMap<String, Integer>();
+        var readAt = new HashMap<String, Long>();
         long hashed = 0;
         long reused = 0;
         for (String name : sorted) {
@@ -177,6 +180,7 @@ final class CheckpointStage {
                 continue;
             }
             observer.reading(name);
+            readAt.put(name, System.nanoTime());
             var sums = sums(file, before.size());
             if (!before.equals(stamp(file))) {
                 throw new StorageErrors.CheckFailed("Checkpoint file changed while it was hashed: " + name);
@@ -218,7 +222,7 @@ final class CheckpointStage {
         }
         force(stage);
         force(stagingRoot);
-        return new Sealed(stage, manifest, stamps, hashed, reused);
+        return new Sealed(stage, manifest, stamps, hashed, reused, readAt);
     }
 
     /**

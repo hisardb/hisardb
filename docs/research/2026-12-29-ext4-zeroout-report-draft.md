@@ -1,6 +1,6 @@
 # Report draft for linux-ext4: the fallback of an extent split can zero data that was just written
 
-**December 29, 2026 · M2-10 and M2-12 · Draft for the maintainer to send to linux-ext4@vger.kernel.org; not sent.** Two web searches found the discussion of the change and a fix for a related form, but no report of this one.
+**December 29, 2026 · M2-10 and M2-12 · Will not be sent** (maintainer decision, December 30, 2026). The fault was reported before us, with the same cause: linux-ext4, "[PATCH v3 00/14] ext4: fix endio zeroout corruption by tracking to-be-converted unwritten IOs" (December 20, 2026; a v4 is being prepared). Our two web searches had not found it. The text stays as a record of what we saw. The [rule for ext4 volumes](../features/point-reference.md#ext4-volumes) does not change.
 
 ## Text
 

@@ -2,6 +2,8 @@ package io.github.hisardb.point;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
+import io.github.hisardb.v1.CheckImageRequest;
+import io.github.hisardb.v1.CheckImageResponse;
 import io.github.hisardb.v1.EndGroupRequest;
 import io.github.hisardb.v1.EndGroupResponse;
 import io.github.hisardb.v1.IdentifyRequest;
@@ -34,6 +36,7 @@ final class Replacement {
     static final String SERVICE = "hisardb.v1.Replacement";
     static final String IDENTIFY = SERVICE + "/Identify";
     static final String END_GROUP = SERVICE + "/EndGroup";
+    static final String CHECK_IMAGE = SERVICE + "/CheckImage";
 
     private Replacement() {}
 
@@ -54,14 +57,22 @@ final class Replacement {
         }
     }
 
-    /** The voter on {@code node} is to take the place of the one on {@code gone}. */
+    /**
+     * The voter on {@code node} is to take the place of the one on {@code gone}. Without a copy of the state,
+     * {@code copied} is null: then the leader only looks after the images from which the copy could be made.
+     */
     record Wish(UUID group, String gone, String node, ByteString voterId, String address, UUID copied) {}
 
-    /** Ends the group of a range as its leader. */
-    @FunctionalInterface
-    interface Leader {
-        /** Returns the step that ended the group. Any failure but {@link Refused} leaves it open whether it has ended. */
+    /** The voter of a range on this node. */
+    interface Served {
+        /**
+         * Ends the group as its leader. Returns the step that ended it, or null if the wish names no copy and the images
+         * are whole. Any failure but {@link Refused} leaves it open whether it has ended.
+         */
         Succession end(Wish wish) throws IOException, InterruptedException;
+
+        /** Whether the image is whole from which the voter would leave the group {@code group}, see {@link ImageRead}. */
+        ImageRead.Answer image(UUID group, boolean repair) throws IOException;
     }
 
     /** The voter of a node. */
@@ -77,19 +88,42 @@ final class Replacement {
         return new Identity(answer.getNodeId(), answer.getVoterId());
     }
 
-    /** Asks the node at {@code address} to end the group. */
+    /** Asks the node at {@code address} to end the group. Returns null if the wish names no copy. */
     static Succession end(String address, Ownership range, ByteString incarnation, Wish wish, Duration deadline)
             throws IOException {
         var request = EndGroupRequest.newBuilder().setRangeId(bytes(range.rangeId()))
                 .setIncarnation(incarnation).setMapDigest(range.mapDigest())
                 .setRequesterId(wish.node()).setGroupId(bytes(wish.group())).setReplacedNodeId(wish.gone())
-                .setVoterId(wish.voterId()).setAddress(wish.address()).setCopiedGroupId(bytes(wish.copied())).build();
+                .setVoterId(wish.voterId()).setAddress(wish.address());
+        if (wish.copied() == null) {
+            request.setOnlyImages(true);
+        } else {
+            request.setCopiedGroupId(bytes(wish.copied()));
+        }
         try {
-            return Succession.decode(EndGroupResponse.parseFrom(call(END_GROUP, address, request.toByteArray(), deadline))
-                    .getStep());
+            var answer = EndGroupResponse.parseFrom(call(END_GROUP, address, request.build().toByteArray(), deadline));
+            return wish.copied() == null && answer.getStep().isEmpty() ? null : Succession.decode(answer.getStep());
         } catch (IllegalArgumentException malformed) {
             throw new StorageErrors.TransferFailed("Malformed step", malformed);
         }
+    }
+
+    /** Asks the voter at {@code address} for its image. */
+    static ImageRead.Answer image(String address, Ownership range, ByteString incarnation, String requester, UUID group,
+            boolean repair, Duration deadline) throws IOException {
+        var request = CheckImageRequest.newBuilder().setRangeId(bytes(range.rangeId())).setIncarnation(incarnation)
+                .setMapDigest(range.mapDigest()).setRequesterId(requester).setGroupId(bytes(group)).setRepair(repair)
+                .build();
+        var answer = CheckImageResponse.parseFrom(call(CHECK_IMAGE, address, request.toByteArray(), deadline));
+        var state = switch (answer.getState()) {
+            case STATE_READING -> ImageRead.State.READING;
+            case STATE_WHOLE -> ImageRead.State.WHOLE;
+            case STATE_DAMAGED -> ImageRead.State.DAMAGED;
+            case STATE_REPAIRING -> ImageRead.State.REPAIRING;
+            case STATE_UNSPECIFIED, UNRECOGNIZED ->
+                    throw new StorageErrors.TransferFailed("Unknown state of an image: " + answer.getStateValue());
+        };
+        return new ImageRead.Answer(state, answer.getDamage(), answer.getNotRepaired());
     }
 
     private static byte[] call(String method, String address, byte[] request, Duration deadline) throws IOException {
@@ -122,6 +156,10 @@ final class Replacement {
                         // It waits for other nodes and for the commit, so not on a thread of the endpoint.
                         (encoded, out) -> Thread.ofVirtual().name("hisardb-ends-group")
                                 .start(() -> end(localId, ranges, encoded, out))))
+                .addMethod(serverMethod(CHECK_IMAGE), ServerCalls.asyncUnaryCall(
+                        // It may wait for the monitors of the voter.
+                        (encoded, out) -> Thread.ofPlatform().daemon().name("hisardb-checks-image")
+                                .start(() -> image(localId, ranges, encoded, out))))
                 .build();
     }
 
@@ -151,9 +189,11 @@ final class Replacement {
             var request = EndGroupRequest.parseFrom(encoded);
             var served = served(localId, ranges, request.getRangeId(), request.getIncarnation(), request.getMapDigest(),
                     request.getRequesterId());
-            var step = served.leader().end(new Wish(id(request.getGroupId()), request.getReplacedNodeId(),
-                    request.getRequesterId(), request.getVoterId(), request.getAddress(), id(request.getCopiedGroupId())));
-            out.onNext(EndGroupResponse.newBuilder().setStep(step.encode()).build().toByteArray());
+            var step = served.voter().end(new Wish(id(request.getGroupId()), request.getReplacedNodeId(),
+                    request.getRequesterId(), request.getVoterId(), request.getAddress(),
+                    request.getOnlyImages() ? null : id(request.getCopiedGroupId())));
+            out.onNext(EndGroupResponse.newBuilder().setStep(step == null ? ByteString.EMPTY : step.encode()).build()
+                    .toByteArray());
             out.onCompleted();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
             out.onError(Status.INVALID_ARGUMENT.withDescription("Malformed request").asRuntimeException());
@@ -164,6 +204,29 @@ final class Replacement {
         } catch (InterruptedException closing) {
             Thread.currentThread().interrupt();
             out.onError(Status.UNAVAILABLE.withDescription("The voter is closing").asRuntimeException());
+        } catch (IOException | RuntimeException failed) {
+            out.onError(Status.UNAVAILABLE.withDescription(String.valueOf(failed.getMessage())).asRuntimeException());
+        }
+    }
+
+    private static void image(RaftPeerId localId, Function<ByteString, Founding.Served> ranges, byte[] encoded,
+            StreamObserver<byte[]> out) {
+        try {
+            var request = CheckImageRequest.parseFrom(encoded);
+            var served = served(localId, ranges, request.getRangeId(), request.getIncarnation(), request.getMapDigest(),
+                    request.getRequesterId());
+            var answer = served.voter().image(id(request.getGroupId()), request.getRepair());
+            out.onNext(CheckImageResponse.newBuilder().setState(switch (answer.state()) {
+                case READING -> CheckImageResponse.State.STATE_READING;
+                case WHOLE -> CheckImageResponse.State.STATE_WHOLE;
+                case DAMAGED -> CheckImageResponse.State.STATE_DAMAGED;
+                case REPAIRING -> CheckImageResponse.State.STATE_REPAIRING;
+            }).setDamage(answer.damage()).setNotRepaired(answer.notRepaired()).build().toByteArray());
+            out.onCompleted();
+        } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
+            out.onError(Status.INVALID_ARGUMENT.withDescription("Malformed request").asRuntimeException());
+        } catch (org.apache.ratis.thirdparty.io.grpc.StatusRuntimeException refused) {
+            out.onError(refused);
         } catch (IOException | RuntimeException failed) {
             out.onError(Status.UNAVAILABLE.withDescription(String.valueOf(failed.getMessage())).asRuntimeException());
         }

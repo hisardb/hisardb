@@ -171,7 +171,7 @@ The mark itself takes 0.9 ms instead of 1.6 ms in the median. So the direct writ
 
 Not measured: a real disk with forced writes. The model gives every request the same 500 µs, whether it is forced or not.
 
-**Decision** (maintainer, December 25, 2026): the buffered mark. The direct write comes later if a real disk shows that it gains something. Both leave the same bytes, so it can be added without a new format.
+**Decision** (maintainer, December 25, 2026): the buffered mark. The direct write comes later if a real disk shows that it gains something. Both leave the same bytes, so it can be added without a new format. Before that, look at the [loss of concurrent direct writes on ext4](2026-12-29-nearly-full-ext4.md#known-upstream-december-30-2026) when a quota is used up.
 
 ### The final code in the cluster
 

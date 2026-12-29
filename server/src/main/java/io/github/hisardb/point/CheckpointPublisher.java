@@ -158,10 +158,12 @@ final class CheckpointPublisher implements AutoCloseable {
                 }
             }
             try {
-                if (!CheckpointStage.verify(published.directory(), identity, maxBytes, givenUp).manifest()
-                        .equals(published.manifest())) {
+                long began = System.nanoTime();
+                var read = CheckpointStage.verify(published.directory(), identity, maxBytes, givenUp);
+                if (!read.manifest().equals(published.manifest())) {
                     throw new StorageErrors.CheckFailed("The pinned checkpoint manifest changed after publication");
                 }
+                wasRead(read.stamps(), began);
             } catch (IOException failed) {
                 synchronized (CheckpointPublisher.this) {
                     ensureUsable();
@@ -208,6 +210,11 @@ final class CheckpointPublisher implements AutoCloseable {
     /** Whether all files of {@link #current} were read when they had these stamps. */
     private boolean allRead;
     private boolean openedUnread;
+    /**
+     * When the last whole read of each file of {@link #current} began, by {@link System#nanoTime}. A file that this owner
+     * did not read is missing.
+     */
+    private Map<String, Long> readAt = Map.of();
     private final AtomicLong generation = new AtomicLong();
     private IOException failure;
     private boolean closed;
@@ -368,7 +375,7 @@ final class CheckpointPublisher implements AutoCloseable {
                 throw new StorageErrors.CheckFailed("The staged image changed after its manifest was checked");
             }
             return verified.stamps();
-        }, true);
+        }, true, Map.of());
     }
 
     /**
@@ -383,7 +390,7 @@ final class CheckpointPublisher implements AutoCloseable {
         return publishChecked(ticket, realStage, verified.manifest(), false, image -> {
             CheckpointStage.checkStamps(image, identity, verified.manifest(), verified.stamps());
             return verified.stamps();
-        }, true);
+        }, true, Map.of());
     }
 
     /**
@@ -410,7 +417,7 @@ final class CheckpointPublisher implements AutoCloseable {
         return publishChecked(ticket, realStage, sealed.manifest(), replaceEqual, image -> {
             CheckpointStage.checkSealed(image, identity, sealed);
             return sealed.stamps();
-        }, false);
+        }, false, sealed.readAt());
     }
 
     @FunctionalInterface
@@ -428,7 +435,7 @@ final class CheckpointPublisher implements AutoCloseable {
     }
 
     private Published publishChecked(Ticket ticket, Path realStage, CheckpointManifest manifest, boolean replaceEqual,
-            ImageCheck afterMove, boolean readAll) throws IOException {
+            ImageCheck afterMove, boolean readAll, Map<String, Long> read) throws IOException {
         if (manifest.totalBytes() > maxBytes) {
             throw new StorageErrors.CheckFailed("Checkpoint manifest exceeds the size limit");
         }
@@ -488,6 +495,16 @@ final class CheckpointPublisher implements AutoCloseable {
             throw failure;
         }
         current = new Published(manifest.term(), manifest.index(), name, image, manifest);
+        var times = new HashMap<>(read);
+        if (stamps != null) {
+            // The files that it shares with the image before.
+            for (var file : readAt.entrySet()) {
+                if (checked.containsKey(file.getKey()) && checked.get(file.getKey()).equals(stamps.get(file.getKey()))) {
+                    times.putIfAbsent(file.getKey(), file.getValue());
+                }
+            }
+        }
+        readAt = times;
         stamps = checked;
         allRead = readAll;
         justRead = readAll ? checked : null;
@@ -533,6 +550,33 @@ final class CheckpointPublisher implements AutoCloseable {
                 com.google.protobuf.ByteString.copyFrom(manifestDigest(current.directory())), stamps, allRead);
     }
 
+    /** Remembers that files with these stamps were read whole from {@code began} on. */
+    private synchronized void wasRead(Map<String, CheckpointStage.Stamp> read, long began) {
+        if (stamps == null) {
+            return;
+        }
+        var times = new HashMap<>(readAt);
+        read.forEach((name, stamp) -> {
+            if (stamp.equals(stamps.get(name))) {
+                times.merge(name, began, (one, other) -> one - other > 0 ? one : other);
+            }
+        });
+        readAt = times;
+    }
+
+    /**
+     * The time since which every file of the published image was read whole, by {@link System#nanoTime}, or empty if there
+     * is one that this owner did not read.
+     */
+    synchronized java.util.OptionalLong readSince() {
+        if (current == null || stamps == null || !readAt.keySet().containsAll(stamps.keySet())) {
+            return java.util.OptionalLong.empty();
+        }
+        long now = System.nanoTime();
+        return java.util.OptionalLong.of(now - stamps.keySet().stream().mapToLong(name -> now - readAt.get(name)).max()
+                .orElse(0));
+    }
+
     /** Whether this owner opened an image with evidence that names tables which nobody may have read for long. */
     synchronized boolean openedUnread() {
         return openedUnread;
@@ -568,7 +612,9 @@ final class CheckpointPublisher implements AutoCloseable {
         var verified = trusted(evidence, record, image);
         openedUnread = verified != null && !evidence.allRead();
         allRead = !openedUnread;
-        if (verified == null) {
+        long began = System.nanoTime();
+        boolean reads = verified == null;
+        if (reads) {
             verified = CheckpointStage.verifyPublished(image, identity, legacyIdentity, maxBytes);
         }
         CheckpointManifest manifest = verified.manifest();
@@ -580,6 +626,9 @@ final class CheckpointPublisher implements AutoCloseable {
         // A legacy manifest has another identity than this publisher, so its image is read again.
         justRead = manifest.isLegacy() ? null : verified.stamps();
         stamps = verified.stamps();
+        if (reads) {
+            wasRead(stamps, began);
+        }
         if (pruneOnOpen) {
             pruneSuperseded();
         }

@@ -1,0 +1,208 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.google.protobuf.ByteString;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+/** A replacement reads the images of the voters that stay before the group ends (ADR 0009, amendment M2B-07). */
+@Timeout(300)
+class ReplaceDamagedImageIT {
+    private static final int A = 0;
+    private static final int SPARE = HostCluster.SPARE;
+    private static final Duration LIMIT = Duration.ofSeconds(40);
+    private static final Duration AGE = Duration.ofSeconds(3);
+
+    @TempDir
+    Path directory;
+
+    private final TreeMap<String, String> written = new TreeMap<>();
+    /** The steps of all voters, as "host step". */
+    private final ConcurrentLinkedQueue<String> steps = new ConcurrentLinkedQueue<>();
+
+    /** Three voters whose images have a table that holds most of the state, read longer ago than {@link #AGE}. */
+    private HostCluster started(String rebuild) throws Exception {
+        var cluster = new HostCluster(directory, 2, properties -> {
+            HostCluster.installing(properties);
+            properties.setLong(RatisPointNode.IMAGE_READ_AGE_KEY, AGE.toMillis());
+            properties.set(RatisPointNode.REBUILD_KEY, rebuild);
+            properties.setLong(RatisPointNode.REBUILD_DEADLINE_KEY, 10_000);
+        }, "m");
+        try {
+            cluster.steps = (host, step) -> steps.add(host + " " + step);
+            cluster.startAll();
+            // Values that no compression makes smaller, so that the largest table is the one that holds them.
+            var random = new java.util.Random(1);
+            for (int i = 1; i <= 200; i++) {
+                byte[] noise = new byte[1_500];
+                random.nextBytes(noise);
+                String value = java.util.Base64.getEncoder().encodeToString(noise);
+                cluster.put(A, "a-noise-" + i, value, i);
+                written.put("a-noise-" + i, value);
+            }
+            cluster.awaitQuiet();
+            for (int host = 0; host < 3; host++) {
+                cluster.node(host, A).takeCheckpoint(30).orElseThrow();
+            }
+            cluster.openSpare();
+            Thread.sleep(AGE.toMillis() + 500);
+            return cluster;
+        } catch (Throwable failed) {
+            cluster.close();
+            throw failed;
+        }
+    }
+
+    private static Succession replace(HostCluster cluster, int gone, Duration limit) throws Exception {
+        UUID first = cluster.groupId(A).getUuid();
+        return cluster.hosts[SPARE].replace(cluster.voter(SPARE, A), first, cluster.id(gone).toString(), limit);
+    }
+
+    /** Changes a byte of the largest table of the voter's image, so that no stamp shows it. */
+    private static void damage(HostCluster cluster, int host) throws java.io.IOException {
+        try (var files = Files.walk(cluster.voterRoot(host, A).resolve("checkpoints"))) {
+            var table = files.filter(file -> file.toString().endsWith(".sst"))
+                    .max(java.util.Comparator.comparingLong(file -> file.toFile().length())).orElseThrow();
+            var modified = Files.getLastModifiedTime(table);
+            byte[] bytes = Files.readAllBytes(table);
+            bytes[bytes.length / 4] ^= 1;
+            Files.write(table, bytes);
+            Files.setLastModifiedTime(table, modified);
+        }
+    }
+
+    private static void away(HostCluster cluster, int host) throws Exception {
+        cluster.hosts[host].close();
+        cluster.hosts[host] = null;
+    }
+
+    private void requireRepairedBeforeTheEnd(int... hosts) {
+        var order = List.copyOf(steps);
+        System.out.println("M2B-07 steps: " + order);
+        int ended = order.stream().filter(step -> step.endsWith(" ENDED")).mapToInt(order::indexOf).min().orElseThrow();
+        for (int host : hosts) {
+            int recovered = order.indexOf(host + " " + RatisPointHost.Step.RECOVERED);
+            assertTrue(recovered >= 0 && recovered < ended, "the voter on " + host + " got a whole image first: " + order);
+            assertEquals(1, order.stream().filter((host + " " + RatisPointHost.Step.RECOVERED)::equals).count(),
+                    "it restarted once: " + order);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void aDamagedVoterGetsAWholeImageBeforeTheGroupEnds(boolean leads, boolean replacedIsAway) throws Exception {
+        try (var cluster = started("automatic")) {
+            int leader = cluster.awaitLeader(A, -1);
+            int damaged = leads ? leader : (leader + 1) % 3;
+            int gone = (leader + 2) % 3;
+            if (replacedIsAway) {
+                away(cluster, gone);
+            }
+            damage(cluster, damaged);
+            var step = replace(cluster, gone, LIMIT);
+            assertEquals(2, step.number());
+            requireRepairedBeforeTheEnd(damaged);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    @Test
+    void twoDamagedVotersAreRepairedFromTheReplacedOneThatStillRuns() throws Exception {
+        try (var cluster = started("automatic")) {
+            int leader = cluster.awaitLeader(A, -1);
+            int other = (leader + 1) % 3;
+            damage(cluster, leader);
+            damage(cluster, other);
+            replace(cluster, (leader + 2) % 3, LIMIT);
+            requireRepairedBeforeTheEnd(leader, other);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    @Test
+    void withoutAWholeImageTheGroupDoesNotEndAndTheFirstDamagedReadStopsTheRange() throws Exception {
+        try (var cluster = started("automatic")) {
+            int leader = cluster.awaitLeader(A, -1);
+            int other = (leader + 1) % 3;
+            int gone = (leader + 2) % 3;
+            away(cluster, gone);
+            damage(cluster, leader);
+            damage(cluster, other);
+            String said = assertThrows(Replacement.Refused.class, () -> replace(cluster, gone, LIMIT)).getMessage();
+            System.out.println("M2B-07 refusal: " + said);
+            assertTrue(said.contains("no voter has a whole image") && said.contains(cluster.id(leader) + "=")
+                    && said.contains(cluster.id(other) + "=") && said.contains(".sst"), said);
+            assertTrue(said.contains("cannot come back by itself") && said.contains("the whole range stops"), said);
+            assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED") || step.endsWith("RECOVERED")),
+                    "nothing changed: " + steps);
+            cluster.put(A, "after", "x", 1_000);
+            assertEquals(List.of(), cluster.processStops);
+
+            // What the refusal says: a read that meets the damage stops the voters.
+            var node = cluster.node(cluster.awaitLeader(A, -1), A);
+            for (var key : written.keySet()) {
+                try {
+                    node.submit(new PointCommand.Get(ByteString.copyFromUtf8(key))).get(5, TimeUnit.SECONDS);
+                } catch (ExecutionException | java.util.concurrent.TimeoutException stopped) {
+                    break;
+                }
+            }
+            cluster.await(() -> cluster.processStops.stream().anyMatch(stop -> stop.contains("Point storage failed")),
+                    "a damaged block stops a voter");
+            // Their processes end and start again. Neither finds a peer that gives it a whole image.
+            var starts = new java.util.ArrayList<java.util.concurrent.CompletableFuture<String>>();
+            for (int host : new int[] {leader, other}) {
+                cluster.hosts[host].close();
+                starts.add(java.util.concurrent.CompletableFuture.supplyAsync(() ->
+                        assertThrows(java.io.IOException.class, () -> cluster.recover(host)).getMessage()));
+            }
+            for (var start : starts) {
+                String why = start.get(60, TimeUnit.SECONDS);
+                assertTrue(why.contains("No peer offered a usable base"), why);
+            }
+            for (int host : new int[] {leader, other}) {
+                try (var files = Files.walk(cluster.voterRoot(host, A))) {
+                    System.out.println("M2B-07 files of a voter that is down: " + files.filter(Files::isRegularFile)
+                            .filter(file -> file.toString().endsWith(".sst"))
+                            .map(file -> cluster.voterRoot(host, A).relativize(file).toString()).sorted().toList());
+                }
+            }
+        }
+    }
+
+    @Test
+    void aVoterThatCouldNotBeRepairedKeepsServing() throws Exception {
+        try (var cluster = started("never")) {
+            int leader = cluster.awaitLeader(A, -1);
+            int damaged = (leader + 1) % 3;
+            int gone = (leader + 2) % 3;
+            away(cluster, gone);
+            damage(cluster, damaged);
+            String said = assertThrows(Replacement.Unfinished.class, () -> replace(cluster, gone, Duration.ofSeconds(20)))
+                    .getMessage();
+            assertTrue(said.contains("rebuilds are off") && said.contains(cluster.id(damaged).toString()), said);
+            assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED")), "the group goes on: " + steps);
+            assertEquals(RatisPointHost.State.SERVING, cluster.status(damaged, A).state());
+            cluster.put(A, "after", "x", 1_000);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+}

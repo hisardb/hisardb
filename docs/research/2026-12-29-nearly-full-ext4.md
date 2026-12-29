@@ -145,7 +145,13 @@ Alternatives:
 - **The same requirement only from Linux 7.0 on.** Fewer operators have to do something. But a distribution may take the change into an older version number, as Red Hat does with filesystem changes, and OpenShift runs on such a kernel. We have not looked at one. And a kernel update would stop voters that ran before.
 - **A warning only.** Then acknowledged writes can be lost although the documentation of the guarantee says otherwise.
 - **A sync before each decision about free space.** It makes the number honest for a moment, but RocksDB deletes files at any time after it.
-- **Direct writes in RocksDB.** They would protect the tables, not the Raft log, which Ratis writes through the page cache.
+- **Direct writes in RocksDB.** They would not cover the Raft log, which Ratis writes through the page cache. Later we learned that they are no protection either, see below.
+
+## Known upstream (December 30, 2026)
+
+From the maintainer; we have not read the thread ourselves. The same fault with the same cause was reported before us: linux-ext4, "[PATCH v3 00/14] ext4: fix endio zeroout corruption by tracking to-be-converted unwritten IOs" (December 20, 2026; a v4 is being prepared). So our [report](2026-12-29-ext4-zeroout-report-draft.md) is not sent. The rule for volumes stays as it is, also after a fix: it holds for every kernel.
+
+**Direct writes are affected too.** The same discussion reports that concurrent direct writes lose data when a quota is used up, even while the disk has free space. HisarDB makes no direct writes today. Whoever considers them for RocksDB or for the Raft log, such as the [direct write of the mark](2026-12-24-torn-log-batch.md), has to look at this first: whether `dioread_lock` covers direct writes is not known to us, and a floor of free space does not help against a quota.
 
 ## Limits
 

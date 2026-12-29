@@ -435,6 +435,7 @@ final class PeerServer implements AutoCloseable {
             String method = original.getMethodDescriptor().getFullMethodName();
             if (founding != null && (method.equals(Founding.ASK) || method.equals(NewestGroup.ASK)
                     || method.equals(Replacement.IDENTIFY) || method.equals(Replacement.END_GROUP)
+                    || method.equals(Replacement.CHECK_IMAGE)
                     || method.equals(RangePlaces.EXCHANGE))) {
                 // They read what is durable or committed, also before a voter runs. Each service checks who asks for what.
                 return next.startCall(original, headers);

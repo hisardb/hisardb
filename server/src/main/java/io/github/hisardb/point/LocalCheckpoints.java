@@ -315,6 +315,11 @@ final class LocalCheckpoints implements AutoCloseable {
         }
     }
 
+    /** See {@link CheckpointPublisher#readSince}. */
+    java.util.OptionalLong readSince() {
+        return publisher.readSince();
+    }
+
     Identity identity() {
         return identity;
     }

@@ -333,7 +333,8 @@ jobs:
           ROUNDS: ${{ inputs.samples }}
         run: |
           set -o pipefail
-          java --enable-native-access=ALL-UNNAMED -Xmx2g \
+          # The state is new, so without the age no replacement would read its images (M2B-07).
+          java --enable-native-access=ALL-UNNAMED -Xmx2g -Dhisardb.point.image-read.max-age-ms=5000 \
             -cp "server/target/test-classes:server/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
             io.github.hisardb.point.ReplacementPauseProbe "$RUNNER_TEMP/pause" "$SIZE" "$RATE" "$ROUNDS" 2>&1 \
             | grep -v -e '^SLF4J' -e '^WARNING' | tee "$RUNNER_TEMP/result.txt"

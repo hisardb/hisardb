@@ -44,9 +44,45 @@ message EndGroupRequest {
   string address = 8;
   // The Raft group whose state the new voter has copied in advance.
   bytes copied_group_id = 9;
+  // Do not end the group. Only see that the voters that stay have whole images, and let a damaged one be replaced. The new
+  // voter asks for this when it cannot copy the state.
+  bool only_images = 10;
 }
 
 message EndGroupResponse {
   // The step that ended the group, in the form of the log. It may be the one of another replacement that came first.
+  // Empty if only the images were asked for, and they are whole.
   bytes step = 1;
+}
+
+// The unary method hisardb.v1.Replacement/CheckImage: whether the voter would start the next group from an image that is
+// whole (ADR 0009, amendment M2B-07). The voter begins to read its image if that was too long ago, and answers at once.
+message CheckImageRequest {
+  bytes range_id = 1;
+  bytes incarnation = 2;
+  bytes map_digest = 3;
+  // The node of the leader.
+  string requester_id = 4;
+  // The Raft group that is to end.
+  bytes group_id = 5;
+  // Another voter has just read its own image without a fault. If the image here is damaged and this voter does not lead,
+  // it restarts and takes a whole one from a peer.
+  bool repair = 6;
+}
+
+message CheckImageResponse {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    // The answer is not known yet. Ask again.
+    STATE_READING = 1;
+    STATE_WHOLE = 2;
+    STATE_DAMAGED = 3;
+    // The voter restarts to take a whole image from a peer.
+    STATE_REPAIRING = 4;
+  }
+  State state = 1;
+  // What is wrong with a damaged image.
+  string damage = 2;
+  // Why the voter did not begin the repair that was asked for.
+  string not_repaired = 3;
 }

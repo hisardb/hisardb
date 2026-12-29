@@ -474,6 +474,17 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             node.limits = limits;
             node.limitsKey = limitsKey(group, ownership);
             node.mostToStart = mostToStart(raftProperties, debtLimits);
+            node.rebuilds = rebuildSettings(raftProperties, directory, limits.restarts().leftByImage(
+                    limitsKey(group, ownership), node.mostToStart, storageReserve(raftProperties)), limits, () -> false);
+            if (checkpoints != null) {
+                long age = raftProperties.getLong(IMAGE_READ_AGE_KEY, ImageRead.MAX_AGE.toMillis());
+                if (age <= 0 || age > Duration.ofDays(1).toMillis()) {
+                    throw new IllegalArgumentException("The age of an image's read must be between 1 ms and one day");
+                }
+                node.imageRead = new ImageRead(checkpoints, localId + " " + group.getGroupId(), Duration.ofMillis(age),
+                        System::nanoTime,
+                        error -> machine.failStopLater(RatisPointStateMachine.CHECKPOINT_STORAGE_FAILED, error));
+            }
             node.voterRoot = directory;
             node.publisher = publisher;
             node.keptLogSilence = publisher == null ? 0 : keptLogSilence(raftProperties);
@@ -759,6 +770,12 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     static final String REBUILD_KEY = "hisardb.point.rebuild";
 
     /**
+     * How old the read of an image may be when a group ends, in milliseconds (default 10 minutes). One that took more
+     * than half of that may be twice as old as it took (ADR 0009, amendment M2B-07).
+     */
+    static final String IMAGE_READ_AGE_KEY = "hisardb.point.image-read.max-age-ms";
+
+    /**
      * A token that the operator changes to start a new window of the rebuild limit (ADR 0011 decision 9), without any
      * edit of the voter directory. The same token again resets nothing.
      */
@@ -803,6 +820,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     private volatile ProcessLimits limits;
     private volatile RaftGroupId limitsKey;
     private volatile long mostToStart;
+    private volatile BaseRebuild.Settings rebuilds;
+    /** Null without checkpoints. */
+    private volatile ImageRead imageRead;
     private volatile ReplayDebt replayDebt;
 
     /** The free-space level of this voter (ADR 0006). Package-private for tests, which may replace its probe. */
@@ -1505,6 +1525,69 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return reasons;
     }
 
+    /**
+     * Whether the voter would start again from a whole image. With {@code repair}, a voter that has a damaged one and does
+     * not lead restarts and takes another one from a peer. The caller knows that a peer has one.
+     */
+    ImageRead.Answer image(boolean repair) throws IOException {
+        var read = imageRead;
+        if (read == null) {
+            throw new UnavailableException("This voter publishes no images");
+        }
+        var answer = read.ask();
+        if (!repair || answer.state() != ImageRead.State.DAMAGED) {
+            return answer;
+        }
+        String kept = leads() ? "this voter leads" : notRepairable();
+        if (kept != null) {
+            return new ImageRead.Answer(answer.state(), answer.damage(), kept);
+        }
+        stateMachine.failStopDivision("A replacement needs a whole image here, and this one is damaged",
+                new StorageErrors.BaseDamaged(answer.damage()));
+        return new ImageRead.Answer(ImageRead.State.REPAIRING, answer.damage(), "");
+    }
+
+    /**
+     * Why a restart could not replace the damaged image, or null. A restart that ends without an image leaves the voter
+     * down, and the range too if it has only one other.
+     */
+    String notRepairable() throws IOException {
+        if (!rebuilds.automatic()) {
+            return "rebuilds are off (" + REBUILD_KEY + ")";
+        }
+        long recent = RebuildRecord.readHistory(voterRoot).rebuildsWithin(Duration.ofHours(1),
+                rebuilds.clock().millis());
+        if (recent >= BaseRebuild.MAX_PER_HOUR) {
+            return "it was rebuilt " + recent + " times within an hour. Check the disk, then set a new "
+                    + REBUILD_LIMIT_RESET_KEY + " token";
+        }
+        var space = storage;
+        var base = publisher.current();
+        if (space != null && base.isPresent()) {
+            long free = space.usable();
+            if (free - base.get().manifest().totalBytes() < rebuilds.left().applyAsLong(free)) {
+                return "its disk has no room for another image";
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Asks {@code voter} to lead instead of this one. Proposals wait meanwhile, for some seconds at most. Whether it leads
+     * then is seen at the next question.
+     */
+    void handLeadershipTo(String voter) throws IOException, InterruptedException {
+        var node = new HandoverNode();
+        node.hold(true);
+        try {
+            if (node.awaitQuiet(LeaderHandover.QUIET_LIMIT)) {
+                node.transfer(voter, LeaderHandover.TRANSFER_TIMEOUT);
+            }
+        } finally {
+            node.hold(false);
+        }
+    }
+
     /** What {@link LeaderHandover} needs from this node. */
     private final class HandoverNode implements LeaderHandover.Node {
         @Override
@@ -2205,6 +2288,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     /** Asks the node's own threads to end. A start that failed may not have started them, or not all of them. */
     private void stopThreads() {
         reporting = false;
+        if (imageRead != null) {
+            imageRead.close();
+        }
         java.util.concurrent.locks.LockSupport.unpark(reporter);
         if (handover != null) {
             handover.close();
@@ -2267,6 +2353,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         progressWatch.close();
         storage.close();
         reporting = false;
+        if (imageRead != null) {
+            imageRead.close();
+        }
         java.util.concurrent.locks.LockSupport.unpark(reporter);
         if (transferService != null) {
             transferService.retire();

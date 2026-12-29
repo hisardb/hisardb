@@ -255,7 +255,7 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2-11 is done** (December 29, 2026): a leader keeps the log that a follower has not confirmed, for 10 minutes and within limits, so a short absence costs no image ([log kept for followers](features/point-reference.md#log-kept-for-followers), [measurement](research/2026-12-29-follower-catch-up.md)). The memory of the leader stayed bounded while a follower caught up.
 
-**M2-12 is done** (December 29, 2026): the ext4 loss is there on Linux 7.4 and on master of December 28, 2026 ([measurement](research/2026-12-29-nearly-full-ext4.md#the-newest-mainline-kernel-m2-12)). The [report](research/2026-12-29-ext4-zeroout-report-draft.md) is ready for the maintainer to send.
+**M2-12 is done** (December 29, 2026): the ext4 loss is there on Linux 7.4 and on master of December 28, 2026 ([measurement](research/2026-12-29-nearly-full-ext4.md#the-newest-mainline-kernel-m2-12)). It was reported upstream before us, so our report is not sent; the rule stays ([known upstream](research/2026-12-29-nearly-full-ext4.md#known-upstream-december-30-2026)).
 
 **M1-65 is done** (December 29, 2026): Ratis keeps no replies of writes any more, so its memory does not grow with their rate ([measurement](research/2026-12-25-log-memory-bound.md#the-replies-that-ratis-kept-m1-65-december-29-2026)).
 
@@ -263,7 +263,9 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1-62 and M1-67 are done** (December 30, 2026): a peer that comes back is reached within seconds, also by a voter without a leader and on a connection that went silent ([a voter that comes back](features/point-reference.md#a-voter-that-comes-back)). If only the connection for heartbeats goes silent, it is not replaced (M1-68).
 
-**Resume:** what is left before the first release: M2B-07, M2B-08, M2-05 and M3-06. First action: read the row of M2B-07 in the backlog, damage at the two voters that remain, and record what satisfies it.
+**M2B-07** (December 30, 2026): a group ends only after the images of both voters that stay were read, and a damaged one is replaced before that ([the images](features/point-reference.md#the-images-of-the-voters-that-stay)). Its status is in the backlog.
+
+**Resume:** what is left before the first release: M2B-07, M2B-08, M2-05 and M3-06. First action: read what is open in the row of M2B-07 and the runs of branch `m2b-07`.
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

@@ -919,11 +919,45 @@ Until a new voter has the state, its range has only two voters. So the voter get
 - the step is one that the [group accepts](#the-end-of-a-group);
 - this build can use the addresses of all three voters. Those of the voters that stay are the ones of the group, never what somebody says;
 - at each address the expected voter answers with its ID (`Replacement/Identify`);
+- the [images](#the-images-of-the-voters-that-stay) of both voters that stay are whole;
 - both voters that stay answer, serve, have applied what is committed and have [room](#a-full-disk) to go on.
 
 **Repeating it.** The same command goes on after any failure, also after a stop of the node. If the replacement has happened, it says so and changes nothing. That is also how it learns of a step whose answer was lost. Happened means that the group which follows the named one has a voter on this node and none on the replaced one, or that both are this node. The step does not say which voter came for which, so a command with another node than the one that was replaced can get that answer too, and so can one for a voter of this node that was there before. `Refused` says that the range has changed in another way or that the replacement is not possible, and that this try changed nothing. For the first of these, a step has to say so or two voters of the newest group that was found have to answer. One alone may be behind; two are only for a moment, and then the command can be repeated; `Unfinished` says that the time ended and what was missing. A command that names an earlier group is refused, so two operators cannot replace two voters by accident: the first step wins, and the other one gets the group that the range has now. One command after another runs on a node.
 
 **Limits.** The leader believes the requester as long as peers do not use mutual TLS (M3-04). The checks and the step are not one action: a voter that fails between them is not noticed, and then the range waits for it or for another replacement. No command forces a range that lost two disks (decision of the maintainer, December 25, 2026).
+
+#### The images of the voters that stay
+
+A checkpoint takes the tables that it keeps from the image before without reading them, and a voter that stays starts the next group from such an image. If both had a damaged table then, no automatic way back might be left. So the damage has to be found while the old group goes on ([ADR 0009](../adr/0009-checkpoint-off-the-apply-path.md#amendment-read-the-images-of-the-voters-that-stay-before-a-group-ends-m2b-07-december-30-2026), M2B-07).
+
+The leader asks both voters (`Replacement/CheckImage`). Each one knows since when all files of its published image were read whole. If that is more than 10 minutes, or twice as long as its last read took, it reads the image next to its clients, and the command waits. Then:
+
+| The images | What happens |
+| --- | --- |
+| Both whole | The group ends |
+| One damaged | That voter restarts and takes a whole one [from a peer](#rebuild-a-damaged-base-from-a-peer), and the command goes on. If it leads, the other one takes the leadership first |
+| Both damaged, and the replaced voter has a whole one | They are repaired one after the other |
+| None whole | `Refused`, and nothing changes. The message names the node and the files |
+| A damaged voter that a restart could not repair: rebuilds are off or at their limit, or there is no room for another image | It keeps serving, and the command ends with `Unfinished` and the reason |
+
+If the copy in advance fails, the leader looks at the images too, because the copy can only come from a voter that stays.
+
+**While no voter has a whole image** the range still serves, but not for long. The first read, write or compaction that meets a damaged block stops that voter. It finds no peer that can give it a whole image, so it does not come back by itself. If the replaced voter is gone, the whole range stops then. The damaged image and the files of the live store stay on the disk. HisarDB has no tool yet that takes the data out of them (M3-02).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `hisardb.point.image-read.max-age-ms` | 600000 | How long ago the read of an image may have begun when a group ends |
+
+**Limits.** If the replaced voter is gone, the range does not serve while a damaged voter takes its image from the other one. Damage after the read is found only in the next group, by the [read after the start](#going-on-in-the-next-group). A read may be answered from the page cache of the kernel and then says nothing about the disk. An I/O error of the read, unlike a wrong digest, stops the process of the node as every other one ([ADR 0007](../adr/0007-local-storage-io-errors-fail-stop.md)).
+
+| Case | Test |
+| --- | --- |
+| One damaged image: of a follower or the leader, with the replaced voter there or gone | `ReplaceDamagedImageIT` |
+| Both damaged, repaired from the replaced voter | `ReplaceDamagedImageIT` |
+| None whole: refused; then a read stops the range, and neither voter comes back | `ReplaceDamagedImageIT` |
+| Rebuilds are off | `ReplaceDamagedImageIT` |
+| Damage after the read | `ReplaceVoterIT` |
+| Which reads count | `ImageReadTest` |
 
 #### A full disk
 
