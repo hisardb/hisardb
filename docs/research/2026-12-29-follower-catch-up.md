@@ -49,4 +49,4 @@ Read in the bytecode of Ratis 3.2.1:
 
 ## Decision
 
-Rule B, with limits, is proposed as an amendment of [ADR 0003](../adr/0003-follower-checkpoint-install.md), decision 7. The first proposal was rule A. Its review found that it let go one checkpoint too early, and that nothing removed the kept log on a group without writes. It also proposed rule B. A second review found no way in which rule B removes too much, and added how kept log gives way, what counts as kept, and the reserve at a start.
+Rule B, with limits, is an amendment of [ADR 0003](../adr/0003-follower-checkpoint-install.md), decision 7. The maintainer approved it on December 29, 2026, on the condition that the memory of the leader is measured while a follower catches up, and is bounded. The first proposal was rule A. Its review found that it let go one checkpoint too early, and that nothing removed the kept log on a group without writes. It also proposed rule B. A second review found no way in which rule B removes too much, and added how kept log gives way, what counts as kept, and the reserve at a start.

@@ -253,7 +253,7 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2-10 is done** (December 29, 2026): a voter does not run on an ext4 volume that can lose synced writes ([ext4 volumes](features/point-reference.md#ext4-volumes)).
 
-**Resume:** M2-11 on branch `m2-11`, before the first release. An amendment of [ADR 0003](adr/0003-follower-checkpoint-install.md), decision 7, is proposed and not approved: a leader keeps the log that its followers have not confirmed, within limits ([measurement](research/2026-12-29-follower-catch-up.md)). Nothing of it is built except the prototype in `scripts/research/KeptLog.patch`. First action after the approval: the purge on the node's own thread, with tests on a group without writes.
+**Resume:** M2-11 on branch `m2-11`, before the first release. An amendment of [ADR 0003](adr/0003-follower-checkpoint-install.md), decision 7, is approved, on the condition that the memory of the leader is measured while a follower catches up: a leader keeps the log that its followers have not confirmed, within limits ([measurement](research/2026-12-29-follower-catch-up.md)). Nothing of it is built except the prototype in `scripts/research/KeptLog.patch`. First action: the purge on the voter's own thread, with tests on a group without writes. After it comes M2-12, the ext4 loss on the newest mainline kernel; the maintainer sends the report after that.
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
