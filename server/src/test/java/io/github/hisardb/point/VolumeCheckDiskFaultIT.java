@@ -80,7 +80,7 @@ class VolumeCheckDiskFaultIT {
     }
 
     private void refusesANewVoter(String advice) throws IOException {
-        String message = assertThrows(VolumeCheck.UnsafeVolume.class, this::start).getMessage();
+        String message = assertThrows(VolumeCheck.UnsafeVolume.class, () -> start().close()).getMessage();
         System.out.println("M2-10 refused: " + message);
         assertTrue(message.contains(advice) && message.contains(volume.toRealPath().toString()), message);
         try (var left = Files.list(volume)) {
@@ -99,7 +99,7 @@ class VolumeCheckDiskFaultIT {
                 runs(node);
             }
             device.mountWith("defaults");
-            String restart = assertThrows(VolumeCheck.UnsafeVolume.class, this::recover).getMessage();
+            String restart = assertThrows(VolumeCheck.UnsafeVolume.class, () -> recover().close()).getMessage();
             assertTrue(restart.contains("dioread_lock"), restart);
             device.mountWith("dioread_lock");
             try (var node = recover()) {
@@ -111,7 +111,7 @@ class VolumeCheckDiskFaultIT {
                 }
                 assertTrue(node.isFenced(), "the voter stops when the volume loses the option");
             }
-            assertThrows(VolumeCheck.UnsafeVolume.class, this::recover);
+            assertThrows(VolumeCheck.UnsafeVolume.class, () -> recover().close());
             device.mountWith("dioread_lock");
             try (var node = recover()) {
                 runs(node);
@@ -139,7 +139,7 @@ class VolumeCheckDiskFaultIT {
                 runs(node);
             }
             device.setFeature("fast_commit");
-            assertThrows(VolumeCheck.UnsafeVolume.class, this::recover);
+            assertThrows(VolumeCheck.UnsafeVolume.class, () -> recover().close());
             device.setFeature("^fast_commit");
             try (var node = recover()) {
                 runs(node);
@@ -162,7 +162,7 @@ class VolumeCheckDiskFaultIT {
             assertEquals(0, copy.waitFor());
             other.mountWith("defaults");
             device.bind(otherVolume.resolve("raft"), log);
-            String message = assertThrows(VolumeCheck.UnsafeVolume.class, this::recover).getMessage();
+            String message = assertThrows(VolumeCheck.UnsafeVolume.class, () -> recover().close()).getMessage();
             assertTrue(message.contains("dioread_lock"), message);
             other.remount("dioread_lock");
             try (var node = recover()) {
@@ -176,12 +176,14 @@ class VolumeCheckDiskFaultIT {
     @Timeout(300)
     void aHostRefusesTheVolumeForAVoterThatIsPreparedOrTakesACopy() throws Exception {
         int spare = HostCluster.SPARE;
-        try (var device = device("ext4")) {
+        // The sizes of a node are the default ones here. The images take only what is written.
+        try (var device = DiskFaultDevice.create(directory.resolve("image"), volume, 8192, "ext4")) {
             Path spareVolume = Files.createDirectory(volume.resolve("host-" + spare));
-            try (var spareDevice = DiskFaultDevice.create(directory.resolve("spare-image"), spareVolume, 512, "ext4");
+            try (var spareDevice = DiskFaultDevice.create(directory.resolve("spare-image"), spareVolume,
+                            8192, "ext4");
                     var cluster = new HostCluster(volume, 2, properties -> {
                         HostCluster.installing(properties);
-                        checked(properties);
+                        properties.setBoolean(RatisPointNode.VOLUME_CHECK_KEY, true);
                     }, "m")) {
                 cluster.startAll();
                 cluster.fill(0, 1, 20, 500, new java.util.TreeMap<>());

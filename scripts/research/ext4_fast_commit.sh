@@ -16,30 +16,48 @@ show() { # NAME DEVICE
     "mountinfo [$(awk -v d="/dev/$2" '{ for (i = 1; i < NF; i++) if ($i == "-" && $(i + 2) == d) print $(i + 3) }' /proc/self/mountinfo)]"
 }
 
-# A default ACL marks every new file, as a security label does with SELinux.
+# How often five syncs right after a mount show the fast commits. A default ACL marks every new file, as a security label
+# does with SELinux. "new" makes a file for each sync, "same" writes the same byte of one file, "longer" appends to it.
+mounts=50
 mkdir -p "$directory/volume"
-truncate -s 256M "$directory/image"
-mkfs.ext4 -q -O fast_commit "$directory/image"
-for files in 5 1; do
-  sudo mount -o loop,dioread_lock "$directory/image" "$directory/volume"
-  sudo chown "$(id -u)" "$directory/volume"
-  setfacl -d -m u:nobody:rwx "$directory/volume"
-  python3 - "$directory/volume" "$files" <<'P'
+for feature in '^fast_commit' fast_commit; do
+  truncate -s 256M "$directory/image"
+  mkfs.ext4 -q -O "$feature" -E lazy_itable_init=0,lazy_journal_init=0 "$directory/image"
+  for acl in plain acl; do
+    for way in new same longer; do
+      seen=0
+      for ((mount = 0; mount < mounts; mount++)); do
+        sudo mount -o loop,dioread_lock "$directory/image" "$directory/volume"
+        if ((mount == 0)); then
+          sudo chown "$(id -u)" "$directory/volume"
+          if [[ $acl == acl ]]; then setfacl -d -m u:nobody:rwx "$directory/volume"; else setfacl -k "$directory/volume"; fi
+        fi
+        python3 - "$directory/volume" "$way" <<'P'
 import os, sys
-files = int(sys.argv[2])
-for number in range(files):
-    path = os.path.join(sys.argv[1], "check")
+path = os.path.join(sys.argv[1], "check")
+def create():
     handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     os.unlink(path)
-    for _ in range(5 // files):
-        os.pwrite(handle, b"x", 0)
-        os.fsync(handle)
-    os.close(handle)
+    return handle
+handle = create()
+for sync in range(5):
+    if sys.argv[2] == "new" and sync:
+        os.close(handle)
+        handle = create()
+    if sys.argv[2] != "new":
+        os.pwrite(handle, b"x", sync if sys.argv[2] == "longer" else 0)
+    os.fsync(handle)
+os.close(handle)
 P
-  show "fast_commit with an ACL, 5 syncs of $files files" "$(basename "$(findmnt -n -o SOURCE "$directory/volume")")"
-  sudo umount "$directory/volume"
+        device=$(basename "$(findmnt -n -o SOURCE "$directory/volume")")
+        if ! grep -q '^0 commits' "/proc/fs/ext4/$device/fc_info"; then seen=$((seen + 1)); fi
+        sudo umount "$directory/volume"
+      done
+      echo "FOUND $feature, $acl, $way: in $seen of $mounts mounts"
+    done
+  done
+  rm "$directory/image"
 done
-rm "$directory/image"
 
 for feature in '^fast_commit' fast_commit; do
   for option in defaults dioread_lock nodelalloc data=journal; do

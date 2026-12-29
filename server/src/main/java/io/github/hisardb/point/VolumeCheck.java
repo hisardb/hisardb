@@ -74,7 +74,8 @@ final class VolumeCheck {
                 return new Synced() {
                     @Override
                     public void sync() throws IOException {
-                        file.write(ByteBuffer.wrap(new byte[1]), 0);
+                        // The size has to change. Else a quick sync may find nothing to commit, which does not count.
+                        file.write(ByteBuffer.wrap(new byte[1]), file.size());
                         file.force(true);
                     }
 
@@ -98,7 +99,7 @@ final class VolumeCheck {
 
     /** A file that exists only for the check. */
     interface Synced extends AutoCloseable {
-        /** Writes one byte and syncs. */
+        /** Makes the file one byte longer and syncs. */
         void sync() throws IOException;
 
         @Override
