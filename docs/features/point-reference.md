@@ -1586,9 +1586,25 @@ Limits:
 - **Deleted values return only through a compaction.** RocksDB's default triggers start one after large Deletes, but not always after smaller ones: Deletes of 40 or 80 MiB in a 400 MiB store freed nothing ([measurements](../research/2026-12-21-space-test-failures.md#when-no-compaction-runs)). Below Normal the voter therefore compacts deleted and overwritten values itself, in bounded steps that start only if they fit above `R` (M1-27, [ADR 0009 F](../adr/0009-checkpoint-off-the-apply-path.md#f-compacting-deleted-and-overwritten-values-below-normal)). A step needs from about 400 to 920 MiB above `R` with the default sizes. With less room, for example with an `H` below about 400 MiB, no step may fit; the voter logs that and stays Low until space is freed.
 - A RocksDB WAL reserves about 1.1 times the write buffer (about 70 MiB with the defaults) with `fallocate` when it is created, and a checkpoint asked for below Normal flushes and starts a new WAL. One such reservation can move a node from Low to Critical at once. The 1 GiB defaults count two of them; the disk fault test, whose sizes are smaller, shows the jump.
 - The leader's levels protect the followers only when their volumes are the same size and their use is close; a follower that still runs out fails stop. Follower levels reported to the leader are a follow-up.
-- **ext4 can lose synced writes with its default options.** On Linux 7.0 and later, ext4 can zero data that it has just written, although `fsync` succeeds. It needs a volume that is nearly full, or that was until files were deleted: the loss also happened with more than 1.1 GiB free ([measurement](../research/2026-12-29-nearly-full-ext4.md)). HisarDB finds such a table or entry by its checksum and stops, but if a majority loses the same acknowledged entry, it is gone. Mount ext4 with `dioread_lock`, which had no loss and no cost in the measurement, or use XFS. The start does not check this yet (M2-10).
+- **ext4 can lose synced writes with its default options.** On Linux 7.0 and later, ext4 can zero data that it has just written, although `fsync` succeeds. It needs a volume that is nearly full, or that was until files were deleted: the loss also happened with more than 1.1 GiB free ([measurement](../research/2026-12-29-nearly-full-ext4.md)). HisarDB finds such a table or entry by its checksum and stops, but if a majority loses the same acknowledged entry, it is gone. So a voter runs only on an ext4 volume that avoids this ([below](#ext4-volumes)).
 - **Voters that start one after the other.** Each entry at the end of the log that is not committed yet counts with the size of the largest one, about 1.1 MiB. A node that is short by less than 2.5 times their sum may need another node before its last voters start. A voter that has replayed counts with one write-ahead log. Its next flush can take one memtable more, which the slack in the factor of 2.5 covers.
 - A voter that has ended and waits for room after a restart cannot be deleted before it has started (M2-09).
+
+### ext4 volumes
+
+A voter refuses to start on an ext4 volume that can lose synced writes (M2-10, [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md)). This holds for new voters and restarts, on every kernel version. The volume must
+
+- be mounted with `dioread_lock` (recommended) or `nodelalloc`, for example `mount -o dioread_lock`, or `mountOptions: [dioread_lock]` in a Kubernetes StorageClass. `tune2fs -E mount_opts=dioread_lock <device>` makes it a default of the volume where the mount options cannot be set.
+- not use fast commits. `tune2fs -O ^fast_commit <device>` turns them off while the volume is not mounted. `mkfs.ext4` leaves them off by default.
+- not be mounted with `buffered_iomap`, an option of Linux 7.4.
+
+The error names the volume and what to change. The voter's data stays as it is, and the voter starts once the volume meets the requirement. The check covers everything that is mounted or linked below the voter's directory, such as a Raft log on a volume of its own. While the voter runs, it looks again with every sample of the free space. If the volume was mounted anew with other options, it fails stop with `The volume of the voter does not keep synced writes any more`.
+
+XFS and other local filesystems start without a check. On an overlay or a network filesystem the voter logs a warning, because it cannot see what is below. It also logs one if it cannot read `/proc/fs/ext4/<device>/options`. Then it knows only the options that differ from the defaults of the volume, and does not see fast commits.
+
+Evidence: `VolumeCheckTest` checks the rule against files as the kernel shows them. `VolumeCheckDiskFaultIT` checks it on real volumes: refused starts that leave nothing behind, a restart, a volume mounted anew while the voter runs, fast commits that are turned off, a Raft log on another volume, and XFS.
+
+Limits: writes between a new mount and the next sample are not protected. With `dioread_lock` and not one free block left, the reserve of ext4 included, some kernels can still drop written data without an error by their source; it did not happen in the measurements. `HISARDB_TEST_ANY_VOLUME=1` in the environment turns the check off. It is for tests only.
 
 ## Power-loss cuts
 
@@ -1618,7 +1634,7 @@ Evidence: all 33 disk fault tests passed in [run 48118906001](https://github.com
 Limits:
 
 - A dm-flakey cut drops what had not reached the device when the table changed. Writeback may already have written some unsynced data, so a cut shows a legal outcome of a power loss, not the worst one. Each cut follows the kill within 0.4 s, but data older than `vm.dirty_expire_centisecs` (30 s) may already have been written back, and the ext4 journal commit interval was the default. That is probably why the install suite's pointer rename survived at `POINTER_SWITCHED` while the checkpoint suite's did not; this is an inference, not traced. Enumerating every flush point would need dm-log-writes.
-- One kernel (the Azure variant) and ext4 with default mount options. The AWS kernel ran only the probe.
+- One kernel (the Azure variant) and ext4 with default mount options; since M2-10 with `dioread_lock`. The AWS kernel ran only the probe.
 - A partially durable purge was not produced: each purge cut kept either all old segments or none.
 - The power loss hits one voter at a time. A correlated loss of a majority was not tested.
 

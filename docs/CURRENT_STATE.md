@@ -251,7 +251,7 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2B-03, M2B-04 and M2B-05 are done** (December 26, 2026): an operator replaces a voter with one command, deletes what is left behind, and nodes and clients find the range where it is now ([replacing a voter](features/point-reference.md#replacing-a-voter)).
 
-**Resume:** M2-10 on branch `m2-10`: the cause of the ext4 loss is found, and no floor of free space prevents it ([note](research/2026-12-29-nearly-full-ext4.md)). The maintainer decides on the proposed amendment of [ADR 0006](adr/0006-storage-failure-restart-and-disk-full.md): a voter starts on ext4 only with `dioread_lock` or `nodelalloc`. Then build the check. M2-08 is done and on `main`. Before the first release: M2-10, M2-11, M2B-07, M2B-08, M1-62, M2-05 and M3-06. Other Ready work: M2-09, M1-60, M1-49 and M1-50.
+**Resume:** M2-10 on branch `m2-10`: the maintainer approved the amendment of [ADR 0006](adr/0006-storage-failure-restart-and-disk-full.md), with fast commits covered. `VolumeCheck` refuses ext4 without `dioread_lock` or `nodelalloc`, and with fast commits. Left: the independent review, CI and Disk faults, then `main`. Next is M2-11. M2-08 is done and on `main`.
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

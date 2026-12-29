@@ -75,9 +75,26 @@ Runs [52468218864](https://github.com/hisardb/hisardb/actions/runs/52468218864),
 
 With the default options five of six such runs with 48 voters had ended with a damaged table.
 
-## Proposal
+## Fast commits
 
-The text is in [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md), amendment of M2-10. In short: a voter does not start on ext4 unless the volume is mounted with `dioread_lock` or `nodelalloc`, whatever the kernel. The two rules of M2-08 for a node below its reserve stay as they are, because this requirement holds for them too.
+The maintainer pointed to CVE-2026-157505. ext4 with the feature `fast_commit` can bring a synced block back as zeros after a crash, and exactly with the two options that avoid the loss above. When a write converts part of a reserved extent, ext4 may zero its neighbors and mark them as written too. Fast commits do not record these. A later write to such a neighbor changes no mapping, so its `fsync` records nothing about it, and the replay after a crash still finds it reserved. The repair is [cd169c27f0ab](https://github.com/torvalds/linux/commit/cd169c27f0ab) (6.18.69 and 7.3.10). On December 29, 2026 we did not find its title in the branches 5.10, 5.15, 6.1, 6.6, 6.12 and 7.0 to 7.2. The write-ahead log of RocksDB writes into reserved space, so it can meet this.
+
+[`ext4_fast_commit.sh`](../../scripts/research/ext4_fast_commit.sh) writes and syncs two blocks as the commit message describes, and mounts a copy of the image as it was right after the last `fsync` ([52477928026](https://github.com/hisardb/hisardb/actions/runs/52477928026)). One run for each cell; the result was the same on 7.0.0-1020-azure, 7.0.0-1024-azure and 6.8.0-1077-azure.
+
+| Options | Without fast commits | With fast commits |
+| --- | --- | --- |
+| default | both blocks kept | both blocks kept |
+| `dioread_lock` | both blocks kept | **the second block came back as zeros** |
+| `nodelalloc` | both blocks kept | **the second block came back as zeros** |
+| `data=journal` | both blocks kept | both blocks kept (ext4 turns fast commits off then) |
+
+So ext4 needs one of the two options and no fast commits.
+
+**How to see them.** Neither `/proc/fs/ext4/<device>/options` nor `mountinfo` showed the feature on these kernels. By the source, the first lists it as `fc_debug_force`, and only if the kernel was built with `CONFIG_EXT4_DEBUG`. The counters in `/proc/fs/ext4/<device>/fc_info` show it once something was synced: after three syncs of an empty file without a name, they had 2 commits with fast commits, and 0 without. The number of ineligible commits is no sign: by the source, 5.10 to 5.16 raise it without fast commits too.
+
+## Decision
+
+The maintainer approved the requirement on December 29, 2026, with the condition that it covers fast commits. The text is in [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md), amendment of M2-10. In short: a voter does not start on ext4 unless the volume is mounted with `dioread_lock` or `nodelalloc` and uses no fast commits, whatever the kernel. The two rules of M2-08 for a node below its reserve stay as they are, because this requirement holds for them too.
 
 Alternatives:
 
