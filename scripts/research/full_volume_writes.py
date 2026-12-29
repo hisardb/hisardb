@@ -5,6 +5,9 @@ voters, tables held pages of zeros that nobody wrote. See docs/research/2026-12-
 
 Arguments: DIRECTORY SECONDS LEFT_MIB PREALLOCATE(0|1) SYNC(0|1). Before a file is read again its pages leave the memory,
 so that the volume has to answer. With SYNC each file is synced before it is closed. Prints each difference and a summary.
+
+The environment may change more (M2-10): WRITERS (24), FILE_MIB (7), and FLOOR_MIB. With a floor a file is begun only if
+the volume keeps that much free after it and after all files that are being written.
 """
 import collections
 import ctypes
@@ -20,7 +23,9 @@ KEEP_SIZE = 1
 # SYNC_FILE_RANGE_WAIT_BEFORE, _WRITE and _WAIT_AFTER: it writes the pages, and reports no lost space like fsync does.
 WRITE_PAGES = 7
 PUNCH_HOLE = 2
-WRITERS = 24
+WRITERS = int(os.environ.get("WRITERS", "24"))
+FILE = int(os.environ.get("FILE_MIB", "7")) * MIB
+FLOOR = int(os.environ.get("FLOOR_MIB", "-1")) * MIB
 KEPT = 3
 root, seconds, left, preallocate = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]) * MIB, sys.argv[4] == "1"
 sync = sys.argv[5] == "1"
@@ -29,6 +34,8 @@ libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_l
 libc.sync_file_range.argtypes = [ctypes.c_int, ctypes.c_long, ctypes.c_long, ctypes.c_uint]
 counts = collections.Counter()
 least = [1 << 60]
+being_written = [0]
+room = threading.Lock()
 
 
 def free():
@@ -36,6 +43,20 @@ def free():
     bytes_free = found.f_bavail * found.f_frsize
     least[0] = min(least[0], bytes_free)
     return bytes_free
+
+
+def begin():
+    """Whether a file may be begun. What the others will still take is not free."""
+    with room:
+        if FLOOR >= 0 and free() - being_written[0] - (FILE + MIB) < FLOOR:
+            return False
+        being_written[0] += FILE + MIB
+        return True
+
+
+def written():
+    with room:
+        being_written[0] -= FILE + MIB
 
 
 def fallocate(fd, mode, at, length):
@@ -48,22 +69,24 @@ def write(path, data):
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     try:
         if preallocate:
-            fallocate(fd, KEEP_SIZE, 0, 8 * MIB)
+            fallocate(fd, KEEP_SIZE, 0, FILE + MIB)
         for at in range(0, len(data), MIB):
             part = memoryview(data)[at:at + MIB]
             while part:
                 part = part[os.write(fd, part):]
         os.ftruncate(fd, len(data))
         if preallocate:
-            fallocate(fd, KEEP_SIZE | PUNCH_HOLE, len(data), 8 * MIB)
+            fallocate(fd, KEEP_SIZE | PUNCH_HOLE, len(data), FILE + MIB)
         if sync:
             os.fsync(fd)
     finally:
         os.close(fd)
 
 
-def compare(path, data, when):
+def compare(path, data, when, begun=0.0):
     with open(path, "rb") as file:
+        found = os.fstat(file.fileno())
+        place = f"{os.major(found.st_dev)}:{os.minor(found.st_dev)}:{found.st_ino}"
         if libc.sync_file_range(file.fileno(), 0, 0, WRITE_PAGES) != 0:
             counts[f"write-back failed with {errno.errorcode[ctypes.get_errno()]}"] += 1
         os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
@@ -74,7 +97,8 @@ def compare(path, data, when):
     pages = [at for at in range(0, len(data), PAGE) if found[at:at + PAGE] != data[at:at + PAGE]]
     zeros = sum(not any(found[at:at + PAGE]) for at in pages)
     print(f"DIFFERENT {when}: {path}, {len(found)} of {len(data)} bytes, {len(pages)} pages from {pages[0]} to {pages[-1]},"
-          f" {zeros} of them zeros, free {free() // MIB} MiB", flush=True)
+          f" {zeros} of them zeros, free {free() // MIB} MiB, inode {place}, from {begun:.6f} to {time.monotonic():.6f}",
+          flush=True)
 
 
 def writer(number, until):
@@ -83,11 +107,24 @@ def writer(number, until):
     while time.monotonic() < until:
         turn += 1
         path = os.path.join(root, f"table-{number}-{turn}")
-        data = os.urandom(7 * MIB + 1000 * number + turn)
+        if not begin():
+            counts["waited"] += 1
+            if kept:
+                old, data = kept.popleft()
+                compare(old, data, "later")
+                os.unlink(old)
+            else:
+                time.sleep(0.05)
+            continue
+        data = os.urandom(FILE + 1000 * number + turn)
+        begun = time.monotonic()
         try:
-            write(path, data)
+            try:
+                write(path, data)
+            finally:
+                written()
             counts["written"] += 1
-            compare(path, data, "at once")
+            compare(path, data, "at once", begun)
             kept.append((path, data))
         except OSError as failed:
             if failed.errno != errno.ENOSPC:

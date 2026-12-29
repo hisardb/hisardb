@@ -35,6 +35,7 @@ on:
           - MarkWrite
           - ReplacementPause
           - VoterSpace
+          - FullVolume
       sizes:
         description: 'Comma-separated store sizes in MiB, or numbers of groups (GroupCountProbe)'
         default: '1024,4096'
@@ -73,7 +74,7 @@ on:
         type: string
 
       series:
-        description: 'SnapshotAcceptance: a JSON list of "MODE NODES ROUND_TRIP_US", each with samples as the number of machines. VoterSpace: a JSON list of "VOTERS LIVE_MIB VALUE_BYTES SECONDS JVM_PROPERTIES"'
+        description: 'SnapshotAcceptance: a JSON list of "MODE NODES ROUND_TRIP_US", each with samples as the number of machines. VoterSpace: a JSON list of "VOTERS LIVE_MIB VALUE_BYTES SECONDS JVM_PROPERTIES". FullVolume: a JSON list of "SECONDS LEFT_MIB VARIABLES", see the job'
         default: '["load 3 2000"]'
         type: string
       node_options:
@@ -91,6 +92,7 @@ jobs:
       && inputs.probe != 'SnapshotAcceptance'
       && inputs.probe != 'MarkWrite' && inputs.probe != 'ScanPageLoad' && inputs.probe != 'ReplacementPause'
       && inputs.probe != 'VoterSpace'
+      && inputs.probe != 'FullVolume'
     name: Checkpoint cost (Linux x86-64, JDK 25)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
@@ -455,6 +457,64 @@ jobs:
           grep -h -A12 -e 'Publishing a checkpoint failed' -e 'No space' /tmp/voter-space-*.log | head -n 80
           for console in /tmp/voter-space-*.log; do grep -v -e '^SLF4J' -e '^WARNING' "$console" | tail -n 60 | cut -c1-400; done
           for stack in "$RUNNER_TEMP"/stack-*; do echo "Stack $stack"; head -c 150000 "$stack"; done
+
+  # Whether a nearly full volume keeps what is written to it (M2-10). No HisarDB code. VARIABLES are those of
+  # full_volume_writes.py and FS=ext4|xfs, MOUNT=OPTIONS, SPACE=0|1 (take the space of a file before it is written),
+  # SYNC=0|1, OS=22|24|26, TRACE=1 (show what ext4 zeroes).
+  full-volume:
+    if: inputs.probe == 'FullVolume'
+    name: Full volume, ${{ matrix.series }} (Linux x86-64)
+    runs-on: ${{ contains(matrix.series, 'OS=22') && 'ubuntu-22.04' || contains(matrix.series, 'OS=26') && 'ubuntu-26.04' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        series: ${{ fromJSON(inputs.series) }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure
+        shell: bash
+        env:
+          SERIES: ${{ matrix.series }}
+        run: |
+          read -r seconds left variables <<< "$SERIES"
+          # shellcheck disable=SC2163
+          for variable in $variables; do export "$variable"; done
+          uname -r; nproc; free -m
+          for volume in 0 1 2; do
+            image="$RUNNER_TEMP/image-$volume"
+            truncate -s 4G "$image"
+            if [[ ${FS:-ext4} == xfs ]]; then mkfs.xfs -q "$image"; else
+              mkfs.ext4 -q -m 0 -E lazy_itable_init=0,lazy_journal_init=0 "$image"
+            fi
+            mkdir "$RUNNER_TEMP/volume-$volume"
+            sudo mount -o "loop,${MOUNT:-discard}" "$image" "$RUNNER_TEMP/volume-$volume"
+            sudo chown "$(id -u)" "$RUNNER_TEMP/volume-$volume"
+          done
+          if [[ ${TRACE:-0} == 1 ]]; then
+            { sudo apt-get update && sudo apt-get install -y bpftrace; } > /dev/null 2>&1
+            grep ext4 "/lib/modules/$(uname -r)/modules.builtin" || true
+            sudo bpftrace scripts/research/ext4_zeroed_writes.bt > "$RUNNER_TEMP/trace.txt" 2>&1 &
+            sleep 20; head -n 20 "$RUNNER_TEMP/trace.txt"
+          fi
+          running=()
+          for volume in 0 1 2; do
+            python3 scripts/research/full_volume_writes.py "$RUNNER_TEMP/volume-$volume" "$seconds" "$left" "${SPACE:-1}" \
+              "${SYNC:-1}" > "$RUNNER_TEMP/result-$volume.txt" 2>&1 &
+            running+=($!)
+          done
+          wait "${running[@]}"
+          cat "$RUNNER_TEMP"/result-*.txt > "$RUNNER_TEMP/result.txt"
+          head -n 40 "$RUNNER_TEMP/result.txt"; grep '^RAW' "$RUNNER_TEMP/result.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ ${TRACE:-0} == 1 ]]; then
+            sudo pkill -INT bpftrace; sleep 5
+            python3 scripts/research/ext4_zeroed_writes.py "$RUNNER_TEMP/trace.txt" "$RUNNER_TEMP/result.txt" | tail -n 60
+            grep -v '^ZERO' "$RUNNER_TEMP/trace.txt" | head -n 250
+          fi
+          sudo dmesg | tail -n 5; findmnt -t ext4,xfs -o TARGET,SOURCE,FSTYPE,OPTIONS
 
   # What large pages of a scan cost the Gets and Puts of the same group (M2-07). samples is the number of machines.
   scan-page-load:

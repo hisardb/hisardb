@@ -1,0 +1,34 @@
+// Shows when ext4 gives up splitting an extent and zeroes the rest of it instead (M2-10).
+// See docs/research/2026-12-29-nearly-full-ext4.md. For Linux 7.0, where ext4_issue_zeroout has these arguments.
+// Each line: ZERO time device inode first-block blocks free dirty reserved task. The numbers of blocks are the global
+// parts of counters that each processor keeps too, so they are off by up to a few hundred blocks.
+
+kprobe:ext4_issue_zeroout
+{
+    $inode = (struct inode *)arg0;
+    $ext4 = (struct ext4_sb_info *)$inode->i_sb->s_fs_info;
+    printf("ZERO %llu %d:%d:%llu %llu %llu %lld %lld %lld %s\n", nsecs, $inode->i_sb->s_dev >> 20,
+        $inode->i_sb->s_dev & 0xfffff, $inode->i_ino, arg1, arg3, $ext4->s_freeclusters_counter.count,
+        $ext4->s_dirtyclusters_counter.count, $ext4->s_resv_clusters.counter, comm);
+    @zeroed_from[kstack(9)] = count();
+}
+
+kprobe:ext4_mb_new_blocks
+{
+    @result[tid] = arg2;
+}
+
+kretprobe:ext4_mb_new_blocks
+/@result[tid]/
+{
+    $error = *(int32 *)kptr(@result[tid]);
+    if ($error < 0) {
+        @failed[$error, kstack(7)] = count();
+    }
+    delete(@result[tid]);
+}
+
+END
+{
+    clear(@result);
+}
