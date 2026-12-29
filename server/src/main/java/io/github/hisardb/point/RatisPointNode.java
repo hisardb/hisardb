@@ -244,7 +244,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         Path log = directory.resolve("raft");
         var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
         // Before anything is written, so that a refused new voter leaves nothing behind.
-        var limits = hosting == null ? ProcessLimits.single() : hosting.limits();
+        var limits = hosting == null ? ProcessLimits.single(raftProperties) : hosting.limits();
         var volumeCheck = requireVolume(directory, raftProperties, limits, limitsKey(group, ownership), !existing);
         var debtLimits = replayDebtLimits(raftProperties);
         VoterGenesis owner = existing ? VoterGenesis.open(directory, localId, group, incarnation, ownership)
@@ -1166,6 +1166,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         } finally {
             // Only this thread notes them, so nothing notes them again.
             stateMachine.releaseLogEntries();
+            stateMachine.releaseUnapplied();
             if (limits != null) {
                 limits.keptLog().leave(limitsKey);
             }

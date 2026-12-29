@@ -39,8 +39,8 @@ final class ProcessLimits implements AutoCloseable {
 
     /** The entries that the logs of all voters may hold before some of them take a checkpoint ({@link LogEntries}). */
     static final String LOG_ENTRIES_KEY = "hisardb.point.process.log-entries";
-    /** The entries that one voter's log may hold beyond what it applied. The patched {@code RaftServerImpl} reads it. */
-    static final String UNAPPLIED_ENTRIES_KEY = "hisardb.raft.server.unapplied-entries.max";
+    /** The committed entries that all voters may hold without having applied them ({@link UnappliedEntries}). */
+    static final String UNAPPLIED_ENTRIES_KEY = "hisardb.point.process.unapplied-entries";
 
     static final long DEFAULT_LOG_ENTRIES = 1_000_000;
 
@@ -83,6 +83,7 @@ final class ProcessLimits implements AutoCloseable {
     private final java.util.Map<String, Long> syncedVolumes = new java.util.concurrent.ConcurrentHashMap<>();
     private final LogEntries logEntries;
     private final KeptLog keptLog;
+    private final UnappliedEntries unapplied;
     private final RestartRoom restarts;
     /** Free bytes that arriving images will still use, and that nobody else may count on. Written under this. */
     private volatile long claimed;
@@ -131,10 +132,12 @@ final class ProcessLimits implements AutoCloseable {
         }
     }
 
-    private ProcessLimits(int voters, StoreMemory memory, int checkpoints, LogEntries logEntries, KeptLog keptLog) {
+    private ProcessLimits(int voters, StoreMemory memory, int checkpoints, LogEntries logEntries, KeptLog keptLog,
+            UnappliedEntries unapplied) {
         this.voters = voters;
         this.logEntries = logEntries;
         this.keptLog = keptLog;
+        this.unapplied = unapplied;
         this.memory = memory;
         this.checkpoints = new Turns(checkpoints);
         this.restarts = new RestartRoom(voters, memory, () -> claimed, System::nanoTime);
@@ -143,8 +146,16 @@ final class ProcessLimits implements AutoCloseable {
 
     /** For a voter that has the process for itself: nothing is divided, and RocksDB and Ratis keep their defaults. */
     static ProcessLimits single() {
+        return single(new RaftProperties());
+    }
+
+    static ProcessLimits single(RaftProperties properties) {
         return new ProcessLimits(1, StoreMemory.DEFAULTS, 1, LogEntries.unlimited(),
-                new KeptLog(KeptLog.DEFAULT_MAX_ENTRIES, System::nanoTime));
+                new KeptLog(KeptLog.DEFAULT_MAX_ENTRIES, System::nanoTime), unapplied(properties));
+    }
+
+    private static UnappliedEntries unapplied(RaftProperties properties) {
+        return new UnappliedEntries(positive(properties, UNAPPLIED_ENTRIES_KEY, UnappliedEntries.DEFAULT_MAX));
     }
 
     static ProcessLimits shared(int voters, RaftProperties properties) {
@@ -165,17 +176,8 @@ final class ProcessLimits implements AutoCloseable {
         RocksDB.loadLibrary();
         return new ProcessLimits(voters, new StoreMemory(new LRUCache(cache, -1, false, 0.5), memtables / voters),
                 checkpoints, new LogEntries(entries, System::nanoTime), new KeptLog(
-                        positive(properties, KEPT_ENTRIES_KEY, KeptLog.DEFAULT_MAX_ENTRIES), System::nanoTime));
-    }
-
-    /**
-     * Sets how many entries each voter's log may hold that it has not applied (M1-66). Only a checkpoint shortens a log,
-     * and a checkpoint covers what is applied. A voter at the limit takes no entries until it has applied some.
-     */
-    static void divideUnapplied(int voters, RaftProperties properties) {
-        if (properties.get(UNAPPLIED_ENTRIES_KEY) == null) {
-            properties.setLong(UNAPPLIED_ENTRIES_KEY, positive(properties, LOG_ENTRIES_KEY, DEFAULT_LOG_ENTRIES) / voters);
-        }
+                        positive(properties, KEPT_ENTRIES_KEY, KeptLog.DEFAULT_MAX_ENTRIES), System::nanoTime),
+                unapplied(properties));
     }
 
     /**
@@ -221,6 +223,10 @@ final class ProcessLimits implements AutoCloseable {
 
     LogEntries logEntries() {
         return logEntries;
+    }
+
+    UnappliedEntries unapplied() {
+        return unapplied;
     }
 
     KeptLog keptLog() {

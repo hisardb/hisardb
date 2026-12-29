@@ -94,7 +94,8 @@ class UnappliedEntriesIT {
             long most = unapplied(cluster.node(follower, 0));
             System.out.printf("Not applied %d of at least 400, written in %d ms%n", most,
                     (System.nanoTime() - began) / 1_000_000);
-            assertTrue(most <= LIMIT, "not applied: " + most);
+            // What was on its way when the limit was reached is on top.
+            assertTrue(most < LIMIT + 200, "not applied: " + most);
             assertTrue(most > LIMIT - 40, "not applied: " + most);
             assertEquals(leader, cluster.awaitLeader(0, -1), "nobody else took the lead");
             began = System.nanoTime();
@@ -137,6 +138,37 @@ class UnappliedEntriesIT {
             assertTrue(millis > 2_000, "nobody could commit it before");
             later.join();
             cluster.fill(0, 306, 300, 100, written);
+            cluster.requireAll(0, written);
+        }
+    }
+
+    /**
+     * After a restart of all voters the logs hold far more entries than the limit, and nobody knows that they are
+     * committed. The new leader commits them only once a follower took an entry of its own, so nobody may refuse that.
+     */
+    @Test
+    @Timeout(120)
+    void aGroupThatRestartsWithMoreThanTheLimitGoesOn() throws Exception {
+        try (var cluster = new HostCluster(directory, 1, UnappliedEntriesIT::limited)) {
+            cluster.startAll();
+            var written = new TreeMap<String, String>();
+            cluster.fill(0, 0, 250, 100, written);
+            // One voter misses the end, so it needs entries past what it has not applied.
+            int away = (cluster.awaitLeader(0, -1) + 1) % HostCluster.HOSTS;
+            cluster.hosts[away].close();
+            cluster.hosts[away] = null;
+            cluster.fill(0, 250, 250, 100, written);
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                if (host != away) {
+                    cluster.hosts[host].close();
+                    cluster.hosts[host] = null;
+                }
+            }
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                cluster.recover(host);
+            }
+            cluster.fill(0, 500, 5, 100, written);
+            cluster.awaitQuiet();
             cluster.requireAll(0, written);
         }
     }

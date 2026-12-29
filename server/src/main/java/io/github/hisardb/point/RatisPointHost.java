@@ -285,7 +285,6 @@ final class RatisPointHost implements AutoCloseable {
         Consumer<RaftProperties> tuning = properties -> {
             given.accept(properties);
             ProcessLimits.divideLogCache(voters, properties);
-            ProcessLimits.divideUnapplied(voters, properties);
         };
         Path nothing = directory.resolve("no-raft-storage");
         var properties = RatisPointNode.properties(nothing, port, tuning);

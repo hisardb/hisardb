@@ -24,7 +24,8 @@ import org.apache.ratis.statemachine.TransactionContext;
 import org.apache.ratis.statemachine.impl.BaseStateMachine;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 
-final class RatisPointStateMachine extends BaseStateMachine {
+final class RatisPointStateMachine extends BaseStateMachine
+        implements org.apache.ratis.server.impl.UnappliedLimit {
     private volatile RocksPointStore store;
     private final Set<RaftPeerProto> voters;
     private final com.google.protobuf.ByteString incarnation;
@@ -1634,6 +1635,32 @@ final class RatisPointStateMachine extends BaseStateMachine {
         long covered = base == null ? 0 : base.getIndex();
         long entries = Math.max(0, applied - covered);
         return limits.logEntries().hold(this, covered, entries) && pending == null;
+    }
+
+    /** The last entry that this voter knew to be committed when a leader last sent it entries. */
+    private final java.util.concurrent.atomic.AtomicLong committedSeen = new java.util.concurrent.atomic.AtomicLong();
+    private volatile boolean unappliedReleased;
+
+    /** Ratis asks before a follower's log takes entries (M1-66), under the monitor of its server. Takes no lock here. */
+    @Override
+    public boolean takesEntries(long committed) {
+        committedSeen.accumulateAndGet(committed, Math::max);
+        boolean takes = limits.unapplied().takes(this, this::unapplied);
+        if (unappliedReleased) {
+            // Ratis may still ask while the voter ends.
+            limits.unapplied().release(this);
+        }
+        return takes;
+    }
+
+    /** Not {@link #storedIndex}, which stands still once the group has ended. */
+    private long unapplied() {
+        return Math.max(0, committedSeen.get() - getLastAppliedTermIndex().getIndex());
+    }
+
+    void releaseUnapplied() {
+        unappliedReleased = true;
+        limits.unapplied().release(this);
     }
 
     /** The voter has ended, so its log takes no memory any more. */
