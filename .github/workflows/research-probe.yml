@@ -37,6 +37,7 @@ on:
           - VoterSpace
           - FullVolume
           - LeaderMemory
+          - WriteVariants
           - MainlineExt4
       sizes:
         description: 'Comma-separated store sizes in MiB, or numbers of groups (GroupCountProbe)'
@@ -76,7 +77,7 @@ on:
         type: string
 
       series:
-        description: 'SnapshotAcceptance: a JSON list of "MODE NODES ROUND_TRIP_US", each with samples as the number of machines. VoterSpace: a JSON list of "VOTERS LIVE_MIB VALUE_BYTES SECONDS JVM_PROPERTIES". FullVolume: a JSON list of "SECONDS LEFT_MIB VARIABLES", see the job. LeaderMemory: a JSON list of JVM options. MainlineExt4: a JSON list of "REF SECONDS LEFT_MIB MOUNT_OPTIONS..."'
+        description: 'SnapshotAcceptance: a JSON list of "MODE NODES ROUND_TRIP_US", each with samples as the number of machines. VoterSpace: a JSON list of "VOTERS LIVE_MIB VALUE_BYTES SECONDS JVM_PROPERTIES". FullVolume: a JSON list of "SECONDS LEFT_MIB VARIABLES", see the job. LeaderMemory: a JSON list of JVM options. WriteVariants: a JSON list of "BASE_REF ROUNDS VALUE_BYTES SEQUENTIAL CONCURRENT IN_FLIGHT". MainlineExt4: a JSON list of "REF SECONDS LEFT_MIB MOUNT_OPTIONS..."'
         default: '["load 3 2000"]'
         type: string
       node_options:
@@ -98,7 +99,7 @@ jobs:
       && inputs.probe != 'SnapshotAcceptance'
       && inputs.probe != 'MarkWrite' && inputs.probe != 'ScanPageLoad' && inputs.probe != 'ReplacementPause'
       && inputs.probe != 'VoterSpace'
-      && inputs.probe != 'FullVolume' && inputs.probe != 'LeaderMemory'
+      && inputs.probe != 'FullVolume' && inputs.probe != 'LeaderMemory' && inputs.probe != 'WriteVariants'
       && inputs.probe != 'MainlineExt4'
     name: Checkpoint cost (Linux x86-64, JDK 25)
     runs-on: ubuntu-24.04
@@ -584,6 +585,54 @@ jobs:
             -cp "server/target/test-classes:server/target/classes:protocol/target/classes:$(cat "$RUNNER_TEMP/cp.txt")" \
             io.github.hisardb.point.LeaderMemoryProbe /dev/shm/volume 2>&1 | tee "$RUNNER_TEMP/result.txt" | tail -n 60 | cut -c1-600
           grep PROBE "$RUNNER_TEMP/result.txt" >> "$GITHUB_STEP_SUMMARY"
+
+  # The write rate of this commit beside that of another one, in turns on the same machine (M1-66). The volume is in
+  # memory, so that syncs do not hide a difference.
+  write-variants:
+    if: inputs.probe == 'WriteVariants'
+    name: Write variants, ${{ matrix.series }} (Linux x86-64, JDK 25)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        series: ${{ fromJSON(inputs.series) }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Set up JDK 25 and the Maven dependency cache
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Build both and measure
+        shell: bash
+        env:
+          SERIES: ${{ matrix.series }}
+        run: |
+          read -r base rounds value sequential concurrent flight <<< "$SERIES"
+          git worktree add -q "$RUNNER_TEMP/base" "origin/$base"
+          declare -A tree=([base]="$RUNNER_TEMP/base" [this]="$PWD")
+          for x in base this; do
+            (cd "${tree[$x]}" && git log --oneline -1 && mvn -B -ntp -q -pl server -am test-compile \
+              dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile="$RUNNER_TEMP/$x.txt")
+          done
+          for ((i = 1; i <= rounds; i++)); do
+            if ((i % 2)); then order="base this"; else order="this base"; fi
+            for x in $order; do
+              data=$(mktemp -d /dev/shm/volume.XXXX)
+              line=$(cd "${tree[$x]}" && timeout 180 java --enable-native-access=ALL-UNNAMED -Dprobe.value="$value" \
+                -cp "server/target/test-classes:server/target/classes:$(cat "$RUNNER_TEMP/$x.txt")" \
+                io.github.hisardb.point.PointWriteThroughputProbe "$data" "$sequential" "$concurrent" "$flight" \
+                2>&1 | grep -E '^RESULT' || echo "RESULT failed")
+              echo "$x $line" | tee -a "$GITHUB_STEP_SUMMARY"
+              rm -r "$data"
+            done
+          done
 
   # The ext4 loss of M2-10 on a kernel built from the mainline source (M2-12).
   mainline-ext4:
