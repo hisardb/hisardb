@@ -12,18 +12,21 @@ import org.apache.ratis.server.RaftServerRpc;
 import org.apache.ratis.thirdparty.io.grpc.Status;
 
 /**
- * Lets a voter without a leader reach a peer as soon as that is back (M1-62). Ratis asks for votes on the connection that
+ * Lets a voter reach a peer as soon as that is back (M1-62, M1-67). Ratis asks for votes on the connection that
  * it has. gRPC waits longer after each refused connection, up to two minutes, and fails every request until then. A
  * connection to a node that went silent, for example without power, may hang for as long. If only this voter can win, the
- * group has no leader meanwhile.
+ * group has no leader meanwhile. A leader goes on, but its follower gets no entries on such a silent connection.
  *
- * <p>So while a voter of this process has no leader, its peers get a question on that same connection. If one does not
- * answer, Ratis is told to replace the connection. The voters of all groups share it, and it is replaced only when
+ * <p>So while a voter of this process has no leader, its peers get a question on that same connection, and so does a
+ * follower that its leader here has not heard for {@link #SILENT_MILLIS}. If one does not answer, Ratis is told to replace
+ * the connection. The voters of all groups share it, and it is replaced only when
  * nothing comes through.
  */
 final class PeerReturn implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(PeerReturn.class.getName());
     static final long INTERVAL_MILLIS = 2_000;
+    /** Longer than a request may take, 3 s. A healthy follower answers a heartbeat several times a second. */
+    static final long SILENT_MILLIS = 5_000;
 
     private final RaftServerRpc rpc;
     private final Supplier<Set<RaftPeerId>> wanted;
@@ -33,7 +36,7 @@ final class PeerReturn implements AutoCloseable {
     private final Set<RaftPeerId> missing = ConcurrentHashMap.newKeySet();
     private final Thread thread;
 
-    /** {@code wanted} names the peers of the voters that have no leader. */
+    /** {@code wanted} names the peers that voters here need and may not reach. */
     PeerReturn(RaftServerRpc rpc, Supplier<Set<RaftPeerId>> wanted) {
         this.rpc = rpc;
         this.wanted = wanted;
@@ -50,7 +53,7 @@ final class PeerReturn implements AutoCloseable {
                 TimeUnit.MILLISECONDS.sleep(INTERVAL_MILLIS);
                 try {
                     var peers = wanted.get();
-                    // Once there is a leader nobody asks any more, and the next absence is another one.
+                    // Once nobody needs a peer it is not asked any more, and its next absence is another one.
                     missing.retainAll(peers);
                     for (var peer : peers) {
                         if (asked.add(peer)) {
@@ -86,7 +89,7 @@ final class PeerReturn implements AutoCloseable {
                 return;
             }
             if (missing.add(peer)) {
-                LOG.log(System.Logger.Level.INFO, peer + " does not answer (" + code + ") while a voter here has no leader. "
+                LOG.log(System.Logger.Level.INFO, peer + " does not answer (" + code + "), and a voter here needs it. "
                         + "Its connection is replaced until it does");
             }
             try {

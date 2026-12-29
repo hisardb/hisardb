@@ -1660,9 +1660,9 @@ Until M1-28 the timeout was the default of Ratis, 150 to 300 ms. The [timing not
 
 M1-28 repeated the measurement on Linux for the loss of a node with 4, 12 and 48 groups. On the faster of two disk models, 150 to 300 ms had the longer tail with 48 groups and with 1 MiB values, and with 48 groups it changed leaders without a fault. On the slower one it stayed ahead with 1 MiB values. The price of 500 to 1000 ms with 4 or 12 groups and small values is a new leader about 0.55 to 0.85 s later at the median ([numbers](../research/2026-12-09-raft-timing-profile.md#loss-of-a-node-with-several-groups-m1-28-december-23-2026)).
 
-## A voter that comes back while there is no leader
+## A voter that comes back
 
-A voter that was alone reaches a peer that comes back within seconds (`PeerReturn`, M1-62). gRPC waits longer after each refused connection, up to two minutes, and a connection to a node that went silent may hang for as long. Ratis asks for votes on that connection, so a group in which only the asking voter can win had no leader meanwhile. While a voter of the process has no leader, its peers now get a question on the same connection every two seconds. A peer that does not answer within the request timeout gets a new connection. `PointReturnElectionIT` shows both cases.
+A voter that was alone reaches a peer that comes back within seconds (`PeerReturn`, M1-62). gRPC waits longer after each refused connection, up to two minutes, and a connection to a node that went silent may hang for as long. Ratis asks for votes on that connection, so a group in which only the asking voter can win had no leader meanwhile. While a voter of the process has no leader, its peers now get a question on the same connection every two seconds. A peer that does not answer within the request timeout gets a new connection. A follower that its leader has not heard for five seconds is asked too (M1-67): on a connection that went silent it would get no entries until TCP gives up. `PointReturnIT` shows the three cases.
 
 ## A voter whose log is empty
 

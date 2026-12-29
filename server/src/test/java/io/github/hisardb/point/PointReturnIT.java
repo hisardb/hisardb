@@ -3,22 +3,18 @@ package io.github.hisardb.point;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.TreeMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
-/** M1-62: a voter that was alone for long asks the one that comes back for its vote at once. */
-class PointReturnElectionIT {
+/** M1-62 and M1-67: a voter that was away is reached soon after it is back. */
+class PointReturnIT {
     @TempDir
     Path directory;
 
@@ -74,44 +70,35 @@ class PointReturnElectionIT {
         }
     }
 
-    /** Takes connections at an address and never says anything. They stay open when the port is free again. */
-    private static final class Silent implements AutoCloseable {
-        private final List<Socket> sockets = new CopyOnWriteArrayList<>();
-        private ServerSocket server;
-
-        void answerNothingAt(String address) throws IOException {
-            int colon = address.lastIndexOf(':');
-            server = new ServerSocket();
-            server.setReuseAddress(true);
-            server.bind(new InetSocketAddress(address.substring(0, colon), Integer.parseInt(address.substring(colon + 1))));
-            var listening = server;
-            Thread.ofPlatform().daemon().start(() -> {
-                try {
-                    while (true) {
-                        sockets.add(listening.accept());
-                    }
-                } catch (IOException closed) {
-                    // The port is free.
-                }
-            });
-        }
-
-        int connections() {
-            return sockets.size();
-        }
-
-        void leavePort() throws IOException {
-            server.close();
-        }
-
-        @Override
-        public void close() throws IOException {
-            if (server != null) {
-                server.close();
+    /** The leader stays, and its connection to the follower stays open while nothing answers there. */
+    @Test
+    @Timeout(120)
+    void aFollowerThatWasSilentGetsEntriesSoonAfterItIsBack() throws Exception {
+        try (var cluster = new HostCluster(directory, 1, properties -> {}); var silent = new Silent()) {
+            cluster.startAll();
+            int leader = cluster.awaitLeader(0, -1);
+            int back = (leader + 1) % HostCluster.HOSTS;
+            var written = new TreeMap<String, String>();
+            cluster.fill(0, 0, 5, 100, written);
+            stop(cluster, back);
+            silent.answerNothingAt(cluster.peers.get(back).getAddress());
+            cluster.fill(0, 5, 20, 100, written);
+            cluster.await(() -> silent.connections() > 0, "a connection is opened");
+            Thread.sleep(10_000);
+            silent.leavePort();
+            cluster.recover(back);
+            long open = System.nanoTime();
+            long target = cluster.node(leader, 0).logProgress().committed();
+            while (cluster.node(back, 0).logProgress().applied() < target) {
+                assertTrue(System.nanoTime() - open < TimeUnit.SECONDS.toNanos(20), "caught up within 20 s: "
+                        + cluster.node(back, 0).raftStateSummary() + ", " + cluster.node(leader, 0).raftStateSummary());
+                Thread.sleep(20);
             }
-            for (var socket : sockets) {
-                socket.close();
-            }
+            System.out.printf("SILENT follower: caught up after %d ms%n",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - open));
+            assertEquals(leader, cluster.awaitLeader(0, -1), "the leader stays");
+            cluster.requireAll(0, written);
+            assertEquals(List.of(), cluster.processStops);
         }
     }
 
