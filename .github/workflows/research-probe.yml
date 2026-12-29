@@ -505,7 +505,7 @@ jobs:
             sudo chown "$(id -u)" "$RUNNER_TEMP/volume-$volume"
           done
           if [[ ${CONTAINER:-0} == 1 ]]; then
-            show='grep "volume\|/data" /proc/self/mountinfo; ls -l /proc/fs/ext4/; for o in /proc/fs/ext4/loop*/options; do echo "$o"; grep -e delalloc -e dioread -e iomap "$o"; done; stat -c "%d %Hd:%Ld" /data'
+            show='grep "volume\|/data" /proc/self/mountinfo; ls -l /proc/fs/ext4/; for o in /proc/fs/ext4/loop*/options; do echo "$o"; grep -e delalloc -e dioread -e iomap "$o"; head -n 3 "${o%options}fc_info"; done; stat -c "%d %Hd:%Ld" /data'
             echo "On the host as $(id -un)"; bash -c "${show/ \/data/ $RUNNER_TEMP/volume-0}" || true
             for user in 0 1000; do
               echo "In a container as $user"

@@ -36,6 +36,9 @@ final class VolumeCheck {
     /** The first sync after a mount is a full commit, and one that meets another commit does not count. */
     private static final int SYNCS = 5;
 
+    /** More than an inode can hold. */
+    private static final int STEP_BYTES = 4096;
+
     /** Filesystems on a local device that are not ext4: they start as before, without a warning. */
     private static final Set<String> LOCAL = Set.of("xfs", "btrfs", "zfs", "bcachefs", "f2fs", "ext2", "ext3", "tmpfs");
 
@@ -44,6 +47,18 @@ final class VolumeCheck {
     /** An ext4 volume of the voter with the options that ext4 can lose synced writes with. */
     static final class UnsafeVolume extends IOException implements StorageErrors.Classified {
         UnsafeVolume(String message) {
+            super(message);
+        }
+
+        @Override
+        public StorageErrors.Kind kind() {
+            return StorageErrors.Kind.VALIDATION;
+        }
+    }
+
+    /** The kernel did not show the state of a volume. That says nothing about the disk (ADR 0007). */
+    static final class NotShown extends IOException implements StorageErrors.Classified {
+        NotShown(String message) {
             super(message);
         }
 
@@ -75,7 +90,11 @@ final class VolumeCheck {
                     @Override
                     public void sync() throws IOException {
                         // The size has to change. Else a quick sync may find nothing to commit, which does not count.
-                        file.write(ByteBuffer.wrap(new byte[1]), file.size());
+                        // With inline_data a small file has no block, and ext4 makes a full commit for it.
+                        var content = ByteBuffer.allocate(STEP_BYTES);
+                        while (content.hasRemaining()) {
+                            file.write(content, file.size());
+                        }
                         file.force(true);
                     }
 
@@ -99,7 +118,7 @@ final class VolumeCheck {
 
     /** A file that exists only for the check. */
     interface Synced extends AutoCloseable {
-        /** Makes the file one byte longer and syncs. */
+        /** Makes the file longer and syncs. */
         void sync() throws IOException;
 
         @Override
@@ -218,8 +237,9 @@ final class VolumeCheck {
             if (mount.isEmpty()) {
                 // Some filesystems, such as btrfs, give files another number than their mount.
                 Path real = place.toRealPath();
-                mount = mounts.stream().filter(each -> real.startsWith(each.point()) && !each.type().equals("ext4"))
-                        .reduce((one, other) -> other.point().getNameCount() >= one.point().getNameCount() ? other : one);
+                mount = mounts.stream().filter(each -> real.startsWith(each.point()))
+                        .reduce((one, other) -> other.point().getNameCount() >= one.point().getNameCount() ? other : one)
+                        .filter(each -> !each.type().equals("ext4"));
             }
             if (mount.isEmpty()) {
                 LOG.log(System.Logger.Level.WARNING, "The kernel does not show the filesystem of " + place
@@ -264,7 +284,17 @@ final class VolumeCheck {
     }
 
     private static List<Mount> mounts(Kernel kernel) throws IOException {
-        return Files.readAllLines(kernel.root().resolve("proc/self/mountinfo")).stream().map(Mount::parse).toList();
+        return read(kernel.root().resolve("proc/self/mountinfo")).stream().map(Mount::parse).toList();
+    }
+
+    private static List<String> read(Path shown) throws IOException {
+        try {
+            return Files.readAllLines(shown);
+        } catch (java.nio.file.NoSuchFileException missing) {
+            throw missing;
+        } catch (IOException failed) {
+            throw new NotShown("The voter cannot read " + shown + ": " + failed);
+        }
     }
 
     private Path shown(Volume volume, String file) {
@@ -284,10 +314,10 @@ final class VolumeCheck {
         List<String> options;
         if (volume.listed()) {
             // A failed read is thrown. The other list may leave out the option that makes the volume safe.
-            options = Files.readAllLines(shown(volume, "options"));
+            options = read(shown(volume, "options"));
         } else {
             options = mounts(kernel).stream().filter(each -> each.device().equals(volume.device())).findFirst()
-                    .orElseThrow(() -> new IOException("The kernel does not show " + volume.shown() + " any more")).options();
+                    .orElseThrow(() -> new NotShown("The kernel does not show " + volume.shown() + " any more")).options();
         }
         var wrong = new ArrayList<String>();
         if (options.stream().noneMatch(Set.of("dioread_lock", "nodioread_nolock", "nodelalloc")::contains)) {
@@ -306,7 +336,7 @@ final class VolumeCheck {
     private long commits(Volume volume) throws IOException {
         List<String> lines;
         try {
-            lines = Files.readAllLines(shown(volume, "fc_info"));
+            lines = read(shown(volume, "fc_info"));
         } catch (java.nio.file.NoSuchFileException unknown) {
             return 0;
         }

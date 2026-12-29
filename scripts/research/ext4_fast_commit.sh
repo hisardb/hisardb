@@ -17,14 +17,15 @@ show() { # NAME DEVICE
 }
 
 # How often five syncs right after a mount show the fast commits. A default ACL marks every new file, as a security label
-# does with SELinux. "new" makes a file for each sync, "same" writes the same byte of one file, "longer" appends to it.
-mounts=50
+# does with SELinux. "new" makes a file for each sync, "same" writes the same byte of one file, "longer" appends to it, "blocks"
+# appends 4 KiB.
+mounts=30
 mkdir -p "$directory/volume"
-for feature in '^fast_commit' fast_commit; do
+for feature in '^fast_commit' fast_commit fast_commit,inline_data; do
   truncate -s 256M "$directory/image"
   mkfs.ext4 -q -O "$feature" -E lazy_itable_init=0,lazy_journal_init=0 "$directory/image"
   for acl in plain acl; do
-    for way in new same longer; do
+    for way in new same longer blocks; do
       seen=0
       for ((mount = 0; mount < mounts; mount++)); do
         sudo mount -o loop,dioread_lock "$directory/image" "$directory/volume"
@@ -44,7 +45,9 @@ for sync in range(5):
     if sys.argv[2] == "new" and sync:
         os.close(handle)
         handle = create()
-    if sys.argv[2] != "new":
+    if sys.argv[2] == "blocks":
+        os.pwrite(handle, b"x" * 4096, sync * 4096)
+    elif sys.argv[2] != "new":
         os.pwrite(handle, b"x", sync if sys.argv[2] == "longer" else 0)
     os.fsync(handle)
 os.close(handle)

@@ -1479,7 +1479,7 @@ final class RatisPointHost implements AutoCloseable {
                     LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " did not get a copy in advance",
                             failure);
                 }
-            } catch (VolumeCheck.UnsafeVolume refused) {
+            } catch (VolumeCheck.UnsafeVolume | VolumeCheck.NotShown refused) {
                 failure = refused;
                 LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " takes no copy", refused);
             } catch (Throwable failed) {

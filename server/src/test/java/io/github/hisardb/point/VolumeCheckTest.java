@@ -189,6 +189,17 @@ class VolumeCheckTest {
     }
 
     @Test
+    void whatTheKernelDoesNotShowIsNoFailureOfTheDisk() throws IOException {
+        var check = require();
+        Path options = directory.resolve("proc/fs/ext4/dm-0/options");
+        Files.delete(options);
+        // Reading a directory fails.
+        Files.createDirectory(options);
+        assertFalse(StorageErrors.isIoError(assertThrows(VolumeCheck.NotShown.class, check::look)));
+        assertFalse(StorageErrors.isIoError(assertThrows(VolumeCheck.NotShown.class, this::require)));
+    }
+
+    @Test
     void aKernelWithoutFastCommitsNeedsNoSync() throws IOException {
         Files.delete(directory.resolve("proc/fs/ext4/dm-0/fc_info"));
         require().look();
