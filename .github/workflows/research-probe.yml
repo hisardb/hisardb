@@ -462,6 +462,7 @@ jobs:
   # full_volume_writes.py and FS=ext4|xfs, MOUNT=OPTIONS, SPACE=0|1 (take the space of a file before it is written),
   # SYNC=0|1|2|3, OS=22|24|26, TRACE=1 (show what ext4 zeroes), SIZE=GIB. MOUNT=A/B/C gives each volume its own options, and
   # ONE_BY_ONE=1 writes to one after the other, three times, in turns.
+  # SUPERBLOCK=OPTIONS puts mount options into the superblock, and CONTAINER=1 shows what a container sees of them.
   full-volume:
     if: inputs.probe == 'FullVolume'
     name: Full volume, ${{ matrix.series }} (Linux x86-64)
@@ -491,11 +492,20 @@ jobs:
             if [[ ${FS:-ext4} == xfs ]]; then mkfs.xfs -q "$image"; else
               mkfs.ext4 -q -m 0 -E lazy_itable_init=0,lazy_journal_init=0 "$image"
             fi
+            if [[ -n ${SUPERBLOCK:-} ]]; then tune2fs -E "mount_opts=$SUPERBLOCK" "$image"; fi
             mkdir "$RUNNER_TEMP/volume-$volume"
             IFS=/ read -r -a options <<< "${MOUNT:-discard}"
             sudo mount -o "loop,${options[$volume]:-${options[0]}}" "$image" "$RUNNER_TEMP/volume-$volume"
             sudo chown "$(id -u)" "$RUNNER_TEMP/volume-$volume"
           done
+          if [[ ${CONTAINER:-0} == 1 ]]; then
+            show='grep "volume\|/data" /proc/self/mountinfo; ls -l /proc/fs/ext4/; for o in /proc/fs/ext4/loop*/options; do echo "$o"; grep -e delalloc -e dioread -e iomap "$o"; done; stat -c "%d %Hd:%Ld" /data'
+            echo "On the host as $(id -un)"; bash -c "${show/ \/data/ $RUNNER_TEMP/volume-0}" || true
+            for user in 0 1000; do
+              echo "In a container as $user"
+              docker run --rm --user "$user" -v "$RUNNER_TEMP/volume-0:/data" ubuntu:24.04 bash -c "$show" || true
+            done
+          fi
           if [[ ${TRACE:-0} == 1 ]]; then
             { sudo apt-get update && sudo apt-get install -y bpftrace; } > /dev/null 2>&1
             grep ext4 "/lib/modules/$(uname -r)/modules.builtin" || true
@@ -521,7 +531,9 @@ jobs:
           head -n 40 "$RUNNER_TEMP/result.txt"; grep '^RAW' "$RUNNER_TEMP/result.txt" | tee -a "$GITHUB_STEP_SUMMARY"
           if [[ ${TRACE:-0} == 1 ]]; then
             sudo pkill -INT bpftrace; sleep 5
-            python3 scripts/research/ext4_zeroed_writes.py "$RUNNER_TEMP/trace.txt" "$RUNNER_TEMP/result.txt" | tail -n 60
+            sudo dmesg > "$RUNNER_TEMP/kernel.txt"
+            python3 scripts/research/ext4_zeroed_writes.py "$RUNNER_TEMP/trace.txt" "$RUNNER_TEMP/result.txt" \
+              "$RUNNER_TEMP/kernel.txt" | tail -n 60
             grep -v '^ZERO' "$RUNNER_TEMP/trace.txt" | head -n 250
           fi
           sudo dmesg | tail -n 5; findmnt -t ext4,xfs -o TARGET,SOURCE,FSTYPE,OPTIONS
