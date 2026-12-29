@@ -162,6 +162,17 @@ The earlier leader had caught up when the probe looked first, after 4 s. No call
 
 While its process is over the limit, a follower takes about one window of requests in each round of up to a second. With the sizes of production that is at most 8 requests of 2,048 entries or 4 MB, so 16,384 entries or 32 MB a second. This rate is calculated, not measured.
 
+**The write rate of a healthy group.** `PointWriteThroughputProbe` on `main` and on this change in turns on the same Linux machine, three voters in one process, the volume in memory, a new process for each round (run [52559543472](https://github.com/hisardb/hisardb/actions/runs/52559543472)). Medians, with the range in brackets:
+
+| Values, Puts in flight | Rounds | `main`, Puts/s | This change, Puts/s | Median of the differences between pairs |
+| --- | --- | --- | --- | --- |
+| 128 bytes, 256 | 10 | 5,720 (5,102 to 5,938) | 5,527 (5,403 to 5,912) | -2.7% |
+| 128 bytes, 256, another machine | 9 | 4,732 (4,363 to 5,033) | 4,727 (4,595 to 4,892) | -0.1% |
+| 1 KiB, 256 | 10 | 5,736 (5,500 to 6,020) | 5,691 (5,398 to 6,076) | +0.4% |
+| 100 KB, 16 | 10 | 669 (653 to 714) | 672 (600 to 758) | +1.3% |
+
+The ranges overlap each time and the pairs differ in both directions by up to 16%, so no loss is shown. One Put at a time took 2.5 to 4.1 ms in the median, with at most 0.08 ms between the two. The command is `gh workflow run research-probe.yml --ref <branch> -f probe=WriteVariants -f 'series=["main 10 128 300 60000 256"]'`.
+
 **A follower whose log device hangs** collects entries as well, before they reach the log. With the log sync of one follower held in a scratch copy, the heap grew to about 500 MiB within 200 MB of writes and stayed there for the next 400 MB, about 40 s. From the source, the leader gives up a request that has no answer after 3 s and sends one more, so there may be a slow growth that this run was too short to show.
 
 **Limits of these runs.** One machine, macOS, three voters in one process. The limit of 1,000,000 itself was not reached in a test, and no run had many voters behind at once, or one voter that applies in time beside one that stands still.
