@@ -170,9 +170,8 @@ final class CheckpointPublisher implements AutoCloseable {
                 synchronized (CheckpointPublisher.this) {
                     ensureUsable();
                     if (failed instanceof StorageErrors.BaseDamaged found) {
-                        // With the stamps of the publication, which later images have too. The damage may have changed them.
-                        found.files.forEach((name, seen) -> damaged.put(name,
-                                publishedStamps == null ? seen : publishedStamps.getOrDefault(name, seen)));
+                        found.files.forEach((name, seen) -> damaged.put(name, java.util.Set.copyOf(java.util.List.of(seen,
+                                publishedStamps == null ? seen : publishedStamps.getOrDefault(name, seen)))));
                     }
                 }
                 throw failed;
@@ -222,8 +221,11 @@ final class CheckpointPublisher implements AutoCloseable {
      * did not read is missing.
      */
     private Map<String, Long> readAt = Map.of();
-    /** The files that a read found damaged. Later images share them until a compaction replaces them. */
-    private final Map<String, CheckpointStage.Stamp> damaged = new HashMap<>();
+    /**
+     * The files that a read found damaged, with the stamps of the publication and of the read, which differ if the damage
+     * changed them. Later images share the files until a compaction replaces them, and have the stamps of the read.
+     */
+    private final Map<String, java.util.Set<CheckpointStage.Stamp>> damaged = new HashMap<>();
     private final AtomicLong generation = new AtomicLong();
     private IOException failure;
     private boolean closed;
@@ -581,8 +583,9 @@ final class CheckpointPublisher implements AutoCloseable {
     synchronized java.util.Set<String> damagedFiles() {
         var found = new java.util.TreeSet<String>();
         if (stamps != null) {
-            damaged.forEach((name, stamp) -> {
-                if (stamp.equals(stamps.get(name))) {
+            damaged.forEach((name, known) -> {
+                var stamp = stamps.get(name);
+                if (stamp != null && known.contains(stamp)) {
                     found.add(name);
                 }
             });

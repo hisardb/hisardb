@@ -118,7 +118,7 @@ class ImageReadTest {
     }
 
     @Test
-    void aTableThatWasCutShortStaysKnownInLaterImages() throws Exception {
+    void aTableThatWasCutShortStaysKnown() throws Exception {
         try (var fixture = new Fixture(directory)) {
             var read = over(fixture.checkpoints);
             var noise = new byte[20_000];
@@ -133,6 +133,27 @@ class ImageReadTest {
             assertEquals(ImageRead.State.DAMAGED, answer.state());
             assertTrue(answer.damage().contains(table.getFileName().toString()), answer.damage());
             assertEquals(ImageRead.State.DAMAGED, read.ask(true).state());
+            assertEquals(java.util.Set.of(table.getFileName().toString()), fixture.checkpoints.damagedFiles());
+        }
+    }
+
+    @Test
+    void damageThatChangedTheTimeOfATableStaysKnownInLaterImages() throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            var read = over(fixture.checkpoints);
+            var noise = new byte[20_000];
+            new java.util.Random(1).nextBytes(noise);
+            fixture.put("a", ByteString.copyFrom(noise), 1);
+            var table = largestTable(fixture.checkpoint());
+            byte[] content = Files.readAllBytes(table);
+            content[content.length / 4] ^= 1;
+            Files.write(table, content);
+            Files.setLastModifiedTime(table, java.nio.file.attribute.FileTime.fromMillis(1_000));
+            ahead.set(Duration.ofMinutes(11).toNanos());
+            assertEquals(ImageRead.State.DAMAGED, afterReading(read).state());
+            fixture.put("b", 2);
+            fixture.checkpoint();
+            assertEquals(ImageRead.State.DAMAGED, read.ask().state(), "the next image has the same table");
             assertEquals(java.util.Set.of(table.getFileName().toString()), fixture.checkpoints.damagedFiles());
         }
     }
