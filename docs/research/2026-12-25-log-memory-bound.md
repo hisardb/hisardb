@@ -99,4 +99,27 @@ Smaller segments cost 3 to 4% at most in the median. Single rounds differ by −
 - **Large stores.** A group held at most 100,000 keys, about 15 MB. An install and a checkpoint of a large store cost more.
 - **A node that returns.** In every variant, today's included, some Puts waited for more than 20 s while a node came back. All three nodes and the clients share four processors here, and the node that starts replays at full speed. The limit does not cause it and does not remove it. M2-02e has to look at it with its unmet limits.
 - "Caught up" means that every group is within 200 entries of another node at one moment. Under load that can be missed by chance, so these times are not in the table.
-- **What the limit does not count.** Entries that are committed and not applied yet, because a checkpoint cannot remove them. And up to about two segments of each voter, the open one and the one with the base, because Ratis removes only whole closed segments. With the default sizes that is up to about 128 MiB of log with 12 voters and 384 MiB with 48.
+- **What the limit does not count.** Entries that are committed and not applied yet, because a checkpoint cannot remove them (M1-66). And up to about two segments of each voter, the open one and the one with the base, because Ratis removes only whole closed segments. With the default sizes that is up to about 128 MiB of log with 12 voters and 384 MiB with 48.
+
+## The replies that Ratis kept (M1-65, December 29, 2026)
+
+The log is not the only thing in Ratis that grows with the writes. Ratis 3.2.1 keeps the reply of every write in a cache (`RetryCacheImpl`), on every voter, for 60 seconds and without a limit on their number. About half a KiB each, that was most of the heap in the [memory measurement of M2-11](2026-12-29-follower-catch-up.md#the-memory-of-the-leader).
+
+**Why nothing needs them.** The cache lets a client send the same call again and get the first answer. The answer of a write itself comes from another place, the pending requests. A HisarDB node gives every submission a new call ID, under a client ID that is random for each node object, and never sends one again. A client of HisarDB that repeats a mutation is recognized by the store, by the mutation ID, also after a restart and on another leader. An independent review of the paths in Ratis (a leader that is not ready, a truncated entry, a step-down, an install, a restart) found none in which a missing entry changes a result.
+
+**The change.** `raft.server.retrycache.expirytime` is 0. Guava then keeps nothing. No patch of Ratis is needed, and voters with the old and the new setting can be in one group, because the cache is never sent or stored. In a test in one JVM, 16 threads made 8 million calls in 4.9 s and none got the entry of another.
+
+**The same load as before**: four groups, values of 100 bytes, one node away and then catching up, about 1.4 million entries in the logs, Linux runner, run [52524478706](https://github.com/hisardb/hisardb/actions/runs/52524478706):
+
+| Replies kept | Heap limit | Heap, most | Resident, most | Puts refused because the leader had lost its leadership |
+| --- | --- | --- | --- | --- |
+| 60 s | 800 MiB | 799 MiB used | 1,351 MiB | 8,000 |
+| none | 800 MiB | 629 MiB used | 1,217 MiB | 0 |
+| none | 512 MiB | 506 MiB used | 1,016 MiB | 0 |
+| none | 1 GiB | 335 MiB live | 1,161 MiB | 0 |
+
+"Used" includes garbage, "live" is after a full collection. With 60 seconds the live heap was 730 and 808 MiB in two runs. One run for each row; the first row repeats what an earlier run had shown (12,000 Puts).
+
+`RepliesAreNotKeptIT` finds no reply on any voter after 200 writes, and again after a restart. Without the change it finds 203.
+
+**What is still without a limit (M1-66).** Ratis also holds each entry in memory, with its value, from the append until it is applied (`TransactionManager`). On a leader the pending requests are limited. On a follower whose apply stands still or is slower than the writes nothing limits it, because the other two voters go on. [`UnappliedMemoryProbeIT`](../../scripts/research/UnappliedMemoryProbeIT.java) held the apply of one follower while 400 values of 1 MB were written. All 400 entries stayed in memory, and the heap of the process with all three voters rose from 335 MiB after the first 100 to 600 MiB. It fell to 312 MiB when the follower had applied them.
