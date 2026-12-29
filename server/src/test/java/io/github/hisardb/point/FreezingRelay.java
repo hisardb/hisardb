@@ -26,8 +26,14 @@ final class FreezingRelay implements AutoCloseable {
             try {
                 while (true) {
                     var in = server.accept();
+                    Socket out;
+                    try {
+                        out = new Socket(host, port);
+                    } catch (IOException away) {
+                        in.close();
+                        continue;
+                    }
                     sockets.add(in);
-                    var out = new Socket(host, port);
                     sockets.add(out);
                     pass(in, out);
                     pass(out, in);

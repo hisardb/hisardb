@@ -117,15 +117,21 @@ class PointReturnIT {
                 var channel = org.apache.ratis.thirdparty.io.grpc.netty.NettyChannelBuilder.forTarget(relay.address())
                         .usePlaintext().build();
                 try {
-                    // The follower is away for a moment, so that the leader opens its next stream through the relay.
-                    stop(cluster, follower);
-                    sendEntriesThrough(channel, cluster, leader, follower);
-                    cluster.recover(follower);
-                    cluster.fill(0, 5, 10, 100, written);
-                    cluster.awaitQuiet();
-                    assertTrue(relay.connections() > 0, "entries go through the relay");
+                    // The follower is away for a moment, so that the leader opens its next stream through the relay. The
+                    // connection may be replaced meanwhile, and then goes straight to the follower.
+                    Object client = null;
+                    for (int i = 0; client == null || client != clientOf(cluster, leader, follower)
+                            || relay.connections() == 0; i++) {
+                        assertTrue(i < 10, "entries go through the relay");
+                        stop(cluster, follower);
+                        client = clientOf(cluster, leader, follower);
+                        sendEntriesThrough(channel, client);
+                        cluster.recover(follower);
+                        cluster.fill(0, 5 + 10 * i, 10, 100, written);
+                        cluster.awaitQuiet();
+                    }
                     relay.freeze();
-                    cluster.fill(0, 20, 20, 100, written);
+                    cluster.fill(0, 200, 20, 100, written);
                     long frozen = System.nanoTime();
                     long target = cluster.node(leader, 0).logProgress().committed();
                     while (cluster.node(follower, 0).logProgress().applied() < target) {
@@ -146,12 +152,16 @@ class PointReturnIT {
         }
     }
 
-    /** Ratis has no way to give one of its two connections to a peer another address. */
-    private static void sendEntriesThrough(org.apache.ratis.thirdparty.io.grpc.ManagedChannel channel,
-            HostCluster cluster, int leader, int follower) throws Exception {
+    /** What holds the two connections to a peer. */
+    private static Object clientOf(HostCluster cluster, int leader, int follower) throws Exception {
         var rpc = (org.apache.ratis.server.RaftServerRpcWithProxy<?, ?>) cluster.node(leader, 0).division()
                 .getRaftServer().getServerRpc();
-        Object client = rpc.getProxies().getProxy(cluster.id(follower));
+        return rpc.getProxies().getProxy(cluster.id(follower));
+    }
+
+    /** Ratis has no way to give one of the two connections another address. */
+    private static void sendEntriesThrough(org.apache.ratis.thirdparty.io.grpc.ManagedChannel channel, Object client)
+            throws Exception {
         for (var stub : java.util.Map.of(
                 "asyncStub", org.apache.ratis.proto.grpc.RaftServerProtocolServiceGrpc.newStub(channel),
                 "blockingStub", org.apache.ratis.proto.grpc.RaftServerProtocolServiceGrpc.newBlockingStub(channel))
