@@ -463,6 +463,7 @@ jobs:
   # SYNC=0|1|2|3, OS=22|24|26, TRACE=1 (show what ext4 zeroes), SIZE=GIB. MOUNT=A/B/C gives each volume its own options, and
   # ONE_BY_ONE=1 writes to one after the other, three times, in turns.
   # SUPERBLOCK=OPTIONS puts mount options into the superblock, and CONTAINER=1 shows what a container sees of them.
+  # FAST_COMMIT=1 runs ext4_fast_commit.sh instead.
   full-volume:
     if: inputs.probe == 'FullVolume'
     name: Full volume, ${{ matrix.series }} (Linux x86-64)
@@ -485,6 +486,7 @@ jobs:
           read -r seconds left variables <<< "$SERIES"
           # shellcheck disable=SC2163
           for variable in $variables; do export "$variable"; done
+          if [[ ${FAST_COMMIT:-0} == 1 ]]; then scripts/research/ext4_fast_commit.sh "$RUNNER_TEMP/fast-commit"; exit 0; fi
           uname -r; nproc; free -m
           for volume in 0 1 2; do
             image="$RUNNER_TEMP/image-$volume"
