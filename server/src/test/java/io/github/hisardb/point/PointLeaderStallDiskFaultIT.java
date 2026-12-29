@@ -88,6 +88,8 @@ class PointLeaderStallDiskFaultIT {
                 device.resume();
             }
             assertEquals(FailStop.EXIT_STATUS, stalled.awaitExit(Duration.ofSeconds(30)).status());
+            // The second process may have waited for the device too, and would take the lock now.
+            cluster.awaitRefusedEnded();
             cluster.recoverAndConverge(victim);
         }
     }

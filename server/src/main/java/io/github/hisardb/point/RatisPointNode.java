@@ -328,7 +328,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 if (base.isPresent() && accepted.coveredSegments().isEmpty()
                         && RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(raftProperties)
                         && storage.usable() - limits.promised()
-                        < limits.restarts().reserve(storageReserve(raftProperties)) + storageHeadroom(raftProperties)) {
+                        < limits.restarts().toStart(storageReserve(raftProperties), replayed)
+                                + storageHeadroom(raftProperties)) {
                     // It does not lead, so it keeps nothing (ADR 0003 decision 7), and the others cannot remove it.
                     // Without an install that log would be the only way for a follower to catch up.
                     KeptLog.removeBelow(currentLog(log, group), base.get().index());
@@ -2617,7 +2618,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         if (millis < 0 || millis > Duration.ofDays(1).toMillis()) {
             throw new IllegalArgumentException(KEPT_LOG_SILENCE_KEY + " must be between 0 and one day");
         }
-        // Without an install Ratis itself keeps what the followers need, without a limit.
+        // Without an install Ratis itself keeps what the followers need, without a limit (but see M1-64).
         return RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(properties) ? millis : 0;
     }
 

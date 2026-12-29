@@ -464,9 +464,13 @@ final class PointVoterProcess implements AutoCloseable {
         return process.isAlive();
     }
 
-    /** Whether the child exited before reaching the ready state, with its console, for a refused restart. */
+    /**
+     * Whether the child exited before reaching the ready state, with its console, for a refused restart. One that did
+     * not is killed, but a process that waits for a device ends only once that answers.
+     */
     String awaitExitBeforeReady() throws IOException, InterruptedException {
         if (!process.waitFor(CONTROL_TIMEOUT.toNanos(), TimeUnit.NANOSECONDS)) {
+            process.destroyForcibly();
             throw new IOException("Child voter kept running. Console: " + console);
         }
         if (Files.exists(control.resolve("ready"))) {

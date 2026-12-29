@@ -142,6 +142,14 @@ final class RestartRoom {
         return alone() ? base : Math.max(base, log + emptyStores());
     }
 
+    /**
+     * The free space above which a start that replays {@code log} bytes needs nothing removed. It is more than the
+     * reserve if that was made smaller since the log was written.
+     */
+    long toStart(long base, long log) {
+        return Math.max(reserve(base), need(log));
+    }
+
     /** The reserve of the node when no log is left to replay. */
     synchronized long leastReserve(long base) {
         return alone() ? base : Math.max(base, emptyStores());
