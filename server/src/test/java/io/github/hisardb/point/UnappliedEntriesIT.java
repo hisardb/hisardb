@@ -1,0 +1,143 @@
+package io.github.hisardb.point;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.ratis.conf.RaftProperties;
+import org.apache.ratis.server.RaftServerConfigKeys;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+/** What a follower holds in memory of the entries that it has not applied (M1-66). */
+class UnappliedEntriesIT {
+    private static final int LIMIT = 200;
+
+    @TempDir
+    Path directory;
+
+    private final CountDownLatch go = new CountDownLatch(1);
+    private final AtomicReference<String> held = new AtomicReference<>("nobody");
+
+    private static void limited(RaftProperties properties) {
+        properties.setLong(ProcessLimits.UNAPPLIED_ENTRIES_KEY, LIMIT);
+        RaftServerConfigKeys.Log.Appender.setBufferElementLimit(properties, 20);
+    }
+
+    /** Holds the apply of the voter that {@link #held} names. */
+    private void holdable(HostCluster cluster) {
+        cluster.onApply(0, (term, index, command) -> {
+            if (Thread.currentThread().getName().startsWith(held.get())) {
+                try {
+                    go.await();
+                } catch (InterruptedException e) {
+                    throw new java.io.IOException(e);
+                }
+            }
+        });
+    }
+
+    private static Map<?, ?> contexts(RatisPointNode node) throws Exception {
+        var division = node.division();
+        var method = division.getClass().getDeclaredMethod("getTransactionContextMapForTesting");
+        method.setAccessible(true);
+        return (Map<?, ?>) method.invoke(division);
+    }
+
+    private static long unapplied(RatisPointNode node) throws Exception {
+        var progress = node.logProgress();
+        return progress.flushed() - progress.applied();
+    }
+
+    @Test
+    @Timeout(120)
+    void aFollowerHoldsNoValuesThatItHasNotApplied() throws Exception {
+        try (var cluster = new HostCluster(directory, 1, properties -> {});
+                // Closed first: a voter ends only once its apply does.
+                AutoCloseable release = go::countDown) {
+            holdable(cluster);
+            cluster.startAll();
+            int follower = (cluster.awaitLeader(0, -1) + 1) % HostCluster.HOSTS;
+            var written = new TreeMap<String, String>();
+            cluster.fill(0, 0, 5, 100, written);
+            cluster.awaitQuiet();
+            held.set(cluster.id(follower).toString());
+            cluster.fill(0, 5, 100, 1_000, written);
+            cluster.await(() -> unapplied(cluster.node(follower, 0)) >= 100, "the follower has the entries in its log");
+            assertEquals(0, contexts(cluster.node(follower, 0)).size());
+            go.countDown();
+            cluster.awaitQuiet();
+            cluster.requireAll(0, written);
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    void aFollowerTakesNoEntriesPastTheLimitAndCatchesUpFromTheLog() throws Exception {
+        try (var cluster = new HostCluster(directory, 1, UnappliedEntriesIT::limited);
+                AutoCloseable release = go::countDown) {
+            holdable(cluster);
+            cluster.startAll();
+            int leader = cluster.awaitLeader(0, -1);
+            int follower = (leader + 1) % HostCluster.HOSTS;
+            var written = new TreeMap<String, String>();
+            cluster.fill(0, 0, 5, 100, written);
+            cluster.awaitQuiet();
+            held.set(cluster.id(follower).toString());
+            long began = System.nanoTime();
+            cluster.fill(0, 5, 400, 100, written);
+            long most = unapplied(cluster.node(follower, 0));
+            System.out.printf("Not applied %d of at least 400, written in %d ms%n", most,
+                    (System.nanoTime() - began) / 1_000_000);
+            assertTrue(most <= LIMIT, "not applied: " + most);
+            assertTrue(most > LIMIT - 40, "not applied: " + most);
+            assertEquals(leader, cluster.awaitLeader(0, -1), "nobody else took the lead");
+            began = System.nanoTime();
+            go.countDown();
+            cluster.awaitQuiet();
+            System.out.printf("Caught up after %d ms%n", (System.nanoTime() - began) / 1_000_000);
+            cluster.requireAll(0, written);
+        }
+    }
+
+    /** With one voter away the group needs the one at the limit. It goes on as soon as that one applies. */
+    @Test
+    @Timeout(120)
+    void aGroupThatNeedsAFollowerAtTheLimitGoesOnOnceItApplies() throws Exception {
+        try (var cluster = new HostCluster(directory, 1, UnappliedEntriesIT::limited);
+                AutoCloseable release = go::countDown) {
+            holdable(cluster);
+            cluster.startAll();
+            int leader = cluster.awaitLeader(0, -1);
+            int follower = (leader + 1) % HostCluster.HOSTS;
+            var written = new TreeMap<String, String>();
+            cluster.fill(0, 0, 5, 100, written);
+            cluster.awaitQuiet();
+            held.set(cluster.id(follower).toString());
+            cluster.fill(0, 5, 300, 100, written);
+            cluster.hosts[3 - leader - follower].close();
+            cluster.hosts[3 - leader - follower] = null;
+            var later = Thread.ofPlatform().daemon().start(() -> {
+                try {
+                    Thread.sleep(3_000);
+                } catch (InterruptedException e) {
+                    // The test is over.
+                }
+                go.countDown();
+            });
+            long began = System.nanoTime();
+            cluster.fill(0, 305, 1, 100, written);
+            long millis = (System.nanoTime() - began) / 1_000_000;
+            System.out.printf("The Put that needed the follower took %d ms%n", millis);
+            assertTrue(millis > 2_000, "nobody could commit it before");
+            later.join();
+            cluster.fill(0, 306, 300, 100, written);
+            cluster.requireAll(0, written);
+        }
+    }
+}

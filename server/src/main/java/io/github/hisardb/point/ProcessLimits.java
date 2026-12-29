@@ -39,6 +39,8 @@ final class ProcessLimits implements AutoCloseable {
 
     /** The entries that the logs of all voters may hold before some of them take a checkpoint ({@link LogEntries}). */
     static final String LOG_ENTRIES_KEY = "hisardb.point.process.log-entries";
+    /** The entries that one voter's log may hold beyond what it applied. The patched {@code RaftServerImpl} reads it. */
+    static final String UNAPPLIED_ENTRIES_KEY = "hisardb.raft.server.unapplied-entries.max";
 
     static final long DEFAULT_LOG_ENTRIES = 1_000_000;
 
@@ -164,6 +166,16 @@ final class ProcessLimits implements AutoCloseable {
         return new ProcessLimits(voters, new StoreMemory(new LRUCache(cache, -1, false, 0.5), memtables / voters),
                 checkpoints, new LogEntries(entries, System::nanoTime), new KeptLog(
                         positive(properties, KEPT_ENTRIES_KEY, KeptLog.DEFAULT_MAX_ENTRIES), System::nanoTime));
+    }
+
+    /**
+     * Sets how many entries each voter's log may hold that it has not applied (M1-66). Only a checkpoint shortens a log,
+     * and a checkpoint covers what is applied. A voter at the limit takes no entries until it has applied some.
+     */
+    static void divideUnapplied(int voters, RaftProperties properties) {
+        if (properties.get(UNAPPLIED_ENTRIES_KEY) == null) {
+            properties.setLong(UNAPPLIED_ENTRIES_KEY, positive(properties, LOG_ENTRIES_KEY, DEFAULT_LOG_ENTRIES) / voters);
+        }
     }
 
     /**

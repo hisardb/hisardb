@@ -506,7 +506,9 @@ public final class SegmentedRaftLog extends RaftLogBase {
       }
       for (int i = index; i < entries.size(); i++) {
         final LogEntryProto entry = entries.get(i);
-        futures.add(appendEntry(entry, server.getTransactionContext(entry, true)));
+        // HisarDB patch (M1-66): do not create a transaction context here. Ratis would hold it, with the entry, until the
+        // entry is applied, and nothing limits how many. It is created from the log when the entry is applied.
+        futures.add(appendEntry(entry, server.getTransactionContext(entry, false)));
       }
       return futures;
     }

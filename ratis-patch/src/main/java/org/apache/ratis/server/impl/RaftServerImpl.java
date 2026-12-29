@@ -129,6 +129,7 @@ import java.io.IOException;
 import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -281,6 +282,10 @@ class RaftServerImpl implements RaftServer.Division,
   private final AtomicLong unsyncedAppendBytes = new AtomicLong();
   private final AtomicInteger unsyncedAppendEntries = new AtomicInteger();
   private final NavigableIndices appendLogTermIndices = new NavigableIndices();
+  /** HisarDB patch (M1-66): how far this server's log may go past what it applied, and how long a refusal waits. */
+  static final String UNAPPLIED_ENTRIES_KEY = "hisardb.raft.server.unapplied-entries.max";
+  private static final long UNAPPLIED_REFUSAL_MILLIS = 1_000;
+  private final long unappliedEntryLimit;
 
   RaftServerImpl(RaftGroup group, StateMachine stateMachine, RaftServerProxy proxy, RaftStorage.StartupOption option)
       throws IOException {
@@ -319,6 +324,7 @@ class RaftServerImpl implements RaftServer.Division,
     // A quarter of the queue: a full one blocks whoever adds to it, and that is this server's monitor (M1-51).
     this.unsyncedAppendByteLimit = RaftServerConfigKeys.Log.queueByteLimit(properties).getSize() / 4;
     this.unsyncedAppendEntryLimit = RaftServerConfigKeys.Log.queueElementLimit(properties) / 4;
+    this.unappliedEntryLimit = properties.getLong(UNAPPLIED_ENTRIES_KEY, Long.MAX_VALUE);
 
     this.serverExecutor = ConcurrentUtils.newThreadPoolWithMax(
         RaftServerConfigKeys.ThreadPool.serverCached(properties),
@@ -1581,8 +1587,18 @@ class RaftServerImpl implements RaftServer.Division,
 
   private CompletableFuture<AppendEntriesReplyProto> appendEntriesAsync(RaftPeerId leaderId, long callId,
       TermIndex previous, AppendEntriesRequestProto proto) throws IOException {
-    final List<LogEntryProto> entries = proto.getEntriesList();
-    final boolean isHeartbeat = entries.isEmpty();
+    final boolean isHeartbeat = proto.getEntriesCount() == 0;
+    // HisarDB patch (M1-66): the log keeps a record in memory for each entry, and only what is applied can be removed. A
+    // server whose apply falls behind takes no entries past the limit. The rest of the request counts, so that it learns
+    // the commit index and can apply. Its answer claims nothing beyond the previous entry and waits, because the leader
+    // sends the entries again after it.
+    final boolean refused = !isHeartbeat
+        && proto.getEntries(proto.getEntriesCount() - 1).getIndex() - state.getLastAppliedIndex() > unappliedEntryLimit;
+    final List<LogEntryProto> entries = refused? Collections.emptyList(): proto.getEntriesList();
+    if (refused) {
+      LOG.info("{}: Took no entries of an append from {} on: applied {}, and the log may go {} entries past it",
+          getMemberId(), proto.getEntries(0).getIndex(), state.getLastAppliedIndex(), unappliedEntryLimit);
+    }
     logAppendEntries(isHeartbeat, () -> getMemberId() + ": appendEntries* "
         + toAppendEntriesRequestString(proto, stateMachine::toStateMachineLogEntryString));
 
@@ -1635,7 +1651,8 @@ class RaftServerImpl implements RaftServer.Division,
       // HisarDB patch (M1-25): queue the write in the same hold of the monitor that checked the term and the previous
       // entry. Upstream queues it after releasing the monitor, so a request could overtake the one it relies on, and a
       // delayed request of an old leader could truncate entries already acknowledged to the next one.
-      appendLog = entries.isEmpty()? CompletableFuture.completedFuture(null)
+      appendLog = refused? new CompletableFuture<Void>().completeOnTimeout(null, UNAPPLIED_REFUSAL_MILLIS, TimeUnit.MILLISECONDS)
+          : entries.isEmpty()? CompletableFuture.completedFuture(null)
           : appendLog(future, leaderTerm, previous, entries);
     }
     future.join();

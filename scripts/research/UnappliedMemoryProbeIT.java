@@ -64,4 +64,62 @@ class UnappliedMemoryProbeIT {
             go.countDown();
         }
     }
+
+    /** The same with many small values, which are written many at a time. */
+    @Test
+    @Timeout(170)
+    void aFollowerThatDoesNotApplySmallValues() throws Exception {
+        var go = new CountDownLatch(1);
+        var slow = new java.util.concurrent.atomic.AtomicReference<String>("nobody");
+        try (var cluster = new HostCluster(directory, 1, properties -> {})) {
+            cluster.onApply(0, (term, index, command) -> {
+                if (Thread.currentThread().getName().startsWith(slow.get())) {
+                    try {
+                        go.await();
+                    } catch (InterruptedException e) {
+                        throw new java.io.IOException(e);
+                    }
+                }
+            });
+            cluster.startAll();
+            int leader = cluster.awaitLeader(0, -1);
+            int follower = (leader + 1) % HostCluster.HOSTS;
+            cluster.fill(0, 0, 5, 100, new TreeMap<>());
+            cluster.awaitQuiet();
+            System.out.println("PROBE small, before: heap " + heap() + " MiB");
+            slow.set(cluster.id(follower).toString());
+            var node = cluster.node(leader, 0);
+            var room = new java.util.concurrent.Semaphore(500);
+            var failed = new java.util.concurrent.atomic.AtomicInteger();
+            var value = com.google.protobuf.ByteString.copyFromUtf8("v".repeat(100));
+            long start = System.nanoTime();
+            for (int i = 1; i <= 20_000; i++) {
+                room.acquire();
+                node.submit(new PointCommand.Put(com.google.protobuf.ByteString.copyFromUtf8("small-" + i % 1000), value,
+                        cluster.incarnation, PointFaultCluster.uuidV7(PointFaultCluster.NOW, 1_000_000 + i),
+                        PointFaultCluster.NOW)).whenComplete((r, e) -> {
+                            room.release();
+                            if (e != null && failed.incrementAndGet() % 2_000 == 1) {
+                                System.out.println("PROBE small, failure " + failed + " after " + (System.nanoTime() - start)
+                                        / 1_000_000 + " ms: " + e);
+                            }
+                        });
+                if (i % 10_000 == 0) {
+                    room.acquire(500);
+                    room.release(500);
+                    var there = cluster.node(follower, 0).logProgress();
+                    System.out.println("PROBE small, " + i + " written: heap " + heap() + " MiB, not applied "
+                            + (there.flushed() - there.applied()) + ", failed " + failed + ", contexts "
+                            + contexts(cluster.node(follower, 0)));
+                }
+            }
+            long began = System.nanoTime();
+            go.countDown();
+            cluster.awaitQuiet();
+            System.out.println("PROBE small, applied after " + (System.nanoTime() - began) / 1_000_000 + " ms: heap " + heap()
+                    + " MiB");
+        } finally {
+            go.countDown();
+        }
+    }
 }
