@@ -118,6 +118,10 @@ class KeptLogTest {
         assertTrue(kept.allows("b", 500, 401, 1L << 40), "the other one keeps more entries");
         assertFalse(kept.allows("a", 10, 601, 1L << 40) && kept.allows("b", 500, 700, 1L << 40));
         assertFalse(kept.allows("b", 500, 601, 1L << 40));
+        // Ratis has removed the log of the first one, which finds nothing any more.
+        kept.hold("a", 0);
+        assertTrue(kept.allows("b", 500, 1_000, 1L << 40));
+        assertFalse(kept.allows("b", 500, 1_001, 1L << 40));
     }
 
     @Test

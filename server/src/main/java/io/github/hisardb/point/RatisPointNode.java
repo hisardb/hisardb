@@ -325,9 +325,12 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 retireOldGenerations(directory, checkpointRoot, incarnation, loaded, witnesses, accepted, base);
                 // ADR 0006 decision 7: the new generation needs its room, now that the old ones are gone.
                 long replayed = replayedLog(log, group, base, accepted);
-                if (base.isPresent() && accepted.coveredSegments().isEmpty() && storage.usable()
+                if (base.isPresent() && accepted.coveredSegments().isEmpty()
+                        && RaftServerConfigKeys.Log.purgeUptoSnapshotIndex(raftProperties)
+                        && storage.usable() - limits.promised()
                         < limits.restarts().reserve(storageReserve(raftProperties)) + storageHeadroom(raftProperties)) {
                     // It does not lead, so it keeps nothing (ADR 0003 decision 7), and the others cannot remove it.
+                    // Without an install that log would be the only way for a follower to catch up.
                     KeptLog.removeBelow(currentLog(log, group), base.get().index());
                 }
                 var room = limits.restarts().admit(limitsKey(group, ownership), replayed,
@@ -1323,7 +1326,10 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             kept.hold(limitsKey, covered.stream().mapToLong(KeptLog.Segment::bytes).sum());
             Optional<List<KeptLog.Follower>> followers = info.isLeader() ? followers(info) : Optional.of(List.of());
             if (covered.isEmpty() || followers.isEmpty()) {
-                keptLogBytes = covered.stream().mapToLong(KeptLog.Segment::bytes).sum();
+                // If the followers are not known now, all of it stays for this round.
+                var all = KeptLog.all(covered);
+                keptLogBytes = all.bytes();
+                kept.keep(limitsKey, all);
                 return;
             }
             long most = publisher.imageBytes() + keptLogMost;

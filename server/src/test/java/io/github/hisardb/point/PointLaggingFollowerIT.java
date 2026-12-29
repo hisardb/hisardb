@@ -116,9 +116,9 @@ class PointLaggingFollowerIT {
     /**
      * The profile that the node derives with both install switches on (M1-02e7, switches enabled in tests only):
      * checkpoints are triggered by the number of applied entries and the purge is no longer bounded by the down
-     * follower. Over 4000 writes the leader's retained log stays within the purge gap, the trigger threshold and a
-     * segment; on its return the follower installs. Only the segment size, the trigger threshold and the in-process
-     * fail stop are tuned.
+     * follower once that has been silent for a second (ten minutes by default, M2-11). Over 4000 writes the leader's retained log stays within the purge gap, the trigger threshold and a
+     * segment; on its return the follower installs. Only the segment size, the trigger threshold, the silence and
+     * the in-process fail stop are tuned.
      */
     @Test
     @Timeout(400)
@@ -231,6 +231,7 @@ class PointLaggingFollowerIT {
         properties.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true);
         properties.set(RatisPointNode.FAIL_STOP_KEY, "fence");
         RaftServerConfigKeys.Snapshot.setAutoTriggerThreshold(properties, TRIGGER_THRESHOLD);
+        properties.setLong(RatisPointNode.KEPT_LOG_SILENCE_KEY, 1_000);
     }
 
     private static void purgingUpToTheSnapshot(RaftProperties properties) {

@@ -218,4 +218,39 @@ class KeptLogIT {
             cluster.requireAll(0, written);
         }
     }
+
+    /** Without an install the log is the only way for a follower to catch up, so no start may remove it. */
+    @Test
+    @Timeout(180)
+    void withoutInstallAStartWithLittleSpaceKeepsTheLog() throws Exception {
+        var reserve = new java.util.concurrent.atomic.AtomicLong();
+        try (var cluster = cluster(properties -> {
+            properties.setBoolean(RatisPointNode.FOLLOWER_INSTALL_KEY, false);
+            properties.setBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, false);
+            if (reserve.get() > 0) {
+                properties.setLong(RatisPointNode.STORAGE_RESERVE_KEY, reserve.get());
+            }
+        })) {
+            int leader = cluster.awaitLeader(0, -1);
+            int away = (leader + 1) % HostCluster.HOSTS;
+            int other = (leader + 2) % HostCluster.HOSTS;
+            writeAndCheckpoint(cluster, -1);
+            cluster.awaitQuiet();
+            cluster.isolate(away, 0);
+            long confirmed = cluster.node(away, 0).logProgress().flushed();
+            writeAndCheckpoint(cluster, away);
+            writeAndCheckpoint(cluster, away);
+            cluster.hosts[leader].close();
+            cluster.hosts[other].close();
+            reserve.set(java.nio.file.Files.getFileStore(directory).getUsableSpace() + (4L << 30));
+            // One at a time. Without a majority no checkpoint follows, so only the start itself could remove log.
+            for (int host : new int[] {leader, other}) {
+                cluster.recover(host);
+                cluster.await(() -> cluster.node(host, 0) != null, "the voter starts");
+                long start = cluster.node(host, 0).logStartIndex();
+                assertTrue(start <= confirmed + 1, () -> "the log begins at " + start + ", needed from " + confirmed);
+                cluster.hosts[host].close();
+            }
+        }
+    }
 }

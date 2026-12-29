@@ -126,6 +126,12 @@ final class KeptLog {
         return new Plan(base, 0, 0);
     }
 
+    /** Everything stays. */
+    static Plan all(List<Segment> covered) {
+        return new Plan(-1, covered.stream().mapToLong(Segment::bytes).sum(),
+                covered.stream().mapToLong(Segment::entries).sum());
+    }
+
     /** The closed segments in {@code directory} that end at or before {@code base}. */
     static List<Segment> covered(Path directory, long base) throws IOException {
         var covered = new ArrayList<Segment>();
@@ -197,6 +203,9 @@ final class KeptLog {
             held.bytes = bytes;
             held.kept = Math.min(held.kept, bytes);
             if (bytes == 0) {
+                held.entries = 0;
+            }
+            if (bytes == 0) {
                 notifyAll();
             }
         }
@@ -227,10 +236,16 @@ final class KeptLog {
     }
 
     /** Waits a few seconds at most until the voters have removed what they kept. */
-    synchronized void awaitGone(java.util.function.BooleanSupplier givenUp) throws InterruptedException {
+    void awaitGone(java.util.function.BooleanSupplier givenUp) throws InterruptedException {
         long until = System.nanoTime() + GOES_NANOS;
-        while (bytes() > 0 && System.nanoTime() - until < 0 && !givenUp.getAsBoolean()) {
-            wait(50);
+        // Asked without the monitor, because it may take another one.
+        while (System.nanoTime() - until < 0 && !givenUp.getAsBoolean()) {
+            synchronized (this) {
+                if (bytes() == 0) {
+                    return;
+                }
+                wait(50);
+            }
         }
     }
 
