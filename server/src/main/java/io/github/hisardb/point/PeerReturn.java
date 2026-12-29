@@ -1,8 +1,8 @@
 package io.github.hisardb.point;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto;
@@ -23,10 +23,14 @@ import org.apache.ratis.thirdparty.io.grpc.Status;
  */
 final class PeerReturn implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(PeerReturn.class.getName());
-    private static final long INTERVAL_MILLIS = 2_000;
+    static final long INTERVAL_MILLIS = 2_000;
 
     private final RaftServerRpc rpc;
     private final Supplier<Set<RaftPeerId>> wanted;
+    /** The peers whose question or replacement still runs. A silent one must not hold up the others. */
+    private final Set<RaftPeerId> asked = ConcurrentHashMap.newKeySet();
+    /** The peers that did not answer the last question. */
+    private final Set<RaftPeerId> missing = ConcurrentHashMap.newKeySet();
     private final Thread thread;
 
     /** {@code wanted} names the peers of the voters that have no leader. */
@@ -44,13 +48,23 @@ final class PeerReturn implements AutoCloseable {
         try {
             while (true) {
                 TimeUnit.MILLISECONDS.sleep(INTERVAL_MILLIS);
-                // Side by side: a silent peer takes the whole time limit of a request.
-                var asking = new ArrayList<Thread>();
-                for (var peer : wanted.get()) {
-                    asking.add(Thread.ofVirtual().name("hisardb-peer-return-" + peer).start(() -> ask(peer)));
-                }
-                for (var one : asking) {
-                    one.join();
+                try {
+                    var peers = wanted.get();
+                    // Once there is a leader nobody asks any more, and the next absence is another one.
+                    missing.retainAll(peers);
+                    for (var peer : peers) {
+                        if (asked.add(peer)) {
+                            Thread.ofVirtual().name("hisardb-peer-return-" + peer).start(() -> {
+                                try {
+                                    ask(peer);
+                                } finally {
+                                    asked.remove(peer);
+                                }
+                            });
+                        }
+                    }
+                } catch (RuntimeException unexpected) {
+                    LOG.log(System.Logger.Level.WARNING, "The peers were not asked; the next round tries again", unexpected);
                 }
             }
         } catch (InterruptedException closed) {
@@ -66,7 +80,14 @@ final class PeerReturn implements AutoCloseable {
         } catch (IOException | RuntimeException failure) {
             var code = Status.fromThrowable(failure).getCode();
             if (code != Status.Code.UNAVAILABLE && code != Status.Code.DEADLINE_EXCEEDED) {
+                if (missing.remove(peer)) {
+                    LOG.log(System.Logger.Level.INFO, peer + " answers again");
+                }
                 return;
+            }
+            if (missing.add(peer)) {
+                LOG.log(System.Logger.Level.INFO, peer + " does not answer (" + code + ") while a voter here has no leader. "
+                        + "Its connection is replaced until it does");
             }
             try {
                 rpc.handleException(peer, new IOException("No answer from " + peer, failure), true);
