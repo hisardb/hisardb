@@ -1,6 +1,6 @@
 # Report draft for linux-ext4: the fallback of an extent split can zero data that was just written
 
-**December 29, 2026 · M2-10 · Draft for the maintainer to send to linux-ext4@vger.kernel.org; not sent.** Two web searches found the discussion of the change and a fix for a related form, but no report of this one.
+**December 29, 2026 · M2-10 and M2-12 · Draft for the maintainer to send to linux-ext4@vger.kernel.org; not sent.** Two web searches found the discussion of the change and a fix for a related form, but no report of this one.
 
 ## Text
 
@@ -30,10 +30,30 @@ This is not the failure that 7b42853f32d9 reports. That one is a conversion that
 
 after `ext4_ext_grow_indepth()` had failed with -ENOSPC.
 
-Not affected in our runs: 6.8, and 7.0 with `dioread_lock` or `nodelalloc`.
+**Mainline:** reproduced on v7.4 and on master at ec4bfec84a86 (December 28, 2026, 7.5 merge window), built from an x86_64 defconfig, in a VM with virtio disks. With the default options 2 of 9 volumes had damaged files on v7.4 (2 files) and 4 of 18 on master (6 files). We could trace five of these eight files. In four, the zeroed range and the zeros are the same blocks, both files on v7.4 among them. An example from master:
 
-**Not tested:** a kernel newer than 7.0. The function is unchanged on master as of December 29, 2026, apart from a parameter.
+    kworker/u16:2-69  90.630094: ext4_issue_zeroout: ino=16418 lblk=1 len=45
+
+    table-21-17 (ino 16418), fsync() returned 0: blocks 1 to 45 read back as zeros
+
+The stack of the first such call in a run, on v7.4 and on master:
+
+    ext4_issue_zeroout
+    ext4_split_convert_extents
+    ext4_ext_map_blocks
+    ext4_map_create_blocks
+    ext4_map_blocks
+    ext4_convert_unwritten_extents
+    ext4_convert_unwritten_io_end_vec
+    ext4_end_io_end
+    ext4_end_io_rsv_work
+
+Nothing was logged for these five files. `fs/ext4/extents.c` in the dev branch of the ext4 tree is the same as in this commit.
+
+Not affected in our runs: 6.8, and 7.0, v7.4 and master with `dioread_lock` or `nodelalloc` (21 volumes on v7.4 and master).
+
+**Scripts:** the reproducer is https://github.com/hisardb/hisardb/blob/main/scripts/research/full_volume_writes.py. It fills the volume, so it needs a mounted test volume of its own: `python3 full_volume_writes.py /mnt/test 70 300 1 1`. The kernel build and the VM are in https://github.com/hisardb/hisardb/blob/main/scripts/research/ext4_mainline.sh.
 
 ## Evidence
 
-[Research note](2026-12-29-nearly-full-ext4.md), [`full_volume_writes.py`](../../scripts/research/full_volume_writes.py), [`ext4_zeroed_writes.bt`](../../scripts/research/ext4_zeroed_writes.bt), run [52468218864](https://github.com/hisardb/hisardb/actions/runs/52468218864): 40 damaged files, in 32 of them the zeroed ranges cover all zeros. With 1.6 GiB available: job 162319330965 of run [52470071773](https://github.com/hisardb/hisardb/actions/runs/52470071773), files `table-12-29` and `table-1-35`.
+[Research note](2026-12-29-nearly-full-ext4.md), [`full_volume_writes.py`](../../scripts/research/full_volume_writes.py), [`ext4_zeroed_writes.bt`](../../scripts/research/ext4_zeroed_writes.bt), run [52468218864](https://github.com/hisardb/hisardb/actions/runs/52468218864): 40 damaged files, in 32 of them the zeroed ranges cover all zeros. With 1.6 GiB available: job 162319330965 of run [52470071773](https://github.com/hisardb/hisardb/actions/runs/52470071773), files `table-12-29` and `table-1-35`. Mainline: [the section in the note](2026-12-29-nearly-full-ext4.md#the-newest-mainline-kernel-m2-12), [`ext4_mainline.sh`](../../scripts/research/ext4_mainline.sh).

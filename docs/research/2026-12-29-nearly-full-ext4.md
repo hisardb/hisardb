@@ -75,6 +75,38 @@ Runs [52468218864](https://github.com/hisardb/hisardb/actions/runs/52468218864),
 
 With the default options five of six such runs with 48 voters had ended with a damaged table.
 
+## The newest mainline kernel (M2-12)
+
+[`ext4_mainline.sh`](../../scripts/research/ext4_mainline.sh) builds a kernel from the source of the mainline tree, boots it in a virtual machine on a GitHub runner, and runs the same program on three new volumes of 4 GiB for each mount option, with 300 MiB left. A probe on `ext4_issue_zeroout` gives each zeroed range with its stack.
+
+```
+gh workflow run research-probe.yml --ref <branch> -f probe=MainlineExt4 \
+  -f 'series=["master 70 300 rw,data=ordered dioread_lock rw,data=ordered nodelalloc rw,data=ordered"]'
+```
+
+| Kernel | Options | Volumes | Files written | Volumes with a loss | Files with zeros |
+| --- | --- | --- | --- | --- | --- |
+| master, commit ec4bfec84a86 of December 28, 2026 | default | 18 | 12,688 | **4** | **6** |
+| the same | `dioread_lock` | 9 | 6,359 | 0 | 0 |
+| the same | `nodelalloc` | 6 | 3,847 | 0 | 0 |
+| release 7.4, commit 87b69755cfd3 | default | 9 | 10,808 | **2** | **2** |
+| the same | `dioread_lock` | 3 | 3,539 | 0 | 0 |
+| the same | `nodelalloc` | 3 | 3,564 | 0 | 0 |
+
+Runs [52507485690](https://github.com/hisardb/hisardb/actions/runs/52507485690) and [52510721914](https://github.com/hisardb/hisardb/actions/runs/52510721914) on master and [52515395767](https://github.com/hisardb/hisardb/actions/runs/52515395767) on 7.4. The commit of master is 22,203 commits after the release of 7.4, and that kernel also calls itself 7.4.0. On December 29, 2026 `fs/ext4/extents.c` of the branch `dev` of the ext4 tree was the same as in this commit, so no fix was waiting there.
+
+**The loss is the same as on 7.0.** The second run on master and the one on 7.4 could match the zeros with what ext4 zeroed, five files:
+
+- 7.4, `table-5-22`: blocks 521 to 929, and exactly these had been zeroed.
+- 7.4, `table-11-28`: blocks 1622 to 1653, and exactly these had been zeroed.
+- master, `table-21-17`: blocks 1 to 45 came back as zeros. ext4 had zeroed exactly 1 to 45.
+- master, `table-13-25`: blocks 1280 to 1484, and exactly these had been zeroed.
+- master, `table-16-20`: blocks 623 to 1718. ext4 had zeroed 623 to 650 and 653 to 1718. The two blocks between them were not explained.
+
+The script prints the stack of the first zeroing of each pass. All of them lead from `ext4_convert_unwritten_extents`, so that zeroing came after the write. The kernel log named none of the five files. In the first run on master the probe read the wrong arguments, so its three files are not matched. With `dioread_lock` and `nodelalloc` ext4 zeroed nothing in these runs.
+
+The loss is rarer than on the 7.0 runners, where 16 of 18 volumes lost data. We did not look for the reason. The machine is a virtual one with four processors and its disks are files.
+
 ## Fast commits
 
 The maintainer pointed to CVE-2026-157505. ext4 with the feature `fast_commit` can bring a synced block back as zeros after a crash, and exactly with the two options that avoid the loss above. When a write converts part of a reserved extent, ext4 may zero its neighbors and mark them as written too. Fast commits do not record these. A later write to such a neighbor changes no mapping, so its `fsync` records nothing about it, and the replay after a crash still finds it reserved. The repair is [cd169c27f0ab](https://github.com/torvalds/linux/commit/cd169c27f0ab) (6.18.69 and 7.3.10). On December 29, 2026 we did not find its title in the branches 5.10, 5.15, 6.1, 6.6, 6.12 and 7.0 to 7.2. The write-ahead log of RocksDB writes into reserved space, so it can meet this.
@@ -117,8 +149,8 @@ Alternatives:
 
 ## Limits
 
-- Loop devices on shared machines, kernels 7.0.0-1018-aws, 7.0.0-1020-azure, 7.0.0-1021-aws and 6.8.0-1077-azure. No disk of its own, no cloud volume, and no kernel of Red Hat. M3-01 and M3-06 can repeat it with the program above.
+- Loop devices and virtual disks on shared machines, kernels 7.0.0-1018-aws, 7.0.0-1020-azure, 7.0.0-1021-aws, 6.8.0-1077-azure and the ones built from source. No disk of its own, no cloud volume, and no kernel of Red Hat. M3-01 and M3-06 can repeat it with the program above.
 - "No loss" is a count of files. The source supports it for the zeroing only: with either option that path is not taken for writes through the page cache. It leaves another case with `dioread_lock`, which we read and did not see. If the volume has not one free block, the reserve of ext4 included, writeback drops the data and logs `Data will be lost`. On 6.8 and on 7.0 to 7.2 an `fsync` after that can succeed. The current branches 6.12, 6.18 and 7.3 record the error. `nodelalloc` takes the blocks in `write`, so by the source it does not have this case.
 - What `dioread_lock` costs HisarDB itself was not measured, only the program above.
 - **How the options can be read.** `/proc/self/mountinfo` shows only what differs from the defaults of the volume. With `dioread_lock` in the superblock (`tune2fs -E mount_opts=`) it shows nothing. `/proc/fs/ext4/<device>/options` shows every option, and a container without rights can read it ([52472908134](https://github.com/hisardb/hisardb/actions/runs/52472908134), Docker, users 0 and 1000). The kernel writes `dioread_lock` as `nodioread_nolock` in both. A volume behind an overlay or a network filesystem does not show what it is made of.
-- Linux 7.4 will have an option `buffered_iomap` for ext4. By its source it always clears the marks after the write. It was not tested.
+- Linux 7.4 has an option `buffered_iomap` for ext4. By its source it always clears the marks after the write. It was not tested.
