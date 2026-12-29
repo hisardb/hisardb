@@ -140,7 +140,16 @@ What stays is the cache of the log, which has a limit. The follower then reads w
 
 **The records.** About 161 bytes for each entry stay in memory until a checkpoint covers it (measured in M2-02e, not again here). With a limit of 200 and at least 400 Puts while the apply was held, a follower held 204 entries that it had not applied, and 800 without the limit. Each Put takes two entries of the log here, because Ratis logs the commits too. The follower caught up from the log within 0.7 s, and the leader stayed the same.
 
-**The first rule was wrong.** It counted every entry past the applied one. A random history (seed 4) with a limit of 30 entries stopped for good after all voters had been killed: the new leader could commit nothing before a follower took its first entry, and both followers refused it. Now only what the follower knows to be committed counts. With a limit of 5 the seeds 4 and 1 passed, 60 s each, with 336 and 373 refusals.
+**The first rule was wrong.** It counted every entry past the applied one. A random history (seed 4) with a limit of 30 entries stopped for good after all voters had been killed: the new leader could commit nothing before a follower took its first entry, and both followers refused it. Now only what the follower knows to be committed counts. With a limit of 5 and batches of 10 entries, the final version passed the seeds 4, 6 and 2, 60 s each, with 304, 207 and 416 refusals. Seed 1 passed twice too, but never reached the limit.
+
+**How a follower refuses.** The second version answered with the follower's next index. A review found two faults and showed both with a limit of 100. An earlier leader whose log was longer than that of the next one stayed behind 16 s after its apply went on, and would have until the other log had grown past its end. And the leader sent what was refused again without a pause. Now the request fails after one second. The same probe ([`RefusalProbeIT`](../../scripts/research/RefusalProbeIT.java)), with the apply of a follower held and nobody writing:
+
+| Requests with entries to the follower | Second version | Now |
+| --- | --- | --- |
+| 20 entries of 200 bytes, a second | 333 to 564 | 8 |
+| 4 MB of 100 kB values, a second | 201 to 309 (787 to 1,210 MiB) | 1 to 13 (2 to 49 MiB) |
+
+The earlier leader had caught up when the probe looked first, after 4 s. The leader sends such a follower 340 to 580 heartbeats a second. That is not new: it sent 480 to 700 a second to a follower whose log sync hung, with the code before this change, until its requests had timed out.
 
 **A follower whose log device hangs** collects entries as well, before they reach the log. With the log sync of one follower held in a scratch copy, the heap grew to about 500 MiB within 200 MB of writes and stayed there for the next 400 MB, about 40 s. From the source, the leader gives up a request that has no answer after 3 s and sends one more, so there may be a slow growth that this run was too short to show.
 

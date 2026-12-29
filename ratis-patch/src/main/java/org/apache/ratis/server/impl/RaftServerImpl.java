@@ -1624,19 +1624,21 @@ class RaftServerImpl implements RaftServer.Division,
       //      3. There is a gap between the local log and the entries
       // In any of these scenarios, we should return an INCONSISTENCY reply
       // back to leader so that the leader can update this follower's next index.
-      // HisarDB patch (M1-66): 4. The state machine is too far behind to take more entries. The leader sends them again
-      // after the answer, so the answer waits.
+      // HisarDB patch (M1-66): the state machine is too far behind to take more entries. The request fails, so the leader
+      // opens a new stream and continues after the last entry that this server confirmed. An INCONSISTENCY reply names the
+      // next index, which can lie past the leader's end, and each of the replies to the requests in flight would make the
+      // leader send all of them again. The failure waits, because the leader sends again at once. Heartbeats go on.
       if (!isHeartbeat && stateMachine instanceof UnappliedLimit
           && snapshotInstallationHandler.getInProgressInstallSnapshotIndex() == RaftLog.INVALID_LOG_INDEX
           && !((UnappliedLimit) stateMachine).takesEntries(followerCommit)) {
-        final AppendEntriesReplyProto reply = toAppendEntriesReplyProto(
-            leaderId, getMemberId(), currentTerm, followerCommit, state.getNextIndex(),
-            AppendResult.INCONSISTENCY, callId, RaftLog.INVALID_LOG_INDEX, isHeartbeat);
-        LOG.info("{}: Took no entries of an append from {} on: committed {}, applied {}", getMemberId(),
-            entries.get(0).getIndex(), followerCommit, state.getLastAppliedIndex());
+        final String refusal = getMemberId() + ": Took no entries of an append from " + entries.get(0).getIndex()
+            + " on: committed " + followerCommit + ", applied " + state.getLastAppliedIndex();
+        LOG.info(refusal);
         followerState.ifPresent(fs -> fs.updateLastRpcTime(FollowerState.UpdateType.APPEND_COMPLETE));
-        return future.thenCompose(dummy ->
-            new CompletableFuture<AppendEntriesReplyProto>().completeOnTimeout(reply, REFUSAL_MILLIS, TimeUnit.MILLISECONDS));
+        final CompletableFuture<AppendEntriesReplyProto> refused = new CompletableFuture<>();
+        CompletableFuture.delayedExecutor(REFUSAL_MILLIS, TimeUnit.MILLISECONDS, getServerExecutor())
+            .execute(() -> refused.completeExceptionally(new IOException(refusal)));
+        return future.thenCombine(refused, (v, reply) -> reply);
       }
       final long inconsistencyReplyNextIndex = checkInconsistentAppendEntries(previous, entries);
       if (inconsistencyReplyNextIndex > RaftLog.INVALID_LOG_INDEX) {

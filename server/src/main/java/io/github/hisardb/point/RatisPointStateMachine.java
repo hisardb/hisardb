@@ -1386,8 +1386,9 @@ final class RatisPointStateMachine extends BaseStateMachine
     private synchronized CompletableFuture<Message> applyLocked(TransactionContext transaction) {
         try {
             var entry = transaction.getLogEntry();
-            if (installing && transaction.getServerRole() == org.apache.ratis.proto.RaftProtos.RaftPeerRole.LEADER) {
-                // A skipped apply would give a waiting client a made-up result.
+            if (installing && transaction.getClientRequest() != null) {
+                // A skipped apply would give the waiting client a made-up result. The role does not tell: a leader also
+                // applies entries that it took as a follower.
                 return CompletableFuture.failedFuture(fenceForGood("A leader cannot apply while an install is pending", null));
             }
             if (coveredByInstall(entry.getIndex())) {

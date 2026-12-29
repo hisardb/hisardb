@@ -172,4 +172,94 @@ class UnappliedEntriesIT {
             cluster.requireAll(0, written);
         }
     }
+
+    /**
+     * The leader sends what was refused again. All requests in flight are refused together, and only one of the answers
+     * may make it do so. A slow follower would otherwise get hundreds of requests a second.
+     */
+    @Test
+    @Timeout(120)
+    void aLeaderDoesNotFloodAFollowerThatRefuses() throws Exception {
+        var counted = new AtomicReference<>("nobody");
+        var requests = new java.util.concurrent.atomic.AtomicLong();
+        String received = "RaftServerImpl.appendEntries";
+        org.apache.ratis.util.CodeInjectionForTesting.put(received, (local, remote, args) -> {
+            if (String.valueOf(local).equals(counted.get()) && java.util.Arrays.stream(args).anyMatch(argument ->
+                    argument instanceof org.apache.ratis.proto.RaftProtos.AppendEntriesRequestProto request
+                            && request.getEntriesCount() > 0)) {
+                requests.incrementAndGet();
+            }
+            return false;
+        });
+        try (var cluster = new HostCluster(directory, 1, UnappliedEntriesIT::limited);
+                AutoCloseable release = go::countDown) {
+            holdable(cluster);
+            cluster.startAll();
+            int follower = (cluster.awaitLeader(0, -1) + 1) % HostCluster.HOSTS;
+            var written = new TreeMap<String, String>();
+            cluster.fill(0, 0, 5, 100, written);
+            cluster.awaitQuiet();
+            held.set(cluster.id(follower).toString());
+            cluster.fill(0, 5, 400, 100, written);
+            counted.set(cluster.id(follower).toString());
+            Thread.sleep(4_000);
+            long count = requests.get();
+            System.out.printf("Requests with entries while the follower refuses, in 4 s: %d%n", count);
+            assertTrue(count >= 1, "the leader tries again");
+            assertTrue(count <= 80, "requests: " + count);
+            go.countDown();
+            cluster.awaitQuiet();
+            cluster.requireAll(0, written);
+        } finally {
+            org.apache.ratis.util.CodeInjectionForTesting.remove(received);
+        }
+    }
+
+    /**
+     * A leader that was cut off holds entries past the end of the next leader's log. Its refusal must not make that
+     * leader wait for its own log to grow so far.
+     */
+    @Test
+    @Timeout(120)
+    void anEarlierLeaderWithALongerLogCatchesUp() throws Exception {
+        try (var cluster = new HostCluster(directory, 1, UnappliedEntriesIT::limited);
+                AutoCloseable release = go::countDown) {
+            holdable(cluster);
+            cluster.startAll();
+            int earlier = cluster.awaitLeader(0, -1);
+            var written = new TreeMap<String, String>();
+            cluster.fill(0, 0, 5, 100, written);
+            cluster.awaitQuiet();
+            held.set(cluster.id(earlier).toString());
+            for (int i = 0; i < 2 * LIMIT; i++) {
+                putWithoutAnswer(cluster, earlier, 1_000 + i);
+            }
+            cluster.await(() -> unapplied(cluster.node(earlier, 0)) > LIMIT + 100
+                    && cluster.node(earlier, 0).logProgress().committed() > LIMIT + 100, "the leader is behind");
+            cluster.isolate(earlier, 0);
+            for (int i = 0; i < 60; i++) {
+                putWithoutAnswer(cluster, earlier, 2_000 + i);
+            }
+            int next = cluster.awaitLeader(0, earlier);
+            assertTrue(cluster.node(earlier, 0).logProgress().flushed() > cluster.node(next, 0).logProgress().flushed() + 20,
+                    "the earlier leader has the longer log");
+            cluster.heal(earlier, 0);
+            Thread.sleep(3_000);
+            go.countDown();
+            // Nobody writes any more, so the log of the next leader does not grow past the end of the other one. To ask
+            // for the leader (awaitLeader) would write.
+            cluster.await(() -> {
+                var there = cluster.node(earlier, 0).logProgress();
+                var here = cluster.node(next, 0).logProgress();
+                return there.flushed() == here.flushed() && there.applied() == here.applied();
+            }, "the earlier leader has caught up");
+            cluster.requireAll(0, written);
+        }
+    }
+
+    private static void putWithoutAnswer(HostCluster cluster, int host, int suffix) throws Exception {
+        cluster.node(host, 0).submit(new PointCommand.Put(com.google.protobuf.ByteString.copyFromUtf8("tail"),
+                com.google.protobuf.ByteString.copyFromUtf8("v" + suffix), cluster.incarnation,
+                PointFaultCluster.uuidV7(PointFaultCluster.NOW, suffix), PointFaultCluster.NOW));
+    }
 }
