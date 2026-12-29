@@ -34,8 +34,8 @@ class VolumeCheckDiskFaultIT {
     @TempDir
     Path directory;
 
-    private final RaftPeer local = PointFaultCluster.newPeers().getFirst();
-    private final RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), local);
+    private RaftPeer local;
+    private RaftGroup group;
     private final ByteString incarnation = PointFaultCluster.newIncarnation();
     private Path volume;
     private Path voter;
@@ -45,6 +45,8 @@ class VolumeCheckDiskFaultIT {
         DiskFaultDevice.requireAvailable();
         volume = Files.createDirectory(directory.resolve("volume"));
         voter = volume.resolve("voter");
+        local = PointFaultCluster.newPeers().getFirst();
+        group = RaftGroup.valueOf(RaftGroupId.randomId(), local);
     }
 
     private DiskFaultDevice device(String filesystem) throws Exception {
@@ -182,7 +184,7 @@ class VolumeCheckDiskFaultIT {
     @Timeout(120)
     void whatFastCommitsLoseAfterAPowerLoss(String option) throws Exception {
         try (var device = device("ext4-fast_commit"); var hold = device.holdWriteback()) {
-            device.mountWith(option);
+            device.mountWith(option + ",commit=3600");
             Path file = volume.resolve("file");
             var allocate = new ProcessBuilder("fallocate", "-l", "32768", file.toString()).inheritIO().start();
             assertEquals(0, allocate.waitFor());
