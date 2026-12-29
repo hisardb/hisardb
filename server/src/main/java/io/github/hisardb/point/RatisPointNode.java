@@ -1550,15 +1550,21 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         if (kept == null && leads()) {
             kept = "this voter leads";
         }
-        if (kept == null && (currentTerm() != wish.repair().term()
-                || stateMachine.appliedTermIndex().getIndex() > wish.repair().committed())) {
-            kept = "the leader does not know yet that all is committed which this voter has applied";
+        if (kept == null) {
+            // Under the monitor, so that nothing is applied between the look and the fence.
+            synchronized (stateMachine) {
+                if (currentTerm() != wish.repair().term()
+                        || stateMachine.appliedTermIndex().getIndex() > wish.repair().committed()) {
+                    kept = "the leader does not know yet that all is committed which this voter has applied";
+                } else {
+                    stateMachine.failStopDivision("A replacement needs a whole image here, and this one is damaged",
+                            new StorageErrors.BaseDamaged(answer.damage()));
+                }
+            }
         }
         if (kept != null) {
             return new ImageRead.Answer(answer.state(), answer.damage(), kept);
         }
-        stateMachine.failStopDivision("A replacement needs a whole image here, and this one is damaged",
-                new StorageErrors.BaseDamaged(answer.damage()));
         return new ImageRead.Answer(ImageRead.State.REPAIRING, answer.damage(), "");
     }
 

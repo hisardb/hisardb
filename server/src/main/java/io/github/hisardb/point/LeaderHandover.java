@@ -374,7 +374,10 @@ final class LeaderHandover {
 
     private Outcome movePreferred(long now, Voter target) throws IOException, InterruptedException {
         boolean moved = false;
-        moves.lockInterruptibly();
+        if (!moves.tryLock()) {
+            // After a wait the answers would be old.
+            return Outcome.NOT_DUE;
+        }
         try {
             node.holdForPreferred();
             if (!node.awaitQuiet(QUIET_LIMIT)) {

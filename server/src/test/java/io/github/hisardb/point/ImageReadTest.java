@@ -110,6 +110,46 @@ class ImageReadTest {
         }
     }
 
+    private static Path largestTable(CheckpointPublisher.Published image) throws Exception {
+        try (var files = Files.list(image.data())) {
+            return files.filter(file -> file.toString().endsWith(".sst"))
+                    .max(java.util.Comparator.comparingLong(file -> file.toFile().length())).orElseThrow();
+        }
+    }
+
+    @Test
+    void aTableThatWasCutShortStaysKnownInLaterImages() throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            var read = over(fixture.checkpoints);
+            var noise = new byte[20_000];
+            new java.util.Random(1).nextBytes(noise);
+            fixture.put("a", ByteString.copyFrom(noise), 1);
+            var table = largestTable(fixture.checkpoint());
+            try (var file = java.nio.channels.FileChannel.open(table, java.nio.file.StandardOpenOption.WRITE)) {
+                file.truncate(file.size() - 4_096);
+            }
+            ahead.set(Duration.ofMinutes(11).toNanos());
+            var answer = afterReading(read);
+            assertEquals(ImageRead.State.DAMAGED, answer.state());
+            assertTrue(answer.damage().contains(table.getFileName().toString()), answer.damage());
+            assertEquals(ImageRead.State.DAMAGED, read.ask(true).state());
+            assertEquals(java.util.Set.of(table.getFileName().toString()), fixture.checkpoints.damagedFiles());
+        }
+    }
+
+    @Test
+    void aFileWithAnotherTimeAndTheSameContentIsWhole() throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            var read = over(fixture.checkpoints);
+            fixture.put("a", 1);
+            var table = largestTable(fixture.checkpoint());
+            Files.setLastModifiedTime(table, java.nio.file.attribute.FileTime.fromMillis(1_000));
+            ahead.set(Duration.ofMinutes(11).toNanos());
+            assertEquals(ImageRead.State.WHOLE, afterReading(read).state());
+            assertEquals(ImageRead.State.WHOLE, read.ask().state(), "it does not read again and again");
+        }
+    }
+
     @Test
     void aDamagedTableStaysKnownInLaterImages() throws Exception {
         try (var fixture = new Fixture(directory)) {
@@ -118,10 +158,7 @@ class ImageReadTest {
             new java.util.Random(1).nextBytes(noise);
             fixture.put("a", ByteString.copyFrom(noise), 1);
             var image = fixture.checkpoint();
-            Path table;
-            try (var files = Files.list(image.data())) {
-                table = files.filter(file -> file.toString().endsWith(".sst")).max(java.util.Comparator.comparingLong(file -> file.toFile().length())).orElseThrow();
-            }
+            Path table = largestTable(image);
             var modified = Files.getLastModifiedTime(table);
             byte[] bytes = Files.readAllBytes(table);
             // In the value, which the next write does not read.

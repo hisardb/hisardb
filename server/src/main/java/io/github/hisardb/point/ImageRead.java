@@ -43,7 +43,7 @@ final class ImageRead {
     private boolean reads;
     /** How long the last read took that found nothing wrong. */
     private long tookNanos;
-    /** The image that the last read found damaged in another way than by its files, and what is wrong with it, or null. */
+    /** The image that the last read found damaged, and what is wrong with it, or null. */
     private String damagedImage;
     private String damage;
     /** Whether a start would see that damage as one that a peer can repair. */
@@ -100,7 +100,6 @@ final class ImageRead {
         long began = nanoTime.getAsLong();
         String image = null;
         String found = null;
-        boolean byFiles = false;
         boolean whole = false;
         boolean repairs = false;
         try (var pin = checkpoints.pin()) {
@@ -115,7 +114,6 @@ final class ImageRead {
         } catch (StorageErrors.BaseDamaged | StorageErrors.CheckFailed damaged) {
             found = String.valueOf(damaged.getMessage());
             repairs = damaged instanceof StorageErrors.BaseDamaged;
-            byFiles = damaged instanceof StorageErrors.BaseDamaged base && !base.files.isEmpty();
             LOG.log(System.Logger.Level.WARNING, voter + ": the image that the voter would start from is damaged: "
                     + found);
         } catch (IOException | RuntimeException | Error failed) {
@@ -131,8 +129,8 @@ final class ImageRead {
                 if (whole) {
                     tookNanos = nanoTime.getAsLong() - began;
                 }
-                // Damaged files are remembered with the files, because the next image has them too.
-                damagedImage = found == null || byFiles ? null : image;
+                // The publisher remembers damaged files too, because later images may share them.
+                damagedImage = found == null ? null : image;
                 damage = found;
                 replaceable = repairs;
             }

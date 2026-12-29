@@ -108,6 +108,8 @@ final class CheckpointPublisher implements AutoCloseable {
     final class Pin implements AutoCloseable {
         private final Published published;
         private final String image;
+        /** As they were published, or null if nobody knows. */
+        private final Map<String, CheckpointStage.Stamp> publishedStamps = stamps;
         private boolean released;
 
         private Pin(Published published) {
@@ -163,12 +165,14 @@ final class CheckpointPublisher implements AutoCloseable {
                 if (!read.manifest().equals(published.manifest())) {
                     throw new StorageErrors.CheckFailed("The pinned checkpoint manifest changed after publication");
                 }
-                wasRead(read.stamps(), began);
+                wasRead(image, read.stamps(), began);
             } catch (IOException failed) {
                 synchronized (CheckpointPublisher.this) {
                     ensureUsable();
                     if (failed instanceof StorageErrors.BaseDamaged found) {
-                        damaged.putAll(found.files);
+                        // With the stamps of the publication, which later images have too. The damage may have changed them.
+                        found.files.forEach((name, seen) -> damaged.put(name,
+                                publishedStamps == null ? seen : publishedStamps.getOrDefault(name, seen)));
                     }
                 }
                 throw failed;
@@ -555,10 +559,14 @@ final class CheckpointPublisher implements AutoCloseable {
                 com.google.protobuf.ByteString.copyFrom(manifestDigest(current.directory())), stamps, allRead);
     }
 
-    /** Remembers that files with these stamps were read whole from {@code began} on. */
-    private synchronized void wasRead(Map<String, CheckpointStage.Stamp> read, long began) {
+    /** Remembers that the files of {@code image} were read whole from {@code began} on, when they had these stamps. */
+    private synchronized void wasRead(String image, Map<String, CheckpointStage.Stamp> read, long began) {
         if (stamps == null) {
             return;
+        }
+        if (current.imageName().equals(image)) {
+            // The content is right, so a stamp that something else has changed is the one that counts from now on.
+            stamps = read;
         }
         var times = new HashMap<>(readAt);
         read.forEach((name, stamp) -> {
@@ -645,7 +653,7 @@ final class CheckpointPublisher implements AutoCloseable {
         justRead = manifest.isLegacy() ? null : verified.stamps();
         stamps = verified.stamps();
         if (reads) {
-            wasRead(stamps, began);
+            wasRead(current.imageName(), stamps, began);
         }
         if (pruneOnOpen) {
             pruneSuperseded();
