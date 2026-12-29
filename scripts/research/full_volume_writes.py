@@ -3,8 +3,9 @@
 It has nothing of HisarDB or RocksDB in it. It answers whether the volume itself loses data (M2-08): in the runs with 48
 voters, tables held pages of zeros that nobody wrote. See docs/research/2026-12-28-space-of-many-voters.md.
 
-Arguments: DIRECTORY SECONDS LEFT_MIB PREALLOCATE(0|1) SYNC(0|1). Before a file is read again its pages leave the memory,
-so that the volume has to answer. With SYNC each file is synced before it is closed. Prints each difference and a summary.
+Arguments: DIRECTORY SECONDS LEFT_MIB PREALLOCATE(0|1) SYNC(0|1|2). Before a file is read again its pages leave the memory,
+so that the volume has to answer. With SYNC each file is synced before it is closed. With SYNC=2 the
+kernel is told to begin to write after each MiB too, as RocksDB does with bytes_per_sync. Prints each difference and a summary.
 
 The environment may change more (M2-10): WRITERS (24), FILE_MIB (7), and FLOOR_MIB. With a floor a file is begun only if
 the volume keeps that much free after it and after all files that are being written. KEPT (3) is how many files a writer
@@ -30,7 +31,8 @@ FLOOR = int(os.environ.get("FLOOR_MIB", "-1")) * MIB
 KEPT = int(os.environ.get("KEPT", "3"))
 PURGE = os.environ.get("PURGE") == "1"
 root, seconds, left, preallocate = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]) * MIB, sys.argv[4] == "1"
-sync = sys.argv[5] == "1"
+sync, early = sys.argv[5] != "0", sys.argv[5] == "2"
+BEGIN_WRITE = 2
 libc = ctypes.CDLL(None, use_errno=True)
 libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long]
 libc.sync_file_range.argtypes = [ctypes.c_int, ctypes.c_long, ctypes.c_long, ctypes.c_uint]
@@ -77,6 +79,8 @@ def write(path, data):
             part = memoryview(data)[at:at + MIB]
             while part:
                 part = part[os.write(fd, part):]
+            if early:
+                libc.sync_file_range(fd, at, MIB, BEGIN_WRITE)
         os.ftruncate(fd, len(data))
         if preallocate:
             fallocate(fd, KEEP_SIZE | PUNCH_HOLE, len(data), FILE + MIB)

@@ -460,7 +460,8 @@ jobs:
 
   # Whether a nearly full volume keeps what is written to it (M2-10). No HisarDB code. VARIABLES are those of
   # full_volume_writes.py and FS=ext4|xfs, MOUNT=OPTIONS, SPACE=0|1 (take the space of a file before it is written),
-  # SYNC=0|1, OS=22|24|26, TRACE=1 (show what ext4 zeroes).
+  # SYNC=0|1|2, OS=22|24|26, TRACE=1 (show what ext4 zeroes), SIZE=GIB. MOUNT=A/B/C gives each volume its own options, and
+  # ONE_BY_ONE=1 writes to one after the other, three times, in turns.
   full-volume:
     if: inputs.probe == 'FullVolume'
     name: Full volume, ${{ matrix.series }} (Linux x86-64)
@@ -486,12 +487,13 @@ jobs:
           uname -r; nproc; free -m
           for volume in 0 1 2; do
             image="$RUNNER_TEMP/image-$volume"
-            truncate -s 4G "$image"
+            truncate -s "${SIZE:-4}G" "$image"
             if [[ ${FS:-ext4} == xfs ]]; then mkfs.xfs -q "$image"; else
               mkfs.ext4 -q -m 0 -E lazy_itable_init=0,lazy_journal_init=0 "$image"
             fi
             mkdir "$RUNNER_TEMP/volume-$volume"
-            sudo mount -o "loop,${MOUNT:-discard}" "$image" "$RUNNER_TEMP/volume-$volume"
+            IFS=/ read -r -a options <<< "${MOUNT:-discard}"
+            sudo mount -o "loop,${options[$volume]:-${options[0]}}" "$image" "$RUNNER_TEMP/volume-$volume"
             sudo chown "$(id -u)" "$RUNNER_TEMP/volume-$volume"
           done
           if [[ ${TRACE:-0} == 1 ]]; then
@@ -499,6 +501,14 @@ jobs:
             grep ext4 "/lib/modules/$(uname -r)/modules.builtin" || true
             sudo bpftrace scripts/research/ext4_zeroed_writes.bt > "$RUNNER_TEMP/trace.txt" 2>&1 &
             sleep 20; head -n 20 "$RUNNER_TEMP/trace.txt"
+          fi
+          if [[ ${ONE_BY_ONE:-0} == 1 ]]; then
+            for volume in 0 1 2 2 1 0 1 0 2; do
+              python3 scripts/research/full_volume_writes.py "$RUNNER_TEMP/volume-$volume" "$seconds" "$left" "${SPACE:-1}" \
+                "${SYNC:-1}" | tee -a "$GITHUB_STEP_SUMMARY"
+              rm -f "$RUNNER_TEMP/volume-$volume"/*; sync; sleep 2
+            done
+            findmnt -t ext4,xfs -o TARGET,SOURCE,FSTYPE,OPTIONS; exit 0
           fi
           running=()
           for volume in 0 1 2; do
