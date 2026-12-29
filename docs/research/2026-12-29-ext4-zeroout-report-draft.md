@@ -1,0 +1,37 @@
+# Report draft for linux-ext4: the fallback of an extent split can zero data that was just written
+
+**December 29, 2026 · M2-10 · Draft for the maintainer to send to linux-ext4@vger.kernel.org; not sent.** Two web searches found the discussion of the change and a fix for a related form, but no report of this one.
+
+## Text
+
+**Subject:** ext4: silent data loss since 7.0: ext4_split_extent_zeroout() at I/O completion zeroes adjacent data that is already on disk
+
+Since ea96cb5c4ae3 ("ext4: don't split extent before submitting I/O") an unwritten extent is split only when the I/O has completed. If the split fails with -ENOSPC, `ext4_split_extent_zeroout()` zeroes everything in the extent except the range of this io_end and marks the whole extent as written.
+
+Another io_end of the same extent may have completed its I/O already and wait for its own conversion. Its data is then overwritten with zeros. Its conversion finds the extent written and succeeds. `fsync()` returns 0, and nothing is logged. After the pages leave the page cache, the file reads as zeros from the start of that range.
+
+Before the change the split happened before the I/O was submitted, so the fallback could not hit data.
+
+-ENOSPC does not need a full filesystem. `ext4_new_meta_blocks()` fails while blocks that were freed by an unlink wait for the journal commit, although statfs counts them as available, and this path does not retry after a commit. We saw the loss with 1.6 GiB available.
+
+**Reproducer:** a Python script that uses only the filesystem: 24 threads write files of 7 MiB in 1 MiB writes after `fallocate(FALLOC_FL_KEEP_SIZE)`, call `fsync()`, drop the pages with `POSIX_FADV_DONTNEED` and compare. ext4 with 4 KiB blocks on a 4 GiB loop device with about 300 MiB left. 7 of 9 volumes had damaged files within a minute on 7.0. A bpftrace script prints each call of `ext4_issue_zeroout()`. In each damaged file the zeros begin at a range that was zeroed from
+
+    ext4_issue_zeroout
+    ext4_split_extent
+    ext4_split_convert_extents
+    ext4_ext_handle_unwritten_extents
+    ext4_ext_map_blocks
+    ext4_map_create_blocks
+    ext4_map_blocks
+    ext4_convert_unwritten_extents
+    ext4_convert_unwritten_io_end_vec
+
+after `ext4_ext_grow_indepth()` had failed with -ENOSPC.
+
+Not affected in our runs: 6.8, and 7.0 with `dioread_lock` or `nodelalloc`.
+
+**Not tested:** a kernel newer than 7.0. The function is unchanged on master as of December 29, 2026, apart from a parameter. 7b42853f32d9 makes a failed conversion visible to `fsync()`, but here the conversion succeeds.
+
+## Evidence
+
+[Research note](2026-12-29-nearly-full-ext4.md), [`full_volume_writes.py`](../../scripts/research/full_volume_writes.py), [`ext4_zeroed_writes.bt`](../../scripts/research/ext4_zeroed_writes.bt), run [52468218864](https://github.com/hisardb/hisardb/actions/runs/52468218864).

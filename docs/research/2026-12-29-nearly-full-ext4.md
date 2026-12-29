@@ -1,0 +1,92 @@
+# Which free space keeps ext4 from losing writes (M2-10)
+
+**Question.** In the runs of [M2-08](2026-12-28-space-of-many-voters.md#ext4-can-lose-writes-on-a-nearly-full-volume) ext4 returned pages of zeros for files whose `fsync` had succeeded, on volumes that were nearly full. How much free space must every voter leave so that this cannot happen, also when it takes an image below the reserve or compacts after a replay?
+
+**Answer.** No amount. The loss does not follow from the free space that a program can see: with more than 1.1 GiB free at every moment, 7 of 9 volumes lost synced data. It follows from how ext4 is mounted. Since Linux 7.0 the default options take a path in the kernel that can zero data next to a write that has just ended. With the mount option `dioread_lock` ext4 does not take that path: no loss in 9,765 files on 15 volumes that were completely full, and no measurable cost. So the rule has to be a requirement on the volume, not a floor.
+
+## What happens in the kernel
+
+This is read from the source of [Linux 7.0](https://github.com/torvalds/linux/blob/v7.0/fs/ext4/extents.c) and then traced in the runs below.
+
+1. With the default options (`delalloc`, `dioread_nolock`) ext4 gives a file new blocks that are marked as unwritten, and clears the mark of a part when the write of that part has ended. Several writes into one such extent can be under way at the same time.
+2. To clear the mark of a part only, ext4 splits the extent. The inode holds four extents. For more it needs a new block.
+3. If there is no block, ext4 zeroes *the rest of the extent* on the disk and marks all of it as written (`ext4_split_extent_zeroout`). That is right only if nothing was written to the rest yet. If the write of the next part has ended and only its mark is left to clear, its data is gone. Nothing reports it.
+4. If the zeroing is not possible either, the part stays marked as unwritten and reads as zeros. The kernel log says `failed to convert unwritten extents to written extents -- potential data loss!`, but `fsync` returns success. Linux 7.3.11 [reports this form](https://github.com/torvalds/linux/commit/7b42853f32d9) as an error of `fsync`.
+
+Up to 6.19 the extent was split before the write, so that a failure could not touch data. [Commit ea96cb5c4ae3](https://github.com/torvalds/linux/commit/ea96cb5c4ae3) of 7.0 moved the split behind the write. The stable branches 7.0 to 7.3 have it, 6.12 and 6.18 do not. The zeroing in step 3 is still the same on `master` of December 29, 2026. We found no report of it.
+
+**Why much free space does not help.** ext4 counts the blocks of a deleted file as free at once, but it can give them away only after the next commit of its journal, which may be 5 s later. The search for a block in step 2 does not wait for that commit. So a volume can report gigabytes that are not there yet. A database deletes much at once: old tables after a compaction, the old store at a restart, a replaced image.
+
+## Measurements
+
+[`full_volume_writes.py`](../../scripts/research/full_volume_writes.py) has nothing of HisarDB. 24 threads write files of 7 MiB, let the pages leave the memory and read them again. [`ext4_zeroed_writes.bt`](../../scripts/research/ext4_zeroed_writes.bt) traces when ext4 zeroes, and [`ext4_zeroed_writes.py`](../../scripts/research/ext4_zeroed_writes.py) matches that with the zeros that were found. Each run has three volumes of 4 GiB on loop devices. They are started with, for example:
+
+```
+gh workflow run research-probe.yml --ref <branch> -f probe=FullVolume \
+  -f 'series=["50 2500 FLOOR_MIB=1024 KEPT=40 PURGE=1 TRACE=1 SYNC=3"]'
+```
+
+**The zeros are the ones that ext4 wrote.** In the five traced runs of the first round with the options that lose data ([52468218864](https://github.com/hisardb/hisardb/actions/runs/52468218864)) 40 files came back with zeros. In each of them the zeros begin where a range begins that ext4 zeroed while the file was written. In 32 the zeroed ranges cover all zeros. In 8 they cover the first part, and the rest fits the second form.
+
+**A floor on the free space.** The threads begin a file only if the volume keeps the floor free after it and after all files that are being written. In the last two rows all threads delete all their files at once when there is no more room, and "synced later" syncs 20 files together, as a checkpoint does.
+
+| Floor | When files are synced | Least free that was seen | Volumes with a loss |
+| --- | --- | --- | --- |
+| none | each file | 0 MiB | 16 of 18 |
+| 0 MiB | each file | 32 to 45 MiB | 2 of 3 |
+| 32 MiB | each file | 66 to 72 MiB | 1 of 3 |
+| 100 MiB | each file | 109 to 122 MiB | 0 of 3 |
+| 1,024 MiB, much deleted at once | each file | 1,083 to 1,161 MiB | 0 of 12 |
+| 1,024 MiB, much deleted at once | later | 1,102 to 1,215 MiB | **7 of 9** |
+
+A sync commits the journal, which makes the deleted blocks available. That is why the row before the last looks safe. It is not a rule to rely on: the last row differs only in when the program syncs, and there each `fsync` had succeeded before the file was read. At the moment of the zeroing the volumes reported 1.6 to 1.7 GiB. Three volumes that did not take the space of a file before writing it had no loss in the last case.
+
+**Mount options and filesystems.**
+
+| Volume | Kernel | Completely full: files written, volumes, files with zeros | Much deleted at once, synced later: volumes with a loss |
+| --- | --- | --- | --- |
+| ext4, `dioread_lock` | 7.0 | 9,765 on 15 volumes, 0 | 0 of 6 |
+| ext4, `nodelalloc` | 7.0 | 7,463 on 12 volumes, 0 | 0 of 6 |
+| XFS | 7.0 | 5,626 on 6 volumes, 0 | 0 of 3 |
+| ext4, default options | 6.8 | 2,617 on 3 volumes, 0 | 0 of 6 |
+| ext4, `dioread_lock` | 6.8 | 1,254 on 3 volumes, 0 | |
+
+Runs [52468218864](https://github.com/hisardb/hisardb/actions/runs/52468218864), [52468777360](https://github.com/hisardb/hisardb/actions/runs/52468777360), [52469524204](https://github.com/hisardb/hisardb/actions/runs/52469524204), [52470071773](https://github.com/hisardb/hisardb/actions/runs/52470071773) and [52470447296](https://github.com/hisardb/hisardb/actions/runs/52470447296). Both options make `ext4_should_dioread_nolock()` false. ext4 then clears the marks before it writes, so step 3 has no data to destroy. In the traced runs with `dioread_lock` ext4 did zero ranges, up to 393 in one run, all of them on that way before a write.
+
+**What the options cost.** The same machine wrote to three volumes with much free space in turns, three times each, 7.0 ([52469745542](https://github.com/hisardb/hisardb/actions/runs/52469745542)). Files in 13 and 14 s:
+
+| | Default | `dioread_lock` | `nodelalloc` |
+| --- | --- | --- | --- |
+| Space taken before | 741, 746, 751 | 740, 742, 751 | 672, 676, 677 |
+| Not taken before | 800, 800, 810 | 806, 806, 807 | 725, 727, 732 |
+
+`dioread_lock` costs nothing here, `nodelalloc` about 10%. A third machine was too uneven to compare. `dioread_lock` was the default until Linux 5.6. It makes direct reads take a lock, and HisarDB does direct reads only at a start.
+
+**HisarDB itself.** The runs of M2-08 with full volumes, now with `dioread_lock` ([52470219970](https://github.com/hisardb/hisardb/actions/runs/52470219970)). All nodes are killed, the volumes are filled to 299 MiB, and all nodes start again.
+
+| Voters | Values | Runs | Least free on the three nodes | Result |
+| --- | --- | --- | --- | --- |
+| 48 | 32 KiB | 3 | 199, 286, 260; 250, 166, 204; 191, 195, 188 MiB | All voters served, none missing, all at Normal once the ballast was gone |
+| 12 | 1 MiB | 1 | 296, 296, 295 MiB | The same |
+
+With the default options five of six such runs with 48 voters had ended with a damaged table.
+
+## Proposal
+
+The text is in [ADR 0006](../adr/0006-storage-failure-restart-and-disk-full.md), amendment of M2-10. In short: a voter does not start on ext4 unless the volume is mounted with `dioread_lock` or `nodelalloc`, whatever the kernel. The two rules of M2-08 for a node below its reserve stay as they are, because they then never run on a volume that loses writes.
+
+Alternatives:
+
+- **A floor that no voter uses.** It would have to be larger than all that can be deleted within one commit of the journal. That is not bounded, and other programs on the volume count too.
+- **The same requirement only from Linux 7.0 on.** Fewer operators have to do something. But a distribution may take the change into an older version number, as Red Hat does with filesystem changes, and OpenShift runs on such a kernel. We have not looked at one. And a kernel update would stop voters that ran before.
+- **A warning only.** Then acknowledged writes can be lost although the documentation of the guarantee says otherwise.
+- **A sync before each decision about free space.** It makes the number honest for a moment, but RocksDB deletes files at any time after it.
+- **Direct writes in RocksDB.** They would protect the tables, not the Raft log, which Ratis writes through the page cache.
+
+## Limits
+
+- Loop devices on shared machines, kernels 7.0.0-1018-aws, 7.0.0-1020-azure, 7.0.0-1021-aws and 6.8.0-1077-azure. No disk of its own, no cloud volume, and no kernel of Red Hat. M3-01 and M3-06 can repeat it with the program above.
+- "No loss" is a count of files, supported by the source: with either option the faulty path is not taken for writes through the page cache.
+- What `dioread_lock` costs HisarDB itself was not measured, only the program above.
+- The kernel shows `dioread_lock` as `nodioread_nolock` in `/proc/self/mountinfo`. A volume behind an overlay or a network filesystem does not show what it is made of.
+- Linux 7.4 will have an option `buffered_iomap` for ext4. By its source it always clears the marks after the write. It was not tested.

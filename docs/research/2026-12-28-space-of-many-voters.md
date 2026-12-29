@@ -110,6 +110,8 @@ At the end the ballast was taken away, and all voters were back at Normal with n
 
 ### ext4 can lose writes on a nearly full volume
 
+*M2-10 found the cause ([note](2026-12-29-nearly-full-ext4.md)). It corrects this section: the loss does not end at about 200 or 323 MiB of free space, and the mount option `dioread_lock` avoids it without the cost of `nodelalloc`.*
+
 With the default options of ext4 the same runs with 48 voters did not end well. The voters served, and then a node stopped with `A point table differs from its recorded checksum`, in five of six runs ([52394676362](https://github.com/hisardb/hisardb/actions/runs/52394676362), [52398543307](https://github.com/hisardb/hisardb/actions/runs/52398543307)). The sixth had its syncs on (52403720569). In the four runs that looked at the tables, each time a table of the reported number held whole pages of zeros, always from a multiple of 1 MiB on, as in the files below. The stop is what a voter must do with a damaged table. But the damage does not come from HisarDB: [`full_volume_writes.py`](../../scripts/research/full_volume_writes.py) has nothing of it. It writes files of 7 MiB from 24 threads, lets their pages leave the memory and reads them again.
 
 | Volume | Kernel | Least free | Files written, with `fsync` | Files that came back with zeros |
