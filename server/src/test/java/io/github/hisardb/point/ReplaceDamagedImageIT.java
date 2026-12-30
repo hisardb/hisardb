@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** A replacement reads the images of the voters that stay before the group ends (ADR 0009, amendment M2B-07). */
 @Timeout(300)
@@ -656,11 +657,13 @@ class ReplaceDamagedImageIT {
         }
     }
 
-    @Test
-    void aVoterThatCouldNotBeRepairedKeepsServing() throws Exception {
+    /** A leader hands its role over first: its node cannot be stopped before that. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aVoterThatCouldNotBeRepairedKeepsServing(boolean leads) throws Exception {
         try (var cluster = started("never")) {
             int leader = cluster.awaitLeader(A, -1);
-            int damaged = (leader + 1) % 3;
+            int damaged = leads ? leader : (leader + 1) % 3;
             int gone = (leader + 2) % 3;
             away(cluster, gone);
             damage(cluster, damaged);
@@ -669,6 +672,7 @@ class ReplaceDamagedImageIT {
             assertTrue(said.contains("rebuilds are off") && said.contains(cluster.id(damaged).toString()), said);
             // The setting counts from the next start on, so the operator needs one.
             assertTrue(said.contains("Its node can be stopped now"), said);
+            assertFalse(cluster.node(damaged, A).leads(), "another voter leads");
             assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED")), "the group goes on: " + steps);
             assertEquals(RatisPointHost.State.SERVING, cluster.status(damaged, A).state());
             cluster.put(A, "after", "x", 1_000);

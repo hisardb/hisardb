@@ -135,6 +135,24 @@ class LeaderHandoverTest {
         assertTrue(transfersWithin(60) >= 2, "another leadership begins with the short wait");
     }
 
+    @Test
+    void anotherErrorAfterAReadableImageBeginsWithTheShortWait() throws Exception {
+        node.held = -1;
+        node.unreadable = true;
+        node.moves = false;
+        node.leadsAfterTransfer = true;
+        node.answers = List.of(voter("b", 0, 100, FAST));
+        for (int second = 0; second < 1_200; second++) {
+            handover.step();
+            now += 1_000_000_000L;
+        }
+        assertTrue(transfersWithin(60) <= 1, "the wait is long");
+        node.unreadable = false;
+        assertEquals(0, transfersWithin(60));
+        node.unreadable = true;
+        assertTrue(transfersWithin(60) >= 2, "the error before is over");
+    }
+
     private long transfersWithin(int seconds) throws Exception {
         int before = node.calls.size();
         for (int second = 0; second < seconds; second++) {

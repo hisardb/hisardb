@@ -1703,13 +1703,17 @@ final class RatisPointHost implements AutoCloseable {
             }
             if (damaged.containsKey(id())) {
                 String kept = leads.isEmpty() ? damaged.get(id()).notRepaired() : leads;
-                if (kept.isEmpty()) {
+                boolean room = RatisPointNode.NO_ROOM_FOR_IMAGE.equals(kept);
+                waitsForRoom |= room;
+                // An operator can stop its node only while another voter leads. With another damaged voter, that one is first.
+                boolean stops = leads.isEmpty() && !kept.isEmpty() && !room && others.isEmpty();
+                if (kept.isEmpty() || stops) {
                     var stays = serving.handLeadershipTo(others.isEmpty() ? sources.getFirst() : null);
                     if (stays == null) {
-                        return "Another voter leads now, so that the one on " + id() + " can take a whole image. Damaged: "
-                                + damaged;
+                        return "Another voter leads now, so that the one on " + id() + (stops ? " can stop"
+                                : " can take a whole image") + ". Damaged: " + damaged;
                     }
-                    kept = "another voter has to lead first, and " + stays.why();
+                    kept = (stops ? kept + ", and " : "") + "another voter has to lead first, and " + stays.why();
                     if (stays.passing()) {
                         // It can still be repaired without an operator.
                         restarts = id();

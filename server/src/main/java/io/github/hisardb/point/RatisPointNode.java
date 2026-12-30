@@ -1526,7 +1526,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return reasons;
     }
 
-    private static final String NO_ROOM_FOR_IMAGE = "its disk has no room for another image";
+    static final String NO_ROOM_FOR_IMAGE = "its disk has no room for another image";
 
     /** Whether one of the voters on {@code nodes} has applied all up to {@code committed}, for which each has a moment. */
     boolean anyHasApplied(java.util.Collection<String> nodes, long committed, Duration deadline)

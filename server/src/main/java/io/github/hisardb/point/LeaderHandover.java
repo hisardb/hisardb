@@ -291,6 +291,10 @@ final class LeaderHandover {
 
     private boolean stepOnImage() throws IOException, InterruptedException {
         if (!node.imageUnreadable()) {
+            // The next error begins with the short wait.
+            lookedForReadable = false;
+            lookNanos = UNREADABLE_LOOK.toNanos();
+            unreadableAwaySince = null;
             return false;
         }
         long now = nanoTime.getAsLong();
