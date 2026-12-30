@@ -276,7 +276,8 @@ class ReplaceDamagedImageIT {
             away(cluster, gone);
             var table = largestTable(cluster, unreadable);
             Files.setPosixFilePermissions(table, java.util.Set.of());
-            String said = assertThrows(Replacement.Unfinished.class, () -> replace(cluster, gone, Duration.ofSeconds(15)))
+            // It ends before its time is over, because the operator is next.
+            String said = assertThrows(Replacement.Refused.class, () -> replace(cluster, gone, Duration.ofSeconds(60)))
                     .getMessage();
             System.out.println("M2B-07 I/O error: " + said);
             assertTrue(said.contains("I/O error") && said.contains(table.getFileName().toString())
@@ -311,7 +312,7 @@ class ReplaceDamagedImageIT {
             cluster.lead(A, unreadable);
             damage(cluster, damaged);
             Files.setPosixFilePermissions(largestTable(cluster, unreadable), java.util.Set.of());
-            String said = assertThrows(Replacement.Unfinished.class,
+            String said = assertThrows(java.io.IOException.class,
                     () -> replace(cluster, order.get(2), Duration.ofSeconds(25))).getMessage();
             assertTrue(said.contains("I/O error"), said);
             assertTrue(steps.contains(damaged + " " + RatisPointHost.Step.RECOVERED), "it got a whole image: " + steps);
@@ -344,7 +345,7 @@ class ReplaceDamagedImageIT {
             // Its last read is too old by then, so the command lets it read again.
             Thread.sleep(AGE.toMillis() + 500);
             Files.setPosixFilePermissions(largestTable(cluster, unreadable), java.util.Set.of());
-            assertThrows(Replacement.Unfinished.class, () -> replace(cluster, third, Duration.ofSeconds(8)));
+            assertThrows(java.io.IOException.class, () -> replace(cluster, third, Duration.ofSeconds(8)));
             assertTrue(cluster.node(unreadable, A).imageUnreadable(), "the command found it");
             assertEquals(third, cluster.awaitLeader(A, -1), "the only other one that can lead");
             cluster.recover(lagging);
@@ -365,7 +366,7 @@ class ReplaceDamagedImageIT {
             away(cluster, order.get(1));
             var table = largestTable(cluster, unreadable);
             Files.setPosixFilePermissions(table, java.util.Set.of());
-            String said = assertThrows(Replacement.Unfinished.class,
+            String said = assertThrows(java.io.IOException.class,
                     () -> replace(cluster, order.get(2), Duration.ofSeconds(15))).getMessage();
             assertTrue(said.contains("I/O error") && said.contains(table.getFileName().toString())
                     && said.contains("The voter on " + cluster.id(order.get(1)) + " cannot be asked"), said);
@@ -417,7 +418,7 @@ class ReplaceDamagedImageIT {
             try {
                 // It may also end with "the voters read their images". Then an operator repeats it.
                 for (int i = 0; i < 8 && !said.contains("Its node can be stopped now"); i++) {
-                    said = assertThrows(Replacement.Unfinished.class, () -> replace(cluster, gone, Duration.ofSeconds(5)))
+                    said = assertThrows(java.io.IOException.class, () -> replace(cluster, gone, Duration.ofSeconds(5)))
                             .getMessage();
                 }
             } finally {
@@ -493,12 +494,73 @@ class ReplaceDamagedImageIT {
     private static String untilSaid(HostCluster cluster, int gone, String phrase, String never) {
         String said = "";
         for (int i = 0; i < 8 && !said.contains(phrase); i++) {
-            said = assertThrows(Replacement.Unfinished.class, () -> replace(cluster, gone, Duration.ofSeconds(6)))
+            said = assertThrows(java.io.IOException.class, () -> replace(cluster, gone, Duration.ofSeconds(6)))
                     .getMessage();
             assertTrue(never == null || !said.contains(never), said);
         }
         assertTrue(said.contains(phrase), said);
         return said;
+    }
+
+    /**
+     * The replaced voter leads and is not the source, and the damaged one has always applied more than the leader knew a
+     * moment ago. Without a rest of the group the repair could wait as long as clients write.
+     */
+    @ParameterizedTest
+    @CsvSource({"false", "true"})
+    void aDamagedVoterIsRepairedWhileClientsWriteWithoutAPause(boolean ioError) throws Exception {
+        try (var cluster = started("automatic")) {
+            var order = cluster.groups.get(A).getPeers().stream().map(cluster.peers::indexOf).toList();
+            int damaged = order.get(0);
+            int gone = order.get(2);
+            cluster.lead(A, gone);
+            if (ioError) {
+                Files.setPosixFilePermissions(largestTable(cluster, damaged), java.util.Set.of());
+            } else {
+                damage(cluster, damaged);
+            }
+            var stop = new java.util.concurrent.atomic.AtomicBoolean();
+            var writes = new java.util.concurrent.atomic.AtomicLong();
+            var writers = new java.util.ArrayList<Thread>();
+            for (int w = 0; w < 6; w++) {
+                int writer = w;
+                writers.add(Thread.ofVirtual().start(() -> {
+                    for (int i = 1; !stop.get(); i++) {
+                        try {
+                            cluster.put(A, "a-writer-" + writer + "-" + i % 20, "v" + i, 10_000 * (writer + 1) + i);
+                            writes.incrementAndGet();
+                        } catch (Exception | AssertionError again) {
+                            java.util.concurrent.locks.LockSupport.parkNanos(50_000_000);
+                        }
+                    }
+                }));
+            }
+            long began = System.nanoTime();
+            var repaired = new java.util.concurrent.atomic.AtomicLong();
+            cluster.steps = (host, step) -> {
+                steps.add(host + " " + step);
+                if (host == damaged && repaired.compareAndSet(0, System.nanoTime() - began)) {
+                    System.out.println("M2B-07 under writes: " + step + " after " + repaired.get() / 1_000_000 + " ms and "
+                            + writes.get() + " writes");
+                }
+            };
+            try {
+                if (ioError) {
+                    untilSaid(cluster, gone, "can be stopped now", null);
+                } else {
+                    replace(cluster, gone, LIMIT);
+                    requireRepairedBeforeTheEnd(damaged);
+                }
+            } finally {
+                stop.set(true);
+                for (var writer : writers) {
+                    writer.join();
+                }
+            }
+            assertTrue(writes.get() > 100, "clients wrote: " + writes.get());
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
     }
 
     /** If the operator stopped both, the range would have one voter left. */
@@ -513,7 +575,7 @@ class ReplaceDamagedImageIT {
             }
             String said = untilSaid(cluster, gone, "can be stopped now", null);
             assertEquals(2, said.split("can be stopped now", -1).length, "exactly one: " + said);
-            assertTrue(said.contains("Do not stop its node yet: first repair the disk of ")
+            assertTrue(said.contains("Do not stop its node yet: first the one on ")
                     && said.contains("keep the voter on [" + cluster.id(gone) + "] running"), said);
             assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED") || step.endsWith("RECOVERED")),
                     "nothing changed: " + steps);
@@ -566,9 +628,11 @@ class ReplaceDamagedImageIT {
             int gone = (leader + 2) % 3;
             away(cluster, gone);
             damage(cluster, damaged);
-            String said = assertThrows(Replacement.Unfinished.class, () -> replace(cluster, gone, Duration.ofSeconds(20)))
+            String said = assertThrows(Replacement.Refused.class, () -> replace(cluster, gone, Duration.ofSeconds(60)))
                     .getMessage();
             assertTrue(said.contains("rebuilds are off") && said.contains(cluster.id(damaged).toString()), said);
+            // The setting counts from the next start on, so the operator needs one.
+            assertTrue(said.contains("Its node can be stopped now"), said);
             assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED")), "the group goes on: " + steps);
             assertEquals(RatisPointHost.State.SERVING, cluster.status(damaged, A).state());
             cluster.put(A, "after", "x", 1_000);

@@ -287,6 +287,9 @@ final class LeaderHandover {
 
     private boolean stepOnImage() throws IOException, InterruptedException {
         if (!node.imageUnreadable() || !leads()) {
+            // Another leadership begins with the short wait.
+            lookedForReadable = false;
+            lookNanos = UNREADABLE_LOOK.toNanos();
             return false;
         }
         long now = nanoTime.getAsLong();
@@ -581,6 +584,37 @@ final class LeaderHandover {
                     return "the voter on " + target.get().id() + " did not take over in time";
                 }
                 return null;
+            } finally {
+                node.hold(false);
+            }
+        } finally {
+            moves.unlock();
+        }
+    }
+
+    @FunctionalInterface
+    interface Work<T> {
+        T run() throws IOException, InterruptedException;
+    }
+
+    /**
+     * Runs {@code work} while the leader holds its proposals and all of its log is committed, so that what it knows to be
+     * committed does not change meanwhile. The work must be short. Returns null without running it if another move is under
+     * way or was a moment ago, or if the log does not come to rest.
+     */
+    <T> T whileQuiet(Work<T> work) throws IOException, InterruptedException {
+        if (!moves.tryLock()) {
+            return null;
+        }
+        try {
+            long now = nanoTime.getAsLong();
+            if (askedAt != null && now - askedAt < ASKED_SPACING.toNanos()) {
+                return null;
+            }
+            askedAt = now;
+            node.hold(true);
+            try {
+                return node.awaitQuiet(QUIET_LIMIT) ? work.run() : null;
             } finally {
                 node.hold(false);
             }

@@ -87,7 +87,7 @@ final class CheckpointTransferService {
     @FunctionalInterface
     interface StatusSource {
         /** May wait a moment for {@code committed} to be applied. */
-        VoterStatusResponse status(long committed) throws IOException, InterruptedException;
+        VoterStatusResponse status(long committed, boolean withoutSync) throws IOException, InterruptedException;
     }
 
     void onStatus(StatusSource status) {
@@ -184,7 +184,7 @@ final class CheckpointTransferService {
         }
         VoterStatusResponse answer;
         try {
-            answer = source.status(request.getCommittedIndex());
+            answer = source.status(request.getCommittedIndex(), request.getWithoutSync());
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             out.onError(Status.UNAVAILABLE.withDescription("The voter is closing").asRuntimeException());

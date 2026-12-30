@@ -61,6 +61,8 @@ message VoterStatusRequest {
   string requester_id = 4;
   // What the leader had committed. The voter waits a moment to apply it before it answers.
   int64 committed_index = 5;
+  // The voter measures no sync, which takes a moment. The answer has the slowest one then.
+  bool without_sync = 6;
 }
 
 message VoterStatusResponse {

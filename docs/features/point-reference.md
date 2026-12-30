@@ -938,9 +938,13 @@ The leader asks both voters (`Replacement/CheckImage`), before the new voter cop
 | One damaged | The other one reads its image again if its last read began more than a minute ago. Then the damaged voter restarts and takes a whole one [from a peer](#rebuild-a-damaged-base-from-a-peer), and the command goes on. If it leads, another voter takes the leadership first, which may be the replaced one |
 | Both damaged, and the replaced voter has a whole one | They are repaired one after the other |
 | None known to be whole, also because the replaced voter does not answer | `Refused`, and nothing changes. The message names the nodes and the files |
-| A damaged voter that a restart could not repair: its disk reports an I/O error, rebuilds are off or at their limit, or there is no room for another image | It keeps serving, and the command ends with `Unfinished` and the reason |
+| A damaged voter that a restart could not repair: its disk reports an I/O error, rebuilds are off or at their limit, or there is no room for another image | It keeps serving. Once its node can be stopped, the command ends with `Refused`, which says so and names the reason: the operator is next. Until then it goes on, up to its limit. The settings of a rebuild count from the next start on, so they need that stop too |
 
 A damaged voter restarts only once the leader has applied an entry of its own term, and only if it has applied nothing that the leader does not know to be committed. Otherwise the peer that is left might not know that the last entries are committed. It could then give no image that holds them, and the range would stay down. For the same reason the voter with the whole image must have applied all that is committed, also while the replaced voter leads: that one may be lost at any time.
+
+If clients write all the time, the leader holds their writes for a short time to find that out: until its log is at rest, at most 2 s, and at most once every 10 s.
+
+Replace one voter of a range at a time. A command looks only at the two voters that stay from its own point of view, so two commands that replace different voters could name two nodes to stop.
 
 A file that was found damaged stays known in later images that share it. It is forgotten when a compaction replaces it, or when the voter starts again, which reads the image.
 
@@ -954,7 +958,7 @@ If the replaced voter is gone, the range does not serve while the node is stoppe
 
 If the command keeps saying that the node must not be stopped yet, look at the reason that it gives:
 
-- The leader does not know yet that all is committed which the voter has applied, or the voter with the whole image is behind. That passes, and the command only has to be repeated. If the writes never leave a moment for it, stop them for a short time.
+- The leader does not know yet that all is committed which the voter has applied, or the voter with the whole image is behind. That passes, and the command only has to be repeated.
 - No other voter can take the leadership, for example because the bad disk is also too slow for an election. Then stop the writes of the clients, wait until the other voter has applied everything, and stop the node. The leader tries less and less often by itself, up to every 5 minutes, because each try holds the writes for some seconds.
 
 If the message names "Too many open files", the disk is not the cause; raise the limit of the process and start it again. Until then the voter counts as unreadable all the same.

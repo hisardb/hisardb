@@ -144,7 +144,8 @@ final class Replacement {
             case STATE_UNSPECIFIED, UNRECOGNIZED ->
                     throw new StorageErrors.TransferFailed("Unknown state of an image: " + answer.getStateValue());
         };
-        return new ImageRead.Answer(state, answer.getDamage(), answer.getNotRepaired(), answer.getMayStop());
+        return new ImageRead.Answer(state, answer.getDamage(), answer.getNotRepaired(), answer.getMayStop(),
+                answer.getAhead());
     }
 
     private static byte[] call(String method, String address, byte[] request, Duration deadline) throws IOException {
@@ -244,7 +245,8 @@ final class Replacement {
                 case DAMAGED -> CheckImageResponse.State.STATE_DAMAGED;
                 case REPAIRING -> CheckImageResponse.State.STATE_REPAIRING;
                 case NONE -> CheckImageResponse.State.STATE_NONE;
-            }).setDamage(answer.damage()).setNotRepaired(answer.notRepaired()).setMayStop(answer.mayStop()).build().toByteArray());
+            }).setDamage(answer.damage()).setNotRepaired(answer.notRepaired()).setMayStop(answer.mayStop())
+                    .setAhead(answer.ahead()).build().toByteArray());
             out.onCompleted();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
             out.onError(Status.INVALID_ARGUMENT.withDescription("Malformed request").asRuntimeException());

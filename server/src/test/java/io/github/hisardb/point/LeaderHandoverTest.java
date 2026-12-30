@@ -111,6 +111,24 @@ class LeaderHandoverTest {
                 "tries at " + tries);
     }
 
+    /** Writes wait meanwhile, so it always lets go again and does not follow itself at once. */
+    @Test
+    void holdsTheProposalsOnlyDuringTheWorkAndNotAllTheTime() throws Exception {
+        assertEquals("done", handover.whileQuiet(() -> {
+            assertEquals("hold true", node.calls.stream().filter(call -> call.startsWith("hold")).toList().getLast());
+            return "done";
+        }));
+        assertEquals("hold false", node.calls.getLast());
+        int before = node.calls.size();
+        org.junit.jupiter.api.Assertions.assertNull(handover.whileQuiet(() -> "too soon"));
+        assertEquals(before, node.calls.size(), "nothing was held");
+        now += LeaderHandover.ASKED_SPACING.toNanos();
+        assertThrows(IOException.class, () -> handover.whileQuiet(() -> {
+            throw new IOException("no answer");
+        }));
+        assertEquals("hold false", node.calls.getLast());
+    }
+
     /** The cause of the handover that timed out: no candidate wins while the votes take longer than an election. */
     @Test
     void staysWhileAMajorityCannotVoteInTime() {

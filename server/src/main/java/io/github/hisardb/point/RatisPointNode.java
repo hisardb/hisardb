@@ -1463,9 +1463,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     private final java.util.Map<String, String> others = new java.util.concurrent.ConcurrentSkipListMap<>();
     private volatile CheckpointManifest.Identity identity;
 
-    private io.github.hisardb.v1.VoterStatusResponse voterStatus(long committed)
+    private io.github.hisardb.v1.VoterStatusResponse voterStatus(long committed, boolean withoutSync)
             throws IOException, InterruptedException {
-        long sync = syncProbe.longestNanos(SYNC_PROBE_LIMIT);
+        long sync = withoutSync ? SyncProbe.TOO_SLOW : syncProbe.longestNanos(SYNC_PROBE_LIMIT);
         long until = System.nanoTime() + STATUS_APPLY_WAIT_NANOS;
         long applied = stateMachine.getLastAppliedTermIndex().getIndex();
         while (applied < committed && System.nanoTime() - until < 0) {
@@ -1533,7 +1533,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         }
         var asked = new java.util.TreeMap<>(others);
         asked.keySet().retainAll(nodes);
-        return VoterStatusClient.ask(asked, identity, server.getId().toString(), committed, STATUS_DEADLINE).stream()
+        return VoterStatusClient.ask(asked, identity, server.getId().toString(), committed, true, STATUS_DEADLINE).stream()
                 .anyMatch(voter -> voter.serving() && voter.applied() >= committed);
     }
 
@@ -1552,40 +1552,31 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             // It may have to give one to another voter.
             requestCheckpointQuietly();
         }
-        if (answer.state() == ImageRead.State.DAMAGED && wish.repair() != null && imageUnreadable()) {
-            // The disk may read as something else after its repair. Then this voter needs an image from a peer too.
-            boolean stays = leads();
-            synchronized (stateMachine) {
-                stays |= !isCommitted(wish.repair());
-            }
-            return new ImageRead.Answer(answer.state(), answer.damage(), answer.notRepaired() + (stays
-                    ? ", and the leader does not know yet that all is committed which this voter has applied" : ""), !stays);
-        }
-        if (answer.state() != ImageRead.State.DAMAGED || !answer.notRepaired().isEmpty()) {
+        if (answer.state() != ImageRead.State.DAMAGED) {
             return answer;
         }
-        String kept = notRepairable();
-        if (kept == null && wish.repair() == null) {
-            return answer;
+        String kept = answer.notRepaired().isEmpty() ? notRepairable() : answer.notRepaired();
+        if (wish.repair() == null) {
+            return kept == null ? answer : new ImageRead.Answer(answer.state(), answer.damage(), kept);
         }
-        if (kept == null && leads()) {
-            kept = "this voter leads";
+        if (leads()) {
+            return new ImageRead.Answer(answer.state(), answer.damage(), (kept == null ? "" : kept + ", and ")
+                    + "this voter leads");
         }
-        if (kept == null) {
-            // Under the monitor, so that nothing is applied between the look and the fence.
-            synchronized (stateMachine) {
-                if (!isCommitted(wish.repair())) {
-                    kept = "the leader does not know yet that all is committed which this voter has applied";
-                } else {
-                    stateMachine.failStopDivision("A replacement needs a whole image here, and this one is damaged",
-                            new StorageErrors.BaseDamaged(answer.damage()));
-                }
+        // Under the monitor, so that nothing is applied between the look and the fence.
+        synchronized (stateMachine) {
+            if (!isCommitted(wish.repair())) {
+                return new ImageRead.Answer(answer.state(), answer.damage(), (kept == null ? "" : kept + ", and ")
+                        + "the leader does not know yet that all is committed which this voter has applied", false, true);
+            }
+            if (kept == null) {
+                stateMachine.failStopDivision("A replacement needs a whole image here, and this one is damaged",
+                        new StorageErrors.BaseDamaged(answer.damage()));
+                return new ImageRead.Answer(ImageRead.State.REPAIRING, answer.damage(), "");
             }
         }
-        if (kept != null) {
-            return new ImageRead.Answer(answer.state(), answer.damage(), kept);
-        }
-        return new ImageRead.Answer(ImageRead.State.REPAIRING, answer.damage(), "");
+        // It needs an operator, and then a start. What it reads then may be damaged, so it may need a peer's image too.
+        return new ImageRead.Answer(answer.state(), answer.damage(), kept, true, false);
     }
 
     /** Whether the leader of {@code known} knows all to be committed that this voter has applied. */
@@ -1643,6 +1634,14 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      */
     String handLeadershipTo(String first) throws IOException, InterruptedException {
         return handover == null ? "this voter hands its role to nobody" : handover.handTo(first);
+    }
+
+    /**
+     * Runs {@code work} while this leader admits no proposal and all of its log is committed. Returns what it returns, or
+     * null without running it if that is not possible now, see {@link LeaderHandover#whileQuiet}.
+     */
+    <T> T whileQuiet(LeaderHandover.Work<T> work) throws IOException, InterruptedException {
+        return handover == null ? null : handover.whileQuiet(work);
     }
 
     /** What {@link LeaderHandover} needs from this node. */

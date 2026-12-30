@@ -29,9 +29,16 @@ final class VoterStatusClient {
     /** The answers that arrived within {@code deadline}. {@code targets} maps a voter's id to its host:port. */
     static List<LeaderHandover.Voter> ask(Map<String, String> targets, Identity identity, String requesterId,
             long committed, Duration deadline) throws InterruptedException {
+        return ask(targets, identity, requesterId, committed, false, deadline);
+    }
+
+    /** With {@code withoutSync} the voters answer sooner and do not say how fast their disks are. */
+    static List<LeaderHandover.Voter> ask(Map<String, String> targets, Identity identity, String requesterId,
+            long committed, boolean withoutSync, Duration deadline) throws InterruptedException {
         byte[] request = VoterStatusRequest.newBuilder().setGroupId(identity.groupId())
                 .setIncarnation(identity.incarnation()).setVoterDigest(identity.voterDigest())
-                .setRequesterId(requesterId).setCommittedIndex(committed).build().toByteArray();
+                .setRequesterId(requesterId).setCommittedIndex(committed)
+                .setWithoutSync(withoutSync).build().toByteArray();
         var channels = new ArrayList<ManagedChannel>();
         try {
             var calls = new LinkedHashMap<String, Future<byte[]>>();

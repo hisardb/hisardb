@@ -1478,7 +1478,7 @@ final class RatisPointHost implements AutoCloseable {
         /**
          * Has one of the {@code damaged} voters take a whole image, if one can, and says what happens or why nothing does.
          * It names at most one node that can be stopped for a repair of its disk, and none while another voter may restart:
-         * the range needs the others meanwhile.
+         * the range needs the others meanwhile. With such a node the command ends, because the operator is next.
          *
          * @param sources the voters that have just read a whole image: those that stay, or else the one that goes
          * @param leads why this voter still leads although its image has an I/O error, or empty
@@ -1486,38 +1486,30 @@ final class RatisPointHost implements AutoCloseable {
         private String repair(RatisPointNode serving, org.apache.ratis.protocol.RaftGroup peers,
                 java.util.SortedMap<String, Damage> damaged, List<String> sources, String leads)
                 throws IOException, InterruptedException {
-            java.util.UUID group = peers.getGroupId().getUuid();
             var stay = new java.util.TreeMap<String, String>();
             var mayStop = new ArrayList<String>();
             String restarts = null;
-            String behind = null;
             var others = damaged.keySet().stream().filter(node -> !node.equals(id())).toList();
-            if (!others.isEmpty()) {
-                var settled = serving.settledPosition();
-                if (settled == null) {
-                    return "This leader is not ready yet to have an image replaced. Damaged: " + damaged;
+            for (String node : others) {
+                var answer = askToRepair(serving, peers, node, sources);
+                if (answer != null && answer.ahead()) {
+                    // Under writes the voter has nearly always applied more than was committed a moment ago.
+                    var again = serving.whileQuiet(() -> askToRepair(serving, peers, node, sources));
+                    answer = again == null ? answer : again;
                 }
-                if (!serving.anyHasApplied(sources, settled.committed())) {
-                    // The damaged voter may be the only one left that has the last entries if the replaced one is lost, and
-                    // then nobody could give it an image that holds them.
-                    behind = "the voter on " + sources + " with a whole image has not applied yet what is committed";
+                if (answer != null && answer.state() != ImageRead.State.DAMAGED) {
+                    return "The image on " + node + " is damaged (" + damaged.get(node).what() + "). "
+                            + (answer.state() == ImageRead.State.REPAIRING
+                            ? "The voter restarts and takes a whole one from a peer" : "It is asked again");
                 }
-                for (String node : others) {
-                    var answer = behind != null ? null
-                            : image(serving, peers, node, new Replacement.ImageWish(group, false, settled));
-                    if (answer != null && answer.state() != ImageRead.State.DAMAGED) {
-                        return "The image on " + node + " is damaged (" + damaged.get(node).what() + "). "
-                                + (answer.state() == ImageRead.State.REPAIRING
-                                ? "The voter restarts and takes a whole one from a peer" : "It is asked again");
-                    }
-                    if (damaged.get(node).notRepaired().isEmpty()) {
-                        restarts = node;
-                    }
-                    if (answer != null && answer.mayStop()) {
-                        mayStop.add(node);
-                    }
-                    stay.put(node, answer == null ? behind : answer.notRepaired());
+                if (damaged.get(node).notRepaired().isEmpty()) {
+                    restarts = node;
                 }
+                if (answer != null && answer.mayStop()) {
+                    mayStop.add(node);
+                }
+                stay.put(node, answer != null ? answer.notRepaired() : "the voter on " + sources
+                        + " with a whole image has not applied yet what is committed");
             }
             if (damaged.containsKey(id())) {
                 String kept = leads.isEmpty() ? damaged.get(id()).notRepaired() : leads;
@@ -1533,15 +1525,35 @@ final class RatisPointHost implements AutoCloseable {
             }
             String first = restarts != null || mayStop.isEmpty() ? null : mayStop.getFirst();
             String before = restarts != null ? ": first the voter on " + restarts + " has to take a whole image"
-                    : first != null ? ": first repair the disk of " + first : "";
+                    : first != null ? ": first the one on " + first : "";
             var said = new ArrayList<String>();
             stay.forEach((node, why) -> said.add("The image on " + node + " is damaged (" + damaged.get(node).what()
                     + "). It stays: " + why + (!node.equals(first)
                     ? ". Do not stop its node yet" + (mayStop.contains(node) || first != null ? before : "")
-                    : ". Its node can be stopped now for a repair of the disk. Keep the files of the node"
+                    : ". Its node can be stopped now: put that right, keep the files of the node, and start it again"
                             + (damaged.size() == 1 ? "" : ", and keep the voter on " + sources
                             + " running: no other one has a whole image"))));
+            if (first != null) {
+                // The command has nothing left to wait for, and it is true now: more writes could change it.
+                throw new Replacement.Refused(String.join(". ", said) + ". Then repeat the command");
+            }
             return String.join(". ", said);
+        }
+
+        /**
+         * Asks the voter on {@code node} to take a whole image. Returns null, and asks nothing, if none of the {@code sources}
+         * has applied all that is committed: the damaged voter may be the only one left that has the last entries if the
+         * replaced one is lost, and then nobody could give it an image that holds them.
+         */
+        private ImageRead.Answer askToRepair(RatisPointNode serving, org.apache.ratis.protocol.RaftGroup peers, String node,
+                List<String> sources) throws IOException, InterruptedException {
+            var settled = serving.settledPosition();
+            if (settled == null) {
+                throw new RatisPointNode.UnavailableException("The image on " + node
+                        + " is damaged, and this leader is not ready yet to have it replaced");
+            }
+            return !serving.anyHasApplied(sources, settled.committed()) ? null
+                    : image(serving, peers, node, new Replacement.ImageWish(peers.getGroupId().getUuid(), false, settled));
         }
 
         /** What is wrong with an image, and why a restart would not get another one, or empty if it would. */

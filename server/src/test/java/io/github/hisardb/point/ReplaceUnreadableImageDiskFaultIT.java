@@ -75,7 +75,7 @@ class ReplaceUnreadableImageDiskFaultIT {
             device.failReadsOf(table);
             DiskFaultDevice.dropCaches();
             Thread.sleep(3_500);
-            String said = assertThrows(Replacement.Unfinished.class, () -> replace(cluster, gone, Duration.ofSeconds(20)))
+            String said = assertThrows(java.io.IOException.class, () -> replace(cluster, gone, Duration.ofSeconds(20)))
                     .getMessage();
             System.out.println("M2B-07 bad place on the disk: " + said);
             assertTrue(said.contains("Input/output error") && said.contains(table.getFileName().toString())
@@ -89,7 +89,7 @@ class ReplaceUnreadableImageDiskFaultIT {
 
             // The next image has the same table, and nobody forgets the error.
             cluster.node(unreadable, A).takeCheckpoint(30).orElseThrow();
-            said = assertThrows(Replacement.Unfinished.class, () -> replace(cluster, gone, Duration.ofSeconds(8)))
+            said = assertThrows(java.io.IOException.class, () -> replace(cluster, gone, Duration.ofSeconds(8)))
                     .getMessage();
             // The other voter may just read its image again, so the last obstacle differs.
             assertTrue(said.contains("Input/output error"), said);
