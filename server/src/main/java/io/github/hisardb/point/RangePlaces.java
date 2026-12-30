@@ -248,7 +248,8 @@ final class RangePlaces implements AutoCloseable {
         }
     }
 
-    private Map<String, String> targets() {
+    /** The peer endpoints of the other nodes that this one can reach. */
+    Map<String, String> targets() {
         var targets = new TreeMap<String, String>(introduced);
         for (var range : map.ranges()) {
             var step = newest(range.groupId());

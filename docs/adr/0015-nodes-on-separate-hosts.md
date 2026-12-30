@@ -190,7 +190,7 @@ If the time is over, the process ends as if killed. That is safe, because every 
 | The old CA is removed before a node has connected anew | The group heals by itself, and so do scans over several groups | M3-04 |
 | The new certificate does not fit its key | The node goes on with the old one and reports it | M3-04 |
 | All certificates end, then the leader is lost | The group stops, says why, and goes on with new files without a restart | M3-04 |
-| Other hosts and ports for all nodes | Two rounds of restarts, without a new voter and without a group that loses its majority | M3-08 |
+| Other hosts and ports for all nodes | Two rounds of restarts, without a new voter and without a group that loses its majority | M3-04 |
 | Wrong, incomplete or unknown configuration | Exit code 78, the data directory unchanged | M3-08 |
 | A node with an empty disk | Founds nothing, is not ready, and is replaced | M3-08, M3-09 |
 | `found` is interrupted at each step, repeated, run on two nodes at once, or meets a lost disk; three lost disks after the founding | No range that has served is founded again, and one more command opens the cluster | M3-08 |

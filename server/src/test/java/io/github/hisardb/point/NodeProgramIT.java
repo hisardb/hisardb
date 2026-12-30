@@ -57,6 +57,8 @@ class NodeProgramIT {
     private final ManagedChannel[] channels = new ManagedChannel[NODES];
     private final int[] peerPorts = new int[NODES];
     private final int[] clientPorts = new int[NODES];
+    private final int[] healthPorts = new int[NODES];
+    private final java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient();
     private KeyspaceMap map;
 
     @AfterEach
@@ -88,6 +90,7 @@ class NodeProgramIT {
         for (int n = 0; n < NODES; n++) {
             peerPorts[n] = sockets.get(3 * n).getLocalPort();
             clientPorts[n] = sockets.get(3 * n + 1).getLocalPort();
+            healthPorts[n] = sockets.get(3 * n + 2).getLocalPort();
         }
         for (int n = 0; n < NODES; n++) {
             Files.writeString(directory.resolve("node-" + n + ".yaml"), """
@@ -102,7 +105,7 @@ class NodeProgramIT {
                     health: {listen: "127.0.0.1:%d"}
                     """.formatted(n, directory, n, file, HexFormat.of().formatHex(map.digest().toByteArray()),
                     peerPorts[n], peerPorts[0], peerPorts[1], peerPorts[2], clientPorts[n],
-                    sockets.get(3 * n + 2).getLocalPort()));
+                    healthPorts[n]));
             channels[n] = NettyChannelBuilder.forAddress("127.0.0.1", clientPorts[n]).usePlaintext().disableRetry().build();
         }
         for (var socket : sockets) {
@@ -122,11 +125,32 @@ class NodeProgramIT {
         for (int n = 0; n < NODES; n++) {
             await(n, "serves no clients until the cluster is founded", 0);
             assertFalse(serves(n), "nobody serves before the founding");
+            assertEquals(200, health(n, "/live").statusCode());
+            assertEquals(503, health(n, "/ready").statusCode());
         }
         assertEquals(0, command("found", by), () -> said(by));
         assertTrue(said(by).contains("The cluster is founded and its nodes are open"), said(by));
         for (int n = 0; n < NODES; n++) {
             await(n, " serves clients on ", 0);
+        }
+    }
+
+    private java.net.http.HttpResponse<String> health(int node, String path) throws Exception {
+        return http.send(java.net.http.HttpRequest.newBuilder(
+                java.net.URI.create("http://127.0.0.1:" + healthPorts[node] + path)).timeout(java.time.Duration.ofSeconds(10))
+                .build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+    }
+
+    /** What an operator does before the next node is stopped. */
+    private void awaitReady() throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(120);
+        for (int n = 0; n < NODES; n++) {
+            var answer = health(n, "/ready");
+            while (answer.statusCode() != 200) {
+                assertTrue(System.nanoTime() < until, "node " + n + " does not get ready: " + answer.body());
+                Thread.sleep(100);
+                answer = health(n, "/ready");
+            }
         }
     }
 
@@ -143,6 +167,14 @@ class NodeProgramIT {
         var process = launch(command, node, directory.resolve("command-" + node + ".log"));
         assertTrue(process.waitFor(120, TimeUnit.SECONDS), "the command ends");
         return process.exitValue();
+    }
+
+    /** Repeats the command, because a leader may just move. */
+    private void awaitStatus(int expected, int node) throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (command("status", node) != expected) {
+            assertTrue(System.nanoTime() < until, () -> said(node));
+        }
     }
 
     private String said(int node) {
@@ -260,6 +292,11 @@ class NodeProgramIT {
     private final class Load implements AutoCloseable {
         private final Map<String, String> acknowledged = new ConcurrentHashMap<>();
         private final AtomicBoolean over = new AtomicBoolean();
+        /**
+         * Few writes while a node catches up. On macOS an append to the log of the store waits for the flushes of all
+         * nodes on the disk, and at full load it would take minutes to apply what was written in seconds.
+         */
+        private volatile boolean slow;
         private final AtomicInteger suffix = new AtomicInteger();
         private final AtomicLongArray last = new AtomicLongArray(RANGES);
         private final AtomicLongArray longest = new AtomicLongArray(RANGES);
@@ -279,6 +316,9 @@ class NodeProgramIT {
                             acknowledged.put(key, "v" + i);
                             long now = System.nanoTime();
                             longest.accumulateAndGet(range, now - last.getAndSet(range, now), Math::max);
+                            if (slow) {
+                                Thread.sleep(100);
+                            }
                         }
                     } catch (Throwable failed) {
                         failure.compareAndSet(null, failed);
@@ -331,7 +371,14 @@ class NodeProgramIT {
             for (boolean kill : new boolean[] {false, true}) {
                 var left = new ArrayList<>(List.of(0, 1, 2));
                 while (!left.isEmpty()) {
-                    // The node that came back last catches up. Until M3-08d nothing tells when it has.
+                    // The node that came back last catches up.
+                    long waits = System.nanoTime();
+                    load.slow = true;
+                    awaitReady();
+                    load.slow = false;
+                    System.out.println("M3-08d all nodes ready after "
+                            + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waits) + " ms");
+                    // The preferred leaders lead again, so that there is one to stop.
                     Thread.sleep(6_000);
                     int node = left.stream().max(java.util.Comparator.comparingInt(this::led)).orElseThrow();
                     left.remove((Integer) node);
@@ -411,7 +458,19 @@ class NodeProgramIT {
         configure();
         assertEquals(1, command("found", 0), said(0));
         assertTrue(said(0).contains("Is it running?"), said(0));
+        assertEquals(1, command("status", 0), () -> said(0));
+        assertTrue(said(0).contains("Is it running?"), said(0));
         found(0);
+        awaitReady();
+        assertEquals("ready\n", health(0, "/ready").body());
+        awaitStatus(0, 0);
+        assertTrue(said(0).contains("node node-2: ready"), said(0));
+        String metrics = health(1, "/metrics").body();
+        assertTrue(metrics.contains("\nhisardb_node_ready 1\n"), metrics);
+        for (var range : map.ranges()) {
+            assertTrue(metrics.contains("\nhisardb_voter_serving{range=\"" + range.groupId() + "\"} 1\n"), metrics);
+        }
+        assertEquals(404, health(1, "/keys").statusCode());
         assertEquals(0, command("found", 2), () -> said(2));
         assertTrue(said(2).contains("is founded and all nodes are open"), said(2));
         // A disk is lost. The node learns that the cluster is founded, and gets no voter by itself.
@@ -421,6 +480,18 @@ class NodeProgramIT {
         start(1);
         assertTrue(lines(1, "with 0 voters") == 1, text(1));
         assertEquals("v", get("a-0"));
+        // It serves clients and lives, and it must not count as a node that is there.
+        assertEquals(200, health(1, "/live").statusCode());
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (health(1, "/ready").body().lines().filter(line -> line.contains("this node has no voter of it")).count()
+                != RANGES) {
+            assertTrue(System.nanoTime() < until, health(1, "/ready").body());
+            Thread.sleep(100);
+        }
+        assertEquals(503, health(1, "/ready").statusCode());
+        assertEquals(200, health(0, "/ready").statusCode(), "the others are ready, so only the command tells");
+        assertEquals(1, command("status", 0), () -> said(0));
+        assertTrue(said(0).contains("node node-1: not ready"), said(0));
         nodes[2].destroy();
         assertTrue(nodes[2].waitFor(40, TimeUnit.SECONDS));
         assertEquals(1, command("found", 0), () -> said(0));

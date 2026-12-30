@@ -19,6 +19,9 @@ public final class HisarDb {
     /** The configuration, a certificate or the map is not usable (ADR 0015 decision 7). Nothing was written. */
     static final int CONFIGURATION = 78;
 
+    /** Besides {@code run}. All but {@code check} are for a node that runs. */
+    private static final java.util.Set<String> COMMANDS = java.util.Set.of("check", NodeRuntime.FOUND, NodeRuntime.STATUS);
+
     private HisarDb() {}
 
     public static void main(String[] arguments) throws InterruptedException {
@@ -33,19 +36,20 @@ public final class HisarDb {
     }
 
     static int run(String[] arguments, PrintStream out, PrintStream err) {
-        if (arguments.length != 2 || !arguments[0].equals("check") && !arguments[0].equals("found")) {
+        if (arguments.length != 2 || !COMMANDS.contains(arguments[0])) {
             err.println("Usage: hisardb check <configuration file>");
             err.println("       hisardb run <configuration file>");
             err.println("       hisardb found <configuration file>");
+            err.println("       hisardb status <configuration file>");
             return USAGE;
         }
         var config = read(arguments[1], err);
         if (config == null) {
             return CONFIGURATION;
         }
-        if (arguments[0].equals("found")) {
+        if (!arguments[0].equals("check")) {
             try {
-                return ControlSocket.call(config.data(), NodeRuntime.FOUND, out::println);
+                return ControlSocket.call(config.data(), arguments[0], out::println);
             } catch (IOException failed) {
                 err.println(failed.getMessage());
                 return FAILED;

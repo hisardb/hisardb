@@ -128,6 +128,8 @@ final class PeerServer implements AutoCloseable {
     private java.util.function.Supplier<RangePlaces> places;
     /** The founding of the whole cluster. Null together with {@link #founding}. */
     private java.util.function.Supplier<ClusterFounding> cluster;
+    /** What the node and its voters do. Null together with {@link #founding}. */
+    private java.util.function.Supplier<NodeStatus> status;
     private RaftServer server;
     private PeerReturn returning;
     private final PeerEventLoops loops = new PeerEventLoops();
@@ -155,7 +157,7 @@ final class PeerServer implements AutoCloseable {
      */
     static PeerServer empty(RaftPeerId localId, RaftProperties properties, Path nothing, boolean transfer)
             throws IOException {
-        return empty(localId, properties, nothing, transfer, null, null, null, null);
+        return empty(localId, properties, nothing, transfer, null, null, null, null, null);
     }
 
     /**
@@ -167,7 +169,8 @@ final class PeerServer implements AutoCloseable {
             java.util.function.Supplier<SnapshotPeers> snapshots,
             java.util.function.Function<com.google.protobuf.ByteString, Founding.Served> founding,
             java.util.function.Supplier<RangePlaces> places,
-            java.util.function.Supplier<ClusterFounding> cluster) throws IOException {
+            java.util.function.Supplier<ClusterFounding> cluster,
+            java.util.function.Supplier<NodeStatus> status) throws IOException {
         if (java.nio.file.Files.exists(nothing, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             throw new StorageErrors.CheckFailed("The empty Raft storage directory must not exist: " + nothing);
         }
@@ -177,6 +180,7 @@ final class PeerServer implements AutoCloseable {
         peers.founding = founding;
         peers.places = places;
         peers.cluster = cluster;
+        peers.status = status;
         peers.start(null, transfer, (sender, receiver) -> false);
         return peers;
     }
@@ -194,6 +198,7 @@ final class PeerServer implements AutoCloseable {
                 guarded.addService(Replacement.definition(localId, founding));
                 guarded.addService(RangePlaces.definition(places));
                 guarded.addService(ClusterFounding.definition(cluster));
+                guarded.addService(NodeStatus.definition(status));
             }
             return transfer ? guarded.addService(CheckpointTransferService.definition(this::transferOf)) : guarded;
         });
@@ -441,7 +446,8 @@ final class PeerServer implements AutoCloseable {
             if (founding != null && (method.equals(Founding.ASK) || method.equals(NewestGroup.ASK)
                     || method.equals(Replacement.IDENTIFY) || method.equals(Replacement.END_GROUP)
                     || method.equals(Replacement.CHECK_IMAGE)
-                    || method.equals(RangePlaces.EXCHANGE) || method.equals(ClusterFounding.STEP))) {
+                    || method.equals(RangePlaces.EXCHANGE) || method.equals(ClusterFounding.STEP)
+                    || method.equals(NodeStatus.ASK))) {
                 // They need no voter that runs. Each service checks who asks for what.
                 return next.startCall(original, headers);
             }

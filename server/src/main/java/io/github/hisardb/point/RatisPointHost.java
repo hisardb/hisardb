@@ -200,6 +200,7 @@ final class RatisPointHost implements AutoCloseable {
     private volatile boolean staysInEndedGroups;
     private volatile boolean closed;
     private volatile ClusterFounding founding;
+    private volatile NodeStatus status;
     /** One founding is given up at a time. */
     private final Object givingUp = new Object();
 
@@ -314,7 +315,8 @@ final class RatisPointHost implements AutoCloseable {
                     properties.getBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true),
                     snapshots == null ? null : snapshots::get, map == null ? null : ranges::get,
                     () -> opened.get() == null ? null : opened.get().places,
-                    () -> opened.get() == null ? null : opened.get().founding);
+                    () -> opened.get() == null ? null : opened.get().founding,
+                    () -> opened.get() == null ? null : opened.get().status);
         } catch (IOException | RuntimeException | Error failure) {
             limits.close();
             throw failure;
@@ -349,6 +351,16 @@ final class RatisPointHost implements AutoCloseable {
     void take(ClusterFounding founding) {
         this.founding = founding;
         places.follow(founding::isOpen, founding::hearOpen);
+    }
+
+    /** From now on the node tells others what it and its voters do. */
+    void tells(NodeStatus status) {
+        this.status = status;
+    }
+
+    /** What the voters of this node do now. */
+    List<Readiness.Own> voters() {
+        return slots.values().stream().map(Slot::state).toList();
     }
 
     /** Whether the node has a voter of the range, whatever its state is. */
@@ -2437,6 +2449,36 @@ final class RatisPointHost implements AutoCloseable {
 
         synchronized RatisPointNode node() {
             return node;
+        }
+
+        Readiness.Own state() {
+            final RatisPointNode instance;
+            final State does;
+            final Throwable failed;
+            synchronized (this) {
+                instance = node;
+                does = state;
+                failed = failure;
+            }
+            var opened = range;
+            var held = opened == null ? null : opened.held();
+            long number = held == null ? 0 : held.number();
+            var id = groupId().getUuid();
+            if (instance != null && does == State.SERVING) {
+                try {
+                    var health = instance.health();
+                    var leads = instance.settledPosition();
+                    var progress = instance.logProgress();
+                    return new Readiness.Own(new Readiness.Voter(id, number, health.serving(),
+                            health.serving() && leads != null, leads == null ? progress.committed() : leads.committed(),
+                            progress.applied(), health.serving() ? "serves" : health.reason()), instance);
+                } catch (IOException | RuntimeException ending) {
+                    // The instance ends at this moment.
+                }
+            }
+            return new Readiness.Own(new Readiness.Voter(id, number, false, false, 0, 0,
+                    does.name().toLowerCase(java.util.Locale.ROOT)
+                            + (failed == null ? "" : ": " + failed.getMessage())), this);
         }
 
         synchronized Status status() {

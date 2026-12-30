@@ -83,7 +83,7 @@ final class HostCluster implements AutoCloseable {
         Arrays.fill(maps, bounds.isEmpty() ? null : map(bounds));
     }
 
-    private KeyspaceMap mapOf(int host) {
+    KeyspaceMap mapOf(int host) {
         return maps.length == 0 ? null : maps[host >= SPARE ? 0 : host];
     }
 

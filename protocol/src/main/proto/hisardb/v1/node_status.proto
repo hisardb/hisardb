@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package hisardb.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "NodeStatusProto";
+option java_package = "io.github.hisardb.v1";
+
+// Internal peer protocol: the nodes ask each other what they and their voters do (ADR 0015 decision 8). A node uses the
+// answers to tell whether it has caught up, and the command "status" shows them. It is framed by hand on the Ratis peer
+// endpoint as the unary method hisardb.v1.NodeStatus/Ask, because Ratis shades its gRPC. It is not a client API.
+
+message NodeStatusRequest {
+  bytes incarnation = 1;
+  // The digest of the keyspace map, which covers its epoch.
+  bytes map_digest = 2;
+  // The node that asks. Not authenticated yet.
+  string requester_id = 3;
+}
+
+message NodeStatusResponse {
+  // The node that answers. An address may lead to another one than the caller meant.
+  string node_id = 1;
+  // Why the node is not ready. Empty if it is.
+  repeated string missing = 2;
+  repeated VoterState voters = 3;
+}
+
+// A voter of the node that answers. The numbers are those of the moment of the answer.
+message VoterState {
+  // The ID of the range: 16 bytes.
+  bytes range_id = 1;
+  // The number of its group within the range, from 1 on. 0 while the voter is in no group.
+  uint64 group = 2;
+  // The voter runs in that group and serves.
+  bool serving = 3;
+  // It leads the group and knows all that was committed before. Then committed_index is the one of the group.
+  bool leads = 4;
+  uint64 committed_index = 5;
+  uint64 applied_index = 6;
+  // What a voter that does not serve does, for people.
+  string state = 7;
+}

@@ -230,7 +230,8 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
     NodeRuntime.Settings settings() {
         var first = new HashMap<String, String>();
         addresses.forEach((id, places) -> first.put(id, places.getFirst().toString()));
-        return new NodeRuntime.Settings(node, data, map, first, peerListen.port(), clientListen.port(), limits);
+        return new NodeRuntime.Settings(node, data, map, first, peerListen.port(), clientListen.port(),
+                new java.net.InetSocketAddress(healthListen.host(), healthListen.port()), limits);
     }
 
     private static Long positive(YamlFields fields, String key) {

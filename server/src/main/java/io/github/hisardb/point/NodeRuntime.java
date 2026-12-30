@@ -45,6 +45,8 @@ public final class NodeRuntime {
 
     /** The command that founds the cluster (ADR 0015 decision 6). */
     public static final String FOUND = "found";
+    /** The command that shows what all nodes and ranges do. Its exit code is 0 if one node may be stopped now. */
+    public static final String STATUS = "status";
     /** A command could not do what it was asked for. */
     private static final int FAILED = 1;
 
@@ -54,13 +56,15 @@ public final class NodeRuntime {
      * What a node needs to know.
      *
      * @param addresses where this node and the others listen for each other, as {@code host:port}
+     * @param health where the node listens for probes. Unlike the other endpoints it may be outside loopback
      */
     public record Settings(String node, Path data, KeyspaceMap map, Map<String, String> addresses, int peerPort,
-            int clientPort, Limits limits) {
+            int clientPort, java.net.InetSocketAddress health, Limits limits) {
         public Settings {
             Objects.requireNonNull(node, "node");
             Objects.requireNonNull(data, "data");
             Objects.requireNonNull(map, "map");
+            Objects.requireNonNull(health, "health");
             Objects.requireNonNull(limits, "limits");
             addresses = Map.copyOf(addresses);
         }
@@ -81,6 +85,7 @@ public final class NodeRuntime {
     private volatile RatisPointHost host;
     private volatile Server clients;
     private volatile ClusterFounding founding;
+    private volatile NodeStatus status;
     /** Whether all voters that the start found were asked to start. */
     private boolean recovered;
     private final java.util.concurrent.CountDownLatch serves = new java.util.concurrent.CountDownLatch(1);
@@ -159,6 +164,15 @@ public final class NodeRuntime {
                 properties -> tune(properties, settings.limits()), null);
         host = opened;
         opened.introduce(settings.addresses());
+        status = new NodeStatus(opened, settings.map(),
+                () -> isServing() ? null : "the node serves no clients: it starts, or the cluster is not founded");
+        opened.tells(status);
+        if (stopping) {
+            status.leave();
+        }
+        status.start();
+        // Before the voters start, so that a probe can tell a long start from a dead process.
+        HealthServer.open(settings.health(), status::missing, this::metrics);
         ControlSocket.open(settings.data(), this::command);
         if (mark.held().founding() != null) {
             // Those whose first start was cut short begin where the others do.
@@ -211,6 +225,9 @@ public final class NodeRuntime {
 
     /** A command of an operator. Returns the exit code. */
     private int command(String command, java.util.function.Consumer<String> say) throws IOException, InterruptedException {
+        if (command.equals(STATUS)) {
+            return status.tell(say) ? 0 : FAILED;
+        }
         if (!command.equals(FOUND)) {
             say.accept("The node does not know the command '" + command + "'");
             return FAILED;
@@ -228,6 +245,40 @@ public final class NodeRuntime {
             say.accept("The founding did not come to its end. Put that right and give the command again");
             return FAILED;
         }
+    }
+
+    /** In the text format of Prometheus. */
+    private String metrics() {
+        var text = new StringBuilder();
+        metric(text, "hisardb_node_ready", "gauge", "Whether the node has caught up since its start.",
+                Map.of("", status.missing().isEmpty() ? 1L : 0L));
+        metric(text, "hisardb_node_serves_clients", "gauge", "Whether the client endpoint is open.",
+                Map.of("", isServing() ? 1L : 0L));
+        var voters = host.voters();
+        metric(text, "hisardb_voter_serving", "gauge", "Whether the voter serves in its group.",
+                byRange(voters, voter -> voter.serving() ? 1 : 0));
+        metric(text, "hisardb_voter_leads", "gauge", "Whether the voter leads its group.",
+                byRange(voters, voter -> voter.leads() ? 1 : 0));
+        metric(text, "hisardb_voter_group", "gauge", "The number of the voter's group within its range.",
+                byRange(voters, Readiness.Voter::group));
+        metric(text, "hisardb_voter_committed_index", "gauge",
+                "The last log entry that the voter knows to be committed.", byRange(voters, Readiness.Voter::committed));
+        metric(text, "hisardb_voter_applied_index", "gauge", "The last log entry that the voter has applied.",
+                byRange(voters, Readiness.Voter::applied));
+        return text.toString();
+    }
+
+    private static Map<String, Long> byRange(java.util.Collection<Readiness.Own> voters,
+            java.util.function.ToLongFunction<Readiness.Voter> value) {
+        var values = new java.util.TreeMap<String, Long>();
+        voters.forEach(own -> values.put("{range=\"" + own.voter().range() + "\"}", value.applyAsLong(own.voter())));
+        return values;
+    }
+
+    private static void metric(StringBuilder text, String name, String type, String help, Map<String, Long> values) {
+        text.append("# HELP ").append(name).append(' ').append(help).append('\n')
+                .append("# TYPE ").append(name).append(' ').append(type).append('\n');
+        values.forEach((labels, value) -> text.append(name).append(labels).append(' ').append(value).append('\n'));
     }
 
     private void recover(RatisPointHost opened, Path directory, boolean founded) throws IOException, InterruptedException {
@@ -340,6 +391,11 @@ public final class NodeRuntime {
             }
             exit(STOP_TOOK_TOO_LONG);
         });
+        var told = status;
+        if (told != null) {
+            // First, so that nobody stops another node because this one is ready.
+            told.leave();
+        }
         var opened = host;
         if (opened == null) {
             return;
