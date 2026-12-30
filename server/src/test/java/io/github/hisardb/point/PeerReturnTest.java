@@ -59,7 +59,7 @@ class PeerReturnTest {
                 throw new IllegalStateException("The first round fails");
             }
             return Set.of(SILENT, REFUSING, THERE);
-        })) {
+        }, () -> Set.of(SILENT, REFUSING, THERE))) {
             returning.start();
             assertTrue(replaced.tryAcquire(2, 6 * PeerReturn.INTERVAL_MILLIS, TimeUnit.MILLISECONDS), "asked again");
             assertEquals(1, silentAsked.get(), "one question at a time");
@@ -67,6 +67,29 @@ class PeerReturnTest {
             assertEquals(0, othersReplaced.get(), "who answers keeps the connection");
         } finally {
             end.countDown();
+        }
+    }
+
+    /** A follower sends nothing to the other one, and may have to as soon as it leads. */
+    @Test
+    @Timeout(60)
+    void aPeerThatNobodyNeedsNowIsAskedMoreSeldomUntilItIsMissing() throws Exception {
+        var asked = new java.util.concurrent.LinkedBlockingQueue<Long>();
+        var rpc = (RaftServerRpc) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {RaftServerRpc.class},
+                (proxy, method, arguments) -> {
+                    if (method.getName().equals("handleException")) {
+                        return null;
+                    }
+                    asked.add(System.nanoTime());
+                    throw Status.UNAVAILABLE.asRuntimeException();
+                });
+        long began = System.nanoTime();
+        try (var returning = new PeerReturn(rpc, Set::of, () -> Set.of(REFUSING))) {
+            returning.start();
+            long first = asked.poll(30, TimeUnit.SECONDS);
+            assertTrue(first - began >= TimeUnit.MILLISECONDS.toNanos(PeerReturn.ALL_ROUNDS * PeerReturn.INTERVAL_MILLIS));
+            long next = asked.poll(30, TimeUnit.SECONDS);
+            assertTrue(next - first < TimeUnit.MILLISECONDS.toNanos(4 * PeerReturn.INTERVAL_MILLIS), "asked again soon");
         }
     }
 }

@@ -272,19 +272,19 @@ final class PeerServer implements AutoCloseable {
             }
             throw failure;
         }
-        returning = new PeerReturn(server.getServerRpc(), this::peersToReach);
+        returning = new PeerReturn(server.getServerRpc(), () -> peersToReach(false), () -> peersToReach(true));
         returning.start();
     }
 
-    /** The peers of the voters here that know no leader, and the followers of those that lead. */
-    private Set<RaftPeerId> peersToReach() {
+    /** The peers of the voters here that know no leader, and the followers of those that lead, or the peers of all. */
+    private Set<RaftPeerId> peersToReach(boolean all) {
         var peers = new HashSet<RaftPeerId>();
         for (var member : members.values()) {
             var division = member.division;
             if (division == null || member.gate.isShut() || !division.getInfo().isAlive()) {
                 continue;
             }
-            if (division.getInfo().isLeader() || division.getInfo().getLeaderId() == null) {
+            if (all || division.getInfo().isLeader() || division.getInfo().getLeaderId() == null) {
                 member.voters.forEach(voter -> peers.add(RaftPeerId.valueOf(voter.getId())));
             }
         }

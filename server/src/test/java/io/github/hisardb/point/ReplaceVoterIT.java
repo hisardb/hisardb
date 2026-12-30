@@ -434,6 +434,27 @@ class ReplaceVoterIT {
         }
     }
 
+    /** Otherwise the new voter could need the vote of one that it cannot ask. */
+    @Test
+    void aNodeThatDoesNotKnowWhoStaysReplacesNobody() throws Exception {
+        var written = new TreeMap<String, String>();
+        try (var cluster = started(written)) {
+            int leader = cluster.awaitLeader(A, -1);
+            int gone = (leader + 1) % 3;
+            String stays = cluster.id((leader + 2) % 3).toString();
+            var fewer = new java.util.HashMap<>(cluster.places());
+            fewer.remove(stays);
+            HostCluster.configure(fewer);
+            try {
+                assertTrue(refused(() -> replace(cluster, gone, SPARE, first(cluster))).contains("where [" + stays + "] are"));
+                assertTrue(Files.notExists(cluster.voter(SPARE, A).directory()), "nothing was prepared");
+            } finally {
+                HostCluster.configure(cluster.places());
+            }
+            assertEquals(ids(cluster, leader, (leader + 2) % 3, SPARE), nodes(replace(cluster, gone, SPARE, first(cluster))));
+        }
+    }
+
     /** After the end there is no way back, so the leader believes no address and no voter that it did not look at. */
     @Test
     void theLeaderEndsNoGroupThatCouldNotGoOn() throws Exception {

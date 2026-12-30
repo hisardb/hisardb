@@ -27,15 +27,24 @@ final class PeerReturn implements AutoCloseable {
     static final long INTERVAL_MILLIS = 2_000;
 
     private final RaftServerRpc rpc;
+    /** Every how many rounds the others are asked too. */
+    static final int ALL_ROUNDS = 5;
+
     private final Supplier<Set<RaftPeerId>> wanted;
+    private final Supplier<Set<RaftPeerId>> all;
     /** The peers whose question or replacement still runs. A silent one must not hold up the others. */
     private final Set<RaftPeerId> asked = ConcurrentHashMap.newKeySet();
     /** The peers that did not answer the last question. */
     private final Set<RaftPeerId> missing = ConcurrentHashMap.newKeySet();
     private final Thread thread;
 
-    /** {@code wanted} names the peers that voters here send requests to. */
-    PeerReturn(RaftServerRpc rpc, Supplier<Set<RaftPeerId>> wanted) {
+    /**
+     * {@code wanted} names the peers that voters here send requests to, and {@code all} those to which they may have to.
+     * A follower that becomes the leader needs its connections at once, and one of them may still lead to a place that the
+     * peer has left.
+     */
+    PeerReturn(RaftServerRpc rpc, Supplier<Set<RaftPeerId>> wanted, Supplier<Set<RaftPeerId>> all) {
+        this.all = all;
         this.rpc = rpc;
         this.wanted = wanted;
         this.thread = Thread.ofPlatform().daemon().name("hisardb-peer-return").unstarted(this::run);
@@ -47,14 +56,17 @@ final class PeerReturn implements AutoCloseable {
 
     private void run() {
         try {
-            while (true) {
+            for (long round = 1;; round++) {
                 TimeUnit.MILLISECONDS.sleep(INTERVAL_MILLIS);
                 try {
-                    var peers = wanted.get();
+                    var known = all.get();
+                    var peers = new java.util.HashSet<>(round % ALL_ROUNDS == 0 ? known : wanted.get());
+                    // Who did not answer is asked until it does.
+                    missing.stream().filter(known::contains).forEach(peers::add);
                     for (var peer : Set.copyOf(missing)) {
                         // Its next absence is another one.
                         if (!peers.contains(peer) && missing.remove(peer)) {
-                            LOG.log(System.Logger.Level.INFO, "No voter here sends requests to " + peer + " any more");
+                            LOG.log(System.Logger.Level.INFO, "No voter here has a peer on " + peer + " any more");
                         }
                     }
                     for (var peer : peers) {
@@ -106,8 +118,7 @@ final class PeerReturn implements AutoCloseable {
                 return;
             }
             if (missing.add(peer)) {
-                LOG.log(System.Logger.Level.INFO, peer + " does not answer (" + code + "), and a voter here sends requests to it. "
-                        + "Its connection is replaced until it does");
+                LOG.log(System.Logger.Level.INFO, peer + " does not answer (" + code + "), and voters here have peers there. Its connection is replaced until it does");
             }
             NodePlaces.PROCESS.ratisFailed(peer.toString(), who);
             try {

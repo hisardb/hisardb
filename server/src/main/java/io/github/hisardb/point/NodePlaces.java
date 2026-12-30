@@ -105,8 +105,13 @@ final class NodePlaces {
         return tls;
     }
 
+    /** Keeps nothing, because others may ask for any name. */
     synchronized boolean knows(String node) {
-        return find(node) != null;
+        if (known.containsKey(node)) {
+            return true;
+        }
+        var places = configured.apply(node);
+        return places != null && !places.isEmpty();
     }
 
     private Known find(String node) {
