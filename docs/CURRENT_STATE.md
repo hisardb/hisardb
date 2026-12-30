@@ -265,7 +265,7 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M2B-07** (December 30, 2026): a group ends only after the images of both voters that stay were read, and a damaged one is replaced before that ([the images](features/point-reference.md#the-images-of-the-voters-that-stay)). Its status is in the backlog.
 
-**Resume:** what is left before the first release: M2B-07, M2B-08, M2-05 and M3-06. First action: read what is open in the row of M2B-07 and the runs of branch `m2b-07`.
+**Resume:** what is left before the first release: M2B-07, M2B-08, M2-05 and M3-06. M2B-07 is on `main` and waits only for the maintainer, who decides whether an I/O error of the read stops the voter. First action: M2B-08.
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
