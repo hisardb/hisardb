@@ -58,11 +58,13 @@ public final class NodeRuntime {
      *
      * @param nodes all that the configuration names, this one included
      * @param places gives the places of a node, in the order in which they are tried, or nothing if it is not known
+     * @param peerHost where the node listens for others. Anything but 127.0.0.1 needs {@code peerTls}
+     * @param peerTls how the nodes prove who they are, or null if all are on this host
      * @param health where the node listens for probes. Unlike the other endpoints it may be outside loopback
      */
     public record Settings(String node, Path data, KeyspaceMap map, java.util.Set<String> nodes,
-            java.util.function.Function<String, List<java.net.InetSocketAddress>> places, int peerPort, int clientPort,
-            java.net.InetSocketAddress health, Limits limits) {
+            java.util.function.Function<String, List<java.net.InetSocketAddress>> places, String peerHost, int peerPort,
+            PeerTls peerTls, int clientPort, java.net.InetSocketAddress health, Limits limits) {
         public Settings {
             Objects.requireNonNull(node, "node");
             Objects.requireNonNull(data, "data");
@@ -71,6 +73,7 @@ public final class NodeRuntime {
             Objects.requireNonNull(limits, "limits");
             nodes = java.util.Set.copyOf(nodes);
             Objects.requireNonNull(places, "places");
+            Objects.requireNonNull(peerHost, "peerHost");
         }
     }
 
@@ -172,11 +175,14 @@ public final class NodeRuntime {
         }
         var mark = ClusterMark.open(settings.data(), settings.map().incarnation(), any);
         var id = RaftPeerId.valueOf(settings.node());
-        NodePlaces.PROCESS.configure(settings.places());
+        NodePlaces.PROCESS.configure(settings.places(), settings.peerTls());
         var addresses = settings.nodes().stream().collect(java.util.stream.Collectors.toMap(node -> node,
                 NodePlaces::address));
         var opened = RatisPointHost.open(voters, id, settings.peerPort(), settings.map(),
-                properties -> tune(properties, settings.limits()), null);
+                properties -> {
+                    tune(properties, settings.limits());
+                    org.apache.ratis.grpc.GrpcConfigKeys.Server.setHost(properties, settings.peerHost());
+                }, null);
         host = opened;
         opened.introduce(addresses);
         status = new NodeStatus(opened, settings.map(),

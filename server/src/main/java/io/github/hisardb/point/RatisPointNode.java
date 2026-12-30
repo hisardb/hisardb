@@ -3080,21 +3080,26 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
 
     /**
      * ADR 0003 decision 9: the peer rule covers what Ratis will bind after the tuning, not only the peer addresses. One
-     * gRPC server on 127.0.0.1 at the voter's port, no separate admin or client server (Ratis opens one only for a
+     * gRPC server at the voter's port, on 127.0.0.1 unless the nodes prove who they are, no separate admin or client server (Ratis opens one only for a
      * positive port other than the server port) and no data stream.
      */
     static void requireLoopbackBinding(RaftProperties properties, int port) {
         int serverPort = GrpcConfigKeys.Server.port(properties, ignored -> {});
         boolean loopback = RaftConfigKeys.Rpc.type(properties, ignored -> {}) == SupportedRpcType.GRPC
-                && LOOPBACK.equals(GrpcConfigKeys.Server.host(properties, ignored -> {})) && serverPort == port
+                && (proven(properties) || LOOPBACK.equals(GrpcConfigKeys.Server.host(properties, ignored -> {})))
+                && serverPort == port
                 && sharedPort(GrpcConfigKeys.Admin.port(properties), serverPort)
                 && sharedPort(GrpcConfigKeys.Client.port(properties), serverPort)
                 && RaftConfigKeys.DataStream.type(properties, ignored -> {})
                         == org.apache.ratis.datastream.SupportedDataStreamType.DISABLED;
         if (!loopback) {
-            throw new IllegalArgumentException("Peer communication outside loopback requires mutual TLS, which this"
-                    + " build does not provide; the Raft server must bind one gRPC server to 127.0.0.1 at the peer port");
+            throw new IllegalArgumentException("Peer communication outside loopback requires mutual TLS and the"
+                    + " IDs of nodes as addresses; without them the Raft server must bind one gRPC server to 127.0.0.1 at the peer port");
         }
+    }
+
+    private static boolean proven(RaftProperties properties) {
+        return properties.getBoolean(NAMED_PEERS_KEY, false) && NodePlaces.PROCESS.tls() != null;
     }
 
     private static boolean sharedPort(int port, int serverPort) {
@@ -3157,11 +3162,10 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         if (address == null || !address.matches("127\\.0\\.0\\.1:[0-9]{1,5}")
                 || peer.getAdminAddress() != null || peer.getClientAddress() != null
                 || peer.getDataStreamAddress() != null) {
-            // ADR 0003 (maintainer decision, December 9, 2026): peer traffic outside loopback requires mutual TLS. This
-            // build has none (an M3 exit criterion), so it refuses to start instead of exposing the Raft and checkpoint
-            // transfer protocols unauthenticated.
-            throw new IllegalArgumentException("Peer communication outside loopback requires mutual TLS, which this"
-                    + " build does not provide; every peer needs a numeric loopback address only (127.0.0.1:port)");
+            // ADR 0003 (maintainer decision, December 9, 2026): peer traffic outside loopback requires mutual TLS, and a
+            // certificate is for the ID of a node. With a host as the address nobody could prove anything.
+            throw new IllegalArgumentException("Peer communication outside loopback requires mutual TLS and the"
+                    + " IDs of nodes as addresses; without them every peer needs a numeric loopback address only (127.0.0.1:port)");
         }
         int port = Integer.parseInt(address.substring(LOOPBACK.length() + 1));
         if (port == 0 || port > 65_535) {

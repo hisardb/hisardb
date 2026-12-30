@@ -71,6 +71,7 @@ final class NodePlaces {
 
     private final LongSupplier nanoTime;
     private Function<String, List<InetSocketAddress>> configured = node -> List.of();
+    private volatile PeerTls tls;
     private final Map<String, Known> known = new HashMap<>();
 
     NodePlaces(LongSupplier nanoTime) {
@@ -89,8 +90,19 @@ final class NodePlaces {
 
     /** {@code places} gives the places of a node, in the order in which they are tried, or nothing. */
     synchronized void configure(Function<String, List<InetSocketAddress>> places) {
+        configure(places, null);
+    }
+
+    /** With {@code tls} every connection to a node that is found by its ID uses it. Without, all nodes are on this host. */
+    synchronized void configure(Function<String, List<InetSocketAddress>> places, PeerTls tls) {
         configured = Objects.requireNonNull(places, "places");
+        this.tls = tls;
         known.clear();
+    }
+
+    /** How the nodes prove who they are, or null if they do not. */
+    PeerTls tls() {
+        return tls;
     }
 
     synchronized boolean knows(String node) {

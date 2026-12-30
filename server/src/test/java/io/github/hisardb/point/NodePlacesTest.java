@@ -113,7 +113,7 @@ class NodePlacesTest {
         }
     };
     private static final MethodDescriptor<byte[], byte[]> ASK = MethodDescriptor.<byte[], byte[]>newBuilder()
-            .setType(MethodDescriptor.MethodType.UNARY).setFullMethodName("test.Peer/Ask").setRequestMarshaller(BYTES)
+            .setType(MethodDescriptor.MethodType.UNARY).setFullMethodName(NodeStatus.ASK).setRequestMarshaller(BYTES)
             .setResponseMarshaller(BYTES).build();
 
     private static byte[] bytes(InputStream stream) {
@@ -139,14 +139,14 @@ class NodePlacesTest {
         };
         var method = org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.<byte[], byte[]>newBuilder()
                 .setType(org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.MethodType.UNARY)
-                .setFullMethodName("test.Peer/Ask").setRequestMarshaller(marshaller).setResponseMarshaller(marshaller).build();
+                .setFullMethodName(NodeStatus.ASK).setRequestMarshaller(marshaller).setResponseMarshaller(marshaller).build();
         var server = NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
-                .addService(ServerServiceDefinition.builder("test.Peer").addMethod(method,
+                .addService(ServerServiceDefinition.builder(NodeStatus.ASK.substring(0, NodeStatus.ASK.indexOf('/'))).addMethod(method,
                         ServerCalls.asyncUnaryCall((question, answer) -> {
                             answer.onNext(id.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
                             answer.onCompleted();
                         })).build())
-                .intercept(new PeerIdentity(RaftPeerId.valueOf(id), true)).build().start();
+                .intercept(new PeerIdentity(RaftPeerId.valueOf(id), true, false)).build().start();
         servers.add(server);
         return at(server.getPort());
     }
@@ -157,7 +157,8 @@ class NodePlacesTest {
 
     private static String ask(PeerChannels channels, String address) throws InterruptedException {
         try {
-            return new String(channels.ask(address, ASK, new byte[0]).get(), java.nio.charset.StandardCharsets.US_ASCII);
+            return new String(channels.ask(address, ASK, io.github.hisardb.v1.NodeStatusRequest.newBuilder()
+                    .setRequesterId("somebody").build().toByteArray()).get(), java.nio.charset.StandardCharsets.US_ASCII);
         } catch (ExecutionException failed) {
             return Status.fromThrowable(failed.getCause()).getCode().toString();
         }

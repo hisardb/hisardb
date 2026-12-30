@@ -6,11 +6,11 @@ import io.grpc.ConnectivityState;
 import io.grpc.ForwardingClientCall.SimpleForwardingClientCall;
 import io.grpc.ForwardingClientCallListener.SimpleForwardingClientCallListener;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.NameResolver;
 import io.grpc.Status;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.concurrent.TimeUnit;
@@ -33,7 +33,13 @@ final class PeerConnection extends ManagedChannel {
 
     private PeerConnection(String address, Duration idle) {
         this.node = NodePlaces.nodeOf(address);
-        var builder = ManagedChannelBuilder.forTarget(address).usePlaintext();
+        var tls = node == null ? null : NodePlaces.PROCESS.tls();
+        var builder = NettyChannelBuilder.forTarget(address);
+        if (tls == null) {
+            builder.usePlaintext();
+        } else {
+            builder.sslContext(tls.connecting());
+        }
         if (node != null) {
             builder.setNameResolverArg(ITSELF, this);
         }

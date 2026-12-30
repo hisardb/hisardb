@@ -113,8 +113,63 @@ final class HostCluster implements AutoCloseable {
 
     /** Tells this process where the nodes are. */
     static void configure(Map<String, String> places) {
+        configure(places, tls());
+    }
+
+    static void configure(Map<String, String> places, PeerTls tls) {
         NodePlaces.PROCESS.configure(node -> !places.containsKey(node) ? List.of()
-                : List.of(java.net.InetSocketAddress.createUnresolved("127.0.0.1", port(places.get(node)))));
+                : List.of(java.net.InetSocketAddress.createUnresolved("127.0.0.1", port(places.get(node)))), tls);
+    }
+
+    /** Where the parent process of a {@link PointHostProcess} has put the files. */
+    static final String TLS_FILES = "hisardb.test.tls";
+
+    /**
+     * The nodes of this process share one certificate for all of them, as pods of a StatefulSet would. It is in
+     * {@code all.crt} with its key, and its CA in {@code ca.crt}. Processes with a certificate each are in NodeProgramIT.
+     */
+    private static final class Tls {
+        static final Path FILES;
+        static final PeerTls SHARED;
+        /** Null in a child process. */
+        static final TestCertificates.Issued ISSUER;
+
+        static {
+            try {
+                String given = System.getProperty(TLS_FILES);
+                if (given == null) {
+                    FILES = java.nio.file.Files.createTempDirectory("hisardb-tls-");
+                    var ids = new ArrayList<>(List.of("a-new-node", "another-new-node"));
+                    for (int i = 0; i < 2 * HOSTS; i++) {
+                        ids.add("point-" + i);
+                    }
+                    var ca = TestCertificates.ca();
+                    ca.issue(ids.toArray(String[]::new)).make().write(FILES, "all");
+                    java.nio.file.Files.writeString(FILES.resolve("ca.crt"), TestCertificates.pem(ca.certificate()));
+                    ISSUER = ca;
+                } else {
+                    FILES = Path.of(given);
+                    ISSUER = null;
+                }
+                SHARED = PeerTls.read("point-0", FILES.resolve("all.crt"), FILES.resolve("all.key"),
+                        FILES.resolve("ca.crt"));
+            } catch (Exception failed) {
+                throw new ExceptionInInitializerError(failed);
+            }
+        }
+    }
+
+    static PeerTls tls() {
+        return Tls.SHARED;
+    }
+
+    /** The CA of the nodes. */
+    static TestCertificates.Issued issuer() {
+        return Tls.ISSUER;
+    }
+
+    static Path tlsFiles() {
+        return Tls.FILES;
     }
 
     Map<String, String> places() {

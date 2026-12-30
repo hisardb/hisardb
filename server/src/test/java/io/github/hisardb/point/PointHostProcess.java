@@ -44,6 +44,7 @@ final class PointHostProcess implements AutoCloseable {
                 "--enable-native-access=ALL-UNNAMED", "-D" + MAP + "=" + (map == null ? "" : map),
                 "-D" + MAP + ".digest=" + (map == null ? "" : java.util.HexFormat.of()
                         .formatHex(cluster.maps[host].digest().toByteArray())),
+                "-D" + HostCluster.TLS_FILES + "=" + HostCluster.tlsFiles(),
                 "-D" + PLACES + "=" + String.join(",", cluster.places().entrySet().stream()
                         .map(place -> place.getKey() + "=" + place.getValue()).toList()), "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
