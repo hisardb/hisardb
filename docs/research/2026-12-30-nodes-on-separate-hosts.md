@@ -78,6 +78,23 @@ renewal=early scripts/research/tls_peer_probe.sh <empty directory> -Djdk.tls.ser
 
 **Addresses that hold only the ID of a node.** With `-Dprobe.by-id=true` the address of a voter is `hisardb:///node-a`. A `NameResolver` in the gRPC of Ratis finds the host and the port, and the certificate has to be for `node-a`. All rows were the same as with names, also those for TLS 1.2 (`-Dprobe.tls13-only=true`). `TlsRenewalProbe` ran with names; the program of the review ran `early`, `refuse` (only with `PERMISSION_DENIED`) and `end` with IDs, with the same result.
 
+## A client certificate as the one of a server
+
+Somebody with a valid client certificate must not be able to pass as a node to another client. Which certificates does a client accept from a server, if the CA and the name are right?
+
+```bash
+python3 scripts/research/server_usage_probe.py <empty working directory>
+```
+
+| Extended key usage | JDK 25 | Python (LibreSSL 2.8.3) | curl 8.7.1 (macOS) |
+| --- | --- | --- | --- |
+| For servers, or for both | Accepted | Accepted | Accepted |
+| For clients | Refused | Refused | Refused |
+| Any | Accepted | Refused | Refused |
+| Not in the certificate | Accepted | Accepted | Accepted |
+
+So the usage protects only if a node accepts no client certificate without it or with "any". Not tried: gRPC in other languages, and a wrong name, which the first experiment covers.
+
 ## Founding a cluster
 
 [ADR 0015](../adr/0015-nodes-on-separate-hosts.md) decision 6 founds all ranges with one command. The model tries the orders of its steps:

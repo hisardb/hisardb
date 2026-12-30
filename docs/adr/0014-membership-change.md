@@ -178,9 +178,9 @@ The nodes tell each other for each range the number, the ID and the voters of it
 3. A cluster is founded with an explicit step. An empty volume never starts a voter by itself.
 4. There is no command that forces a range that lost two disks.
 
-## Proposed amendment: a founding that is thrown away (M3-07)
+## Amendment: a founding that is thrown away (M3-07)
 
-**Status:** proposed on December 30, 2026, together with [ADR 0015](0015-nodes-on-separate-hosts.md) decision 6. Not accepted yet.
+**Status:** accepted by the maintainer on December 30, 2026, together with [ADR 0015](0015-nodes-on-separate-hosts.md) decision 6. Not implemented yet (M3-08).
 
 Decision 4 creates the three voters of a range again only if none of them has started, and decision 5 never lowers the record of the highest group that a voter began. Both protect data. In the founding of a whole cluster no client is served before every node has recorded that all ranges are founded. Until then there is nothing to protect, and a range whose founding met a lost disk could block the cluster for good.
 

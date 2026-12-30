@@ -1,6 +1,6 @@
 # ADR 0015 | Nodes on separate hosts: a program, names and mutual TLS
 
-**Status:** proposed on December 30, 2026 (M3-07). No code before the maintainer accepts it. It carries out [ADR 0003](0003-follower-checkpoint-install.md) decision 9 and amends [ADR 0014](0014-membership-change.md) decisions 3 to 5. Evidence: [note](../research/2026-12-30-nodes-on-separate-hosts.md). An independent review went over three drafts and objected to each, last only to the text of decision 6. All its corrections are included.
+**Status:** accepted by the maintainer on December 30, 2026 (M3-07), with one addition: how a client verifies a node (decision 4). It carries out [ADR 0003](0003-follower-checkpoint-install.md) decision 9 and amends [ADR 0014](0014-membership-change.md) decisions 3 to 5. Evidence: [note](../research/2026-12-30-nodes-on-separate-hosts.md). An independent review went over three drafts and objected to each, last only to the text of decision 6. All its corrections are included.
 
 ## What it gives
 
@@ -68,6 +68,11 @@ In the experiment three voters that simply connected anew, with a certificate th
 ### 4. Clients need TLS and a certificate
 
 - Outside loopback the client endpoint accepts only TLS and only clients with a certificate of the client CA. There is no setting that turns this off.
+- **A client verifies the node.** Whoever has a valid client certificate must not be able to pass as a node to another client (condition of the maintainer). Three rules together ensure that:
+  - **No certificate is good for both sides.** The certificate of a node on the client endpoint has the extended key usage for servers and not the one for clients. A client certificate has the one for clients and not the one for servers. A certificate without this extension, or with the usage "any", is good for neither. The node checks its own certificate at each load and that of a client at each connection, so nothing that the node accepts from a client passes as a server. In a [test](../research/2026-12-30-nodes-on-separate-hosts.md#a-client-certificate-as-the-one-of-a-server) three TLS clients refused a certificate for clients by themselves, but all three accepted one without the extension.
+  - **The name.** The configuration of a client gives the ID and the address of each node. The client accepts only a certificate that has exactly this ID among its DNS names, as between nodes. A wildcard counts for nothing. The CA must give the ID of a node to nobody else.
+  - **The CA.** The client trusts only the CAs in its own configuration for this, not those of the system. They may differ from the CA of the client certificates, and the documentation recommends a CA for the nodes that issues nothing else. Then a mistake in issuing client certificates does not matter either. Each cluster should have its own, or a node of one cluster could pass as one of another.
+- The client also accepts only TLS 1.3, and outside loopback it never falls back to a connection without TLS. The documentation says how a client in another language sets these rules, because HisarDB cannot check there whether they are followed.
 - The client CA must be separate from the peer CA, or a client could act as a node. The node refuses files in which a CA of one side has a path to a CA of the other, or the same key. It checks this at each load.
 - Every client with such a certificate may read and write everything. Rights for single clients are a later decision.
 - An answer that names the leader names its node ID, as today. Clients have the addresses of the nodes in their own configuration.
@@ -126,7 +131,7 @@ Each node checks these rules itself at every step, because a request can be late
 
 [A model](../../scripts/research/cluster_founding_model.py) tries the orders of these steps, with commands that overlap or stop, and with disks that are lost at any point. No range was founded twice after it had served, no voter with data was thrown away, and one more command always opened the cluster. Each of six rules, taken out alone, gives a contradiction. It is a model of the rules and not of the code, and it checks no replacement. Its numbers are in the [note](../research/2026-12-30-nodes-on-separate-hosts.md#founding-a-cluster).
 
-**This changes [ADR 0014](0014-membership-change.md#proposed-amendment-a-founding-that-is-thrown-away-m3-07).** Decision 4 lets no voter be created again once one has started. Now a voter that has begun may be deleted, record included, as long as its node is not *finished*. The new voters use the ID of the same Raft group. So each founding starts its groups in a term above any that an earlier one can have reached, or a late message of a deleted leader could still be taken.
+**This changes [ADR 0014](0014-membership-change.md#amendment-a-founding-that-is-thrown-away-m3-07).** Decision 4 lets no voter be created again once one has started. Now a voter that has begun may be deleted, record included, as long as its node is not *finished*. The new voters use the ID of the same Raft group. So each founding starts its groups in a term above any that an earlier one can have reached, or a late message of a deleted leader could still be taken.
 
 **The limits:**
 
@@ -175,6 +180,8 @@ If the time is over, the process ends as if killed. That is safe, because every 
 | Case | Expected | Test in |
 | --- | --- | --- |
 | No certificate, another CA, expired, a certificate for clients on the peer port | Cannot vote, replicate, fetch or serve a checkpoint, found or end a group | M3-04 |
+| A client meets a server with: a valid client certificate, one without key usages, one for another node, one of an unknown CA, no TLS | The client sends nothing | M3-04 |
+| A client shows the node a certificate that is also good for servers, or one without key usages | Refused | M3-04 |
 | A valid node names another node as the sender | Refused, for every method of the peer port. The test lists the methods that are registered | M3-04 |
 | The configuration leads to the wrong node, also with one certificate for all | Refused, and the log names both IDs. With the right place the node is reached without a restart of the others | M3-04 |
 | The first of two places is closed, silent or another node | The second one is used | M3-04 |
@@ -199,11 +206,12 @@ If the time is over, the process ends as if killed. That is safe, because every 
 - TLS costs processor time. How much is measured in M3-06.
 - A name resolver is registered for the whole process.
 
-## Questions for the maintainer
+## Decided by the maintainer (December 30, 2026)
 
 1. **Node IDs in the durable records** (decision 1) instead of network names.
 2. **Clients always need a certificate** (decision 4), without a switch, and every accepted client may do everything in the first release.
 3. **The founding is a command that an operator runs once** (decision 6), and clients are served only when all ranges are founded. A Helm installation does not serve before that. All nodes of the map have to be up for it. This includes the amendment of ADR 0014.
+4. **Added:** a client verifies the node, and a client certificate is never good for a node (decision 4).
 
 ## Steps
 
