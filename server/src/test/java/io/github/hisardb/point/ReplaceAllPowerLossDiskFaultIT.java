@@ -118,7 +118,8 @@ class ReplaceAllPowerLossDiskFaultIT {
      * while it has none of its own.
      */
     @ParameterizedTest
-    @EnumSource(value = BaseRebuild.Step.class, names = {"SET_ASIDE", "FETCHED", "PUBLISHED", "SWAPPED"})
+    @EnumSource(value = BaseRebuild.Step.class, names = {"SET_ASIDE", "FETCHED", "RECORDED", "PUBLISHED",
+            "SWAPPED"})
     @Timeout(300)
     void whileADamagedImageIsReplaced(BaseRebuild.Step step) throws Exception {
         // Without clients: a compaction would meet the damaged block.
@@ -467,7 +468,7 @@ class ReplaceAllPowerLossDiskFaultIT {
             requireAll(what);
             cluster.fill(B, 2_000 + (int) number, 1, 500, elsewhere);
             cluster.requireAll(B, elsewhere);
-            assertEquals(List.of(), cluster.processStops, what);
+            requireNoStops(what);
             System.out.println("M2B-08   done after " + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began)
                     + " ms, " + acknowledgedNow().size() + " writes" + (answers.isEmpty() ? "" : ", answered before"));
             return lost;
@@ -478,8 +479,12 @@ class ReplaceAllPowerLossDiskFaultIT {
             endWriters();
             for (int node = 0; node < NODES; node++) {
                 if (node != free) {
-                    cluster.lead(A, node);
-                    requireAll("node " + node + " leads");
+                    for (int leader = -1; leader != node; ) {
+                        cluster.lead(A, node);
+                        // Who leads before and after the reads has answered them.
+                        requireAll("node " + node + " leads");
+                        leader = cluster.awaitLeader(A, -1);
+                    }
                 }
             }
         }
@@ -579,9 +584,22 @@ class ReplaceAllPowerLossDiskFaultIT {
         }
 
         /** Nobody hears of a sync from the moment on at which the first device stops to answer. */
+        /** No node has stopped and no voter has started again by itself since the nodes have power. */
+        private void requireNoStops(String what) throws IOException {
+            assertEquals(List.of(), cluster.processStops, what);
+            for (int node = 0; node < NODES; node++) {
+                for (int range : List.of(A, B)) {
+                    if (node != damaged && Files.exists(cluster.rangeRoot(node, range))
+                            && cluster.hosts[node].node(cluster.groupId(range)).isPresent()) {
+                        assertEquals(0, cluster.status(node, range).retirements(), what + ": node " + node);
+                    }
+                }
+            }
+        }
+
         private void losePower() throws Exception {
             // A voter that has failed before is no effect of the power loss.
-            assertEquals(List.of(), cluster.processStops);
+            requireNoStops("before the power loss");
             each(devices, DiskFaultDevice::suspend);
             synchronized (this) {
                 power++;

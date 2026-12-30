@@ -17,9 +17,17 @@
 
 Each copy also cut the power at four steps of a node that had no voter before and at four steps of the replacement of a damaged image.
 
+What became of the entry that ends the group fits the number of nodes that had synced it when the power went:
+
+| Power lost before this sync of the entry | The entry afterwards, in the four copies |
+| --- | --- |
+| The first | Lost in all four, and the repeated command ended the group |
+| The second | Lost in two and kept in two |
+| The third | Kept in all four |
+
 ## Does the test notice a fault?
 
-Branch `m2b-08-probe` leaves syncs out on purpose, run [52650346150](https://github.com/hisardb/hisardb/actions/runs/52650346150):
+Branch `m2b-08-probe` leaves syncs out on purpose, run [52652306596](https://github.com/hisardb/hisardb/actions/runs/52652306596):
 
 | Left out | What the test reported |
 | --- | --- |

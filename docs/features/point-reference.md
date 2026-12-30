@@ -1703,9 +1703,9 @@ Limits:
 | While the new voter is prepared, copies the state and enters the group, on a node that had no voter before | `aNodeThatHadNoVoterBefore` |
 | While a voter that stays replaces a [damaged image](#the-images-of-the-voters-that-stay) | `whileADamagedImageIsReplaced` |
 
-After each power loss the same command has to end the replacement, with the same answer if it had answered before. Each acknowledged write has to be there, at the end of a test on each of the three voters. No voter may stop or take its image from a peer, and no older group may acknowledge a write after a newer one has.
+After each power loss the same command has to end the replacement, with the same answer if it had answered before. Each acknowledged write has to be there, at the end of a test on each of the three voters. No node may stop, no voter may restart by itself or replace its image from a peer, except the one whose image the test has damaged, and no older group may acknowledge a write after a newer one has.
 
-The test finds a missing sync: it failed when the syncs of directories and checkpoints were left out, and when the sync of the Raft log was ([numbers](../research/2026-12-30-all-nodes-power-loss.md)).
+The test found both kinds of missing syncs that were tried: it failed when the syncs of directories and checkpoints were left out, and when the sync of the Raft log was ([numbers](../research/2026-12-30-all-nodes-power-loss.md)).
 
 ## Raft timing
 
