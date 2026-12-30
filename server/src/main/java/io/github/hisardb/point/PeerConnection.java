@@ -86,6 +86,14 @@ final class PeerConnection extends ManagedChannel {
     @Override
     public <Req, Resp> ClientCall<Req, Resp> newCall(MethodDescriptor<Req, Resp> method, CallOptions options) {
         return new SimpleForwardingClientCall<>(channel.newCall(method, options)) {
+            private volatile boolean canceled;
+
+            @Override
+            public void cancel(String message, Throwable cause) {
+                canceled = true;
+                super.cancel(message, cause);
+            }
+
             @Override
             public void start(Listener<Resp> listener, Metadata headers) {
                 if (node != null) {
@@ -104,8 +112,11 @@ final class PeerConnection extends ManagedChannel {
 
                     @Override
                     public void onClose(Status status, Metadata trailers) {
-                        // Before the caller learns of it, so that its next connection uses the next place.
-                        if (!heard && !hear(trailers) && isFailure(status)) {
+                        // Nobody said which node this is. If this side did not end the call, that comes from the connection
+                        // or from a server that is no peer endpoint. Whoever ends a call because the node is silent also
+                        // calls giveUp. It counts before the caller learns of it, whose next connection then uses the next
+                        // place.
+                        if (!heard && !hear(trailers) && !status.isOk() && !canceled && !channel.isShutdown()) {
                             fail(used);
                         }
                         super.onClose(status, trailers);
@@ -130,15 +141,6 @@ final class PeerConnection extends ManagedChannel {
                 }, headers);
             }
         };
-    }
-
-    /**
-     * A call has ended and nobody said which node this is. Any other status than that of a canceled call comes from the
-     * connection, or from a server that is no peer endpoint. Whoever cancels a call because the node is silent also calls
-     * {@link #giveUp}.
-     */
-    private static boolean isFailure(Status status) {
-        return !status.isOk() && status.getCode() != Status.Code.CANCELLED;
     }
 
     @Override

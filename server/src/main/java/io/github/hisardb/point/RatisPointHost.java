@@ -592,6 +592,13 @@ final class RatisPointHost implements AutoCloseable {
                 throw new Replacement.Refused("The group " + group + " has voters on " + members + ", so the one on " + gone
                         + " cannot be replaced by one on " + id());
             }
+            // The leader asks the voters that stay whether they know this node. All have to reach each other.
+            var unknown = members.stream().filter(node -> peers.namesPeers() && !node.equals(gone) && !node.equals(id())
+                    && !NodePlaces.PROCESS.knows(node)).toList();
+            if (!unknown.isEmpty()) {
+                throw new Replacement.Refused("The configuration of this node does not say where " + unknown
+                        + " are, which have voters of the range that stay");
+            }
             if (slot == null) {
                 try {
                     prepare(voter);
