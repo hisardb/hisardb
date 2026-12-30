@@ -572,19 +572,36 @@ final class LeaderHandover {
      * leads now, and otherwise why not.
      */
     Stays handTo(String first) throws IOException, InterruptedException {
+        return hand(ASKED_SPACING, (others, ownSync, committed) -> qualified(others, ownSync, committed, syncLimitNanos)
+                .filter(Voter::imageReadable)
+                .min(Comparator.comparing((Voter voter) -> !voter.id().equals(first)).thenComparingLong(Voter::debt)
+                        .thenComparing(Voter::id)));
+    }
+
+    /** The least time between two moves while the process is about to stop. The next try may find a voter that is ready. */
+    static final Duration LEAVING_SPACING = Duration.ofSeconds(1);
+
+    /** Hands the leadership to the voter that suits best, because this process is about to stop. As {@link #handTo}. */
+    Stays handAway() throws IOException, InterruptedException {
+        return hand(LEAVING_SPACING, this::choose);
+    }
+
+    private interface Choice {
+        Optional<Voter> of(List<Voter> others, long ownSync, long committed);
+    }
+
+    private Stays hand(Duration spacing, Choice choice) throws IOException, InterruptedException {
         if (!moves.tryLock()) {
             return new Stays("another handover is under way", true);
         }
         try {
             long now = nanoTime.getAsLong();
-            if (askedAt != null && now - askedAt < ASKED_SPACING.toNanos()) {
+            if (askedAt != null && now - askedAt < spacing.toNanos()) {
                 return new Stays("the last try was a moment ago", true);
             }
             long committed = node.committed();
             var others = node.ask(committed);
-            var target = qualified(others, node.syncNanos(), committed, syncLimitNanos).filter(Voter::imageReadable)
-                    .min(Comparator.comparing((Voter voter) -> !voter.id().equals(first)).thenComparingLong(Voter::debt)
-                            .thenComparing(Voter::id));
+            var target = choice.of(others, node.syncNanos(), committed);
             if (target.isEmpty()) {
                 return new Stays("no other one can take over now: " + others, false);
             }

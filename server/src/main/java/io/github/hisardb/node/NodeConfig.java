@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import io.github.hisardb.config.YamlFields;
 import io.github.hisardb.placement.KeyspaceMap;
 import io.github.hisardb.placement.KeyspaceMapFile;
+import io.github.hisardb.point.NodeRuntime;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -39,16 +40,18 @@ import org.yaml.snakeyaml.error.YAMLException;
  *   listen: "127.0.0.1:7601"
  * storage:
  *   voters: 48
+ * memory:
+ *   blockCacheBytes: 1073741824
  * }</pre>
  *
  * <p>{@code peers} may have an {@code address} with {@code {node}} for the ID of a node, for all nodes that
- * {@code addresses} does not name. {@code storage} and its entries may be left out. Everything else is required, and nothing
+ * {@code addresses} does not name. {@code storage}, {@code memory} and their entries may be left out. Everything else is required, and nothing
  * unknown is accepted. Reading it writes nothing.
  *
  * @param addresses where each node is, for all nodes of the map and all that the file names
  */
 public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerListen, Map<String, List<Place>> addresses,
-        String addressPattern, Place clientListen, Place healthListen, Storage storage) {
+        String addressPattern, Place clientListen, Place healthListen, NodeRuntime.Limits limits) {
     /** The file for the commands of an operator, in the data directory. */
     public static final String CONTROL_SOCKET = "control.sock";
     /** What the address of a Unix domain socket holds on macOS, without the final zero. Linux has 107. */
@@ -86,9 +89,6 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         }
     }
 
-    /** What an operator may change of the storage. An entry is null if the file leaves it out. */
-    public record Storage(Integer voters, Long reserveBytes, Long headroomBytes) {}
-
     /** The file does not hold a configuration with which a node can start. */
     public static final class InvalidConfigException extends IOException {
         InvalidConfigException(String message) {
@@ -123,7 +123,7 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
 
     private static NodeConfig parse(byte[] yaml) throws IOException {
         var root = new YamlFields(YamlFields.load(yaml), "The configuration",
-                Set.of("version", "node", "data", "map", "peers", "clients", "health", "storage"));
+                Set.of("version", "node", "data", "map", "peers", "clients", "health", "storage", "memory"));
         if (root.integer("version") != VERSION) {
             throw new IllegalArgumentException("Unsupported version of the configuration");
         }
@@ -149,7 +149,7 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
             throw new IllegalArgumentException("Each endpoint needs a port of its own");
         }
 
-        var storage = storage(root);
+        var limits = limits(root);
         var mapFields = root.fields("map", Set.of("file", "digest"));
         String digest = mapFields.text("digest");
         if (!DIGEST.matcher(digest).matches()) {
@@ -157,18 +157,17 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         }
         var map = KeyspaceMapFile.read(path(mapFields.text("file"), "The keyspace map"),
                 ByteString.copyFrom(HexFormat.of().parseHex(digest)));
-        long own = map.ranges().stream().filter(range -> range.voters().contains(node)).count();
-        if (storage.voters() != null && storage.voters() < own) {
-            throw new IllegalArgumentException("The map has " + own + " voters on this node, and it may have only "
-                    + storage.voters());
-        }
         String pattern = peers.has("address") ? peers.text("address") : null;
         var addresses = addresses(peers, pattern, map, node);
         if (!addresses.get(node).contains(peerListen)) {
             throw new IllegalArgumentException("The other nodes would reach this one at " + addresses.get(node)
                     + ", and it listens on " + peerListen);
         }
-        return new NodeConfig(node, data, map, peerListen, addresses, pattern, clientListen, healthListen, storage);
+        String objection = NodeRuntime.objection(map, node, limits);
+        if (objection != null) {
+            throw new IllegalArgumentException(objection);
+        }
+        return new NodeConfig(node, data, map, peerListen, addresses, pattern, clientListen, healthListen, limits);
     }
 
     private static Map<String, List<Place>> addresses(YamlFields peers, String pattern, KeyspaceMap map, String node) {
@@ -217,21 +216,25 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         return Map.copyOf(found);
     }
 
-    private static Storage storage(YamlFields root) {
-        if (!root.has("storage")) {
-            return new Storage(null, null, null);
-        }
-        var fields = root.fields("storage", Set.of("voters", "reserveBytes", "headroomBytes"));
-        Long voters = positive(fields, "voters");
-        if (voters != null && voters > 100_000) {
-            throw new IllegalArgumentException("'voters' must be at most 100000");
-        }
-        return new Storage(voters == null ? null : voters.intValue(), positive(fields, "reserveBytes"),
-                positive(fields, "headroomBytes"));
+    private static NodeRuntime.Limits limits(YamlFields root) {
+        var storage = root.has("storage") ? root.fields("storage", Set.of("voters", "reserveBytes", "headroomBytes")) : null;
+        var memory = root.has("memory")
+                ? root.fields("memory", Set.of("blockCacheBytes", "memtableBytes", "logCacheBytes")) : null;
+        Long voters = positive(storage, "voters");
+        return new NodeRuntime.Limits(voters == null ? null : (int) Math.min(voters, Integer.MAX_VALUE),
+                positive(storage, "reserveBytes"), positive(storage, "headroomBytes"), positive(memory, "blockCacheBytes"),
+                positive(memory, "memtableBytes"), positive(memory, "logCacheBytes"));
+    }
+
+    /** What the running node needs. A node has one place until nodes find each other by their IDs (M3-04). */
+    NodeRuntime.Settings settings() {
+        var first = new HashMap<String, String>();
+        addresses.forEach((id, places) -> first.put(id, places.getFirst().toString()));
+        return new NodeRuntime.Settings(node, data, map, first, peerListen.port(), clientListen.port(), limits);
     }
 
     private static Long positive(YamlFields fields, String key) {
-        if (!fields.has(key)) {
+        if (fields == null || !fields.has(key)) {
             return null;
         }
         long value = fields.integer(key);

@@ -1027,6 +1027,45 @@ final class RatisPointHost implements AutoCloseable {
         return HostRpcService.startLoopback(this, map, clock, scanPageLimit, scanRpc, interceptors);
     }
 
+    /** As {@link #serveLoopback}, on the given port. */
+    Server serve(Clock clock, int port) throws IOException {
+        return HostRpcService.startLoopback(this, Objects.requireNonNull(map, "map"), clock, scanPageLimit, scanRpc, port);
+    }
+
+    /** How many voters are here, whatever their state is. */
+    int size() {
+        return slots.size();
+    }
+
+    /**
+     * Begins an orderly stop of the node: from now on no other voter hands a leadership to one of this node, and those
+     * that they have go to other voters. Returns how many are left at the end of {@code limit}.
+     */
+    int leave(Duration limit) throws InterruptedException {
+        limits.leave();
+        long until = System.nanoTime() + limit.toNanos();
+        var waiting = new java.util.concurrent.ConcurrentLinkedQueue<>(slots.values());
+        var left = new java.util.concurrent.atomic.AtomicInteger();
+        var threads = new ArrayList<Thread>();
+        for (int i = 0; i < Math.min(LEAVE_AT_ONCE, slots.size()); i++) {
+            threads.add(Thread.ofPlatform().daemon().name("hisardb-leave-" + i).start(() -> {
+                for (var slot = waiting.poll(); slot != null; slot = waiting.poll()) {
+                    if (!slot.leave(until)) {
+                        left.incrementAndGet();
+                    }
+                }
+            }));
+        }
+        for (var thread : threads) {
+            // One that hangs, on its disk for example, ends with the process.
+            thread.join(Duration.ofNanos(Math.max(1, until - System.nanoTime() + LEAVE_GRACE.toNanos())));
+        }
+        return left.get() + waiting.size() + (int) threads.stream().filter(Thread::isAlive).count();
+    }
+
+    private static final int LEAVE_AT_ONCE = 8;
+    private static final Duration LEAVE_GRACE = Duration.ofSeconds(2);
+
     /** The ID of this node. */
     String id() {
         return localId.toString();
@@ -1058,10 +1097,30 @@ final class RatisPointHost implements AutoCloseable {
     /** Closes every voter in order, then the peer endpoint. A recovery under way ends first. */
     @Override
     public void close() throws IOException {
+        final boolean first;
+        try {
+            first = closeVoters(1);
+        } catch (IOException | RuntimeException failure) {
+            // A store may still be open, so the memory it uses stays.
+            try (peers) {
+                throw failure;
+            }
+        }
+        if (first) {
+            peers.close();
+            limits.close();
+        }
+    }
+
+    /**
+     * Closes every voter, up to {@code atOnce} at a time, and nothing else. The process can end after that: the peer
+     * endpoint would only wait for the streams of the other nodes. Returns false if the host is closed already.
+     */
+    boolean closeVoters(int atOnce) throws IOException {
         List<Slot> ending;
         synchronized (this) {
             if (closed) {
-                return;
+                return false;
             }
             closed = true;
             ending = new ArrayList<>(slots.values());
@@ -1076,25 +1135,41 @@ final class RatisPointHost implements AutoCloseable {
         if (snapshots != null && snapshots.get() != null) {
             snapshots.get().close();
         }
-        IOException failure = null;
-        for (var slot : ending) {
-            try {
-                slot.close();
-            } catch (IOException | RuntimeException failed) {
-                if (failure == null) {
-                    failure = new IOException("A voter did not close", failed);
-                } else {
-                    failure.addSuppressed(failed);
+        var failures = new java.util.concurrent.ConcurrentLinkedQueue<Throwable>();
+        var waiting = new java.util.concurrent.ConcurrentLinkedQueue<>(ending);
+        Runnable closing = () -> {
+            for (var slot = waiting.poll(); slot != null; slot = waiting.poll()) {
+                try {
+                    slot.close();
+                } catch (IOException | RuntimeException failed) {
+                    failures.add(failed);
+                }
+            }
+        };
+        var others = new ArrayList<Thread>();
+        for (int i = 1; i < Math.min(atOnce, ending.size()); i++) {
+            others.add(Thread.ofPlatform().daemon().name("hisardb-close-voters-" + i).start(closing));
+        }
+        closing.run();
+        boolean interrupted = false;
+        for (var other : others) {
+            while (other.isAlive()) {
+                try {
+                    other.join();
+                } catch (InterruptedException later) {
+                    interrupted = true;
                 }
             }
         }
-        try (peers) {
-            if (failure != null) {
-                // A store may still be open, so the memory it uses stays.
-                throw failure;
-            }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
         }
-        limits.close();
+        if (!failures.isEmpty()) {
+            var failure = new IOException("A voter did not close", failures.poll());
+            failures.forEach(failure::addSuppressed);
+            throw failure;
+        }
+        return true;
     }
 
     /** One voter of this process and the instance it has now. Its monitor is never held across a wait for Ratis. */
@@ -1373,6 +1448,36 @@ final class RatisPointHost implements AutoCloseable {
                     notifyAll();
                 }
             }
+        }
+
+        /** Hands the leadership of the voter to another one, if it has it. Returns false if it still leads at the end. */
+        boolean leave(long until) {
+            String why = null;
+            while (true) {
+                var serving = node();
+                try {
+                    if (serving == null || !serving.leads()) {
+                        return true;
+                    }
+                    if (System.nanoTime() - until >= 0) {
+                        break;
+                    }
+                    why = serving.handLeadershipAway();
+                    if (why == null) {
+                        return true;
+                    }
+                    Thread.sleep(200);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                } catch (IOException | RuntimeException failed) {
+                    // The voter may restart or end just now, or no other one answers.
+                    why = String.valueOf(failed.getMessage());
+                    java.util.concurrent.locks.LockSupport.parkNanos(Duration.ofMillis(200).toNanos());
+                }
+            }
+            LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " still leads: " + why);
+            return false;
         }
 
         /** A voter that has ended takes no place of its node, and needs one again when it is named. */

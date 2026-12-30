@@ -103,7 +103,12 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     static Server startLoopback(PointServiceGrpc.PointServiceImplBase service, ServerInterceptor... interceptors)
             throws IOException {
-        var builder = NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+        return startLoopback(service, 0, interceptors);
+    }
+
+    static Server startLoopback(PointServiceGrpc.PointServiceImplBase service, int port, ServerInterceptor... interceptors)
+            throws IOException {
+        var builder = NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), port))
                 .maxInboundMessageSize(PointCommand.MAX_MESSAGE_BYTES)
                 .addService(service);
         for (ServerInterceptor interceptor : interceptors) {

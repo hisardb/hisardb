@@ -208,6 +208,17 @@ final class ProcessLimits implements AutoCloseable {
         return voters;
     }
 
+    /** The process is about to stop, so its voters should not get a leadership any more. */
+    void leave() {
+        leaving = true;
+    }
+
+    boolean leaving() {
+        return leaving;
+    }
+
+    private volatile boolean leaving;
+
     StoreMemory memory() {
         return memory;
     }

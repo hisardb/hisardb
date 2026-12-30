@@ -1474,7 +1474,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         }
         var space = storage;
         return io.github.hisardb.v1.VoterStatusResponse.newBuilder()
-                .setServing(health().serving() && !stateMachine.installTryRunning())
+                .setServing(health().serving() && !stateMachine.installTryRunning() && !limits.leaving())
                 .setReplayDebtBytes(replayDebt()).setAppliedIndex(applied)
                 .setSpaceNormal(space == null || space.level() == StorageSpace.Level.NORMAL)
                 .setSyncNanos(sync).setRoomForNextGroup(hasRoomForNextGroup())
@@ -1647,6 +1647,15 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      */
     <T> T whileQuiet(LeaderHandover.Work<T> work) throws IOException, InterruptedException {
         return handover == null ? null : handover.whileQuiet(work);
+    }
+
+    /** Asks the other voter that suits best to lead instead of this one. Returns null if it does, and otherwise why not. */
+    String handLeadershipAway() throws IOException, InterruptedException {
+        if (handover == null) {
+            return "this voter hands its role to nobody";
+        }
+        var stays = handover.handAway();
+        return stays == null ? null : stays.why();
     }
 
     /** What {@link LeaderHandover} needs from this node. */

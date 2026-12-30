@@ -1,11 +1,17 @@
 package io.github.hisardb.node;
 
+import io.github.hisardb.point.NodeRuntime;
 import java.io.PrintStream;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicBoolean;
+import sun.misc.Signal;
 
 /** The command line of HisarDB. */
 public final class HisarDb {
     static final int DONE = 0;
+    /** The node could not start or stop, for a reason that is not in its configuration. */
+    static final int FAILED = 1;
     /** As {@code EX_USAGE} of sysexits. */
     static final int USAGE = 64;
     /** The configuration, a certificate or the map is not usable (ADR 0015 decision 7). Nothing was written. */
@@ -13,24 +19,81 @@ public final class HisarDb {
 
     private HisarDb() {}
 
-    public static void main(String[] arguments) {
-        System.exit(run(arguments, System.out, System.err));
+    public static void main(String[] arguments) throws InterruptedException {
+        if (arguments.length != 2 || !arguments[0].equals("run")) {
+            System.exit(run(arguments, System.out, System.err));
+        }
+        var config = read(arguments[1], System.err);
+        if (config == null) {
+            System.exit(CONFIGURATION);
+        }
+        serve(config);
     }
 
     static int run(String[] arguments, PrintStream out, PrintStream err) {
         if (arguments.length != 2 || !arguments[0].equals("check")) {
             err.println("Usage: hisardb check <configuration file>");
+            err.println("       hisardb run <configuration file>");
             return USAGE;
         }
-        try {
-            var config = NodeConfig.read(Path.of(arguments[1]));
-            long voters = config.map().ranges().stream().filter(range -> range.voters().contains(config.node())).count();
-            out.println("The configuration of " + config.node() + " can be used. The map gives it " + voters + " of "
-                    + config.map().ranges().size() + " ranges.");
-            return DONE;
-        } catch (NodeConfig.InvalidConfigException | java.nio.file.InvalidPathException invalid) {
-            err.println(invalid.getMessage());
+        var config = read(arguments[1], err);
+        if (config == null) {
             return CONFIGURATION;
         }
+        out.println("The configuration of " + config.node() + " can be used. The map gives it "
+                + config.map().votersOn(config.node()) + " of " + config.map().ranges().size() + " ranges.");
+        return DONE;
+    }
+
+    private static NodeConfig read(String file, PrintStream err) {
+        try {
+            return NodeConfig.read(Path.of(file));
+        } catch (NodeConfig.InvalidConfigException | InvalidPathException invalid) {
+            err.println(invalid.getMessage());
+            return null;
+        }
+    }
+
+    /** Runs the node until a signal stops it or the process ends for another reason. It does not return. */
+    private static void serve(NodeConfig config) throws InterruptedException {
+        var node = new NodeRuntime(config.settings());
+        var stops = new AtomicBoolean();
+        // No shutdown hook: one also runs after a System.exit, which Ratis calls after an error that nobody handled, and
+        // would then report that as a stop that was asked for.
+        for (String signal : new String[] {"TERM", "INT"}) {
+            Signal.handle(new Signal(signal), received -> {
+                if (stops.compareAndSet(false, true)) {
+                    Thread.ofPlatform().name("hisardb-stop").start(() -> stop(node));
+                }
+            });
+        }
+        try {
+            node.start();
+            if (!stops.get()) {
+                System.out.println("HisarDB node " + config.node() + " serves clients on " + config.clientListen()
+                        + " with " + node.voters() + " voters" + (node.failed().isEmpty() ? ""
+                                : ". These did not start: " + node.failed().keySet()));
+            }
+        } catch (Throwable failure) {
+            if (!stops.get()) {
+                System.err.println("The node " + config.node() + " could not start");
+                failure.printStackTrace(System.err);
+                NodeRuntime.exit(NodeRuntime.isIoError(failure) ? NodeRuntime.FAIL_STOP : FAILED);
+            }
+        }
+        // The process ends with the stop, or with a fail stop.
+        Thread.currentThread().join();
+    }
+
+    private static void stop(NodeRuntime node) {
+        int status = DONE;
+        try {
+            node.stop();
+        } catch (Throwable failure) {
+            System.err.println("The node did not stop in order. Its next start deals with that as with a kill");
+            failure.printStackTrace(System.err);
+            status = FAILED;
+        }
+        NodeRuntime.exit(status);
     }
 }

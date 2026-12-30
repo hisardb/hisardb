@@ -1,11 +1,11 @@
 package io.github.hisardb.node;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.hisardb.placement.KeyspaceMapFile;
+import io.github.hisardb.point.NodeRuntime;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -87,7 +87,8 @@ class NodeConfigTest {
     @Test
     void readsAllAndWritesNothing() throws IOException {
         var file = Files.writeString(directory.resolve("node.yaml"), valid
-                + "storage: {voters: 48, reserveBytes: 5000000000, headroomBytes: 1}\n");
+                + "storage: {voters: 48, reserveBytes: 5000000000, headroomBytes: 1}\n"
+                + "memory: {blockCacheBytes: 1000000000, memtableBytes: 600000000, logCacheBytes: 300000000}\n");
         var before = files();
         var config = NodeConfig.read(file);
         assertEquals("node-a", config.node());
@@ -100,16 +101,14 @@ class NodeConfigTest {
                                 entry -> entry.getValue().stream().map(Object::toString).toList())));
         assertEquals("127.0.0.1:7501", config.clientListen().toString());
         assertEquals("127.0.0.1:7601", config.healthListen().toString());
-        assertEquals(new NodeConfig.Storage(48, 5_000_000_000L, 1L), config.storage());
+        assertEquals(new NodeRuntime.Limits(48, 5_000_000_000L, 1L, 1_000_000_000L, 600_000_000L, 300_000_000L),
+                config.limits());
         assertEquals(before, files());
     }
 
     @Test
-    void theStorageMayBeLeftOut() throws IOException {
-        var storage = read(valid).storage();
-        assertNull(storage.voters());
-        assertNull(storage.reserveBytes());
-        assertNull(storage.headroomBytes());
+    void theLimitsMayBeLeftOut() throws IOException {
+        assertEquals(new NodeRuntime.Limits(null, null, null, null, null, null), read(valid).limits());
     }
 
     /** One change of a valid file each, and what the message has to say. */
@@ -140,6 +139,11 @@ class NodeConfigTest {
             listen: "127.0.0.1:7501"       | listen: "127.0.0.1:7401"            | port of its own
             listen: "127.0.0.1:7601"       | listen: "127.0.0.1:7501"            | port of its own
             clients:                       | storage: {voters: 1}\\nclients:     | may have only 1
+            clients:                       | storage: {reserveBytes: 9}\\nclients: | Replay debt bound exceeds the restart reserve
+            clients:                       | storage: {voters: 49}\\nclients:    | holds at most 48
+            clients:                       | memory: {memtableBytes: 1}\\nclients: | memtables need at least
+            clients:                       | memory: {logCacheBytes: 1}\\nclients: | the Raft log needs at least
+            clients:                       | memory: {heapBytes: 1}\\nclients:   | unknown entry 'heapBytes'
             clients:                       | storage: {voters: 0}\\nclients:     | must be positive
             clients:                       | storage: {voters: "9"}\\nclients:   | needs an integer
             clients:                       | storage: {disks: 9}\\nclients:      | unknown entry 'disks'
