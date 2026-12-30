@@ -7,7 +7,12 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * An ext4 filesystem on a dm-flakey device over a loop device of its own, for the Linux disk fault suites (M1-04;
@@ -17,7 +22,13 @@ import java.util.concurrent.TimeUnit;
  * test's temporary directory.
  */
 final class DiskFaultDevice implements AutoCloseable {
-    private static final long COMMAND_TIMEOUT_SECONDS = 60;
+    /** Less than the tests wait for a step that uses these commands, so that the report of the command comes first. */
+    private static final long COMMAND_TIMEOUT_SECONDS = 120;
+    /**
+     * A shell of root from before the first device. A command that hangs may do so because of a device that does not answer,
+     * and then a new process of this one may hang as well.
+     */
+    private static Process witness;
 
     private final String name;
     private final String loop;
@@ -76,6 +87,11 @@ final class DiskFaultDevice implements AutoCloseable {
         }
         sudo("true");
         sudo("modprobe", "dm_flakey");
+        synchronized (DiskFaultDevice.class) {
+            if (witness == null) {
+                witness = new ProcessBuilder("sudo", "-n", "sh").redirectErrorStream(true).start();
+            }
+        }
         System.out.println("Disk fault host: " + run(List.of("uname", "-srm")).strip());
     }
 
@@ -498,15 +514,73 @@ final class DiskFaultDevice implements AutoCloseable {
 
     private static String run(List<String> command, boolean tolerateFailure)
             throws IOException, InterruptedException {
-        var process = new ProcessBuilder(command).redirectErrorStream(true).start();
-        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        if (!process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-            process.destroyForcibly();
-            throw new IOException("Timed out: " + command);
+        return run(command, tolerateFailure, COMMAND_TIMEOUT_SECONDS);
+    }
+
+    /** The start of the process has the limit too: it ends only after the new process has closed the files of this one. */
+    static String run(List<String> command, boolean tolerateFailure, long seconds)
+            throws IOException, InterruptedException {
+        var ran = new FutureTask<String>(() -> {
+            var process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            if (process.waitFor() != 0 && !tolerateFailure) {
+                throw new IOException(command + " failed with status " + process.exitValue() + ": " + output.strip());
+            }
+            return output;
+        });
+        var thread = Thread.ofPlatform().daemon().name("disk-fault-command").start(ran);
+        try {
+            return ran.get(seconds, TimeUnit.SECONDS);
+        } catch (ExecutionException failed) {
+            if (failed.getCause() instanceof IOException refused) {
+                throw refused;
+            }
+            throw new IOException(command + " did not run", failed.getCause());
+        } catch (TimeoutException late) {
+            String report = "Did not end in " + seconds + " s: " + command + "\nThis process waits at "
+                    + List.of(thread.getStackTrace()) + "\n" + waiting();
+            System.out.println(report);
+            throw new IOException(report);
         }
-        if (process.exitValue() != 0 && !tolerateFailure) {
-            throw new IOException(command + " failed with status " + process.exitValue() + ": " + output.strip());
+    }
+
+    /** The threads of this host that wait for a device, and all of the commands, with the place in the kernel. */
+    private static synchronized String waiting() throws InterruptedException {
+        if (witness == null) {
+            return "No witness was started";
         }
-        return output;
+        String end = "end-" + UUID.randomUUID();
+        // Without the command lines: to read one can wait for the same lock as the thread.
+        String script = """
+                for t in /proc/[0-9]*/task/[0-9]*; do
+                  read -r name 2>/dev/null < $t/comm || continue
+                  state=$(sed -n 's/^State:[[:space:]]*//p' $t/status 2>/dev/null)
+                  case "$state/$name" in
+                    D*|*/sudo|*/dmsetup|*/jspawnhelper|*/*udev*) echo "$t $name $state"; cat $t/stack 2>/dev/null;;
+                  esac
+                done
+                dmesg | tail -n 40
+                dmsetup info -c
+                dmsetup udevcookies
+                echo END
+                """.replace("END", end);
+        var lines = new ConcurrentLinkedQueue<String>();
+        var done = new CountDownLatch(1);
+        Thread.ofPlatform().daemon().name("disk-fault-witness").start(() -> {
+            try {
+                witness.getOutputStream().write(script.getBytes(StandardCharsets.UTF_8));
+                witness.getOutputStream().flush();
+                for (String line; (line = witness.inputReader(StandardCharsets.UTF_8).readLine()) != null && !line.equals(end); ) {
+                    lines.add(line);
+                }
+            } catch (IOException failed) {
+                lines.add("The witness failed: " + failed);
+            }
+            done.countDown();
+        });
+        if (!done.await(20, TimeUnit.SECONDS)) {
+            lines.add("The witness did not end either");
+        }
+        return String.join("\n", lines);
     }
 }
