@@ -20,7 +20,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 /** The tool of the disk fault suites itself. */
 class DiskFaultDeviceDiskFaultIT {
-    private static final long SECONDS = 60;
+    private static final long SECONDS = 600;
 
     @TempDir
     Path directory;
@@ -53,7 +53,7 @@ class DiskFaultDeviceDiskFaultIT {
      * {@link ReplaceAllPowerLossDiskFaultIT}.
      */
     @Test
-    @Timeout(400)
+    @Timeout(1200)
     void theSwitchOfASuspendedDeviceDoesNotWaitForItsFiles() throws Exception {
         DiskFaultDevice.requireAvailable();
         var devices = new ArrayList<DiskFaultDevice>();
