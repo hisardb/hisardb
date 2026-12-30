@@ -57,9 +57,9 @@ peers:
   tls: {certificate: "/etc/hisardb/peer/tls.crt", key: "/etc/hisardb/peer/tls.key", ca: "/etc/hisardb/peer/ca.crt"}
 ```
 
-- **The certificate is for the ID of the node, not for its host.** The ID is a DNS name in the subject alternative names. A wildcard counts for nothing. So the IDs of all nodes need lower-case letters, digits and hyphens, at most 63.
+- **The certificate is for the ID of the node, not for its host.** The ID is a DNS name in the subject alternative names. A wildcard counts for nothing. So the IDs of all nodes need lower-case letters, digits and hyphens, at most 63, and not digits alone.
 - It must state both usages, for servers (`serverAuth`) and for clients (`clientAuth`), and must not be one of a CA. The file has the certificate of the node first, then those between it and its CA.
-- The keys of the nodes and of the CA are EC with P-256 or P-384, or RSA with at least 2,048 bits. Connections do not work with others, such as Ed25519 or P-521. `check` and `run` try a connection in memory and refuse files with which it fails.
+- The keys of the nodes and of the CA are EC with P-256 or P-384, or RSA with at least 2,048 bits. Connections do not work with others, such as a CA with Ed25519 or a node with P-521. `check` and `run` try a connection in memory and refuse files with which it fails.
 - The file of the key is in PEM as PKCS #8 (`BEGIN PRIVATE KEY`) and not encrypted. cert-manager writes that with `privateKey.encoding: PKCS8`.
 - **Use a CA of its own for the nodes of each cluster.** Whoever gets a certificate of that CA with both usages and the ID of a node is that node. The CA also keeps apart two clusters whose nodes have the same IDs.
 - One certificate with the IDs of all nodes works. It proves only that the caller belongs to the cluster, and one stolen key is then enough to pass as every node.

@@ -299,6 +299,12 @@ class RaftLogSharedSyncTest {
                     + java.util.Arrays.toString(worker.getStackTrace()));
             assertTrue(worker.join(java.time.Duration.ofSeconds(10)), "the log closes");
             assertThrows(Exception.class, () -> log.append(1, client(false)));
+            // The failed write closes the log on a thread of its own. Two closes at once can meet (M1-72).
+            for (var thread : Thread.getAllStackTraces().keySet()) {
+                if (thread.getName().equals(log.getName() + "-close")) {
+                    assertTrue(thread.join(java.time.Duration.ofSeconds(10)), "the close ends");
+                }
+            }
             log.close();
             assertTrue(flushes.reports > 0);
         }

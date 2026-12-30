@@ -611,8 +611,10 @@ class ReplaceAllPowerLossDiskFaultIT {
                     host.close();
                 } catch (IOException | RuntimeException failed) {
                     System.out.println("M2B-08   a node without power: " + failed);
-                    if (failed.getMessage().contains("did not close")) {
+                    if (String.valueOf(failed.getMessage()).contains("did not close")) {
                         reportWaits();
+                        // It may still have files open, so what follows would say little (M1-71).
+                        throw failed;
                     }
                 }
             });

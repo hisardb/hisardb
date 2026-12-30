@@ -55,8 +55,11 @@ import org.apache.ratis.thirdparty.io.netty.internal.tcnative.SSL;
  */
 public final class PeerTls {
     private static final int MAX_FILE_BYTES = 1 << 20;
-    /** A label of DNS, so that it can stand in a certificate and TLS can ask for it. */
-    private static final Pattern NAME = Pattern.compile("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?");
+    /**
+     * A label of DNS, so that it can stand in a certificate and TLS can ask for it. The JDK takes digits alone for an IPv4
+     * address and would look for that in the certificate.
+     */
+    private static final Pattern NAME = Pattern.compile("(?![0-9]+$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?");
     private static final Pattern KEY = Pattern.compile(
             "-----BEGIN PRIVATE KEY-----\\s+([A-Za-z0-9+/=\\s]+)-----END PRIVATE KEY-----");
     private static final String FOR_SERVERS = "1.3.6.1.5.5.7.3.1";
@@ -101,7 +104,7 @@ public final class PeerTls {
     public static PeerTls read(String node, Path certificate, Path key, Path ca) throws InvalidTls {
         if (!canName(node)) {
             throw new InvalidTls("The node ID '" + node + "' cannot be in a certificate. It needs lower-case letters, digits"
-                    + " and hyphens, at most 63");
+                    + " and hyphens, at most 63, and not digits alone");
         }
         var chain = certificates(certificate, "The certificate").toArray(X509Certificate[]::new);
         var authorities = certificates(ca, "The CA file");
@@ -109,6 +112,11 @@ public final class PeerTls {
             if (authority.getBasicConstraints() < 0) {
                 throw new InvalidTls("The CA file " + ca + " has a certificate that is no CA: "
                         + authority.getSubjectX500Principal());
+            }
+            try {
+                requireSize(authority);
+            } catch (CertificateException weak) {
+                throw new InvalidTls("The CA file " + ca + ": " + weak.getMessage());
             }
         }
         try {
@@ -129,9 +137,12 @@ public final class PeerTls {
             try {
                 tls.requireConnection(node);
             } catch (SSLException | RuntimeException refused) {
+                Throwable reason = refused;
+                while (reason.getCause() != null) {
+                    reason = reason.getCause();
+                }
                 throw new InvalidTls("No connection works with the certificate " + certificate + " and the CA file " + ca
-                        + ". The keys of both should be EC with P-256 or P-384, or RSA with at least " + MIN_RSA_BITS
-                        + " bits: " + refused.getMessage());
+                        + ". The keys of both should be EC with P-256 or P-384, or RSA: " + reason.getMessage());
             }
             return tls;
         } catch (InvalidTls refused) {
@@ -167,6 +178,13 @@ public final class PeerTls {
         } finally {
             org.apache.ratis.thirdparty.io.netty.util.ReferenceCountUtil.release(server);
             io.grpc.netty.shaded.io.netty.util.ReferenceCountUtil.release(client);
+        }
+    }
+
+    private static void requireSize(X509Certificate certificate) throws CertificateException {
+        if (certificate.getPublicKey() instanceof RSAPublicKey rsa && rsa.getModulus().bitLength() < MIN_RSA_BITS) {
+            throw new CertificateException("The RSA key of " + certificate.getSubjectX500Principal() + " must have at least "
+                    + MIN_RSA_BITS + " bits");
         }
     }
 
@@ -422,7 +440,8 @@ public final class PeerTls {
         }
 
         /** What the JDK does not ask for. It accepts a certificate that states no usage for every one. */
-        private static void requireNode(X509Certificate certificate) throws CertificateException {
+        private static void requireNode(X509Certificate[] chain) throws CertificateException {
+            var certificate = chain[0];
             var usages = certificate.getExtendedKeyUsage();
             if (usages == null || !usages.contains(FOR_SERVERS) || !usages.contains(FOR_CLIENTS)) {
                 throw new CertificateException("The certificate must state that it is for servers and for clients");
@@ -430,8 +449,8 @@ public final class PeerTls {
             if (certificate.getBasicConstraints() >= 0) {
                 throw new CertificateException("The certificate is one of a CA");
             }
-            if (certificate.getPublicKey() instanceof RSAPublicKey rsa && rsa.getModulus().bitLength() < MIN_RSA_BITS) {
-                throw new CertificateException("An RSA key must have at least " + MIN_RSA_BITS + " bits");
+            for (var each : chain) {
+                requireSize(each);
             }
         }
 
@@ -445,27 +464,27 @@ public final class PeerTls {
         @Override
         public void checkClientTrusted(X509Certificate[] chain, String type, SSLEngine engine) throws CertificateException {
             chains().checkClientTrusted(chain, type, engine);
-            requireNode(chain[0]);
+            requireNode(chain);
         }
 
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String type, SSLEngine engine) throws CertificateException {
             chains().checkServerTrusted(chain, type, engine);
-            requireNode(chain[0]);
+            requireNode(chain);
             requireName(chain[0], engine.getPeerHost());
         }
 
         @Override
         public void checkClientTrusted(X509Certificate[] chain, String type) throws CertificateException {
             chains().checkClientTrusted(chain, type);
-            requireNode(chain[0]);
+            requireNode(chain);
         }
 
         /** Only for the certificate of this node: nothing says who was called. */
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String type) throws CertificateException {
             chains().checkServerTrusted(chain, type);
-            requireNode(chain[0]);
+            requireNode(chain);
         }
 
         @Override

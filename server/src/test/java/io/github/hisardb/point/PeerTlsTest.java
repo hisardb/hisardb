@@ -80,6 +80,9 @@ class PeerTlsTest {
         assertNotNull(read("b", "good.crt", "good.key"));
         refused("and not for the node c", "c", "good.crt", "good.key");
         refused("cannot be in a certificate", "A", "good.crt", "good.key");
+        ca.issue("10", "a10").make().write(directory, "digits");
+        refused("not digits alone", "10", "digits.crt", "digits.key");
+        assertNotNull(read("a10", "digits.crt", "digits.key"));
         refused("cannot be read", "a", "absent.crt", "good.key");
         refused("has no certificate", "a", "good.key", "good.key");
         refused("PKCS #8", "a", "good.crt", "good.crt");
@@ -250,6 +253,13 @@ class PeerTlsTest {
         }
         ca.issue("a").key("RSA 1024").make().write(directory, "weak");
         refused("at least 2048 bits", "a", "weak.crt", "weak.key");
+        // Nor may a CA have such a key, also one between.
+        ca.issue().asCa().key("RSA 1024").make().issue("a").make().write(directory, "weak");
+        refused("at least 2048 bits", "a", "weak.crt", "weak.key");
+        ca.issue("a").make().write(directory, "a");
+        Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ca.certificate(),
+                TestCertificates.ca("RSA 1024", Instant.now().plusSeconds(3_600)).certificate()));
+        refused("at least 2048 bits", "a", "a.crt", "a.key");
         // The JDK accepts it, and connections do not.
         ca = TestCertificates.ca("Ed25519", Instant.now().plusSeconds(3_600));
         Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ca.certificate()));
