@@ -131,7 +131,7 @@ class PointPlacementIT {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void noVoterTakesTheEntriesOfAnotherMap(boolean withoutMap) throws Exception {
-        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+        try (var cluster = HostCluster.withPlaces(directory, 2, "m")) {
             cluster.maps[2] = withoutMap ? null : cluster.map("n");
             startHosts(cluster);
             lead(cluster, 2, A);
@@ -172,7 +172,7 @@ class PointPlacementIT {
      */
     @Test
     void noVoterTakesAConfigurationWithAnotherAddress() throws Exception {
-        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+        try (var cluster = HostCluster.withPlaces(directory, 2, "m")) {
             cluster.mistaken.put(2, group -> RaftGroup.valueOf(group.getGroupId(), group.getPeers().stream()
                     .map(peer -> !peer.getId().equals(cluster.id(1)) ? peer
                             : RaftPeer.newBuilder(peer).setAddress("127.0.0.1:1").build()).toList()));
