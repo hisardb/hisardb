@@ -73,7 +73,7 @@ renewal=early scripts/research/tls_peer_probe.sh <empty directory> -Djdk.tls.ser
 
 - `PeerReturn` opens a new connection after `UNAVAILABLE` and `DEADLINE_EXCEEDED` only. So the status of the refusal decides whether the voters heal.
 - For `refuse` every voter has a connection to each other one. In runs in which some followers had none, they opened new ones with the new certificate, and the voters found a leader by themselves with either status.
-- For `early` and `end` only the leader has connections. gRPC closes unused ones, after 30 minutes by default (from its documentation, not measured here).
+- For `early` and `end` only the leader has connections. gRPC closes unused ones after 30 minutes by default ([source](https://github.com/grpc/grpc-java/blob/v1.77.0/core/src/main/java/io/grpc/internal/ManagedChannelImplBuilder.java), `IDLE_MODE_DEFAULT_TIMEOUT_MILLIS`; not measured here).
 
 **Addresses that hold only the ID of a node.** With `-Dprobe.by-id=true` the address of a voter is `hisardb:///node-a`. A `NameResolver` in the gRPC of Ratis finds the host and the port, and the certificate has to be for `node-a`. All rows above were the same.
 
