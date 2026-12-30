@@ -38,6 +38,8 @@ message VoterState {
   bool leads = 4;
   uint64 committed_index = 5;
   uint64 applied_index = 6;
-  // What a voter that does not serve does, for people.
+  // What the voter does, in one or two fixed words.
   string state = 7;
+  // Why, for an operator, or empty. The health endpoint does not show it.
+  string detail = 8;
 }

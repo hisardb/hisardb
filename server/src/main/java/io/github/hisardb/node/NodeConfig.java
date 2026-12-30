@@ -143,6 +143,10 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         var peerListen = Place.parse(peers.text("listen"), "The address on which the node listens for others");
         var clientListen = Place.parse(clients.text("listen"), "The address on which the node listens for clients");
         var healthListen = Place.parse(health.text("listen"), "The address of the health endpoint");
+        if (new java.net.InetSocketAddress(healthListen.host(), healthListen.port()).isUnresolved()) {
+            throw new IllegalArgumentException("The health endpoint cannot listen on " + healthListen
+                    + ", because nobody knows that host");
+        }
         requireLoopback(peerListen, "The endpoint for other nodes");
         requireLoopback(clientListen, "The endpoint for clients");
         if (IntStream.of(peerListen.port(), clientListen.port(), healthListen.port()).distinct().count() != 3) {
@@ -159,7 +163,8 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
                 ByteString.copyFrom(HexFormat.of().parseHex(digest)));
         String pattern = peers.has("address") ? peers.text("address") : null;
         var addresses = addresses(peers, pattern, map, node);
-        if (!addresses.get(node).contains(peerListen)) {
+        // The first place, because the others use only that one until M3-04.
+        if (!addresses.get(node).getFirst().equals(peerListen)) {
             throw new IllegalArgumentException("The other nodes would reach this one at " + addresses.get(node)
                     + ", and it listens on " + peerListen);
         }

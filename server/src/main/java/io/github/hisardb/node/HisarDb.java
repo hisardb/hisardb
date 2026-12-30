@@ -112,7 +112,7 @@ public final class HisarDb {
         } catch (Throwable failure) {
             System.err.println("The node did not stop in order. Its next start deals with that as with a kill");
             failure.printStackTrace(System.err);
-            status = FAILED;
+            status = NodeRuntime.isIoError(failure) ? NodeRuntime.FAIL_STOP : FAILED;
         }
         NodeRuntime.exit(status);
     }

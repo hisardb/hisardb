@@ -27,8 +27,14 @@ import java.util.function.Function;
  * <p>Not thread-safe.
  */
 final class Readiness {
-    /** @param group 0 while the voter is in no group. {@code committed} is the one of the group if the voter leads. */
-    record Voter(UUID range, long group, boolean serving, boolean leads, long committed, long applied, String state) {}
+    /**
+     * @param group 0 while the voter is in no group
+     * @param committed what the voter knows to be committed. If it leads, it is the index of the group
+     * @param state one or two fixed words. The health endpoint shows them to everybody who reaches it
+     * @param detail for operators only, such as the text of a failure, or empty
+     */
+    record Voter(UUID range, long group, boolean serving, boolean leads, long committed, long applied, String state,
+            String detail) {}
 
     /** A voter of this node. {@code instance} is another object after each start of the voter. */
     record Own(Voter voter, Object instance) {}

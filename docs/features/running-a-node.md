@@ -43,6 +43,7 @@ memory:
 - `storage` may have `voters` (at most 48; the default is what the map gives the node), `reserveBytes` and `headroomBytes` (1 GiB each).
 - `memory` may have `blockCacheBytes`, `memtableBytes` (512 MiB each) and `logCacheBytes` (256 MiB). All voters of the node share them. This is not all that the process needs.
 - `health.listen` may be outside `127.0.0.1`. It has no TLS and no password, so only those who watch the cluster should reach it.
+- The place of this node in `peers.addresses`, the first one if it has several, has to be `peers.listen`.
 - Nothing unknown is accepted. A reserve that is too small for the log of a voter is refused here and not when the voter starts.
 
 ## Found a new cluster
@@ -53,13 +54,14 @@ memory:
 
 - **All nodes that the map or `peers.addresses` names have to answer.** If one does not within 30 s, the command names it and ends with code 1.
 - **It can be repeated.** After an interruption at any point, one more command finishes the work. Voters of an unfinished founding are thrown away first: no client was served by then.
+- Of two commands at once, one or both end with code 1. One more command finishes the work.
 - On a cluster that is founded it creates nothing and only opens the nodes.
 - A node that was away at the end hears from the others that the cluster is founded, and opens.
 - **Never give it to bring back a cluster whose disks are all lost.** Nothing is left then that could tell the command so, and it founds the ranges anew, without their data.
 
 ## Start
 
-1. The node takes the lock of its data directory and opens the endpoint for the other nodes.
+1. The node takes the lock of its data directory, which it creates for its own user only, and opens the endpoint for the other nodes. If one of its ports is taken, it ends with code 1.
 2. It recovers all voters of `data/voters` at the same time. **It never creates one.** A node with an empty disk says that it has no data and waits.
 3. It serves clients once the cluster is founded, and prints one line that says so.
 
@@ -72,7 +74,7 @@ A voter that does not start is named in that line and in the log, and the others
 | Path | Answer |
 | --- | --- |
 | `/live` | 200 as long as the process answers, also in a group without a majority: a restart would not help |
-| `/ready` | 200 when the node has caught up since its start. Otherwise 503 with one reason per line |
+| `/ready` | 200 when the node has caught up since its start. Otherwise 503 with one reason per line, in fixed words. `hisardb status` shows the text of a failure |
 | `/metrics` | The text format of Prometheus: whether the node is ready and serves clients, and for each voter whether it serves and leads, its group, and the last log entry that it knows as committed and has applied |
 
 A node is ready when
@@ -83,7 +85,7 @@ A node is ready when
 
 So no node is ready before a second one runs, and one that lost its disk is not ready until another node has taken its voters. A voter that was replaced and one that is only prepared do not count. **A ready node stays ready** when a range loses its leader or another node goes away. It stops being ready when one of its voters stops serving, when a later group names it, and as soon as it is asked to stop.
 
-`hisardb status` asks all nodes. It prints what each node lacks and what the voters of each range do. **Its exit code is 0 only if one node may be stopped now:** every node that has a range is ready, and every range has a leader. A leader that is just moving makes it 1 for a moment, so ask again.
+`hisardb status` asks all nodes. It prints what each node lacks and what the voters of each range do. **Its exit code is 0 only if one node may be stopped now:** every node that has a range is ready, every range has a leader, and each voter gets within 5 s to what its leader had committed. The last part finds a voter that gets nothing any more while its node stays ready. A leader that is just moving makes it 1 for a moment, so ask again.
 
 ## Restart all nodes
 
@@ -110,7 +112,7 @@ After 30 s the process ends as if killed. That loses nothing, but the next start
 | 0 | Stopped as asked |
 | 1 | The node could not start, or did not stop in order. `found` did not finish. `status`: do not stop a node now |
 | 64 | Wrong command line |
-| 70 | Fail stop, for example after an I/O error |
+| 70 | Fail stop, for example after an I/O error, also during a stop |
 | 75 | The stop took more than 30 s |
 | 78 | The configuration or the map cannot be used. Nothing was written |
 
@@ -120,8 +122,9 @@ After 30 s the process ends as if killed. That loses nothing, but the next start
 | --- | --- |
 | Wrong, incomplete or unknown entries are refused and nothing is written | `NodeConfigTest`, `NodeProgramIT` |
 | Three processes are stopped and killed one after the other under load: no acknowledged write is lost, and a stopped leader hands its ranges over sooner than a killed one is replaced | `NodeProgramIT` |
-| One command founds all ranges and nobody serves before. Interrupted at each step, one more command finishes. Two at once found the cluster once. A disk lost meanwhile is noticed, and nothing that has served is founded again | `ClusterFoundingIT`, `NodeProgramIT` |
+| One command founds all ranges and nobody serves before. Interrupted at each step, one more command finishes. Two at once found the cluster once, and never in the same term. A malformed request ends no process. A disk lost meanwhile is noticed, and nothing that has served is founded again | `ClusterFoundingIT`, `NodeProgramIT` |
 | A node is ready only when it has caught up, and what makes it unready | `ReadinessTest` |
-| A disk is lost, another node takes its voters, and then all nodes restart one after the other: each is ready again, and `status` says no while one is away. A node whose voter was replaced is ready, also after a restart | `NodeStatusIT` |
+| A disk is lost, another node takes its voters, and then all nodes restart one after the other: each is ready again, and `status` says no while one is away or a follower gets nothing. A node whose voter was replaced is ready, also after a restart | `NodeStatusIT` |
 | `/live`, `/ready`, `/metrics` and `status` of real processes; each node is stopped and killed as soon as all are ready | `NodeProgramIT` |
+| A port that is taken ends the start with code 1; a place where the node does not listen and an unknown host are refused | `NodeProgramIT` |
 | An empty node creates no voter; a second process with the same directory ends and disturbs nothing | `NodeProgramIT` |

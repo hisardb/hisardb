@@ -141,4 +141,30 @@ class NodeStatusIT {
             }
         }
     }
+
+    /** Its node was ready, and it stays so. But without another one the range would have no majority. */
+    @Test
+    void noNodeMayStopWhileAFollowerGetsNothing() throws Exception {
+        var written = new TreeMap<String, String>();
+        try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
+            cluster.startAll();
+            cluster.fill(A, 1, 20, 500, written);
+            for (int host = 0; host < SPARE; host++) {
+                watch(cluster, host);
+            }
+            awaitReady(cluster, 0, 1, 2);
+            cluster.await(() -> mayStop(0), "all is well");
+            int leader = cluster.awaitLeader(A, -1);
+            int cut = (leader + 1) % 3;
+            cluster.isolate(cut, A);
+            cluster.fill(A, 21, 100, 500, written);
+            for (int asked = 0; asked < 3; asked++) {
+                assertFalse(mayStop(asked), () -> "a follower is cut off: " + told);
+                assertTrue(told.stream().anyMatch(line -> line.contains(cluster.id(cut) + ": ")
+                        && line.contains("does not get to")), () -> told.toString());
+            }
+        } finally {
+            closeAll();
+        }
+    }
 }

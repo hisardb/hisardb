@@ -40,6 +40,8 @@ final class NodeStatus implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(NodeStatus.class.getName());
     private static final Duration LOOK = Duration.ofMillis(500);
     private static final Duration ANSWER = Duration.ofSeconds(2);
+    /** For so long {@link #tell} waits until all voters have what the leaders had committed. */
+    private static final Duration FOLLOW = Duration.ofSeconds(5);
 
     private final RatisPointHost host;
     private final KeyspaceMap map;
@@ -85,7 +87,7 @@ final class NodeStatus implements AutoCloseable {
             // The node ends.
         } catch (RuntimeException | Error failed) {
             // Not ready for good, and the reason says so. The node serves on.
-            missing = List.of("the node cannot tell whether it is ready: " + failed);
+            missing = List.of("the node cannot tell whether it is ready, and its log says why");
             LOG.log(System.Logger.Level.ERROR, host.id() + " cannot tell any more whether it is ready", failed);
         }
     }
@@ -125,6 +127,12 @@ final class NodeStatus implements AutoCloseable {
         boolean ready() {
             return voters != null && missing.isEmpty();
         }
+
+        /** The voter of the range, or null. */
+        Readiness.Voter voter(UUID range) {
+            return voters == null ? null
+                    : voters.stream().filter(voter -> voter.range().equals(range)).findFirst().orElse(null);
+        }
     }
 
     /** Asks all other nodes that this one can reach, at once, and waits for them. */
@@ -159,13 +167,55 @@ final class NodeStatus implements AutoCloseable {
         return answers;
     }
 
-    /**
-     * Tells an operator what all nodes and ranges do. Returns whether one node may be stopped now: every node that has a
-     * range is ready and every range has a leader.
-     */
-    boolean tell(Consumer<String> say) throws InterruptedException {
+    private Map<String, Answer> askAll() throws InterruptedException {
         var answers = new TreeMap<>(ask());
         answers.put(host.id(), new Answer(missing(), host.voters().stream().map(Readiness.Own::voter).toList()));
+        return answers;
+    }
+
+    /** What the leader of each range has committed. A range without a leader is left out. */
+    private Map<UUID, Long> committed(Map<String, Answer> answers) {
+        var committed = new HashMap<UUID, Long>();
+        for (var range : map.ranges()) {
+            var place = host.places().at(range.groupId());
+            answers.forEach((node, answer) -> {
+                var voter = answer.voter(range.groupId());
+                if (voter != null && voter.leads() && voter.group() == place.number() && place.nodes().contains(node)) {
+                    committed.merge(range.groupId(), voter.committed(), Math::max);
+                }
+            });
+        }
+        return committed;
+    }
+
+    /** Whether the voter that {@code node} has to have of the range serves and has applied {@code index}. */
+    private boolean hasApplied(Map<String, Answer> answers, UUID range, String node, long index) {
+        var answer = answers.get(node);
+        var voter = answer == null ? null : answer.voter(range);
+        return voter != null && voter.serving() && voter.group() == host.places().at(range).number()
+                && voter.applied() >= index;
+    }
+
+    private boolean allHaveApplied(Map<String, Answer> answers, Map<UUID, Long> committed) {
+        return committed.entrySet().stream().allMatch(range -> host.places().at(range.getKey()).nodes().stream()
+                .allMatch(node -> hasApplied(answers, range.getKey(), node, range.getValue())));
+    }
+
+    /**
+     * Tells an operator what all nodes and ranges do. Returns whether one node may be stopped now: every node that has a
+     * range is ready, every range has a leader, and each of its voters has applied what the leader had committed when
+     * this began. A node stays ready while one of its voters gets nothing any more, so the last part is needed too.
+     */
+    boolean tell(Consumer<String> say) throws InterruptedException {
+        var answers = askAll();
+        var committed = committed(answers);
+        // The others learn of the last writes a moment later.
+        for (long until = System.nanoTime() + FOLLOW.toNanos(); System.nanoTime() < until
+                && answers.values().stream().allMatch(answer -> answer.voters() != null)
+                && !allHaveApplied(answers, committed);) {
+            Thread.sleep(100);
+            answers = askAll();
+        }
         var needed = new TreeSet<String>();
         map.ranges().forEach(range -> needed.addAll(host.places().at(range.groupId()).nodes()));
         boolean good = true;
@@ -191,9 +241,13 @@ final class NodeStatus implements AutoCloseable {
                     }
                     boolean here = voter.group() == place.number() && place.nodes().contains(answer.getKey());
                     led |= here && voter.leads();
+                    Long index = committed.get(range.groupId());
+                    boolean behind = here && index != null && voter.applied() < index;
+                    good &= !behind;
                     say.accept("  " + answer.getKey() + ": " + (voter.leads() ? "leads" : voter.state())
+                            + (voter.detail().isEmpty() ? "" : " (" + voter.detail() + ")")
                             + (here ? "" : " in group " + voter.group()) + ", applied " + voter.applied()
-                            + ", committed " + voter.committed());
+                            + (behind ? " and does not get to " + index : "") + ", committed " + voter.committed());
                 }
             }
             if (!led) {
@@ -221,7 +275,7 @@ final class NodeStatus implements AutoCloseable {
             }
             var id = state.getRangeId().asReadOnlyByteBuffer();
             voters.add(new Readiness.Voter(new UUID(id.getLong(), id.getLong()), state.getGroup(), state.getServing(),
-                    state.getLeads(), state.getCommittedIndex(), state.getAppliedIndex(), state.getState()));
+                    state.getLeads(), state.getCommittedIndex(), state.getAppliedIndex(), state.getState(), state.getDetail()));
         }
         return List.copyOf(voters);
     }
@@ -235,7 +289,8 @@ final class NodeStatus implements AutoCloseable {
             var voter = own.voter();
             response.addVoters(VoterState.newBuilder().setRangeId(HostRpcService.bytes(voter.range()))
                     .setGroup(voter.group()).setServing(voter.serving()).setLeads(voter.leads())
-                    .setCommittedIndex(voter.committed()).setAppliedIndex(voter.applied()).setState(voter.state()));
+                    .setCommittedIndex(voter.committed()).setAppliedIndex(voter.applied()).setState(voter.state())
+                    .setDetail(voter.detail()));
         }
         return response.build();
     }

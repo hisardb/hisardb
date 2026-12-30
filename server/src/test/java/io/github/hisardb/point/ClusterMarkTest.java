@@ -83,6 +83,20 @@ class ClusterMarkTest {
         expect(Mark.NONE, second);
     }
 
+    /** The groups of both would start in the same term. */
+    @Test
+    void ofTwoCommandsWithTheSameRoundOnlyTheFirstOneIsFollowed() throws Exception {
+        var higher = Number.after(null, "z");
+        assertEquals(first.round(), higher.round());
+        mark.promise(first);
+        assertThrows(Refused.class, () -> mark.promise(higher));
+        mark.promise(first);
+        expect(Mark.NONE, first);
+        var next = Number.after(first, "a");
+        mark.promise(next);
+        assertTrue(ClusterMark.firstTerm(next) > ClusterMark.firstTerm(first));
+    }
+
     @Test
     void aNodeThatLostItsDiskFollowsNoCommandThatItHasForgotten() throws Exception {
         mark.promise(first);

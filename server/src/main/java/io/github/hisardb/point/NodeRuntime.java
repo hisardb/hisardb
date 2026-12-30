@@ -82,10 +82,15 @@ public final class NodeRuntime {
     /** Voters that did not start, and why. The others serve. */
     private final Map<UUID, Throwable> failed = new ConcurrentHashMap<>();
     private volatile boolean stopping;
+    private volatile Throwable failedWhileStopping;
     private volatile RatisPointHost host;
     private volatile Server clients;
     private volatile ClusterFounding founding;
     private volatile NodeStatus status;
+    /** Keeps the port of the clients for this node, without listening, until it serves them. Guarded by this. */
+    private java.net.Socket clientPort;
+    /** Guarded by this. */
+    private boolean triesToServe;
     /** Whether all voters that the start found were asked to start. */
     private boolean recovered;
     private final java.util.concurrent.CountDownLatch serves = new java.util.concurrent.CountDownLatch(1);
@@ -172,8 +177,16 @@ public final class NodeRuntime {
         }
         status.start();
         // Before the voters start, so that a probe can tell a long start from a dead process.
-        HealthServer.open(settings.health(), status::missing, this::metrics);
-        ControlSocket.open(settings.data(), this::command);
+        listen("probes on " + settings.health(), () -> HealthServer.open(settings.health(), status::missing, this::metrics));
+        listen("commands in " + settings.data(), () -> ControlSocket.open(settings.data(), this::command));
+        // A conflict has to show now, and not when the cluster has just been founded.
+        listen("clients on port " + settings.clientPort(), () -> {
+            var held = new java.net.Socket();
+            // Connections of the process before may still be closing.
+            held.setReuseAddress(true);
+            held.bind(new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), settings.clientPort()));
+            return clientPort = held;
+        });
         if (mark.held().founding() != null) {
             // Those whose first start was cut short begin where the others do.
             opened.beginIn(ClusterMark.firstTerm(mark.held().founding()));
@@ -197,14 +210,47 @@ public final class NodeRuntime {
         }
     }
 
-    /** Runs when the cluster is founded, also if it was before. */
+    @FunctionalInterface
+    private interface Endpoint<T> {
+        T open() throws IOException;
+    }
+
+    /** A port that is taken, for example, says nothing about the disk, so it must not count as an I/O error. */
+    private static <T> T listen(String to, Endpoint<T> endpoint) throws IOException {
+        try {
+            return endpoint.open();
+        } catch (IOException failed) {
+            for (Throwable link = failed; link != null; link = link.getCause()) {
+                if (link instanceof java.net.SocketException) {
+                    // Without the cause, which would decide what kind of failure it is.
+                    throw new StorageErrors.CheckFailed("The node cannot listen for " + to + ": " + link);
+                }
+            }
+            throw failed;
+        }
+    }
+
+    /**
+     * Runs when the cluster is founded, also if it was before. If the endpoint cannot be opened, the node goes on trying,
+     * because nobody may call this again.
+     */
     private synchronized void serveClients() {
         if (!recovered || clients != null || stopping) {
             return;
         }
         try {
-            clients = host.serve(Clock.systemUTC(), settings.clientPort());
+            if (clientPort != null) {
+                clientPort.close();
+                clientPort = null;
+            }
+            clients = listen("clients on port " + settings.clientPort(),
+                    () -> host.serve(Clock.systemUTC(), settings.clientPort()));
         } catch (IOException failed) {
+            if (!triesToServe) {
+                triesToServe = true;
+                LOG.log(System.Logger.Level.WARNING, "The node " + settings.node() + " cannot serve clients yet", failed);
+                Thread.ofPlatform().daemon().name("hisardb-serve-clients").start(this::keepTryingToServe);
+            }
             throw new java.io.UncheckedIOException("The node cannot serve clients", failed);
         }
         if (stopping) {
@@ -212,6 +258,17 @@ public final class NodeRuntime {
             clients.shutdown();
         }
         serves.countDown();
+    }
+
+    private void keepTryingToServe() {
+        while (!stopping && !isServing()) {
+            java.util.concurrent.locks.LockSupport.parkNanos(Duration.ofSeconds(1).toNanos());
+            try {
+                serveClients();
+            } catch (java.io.UncheckedIOException again) {
+                LOG.log(System.Logger.Level.DEBUG, "The node " + settings.node() + " cannot serve clients yet", again);
+            }
+        }
     }
 
     /** Waits until the node serves clients, which it does once the cluster is founded. */
@@ -329,6 +386,10 @@ public final class NodeRuntime {
             }
         } catch (Throwable failure) {
             if (stopping) {
+                if (StorageErrors.isIoError(failure)) {
+                    // The stop goes on for the other voters, and reports it at its end.
+                    failedWhileStopping = failure;
+                }
                 return;
             }
             if (StorageErrors.isIoError(failure)) {
@@ -358,11 +419,21 @@ public final class NodeRuntime {
     }
 
     private static void createDirectory(Path directory) throws IOException {
+        boolean posix = Files.getFileStore(directory.toAbsolutePath().getParent()).supportsFileAttributeView("posix");
         try {
-            Files.createDirectory(directory);
+            // The files hold keys and values.
+            Files.createDirectory(directory, posix ? new java.nio.file.attribute.FileAttribute<?>[] {
+                    java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                            java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))}
+                    : new java.nio.file.attribute.FileAttribute<?>[0]);
         } catch (FileAlreadyExistsException before) {
             if (!Files.isDirectory(directory)) {
                 throw before;
+            }
+            if (posix && Files.getPosixFilePermissions(directory).stream()
+                    .anyMatch(permission -> permission.name().startsWith("OTHERS_"))) {
+                LOG.log(System.Logger.Level.WARNING, "Every user of this host may look into " + directory
+                        + ", which holds keys and values");
             }
         }
     }
@@ -417,6 +488,10 @@ public final class NodeRuntime {
         opened.closeVoters(CLOSE_AT_ONCE);
         LOG.log(System.Logger.Level.INFO, "The node " + settings.node() + " closed its voters in "
                 + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closing) + " ms");
+        var ioError = failedWhileStopping;
+        if (ioError != null) {
+            throw new IOException("A voter met an I/O error at its start while the node stopped", ioError);
+        }
         // The lock of the directory and the endpoint for the other nodes go with the process.
     }
 
@@ -425,8 +500,18 @@ public final class NodeRuntime {
         return StorageErrors.isIoError(failure);
     }
 
-    /** Ends the process at once. Unlike {@link System#exit} it waits for nothing, such as a compaction of RocksDB. */
+    /**
+     * Ends the process at once. Unlike {@link System#exit} it waits for nothing, such as a compaction of RocksDB. A fail
+     * stop that has begun goes first: it says why, and the status is its own.
+     */
     public static void exit(int status) {
+        if (ProcessExit.failsStop()) {
+            long until = System.nanoTime() + FailStop.REPORT_LIMIT.plusSeconds(1).toNanos();
+            for (long left = until - System.nanoTime(); left > 0; left = until - System.nanoTime()) {
+                java.util.concurrent.locks.LockSupport.parkNanos(left);
+            }
+            ProcessExit.now(FAIL_STOP);
+        }
         System.out.flush();
         System.err.flush();
         ProcessExit.now(status);

@@ -302,6 +302,7 @@ final class ClusterFounding implements AutoCloseable {
                     var status = io.grpc.Status.fromThrowable(failed.getCause());
                     String why = status.getDescription() == null ? status.getCode().toString() : status.getDescription();
                     if (status.getCode() == io.grpc.Status.Code.FAILED_PRECONDITION
+                            || status.getCode() == io.grpc.Status.Code.INVALID_ARGUMENT
                             || status.getCode() == io.grpc.Status.Code.UNIMPLEMENTED) {
                         throw new NotFounded("The node " + node + " refused " + name(step) + ": " + why);
                     }
@@ -375,13 +376,21 @@ final class ClusterFounding implements AutoCloseable {
             out.onError(Status.UNAVAILABLE.withDescription("The node starts or closes").asRuntimeException());
             return;
         }
+        final ClusterFoundingRequest request;
+        try {
+            request = ClusterFoundingRequest.parseFrom(encoded);
+        } catch (InvalidProtocolBufferException malformed) {
+            // It is an IOException, and it says nothing about the disk of this node.
+            out.onError(Status.INVALID_ARGUMENT.withDescription("Malformed request").asRuntimeException());
+            return;
+        }
         final byte[] response;
         try {
-            response = founding.answer(ClusterFoundingRequest.parseFrom(encoded)).toByteArray();
+            response = founding.answer(request).toByteArray();
         } catch (Throwable failed) {
             founding.stopOnIoError(failed);
             boolean refused = failed instanceof StorageErrors.CheckFailed || failed instanceof IllegalArgumentException
-                    || failed instanceof IllegalStateException || failed instanceof InvalidProtocolBufferException;
+                    || failed instanceof IllegalStateException;
             LOG.log(refused ? System.Logger.Level.WARNING : System.Logger.Level.DEBUG, founding.host.id()
                     + " did not take a step of the founding", failed);
             out.onError((refused ? Status.FAILED_PRECONDITION : Status.UNAVAILABLE)

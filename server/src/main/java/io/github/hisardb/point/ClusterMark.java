@@ -153,16 +153,26 @@ final class ClusterMark {
         return held.mark() == Mark.OPEN;
     }
 
-    /** A term above any that a group of an earlier founding can have reached, because each has 2^32 of them. */
+    /**
+     * A term above any that a group of an earlier founding can have reached, because each has 2^32 of them and no two
+     * have the same round ({@link #promise}).
+     */
     static long firstTerm(Number founding) {
         return founding.round() << TERM_BITS;
     }
 
-    /** The node follows no lower number from now on. */
+    /**
+     * The node follows no lower number from now on, and no other one of the same round: two commands may draw one, and
+     * the groups of both would start in the same term. Every node promises before anything is created, so at most one of
+     * them goes on.
+     */
     synchronized Held promise(Number number) throws IOException {
         var promised = held.promised();
         if (promised != null && promised.compareTo(number) > 0) {
             throw new Refused("A later command has begun: " + promised);
+        }
+        if (promised != null && !number.equals(promised) && promised.round() == number.round()) {
+            throw new Refused("Another command has begun at the same time: " + promised);
         }
         if (!number.equals(promised)) {
             write(new Held(held.mark(), number, held.founding()));

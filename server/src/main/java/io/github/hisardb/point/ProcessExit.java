@@ -19,6 +19,7 @@ final class ProcessExit {
     private static final MethodHandle NOW = EXIT_NOW == null ? null
             : Linker.nativeLinker().downcallHandle(EXIT_NOW, FunctionDescriptor.ofVoid(ValueLayout.JAVA_INT));
     private static boolean skipsHandlers;
+    private static volatile boolean failStop;
 
     private ProcessExit() {}
 
@@ -49,6 +50,16 @@ final class ProcessExit {
             LOG.log(System.Logger.Level.WARNING, "Could not register the exit handler: a process that ends while "
                     + "RocksDB compacts can hang", unavailable);
         }
+    }
+
+    /** A fail stop has begun. It says why first, and nothing else may end the process with another status meanwhile. */
+    static void failStop() {
+        failStop = true;
+    }
+
+    /** Whether a fail stop has begun, which ends the process. */
+    static boolean failsStop() {
+        return failStop;
     }
 
     /** Ends the process at once with the status. Falls back to {@link Runtime#halt}. */

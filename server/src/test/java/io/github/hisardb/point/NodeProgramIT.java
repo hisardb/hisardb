@@ -510,4 +510,38 @@ class NodeProgramIT {
             assertFalse(Files.exists(directory.resolve("data-0")));
         }
     }
+
+    /** A port that is taken is no error of the disk, and it shows before the cluster is founded. */
+    @Test
+    void aPortThatIsTakenEndsTheStart() throws Exception {
+        configure();
+        for (int[] ports : new int[][] {healthPorts, clientPorts, peerPorts}) {
+            try (var taken = new ServerSocket(ports[0], 1, InetAddress.getLoopbackAddress())) {
+                var process = launch("run", 0);
+                assertTrue(process.waitFor(60, TimeUnit.SECONDS), () -> "it ends: " + text(0));
+                assertEquals(1, process.exitValue(), () -> taken + ": " + text(0));
+            }
+        }
+        assertEquals(2, lines(0, "The node cannot listen for "), () -> text(0));
+        nodes[0] = launch("run", 0);
+        await(0, "serves no clients until the cluster is founded", 0);
+        assertEquals("rwx------", java.nio.file.attribute.PosixFilePermissions.toString(
+                Files.getPosixFilePermissions(directory.resolve("data-0"))));
+    }
+
+    @Test
+    void aPlaceWhereNobodyListensIsRefused() throws Exception {
+        configure();
+        var file = directory.resolve("node-0.yaml");
+        String good = Files.readString(file);
+        for (String wrong : List.of(good.replace("node-0: [\"127", "node-0: [\"127.0.0.1:1\", \"127"),
+                good.replace("health: {listen: \"127.0.0.1", "health: {listen: \"no-such-host.invalid"))) {
+            assertFalse(wrong.equals(good));
+            Files.writeString(file, wrong);
+            var process = launch("run", 0);
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "it ends");
+            assertEquals(78, process.exitValue(), () -> text(0));
+            assertFalse(Files.exists(directory.resolve("data-0")));
+        }
+    }
 }

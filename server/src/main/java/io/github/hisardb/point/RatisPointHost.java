@@ -2475,14 +2475,14 @@ final class RatisPointHost implements AutoCloseable {
                     var progress = instance.logProgress();
                     return new Readiness.Own(new Readiness.Voter(id, number, health.serving(),
                             health.serving() && leads != null, leads == null ? progress.committed() : leads.committed(),
-                            progress.applied(), health.serving() ? "serves" : health.reason()), instance);
+                            progress.applied(), health.serving() ? "serves" : "does not serve", health.reason()), instance);
                 } catch (IOException | RuntimeException ending) {
                     // The instance ends at this moment.
                 }
             }
             return new Readiness.Own(new Readiness.Voter(id, number, false, false, 0, 0,
-                    does.name().toLowerCase(java.util.Locale.ROOT)
-                            + (failed == null ? "" : ": " + failed.getMessage())), this);
+                    does.name().toLowerCase(java.util.Locale.ROOT),
+                    failed == null ? "" : String.valueOf(failed.getMessage())), this);
         }
 
         synchronized Status status() {

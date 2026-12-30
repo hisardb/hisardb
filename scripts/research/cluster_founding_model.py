@@ -2,8 +2,9 @@
 """M3-07: tries every order of the steps of founding a cluster with one command (ADR 0015 decision 6).
 
 The rules:
-  1. A command draws a number that no other command has. Every node of the map promises to follow no lower one, and
-     answers with its mark. Then the command asks every node again. From then on a node follows a command only while it
+  1. A command asks for the highest number that a node has promised, and draws one with the next round. Two commands may
+     draw the same round, but never the same number. Every node of the map promises to follow no lower number and no other
+     one of the same round, and answers with its mark. Then the command asks every node again. From then on a node follows a command only while it
      still knows the promise to exactly this one, because a node that has lost its disk has forgotten it.
   2. If no node is finished, every node throws away what an earlier founding left. When all have, every node creates its
      voters. When the voters of every range have the first entry, every node writes "finished". When all have, every node
@@ -16,7 +17,8 @@ Commands may stop at any point and overlap. Disks may be lost at any point. A st
 a command that waits before it.
 
 Checked in every state: once a node has served, no range gets a first entry a second time, and no voter with data is
-thrown away. A node with voters that takes the mark over has the first entry in all of them, so it removes none. And from every state one more command, alone, opens the cluster, and a voter is missing only on a node that has
+thrown away. No two foundings that create voters have the same round, because their groups start in a term that comes
+from it (M3-08c). A node with voters that takes the mark over has the first entry in all of them, so it removes none. And from every state one more command, alone, opens the cluster, and a voter is missing only on a node that has
 lost its disk since it got its voters. If the disks of all nodes are lost, nothing remembers the cluster: that case is
 shown as the known limit.
 
@@ -30,9 +32,13 @@ NONE, BEGUN, FINISHED, OPEN = range(4)
 # A voter is (its ID, the IDs that it has fixed or None, has it begun, has it the first entry).
 Node = namedtuple('Node', 'promised mark number voters losses lost')
 # done: the nodes that have confirmed the phase. finished: whether an answer in PROMISE or CONFIRM said so.
-Command = namedtuple('Command', 'phase done finished')
-State = namedtuple('State', 'nodes commands losses served')
+# number: (its round, which command), or None before it is drawn.
+Command = namedtuple('Command', 'phase done finished number')
+# created: the numbers of the commands for which a node has created voters.
+State = namedtuple('State', 'nodes commands losses served created')
 PROMISE, CONFIRM, DISCARD, CREATE, WAIT, FINISH, OPENING, ADOPT, DEAD = range(9)
+NOTHING = (0, 0)
+FRESH = Command(PROMISE, frozenset(), False, None)
 
 
 class Broken(Exception):
@@ -44,9 +50,9 @@ class Model:
         self.ranges, self.count, self.commands, self.losses, self.without = ranges, nodes, commands, losses, without
 
     def start(self):
-        node = Node(0, NONE, 0, (None,) * len(self.ranges), 0, False)
-        return State((node,) * self.count, (Command(PROMISE, frozenset(), False),) * self.commands, self.losses,
-                     (None,) * len(self.ranges))
+        node = Node(NOTHING, NONE, NOTHING, (None,) * len(self.ranges), 0, False)
+        return State((node,) * self.count, (FRESH,) * self.commands, self.losses,
+                     (None,) * len(self.ranges), frozenset())
 
     # What a node does by itself: the founding of each range as in ADR 0014 decision 4.
 
@@ -89,6 +95,8 @@ class Model:
         node = state.nodes[n]
         if self.without != 'promise' and (node.promised > number or phase != PROMISE and node.promised != number):
             return None
+        if self.without not in ('own round', 'promise') and node.promised[0] == number[0] and node.promised != number:
+            return None
         node = node._replace(promised=max(number, node.promised))
         empty = (None,) * len(self.ranges)
         if phase in (PROMISE, CONFIRM):
@@ -99,7 +107,7 @@ class Model:
             for r, voter in enumerate(node.voters):
                 if voter is not None and voter[3] and state.served[r] is not None:
                     raise Broken('a voter with data is thrown away')
-            return node._replace(mark=NONE, number=0, voters=empty)
+            return node._replace(mark=NONE, number=NOTHING, voters=empty)
         if phase == CREATE:
             if node.mark != NONE and (self.without != 'throw away first' or node.mark >= FINISHED):
                 return None
@@ -135,23 +143,33 @@ class Model:
             return FINISH
         return {DISCARD: CREATE, CREATE: WAIT, WAIT: FINISH, OPENING: DEAD}[command.phase]
 
+    def draw(self, state, k):
+        """Command k asks all nodes for the highest number and draws the next one."""
+        number = (1, 1) if self.without == 'own number' else (max(node.promised[0] for node in state.nodes) + 1, k + 1)
+        return state._replace(commands=state.commands[:k] + (state.commands[k]._replace(number=number),)
+                              + state.commands[k + 1:])
+
     def ask(self, state, k, n):
         """Command k asks node n. A refusal in WAIT only means that it is too early."""
         command = state.commands[k]
-        answered = self.answer(state, 1 if self.without == 'own number' else k + 1, command.phase, n)
+        answered = self.answer(state, command.number, command.phase, n)
         if answered is None:
             if command.phase == WAIT:
                 return None
-            following = Command(DEAD, frozenset(), False)
+            following = Command(DEAD, frozenset(), False, command.number)
         else:
+            if command.phase == CREATE:
+                if any(other != command.number and other[0] == command.number[0] for other in state.created):
+                    raise Broken('two foundings start in the same term')
+                state = state._replace(created=state.created | {command.number})
             state = self.node(state, n, answered)
             done = command.done | {n}
             finished = command.finished or command.phase in (PROMISE, CONFIRM) and answered.mark >= FINISHED
-            following = Command(command.phase, done, finished)
+            following = Command(command.phase, done, finished, command.number)
             early = self.without == 'open waits for all' and command.phase in (FINISH, ADOPT)
             if len(done) == self.count or early:
                 phase = self.following(following)
-                following = Command(phase, frozenset(), finished and phase == CONFIRM)
+                following = Command(phase, frozenset(), finished and phase == CONFIRM, command.number)
         state = state._replace(commands=state.commands[:k] + (following,) + state.commands[k + 1:])
         return self.serve(state)
 
@@ -170,6 +188,9 @@ class Model:
         for k, command in enumerate(state.commands):
             if command.phase == DEAD:
                 continue
+            if command.number is None:
+                yield self.draw(state, k)
+                continue
             for n in range(self.count):
                 if n not in command.done:
                     following = self.ask(state, k, n)
@@ -177,15 +198,16 @@ class Model:
                         yield following
         if state.losses:
             for n, node in enumerate(state.nodes):
-                if node.promised or node.mark:
-                    yield self.node(state, n, Node(0, NONE, 0, (None,) * len(self.ranges), node.losses + 1, True))._replace(
+                if node.promised != NOTHING or node.mark:
+                    yield self.node(state, n, Node(NOTHING, NONE, NOTHING, (None,) * len(self.ranges), node.losses + 1, True))._replace(
                         losses=state.losses - 1)
 
     def finishes(self, state):
         """One more command, alone. It must open the cluster and keep every voter that has the first entry."""
         lives = any(node.mark >= FINISHED for node in state.nodes)
         k = len(state.commands)
-        state = state._replace(commands=state.commands + (Command(PROMISE, frozenset(), False),))
+        state = state._replace(commands=state.commands + (FRESH,))
+        state = self.draw(state, k)
         while state.commands[k].phase != DEAD:
             progress = False
             for following in self.own_steps(state):
@@ -243,7 +265,7 @@ def main():
     limit = int(sys.argv[1]) if len(sys.argv) > 1 else 1_000_000
     jobs = [(limit, *case, None) for case in CASES]
     jobs += [(limit, f'without "{rule}"', ONE, 2, 2, rule) for rule in (
-        'own number', 'promise', 'confirm', 'throw away first', 'wait', 'open waits for all')]
+        'own number', 'own round', 'promise', 'confirm', 'throw away first', 'wait', 'open waits for all')]
     jobs.append((limit, 'all disks lost, the known limit', ONE, 1, 3, None))
     failed = False
     with ProcessPoolExecutor(4) as pool:

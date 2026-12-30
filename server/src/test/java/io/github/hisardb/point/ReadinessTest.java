@@ -25,15 +25,15 @@ class ReadinessTest {
     }
 
     private static Readiness.Voter voter(UUID range, long group, long applied) {
-        return new Readiness.Voter(range, group, true, false, applied, applied, "serves");
+        return new Readiness.Voter(range, group, true, false, applied, applied, "serves", "");
     }
 
     private static Readiness.Voter leader(UUID range, long group, long committed) {
-        return new Readiness.Voter(range, group, true, true, committed, committed, "serves");
+        return new Readiness.Voter(range, group, true, true, committed, committed, "serves", "");
     }
 
     private static Readiness.Voter down(UUID range, long group) {
-        return new Readiness.Voter(range, group, false, false, 0, 0, "recovering");
+        return new Readiness.Voter(range, group, false, false, 0, 0, "recovering", "a secret path");
     }
 
     private static List<Readiness.Own> own(Object instance, Readiness.Voter voter) {

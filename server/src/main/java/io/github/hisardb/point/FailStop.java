@@ -11,6 +11,8 @@ package io.github.hisardb.point;
 interface FailStop {
     /** The process status of a fail stop, distinct from a normal exit and from a crash of the JVM. */
     int EXIT_STATUS = 70;
+    /** For at most this long it says why. */
+    java.time.Duration REPORT_LIMIT = java.time.Duration.ofSeconds(5);
 
     void stop(String reason, Throwable cause);
 
@@ -30,6 +32,7 @@ interface FailStop {
      * RocksDB's would wait for a running compaction. The orchestrator restarts the process.
      */
     FailStop EXIT = (reason, cause) -> {
+        ProcessExit.failStop();
         report(reason, cause);
         ProcessExit.now(EXIT_STATUS);
     };
@@ -39,7 +42,7 @@ interface FailStop {
      * hangs must not keep the process from ending (M1-40).
      */
     private static void report(String reason, Throwable cause) {
-        long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        long until = System.nanoTime() + REPORT_LIMIT.toNanos();
         try {
             var printer = Thread.ofPlatform().daemon().name("hisardb-fail-stop-report")
                     .start(new Report("HisarDB fail stop: " + reason + System.lineSeparator(), cause));

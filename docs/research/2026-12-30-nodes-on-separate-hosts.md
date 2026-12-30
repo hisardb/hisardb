@@ -105,12 +105,14 @@ python3 scripts/research/cluster_founding_model.py 1500000
 
 | Case | States | Result |
 | --- | --- | --- |
-| One range on three nodes, two commands, two lost disks | 135,976, all | No contradiction |
-| The same, three commands, one lost disk | 1,500,003, stopped at the limit | No contradiction |
-| Two ranges on four nodes, one command, three lost disks | 9,303, all | No contradiction |
-| The same, two commands, one lost disk | 770,496, all | No contradiction |
+| One range on three nodes, two commands, two lost disks | 290,598, all | No contradiction |
+| The same, three commands, one lost disk | 1,500,002, stopped at the limit | No contradiction |
+| Two ranges on four nodes, one command, three lost disks | 9,314, all | No contradiction |
+| The same, two commands, one lost disk | 1,500,002, stopped at the limit | No contradiction |
 | Two commands with the same number | | A healthy voter is thrown away |
-| Without the promise, or without the second question about it | | A healthy voter is thrown away |
+| Two commands of the same round are both followed | | Two foundings start in the same term |
+| Without the promise | | Two foundings start in the same term |
+| Without the second question about the promise | | A healthy voter is thrown away |
 | A node creates voters before all have thrown theirs away | | One more command does not get on |
 | "Finished" before all voters have the first entry | | A node takes the mark over while a voter has no first entry |
 | "Open" before all have "finished" | | One more command does not open the cluster |
@@ -120,6 +122,7 @@ python3 scripts/research/cluster_founding_model.py 1500000
 - A node that hears that the cluster is open takes the mark over and removes nothing. The model checks that each of its voters then has its first entry.
 - A first version asked for the promise once. The model found that two commands and one lost disk could then throw away a healthy voter, before any client was served.
 - The review found two more: commands with the same number, and a node that creates its voters before all others have thrown theirs away. Both are now among the variants.
+- The review of the code (M3-08) found one that the model had hidden, because its commands had the rounds 1, 2 and 3: two commands at once drew the same round, and the groups of both started in the same term. Commands draw their round in the model now, and a node follows only one of a round.
 - The founding of a single range is taken from ADR 0014 in a simple form: a voter sees at once what the others hold. Replacements are not in the model.
 
 ## Pauses after a stop or a kill on one machine

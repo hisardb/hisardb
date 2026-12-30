@@ -351,4 +351,76 @@ class ClusterFoundingIT {
             other.close();
         }
     }
+
+    /**
+     * The command on node 1 looks for the highest number before the one on node 0 has given any, so both draw round 1. The
+     * groups of both would start in the same term, and a late message of the first founding could count in the second.
+     */
+    @Test
+    void twoCommandsOfTheSameRoundCreateNoVotersInTheSameTerm() throws Exception {
+        try (var nodes = new Nodes(directory)) {
+            var first = new long[1];
+            var once = new AtomicBoolean();
+            nodes.parts[1].onStep((step, of) -> {
+                if (step == Step.STEP_PROMISE && once.compareAndSet(false, true)) {
+                    try {
+                        nodes.stopBefore(0, Step.STEP_FINISH, 0);
+                        first[0] = nodes.cluster.node(nodes.cluster.awaitLeader(0, -1), 0).currentTerm();
+                    } catch (Exception failed) {
+                        throw new IOException(failed);
+                    }
+                }
+            });
+            String said = assertThrows(ClusterFounding.NotFounded.class, () -> nodes.found(1)).getMessage();
+            assertTrue(said.contains("Another command has begun at the same time"), said);
+            nodes.found(1);
+            long second = nodes.cluster.node(nodes.cluster.awaitLeader(0, -1), 0).currentTerm();
+            assertTrue(second >> 32 > first[0] >> 32, first[0] + " and " + second);
+            nodes.requireWhole(new TreeMap<>());
+        }
+    }
+
+    /** Whoever reaches the port could end the process otherwise. */
+    @Test
+    void aMalformedRequestStopsNoNode() throws Exception {
+        try (var nodes = new Nodes(directory)) {
+            nodes.found(0);
+            var marshaller = new io.grpc.MethodDescriptor.Marshaller<byte[]>() {
+                @Override
+                public java.io.InputStream stream(byte[] value) {
+                    return new java.io.ByteArrayInputStream(value);
+                }
+
+                @Override
+                public byte[] parse(java.io.InputStream stream) {
+                    try {
+                        return stream.readAllBytes();
+                    } catch (IOException failed) {
+                        throw new java.io.UncheckedIOException(failed);
+                    }
+                }
+            };
+            var status = new NodeStatus(nodes.cluster.hosts[1], nodes.cluster.mapOf(1), () -> null);
+            nodes.cluster.hosts[1].tells(status);
+            var channel = io.grpc.ManagedChannelBuilder.forTarget(nodes.cluster.peer(1).getAddress()).usePlaintext().build();
+            try {
+                for (String method : new String[] {ClusterFounding.STEP, NodeStatus.ASK, RangePlaces.EXCHANGE, Founding.ASK,
+                        NewestGroup.ASK, Replacement.IDENTIFY, Replacement.END_GROUP, Replacement.CHECK_IMAGE}) {
+                    var refused = assertThrows(io.grpc.StatusRuntimeException.class,
+                            () -> io.grpc.stub.ClientCalls.blockingUnaryCall(channel, io.grpc.MethodDescriptor
+                                    .<byte[], byte[]>newBuilder().setType(io.grpc.MethodDescriptor.MethodType.UNARY)
+                                    .setFullMethodName(method).setRequestMarshaller(marshaller)
+                                    .setResponseMarshaller(marshaller).build(), io.grpc.CallOptions.DEFAULT
+                                            .withDeadlineAfter(10, TimeUnit.SECONDS), new byte[] {10, 100, 1}));
+                    assertTrue(refused.getStatus().getCode() != io.grpc.Status.Code.UNIMPLEMENTED
+                            && refused.getStatus().getCode() != io.grpc.Status.Code.DEADLINE_EXCEEDED,
+                            method + ": " + refused.getStatus());
+                    assertEquals(List.of(), nodes.cluster.processStops, method);
+                }
+            } finally {
+                channel.shutdownNow();
+                status.close();
+            }
+        }
+    }
 }
