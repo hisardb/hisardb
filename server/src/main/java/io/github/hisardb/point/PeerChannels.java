@@ -30,7 +30,7 @@ final class PeerChannels implements AutoCloseable {
     private static final Duration NEVER = Duration.ofDays(365);
 
     private final Duration deadline;
-    private final Map<String, ManagedChannel> channels = new HashMap<>();
+    private final Map<String, PeerConnection> channels = new HashMap<>();
     /** Out of use. Other questions may still wait for an answer there, at most until their deadline. */
     private final List<ManagedChannel> retired = new ArrayList<>();
     private boolean closed;
@@ -64,7 +64,7 @@ final class PeerChannels implements AutoCloseable {
             var failure = answer.state() == Future.State.FAILED ? answer.exceptionNow()
                     : Status.CANCELLED.asRuntimeException();
             var code = Status.fromThrowable(failure).getCode();
-            if (code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED) {
+            if (code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED || channel.isBroken()) {
                 retire(address, channel);
             }
             // Only now, so that whoever sees the failure and asks again gets another channel.

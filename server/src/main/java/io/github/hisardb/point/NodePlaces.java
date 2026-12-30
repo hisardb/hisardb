@@ -4,6 +4,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -14,6 +15,7 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 
 /**
  * Where the nodes are (ADR 0015 decision 1). What is on disk names a node only by its ID, as {@code hisardb:///node-a}. The
@@ -27,7 +29,7 @@ import java.util.function.Function;
  * <p>gRPC looks for name resolvers in a registry of the process, and so there is one instance for the process.
  */
 final class NodePlaces {
-    static final NodePlaces PROCESS = new NodePlaces();
+    static final NodePlaces PROCESS = new NodePlaces(System::nanoTime);
     /** Names the node that a request is for, and in each answer the one that gives it. */
     static final String NODE_HEADER = "hisardb-node";
 
@@ -46,8 +48,11 @@ final class NodePlaces {
     private static final class Known {
         final List<InetSocketAddress> places;
         int current;
-        /** The node answered at the current place, and no connection to it has failed since. */
+        /** The node answered at the current place. */
         boolean confirmed;
+        /** Whether a connection to that place has failed since the last answer, and when the first one did. */
+        boolean suspected;
+        long suspectedSince;
         /** The place that the newest connection of Ratis got. */
         InetSocketAddress ratis;
         /** Reported once until the right node answers. */
@@ -58,10 +63,19 @@ final class NodePlaces {
         }
     }
 
+    /**
+     * How long failures at a place that has worked do not count. Several connections notice together that a node restarts,
+     * and nodes restart more often than they move.
+     */
+    static final Duration PATIENCE = Duration.ofSeconds(3);
+
+    private final LongSupplier nanoTime;
     private Function<String, List<InetSocketAddress>> configured = node -> List.of();
     private final Map<String, Known> known = new HashMap<>();
 
-    NodePlaces() {}
+    NodePlaces(LongSupplier nanoTime) {
+        this.nanoTime = nanoTime;
+    }
 
     /** The address that stands for the node wherever it is written down. */
     static String address(String node) {
@@ -114,13 +128,14 @@ final class NodePlaces {
         if (at >= 0) {
             found.current = at;
             found.confirmed = true;
+            found.suspected = false;
             found.wrong.clear();
         }
     }
 
     /**
-     * A connection to the place did not reach the node. Where it has answered before it gets another try, because it
-     * restarts more often than it moves. Only a report about the current place counts, so that several connections that
+     * A connection to the place did not reach the node. Where it has answered before it keeps its place for
+     * {@link #PATIENCE}. Only a report about the current place counts, so that several connections that
      * failed together do not skip a place.
      */
     synchronized void failed(String node, InetSocketAddress place) {
@@ -128,9 +143,11 @@ final class NodePlaces {
         if (found == null || !found.places.get(found.current).equals(place)) {
             return;
         }
-        if (found.confirmed) {
+        if (found.confirmed && !found.suspected) {
+            found.suspected = true;
+            found.suspectedSince = nanoTime.getAsLong();
+        } else if (!found.confirmed || nanoTime.getAsLong() - found.suspectedSince >= PATIENCE.toNanos()) {
             found.confirmed = false;
-        } else {
             found.current = (found.current + 1) % found.places.size();
         }
     }
@@ -147,6 +164,11 @@ final class NodePlaces {
                     + ", but the node " + other + " is there");
         }
         failed(node, place);
+    }
+
+    /** Whether Ratis has or had a connection to the node that found it by its ID. */
+    boolean findsForRatis(String node) {
+        return ofRatis(node) != null;
     }
 
     /** What the newest connection of Ratis to the node met. {@code other} is the node that answered, if it said so. */

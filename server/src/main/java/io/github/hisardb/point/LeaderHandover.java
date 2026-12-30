@@ -65,9 +65,17 @@ final class LeaderHandover {
      */
     record Preference(String voter, Duration after, Duration syncLimit, Turns turns, Duration scans) {}
 
-    /** What a voter answered. {@code debt} is negative when it does not bound its debt. */
+    /**
+     * What a voter answered. {@code debt} is negative when it does not bound its debt. {@code unknownNodes} are those of
+     * a next group that its configuration does not name.
+     */
     record Voter(String id, boolean serving, long debt, long applied, boolean spaceNormal, long syncNanos,
-            boolean roomForNextGroup, boolean imageReadable) {
+            boolean roomForNextGroup, boolean imageReadable, java.util.List<String> unknownNodes) {
+        Voter(String id, boolean serving, long debt, long applied, boolean spaceNormal, long syncNanos,
+                boolean roomForNextGroup, boolean imageReadable) {
+            this(id, serving, debt, applied, spaceNormal, syncNanos, roomForNextGroup, imageReadable, java.util.List.of());
+        }
+
         Voter(String id, boolean serving, long debt, long applied, boolean spaceNormal, long syncNanos) {
             this(id, serving, debt, applied, spaceNormal, syncNanos, true, true);
         }

@@ -34,10 +34,16 @@ final class VoterStatusClient {
     /** With {@code withoutSync} the voters answer sooner and do not say how fast their disks are. */
     static List<LeaderHandover.Voter> ask(Map<String, String> targets, Identity identity, String requesterId,
             long committed, boolean withoutSync, Duration deadline) throws InterruptedException {
+        return ask(targets, identity, requesterId, committed, withoutSync, List.of(), deadline);
+    }
+
+    /** The voters also say which of the nodes in {@code next} their configuration does not name. */
+    static List<LeaderHandover.Voter> ask(Map<String, String> targets, Identity identity, String requesterId,
+            long committed, boolean withoutSync, List<String> next, Duration deadline) throws InterruptedException {
         byte[] request = VoterStatusRequest.newBuilder().setGroupId(identity.groupId())
                 .setIncarnation(identity.incarnation()).setVoterDigest(identity.voterDigest())
                 .setRequesterId(requesterId).setCommittedIndex(committed)
-                .setWithoutSync(withoutSync).build().toByteArray();
+                .setWithoutSync(withoutSync).addAllNextNodeIds(next).build().toByteArray();
         var channels = new ArrayList<ManagedChannel>();
         try {
             var calls = new LinkedHashMap<String, Future<byte[]>>();
@@ -54,7 +60,7 @@ final class VoterStatusClient {
                     answers.add(new LeaderHandover.Voter(call.getKey(), answer.getServing(),
                             answer.getReplayDebtBytes(), answer.getAppliedIndex(), answer.getSpaceNormal(),
                             answer.getSyncNanos(), answer.getRoomForNextGroup(),
-                            !answer.getImageUnreadable()));
+                            !answer.getImageUnreadable(), List.copyOf(answer.getUnknownNodeIdsList())));
                 } catch (ExecutionException | com.google.protobuf.InvalidProtocolBufferException missing) {
                     LOG.log(System.Logger.Level.INFO, requesterId + ": voter " + call.getKey()
                             + " did not say whether it can take over: " + missing.getMessage());

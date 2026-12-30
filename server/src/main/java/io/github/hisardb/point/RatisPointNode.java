@@ -1494,23 +1494,28 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
 
     /**
      * Which of the voters on {@code nodes} cannot go on in a next group now, and why: they do not serve, have not applied
-     * what is committed now, for which each has a moment, or have no room. The one of this node leads, so it is up to
-     * date.
+     * what is committed now, for which each has a moment, have no room, or do not know where {@code newNode} is, which would
+     * leave the next group with a voter that not all others can reach. The one of this node leads, so it is up to date.
+     *
+     * @param newNode null if nodes do not know each other by their IDs
      */
-    java.util.Map<String, String> notReady(java.util.Collection<String> nodes)
+    java.util.Map<String, String> notReady(java.util.Collection<String> nodes, String newNode)
             throws IOException, InterruptedException {
         long committed = logProgress().committed();
         var asked = new java.util.TreeMap<>(others);
         asked.keySet().retainAll(nodes);
         var reasons = new java.util.TreeMap<String, String>();
         asked.keySet().forEach(node -> reasons.put(node, "does not answer"));
-        for (var voter : VoterStatusClient.ask(asked, identity, server.getId().toString(), committed, STATUS_DEADLINE)) {
+        for (var voter : VoterStatusClient.ask(asked, identity, server.getId().toString(), committed, false,
+                newNode == null ? List.of() : List.of(newNode), STATUS_DEADLINE)) {
             if (!voter.serving()) {
                 reasons.put(voter.id(), "does not serve");
             } else if (voter.applied() < committed) {
                 reasons.put(voter.id(), "is behind");
             } else if (!voter.roomForNextGroup()) {
                 reasons.put(voter.id(), NO_ROOM);
+            } else if (!voter.unknownNodes().isEmpty()) {
+                reasons.put(voter.id(), "its configuration does not say where the node " + newNode + " is");
             } else {
                 reasons.remove(voter.id());
             }
@@ -3107,6 +3112,10 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         boolean named = server != null && server.namesPeers();
         var ports = new HashSet<Integer>();
         for (RaftPeer peer : group.getPeers()) {
+            if (named && !NodePlaces.PROCESS.knows(peer.getId().toString())) {
+                LOG.log(System.Logger.Level.ERROR, "The configuration of " + localId + " does not say where the node "
+                        + peer.getId() + " is, which has a voter of " + group.getGroupId() + ". They cannot reach each other");
+            }
             boolean fits = named ? NodePlaces.address(peer.getId().toString()).equals(peer.getAddress())
                     : ports.add(loopbackPort(peer));
             if (peer.getStartupRole() != RaftPeerRole.FOLLOWER || !fits) {

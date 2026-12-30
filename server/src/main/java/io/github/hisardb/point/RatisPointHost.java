@@ -1877,7 +1877,8 @@ final class RatisPointHost implements AutoCloseable {
                 }
             }
             requireWholeImages(serving, peers, staying, wish.gone(), false);
-            var notReady = serving.notReady(staying);
+            var notReady = serving.notReady(staying,
+                    RatisPointHost.this.peers.namesPeers() ? wish.node() : null);
             if (!notReady.isEmpty()) {
                 throw new RatisPointNode.UnavailableException("These voters stay and cannot go on yet: " + notReady);
             }

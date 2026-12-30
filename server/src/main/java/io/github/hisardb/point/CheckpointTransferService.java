@@ -185,6 +185,8 @@ final class CheckpointTransferService {
         VoterStatusResponse answer;
         try {
             answer = source.status(request.getCommittedIndex(), request.getWithoutSync());
+            var unknown = request.getNextNodeIdsList().stream().filter(node -> !NodePlaces.PROCESS.knows(node)).toList();
+            answer = unknown.isEmpty() ? answer : answer.toBuilder().addAllUnknownNodeIds(unknown).build();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             out.onError(Status.UNAVAILABLE.withDescription("The voter is closing").asRuntimeException());

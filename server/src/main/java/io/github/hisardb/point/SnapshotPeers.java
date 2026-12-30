@@ -289,8 +289,8 @@ final class SnapshotPeers implements AutoCloseable {
     /** The client side. Used on the coordinator's thread only, but for what gRPC calls. */
     private final class Links implements SnapshotCoordinator.Groups, SnapshotRouter.Coordinators, AutoCloseable {
         private final Map<String, ManagedChannel> channels = new HashMap<>();
-        /** Replaced by others. Their calls may go on. */
-        private final List<ManagedChannel> retired = new ArrayList<>();
+        /** Replaced by others, with their targets. Their calls may go on until the target counts as silent. */
+        private final Map<ManagedChannel, String> retired = new HashMap<>();
         private final Map<UUID, Stream> streams = new HashMap<>();
         /** When a node last answered anything. */
         private final Map<String, Long> heard = new HashMap<>();
@@ -480,6 +480,13 @@ final class SnapshotPeers implements AutoCloseable {
         public void silent(String target) {
             var last = heard.get(target);
             if (last == null || System.nanoTime() - last > SnapshotCoordinator.WAIT.toNanos()) {
+                retired.entrySet().removeIf(old -> {
+                    if (old.getValue().equals(target)) {
+                        old.getKey().shutdownNow();
+                        return true;
+                    }
+                    return false;
+                });
                 var channel = channels.remove(target);
                 if (channel instanceof PeerConnection connection) {
                     connection.giveUp();
@@ -515,7 +522,7 @@ final class SnapshotPeers implements AutoCloseable {
                         heard.put(target, System.nanoTime());
                         if (answer.hasTaken()) {
                             // This node may have given up the connection just now, and the end of the call follows.
-                            if (over.get() || channels.get(target) != channel) {
+                            if (over.get() || channels.get(target) != channel && !retired.containsKey(channel)) {
                                 // The coordinator gets no receipt any more and ends the views.
                                 return;
                             }
@@ -565,8 +572,8 @@ final class SnapshotPeers implements AutoCloseable {
             if (channels.get(target) instanceof PeerConnection connection && connection.isBroken()) {
                 // Another one may find the node at another place.
                 channels.remove(target);
-                retired.removeIf(ManagedChannel::isTerminated);
-                retired.add(connection);
+                retired.keySet().removeIf(ManagedChannel::isTerminated);
+                retired.put(connection, target);
                 connection.shutdown();
             }
             var channel = channels.computeIfAbsent(target, name -> connect.apply(places.address(name)));
@@ -579,7 +586,7 @@ final class SnapshotPeers implements AutoCloseable {
         @Override
         public void close() {
             channels.values().forEach(ManagedChannel::shutdownNow);
-            retired.forEach(ManagedChannel::shutdownNow);
+            retired.keySet().forEach(ManagedChannel::shutdownNow);
         }
     }
 

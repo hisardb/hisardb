@@ -24,8 +24,6 @@ final class PeerConnection extends ManagedChannel {
     static final NameResolver.Args.Key<PeerConnection> ITSELF = NameResolver.Args.Key.create("hisardb-connection");
     private static final Metadata.Key<String> NODE =
             Metadata.Key.of(NodePlaces.NODE_HEADER, Metadata.ASCII_STRING_MARSHALLER);
-    /** A canceled call says that the node is silent only if it had this long to answer. */
-    private static final long SILENT_NANOS = Duration.ofSeconds(2).toNanos();
 
     /** Null if the address is a host and a port. */
     private final String node;
@@ -71,7 +69,8 @@ final class PeerConnection extends ManagedChannel {
         channel.shutdownNow();
     }
 
-    private void fail(InetSocketAddress used) {
+    /** Counts once for each connection. */
+    private synchronized void fail(InetSocketAddress used) {
         if (!broken && node != null && used != null) {
             NodePlaces.PROCESS.failed(node, used);
         }
@@ -88,7 +87,6 @@ final class PeerConnection extends ManagedChannel {
                 }
                 // The channel may leave its idle state meanwhile and then use another place.
                 var used = place;
-                long began = System.nanoTime();
                 super.start(new SimpleForwardingClientCallListener<>(listener) {
                     private boolean heard;
 
@@ -101,7 +99,7 @@ final class PeerConnection extends ManagedChannel {
                     @Override
                     public void onClose(Status status, Metadata trailers) {
                         // Before the caller learns of it, so that its next connection uses the next place.
-                        if (!heard && !hear(trailers) && isSilence(status, System.nanoTime() - began)) {
+                        if (!heard && !hear(trailers) && isFailure(status)) {
                             fail(used);
                         }
                         super.onClose(status, trailers);
@@ -128,12 +126,13 @@ final class PeerConnection extends ManagedChannel {
         };
     }
 
-    private static boolean isSilence(Status status, long nanos) {
-        return switch (status.getCode()) {
-            case UNAVAILABLE, DEADLINE_EXCEEDED -> true;
-            case CANCELLED -> nanos >= SILENT_NANOS;
-            default -> false;
-        };
+    /**
+     * A call has ended and nobody said which node this is. Any other status than that of a canceled call comes from the
+     * connection, or from a server that is no peer endpoint. Whoever cancels a call because the node is silent also calls
+     * {@link #giveUp}.
+     */
+    private static boolean isFailure(Status status) {
+        return !status.isOk() && status.getCode() != Status.Code.CANCELLED;
     }
 
     @Override

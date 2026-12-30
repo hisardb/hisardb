@@ -63,6 +63,8 @@ message VoterStatusRequest {
   int64 committed_index = 5;
   // The voter measures no sync, which takes a moment. The answer has the slowest one then.
   bool without_sync = 6;
+  // Nodes that the next group has. The voter says which of them its configuration does not name.
+  repeated string next_node_ids = 7;
 }
 
 message VoterStatusResponse {
@@ -80,4 +82,5 @@ message VoterStatusResponse {
   // Whether a read of its published image met an I/O error (ADR 0007, exception of M2B-07). It leads only if nobody else
   // can.
   bool image_unreadable = 7;
+  repeated string unknown_node_ids = 8;
 }

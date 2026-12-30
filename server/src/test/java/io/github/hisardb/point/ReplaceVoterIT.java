@@ -471,6 +471,9 @@ class ReplaceVoterIT {
             assertTrue(open(() -> knows.ask(stays, good)).contains("does not lead"));
             assertTrue(open(() -> knows.ask(leader, new Replacement.Wish(UUID.randomUUID(), goes, node, id, address,
                     group))).contains("another group"));
+            assertEquals(java.util.Map.of(cluster.id(stays).toString(), "its configuration does not say where the node nowhere is"),
+                    cluster.node(leader, A).notReady(List.of(cluster.id(stays).toString()), "nowhere"));
+            assertEquals(java.util.Map.of(), cluster.node(leader, A).notReady(List.of(cluster.id(stays).toString()), node));
             // The voter that stays cannot be reached, and then it answers but is behind.
             cluster.isolate(stays, A);
             assertTrue(open(() -> knows.ask(leader, good)).contains("path is unavailable"));

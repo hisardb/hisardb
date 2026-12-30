@@ -667,7 +667,8 @@ class NodeProgramIT {
         awaitStatus(0, 0);
     }
 
-    /** Ratis and HisarDB have connections of their own, and both have to get past places that are closed, silent or another node. */
+    /** Ratis and HisarDB have connections of their own, and both have to get past places that are closed, silent, another node
+     * or no peer endpoint at all. */
     @Test
     void theLastPlaceOfANodeIsUsedIfTheOthersDoNotLeadToIt() throws Exception {
         configure();
@@ -681,7 +682,7 @@ class NodeProgramIT {
             Thread.ofVirtual().start(() -> forward(other, peerPorts[2]));
             awaitReady();
             write(0, List.of(peerPorts[0]),
-                    List.of(closed, silent.getLocalPort(), other.getLocalPort(), peerPorts[1]), List.of(peerPorts[2]));
+                    List.of(closed, silent.getLocalPort(), other.getLocalPort(), clientPorts[2], healthPorts[2], peerPorts[1]), List.of(peerPorts[2]));
             restart(0);
             awaitReady();
             awaitStatus(0, 0);

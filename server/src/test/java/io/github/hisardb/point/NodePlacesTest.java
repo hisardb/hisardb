@@ -46,7 +46,8 @@ class NodePlacesTest {
 
     @Test
     void eachFailureTriesTheNextPlaceAndTheOneThatAnsweredIsKept() {
-        var places = new NodePlaces();
+        var now = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE - 5);
+        var places = new NodePlaces(now::get);
         assertNull(places.current("a"));
         assertFalse(places.knows("a"));
         places.configure(Map.of("a", List.of(FIRST, SECOND, THIRD))::get);
@@ -64,15 +65,24 @@ class NodePlacesTest {
 
         places.answered("a", SECOND);
         assertEquals(SECOND, places.current("a"), "also an answer over an older connection counts");
+        for (int i = 0; i < 3; i++) {
+            places.failed("a", SECOND);
+            assertEquals(SECOND, places.current("a"), "the node may only restart, and several connections notice");
+        }
+        now.addAndGet(NodePlaces.PATIENCE.toNanos());
+        places.answered("a", SECOND);
         places.failed("a", SECOND);
-        assertEquals(SECOND, places.current("a"), "the node may only restart");
+        assertEquals(SECOND, places.current("a"), "an answer came between");
+        now.addAndGet(NodePlaces.PATIENCE.toNanos());
         places.failed("a", SECOND);
         assertEquals(THIRD, places.current("a"));
+        places.failed("a", THIRD);
+        assertEquals(FIRST, places.current("a"), "a place that never worked gets no second try");
     }
 
     @Test
     void anotherNodeAtThePlaceIsAFailure() {
-        var places = new NodePlaces();
+        var places = new NodePlaces(System::nanoTime);
         places.configure(Map.of("a", List.of(FIRST, SECOND))::get);
         places.wrong("a", FIRST, "b");
         assertEquals(SECOND, places.current("a"));
@@ -154,17 +164,23 @@ class NodePlacesTest {
     }
 
     @Test
-    void theSecondPlaceIsUsedIfTheFirstIsClosedSilentOrAnotherNode() throws Exception {
+    void theSecondPlaceIsUsedIfTheFirstDoesNotLeadToTheNode() throws Exception {
         var right = node("a");
         var other = node("b");
         final InetSocketAddress closed;
         try (var socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             closed = at(socket.getLocalPort());
         }
+        // Whoever took a place that the node has left: a gRPC server without the service, and a web server.
+        var foreign = NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0)).build().start();
+        servers.add(foreign);
+        var web = com.sun.net.httpserver.HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        web.start();
         // Its system accepts connections, and nobody reads from them.
         try (var silent = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
             var firsts = Map.of(closed, "UNAVAILABLE", at(silent.getLocalPort()), "DEADLINE_EXCEEDED", other, "UNAVAILABLE",
-                    InetSocketAddress.createUnresolved("no-such-host.invalid", 1), "UNAVAILABLE");
+                    InetSocketAddress.createUnresolved("no-such-host.invalid", 1), "UNAVAILABLE",
+                    at(foreign.getPort()), "UNIMPLEMENTED", at(web.getAddress().getPort()), "INTERNAL");
             for (var first : firsts.entrySet()) {
                 NodePlaces.PROCESS.configure(Map.of("a", List.of(first.getKey(), right))::get);
                 try (var channels = new PeerChannels(Duration.ofSeconds(2))) {
@@ -176,6 +192,8 @@ class NodePlacesTest {
                     assertEquals("a", ask(channels, "hisardb:///a"));
                 }
             }
+        } finally {
+            web.stop(0);
         }
     }
 
