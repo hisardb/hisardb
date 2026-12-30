@@ -147,7 +147,12 @@ public final class TlsRenewalProbe {
                 NODES.forEach(TlsRenewalProbe::connectAnew);
                 watch("all have connected anew", 20);
                 trust("ca-both");
-                watch("all trust both CAs", 15);
+                NODES.forEach(node -> ACCEPTED.put(node, "CN=probe-ca-2"));
+                for (int round = 0; round < 5; round++) {
+                    askAsPeerReturn();
+                    TimeUnit.SECONDS.sleep(1);
+                }
+                watch("all trust both CAs, after five rounds of the questions of PeerReturn", 15);
             }
             case "refuse" -> {
                 trust("ca-both");

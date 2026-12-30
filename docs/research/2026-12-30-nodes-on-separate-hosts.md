@@ -61,10 +61,11 @@ renewal=early scripts/research/tls_peer_probe.sh <empty directory> -Djdk.tls.ser
 
 | `renewal` | What happens | A ready leader, one look every 0.1 s |
 | --- | --- | --- |
-| `early` | All have certificates of a CA that nobody trusts yet | 47 of 47 |
-| | They connect anew | 0 of 186 |
+| `early`, two runs | All have certificates of a CA that nobody trusts yet | 47 of 47 in both |
+| | They connect anew | 0 of 189 and 0 of 184 |
+| | They trust both CAs, after five rounds of the questions that HisarDB's `PeerReturn` asks | 141 of 141 and 139 of 139 |
 | `refuse`, two runs each | The voters stop trusting the old CA, and nobody has connected anew. The refusal on open connections is `PERMISSION_DENIED` | 18 of 140, none at the end |
-| | After five rounds of the questions that HisarDB's `PeerReturn` asks | 0 of 93 |
+| | After five rounds of the same questions | 0 of 93 |
 | | The refusal is `UNAVAILABLE` instead (`-Dprobe.refusal=UNAVAILABLE`) | 18 and 19 of 140, none at the end |
 | | After the same five rounds | **93 of 93** |
 | `end` | All certificates end | 47 of 47 |
@@ -72,10 +73,33 @@ renewal=early scripts/research/tls_peer_probe.sh <empty directory> -Djdk.tls.ser
 | | They get new certificates and connect anew | 137 of 139 |
 
 - `PeerReturn` opens a new connection after `UNAVAILABLE` and `DEADLINE_EXCEEDED` only. So the status of the refusal decides whether the voters heal.
-- For `refuse` every voter has a connection to each other one. In runs in which some followers had none, they opened new ones with the new certificate, and the voters found a leader by themselves with either status.
+- For `refuse` every voter has a connection to each other one. In runs in which some followers had none, they opened new ones with the new certificate, and the voters found a leader by themselves (one run with each status).
 - For `early` and `end` only the leader has connections. gRPC closes unused ones after 30 minutes by default ([source](https://github.com/grpc/grpc-java/blob/v1.77.0/core/src/main/java/io/grpc/internal/ManagedChannelImplBuilder.java), `IDLE_MODE_DEFAULT_TIMEOUT_MILLIS`; not measured here).
 
-**Addresses that hold only the ID of a node.** With `-Dprobe.by-id=true` the address of a voter is `hisardb:///node-a`. A `NameResolver` in the gRPC of Ratis finds the host and the port, and the certificate has to be for `node-a`. All rows above were the same.
+**Addresses that hold only the ID of a node.** With `-Dprobe.by-id=true` the address of a voter is `hisardb:///node-a`. A `NameResolver` in the gRPC of Ratis finds the host and the port, and the certificate has to be for `node-a`. All rows were the same as with names, also those for TLS 1.2 (`-Dprobe.tls13-only=true`). `TlsRenewalProbe` ran with names; the program of the review ran the same three cases with IDs, with the same result.
+
+## Founding a cluster
+
+[ADR 0015](../adr/0015-nodes-on-separate-hosts.md) decision 6 founds all ranges with one command. The model tries the orders of its steps:
+
+```bash
+python3 scripts/research/cluster_founding_model.py 1500000
+```
+
+| Case | States | Result |
+| --- | --- | --- |
+| One range on three nodes, two commands, two lost disks | 207,229, all | No contradiction |
+| The same, three commands, one lost disk | 1,500,001, stopped at the limit | No contradiction |
+| Two ranges on four nodes, one command, three lost disks | 64,143, all | No contradiction |
+| The same, two commands, one lost disk | 1,023,068, all | No contradiction |
+| Without the promise, or without the second question about it | | A healthy voter is thrown away |
+| "Open" before all have "finished" | | One more command does not open the cluster |
+| "Finished" before all voters have the first entry | | A healthy voter is thrown away |
+| The disks of all nodes lost | | The range is founded a second time: the known limit |
+
+- In every state it lets one more command run alone. That one has to open the cluster, and a voter may be missing only on a node that has lost its disk.
+- A first version asked for the promise once. The model found that two commands and one lost disk could then throw away a healthy voter, before any client was served.
+- The founding of a single range is taken from ADR 0014 in a simple form: a voter sees at once what the others hold. Replacements are not in the model.
 
 ## What this does not show
 
