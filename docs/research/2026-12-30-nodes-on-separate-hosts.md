@@ -1,0 +1,56 @@
+# Nodes on separate hosts: TLS between voters
+
+**Task.** M3-07 in the [backlog](../BACKLOG.md). **Question.** Can the voters of Ratis 3.2.1 use mutual TLS as it is, who is refused, what does a server learn about the sender, and can certificates and trusted CAs be exchanged while the voters run? The decisions are proposed in [ADR 0015](../adr/0015-nodes-on-separate-hosts.md).
+
+## What the code does today
+
+| Finding | Where |
+| --- | --- |
+| No program starts a node. Only test code opens a `RatisPointHost` | `PlacementNodeProcess` is the closest thing to it |
+| The peer endpoint and the client endpoint listen on 127.0.0.1 only, and a peer address must be `127.0.0.1:port` | `RatisPointNode.loopbackPort`, `requireLoopbackBinding`, `PointRpcService.startLoopback` |
+| The address of a voter is durable. It is in the Raft configuration in the log, in the step that names the voters of a next group, and in the digest that every checkpoint must carry | `Member.takes`, `Succession`, `LocalCheckpoints.identity` |
+| Ratis compares no sender with a connection. HisarDB reads the sender from the message and believes it | `PeerServer.PeerProtocolOnly` |
+| HisarDB opens channels of its own to other nodes in five places, all in plaintext | `PeerChannels`, `CheckpointFetcher`, `Replacement`, `SnapshotPeers`, `VoterStatusClient` |
+
+From the third row follows that a voter whose address changes can no longer take part. A numeric address would tie it to a pod that lives until its next restart.
+
+From the [source of Ratis 3.2.1](https://github.com/apache/ratis/tree/ratis-3.2.1/ratis-grpc/src/main/java/org/apache/ratis/grpc): `GrpcConfigKeys.TLS.setConf` takes a `KeyManager` and a `TrustManager`. The server then requires a certificate of the client (`GrpcUtil.buildSslContextForServer`). It always uses the BoringSSL that comes with Ratis. A channel to a peer uses the peer's address as its gRPC target, so gRPC compares the certificate of the server with the host name in it.
+
+## The experiment
+
+Three voters of Ratis in one process, each with keys of its own, elect a leader over TLS. Then strangers call one of them, and the keys and the trusted CA of all voters are exchanged while they run.
+
+```bash
+scripts/research/tls_peer_probe.sh <empty directory> -Djdk.tls.server.enableSessionTicketExtension=false
+```
+
+It uses the reloadable key and trust managers of gRPC (`AdvancedTlsX509KeyManager`, `AdvancedTlsX509TrustManager`). Run on December 30, 2026, on macOS (ARM64), Java 25, Ratis 3.2.1 with `ratis-thirdparty-misc` 1.0.10. The first four rows were the same in every run.
+
+| Question | Observed |
+| --- | --- |
+| Do three voters elect a leader? | Yes, with TLS 1.3. The server reads the certificate of each sender from the connection |
+| Who is refused? | A certificate of another CA, an expired one, one that is only for servers, no certificate, plaintext, and a server whose certificate has another name than the one that was called |
+| Is a node refused that has a valid certificate and names another node as the sender? | **No.** HisarDB has to compare them itself |
+| Do the voters notice the exchange of keys and CA? | The leader and its term stay the same. Connections that are open go on with the old certificate, also after the old CA is no longer trusted |
+| Is an old key refused on a new connection after its CA was removed? | Only without the TLS sessions from before. With them it was **accepted** |
+
+**The last row in detail.** TLS lets a client resume an earlier session, and then nobody looks at the certificates again. Each setting ran alone:
+
+| Setting | Old key with its earlier session | Certificate that a voter shows after it has connected anew |
+| --- | --- | --- |
+| Default | Accepted | The old one |
+| No session tickets from the server (`jdk.tls.server.enableSessionTicketExtension=false`) | Refused | The new one |
+| No session cache in the server | Accepted | The old one |
+| No session cache in the client | Refused, but the client decides that | The new one |
+
+So the server must give no session tickets. Otherwise a removed CA keeps its power over everyone who had connected before, and a renewed voter goes on showing its old certificate.
+
+**Addresses that hold only the ID of a node.** With `-Dprobe.by-id=true` the address of a voter is `hisardb:///node-a`. A `NameResolver` in the gRPC of Ratis finds the host and the port, and the certificate has to be for `node-a`. All rows above were the same.
+
+## What this does not show
+
+- Linux. The library is another build of the same BoringSSL, and the tests of M3-04 have to cover it.
+- Separate hosts, or names from a real DNS. The names came from a file (`jdk.net.hosts.file`).
+- What TLS costs in throughput and latency.
+- Anything of HisarDB: the voters had an empty state machine and a log in memory.
+- The channels that HisarDB opens itself. They use another build of gRPC (`grpc-netty-shaded`), whose key and trust managers have the same names.
