@@ -51,6 +51,7 @@ class ReplaceAllPowerLossDiskFaultIT {
     @Timeout(900)
     void atEachDurableStep() throws Exception {
         try (var nodes = new Nodes(1)) {
+            System.setProperty("hisardb.probe.broken", "files");
             nodes.replaceOne(null, -1);
             var cut = new LinkedHashSet<String>();
             var missed = new HashMap<String, Integer>();
@@ -81,6 +82,7 @@ class ReplaceAllPowerLossDiskFaultIT {
         long seconds = Long.getLong("hisardb.test.all-nodes.seconds", 90);
         System.out.println("M2B-08 seed " + seed);
         try (var nodes = new Nodes(seed)) {
+            System.setProperty("hisardb.probe.broken", "log");
             nodes.replaceOne(null, -1);
             long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
             int losses = 0;

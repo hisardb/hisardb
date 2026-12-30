@@ -71,6 +71,9 @@ final class StoreGenerations {
     }
 
     static void syncDirectory(Path directory) throws IOException {
+        if ("files".equals(System.getProperty("hisardb.probe.broken"))) {
+            return;
+        }
         try (var channel = FileChannel.open(directory, READ)) {
             channel.force(true);
         }

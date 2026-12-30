@@ -577,6 +577,9 @@ final class CheckpointStage {
     }
 
     private static void force(Path path) throws IOException {
+        if ("files".equals(System.getProperty("hisardb.probe.broken"))) {
+            return;
+        }
         try (var channel = FileChannel.open(path, READ)) {
             channel.force(true);
         }

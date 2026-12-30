@@ -662,7 +662,19 @@ class SegmentedRaftLogWorker {
   private void flushOutStream() throws IOException {
     final long started = System.nanoTime(); // HisarDB patch (M1-24)
     try(UncheckedAutoCloseable ignored = Timekeeper.start(raftLogMetrics.getSyncTimer())) {
-      out.flush();
+      if ("log".equals(System.getProperty("hisardb.probe.broken"))) {
+        try {
+          java.lang.reflect.Field channel = out.getClass().getDeclaredField("out");
+          channel.setAccessible(true);
+          java.lang.reflect.Method write = channel.getType().getDeclaredMethod("flushBuffer");
+          write.setAccessible(true);
+          write.invoke(channel.get(out));
+        } catch (ReflectiveOperationException e) {
+          throw new IOException(e);
+        }
+      } else {
+        out.flush();
+      }
     }
     logIfSlow("flush", out, started);
   }
