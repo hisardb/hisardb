@@ -73,7 +73,7 @@ A node takes a message only if the certificate of the connection is for the node
 What is on disk names a node only by its ID, never by a host or port. So all addresses can change without a new voter:
 
 1. Add the new place of each node to `peers.addresses` on all nodes, behind the old one, and restart the nodes one after the other ([how](#restart-all-nodes)).
-2. Set `peers.listen` of each node to its new place, and restart them again one after the other. Keep both places in the lists.
+2. Set `peers.listen` of each node to its new place, and restart them again one after the other. Keep both places in the lists. A range may pause for about 5 s in this round, until the others have found a node at its new place.
 3. Take the old places out of all files and restart once more. Leave the old places unused until then: a node that restarts tries them first.
 
 A place that two nodes share is refused. So a node can get the old place of another one only in a second move, after step 3 of the first. For a move, write the nodes into `addresses` also if `address` has a pattern, because that gives one place only.
