@@ -267,7 +267,7 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M3-08 is done** (December 30, 2026): `hisardb` checks a configuration, runs a node, founds a cluster with one command and tells whether a node may be stopped ([running a node](features/running-a-node.md)). All nodes are still on one host.
 
-**Resume:** what is left before the first release: M2-05 and M3-06. M2-05 waits for the assessment, for which the [technical description](research/2026-12-30-withheld-replies-description.md) is written. M3-06 waits for M3-04, which makes nodes run on separate hosts, and for machines. [ADR 0015](adr/0015-nodes-on-separate-hosts.md) (M3-07) is accepted. First action: M3-04a, node IDs in what is on disk; the parts of M3-04 are in the [backlog](BACKLOG.md).
+**Resume:** what is left before the first release: M2-05 and M3-06. M2-05 waits for the assessment, for which the [technical description](research/2026-12-30-withheld-replies-description.md) is written. M3-06 waits for M3-04, which makes nodes run on separate hosts, and for machines. [ADR 0015](adr/0015-nodes-on-separate-hosts.md) (M3-07) is accepted. First action: finish M3-04a, node IDs in what is on disk, which is written and waits for its review and CI on the branch `m3-04`; then M3-04b. The parts of M3-04 are in the [backlog](BACKLOG.md).
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 

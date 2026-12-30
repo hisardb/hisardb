@@ -146,7 +146,7 @@ python3 scripts/research/cluster_founding_model.py 1500000
 - In one run a leader's sender to the returned node failed and made that node take a whole image that it did not need, for 30 s (M1-69 in the [backlog](../BACKLOG.md)).
 - **Consequence:** the next node may be stopped only when the one before has caught up. `/ready` says that since M3-08d. With it, the pauses of one run were 0.7 to 1.7 s after a stop and 1.6 to 3.8 s after a kill. On Linux in CI ([run](https://github.com/hisardb/hisardb/actions/runs/52771593591)) they were 0.3 to 0.7 s and 1.2 to 1.6 s.
 - **The wait for `/ready` can be long there.** A node applies its log since its last checkpoint again. While the clients went on at full load, the four voters of a returning node each applied about 50 entries per second, and after 5,400 entries per range it took 88 s and once more than two minutes. The test therefore writes less while a node catches up.
-- Three nodes that share one disk do not show what separate machines do. The two runs above are one each, not a measurement. M3-06 measures the pauses on real machines.
+- Three nodes that share one disk do not show what separate machines do. Linux has not been measured with this probe, and the pauses above are from one run each. M3-06 measures the pauses on real machines.
 
 ## What this does not show
 
