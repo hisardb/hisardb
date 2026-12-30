@@ -24,7 +24,7 @@ Three voters of Ratis in one process, each with keys of its own, elect a leader 
 scripts/research/tls_peer_probe.sh <empty directory> -Djdk.tls.server.enableSessionTicketExtension=false
 ```
 
-It uses the reloadable key and trust managers of gRPC (`AdvancedTlsX509KeyManager`, `AdvancedTlsX509TrustManager`). Run on December 30, 2026, on macOS (ARM64), Java 25, Ratis 3.2.1 with `ratis-thirdparty-misc` 1.0.10. The first four rows were the same in every run.
+It uses the reloadable key and trust managers of gRPC (`AdvancedTlsX509KeyManager`, `AdvancedTlsX509TrustManager`). Run on December 30, 2026, on macOS (ARM64), Java 25, Ratis 3.2.1 with `ratis-thirdparty-misc` 1.0.10. The first four rows were the same in every run with the settings below.
 
 | Question | Observed |
 | --- | --- |
@@ -43,7 +43,37 @@ It uses the reloadable key and trust managers of gRPC (`AdvancedTlsX509KeyManage
 | No session cache in the server | Accepted | The old one |
 | No session cache in the client | Refused, but the client decides that | The new one |
 
-So the server must give no session tickets. Otherwise a removed CA keeps its power over everyone who had connected before, and a renewed voter goes on showing its old certificate.
+The table is for TLS 1.3. The review found that the same old key gets in with TLS 1.2 although the server gives no tickets. The program now tries that too:
+
+| Server | Old key with its earlier session, TLS 1.3 | The same with TLS 1.2 |
+| --- | --- | --- |
+| No session tickets | Refused | **Accepted** |
+| Only TLS 1.3 (`-Dprobe.tls13-only=true`) | **Accepted** | Refused |
+| Both | Refused | Refused |
+
+So the server needs both settings. Otherwise a removed CA keeps its power over everyone who had connected before.
+
+**Certificates that change in the wrong order.** The independent review of the ADR found three cases in which working voters lose their leader. `TlsRenewalProbe` is based on its program and repeats them:
+
+```bash
+renewal=early scripts/research/tls_peer_probe.sh <empty directory> -Djdk.tls.server.enableSessionTicketExtension=false
+```
+
+| `renewal` | What happens | A ready leader, one look every 0.1 s |
+| --- | --- | --- |
+| `early` | All have certificates of a CA that nobody trusts yet | 47 of 47 |
+| | They connect anew | 0 of 186 |
+| `refuse`, two runs each | The voters stop trusting the old CA, and nobody has connected anew. The refusal on open connections is `PERMISSION_DENIED` | 18 of 140, none at the end |
+| | After five rounds of the questions that HisarDB's `PeerReturn` asks | 0 of 93 |
+| | The refusal is `UNAVAILABLE` instead (`-Dprobe.refusal=UNAVAILABLE`) | 18 and 19 of 140, none at the end |
+| | After the same five rounds | **93 of 93** |
+| `end` | All certificates end | 47 of 47 |
+| | The leader stops, two healthy voters run | 0 of 186 |
+| | They get new certificates and connect anew | 137 of 139 |
+
+- `PeerReturn` opens a new connection after `UNAVAILABLE` and `DEADLINE_EXCEEDED` only. So the status of the refusal decides whether the voters heal.
+- For `refuse` every voter has a connection to each other one. In runs in which some followers had none, they opened new ones with the new certificate, and the voters found a leader by themselves with either status.
+- For `early` and `end` only the leader has connections. gRPC closes unused ones, after 30 minutes by default (from its documentation, not measured here).
 
 **Addresses that hold only the ID of a node.** With `-Dprobe.by-id=true` the address of a voter is `hisardb:///node-a`. A `NameResolver` in the gRPC of Ratis finds the host and the port, and the certificate has to be for `node-a`. All rows above were the same.
 

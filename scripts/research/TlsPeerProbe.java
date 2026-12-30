@@ -216,7 +216,8 @@ public final class TlsPeerProbe {
             var parameters = new Parameters();
             GrpcConfigKeys.TLS.setConf(parameters, party.config());
             GrpcConfigKeys.Server.setServicesCustomizer(parameters,
-                    (builder, services) -> builder.intercept(new Watch(node)));
+                    (builder, services) -> (Boolean.getBoolean("probe.tls13-only")
+                            ? builder.sslContext(onlyTls13(party)) : builder).intercept(new Watch(node)));
             servers.put(node, RaftServer.newBuilder().setServerId(peer.getId()).setGroup(group)
                     .setStateMachine(new BaseStateMachine()).setOption(RaftStorage.StartupOption.FORMAT)
                     .setProperties(properties).setParameters(parameters).build());
@@ -246,6 +247,10 @@ public final class TlsPeerProbe {
         // Someone who connected before, and keeps its context and with it its TLS sessions. It trusts both CAs, so that
         // only the server can refuse it.
         var before = GrpcUtil.buildSslContextForClient(new Party("node-b-1", "ca-both").config());
+        // As before, but it speaks only TLS 1.2, where the client keeps the session and names it.
+        var old = new Party("node-b-1", "ca-both");
+        var before12 = context(builder -> builder.keyManager(old.key).trustManager(old.trust).protocols("TLSv1.2"));
+        say("4 before the exchange, TLS 1.2", call(before12, own, "node-b"));
         say("4 before the exchange", call(before, own, "node-b"));
         say("4 again, the session may be resumed", call(before, own, "node-b"));
         var open = channel(before, own);
@@ -266,6 +271,9 @@ public final class TlsPeerProbe {
         // Trusts both, so that only the server can refuse it.
         say("6 new connection of the old key", call(new Party("node-b-1", "ca-both"), own, "node-b"));
         say("6 old key with the TLS sessions from before", call(before, own, "node-b"));
+        say("6 the same with TLS 1.2", call(before12, own, "node-b"));
+        say("6 TLS 1.2 without an earlier session", call(context(builder -> builder.keyManager(old.key)
+                .trustManager(old.trust).protocols("TLSv1.2")), own, "node-b"));
         say("6 the connection that stayed open", call(open, "node-b"));
         open.shutdownNow();
 
@@ -323,6 +331,19 @@ public final class TlsPeerProbe {
 
     private static long term(Map<String, RaftServer> servers, String node) throws Exception {
         return servers.get(node).getDivision(GROUP).getInfo().getCurrentTerm();
+    }
+
+    /** The context that Ratis builds for its server, for TLS 1.3 only. */
+    private static SslContext onlyTls13(Party party) {
+        try {
+            return org.apache.ratis.thirdparty.io.grpc.netty.GrpcSslContexts.configure(
+                    org.apache.ratis.thirdparty.io.netty.handler.ssl.SslContextBuilder.forServer(party.key)
+                            .trustManager(party.trust)
+                            .clientAuth(org.apache.ratis.thirdparty.io.netty.handler.ssl.ClientAuth.REQUIRE),
+                    org.apache.ratis.thirdparty.io.netty.handler.ssl.SslProvider.OPENSSL).protocols("TLSv1.3").build();
+        } catch (javax.net.ssl.SSLException failure) {
+            throw new IllegalStateException(failure);
+        }
     }
 
     private static SslContext context(

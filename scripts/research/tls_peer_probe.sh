@@ -1,12 +1,16 @@
 #!/bin/sh
-# M3-07: runs TlsPeerProbe with certificates that it makes for this run.
+# M3-07: runs a probe with certificates that it makes for this run.
 # Usage: scripts/research/tls_peer_probe.sh <empty working directory> [<option of the JVM>...]
+#        renewal=early|refuse|end scripts/research/tls_peer_probe.sh <empty working directory> [<option of the JVM>...]
+# The first form runs TlsPeerProbe, the second one TlsRenewalProbe.
 # The question and the results are in docs/research/2026-12-30-nodes-on-separate-hosts.md.
 set -eu
 repository=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$1/certificates"
 work=$(cd "$1" && pwd)
 shift
+cd "$repository"
+mvn -q -B -o -pl server -am test-compile dependency:build-classpath -Dmdep.outputFile="$work/classpath"
 cd "$work/certificates"
 for ca in 1 2; do
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "ca-$ca.key" -out "ca-$ca.crt" -days 30 -subj "/CN=probe-ca-$ca" \
@@ -34,7 +38,19 @@ keytool -gencert -keystore ca-1.p12 -storepass probe-only -alias ca -infile node
     -rfc -startdate -3d -validity 1 -ext san=dns:node-b.peers,dns:node-b -ext eku=serverAuth,clientAuth 2>/dev/null
 certificate node-b-server node-b.peers 1 30 serverAuth
 
+# They end 25 seconds after they were made.
+if [ "${renewal:-}" = end ]; then
+    for node in node-a node-b node-c; do
+        cp "$node-1.key" "$node-short.key"
+        keytool -gencert -keystore ca-1.p12 -storepass probe-only -alias ca -infile "$node-1.csr" \
+            -outfile "$node-short.crt" -rfc -startdate -1d+25S -validity 1 -ext "san=dns:$node.peers,dns:$node" \
+            -ext eku=serverAuth,clientAuth 2>/dev/null
+    done
+fi
+
 cd "$repository"
-mvn -q -B -o -pl server -am test-compile dependency:build-classpath -Dmdep.outputFile="$work/classpath"
-exec java --enable-native-access=ALL-UNNAMED -Djdk.net.hosts.file="$work/hosts" "$@" -cp "$(cat "$work/classpath")" \
-    scripts/research/TlsPeerProbe.java "$work/certificates"
+set -- --enable-native-access=ALL-UNNAMED -Djdk.net.hosts.file="$work/hosts" "$@" -cp "$(cat "$work/classpath")"
+if [ -n "${renewal:-}" ]; then
+    exec java "$@" scripts/research/TlsRenewalProbe.java "$renewal" "$work/certificates"
+fi
+exec java "$@" scripts/research/TlsPeerProbe.java "$work/certificates"
