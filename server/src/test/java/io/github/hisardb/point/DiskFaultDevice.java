@@ -13,6 +13,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Collectors;
 
 /**
  * An ext4 filesystem on a dm-flakey device over a loop device of its own, for the Linux disk fault suites (M1-04;
@@ -25,9 +26,14 @@ final class DiskFaultDevice implements AutoCloseable {
     /** Less than the tests wait for a step that uses these commands, so that the report of the command comes first. */
     private static final long COMMAND_TIMEOUT_SECONDS = 120;
     /**
-     * A shell of root from before the first device. A command that hangs may do so because of a device that does not answer,
-     * and then a new process of this one may hang as well.
+     * Shells from before the first device, which run the commands. A new process of this one has the open files of this one
+     * until it runs its program. If it is the last to close one that is on a suspended device, it waits for the device, and
+     * this process waits for it. If its command was to switch that device, both wait for ever.
      */
+    private static final ConcurrentLinkedQueue<Process> SHELLS = new ConcurrentLinkedQueue<>();
+    /** More than the commands that a test runs at the same time. */
+    private static final int SHELL_COUNT = 12;
+    /** A shell of root, also from before the first device, which reports what a command that hangs waits for. */
     private static Process witness;
 
     private final String name;
@@ -90,6 +96,9 @@ final class DiskFaultDevice implements AutoCloseable {
         synchronized (DiskFaultDevice.class) {
             if (witness == null) {
                 witness = new ProcessBuilder("sudo", "-n", "sh").redirectErrorStream(true).start();
+                while (SHELLS.size() < SHELL_COUNT) {
+                    SHELLS.add(new ProcessBuilder("sh").redirectErrorStream(true).start());
+                }
             }
         }
         System.out.println("Disk fault host: " + run(List.of("uname", "-srm")).strip());
@@ -517,14 +526,37 @@ final class DiskFaultDevice implements AutoCloseable {
         return run(command, tolerateFailure, COMMAND_TIMEOUT_SECONDS);
     }
 
-    /** The start of the process has the limit too: it ends only after the new process has closed the files of this one. */
+    /** Runs the command in a shell that was there before the devices, if one is free. */
     static String run(List<String> command, boolean tolerateFailure, long seconds)
             throws IOException, InterruptedException {
         var ran = new FutureTask<String>(() -> {
-            var process = new ProcessBuilder(command).redirectErrorStream(true).start();
-            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            if (process.waitFor() != 0 && !tolerateFailure) {
-                throw new IOException(command + " failed with status " + process.exitValue() + ": " + output.strip());
+            var free = SHELLS.poll();
+            var shell = free != null ? free : new ProcessBuilder("sh").redirectErrorStream(true).start();
+            String end = "\n" + UUID.randomUUID() + " ";
+            String quoted = command.stream().map(word -> "'" + word.replace("'", "'\\''") + "'")
+                    .collect(Collectors.joining(" "));
+            shell.getOutputStream().write((quoted + " </dev/null 2>&1; printf '\\n%s %s\\n' " + end.strip() + " $?\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            shell.getOutputStream().flush();
+            var bytes = new java.io.ByteArrayOutputStream();
+            String all = "";
+            int at = -1;
+            while (at < 0 || all.indexOf('\n', at + 1) < 0) {
+                byte[] more = new byte[8192];
+                int count = shell.getInputStream().read(more);
+                if (count < 0) {
+                    throw new IOException("The shell of " + command + " ended: " + all);
+                }
+                bytes.write(more, 0, count);
+                all = bytes.toString(StandardCharsets.UTF_8);
+                at = all.indexOf(end);
+            }
+            // One whose command hangs does not come back.
+            SHELLS.add(shell);
+            String output = all.substring(0, at);
+            int status = Integer.parseInt(all.substring(at + end.length()).strip());
+            if (status != 0 && !tolerateFailure) {
+                throw new IOException(command + " failed with status " + status + ": " + output.strip());
             }
             return output;
         });

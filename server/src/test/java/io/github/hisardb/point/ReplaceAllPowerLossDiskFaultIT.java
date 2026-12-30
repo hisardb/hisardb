@@ -611,6 +611,9 @@ class ReplaceAllPowerLossDiskFaultIT {
                     host.close();
                 } catch (IOException | RuntimeException failed) {
                     System.out.println("M2B-08   a node without power: " + failed);
+                    if (failed.getMessage().contains("did not close")) {
+                        reportWaits();
+                    }
                 }
             });
             var dropped = new java.util.concurrent.ConcurrentLinkedQueue<Long>();
@@ -620,6 +623,19 @@ class ReplaceAllPowerLossDiskFaultIT {
             });
             System.out.println("M2B-08   sectors dropped: " + dropped);
             cluster.processStops.clear();
+        }
+
+        /** What each thread of this process does, except for those that wait for work. */
+        private synchronized void reportWaits() {
+            System.out.println("M2B-08   the reasons: " + cluster.processStops);
+            Thread.getAllStackTraces().forEach((thread, stack) -> {
+                var frames = List.of(stack).stream().map(StackTraceElement::toString).toList();
+                if (frames.stream().anyMatch(frame -> frame.contains("hisardb") || frame.contains("ratis"))
+                        || thread.getName().startsWith("hisardb")) {
+                    System.out.println("M2B-08   " + thread.getName() + " " + thread.getState() + "\n    "
+                            + String.join("\n    ", frames));
+                }
+            });
         }
 
         private void powerOn() throws Exception {
