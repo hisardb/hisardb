@@ -30,6 +30,14 @@ import org.apache.ratis.thirdparty.io.netty.internal.tcnative.SSL;
  * <p>Whoever holds a certificate for several IDs can pass as each of these nodes.
  */
 public final class PeerTls {
+    /** For the whole process, and read once, when Ratis uses TLS for the first time. */
+    private static final String SESSIONS =
+            "org.apache.ratis.thirdparty.io.netty.handler.ssl.openssl.sessionCacheClient";
+
+    static {
+        System.setProperty(SESSIONS, "false");
+    }
+
     private final TlsFiles files;
     private final Trust trust;
     /** The files for the clients of this node, or null. Their CAs have to stay separate. */
@@ -42,6 +50,22 @@ public final class PeerTls {
         this.trust = new Trust(files);
         this.connecting = io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts.forClient().keyManager(files.keys())
                 .trustManager(trust).protocols("TLSv1.3").build();
+        ((io.grpc.netty.shaded.io.netty.handler.ssl.OpenSslSessionContext) connecting.sessionContext())
+                .setSessionCacheEnabled(false);
+        requireNoSessions();
+    }
+
+    /**
+     * A resumed session is not checked again, also not by the side that connects. Whoever has the stolen key of a node can
+     * give tickets, and would go on after its CA is gone. Ratis builds the context for its connections itself.
+     */
+    private void requireNoSessions() throws SSLException {
+        var ofRatis = org.apache.ratis.grpc.GrpcUtil.buildSslContextForClient(ofRatis());
+        if (!(ofRatis.sessionContext() instanceof org.apache.ratis.thirdparty.io.netty.handler.ssl.OpenSslSessionContext kept)
+                || kept.isSessionCacheEnabled()) {
+            throw new SSLException("The connections of Ratis would resume sessions. Something in this process used its TLS"
+                    + " before, or set " + SESSIONS);
+        }
     }
 
     /**

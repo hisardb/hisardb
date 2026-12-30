@@ -137,28 +137,32 @@ class PeerTlsTest {
                 .sslContext(tls.accepting()).addTransportFilter(new PeerInbound(tls));
     }
 
+    private static final org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.Marshaller<byte[]> MARSHALLER =
+            new org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.Marshaller<byte[]>() {
+        @Override
+        public InputStream stream(byte[] value) {
+            return new ByteArrayInputStream(value);
+        }
+
+        @Override
+        public byte[] parse(InputStream stream) {
+            try {
+                return stream.readAllBytes();
+            } catch (IOException failed) {
+                throw new java.io.UncheckedIOException(failed);
+            }
+        }
+    };
+    private static final org.apache.ratis.thirdparty.io.grpc.MethodDescriptor<byte[], byte[]> METHOD =
+            org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.<byte[], byte[]>newBuilder()
+                    .setType(org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.MethodType.UNARY)
+                    .setFullMethodName(NodeStatus.ASK).setRequestMarshaller(MARSHALLER).setResponseMarshaller(MARSHALLER)
+                    .build();
+
     private InetSocketAddress start(NettyServerBuilder builder, String id, boolean proven, AtomicInteger heard)
             throws IOException {
-        var marshaller = new org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.Marshaller<byte[]>() {
-            @Override
-            public InputStream stream(byte[] value) {
-                return new ByteArrayInputStream(value);
-            }
-
-            @Override
-            public byte[] parse(InputStream stream) {
-                try {
-                    return stream.readAllBytes();
-                } catch (IOException failed) {
-                    throw new java.io.UncheckedIOException(failed);
-                }
-            }
-        };
-        var method = org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.<byte[], byte[]>newBuilder()
-                .setType(org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.MethodType.UNARY)
-                .setFullMethodName(NodeStatus.ASK).setRequestMarshaller(marshaller).setResponseMarshaller(marshaller).build();
         var server = builder.addService(ServerServiceDefinition.builder(NodeStatus.ASK.substring(0,
-                NodeStatus.ASK.indexOf('/'))).addMethod(method, ServerCalls.asyncUnaryCall((question, answer) -> {
+                NodeStatus.ASK.indexOf('/'))).addMethod(METHOD, ServerCalls.asyncUnaryCall((question, answer) -> {
                     heard.incrementAndGet();
                     answer.onNext(new byte[0]);
                     answer.onCompleted();
@@ -501,6 +505,49 @@ class PeerTlsTest {
             assertEquals(2, heard.get());
         } finally {
             connection.shutdownNow();
+        }
+    }
+
+    /**
+     * M3-04d: whoever has the stolen key of a node and sits at its place can give tickets, as this server does. After its CA is
+     * gone, a session that is resumed would let it go on unseen.
+     */
+    @Test
+    void resumesNoSessionWithAnotherNode() throws Exception {
+        var next = TestCertificates.ca();
+        trust(ca, next);
+        next.issue("b").make().write(directory, "b");
+        var b = read("b", "b.crt", "b.key");
+        var heard = new AtomicInteger();
+        var place = server(ca.issue("a").make(), heard);
+        assertEquals("OK", ask(b, place, "b"));
+        var ratis = org.apache.ratis.grpc.GrpcUtil.buildSslContextForClient(b.ofRatis());
+        assertEquals(org.apache.ratis.thirdparty.io.grpc.Status.Code.OK, askAsRatis(ratis, place));
+        assertEquals(2, heard.get());
+        trust(next);
+        assertTrue(b.readAgain());
+        assertEquals("UNAVAILABLE", ask(b, place, "b"));
+        assertEquals(org.apache.ratis.thirdparty.io.grpc.Status.Code.UNAVAILABLE, askAsRatis(ratis, place));
+        assertEquals(2, heard.get());
+    }
+
+    private static org.apache.ratis.thirdparty.io.grpc.Status.Code askAsRatis(SslContext context, InetSocketAddress place)
+            throws InterruptedException {
+        var channel = org.apache.ratis.thirdparty.io.grpc.netty.NettyChannelBuilder.forAddress("127.0.0.1", place.getPort())
+                .overrideAuthority("a").sslContext(context).build();
+        try {
+            var headers = new org.apache.ratis.thirdparty.io.grpc.Metadata();
+            headers.put(PeerIdentity.NODE, "a");
+            org.apache.ratis.thirdparty.io.grpc.stub.ClientCalls.blockingUnaryCall(
+                    org.apache.ratis.thirdparty.io.grpc.ClientInterceptors.intercept(channel, org.apache.ratis.thirdparty.io
+                            .grpc.stub.MetadataUtils.newAttachHeadersInterceptor(headers)), METHOD, org.apache.ratis.thirdparty
+                            .io.grpc.CallOptions.DEFAULT.withDeadlineAfter(10, java.util.concurrent.TimeUnit.SECONDS),
+                    NodeStatusRequest.newBuilder().setRequesterId("b").build().toByteArray());
+            return org.apache.ratis.thirdparty.io.grpc.Status.Code.OK;
+        } catch (org.apache.ratis.thirdparty.io.grpc.StatusRuntimeException refused) {
+            return refused.getStatus().getCode();
+        } finally {
+            channel.shutdownNow().awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
         }
     }
 
