@@ -136,7 +136,8 @@ final class PeerIdentity implements ServerInterceptor {
     @Override
     public <Req, Resp> ServerCall.Listener<Req> interceptCall(ServerCall<Req, Resp> original, Metadata headers,
             ServerCallHandler<Req, Resp> next) {
-        var call = new SimpleForwardingServerCall<>(original) {
+        // A refusal in the middle of a stream meets an answer of a thread of Ratis, or the gate that closes the call.
+        var call = new SimpleForwardingServerCall<>(new PeerGate.GuardedCall<>(original)) {
             private boolean introduced;
 
             @Override

@@ -143,6 +143,29 @@ class PeerTlsIT {
         }
     }
 
+    /** Sends entries of an old term in the own name and then in another one, also while the first are being answered. */
+    private static Status.Code changeSender(ManagedChannel channel, Map<String, byte[]> own, Map<String, byte[]> other,
+            long pauseMillis) throws Exception {
+        String append = org.apache.ratis.proto.grpc.RaftServerProtocolServiceGrpc.SERVICE_NAME + "/appendEntries";
+        var ended = new CompletableFuture<Status.Code>();
+        var call = channel.newCall(MethodDescriptor.<byte[], byte[]>newBuilder()
+                .setType(MethodDescriptor.MethodType.BIDI_STREAMING).setFullMethodName(append).setRequestMarshaller(BYTES)
+                .setResponseMarshaller(BYTES).build(), CallOptions.DEFAULT.withDeadlineAfter(10, TimeUnit.SECONDS));
+        call.start(new ClientCall.Listener<>() {
+            @Override
+            public void onClose(Status status, Metadata trailers) {
+                ended.complete(status.getCode());
+            }
+        }, new Metadata());
+        call.request(10);
+        for (var from : List.of(own, other)) {
+            call.sendMessage(AppendEntriesRequestProto.parseFrom(from.get(append)).toBuilder().setLeaderTerm(0).build()
+                    .toByteArray());
+            Thread.sleep(pauseMillis);
+        }
+        return ended.get(20, TimeUnit.SECONDS);
+    }
+
     /** Whoever calls believes every server here, so that only the node can refuse. */
     private static ManagedChannel channel(int port, TestCertificates.Issued shows) throws Exception {
         var context = GrpcSslContexts.forClient().trustManager(InsecureTrustManagerFactory.INSTANCE);
@@ -216,6 +239,10 @@ class PeerTlsIT {
                 // The same connection is heard in its own name.
                 assertEquals(Status.Code.OK, call(right, RangePlaces.EXCHANGE,
                         messages.get(RangePlaces.EXCHANGE), "point-0"));
+                for (int round = 0; round < 20; round++) {
+                    assertEquals(Status.Code.PERMISSION_DENIED, changeSender(right, messages,
+                            messages(cluster, "point-2", "point-0"), round % 2 * 50), "a later message, round " + round);
+                }
             } finally {
                 for (var channel : List.of(plain, other, any, right)) {
                     channel.shutdownNow();

@@ -147,10 +147,8 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         var peerListen = Place.parse(peers.text("listen"), "The address on which the node listens for others");
         var clientListen = Place.parse(clients.text("listen"), "The address on which the node listens for clients");
         var healthListen = Place.parse(health.text("listen"), "The address of the health endpoint");
-        if (new java.net.InetSocketAddress(healthListen.host(), healthListen.port()).isUnresolved()) {
-            throw new IllegalArgumentException("The health endpoint cannot listen on " + healthListen
-                    + ", because nobody knows that host");
-        }
+        requireKnownHost(healthListen, "The health endpoint");
+        requireKnownHost(peerListen, "The endpoint for other nodes");
         var peerTls = peers.has("tls") ? tls(node, peers.fields("tls", Set.of("certificate", "key", "ca"))) : null;
         if (peerTls == null) {
             requireLoopback(peerListen, "The endpoint for other nodes", PEER_TLS);
@@ -180,6 +178,12 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
             throw new IllegalArgumentException(objection);
         }
         return new NodeConfig(node, data, map, peerListen, peerTls, addresses, pattern, clientListen, healthListen, limits);
+    }
+
+    private static void requireKnownHost(Place listen, String what) {
+        if (new java.net.InetSocketAddress(listen.host(), listen.port()).isUnresolved()) {
+            throw new IllegalArgumentException(what + " cannot listen on " + listen + ", because nobody knows that host");
+        }
     }
 
     private static Map<String, List<Place>> addresses(YamlFields peers, String pattern, KeyspaceMap map, String node,

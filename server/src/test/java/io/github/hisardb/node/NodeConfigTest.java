@@ -193,6 +193,9 @@ class NodeConfigTest {
         refused = assertThrows(NodeConfig.InvalidConfigException.class, () -> read(config.replace("  tls:",
                 "  addresses: {Node_D: [\"d.peers:7400\"]}\n  tls:")));
         assertTrue(refused.getMessage().contains("cannot be in a certificate"), refused.getMessage());
+        refused = assertThrows(NodeConfig.InvalidConfigException.class, () -> read(config.replace("0.0.0.0:7400",
+                "nowhere.invalid:7400")));
+        assertTrue(refused.getMessage().contains("cannot listen on nowhere.invalid:7400"), refused.getMessage());
     }
 
     @Test

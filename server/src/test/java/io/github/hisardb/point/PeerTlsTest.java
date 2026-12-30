@@ -228,6 +228,57 @@ class PeerTlsTest {
         assertEquals(2, heard.get());
     }
 
+    /** What the files may hold, connections work with, also those of the gRPC of Ratis at the endpoint. */
+    @Test
+    void takesOnlyKeysWithWhichConnectionsWork() throws Exception {
+        for (String authority : List.of("EC secp256r1", "EC secp384r1", "RSA 2048")) {
+            ca = TestCertificates.ca(authority, Instant.now().plusSeconds(3_600));
+            Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ca.certificate()));
+            for (String key : List.of("EC secp256r1", "EC secp384r1", "RSA 2048", "RSA 4096")) {
+                ca.issue("a").key(key).make().write(directory, "a");
+                ca.issue("b").key(key).make().write(directory, "b");
+                var heard = new AtomicInteger();
+                var place = start(NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+                        .sslContext(read("a", "a.crt", "a.key").accepting()), "a", true, heard);
+                assertEquals("OK", ask(read("b", "b.crt", "b.key"), place, "b"), key + " of a CA with " + authority);
+                assertEquals(1, heard.get());
+            }
+        }
+        for (String key : List.of("EC secp521r1", "Ed25519")) {
+            ca.issue("a").key(key).make().write(directory, "other");
+            refused("No connection works", "a", "other.crt", "other.key");
+        }
+        ca.issue("a").key("RSA 1024").make().write(directory, "weak");
+        refused("at least 2048 bits", "a", "weak.crt", "weak.key");
+        // The JDK accepts it, and connections do not.
+        ca = TestCertificates.ca("Ed25519", Instant.now().plusSeconds(3_600));
+        Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ca.certificate()));
+        ca.issue("a").make().write(directory, "a");
+        refused("No connection works", "a", "a.crt", "a.key");
+    }
+
+    /** Each of two CAs is believed for as long as it says itself. */
+    @Test
+    void believesNoCaThatHasEnded() throws Exception {
+        var now = Instant.now();
+        var ends = TestCertificates.ca("EC secp256r1", now.plusSeconds(8));
+        ends.issue("a").make().write(directory, "a");
+        ca.issue("b").make().write(directory, "b");
+        Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ends.certificate(), ca.certificate()));
+        var heard = new AtomicInteger();
+        var a = start(NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+                .sslContext(read("a", "a.crt", "a.key").accepting()), "a", true, heard);
+        var b = read("b", "b.crt", "b.key");
+        assertEquals("OK", ask(b, a, "b"));
+        Thread.sleep(Math.max(0, Duration.between(Instant.now(), now.plusSeconds(10)).toMillis()));
+        assertEquals("UNAVAILABLE", ask(b, a, "b"));
+        assertEquals(1, heard.get());
+        refused("would refuse", "a", "a.crt", "a.key");
+        assertNotNull(read("b", "b.crt", "b.key"));
+        Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ends.certificate()));
+        refused("No CA in the file is valid now", "a", "a.crt", "a.key");
+    }
+
     /** A session that is resumed is not checked again. */
     @Test
     void givesNoSessionTicketsAndTakesNoOlderTls() throws Exception {

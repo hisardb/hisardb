@@ -59,14 +59,15 @@ peers:
 
 - **The certificate is for the ID of the node, not for its host.** The ID is a DNS name in the subject alternative names. A wildcard counts for nothing. So the IDs of all nodes need lower-case letters, digits and hyphens, at most 63.
 - It must state both usages, for servers (`serverAuth`) and for clients (`clientAuth`), and must not be one of a CA. The file has the certificate of the node first, then those between it and its CA.
-- The key is in PEM as PKCS #8 (`BEGIN PRIVATE KEY`) and not encrypted. cert-manager writes that with `privateKey.encoding: PKCS8`.
+- The keys of the nodes and of the CA are EC with P-256 or P-384, or RSA with at least 2,048 bits. Connections do not work with others, such as Ed25519 or P-521. `check` and `run` try a connection in memory and refuse files with which it fails.
+- The file of the key is in PEM as PKCS #8 (`BEGIN PRIVATE KEY`) and not encrypted. cert-manager writes that with `privateKey.encoding: PKCS8`.
 - **Use a CA of its own for the nodes of each cluster.** Whoever gets a certificate of that CA with both usages and the ID of a node is that node. The CA also keeps apart two clusters whose nodes have the same IDs.
 - One certificate with the IDs of all nodes works. It proves only that the caller belongs to the cluster, and one stolen key is then enough to pass as every node.
 - All nodes have `tls`, or none. To switch it on in a cluster that runs, stop all nodes, because the two kinds do not understand each other.
 
 A node takes a message only if the certificate of the connection is for the node that the message names as its sender. `check` and `run` refuse files that the other nodes would refuse now, with exit code 78. Only TLS 1.3 is used, and no session is resumed.
 
-**Limits.** A certificate that ends while the node runs is noticed only when somebody connects anew: open connections go on, new ones fail. Restart each node with new files before that. A CA is exchanged in three rounds of restarts: all trust both, then all have new certificates, then all trust the new one only.
+**Limits.** A certificate that ends while the node runs is noticed only when somebody connects anew: open connections go on, new ones fail. Restart each node with new files before that. A CA is believed only until its own end. It is exchanged in three rounds of restarts: all trust both, then all have new certificates, then all trust the new one only.
 
 ## Move nodes to other addresses
 
