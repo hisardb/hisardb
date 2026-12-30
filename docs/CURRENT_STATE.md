@@ -263,9 +263,11 @@ Explained: two tests of `PointScanViewIT` each failed once in full local runs be
 
 **M1-62 and M1-67 are done** (December 30, 2026): a peer that comes back is reached within seconds, also by a voter without a leader and on a connection that went silent ([a voter that comes back](features/point-reference.md#a-voter-that-comes-back)). If only the connection for heartbeats goes silent, it is not replaced (M1-68).
 
-**M2B-07** (December 30, 2026): a group ends only after the images of both voters that stay were read, and a damaged one is replaced before that ([the images](features/point-reference.md#the-images-of-the-voters-that-stay)). Its status is in the backlog.
+**M2B-07 is done** (December 30, 2026): a group ends only after the images of both voters that stay were read, and a damaged one is replaced before that ([the images](features/point-reference.md#the-images-of-the-voters-that-stay)). An I/O error of that read counts as damage, and the voter goes on; every other one still stops the process.
 
-**Resume:** what is left before the first release: M2B-07, M2-05 and M3-06. The maintainer decided on December 30, 2026 what an I/O error of the read in M2B-07 does; it is being implemented. M2-05 waits for the assessment, for which the [technical description](research/2026-12-30-withheld-replies-description.md) is written. M3-06 waits for M3-04 and M3-08, which make nodes run on separate hosts, and for machines. [ADR 0015](adr/0015-nodes-on-separate-hosts.md) (M3-07) is accepted. First action: finish M2B-07; then M3-08, the program that runs a node.
+**M3-08 is done** (December 30, 2026): `hisardb` checks a configuration, runs a node, founds a cluster with one command and tells whether a node may be stopped ([running a node](features/running-a-node.md)). All nodes are still on one host.
+
+**Resume:** what is left before the first release: M2-05 and M3-06. M2-05 waits for the assessment, for which the [technical description](research/2026-12-30-withheld-replies-description.md) is written. M3-06 waits for M3-04, which makes nodes run on separate hosts, and for machines. [ADR 0015](adr/0015-nodes-on-separate-hosts.md) (M3-07) is accepted. First action: M3-04a, node IDs in what is on disk; the parts of M3-04 are in the [backlog](BACKLOG.md).
 
 **Open decisions.** Cursor lifetime, retry parameters and deployment dependency pins are proposed or unresolved. Maintain the strong-read and snapshot intents while evaluating them. Escalate a change to scope, baseline or guarantee when a concrete trade-off requires it.
 
