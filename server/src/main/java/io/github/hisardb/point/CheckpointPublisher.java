@@ -178,6 +178,27 @@ final class CheckpointPublisher implements AutoCloseable {
             }
         }
 
+        /**
+         * Remembers that {@link #read} met an I/O error, for a caller that goes on after it. The file that it names counts
+         * as unreadable in this image and in later ones that share it. No file counts as read any more, because without a
+         * name nobody knows where the error was.
+         */
+        void wasUnreadable(Throwable failed) {
+            synchronized (CheckpointPublisher.this) {
+                readAt = Map.of();
+                if (failed instanceof StorageErrors.Unreadable found) {
+                    var seen = new java.util.HashSet<CheckpointStage.Stamp>();
+                    if (found.stamp != null) {
+                        seen.add(found.stamp);
+                    }
+                    if (publishedStamps != null && publishedStamps.containsKey(found.file)) {
+                        seen.add(publishedStamps.get(found.file));
+                    }
+                    unreadable.put(found.file, new NotRead(seen, String.valueOf(found.getMessage())));
+                }
+            }
+        }
+
         @Override
         public void close() {
             synchronized (CheckpointPublisher.this) {
@@ -226,6 +247,8 @@ final class CheckpointPublisher implements AutoCloseable {
      * changed them. Later images share the files until a compaction replaces them, and have the stamps of the read.
      */
     private final Map<String, java.util.Set<CheckpointStage.Stamp>> damaged = new HashMap<>();
+    /** The same for files that a read could not read, see {@link Pin#wasUnreadable}. */
+    private final Map<String, NotRead> unreadable = new HashMap<>();
     private final AtomicLong generation = new AtomicLong();
     private IOException failure;
     private boolean closed;
@@ -561,6 +584,8 @@ final class CheckpointPublisher implements AutoCloseable {
                 com.google.protobuf.ByteString.copyFrom(manifestDigest(current.directory())), stamps, allRead);
     }
 
+    private record NotRead(java.util.Set<CheckpointStage.Stamp> stamps, String why) {}
+
     /** Remembers that the files of {@code image} were read whole from {@code began} on, when they had these stamps. */
     private synchronized void wasRead(String image, Map<String, CheckpointStage.Stamp> read, long began) {
         if (stamps == null) {
@@ -587,6 +612,20 @@ final class CheckpointPublisher implements AutoCloseable {
                 var stamp = stamps.get(name);
                 if (stamp != null && known.contains(stamp)) {
                     found.add(name);
+                }
+            });
+        }
+        return found;
+    }
+
+    /** The files of the published image that a read met an I/O error on, each with the error. */
+    synchronized java.util.SortedMap<String, String> unreadableFiles() {
+        var found = new java.util.TreeMap<String, String>();
+        if (stamps != null) {
+            unreadable.forEach((name, known) -> {
+                var stamp = stamps.get(name);
+                if (stamp != null && known.stamps().contains(stamp)) {
+                    found.put(name, known.why());
                 }
             });
         }

@@ -98,6 +98,63 @@ class ImageReadTest {
     }
 
     @Test
+    void aTableWithAnIoErrorCountsAsDamagedAndDoesNotStopTheVoter() throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            var stops = new java.util.concurrent.CopyOnWriteArrayList<Throwable>();
+            var read = new ImageRead(fixture.checkpoints, "a voter", Duration.ofMinutes(10),
+                    () -> System.nanoTime() + ahead.get(), stops::add);
+            fixture.put("a", 1);
+            var table = largestTable(fixture.checkpoint());
+            String name = table.getFileName().toString();
+            // The JDK reports this as an I/O error of the file.
+            Files.setPosixFilePermissions(table, java.util.Set.of());
+            ahead.set(Duration.ofMinutes(11).toNanos());
+            var answer = afterReading(read);
+            assertEquals(ImageRead.State.DAMAGED, answer.state());
+            assertTrue(answer.damage().contains("I/O error") && answer.damage().contains(name), answer.damage());
+            assertTrue(answer.notRepaired().contains("a start that meets it again is refused"), answer.notRepaired());
+            assertEquals(java.util.Set.of(name), fixture.checkpoints.unreadableFiles().keySet());
+            assertEquals(java.util.Set.of(), fixture.checkpoints.damagedFiles());
+
+            // The exception is only for this read.
+            try (var pin = fixture.checkpoints.pin()) {
+                var failed = assertThrows(java.io.IOException.class, () -> pin.read(() -> false));
+                assertTrue(StorageErrors.isIoError(failed), "every other reader fails stop: " + failed);
+            }
+            Files.setPosixFilePermissions(table, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+            fixture.put("b", 2);
+            fixture.checkpoint();
+            answer = read.ask(true);
+            assertEquals(ImageRead.State.DAMAGED, answer.state(),
+                    "the next image has the same table, and a disk that answers again proves nothing");
+            assertTrue(answer.damage().contains(name), answer.damage());
+            assertEquals(java.util.List.of(), stops);
+        }
+    }
+
+    @Test
+    void anIoErrorOutsideTheTablesCountsForThisImageAndTheNextOneIsReadAnew() throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            var stops = new java.util.concurrent.CopyOnWriteArrayList<Throwable>();
+            var read = new ImageRead(fixture.checkpoints, "a voter", Duration.ofMinutes(10),
+                    () -> System.nanoTime() + ahead.get(), stops::add);
+            fixture.put("a", 1);
+            var image = fixture.checkpoint();
+            Files.setPosixFilePermissions(image.directory().resolve("manifest"), java.util.Set.of());
+            ahead.set(Duration.ofMinutes(11).toNanos());
+            var answer = afterReading(read);
+            assertEquals(ImageRead.State.DAMAGED, answer.state());
+            assertTrue(!answer.notRepaired().isEmpty(), "a restart would not help");
+            assertTrue(fixture.checkpoints.readSince().isEmpty(), "nobody knows where the error was");
+
+            fixture.put("b", 2);
+            fixture.checkpoint();
+            assertEquals(ImageRead.State.WHOLE, afterReading(read).state());
+            assertEquals(java.util.List.of(), stops);
+        }
+    }
+
+    @Test
     void anImageThatIsToReplaceAnotherOneIsReadJustBefore() throws Exception {
         try (var fixture = new Fixture(directory)) {
             var read = over(fixture.checkpoints);

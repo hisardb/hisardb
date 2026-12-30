@@ -430,6 +430,45 @@ final class DiskFaultDevice implements AutoCloseable {
     }
 
     /** Swaps the live table without syncing the filesystem first (dmsetup suspend --nolockfs). */
+    /**
+     * Makes every read of the middle half of {@code file} fail with EIO, as a bad place on the disk does, while the rest of
+     * the file and of the device stays healthy. Nobody may write to the file. A read from the page cache does not reach
+     * the device: see {@link #dropCaches()}. {@link #healWrites()} ends it.
+     */
+    void failReadsOf(Path file) throws IOException, InterruptedException {
+        sync();
+        // Lines such as "   0:        0..      15:      34816..     34831:     16:             last,eof", in sectors.
+        var extents = new java.util.TreeMap<Long, Long>();
+        var line = java.util.regex.Pattern.compile("^\\s*\\d+:\\s*\\d+\\.\\.\\s*\\d+:\\s*(\\d+)\\.\\.\\s*(\\d+):.*$",
+                java.util.regex.Pattern.MULTILINE).matcher(sudo("filefrag", "-v", "-b512", file.toString()));
+        while (line.find()) {
+            extents.put(Long.parseLong(line.group(1)), Long.parseLong(line.group(2)) + 1);
+        }
+        if (extents.isEmpty()) {
+            throw new IOException("No blocks of " + file + " are known");
+        }
+        var table = new StringBuilder();
+        long at = 0;
+        // In whole pages of 8 sectors, so that no page has a part that can be read.
+        for (var extent : extents.entrySet()) {
+            long quarter = (extent.getValue() - extent.getKey()) / 32 * 8;
+            long from = extent.getKey() + quarter;
+            long to = extent.getValue() - quarter;
+            healthy(table, at, from);
+            table.append(from).append(' ').append(to - from).append(" error\n");
+            at = to;
+        }
+        healthy(table, at, sectors);
+        swap(table.toString());
+    }
+
+    private void healthy(StringBuilder table, long from, long to) {
+        if (to > from) {
+            table.append(from).append(' ').append(to - from).append(" linear ").append(loop).append(' ').append(from)
+                    .append('\n');
+        }
+    }
+
     private void swap(String table) throws IOException, InterruptedException {
         sudo("dmsetup", "suspend", "--nolockfs", name);
         sudo("dmsetup", "load", name, "--table", table);

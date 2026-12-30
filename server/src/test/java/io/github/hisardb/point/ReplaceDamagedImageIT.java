@@ -253,6 +253,68 @@ class ReplaceDamagedImageIT {
         }
     }
 
+    /** The file of the voter's image that has most of the state. */
+    private static Path largestTable(HostCluster cluster, int host) throws java.io.IOException {
+        try (var files = Files.walk(cluster.voterRoot(host, A).resolve("checkpoints"))) {
+            return files.filter(file -> file.toString().endsWith(".sst"))
+                    .max(java.util.Comparator.comparingLong(file -> file.toFile().length())).orElseThrow();
+        }
+    }
+
+    /** An I/O error of the read does not stop the voter, and nobody copies from it (exception of ADR 0007). */
+    @ParameterizedTest
+    @CsvSource({"false", "true"})
+    void aVoterWithAnIoErrorInItsImageKeepsServingAndTheGroupDoesNotEnd(boolean leads) throws Exception {
+        try (var cluster = started("automatic")) {
+            int leader = cluster.awaitLeader(A, -1);
+            int unreadable = leads ? leader : (leader + 1) % 3;
+            int gone = (leader + 2) % 3;
+            away(cluster, gone);
+            var table = largestTable(cluster, unreadable);
+            Files.setPosixFilePermissions(table, java.util.Set.of());
+            String said = assertThrows(Replacement.Unfinished.class, () -> replace(cluster, gone, Duration.ofSeconds(15)))
+                    .getMessage();
+            System.out.println("M2B-07 I/O error: " + said);
+            assertTrue(said.contains("I/O error") && said.contains(table.getFileName().toString())
+                    && said.contains(cluster.id(unreadable).toString()) && said.contains("It stays"), said);
+            assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED") || step.endsWith("RECOVERED")),
+                    "nothing changed: " + steps);
+            assertEquals(leader, cluster.awaitLeader(A, -1), "the leadership does not move for nothing");
+            assertEquals(RatisPointHost.State.SERVING, cluster.status(unreadable, A).state());
+            cluster.put(A, "after", "x", 1_000);
+            written.put("after", "x");
+            assertEquals(List.of(), cluster.processStops);
+
+            // The operator repairs the disk and starts the node again.
+            Files.setPosixFilePermissions(table, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+            away(cluster, unreadable);
+            cluster.recover(unreadable);
+            cluster.awaitLeader(A, -1);
+            replace(cluster, gone, LIMIT);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    @Test
+    void aVoterWithAnIoErrorIsNoSourceForADamagedOne() throws Exception {
+        try (var cluster = started("automatic")) {
+            int leader = cluster.awaitLeader(A, -1);
+            int damaged = (leader + 1) % 3;
+            int gone = (leader + 2) % 3;
+            away(cluster, gone);
+            damage(cluster, damaged);
+            Files.setPosixFilePermissions(largestTable(cluster, leader), java.util.Set.of());
+            String said = assertThrows(Replacement.Refused.class, () -> replace(cluster, gone, LIMIT)).getMessage();
+            assertTrue(said.contains("no voter is known to have a whole image") && said.contains("I/O error")
+                    && said.contains("differ from their digests"), said);
+            assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED") || step.endsWith("RECOVERED")),
+                    "nothing changed: " + steps);
+            cluster.put(A, "after", "x", 1_000);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
     @Test
     void aVoterThatCouldNotBeRepairedKeepsServing() throws Exception {
         try (var cluster = started("never")) {

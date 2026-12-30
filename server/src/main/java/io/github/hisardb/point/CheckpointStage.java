@@ -511,19 +511,25 @@ final class CheckpointStage {
         for (String name : sorted) {
             requireWanted(givenUp);
             Path file = data.resolve(name);
-            Stamp before = stamp(file);
-            long length = before.size();
-            total += length;
-            if (total > maxBytes || files.size() == CheckpointManifest.MAX_FILES) {
-                throw new StorageErrors.CheckFailed("Checkpoint exceeds its file or size limit");
-            }
+            Stamp before = null;
             try {
+                before = stamp(file);
+                long length = before.size();
+                total += length;
+                if (total > maxBytes || files.size() == CheckpointManifest.MAX_FILES) {
+                    throw new StorageErrors.CheckFailed("Checkpoint exceeds its file or size limit");
+                }
                 files.add(new FileEntry(name, length, ByteString.copyFrom(digest(file, length))));
+                if (!before.equals(stamp(file))) {
+                    throw new StorageErrors.CheckFailed("Checkpoint file changed while it was hashed: " + name);
+                }
             } catch (IllegalArgumentException e) {
                 throw new StorageErrors.CheckFailed("Unexpected checkpoint file name: " + name, e);
-            }
-            if (!before.equals(stamp(file))) {
-                throw new StorageErrors.CheckFailed("Checkpoint file changed while it was hashed: " + name);
+            } catch (IOException failed) {
+                if (StorageErrors.isIoError(failed)) {
+                    throw new StorageErrors.Unreadable(name, before, failed);
+                }
+                throw failed;
             }
             stamps.put(name, before);
         }

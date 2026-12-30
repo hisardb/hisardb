@@ -136,6 +136,22 @@ final class StorageErrors {
         }
     }
 
+    /**
+     * A file of an image could not be read. The cause decides the kind, so this is an I/O error as every other one. Only
+     * the read before a group ends handles it in its own way (ADR 0007, exception of M2B-07).
+     */
+    static final class Unreadable extends IOException {
+        final transient String file;
+        /** What the file looked like before the read, or null if not even that is known. */
+        final transient CheckpointStage.Stamp stamp;
+
+        Unreadable(String file, CheckpointStage.Stamp stamp, IOException cause) {
+            super("Cannot read " + file + ": " + cause, cause);
+            this.file = file;
+            this.stamp = stamp;
+        }
+    }
+
     /** Whether a {@link Damaged} failure is anywhere in the cause chain or among the suppressed failures. */
     static boolean isDamaged(Throwable failure) {
         var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());

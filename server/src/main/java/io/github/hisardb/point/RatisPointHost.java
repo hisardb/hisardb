@@ -563,17 +563,14 @@ final class RatisPointHost implements AutoCloseable {
                 slot.range.hear(newest);
             }
             slot.requirePlace();
+            boolean copies = copiedAt == null || System.nanoTime() - copiedAt >= Math.max(copyIsOld.toNanos(), 2 * copyTook);
+            // The copy comes from a voter that stays. If their images are damaged, one of them needs a whole one first. And
+            // an I/O error stops a voter that gives a copy (ADR 0007), but not one that reads its image for this question.
+            if (copies && !askLeader(slot, newest, null)) {
+                return null;
+            }
             // It also asks again whether there is room for it. The voters that stay may have been waited for long.
-            if ((copiedAt == null || System.nanoTime() - copiedAt >= Math.max(copyIsOld.toNanos(), 2 * copyTook))
-                    && !copy(slot, newest)) {
-                if (cause != null) {
-                    // The voters that stay may all have damaged images. Then one of them needs a whole one first.
-                    String why = obstacle;
-                    var failure = cause;
-                    if (askLeader(slot, newest, null)) {
-                        waits(why, failure);
-                    }
-                }
+            if (copies && !copy(slot, newest)) {
                 return null;
             }
             if (askLeader(slot, newest, group)) {
@@ -1450,18 +1447,24 @@ final class RatisPointHost implements AutoCloseable {
                     throw new RatisPointNode.UnavailableException("The image on " + each.getKey() + " is damaged ("
                             + each.getValue() + "). " + (answer.notRepaired().isEmpty()
                             ? "The voter restarts and takes a whole one from a peer"
-                            : "It stays: " + answer.notRepaired()));
+                            : stays(each.getValue(), answer.notRepaired())));
                 }
             }
             String other = staying.stream().filter(node -> !node.equals(id())).findFirst().orElseThrow();
-            String kept = serving.notRepairable();
+            var own = serving.image(new Replacement.ImageWish(group, false, null));
+            String kept = own.notRepaired().isEmpty() ? serving.notRepairable() : own.notRepaired();
             if (kept == null) {
                 kept = serving.handLeadershipTo(other);
                 kept = kept == null ? null : "the voter on " + other + " has to lead first, and " + kept;
             }
             throw new RatisPointNode.UnavailableException("The image on " + id() + " is damaged (" + damaged.get(id())
                     + "). " + (kept == null ? "The voter on " + other + " leads now, so that this one can take a whole one"
-                    : "It stays: " + kept));
+                    : stays(damaged.get(id()), kept)));
+        }
+
+        /** Why a damaged voter stays as it is, unless {@code damage} says so already. */
+        private static String stays(String damage, String why) {
+            return damage.contains(why) ? "It stays" : "It stays: " + why;
         }
 
         /** Asks each of {@code nodes} for its image and adds the damaged ones. Returns whether there is one to wait for. */

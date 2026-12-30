@@ -320,6 +320,11 @@ final class LocalCheckpoints implements AutoCloseable {
         return publisher.damagedFiles();
     }
 
+    /** See {@link CheckpointPublisher#unreadableFiles}. */
+    java.util.SortedMap<String, String> unreadableFiles() {
+        return publisher.unreadableFiles();
+    }
+
     /** See {@link CheckpointPublisher#readSince}. */
     java.util.OptionalLong readSince() {
         return publisher.readSince();
