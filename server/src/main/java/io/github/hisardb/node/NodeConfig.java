@@ -1,0 +1,273 @@
+package io.github.hisardb.node;
+
+import com.google.protobuf.ByteString;
+import io.github.hisardb.config.YamlFields;
+import io.github.hisardb.placement.KeyspaceMap;
+import io.github.hisardb.placement.KeyspaceMapFile;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.regex.Pattern;
+import java.util.stream.IntStream;
+import org.yaml.snakeyaml.error.YAMLException;
+
+/**
+ * The configuration of a node (ADR 0015 decision 5), read from one YAML file:
+ *
+ * <pre>{@code
+ * version: 1
+ * node: "node-a"
+ * data: "/var/lib/hisardb"
+ * map:
+ *   file: "/etc/hisardb/map.yaml"
+ *   digest: "<64 hexadecimal digits>"
+ * peers:
+ *   listen: "127.0.0.1:7401"
+ *   addresses: {node-a: ["127.0.0.1:7401"], node-b: ["127.0.0.1:7402"], node-c: ["127.0.0.1:7403"]}
+ * clients:
+ *   listen: "127.0.0.1:7501"
+ * health:
+ *   listen: "127.0.0.1:7601"
+ * storage:
+ *   voters: 48
+ * }</pre>
+ *
+ * <p>{@code peers} may have an {@code address} with {@code {node}} for the ID of a node, for all nodes that
+ * {@code addresses} does not name. {@code storage} and its entries may be left out. Everything else is required, and nothing
+ * unknown is accepted. Reading it writes nothing.
+ *
+ * @param addresses where each node is, for all nodes of the map and all that the file names
+ */
+public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerListen, Map<String, List<Place>> addresses,
+        String addressPattern, Place clientListen, Place healthListen, Storage storage) {
+    /** The file for the commands of an operator, in the data directory. */
+    public static final String CONTROL_SOCKET = "control.sock";
+    /** What the address of a Unix domain socket holds on macOS, without the final zero. Linux has 107. */
+    private static final int MAX_SOCKET_PATH_BYTES = 103;
+    private static final int MAX_FILE_BYTES = 1024 * 1024;
+    private static final int VERSION = 1;
+    private static final String NODE = "{node}";
+    private static final Pattern DIGEST = Pattern.compile("[0-9a-fA-F]{64}");
+    private static final Pattern HOST = Pattern.compile("[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?");
+
+    /** A host and its port. */
+    public record Place(String host, int port) {
+        static Place parse(String text, String what) {
+            int colon = text.lastIndexOf(':');
+            if (colon <= 0) {
+                throw new IllegalArgumentException(what + " '" + text + "' is not a host and a port");
+            }
+            String host = text.substring(0, colon);
+            String digits = text.substring(colon + 1);
+            int port = digits.matches("[1-9][0-9]{0,4}") ? Integer.parseInt(digits) : 0;
+            if (!HOST.matcher(host).matches() || host.contains("..") || port < 1 || port > 65_535) {
+                throw new IllegalArgumentException(what + " '" + text + "' is not a host and a port");
+            }
+            return new Place(host, port);
+        }
+
+        /** The only host that needs no TLS. A name may lead elsewhere. */
+        public boolean isLoopback() {
+            return host.equals("127.0.0.1");
+        }
+
+        @Override
+        public String toString() {
+            return host + ":" + port;
+        }
+    }
+
+    /** What an operator may change of the storage. An entry is null if the file leaves it out. */
+    public record Storage(Integer voters, Long reserveBytes, Long headroomBytes) {}
+
+    /** The file does not hold a configuration with which a node can start. */
+    public static final class InvalidConfigException extends IOException {
+        InvalidConfigException(String message) {
+            super(message);
+        }
+
+        InvalidConfigException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /** @throws InvalidConfigException if a node cannot start with this file, or with the map that it names */
+    public static NodeConfig read(Path file) throws InvalidConfigException {
+        final byte[] yaml;
+        try (var in = Files.newInputStream(file)) {
+            yaml = in.readNBytes(MAX_FILE_BYTES + 1);
+        } catch (IOException unreadable) {
+            throw new InvalidConfigException("The configuration " + file + " cannot be read: " + unreadable, unreadable);
+        }
+        if (yaml.length > MAX_FILE_BYTES) {
+            throw new InvalidConfigException("The configuration has more than " + MAX_FILE_BYTES + " bytes");
+        }
+        try {
+            return parse(yaml);
+        } catch (YAMLException | IllegalArgumentException invalid) {
+            throw new InvalidConfigException("Invalid configuration " + file + ": " + invalid.getMessage(), invalid);
+        } catch (IOException map) {
+            throw new InvalidConfigException("The keyspace map of the configuration " + file + " cannot be used: "
+                    + (map instanceof KeyspaceMapFile.InvalidMapException ? map.getMessage() : map), map);
+        }
+    }
+
+    private static NodeConfig parse(byte[] yaml) throws IOException {
+        var root = new YamlFields(YamlFields.load(yaml), "The configuration",
+                Set.of("version", "node", "data", "map", "peers", "clients", "health", "storage"));
+        if (root.integer("version") != VERSION) {
+            throw new IllegalArgumentException("Unsupported version of the configuration");
+        }
+        String node = root.text("node");
+        if (!KeyspaceMap.isNodeId(node)) {
+            throw new IllegalArgumentException("Invalid node ID '" + node + "'");
+        }
+        Path data = path(root.text("data"), "The data directory");
+        requireData(data);
+
+        var peers = root.fields("peers", Set.of("listen", "address", "addresses", "tls"));
+        var clients = root.fields("clients", Set.of("listen", "tls"));
+        var health = root.fields("health", Set.of("listen"));
+        if (peers.has("tls") || clients.has("tls")) {
+            throw new IllegalArgumentException("This build has no TLS yet (M3-04)");
+        }
+        var peerListen = Place.parse(peers.text("listen"), "The address on which the node listens for others");
+        var clientListen = Place.parse(clients.text("listen"), "The address on which the node listens for clients");
+        var healthListen = Place.parse(health.text("listen"), "The address of the health endpoint");
+        requireLoopback(peerListen, "The endpoint for other nodes");
+        requireLoopback(clientListen, "The endpoint for clients");
+        if (IntStream.of(peerListen.port(), clientListen.port(), healthListen.port()).distinct().count() != 3) {
+            throw new IllegalArgumentException("Each endpoint needs a port of its own");
+        }
+
+        var storage = storage(root);
+        var mapFields = root.fields("map", Set.of("file", "digest"));
+        String digest = mapFields.text("digest");
+        if (!DIGEST.matcher(digest).matches()) {
+            throw new IllegalArgumentException("The digest of the keyspace map needs 64 hexadecimal digits");
+        }
+        var map = KeyspaceMapFile.read(path(mapFields.text("file"), "The keyspace map"),
+                ByteString.copyFrom(HexFormat.of().parseHex(digest)));
+        long own = map.ranges().stream().filter(range -> range.voters().contains(node)).count();
+        if (storage.voters() != null && storage.voters() < own) {
+            throw new IllegalArgumentException("The map has " + own + " voters on this node, and it may have only "
+                    + storage.voters());
+        }
+        String pattern = peers.has("address") ? peers.text("address") : null;
+        var addresses = addresses(peers, pattern, map, node);
+        if (!addresses.get(node).contains(peerListen)) {
+            throw new IllegalArgumentException("The other nodes would reach this one at " + addresses.get(node)
+                    + ", and it listens on " + peerListen);
+        }
+        return new NodeConfig(node, data, map, peerListen, addresses, pattern, clientListen, healthListen, storage);
+    }
+
+    private static Map<String, List<Place>> addresses(YamlFields peers, String pattern, KeyspaceMap map, String node) {
+        var found = new TreeMap<String, List<Place>>();
+        if (peers.has("addresses")) {
+            if (!(peers.values().get("addresses") instanceof Map<?, ?> named)) {
+                throw new IllegalArgumentException("'addresses' is not a mapping");
+            }
+            named.forEach((id, places) -> {
+                if (!(id instanceof String text) || !KeyspaceMap.isNodeId(text)) {
+                    throw new IllegalArgumentException("'addresses' has the invalid node ID '" + id + "'");
+                }
+                if (!(places instanceof List<?> list) || list.isEmpty()) {
+                    throw new IllegalArgumentException("'addresses' needs a list of places for " + text);
+                }
+                found.put(text, list.stream().map(place -> {
+                    if (!(place instanceof String one)) {
+                        throw new IllegalArgumentException("A place of " + text + " is not a text");
+                    }
+                    return Place.parse(one, "The address of " + text);
+                }).distinct().toList());
+            });
+        }
+        if (pattern != null && !pattern.contains(NODE)) {
+            throw new IllegalArgumentException("'address' has no " + NODE + ", so all nodes would be at the same place");
+        }
+        var needed = new TreeSet<String>();
+        needed.add(node);
+        map.ranges().forEach(range -> needed.addAll(range.voters()));
+        for (String id : needed) {
+            if (!found.containsKey(id)) {
+                if (pattern == null) {
+                    throw new IllegalArgumentException("Nothing says where the node " + id + " is");
+                }
+                found.put(id, List.of(Place.parse(pattern.replace(NODE, id), "The address of " + id)));
+            }
+        }
+        var owners = new HashMap<Place, String>();
+        found.forEach((id, places) -> places.forEach(place -> {
+            requireLoopback(place, "The address of " + id);
+            String other = owners.put(place, id);
+            if (other != null) {
+                throw new IllegalArgumentException("The nodes " + other + " and " + id + " are both at " + place);
+            }
+        }));
+        return Map.copyOf(found);
+    }
+
+    private static Storage storage(YamlFields root) {
+        if (!root.has("storage")) {
+            return new Storage(null, null, null);
+        }
+        var fields = root.fields("storage", Set.of("voters", "reserveBytes", "headroomBytes"));
+        Long voters = positive(fields, "voters");
+        if (voters != null && voters > 100_000) {
+            throw new IllegalArgumentException("'voters' must be at most 100000");
+        }
+        return new Storage(voters == null ? null : voters.intValue(), positive(fields, "reserveBytes"),
+                positive(fields, "headroomBytes"));
+    }
+
+    private static Long positive(YamlFields fields, String key) {
+        if (!fields.has(key)) {
+            return null;
+        }
+        long value = fields.integer(key);
+        if (value <= 0) {
+            throw new IllegalArgumentException("'" + key + "' must be positive");
+        }
+        return value;
+    }
+
+    private static Path path(String text, String what) {
+        try {
+            var path = Path.of(text);
+            if (!path.isAbsolute() || !path.equals(path.normalize())) {
+                throw new IllegalArgumentException(what + " needs an absolute path without '.' and '..', not '" + text + "'");
+            }
+            return path;
+        } catch (InvalidPathException invalid) {
+            throw new IllegalArgumentException(what + " has an invalid path: " + invalid.getMessage(), invalid);
+        }
+    }
+
+    private static void requireData(Path data) {
+        if (Files.exists(data) ? !Files.isDirectory(data) : data.getParent() == null || !Files.isDirectory(data.getParent())) {
+            throw new IllegalArgumentException("The data directory " + data + " is neither a directory nor in one");
+        }
+        int length = data.resolve(CONTROL_SOCKET).toString().getBytes(StandardCharsets.UTF_8).length;
+        if (length > MAX_SOCKET_PATH_BYTES) {
+            throw new IllegalArgumentException("The path of the data directory is too long by "
+                    + (length - MAX_SOCKET_PATH_BYTES) + " bytes for the socket that is in it");
+        }
+    }
+
+    private static void requireLoopback(Place place, String what) {
+        if (!place.isLoopback()) {
+            throw new IllegalArgumentException(what + ", " + place + ", is not on 127.0.0.1. That needs TLS, which this build"
+                    + " does not have yet (M3-04)");
+        }
+    }
+}

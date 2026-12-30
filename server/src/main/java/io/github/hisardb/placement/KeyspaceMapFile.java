@@ -1,22 +1,16 @@
 package io.github.hisardb.placement;
 
 import com.google.protobuf.ByteString;
-import java.io.ByteArrayInputStream;
+import io.github.hisardb.config.YamlFields;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import org.yaml.snakeyaml.LoaderOptions;
-import org.yaml.snakeyaml.Yaml;
-import org.yaml.snakeyaml.constructor.SafeConstructor;
 import org.yaml.snakeyaml.error.YAMLException;
 
 /**
@@ -87,16 +81,8 @@ public final class KeyspaceMapFile {
     }
 
     static KeyspaceMap parse(byte[] yaml) throws InvalidMapException {
-        var options = new LoaderOptions();
-        options.setAllowDuplicateKeys(false);
-        options.setMaxAliasesForCollections(0);
-        options.setCodePointLimit(MAX_FILE_BYTES);
-        var strict = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT);
         try {
-            Object loaded = new Yaml(new SafeConstructor(options))
-                    .load(new InputStreamReader(new ByteArrayInputStream(yaml), strict));
-            var root = new Fields(loaded, "The keyspace map", Set.of("version", "incarnation", "epoch", "ranges"));
+            var root = new YamlFields(YamlFields.load(yaml), "The keyspace map", Set.of("version", "incarnation", "epoch", "ranges"));
             if (root.integer("version") != VERSION) {
                 throw new IllegalArgumentException("Unsupported version of the keyspace map");
             }
@@ -111,7 +97,7 @@ public final class KeyspaceMapFile {
     }
 
     private static KeyspaceMap.Range range(Object loaded, int number) {
-        var fields = new Fields(loaded, "Range " + number,
+        var fields = new YamlFields(loaded, "Range " + number,
                 Set.of("from", "to", "group", "voters", "preferredLeader"));
         var voters = new ArrayList<String>();
         for (Object voter : fields.list("voters")) {
@@ -154,46 +140,5 @@ public final class KeyspaceMapFile {
 
     private static String hex(ByteString bytes) {
         return HexFormat.of().formatHex(bytes.toByteArray());
-    }
-
-    /** The entries of one YAML mapping. */
-    private record Fields(Map<?, ?> values, String name) {
-        Fields(Object loaded, String name, Set<String> known) {
-            if (!(loaded instanceof Map<?, ?> map)) {
-                throw new IllegalArgumentException(name + " is not a mapping");
-            }
-            for (Object key : map.keySet()) {
-                if (!(key instanceof String text) || !known.contains(text)) {
-                    throw new IllegalArgumentException(name + " has the unknown entry '" + key + "'");
-                }
-            }
-            this(map, name);
-        }
-
-        boolean has(String key) {
-            return values.containsKey(key);
-        }
-
-        String text(String key) {
-            if (!(values.get(key) instanceof String text)) {
-                throw new IllegalArgumentException(name + " needs a text for '" + key + "'");
-            }
-            return text;
-        }
-
-        long integer(String key) {
-            return switch (values.get(key)) {
-                case Integer number -> number;
-                case Long number -> number;
-                case null, default -> throw new IllegalArgumentException(name + " needs an integer for '" + key + "'");
-            };
-        }
-
-        List<?> list(String key) {
-            if (!(values.get(key) instanceof List<?> list)) {
-                throw new IllegalArgumentException(name + " needs a list for '" + key + "'");
-            }
-            return list;
-        }
     }
 }
