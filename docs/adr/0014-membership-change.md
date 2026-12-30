@@ -177,3 +177,13 @@ The nodes tell each other for each range the number, the ID and the voters of it
 2. An operator starts every replacement.
 3. A cluster is founded with an explicit step. An empty volume never starts a voter by itself.
 4. There is no command that forces a range that lost two disks.
+
+## Proposed amendment: a founding that is thrown away (M3-07)
+
+**Status:** proposed on December 30, 2026, together with [ADR 0015](0015-nodes-on-separate-hosts.md) decision 6. Not accepted yet.
+
+Decision 4 creates the three voters of a range again only if none of them has started, and decision 5 never lowers the record of the highest group that a voter began. Both protect data. In the founding of a whole cluster no client is served before every node has recorded that all ranges are founded. Until then there is nothing to protect, and a range whose founding met a lost disk could block the cluster for good.
+
+- **Until its node is *finished*,** a founding with a higher number may end and delete voters that have begun, with their record. From *finished* on, decisions 4 and 5 apply as they are.
+- **The start term.** Decision 3 calls it safe to use the ID of the node in Raft because votes and logs belong to one Raft group. The voters of a new founding use the group ID again. So each founding starts its groups in a term above any that an earlier one can have reached. Voters then ignore a late message of a deleted leader. How the term is chosen is decided in M3-08.
+- `RangeDirectory.requireNotBegun` stays for everything else that deletes.

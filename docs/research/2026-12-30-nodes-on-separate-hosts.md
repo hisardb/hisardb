@@ -76,7 +76,7 @@ renewal=early scripts/research/tls_peer_probe.sh <empty directory> -Djdk.tls.ser
 - For `refuse` every voter has a connection to each other one. In runs in which some followers had none, they opened new ones with the new certificate, and the voters found a leader by themselves (one run with each status).
 - For `early` and `end` only the leader has connections. gRPC closes unused ones after 30 minutes by default ([source](https://github.com/grpc/grpc-java/blob/v1.77.0/core/src/main/java/io/grpc/internal/ManagedChannelImplBuilder.java), `IDLE_MODE_DEFAULT_TIMEOUT_MILLIS`; not measured here).
 
-**Addresses that hold only the ID of a node.** With `-Dprobe.by-id=true` the address of a voter is `hisardb:///node-a`. A `NameResolver` in the gRPC of Ratis finds the host and the port, and the certificate has to be for `node-a`. All rows were the same as with names, also those for TLS 1.2 (`-Dprobe.tls13-only=true`). `TlsRenewalProbe` ran with names; the program of the review ran the same three cases with IDs, with the same result.
+**Addresses that hold only the ID of a node.** With `-Dprobe.by-id=true` the address of a voter is `hisardb:///node-a`. A `NameResolver` in the gRPC of Ratis finds the host and the port, and the certificate has to be for `node-a`. All rows were the same as with names, also those for TLS 1.2 (`-Dprobe.tls13-only=true`). `TlsRenewalProbe` ran with names; the program of the review ran `early`, `refuse` (only with `PERMISSION_DENIED`) and `end` with IDs, with the same result.
 
 ## Founding a cluster
 
@@ -88,17 +88,20 @@ python3 scripts/research/cluster_founding_model.py 1500000
 
 | Case | States | Result |
 | --- | --- | --- |
-| One range on three nodes, two commands, two lost disks | 207,229, all | No contradiction |
-| The same, three commands, one lost disk | 1,500,001, stopped at the limit | No contradiction |
-| Two ranges on four nodes, one command, three lost disks | 64,143, all | No contradiction |
-| The same, two commands, one lost disk | 1,023,068, all | No contradiction |
+| One range on three nodes, two commands, two lost disks | 135,976, all | No contradiction |
+| The same, three commands, one lost disk | 1,500,003, stopped at the limit | No contradiction |
+| Two ranges on four nodes, one command, three lost disks | 9,303, all | No contradiction |
+| The same, two commands, one lost disk | 770,496, all | No contradiction |
+| Two commands with the same number | | A healthy voter is thrown away |
 | Without the promise, or without the second question about it | | A healthy voter is thrown away |
-| "Open" before all have "finished" | | One more command does not open the cluster |
+| A node creates voters before all have thrown theirs away | | One more command does not get on |
 | "Finished" before all voters have the first entry | | A healthy voter is thrown away |
+| "Open" before all have "finished" | | One more command does not open the cluster |
 | The disks of all nodes lost | | The range is founded a second time: the known limit |
 
-- In every state it lets one more command run alone. That one has to open the cluster, and a voter may be missing only on a node that has lost its disk.
+- In every state it lets one more command run alone. That one has to open the cluster, and a voter may be missing only on a node that has lost its disk since it got its voters.
 - A first version asked for the promise once. The model found that two commands and one lost disk could then throw away a healthy voter, before any client was served.
+- The review found two more: commands with the same number, and a node that creates its voters before all others have thrown theirs away. Both are now among the variants.
 - The founding of a single range is taken from ADR 0014 in a simple form: a voter sees at once what the others hold. Replacements are not in the model.
 
 ## What this does not show

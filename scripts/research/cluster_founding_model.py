@@ -2,22 +2,24 @@
 """M3-07: tries every order of the steps of founding a cluster with one command (ADR 0015 decision 6).
 
 The rules:
-  1. A command draws a number above those it knows. Every node of the map promises to follow no lower one, and answers
-     with its mark. The command needs all answers. Then it asks every node again whether it still knows the promise,
-     because a node that has lost its disk in between has forgotten it.
-  2. If no node is finished, every node throws away what an earlier founding left, and creates its voters. When the
-     voters of every range have the first entry, every node writes "finished". When all have, every node writes "open".
+  1. A command draws a number that no other command has. Every node of the map promises to follow no lower one, and
+     answers with its mark. Then the command asks every node again. From then on a node follows a command only while it
+     still knows the promise to exactly this one, because a node that has lost its disk has forgotten it.
+  2. If no node is finished, every node throws away what an earlier founding left. When all have, every node creates its
+     voters. When the voters of every range have the first entry, every node writes "finished". When all have, every node
+     writes "open".
   3. If a node is finished or open, nothing is created. The other nodes take the mark over and keep only voters with the
      first entry. Then every node writes "open".
   4. A node serves clients only when it is open.
-  5. A node without a mark takes over "open" from any node that has it.
+  5. A node without a mark, and one that is finished, take over "open" from any node that has it.
 
 Commands may stop at any point and overlap. Disks may be lost at any point. A step that a command sends late is the same as
 a command that waits before it.
 
 Checked in every state: once a node has served, no range gets a first entry a second time, and no voter with data is
 thrown away. And from every state one more command, alone, opens the cluster, and a voter is missing only on a node that has
-lost its disk. If the disks of all nodes are lost, nothing remembers the cluster: that case is shown as the known limit.
+lost its disk since it got its voters. If the disks of all nodes are lost, nothing remembers the cluster: that case is
+shown as the known limit.
 
   python3 scripts/research/cluster_founding_model.py            the rules, then each broken variant, which must fail
 """
@@ -27,7 +29,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 NONE, BEGUN, FINISHED, OPEN = range(4)
 # A voter is (its ID, the IDs that it has fixed or None, has it begun, has it the first entry).
-Node = namedtuple('Node', 'promised mark number voters losses')
+Node = namedtuple('Node', 'promised mark number voters losses lost')
 # done: the nodes that have confirmed the phase. finished: whether an answer in PROMISE or CONFIRM said so.
 Command = namedtuple('Command', 'phase done finished')
 State = namedtuple('State', 'nodes commands losses served')
@@ -43,7 +45,7 @@ class Model:
         self.ranges, self.count, self.commands, self.losses, self.without = ranges, nodes, commands, losses, without
 
     def start(self):
-        node = Node(0, NONE, 0, (None,) * len(self.ranges), 0)
+        node = Node(0, NONE, 0, (None,) * len(self.ranges), 0, False)
         return State((node,) * self.count, (Command(PROMISE, frozenset(), False),) * self.commands, self.losses,
                      (None,) * len(self.ranges))
 
@@ -52,7 +54,7 @@ class Model:
     def own_steps(self, state):
         if any(node.mark == OPEN for node in state.nodes):
             for n, node in enumerate(state.nodes):
-                if node.mark == NONE:
+                if node.mark in (NONE, FINISHED):
                     yield self.node(state, n, node._replace(mark=OPEN))
         for r, members in enumerate(self.ranges):
             voters = [state.nodes[n].voters[r] for n in members]
@@ -86,9 +88,7 @@ class Model:
 
     def answer(self, state, number, phase, n):
         node = state.nodes[n]
-        if node.promised > number and self.without != 'promise':
-            return None
-        if phase == CONFIRM and node.promised != number:
+        if self.without != 'promise' and (node.promised > number or phase != PROMISE and node.promised != number):
             return None
         node = node._replace(promised=max(number, node.promised))
         empty = (None,) * len(self.ranges)
@@ -102,9 +102,9 @@ class Model:
                     raise Broken('a voter with data is thrown away')
             return node._replace(mark=NONE, number=0, voters=empty)
         if phase == CREATE:
-            if node.mark != NONE:
+            if node.mark != NONE and (self.without != 'throw away first' or node.mark >= FINISHED):
                 return None
-            return node._replace(mark=BEGUN, number=number, voters=tuple(
+            return node._replace(lost=False, mark=BEGUN, number=number, voters=tuple(
                 ((n, number, node.losses), None, False, False) if n in members else None for members in self.ranges))
         if phase == WAIT:
             return node if node.mark == BEGUN and node.number == number and self.complete(node, n) else None
@@ -127,7 +127,7 @@ class Model:
         if command.phase == PROMISE and self.without != 'confirm':
             return CONFIRM
         if command.phase in (PROMISE, CONFIRM):
-            return ADOPT if command.finished else DISCARD
+            return ADOPT if command.finished else CREATE if self.without == 'throw away first' else DISCARD
         if command.phase == FINISH or command.phase == ADOPT:
             return OPENING
         if command.phase == CREATE and self.without == 'wait':
@@ -137,7 +137,7 @@ class Model:
     def ask(self, state, k, n):
         """Command k asks node n. A refusal in WAIT only means that it is too early."""
         command = state.commands[k]
-        answered = self.answer(state, k + 1, command.phase, n)
+        answered = self.answer(state, 1 if self.without == 'own number' else k + 1, command.phase, n)
         if answered is None:
             if command.phase == WAIT:
                 return None
@@ -177,7 +177,7 @@ class Model:
         if state.losses:
             for n, node in enumerate(state.nodes):
                 if node.promised or node.mark:
-                    yield self.node(state, n, Node(0, NONE, 0, (None,) * len(self.ranges), node.losses + 1))._replace(
+                    yield self.node(state, n, Node(0, NONE, 0, (None,) * len(self.ranges), node.losses + 1, True))._replace(
                         losses=state.losses - 1)
 
     def finishes(self, state):
@@ -202,7 +202,7 @@ class Model:
                 raise Broken('one more command does not get on in phase %d: %s' % (state.commands[k].phase, state.nodes,))
         if any(node.mark != OPEN for node in state.nodes):
             raise Broken('one more command does not open the cluster: %s' % (state.nodes,))
-        if any(not self.complete(node, n) and not (lives and node.losses) for n, node in enumerate(state.nodes)):
+        if any(not self.complete(node, n) and not (lives and node.lost) for n, node in enumerate(state.nodes)):
             raise Broken('a voter is missing on a node that has its disk: %s' % (state.nodes,))
 
     def run(self, limit):
@@ -241,7 +241,8 @@ def check(case):
 def main():
     limit = int(sys.argv[1]) if len(sys.argv) > 1 else 1_000_000
     jobs = [(limit, *case, None) for case in CASES]
-    jobs += [(limit, f'without "{rule}"', ONE, 2, 2, rule) for rule in ('promise', 'confirm', 'open waits for all', 'wait')]
+    jobs += [(limit, f'without "{rule}"', ONE, 2, 2, rule) for rule in (
+        'own number', 'promise', 'confirm', 'throw away first', 'wait', 'open waits for all')]
     jobs.append((limit, 'all disks lost, the known limit', ONE, 1, 3, None))
     failed = False
     with ProcessPoolExecutor(4) as pool:

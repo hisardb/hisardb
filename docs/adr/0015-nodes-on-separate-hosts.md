@@ -1,6 +1,6 @@
 # ADR 0015 | Nodes on separate hosts: a program, names and mutual TLS
 
-**Status:** proposed on December 30, 2026 (M3-07). No code before the maintainer accepts it. It carries out [ADR 0003](0003-follower-checkpoint-install.md) decision 9 and [ADR 0014](0014-membership-change.md) decision 4. Evidence: [note](../research/2026-12-30-nodes-on-separate-hosts.md). An independent review objected to the first two drafts; its corrections are included.
+**Status:** proposed on December 30, 2026 (M3-07). No code before the maintainer accepts it. It carries out [ADR 0003](0003-follower-checkpoint-install.md) decision 9 and amends [ADR 0014](0014-membership-change.md) decisions 3 to 5. Evidence: [note](../research/2026-12-30-nodes-on-separate-hosts.md). An independent review went over three drafts and objected to each, last only to the text of decision 6. All its corrections are included.
 
 ## What it gives
 
@@ -102,7 +102,7 @@ health:
 
 ### 6. An empty node founds nothing by itself
 
-A node that starts without data prepares nothing, serves nothing, says so in its state and waits. `hisardb found` founds the ranges of the map. An operator runs it once, on any node. For the voters ADR 0014 decision 4 applies unchanged.
+A node that starts without data prepares nothing, serves nothing, says so in its state and waits. `hisardb found` founds the ranges of the map. An operator runs it once, on any node. The voters of each range agree on each other as in ADR 0014 decision 4.
 
 What is new is the founding of a whole cluster with one command, and that it can be repeated. Without more rules a repetition could found a range again whose three disks are gone, empty and next to ranges that have data. Two decisions keep this simple:
 
@@ -111,16 +111,27 @@ What is new is the founding of a whole cluster with one command, and that it can
 
 Every node of the map keeps a durable mark for the incarnation: *none*, *begun*, *finished* or *open*. A mark that cannot be read counts as *open*.
 
-1. **Promise.** The command draws a number above all that the nodes know. Every node of the map promises to follow no lower one and answers with its mark. Then the command asks each of them once more whether it still knows the promise, because a lost disk forgets it. It needs all answers.
-2. **If no node is finished or open,** every node throws away what an earlier founding left, takes the mark *begun* and creates its voters. When the voters of all ranges have the first entry of their group, every node writes *finished*. When all have written it, every node writes *open* and serves clients.
+1. **Promise.** The command draws a number: one above those that the nodes know, then the ID of its node, then a random part of its own. Two commands never have the same one. Every node of the map promises to follow no lower number and answers with its mark. Then the command asks each of them once more, because a lost disk forgets the promise. It needs all answers. From then on a node follows the command only while it still knows the promise to exactly this one.
+2. **If no node is finished or open,** the cluster is founded anew, in steps of which each needs the answer of all nodes before the next one begins:
+   1. Every node ends and deletes the voters of an earlier founding. It answers when that is durable.
+   2. Every node takes the mark *begun* and creates its voters.
+   3. The voters of all ranges have the first entry of their group.
+   4. Every node writes *finished*.
+   5. Every node writes *open* and serves clients.
 3. **If a node is finished or open,** nothing is created. The others take the mark over, and every node writes *open*. A node without voters has lost its disk, and its voters are replaced.
-4. A node without a mark takes over *open* from any node that has it, also from nodes outside the map. A node gets the mark together with its first voter.
+4. **A node takes over *open*** from any node that has it, also from nodes outside the map, if it has no mark or is finished. So a command that stops during the last step leaves no node closed. A node gets the mark together with its first voter.
+5. `replace` is refused on a node that is not open.
 
 Each node checks these rules itself at every step, because a request can be late.
 
-[A model](../../scripts/research/cluster_founding_model.py) tries the orders of these steps, with commands that overlap or stop, and with disks that are lost at any point. No range was founded twice after it had served, no voter with data was thrown away, and one more command always opened the cluster. Each of four rules, taken out alone, gives a contradiction. It is a model of the rules and not of the code, and it checks no replacement. Its numbers are in the [note](../research/2026-12-30-nodes-on-separate-hosts.md#founding-a-cluster).
+[A model](../../scripts/research/cluster_founding_model.py) tries the orders of these steps, with commands that overlap or stop, and with disks that are lost at any point. No range was founded twice after it had served, no voter with data was thrown away, and one more command always opened the cluster. Each of six rules, taken out alone, gives a contradiction. It is a model of the rules and not of the code, and it checks no replacement. Its numbers are in the [note](../research/2026-12-30-nodes-on-separate-hosts.md#founding-a-cluster).
 
-**The limit:** if the disks of all nodes are lost, nothing remembers the cluster. The documentation has to ask for a new incarnation then.
+**This changes [ADR 0014](0014-membership-change.md#proposed-amendment-a-founding-that-is-thrown-away-m3-07).** Decision 4 lets no voter be created again once one has started. Now a voter that has begun may be deleted, record included, as long as its node is not *finished*. The new voters use the ID of the same Raft group. So each founding starts its groups in a term above any that an earlier one can have reached, or a late message of a deleted leader could still be taken.
+
+**The limits:**
+
+- If the disks of all nodes of the map are lost, a founding can succeed again, although nodes outside the map may still hold ranges. The command also asks the nodes that `addresses` names. If nobody is left who remembers the cluster, the operator has to use a new incarnation.
+- If a range loses two disks between *finished* and *open*, it has no majority, and nothing is founded any more. As long as no node was open, a new incarnation is the way out. `status` shows it.
 
 A node that lost its disk later comes back empty, learns *open* and waits for the replacement of its voters.
 
@@ -155,7 +166,7 @@ If the time is over, the process ends as if killed. That is safe, because every 
   - A voter that was replaced and one that is only prepared do not count, or the node would never be ready again.
   - A node that the map or a later group names for a range is not ready while it has no voter of it. This holds for a node that lost its disk, and for all nodes before the founding.
   - After a start a node is not ready before it has heard from two voters of each range where the range is now. Otherwise an empty node that only a later group names would not know what it lacks.
-- **A rollout may begin only when all nodes are ready.** Kubernetes looks only at the pods that a rollout has already passed, so it would stop a healthy node while another one is missing. `hisardb status` answers this with its exit code, and the runbook asks for it first.
+- **A rollout may begin only when all nodes are ready.** Kubernetes looks only at the pods that a rollout has already passed, so it would stop a healthy node while another one is missing. `hisardb status` answers this with its exit code, and the runbook asks for it first. The one exception is a rollout that repairs what made the nodes not ready.
 - No node is ready before a second one runs. So the chart has to start all pods at once (`podManagementPolicy: Parallel`) and publish the addresses of pods that are not ready.
 - **Commands** for operators (`found`, `status`, `replace`, `delete`) reach the node through a Unix domain socket in its data directory. Only those who may open that directory can use it, in Kubernetes those who may run a command in the pod. No operator command has a network port. The node creates the socket after it has the lock of the directory, and `check` refuses a path that is too long for one.
 
@@ -192,7 +203,7 @@ If the time is over, the process ends as if killed. That is safe, because every 
 
 1. **Node IDs in the durable records** (decision 1) instead of network names.
 2. **Clients always need a certificate** (decision 4), without a switch, and every accepted client may do everything in the first release.
-3. **The founding is a command that an operator runs once** (decision 6), and clients are served only when all ranges are founded. A Helm installation does not serve before that. All nodes of the map have to be up for it.
+3. **The founding is a command that an operator runs once** (decision 6), and clients are served only when all ranges are founded. A Helm installation does not serve before that. All nodes of the map have to be up for it. This includes the amendment of ADR 0014.
 
 ## Steps
 
