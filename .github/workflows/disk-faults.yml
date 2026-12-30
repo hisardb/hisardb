@@ -89,7 +89,7 @@ jobs:
         # A manual run may repeat a selection to reproduce a rare failure; every other run is one copy.
         copy: ${{ fromJSON(inputs.copies || '[1]') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 90
     steps:
       # Third-party actions are pinned to full commit SHAs. The comment names the reviewed tag.
       - name: Check out the repository

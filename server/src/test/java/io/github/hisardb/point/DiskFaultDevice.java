@@ -297,6 +297,14 @@ final class DiskFaultDevice implements AutoCloseable {
     }
 
     /**
+     * Holds the journal of this ext4 filesystem back again after a {@link #cut()}, while a {@link #holdWriteback()} of any
+     * device holds the pages of the host.
+     */
+    void holdJournal() throws IOException, InterruptedException {
+        sudo("mount", "-o", "remount,commit=3600", mountPoint.toString());
+    }
+
+    /**
      * Lets the kernel write dirty pages back at once while {@link #holdWriteback()} still keeps the journal from
      * committing on its own, and waits two seconds for it.
      */

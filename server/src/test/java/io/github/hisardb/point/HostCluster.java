@@ -283,6 +283,7 @@ final class HostCluster implements AutoCloseable {
             opened.stayInEndedGroups();
         }
         opened.onStep((group, step) -> steps.at(host, step));
+        opened.onFounding(step -> rangeSteps.at(host, step));
         return opened;
     }
 
@@ -296,6 +297,14 @@ final class HostCluster implements AutoCloseable {
 
     /** Runs at the steps of every host that is opened from now on. */
     volatile HostStep steps = (host, step) -> {};
+
+    @FunctionalInterface
+    interface RangeStep {
+        void at(int host, RangeDirectory.Step step) throws IOException;
+    }
+
+    /** Runs at the durable steps in the range directories of every host, unless a test sets a hook of its own there. */
+    volatile RangeStep rangeSteps = (host, step) -> {};
 
     /** The step that puts a new node, which does not exist, in the place of {@code gone}. */
     Succession replacing(Membership group, String gone) {
