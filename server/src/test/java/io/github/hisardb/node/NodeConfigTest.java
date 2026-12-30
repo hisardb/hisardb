@@ -1,6 +1,7 @@
 package io.github.hisardb.node;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -148,7 +149,7 @@ class NodeConfigTest {
             clients:                       | storage: {voters: 0}\\nclients:     | must be positive
             clients:                       | storage: {voters: "9"}\\nclients:   | needs an integer
             clients:                       | storage: {disks: 9}\\nclients:      | unknown entry 'disks'
-            clients:                       | clients:\\n  tls: {}                | no TLS for clients yet
+            clients:                       | clients:\\n  tls: {}                | needs a text for 'certificate'
             clients:                       | ? [                                 | Invalid configuration
             """)
     void refusesAFileThatIsWrong(String part, String instead, String why) throws IOException {
@@ -196,6 +197,32 @@ class NodeConfigTest {
         refused = assertThrows(NodeConfig.InvalidConfigException.class, () -> read(config.replace("0.0.0.0:7400",
                 "nowhere.invalid:7400")));
         assertTrue(refused.getMessage().contains("cannot listen on nowhere.invalid:7400"), refused.getMessage());
+    }
+
+    @Test
+    void withTlsClientsMayBeAnywhere() throws Exception {
+        var ca = TestCertificates.ca();
+        Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ca.certificate()));
+        ca.issue("node-a").usages(TestCertificates.SERVERS).make().write(directory, "node-a");
+        ca.issue("node-a").make().write(directory, "peer");
+        String tls = "\n  tls: {certificate: \"" + directory + "/node-a.crt\", key: \"" + directory + "/node-a.key\", ca: \""
+                + directory + "/ca.crt\"}";
+        String open = valid.replace("listen: \"127.0.0.1:7501\"", "listen: \"0.0.0.0:7501\"");
+        String config = open.replace("listen: \"0.0.0.0:7501\"", "listen: \"0.0.0.0:7501\"" + tls);
+        var read = read(config);
+        assertEquals("0.0.0.0:7501", read.clientListen().toString());
+        assertNotNull(read.clientTls());
+        // On this host too, if the files are there.
+        assertNotNull(read(valid.replace("listen: \"127.0.0.1:7501\"", "listen: \"127.0.0.1:7501\"" + tls)).clientTls());
+
+        for (var wrong : Map.of(open, "needs TLS, which is 'tls' in 'clients'",
+                config.replace("/node-a.", "/peer."), "for servers, and not for clients",
+                config.replace("0.0.0.0:7501", "nowhere.invalid:7501"), "cannot listen on nowhere.invalid:7501",
+                config.replace("  listen: \"127.0.0.1:7401\"", "  listen: \"127.0.0.1:7401\"" + tls.replace("/node-a.", "/peer.")),
+                "is not separate from the CA of the nodes").entrySet()) {
+            var refused = assertThrows(NodeConfig.InvalidConfigException.class, () -> read(wrong.getKey()));
+            assertTrue(refused.getMessage().contains(wrong.getValue()), refused.getMessage());
+        }
     }
 
     @Test

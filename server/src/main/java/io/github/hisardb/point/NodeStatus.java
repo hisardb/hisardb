@@ -48,7 +48,7 @@ final class NodeStatus implements AutoCloseable {
     private final RatisPointHost host;
     private final KeyspaceMap map;
     private final Supplier<String> closedToClients;
-    private final Supplier<PeerCertificates> certificates;
+    private final Supplier<NodeStatusResponse> certificates;
     private final Readiness readiness;
     private final PeerChannels channels = new PeerChannels(ANSWER);
     private volatile List<String> missing = List.of("the node starts");
@@ -58,10 +58,10 @@ final class NodeStatus implements AutoCloseable {
 
     /**
      * @param closedToClients why the node serves no clients, or null if it does
-     * @param certificates those towards other nodes, or null if it uses none
+     * @param certificates only those towards other nodes and towards clients are set, as far as there are any
      */
     NodeStatus(RatisPointHost host, KeyspaceMap map, Supplier<String> closedToClients,
-            Supplier<PeerCertificates> certificates) {
+            Supplier<NodeStatusResponse> certificates) {
         this.certificates = certificates;
         this.host = host;
         this.map = map;
@@ -130,8 +130,11 @@ final class NodeStatus implements AutoCloseable {
 
     // What the other nodes say.
 
-    /** @param voters null if the node did not answer. Then {@code missing} says why */
-    record Answer(List<String> missing, List<Readiness.Voter> voters, PeerCertificates certificates) {
+    /**
+     * @param voters null if the node did not answer. Then {@code missing} says why
+     * @param certificates only the certificates of it count, or null
+     */
+    record Answer(List<String> missing, List<Readiness.Voter> voters, NodeStatusResponse certificates) {
         Answer(List<String> missing, List<Readiness.Voter> voters) {
             this(missing, voters, null);
         }
@@ -168,8 +171,7 @@ final class NodeStatus implements AutoCloseable {
                 if (!answer.getNodeId().equals(node)) {
                     throw new IllegalArgumentException("its address leads to " + answer.getNodeId());
                 }
-                answers.put(node, new Answer(answer.getMissingList(), decode(answer.getVotersList()),
-                        answer.hasCertificates() ? answer.getCertificates() : null));
+                answers.put(node, new Answer(answer.getMissingList(), decode(answer.getVotersList()), answer));
             } catch (ExecutionException failed) {
                 answers.put(node, new Answer(List.of("it does not answer: "
                         + PeerChannels.failure(question.getValue())), null));
@@ -274,7 +276,8 @@ final class NodeStatus implements AutoCloseable {
                 good = false;
             }
         }
-        tellCertificates(answers, say);
+        tellCertificates(answers, say, false);
+        tellCertificates(answers, say, true);
         return good;
     }
 
@@ -282,19 +285,21 @@ final class NodeStatus implements AutoCloseable {
      * What an operator needs to know to renew certificates and to exchange a CA. It does not count for the exit code: open
      * connections go on, and to stop a node does not make this worse.
      */
-    private static void tellCertificates(Map<String, Answer> answers, Consumer<String> say) {
+    private static void tellCertificates(Map<String, Answer> answers, Consumer<String> say, boolean clients) {
         var names = new TreeMap<String, String>();
         var neededBy = new TreeMap<String, List<String>>();
         var silent = new ArrayList<String>();
         answers.forEach((node, answer) -> {
-            var of = answer.certificates();
+            var all = answer.certificates();
+            var of = all == null ? null : clients ? all.hasClientCertificates() ? all.getClientCertificates() : null
+                    : all.hasCertificates() ? all.getCertificates() : null;
             if (of == null) {
                 silent.add(node);
                 return;
             }
             var ends = Instant.ofEpochSecond(of.getEndsAtSeconds());
-            say.accept("certificate of " + node + " for other nodes: " + (ends.isBefore(Instant.now()) ? "ENDED at "
-                    : ends.isBefore(Instant.now().plus(PeerRenewal.WARNING)) ? "ENDS SOON, at " : "ends at ") + ends);
+            say.accept("certificate of " + node + " for " + (clients ? "clients" : "other nodes") + ": " + (ends.isBefore(Instant.now()) ? "ENDED at "
+                    : ends.isBefore(Instant.now().plus(CertificateWatch.WARNING)) ? "ENDS SOON, at " : "ends at ") + ends);
             if (!of.getProblem().isEmpty()) {
                 say.accept("  the new files cannot be used: " + of.getProblem());
             }
@@ -312,10 +317,13 @@ final class NodeStatus implements AutoCloseable {
         }
         names.forEach((sha256, name) -> {
             var by = neededBy.get(sha256);
-            say.accept("CA of the nodes " + name);
+            say.accept("CA of the " + (clients ? "clients " : "nodes ") + name);
+            String unknown = silent.isEmpty() ? "" : ", and nothing is known of " + silent;
             say.accept(!by.isEmpty() ? "  needed by " + String.join(", ", by)
+                    // Unlike a node, a client that has no connection now may still come with an old certificate.
+                    : clients ? "  no open connection of a client needs it" + unknown
                     : silent.isEmpty() ? "  not needed by any node"
-                    : "  not needed by the nodes that answer, and nothing is known of " + silent);
+                    : "  not needed by the nodes that answer" + unknown);
         });
     }
 
@@ -355,7 +363,7 @@ final class NodeStatus implements AutoCloseable {
         }
         var shown = certificates.get();
         if (shown != null) {
-            response.setCertificates(shown);
+            response.mergeFrom(shown);
         }
         return response.build();
     }

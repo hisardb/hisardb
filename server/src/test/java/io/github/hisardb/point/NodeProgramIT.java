@@ -11,7 +11,6 @@ import io.github.hisardb.placement.KeyspaceMapFile;
 import io.github.hisardb.v1.GetRequest;
 import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutRequest;
-import io.grpc.ManagedChannel;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.io.IOException;
@@ -55,7 +54,8 @@ class NodeProgramIT {
 
     private final List<Process> started = new ArrayList<>();
     private final Process[] nodes = new Process[NODES];
-    private final ManagedChannel[] channels = new ManagedChannel[NODES];
+    private final io.grpc.Channel[] channels = new io.grpc.Channel[NODES];
+    private final List<AutoCloseable> connected = new ArrayList<>();
     private final int[] peerPorts = new int[NODES];
     private final int[] clientPorts = new int[NODES];
     private final int[] healthPorts = new int[NODES];
@@ -63,18 +63,18 @@ class NodeProgramIT {
     private KeyspaceMap map;
     /** Whether the nodes use TLS, each with a certificate of its own. Then they listen on all addresses. */
     private boolean tls;
+    /** The same for the endpoint for clients. */
+    private boolean clientTls;
     /** The names of the hosts by the port of the node there. The others are on 127.0.0.1. */
     private final Map<Integer, String> hosts = new HashMap<>();
 
     @AfterEach
-    void end() throws InterruptedException {
+    void end() throws Exception {
         for (var process : started) {
             process.destroyForcibly().waitFor();
         }
-        for (var channel : channels) {
-            if (channel != null) {
-                channel.shutdownNow();
-            }
+        for (var each : connected) {
+            each.close();
         }
     }
 
@@ -99,7 +99,9 @@ class NodeProgramIT {
         }
         for (int n = 0; n < NODES; n++) {
             write(n, List.of(peerPorts[0]), List.of(peerPorts[1]), List.of(peerPorts[2]));
-            channels[n] = NettyChannelBuilder.forAddress("127.0.0.1", clientPorts[n]).usePlaintext().disableRetry().build();
+            var channel = NettyChannelBuilder.forAddress("127.0.0.1", clientPorts[n]).usePlaintext().disableRetry().build();
+            connected.add(channel::shutdownNow);
+            channels[n] = channel;
         }
         for (var socket : sockets) {
             socket.close();
@@ -123,13 +125,16 @@ class NodeProgramIT {
                   listen: "%s:%d"
                   addresses: {%s}
                   %s
-                clients: {listen: "127.0.0.1:%d"}
+                clients: {listen: "%s:%d"%s}
                 health: {listen: "127.0.0.1:%d"}
                 """.formatted(n, directory, n, directory.resolve("map.yaml"),
                 HexFormat.of().formatHex(map.digest().toByteArray()), tls ? "0.0.0.0" : "127.0.0.1", peerPorts[n],
                 String.join(", ", addresses), !tls ? "" : "tls: {certificate: \"%1$s.crt\", key: \"%1$s.key\", ca: \"%2$s\"}"
                         .formatted(directory.resolve("node-" + n), directory.resolve("ca-" + n + ".crt")),
-                clientPorts[n], healthPorts[n]));
+                clientTls ? "0.0.0.0" : "127.0.0.1", clientPorts[n], !clientTls ? ""
+                        : ", tls: {certificate: \"%1$s.crt\", key: \"%1$s.key\", ca: \"%2$s\"}".formatted(
+                                directory.resolve("serving-" + n), directory.resolve("clients-" + n + ".crt")),
+                healthPorts[n]));
     }
 
     private static ByteString letter(int range) {
@@ -631,14 +636,22 @@ class NodeProgramIT {
     }
 
     private void trust(int node, TestCertificates.Issued... authorities) throws Exception {
-        replace("ca-" + node + ".crt", TestCertificates.pem(java.util.Arrays.stream(authorities)
+        trust("ca-" + node, authorities);
+    }
+
+    private void trust(String file, TestCertificates.Issued... authorities) throws Exception {
+        replace(file + ".crt", TestCertificates.pem(java.util.Arrays.stream(authorities)
                 .map(TestCertificates.Issued::certificate).toArray(java.security.cert.X509Certificate[]::new)));
     }
 
     private void certify(int node, TestCertificates.Request request) throws Exception {
+        certify("node-" + node, request);
+    }
+
+    private void certify(String file, TestCertificates.Request request) throws Exception {
         request.make().write(directory, "fresh");
         for (String kind : List.of(".crt", ".key")) {
-            replace("node-" + node + kind, Files.readString(directory.resolve("fresh" + kind)));
+            replace(file + kind, Files.readString(directory.resolve("fresh" + kind)));
         }
     }
 
@@ -745,6 +758,105 @@ class NodeProgramIT {
             assertTrue(said(0).contains(nextCa) && !said(0).contains(oldCa), said(0));
             assertTrue(health(0, "/metrics").body().contains("\nhisardb_peer_certificate_files_usable 1\n"));
             System.out.println("M3-04c longest pause of a range in the third step " + load.longestMillis() + " ms");
+            load.close();
+            for (var written : load.acknowledged.entrySet()) {
+                assertEquals(written.getValue(), get(written.getKey()), written.getKey());
+            }
+        }
+    }
+
+    /** M3-04d: clients and nodes prove themselves to each other, and both CAs are exchanged while clients write. */
+    @Test
+    void clientsAndNodesExchangeTheirCertificatesUnderLoad() throws Exception {
+        tls = true;
+        clientTls = true;
+        var peers = TestCertificates.ca();
+        var ofClients = TestCertificates.ca();
+        var ofNodes = TestCertificates.ca();
+        for (int n = 0; n < NODES; n++) {
+            trust(n, peers);
+            certify(n, peers.issue("node-" + n));
+            trust("clients-" + n, ofClients);
+            certify("serving-" + n, ofNodes.issue("node-" + n).usages(TestCertificates.SERVERS));
+        }
+        trust("nodes", ofNodes);
+        certify("client", ofClients.issue("me").usages(TestCertificates.CLIENTS));
+        configure();
+        found(0);
+        awaitReady();
+        // Without a certificate nobody is heard.
+        for (int g = 0; g < RANGES; g++) {
+            assertEquals(0, led(g % NODES), "in the clear");
+        }
+        var files = io.github.hisardb.client.NodeTls.read(directory.resolve("client.crt"), directory.resolve("client.key"),
+                directory.resolve("nodes.crt"));
+        var places = new HashMap<String, String>();
+        for (int n = 0; n < NODES; n++) {
+            places.put("node-" + n, "localhost:" + clientPorts[n]);
+        }
+        var nodesByName = new io.github.hisardb.client.NodeChannels(places, files);
+        connected.add(nodesByName);
+        for (int n = 0; n < NODES; n++) {
+            channels[n] = nodesByName.to("node-" + n).orElseThrow();
+        }
+        String oldCa = ofClients.certificate().getSubjectX500Principal().getName();
+        try (var load = new Load()) {
+            load.slow = true;
+            load.awaitWrites();
+            awaitPreferredLeaders();
+            String leaders = leaders();
+            awaitSaid(0, "certificate of node-2 for clients: ends at", "CA of the clients " + oldCa,
+                    "node-1 (1 connection of a client)");
+            load.longestMillis();
+
+            // The CA of the clients: first the nodes trust both, then the client changes, then the old one goes.
+            var nextOfClients = TestCertificates.ca();
+            for (int n = 0; n < NODES; n++) {
+                trust("clients-" + n, ofClients, nextOfClients);
+                await(n, "node-" + n + " uses new files for its connections to clients", 0);
+            }
+            certify("client", nextOfClients.issue("me").usages(TestCertificates.CLIENTS));
+            // The client looks every 10 s. Its connections stay as they are until a node ends them.
+            Thread.sleep(12_000);
+            awaitSaid(0, "node-0 (1 connection of a client)");
+            for (int n = 0; n < NODES; n++) {
+                trust("clients-" + n, nextOfClients);
+                await(n, "it trusts 1 CAs", 0);
+            }
+            load.awaitWrites();
+            awaitSaid(0, "CA of the clients " + nextOfClients.certificate().getSubjectX500Principal().getName(),
+                    "node-1 (1 connection of a client)");
+            assertFalse(said(0).contains(oldCa), said(0));
+            for (int n = 0; n < NODES; n++) {
+                assertEquals(1, lines(n, "A client is refused, and its connection ends"), text(n));
+            }
+            assertEquals(leaders, leaders());
+            System.out.println("M3-04d longest pause of a range while the CA of the clients was exchanged "
+                    + load.longestMillis() + " ms");
+
+            // The CA of the nodes: first the client trusts both, then the nodes change, then the old one goes.
+            var nextOfNodes = TestCertificates.ca();
+            trust("nodes", ofNodes, nextOfNodes);
+            Thread.sleep(12_000);
+            for (int n = 0; n < NODES; n++) {
+                certify("serving-" + n, nextOfNodes.issue("node-" + n).usages(TestCertificates.SERVERS));
+            }
+            for (int n = 0; n < NODES; n++) {
+                await(n, "node-" + n + " uses new files for its connections to clients", 2);
+            }
+            trust("nodes", nextOfNodes);
+            Thread.sleep(12_000);
+            load.awaitWrites();
+            assertEquals(java.util.Optional.empty(), nodesByName.problem());
+            assertEquals(leaders, leaders());
+            System.out.println("M3-04d longest pause of a range while the CA of the nodes was exchanged "
+                    + load.longestMillis() + " ms");
+            assertTrue(health(0, "/metrics").body().contains("\nhisardb_client_certificate_files_usable 1\n"));
+
+            // The CA of the other nodes would let clients in as nodes.
+            trust("clients-0", nextOfClients, peers);
+            await(0, "is not separate from the CA of the nodes", 0);
+            awaitSaid(1, "certificate of node-0 for clients", "the new files cannot be used: The CA of the clients");
             load.close();
             for (var written : load.acknowledged.entrySet()) {
                 assertEquals(written.getValue(), get(written.getKey()), written.getKey());

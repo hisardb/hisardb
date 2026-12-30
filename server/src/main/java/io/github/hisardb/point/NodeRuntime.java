@@ -60,11 +60,14 @@ public final class NodeRuntime {
      * @param places gives the places of a node, in the order in which they are tried, or nothing if it is not known
      * @param peerHost where the node listens for others. Anything but 127.0.0.1 needs {@code peerTls}
      * @param peerTls how the nodes prove who they are, or null if all are on this host
+     * @param clientHost where the node listens for clients. Anything but 127.0.0.1 needs {@code clientTls}
+     * @param clientTls how the node and its clients prove who they are, or null if all clients are on this host
      * @param health where the node listens for probes. Unlike the other endpoints it may be outside loopback
      */
     public record Settings(String node, Path data, KeyspaceMap map, java.util.Set<String> nodes,
             java.util.function.Function<String, List<java.net.InetSocketAddress>> places, String peerHost, int peerPort,
-            PeerTls peerTls, int clientPort, java.net.InetSocketAddress health, Limits limits) {
+            PeerTls peerTls, String clientHost, int clientPort, ClientTls clientTls, java.net.InetSocketAddress health,
+            Limits limits) {
         public Settings {
             Objects.requireNonNull(node, "node");
             Objects.requireNonNull(data, "data");
@@ -74,6 +77,11 @@ public final class NodeRuntime {
             nodes = java.util.Set.copyOf(nodes);
             Objects.requireNonNull(places, "places");
             Objects.requireNonNull(peerHost, "peerHost");
+            Objects.requireNonNull(clientHost, "clientHost");
+        }
+
+        private java.net.InetSocketAddress clients() {
+            return new java.net.InetSocketAddress(clientHost, clientPort);
         }
     }
 
@@ -96,6 +104,8 @@ public final class NodeRuntime {
     private volatile NodeStatus status;
     /** Null if all nodes are on this host and prove nothing. */
     private volatile PeerRenewal renewal;
+    /** Null if clients prove nothing, because all of them are on this host. */
+    private final ClientIdentity identity;
     /**
      * Bound to the port of the clients, without listening, until the node serves them. It finds a process that listens there
      * at the start. On Linux another one can still take the port later. Guarded by this.
@@ -111,6 +121,7 @@ public final class NodeRuntime {
 
     public NodeRuntime(Settings settings) {
         this.settings = Objects.requireNonNull(settings, "settings");
+        this.identity = settings.clientTls() == null ? null : new ClientIdentity(settings.clientTls());
     }
 
     /** Why no node with this map can have these limits, or null. It writes nothing. */
@@ -201,15 +212,18 @@ public final class NodeRuntime {
         if (renewal != null) {
             renewal.start();
         }
+        if (settings.clientTls() != null) {
+            new CertificateWatch(settings.clientTls().files(), settings.node(), "clients").start("hisardb-client-certificates");
+        }
         // Before the voters start, so that a probe can tell a long start from a dead process.
         listen("probes on " + settings.health(), () -> HealthServer.open(settings.health(), status::missing, this::metrics));
         listen("commands in " + settings.data(), () -> ControlSocket.open(settings.data(), this::command));
         // A conflict has to show now, and not when the cluster has just been founded.
-        listen("clients on port " + settings.clientPort(), () -> {
+        listen("clients on " + settings.clients(), () -> {
             var held = new java.net.Socket();
             // Connections of the process before may still be closing.
             held.setReuseAddress(true);
-            held.bind(new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), settings.clientPort()));
+            held.bind(settings.clients());
             return clientPort = held;
         });
         if (mark.held().founding() != null) {
@@ -269,11 +283,11 @@ public final class NodeRuntime {
                 clientPort = null;
             }
             try {
-                clients = host.serve(Clock.systemUTC(), settings.clientPort());
+                clients = host.serve(Clock.systemUTC(), settings.clients(), identity);
             } catch (IOException failed) {
                 // It touches no file. On Linux the failure of gRPC is no SocketException, and it is not kept as the cause,
                 // which would count as an I/O error of the disk.
-                throw new StorageErrors.CheckFailed("The node cannot listen for clients on port " + settings.clientPort()
+                throw new StorageErrors.CheckFailed("The node cannot listen for clients on " + settings.clients()
                         + ": " + failed + (failed.getCause() == null ? "" : ", " + failed.getCause()));
             }
         } catch (IOException failed) {
@@ -335,20 +349,30 @@ public final class NodeRuntime {
         }
     }
 
-    private io.github.hisardb.v1.PeerCertificates certificates() {
-        var tls = settings.peerTls();
-        if (tls == null) {
-            return null;
+    /** Only the certificates are set. */
+    private io.github.hisardb.v1.NodeStatusResponse certificates() {
+        var shown = io.github.hisardb.v1.NodeStatusResponse.newBuilder();
+        if (settings.peerTls() != null) {
+            shown.setCertificates(certificates(settings.peerTls().files(), host.inbound().authorities())
+                    .putAllNotRenewed(renewal.waiting()));
         }
-        String problem = tls.problem();
-        var shown = io.github.hisardb.v1.PeerCertificates.newBuilder().setEndsAtSeconds(tls.loaded().ends.getEpochSecond())
-                .setProblem(problem == null ? "" : problem).putAllNotRenewed(renewal.waiting());
-        for (var authority : host.inbound().authorities()) {
+        if (settings.clientTls() != null) {
+            shown.setClientCertificates(certificates(settings.clientTls().files(), identity.authorities()));
+        }
+        return shown.build();
+    }
+
+    private static io.github.hisardb.v1.PeerCertificates.Builder certificates(io.github.hisardb.tls.TlsFiles files,
+            List<Inbound.Authority> authorities) {
+        String problem = files.problem();
+        var shown = io.github.hisardb.v1.PeerCertificates.newBuilder().setEndsAtSeconds(files.loaded().ends.getEpochSecond())
+                .setProblem(problem == null ? "" : problem);
+        for (var authority : authorities) {
             shown.addAuthorities(io.github.hisardb.v1.PeerAuthority.newBuilder().setName(authority.name())
                     .setSha256(authority.sha256()).setEndsAtSeconds(authority.ends().getEpochSecond())
                     .addAllNeededBy(authority.neededBy()));
         }
-        return shown.build();
+        return shown;
     }
 
     /** In the text format of Prometheus. */
@@ -380,6 +404,15 @@ public final class NodeRuntime {
             metric(text, "hisardb_peer_connections_not_renewed", "gauge",
                     "The number of nodes to which this one may have connections from before a renewal.",
                     Map.of("", (long) renewal.waiting().size()));
+        }
+        if (settings.clientTls() != null) {
+            var files = settings.clientTls().files();
+            metric(text, "hisardb_client_certificate_end_timestamp_seconds", "gauge",
+                    "When no client believes this node any more, because its certificate has ended. Its CA may end before.",
+                    Map.of("", files.loaded().ends.getEpochSecond()));
+            metric(text, "hisardb_client_certificate_files_usable", "gauge",
+                    "Whether the files for connections of clients are in use as they are now.",
+                    Map.of("", files.problem() == null ? 1L : 0L));
         }
         return text.toString();
     }

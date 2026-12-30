@@ -2,7 +2,7 @@
 
 One process is one node. It reads one YAML file, recovers the voters in its data directory and serves the other nodes and clients. The decisions are in [ADR 0015](../adr/0015-nodes-on-separate-hosts.md).
 
-**What is missing.** Clients have no TLS yet (M3-04d), so `clients.listen` has to be on `127.0.0.1` and only programs on the same host reach a node. Nodes on other hosts need [certificates](#certificates-between-nodes). There is no command that replaces a voter (M3-09), and no package or image.
+**What is missing.** Nodes on other hosts need [certificates](#certificates-between-nodes), and so do [clients](#certificates-for-clients). There is no command that replaces a voter (M3-09), and no package or image.
 
 ```
 java --enable-native-access=ALL-UNNAMED -cp <class path> io.github.hisardb.node.HisarDb check /etc/hisardb/node.yaml
@@ -44,6 +44,7 @@ memory:
 - `memory` may have `blockCacheBytes`, `memtableBytes` (512 MiB each) and `logCacheBytes` (256 MiB). All voters of the node share them. This is not all that the process needs.
 - `health.listen` may be outside `127.0.0.1`. It has no TLS and no password, so only those who watch the cluster should reach it.
 - Without `peers.tls` all places of nodes have to be on `127.0.0.1`, and `peers.listen` has to be one of the places of this node.
+- Without `clients.tls`, `clients.listen` has to be on `127.0.0.1`.
 - Nothing unknown is accepted. A reserve that is too small for the log of a voter is refused here and not when the voter starts.
 
 ## Certificates between nodes
@@ -93,6 +94,28 @@ If the old CA leaves too early, the others refuse a node that still uses its old
 
 **Limits.** A node refuses a caller whose CA has left its file. But it goes on with a connection that it opened itself while the other node still shows a certificate of that CA: `status` names that node below `are not renewed`, and the connection is replaced as soon as a new one works. So after an exchange because of a stolen key, look for that line and restart the node that shows it. A removed CA does not cut the answer to a request that is under way, for example a checkpoint that is being copied. To shut out one stolen key, exchange the CA: there is no list of revoked certificates.
 
+## Certificates for clients
+
+With `clients.tls` clients may be on any host, and each needs a certificate. No setting turns that off:
+
+```yaml
+clients:
+  listen: "0.0.0.0:7500"
+  tls: {certificate: "/etc/hisardb/client/tls.crt", key: "/etc/hisardb/client/tls.key", ca: "/etc/hisardb/client/ca.crt"}
+```
+
+- **The certificate is another one than between nodes.** It has the ID of the node as a DNS name too, but is only for servers: `serverAuth`, and not `clientAuth`. The certificate of a client is only for clients. One without usages, with `anyExtendedKeyUsage`, for both, or with the right to sign others is refused on both sides. So nobody passes as a node with the certificate of a client.
+- `ca` has the CAs of the **clients**. The clients have a file with the CA of the node ([connecting a client](connecting.md)).
+- **Use a CA for the certificates of the nodes that signs nothing else.** Then a mistake with the certificate of a client does no harm, also if a client in another language does not check the usages.
+- The CAs of the clients must be separate from those in `peers.tls`: none of one side may be one of the other, have the same key or sign for it. A client could otherwise make itself a node. The node checks this whenever one of the files changes.
+- **Whoever has a certificate of a CA in `ca` can read and write everything.**
+
+New files are loaded as [between nodes](#renew-certificates), and `status`, the log and the metrics `hisardb_client_certificate_…` tell about them. The end of the CA of the node itself is not known here, because only the clients have that CA.
+
+**Exchange the CA of the clients:** put both into `ca` on all nodes, give the clients new certificates, and take the old one out. A client goes on with its open connection and its old certificate until then. `status` shows how many connections need a CA. **It cannot know clients that are not connected now.** When the old CA is gone, a client is refused at its next call and connects anew; its calls that were under way may end with `UNAVAILABLE`.
+
+**Exchange the CA of the nodes:** first all clients trust both, then the nodes get new certificates, then the clients drop the old CA. The nodes do not see whether all clients are ready.
+
 ## Move nodes to other addresses
 
 What is on disk names a node only by its ID, never by a host or port. So all addresses can change without a new voter:
@@ -134,7 +157,7 @@ A voter that does not start is named in that line and in the log, and the others
 | --- | --- |
 | `/live` | 200 as long as the process answers, also in a group without a majority: a restart would not help |
 | `/ready` | 200 when the node has caught up since its start. Otherwise 503 with one reason per line, in fixed words. `hisardb status` shows the text of a failure |
-| `/metrics` | The text format of Prometheus: whether the node is ready and serves clients, and for each voter whether it serves and leads, its group, and the last log entry that it knows as committed and has applied. With certificates between nodes also `hisardb_peer_certificate_end_timestamp_seconds`, `hisardb_peer_certificate_files_usable` and `hisardb_peer_connections_not_renewed`. The last one also counts a node that is gone, until this node restarts |
+| `/metrics` | The text format of Prometheus: whether the node is ready and serves clients, and for each voter whether it serves and leads, its group, and the last log entry that it knows as committed and has applied. With certificates between nodes also `hisardb_peer_certificate_end_timestamp_seconds`, `hisardb_peer_certificate_files_usable` and `hisardb_peer_connections_not_renewed`. The last one also counts a node that is gone, until this node restarts. With certificates for clients also `hisardb_client_certificate_end_timestamp_seconds` and `hisardb_client_certificate_files_usable` |
 
 A node is ready when
 
@@ -185,10 +208,12 @@ After 30 s the process ends as if killed. That loses nothing, but the next start
 | A node is ready only when it has caught up, and what makes it unready | `ReadinessTest` |
 | A disk is lost, another node takes its voters, and then all nodes restart one after the other: each is ready again, and `status` says no while one is away or a follower gets nothing. A node whose voter was replaced is ready, also after a restart | `NodeStatusIT` |
 | No certificate, one of another CA, an ended one, one for clients only, one without usages, one that a node has signed, and no TLS: refused by every method of the peer port. So is a node that names another one as the sender. The test compares the methods that it tries with those that are offered | `PeerTlsIT` |
-| A node sends nothing to a server with such a certificate, or with one for another node. Files that the others would refuse are refused at the start. No session is resumed, and TLS 1.2 is refused | `PeerTlsTest` |
+| A node sends nothing to a server with such a certificate, or with one for another node. Files that the others would refuse are refused at the start. No session is resumed, neither by a node that is called nor by one that calls, and TLS 1.2 is refused | `PeerTlsTest` |
 | Three processes with a certificate each move to other host names and ports under load, without a new voter or a lost write | `NodeProgramIT` |
 | All certificates and the CA are exchanged under load, first in the wrong order: no acknowledged write is lost and no range gets another leader. A CA that leaves too early cuts off one node until it has its new certificate. Certificates of all nodes end and all connections break: the ranges stop, and new files heal them without a restart | `NodeProgramIT` |
 | Files that do not fit together are not loaded. A caller whose CA has left the file is refused by every method on an open connection, also in the middle of a stream. An open connection outlives its certificates | `PeerTlsTest`, `PeerTlsIT` |
+| A node believes only clients: a certificate that is also for servers, without usages, for anything, that may sign others or is of another CA is refused, and so are files with such a certificate of the node, or with a CA that is not separate from those of the nodes. When a CA leaves the file, an open connection is refused at its next message and ends. A client sends nothing to a server that is not the node | `ClientTlsTest`, `NodeChannelsTest` |
+| Both CAs between clients and three nodes are exchanged while clients write: no acknowledged write is lost and no range gets another leader | `NodeProgramIT` |
 | Snapshots over several groups go on while all connections are replaced | `SnapshotRoundsIT` |
 | `/live`, `/ready`, `/metrics` and `status` of real processes; each node is stopped and killed as soon as all are ready | `NodeProgramIT` |
 | All peer ports change in two rounds of restarts under load: no write is lost and no voter is replaced. A place that leads to another node is refused, and both logs name the IDs. Places that are closed, silent or another node are passed over | `NodeProgramIT`, `NodePlacesTest` |

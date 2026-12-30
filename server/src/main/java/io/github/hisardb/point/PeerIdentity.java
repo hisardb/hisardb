@@ -224,7 +224,7 @@ final class PeerIdentity implements ServerInterceptor {
         return new ServerCall.Listener<>() {};
     }
 
-    private <Req> ServerCall.Listener<Req> anew(ServerCall<Req, ?> call, PeerInbound.Connection connection) {
+    private <Req> ServerCall.Listener<Req> anew(ServerCall<Req, ?> call, Inbound.Connection connection) {
         LOG.log(System.Logger.Level.DEBUG, () -> localId + " refused a call of " + (connection == null ? "nobody"
                 : connection.names) + ", whose CA it trusts no more");
         var trailers = new Metadata();

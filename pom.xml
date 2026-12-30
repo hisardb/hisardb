@@ -11,6 +11,7 @@
 
     <modules>
         <module>protocol</module>
+        <module>client</module>
         <module>ratis-patch</module>
         <module>server</module>
     </modules>

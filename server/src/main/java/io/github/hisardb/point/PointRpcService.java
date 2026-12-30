@@ -108,11 +108,23 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     static Server startLoopback(PointServiceGrpc.PointServiceImplBase service, int port, ServerInterceptor... interceptors)
             throws IOException {
-        var builder = NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), port))
-                .maxInboundMessageSize(PointCommand.MAX_MESSAGE_BYTES)
+        return start(service, new InetSocketAddress(InetAddress.getLoopbackAddress(), port), null, interceptors);
+    }
+
+    /** @param identity what clients have to prove, or null, which is only for loopback */
+    static Server start(PointServiceGrpc.PointServiceImplBase service, InetSocketAddress at, ClientIdentity identity,
+            ServerInterceptor... interceptors) throws IOException {
+        if (identity == null && !at.getAddress().isLoopbackAddress()) {
+            throw new IllegalArgumentException("Without TLS clients are served only on loopback, not on " + at);
+        }
+        var builder = NettyServerBuilder.forAddress(at).maxInboundMessageSize(PointCommand.MAX_MESSAGE_BYTES)
                 .addService(service);
         for (ServerInterceptor interceptor : interceptors) {
             builder.intercept(interceptor);
+        }
+        if (identity != null) {
+            // The last one is asked first.
+            identity.guard(builder);
         }
         return builder.build().start();
     }

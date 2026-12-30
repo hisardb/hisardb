@@ -26,9 +26,11 @@ message NodeStatusResponse {
   repeated VoterState voters = 3;
   // Not set if all nodes are on one host and prove nothing.
   PeerCertificates certificates = 4;
+  // Those towards clients. not_renewed stays empty: a client connects by itself. Not set without TLS for clients.
+  PeerCertificates client_certificates = 5;
 }
 
-// The certificates that the node uses towards other nodes (ADR 0015 decision 3).
+// The certificates that the node uses towards other nodes or towards clients (ADR 0015 decision 3).
 message PeerCertificates {
   // When nobody believes the node any more, because its certificate or its CA has ended. Seconds since 1970.
   int64 ends_at_seconds = 1;
@@ -45,7 +47,8 @@ message PeerAuthority {
   // SHA-256 of the certificate, in hexadecimal digits.
   string sha256 = 2;
   int64 ends_at_seconds = 3;
-  // What of this node and of its open connections has no path to a CA of the file without this one.
+  // What of this node and of its open connections has no path to a CA of the file without this one. For the CA of clients
+  // only the number of their connections.
   repeated string needed_by = 4;
 }
 

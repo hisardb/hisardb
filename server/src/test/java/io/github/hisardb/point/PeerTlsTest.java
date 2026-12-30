@@ -66,12 +66,12 @@ class PeerTlsTest {
         NodePlaces.PROCESS.configure(node -> List.of());
     }
 
-    private PeerTls read(String node, String certificate, String key) throws PeerTls.InvalidTls {
+    private PeerTls read(String node, String certificate, String key) throws io.github.hisardb.tls.InvalidTls {
         return PeerTls.read(node, directory.resolve(certificate), directory.resolve(key), directory.resolve("ca.crt"));
     }
 
     private void refused(String why, String node, String certificate, String key) {
-        var refused = assertThrows(PeerTls.InvalidTls.class, () -> read(node, certificate, key));
+        var refused = assertThrows(io.github.hisardb.tls.InvalidTls.class, () -> read(node, certificate, key));
         assertTrue(refused.getMessage().contains(why), refused.getMessage());
     }
 

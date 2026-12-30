@@ -51,7 +51,7 @@ One certificate with the IDs of all nodes works as well. It is easier in Kuberne
 
 In the experiment three voters that simply connected anew, with a certificate that the others did not trust yet, had no leader any more.
 
-**Old keys.** Both endpoints accept only TLS 1.3 and give no session tickets. With tickets, or with TLS 1.2, an old key got in after its CA was removed, because a resumed session is not checked again.
+**Old keys.** Both endpoints accept only TLS 1.3 and give no session tickets. With tickets, or with TLS 1.2, an old key got in after its CA was removed, because a resumed session is not checked again. The side that connects resumes none either: gRPC keeps sessions by default, and a server with a stolen key could give tickets and go on after its CA was removed (shown by a test in M3-04d).
 
 **A sender whose CA is no longer trusted** is refused at its next message, also on a connection that is open. The status is `UNAVAILABLE`, so that the sender connects anew. With `PERMISSION_DENIED` it stays on the old connection, and in the experiment the voters then had no leader until somebody intervened. Everything that keeps a connection for long has to follow this rule: Ratis through `PeerReturn`, `PeerChannels`, and `SnapshotPeers`, which today keeps a connection until it breaks.
 

@@ -1122,9 +1122,14 @@ final class RatisPointHost implements AutoCloseable {
         return HostRpcService.startLoopback(this, map, clock, scanPageLimit, scanRpc, interceptors);
     }
 
-    /** As {@link #serveLoopback}, on the given port. */
-    Server serve(Clock clock, int port) throws IOException {
-        return HostRpcService.startLoopback(this, Objects.requireNonNull(map, "map"), clock, scanPageLimit, scanRpc, port);
+    /**
+     * As {@link #serveLoopback}, at the given address.
+     *
+     * @param identity what clients have to prove, or null, which is only for loopback
+     */
+    Server serve(Clock clock, java.net.InetSocketAddress at, ClientIdentity identity) throws IOException {
+        return PointRpcService.start(new HostRpcService(this, Objects.requireNonNull(map, "map"), clock, scanPageLimit,
+                scanRpc), at, identity);
     }
 
     /** How many voters are here, whatever their state is. */

@@ -106,13 +106,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     static Server startLoopback(RatisPointHost host, KeyspaceMap map, Clock clock, int scanPageLimit,
             boolean scans, ServerInterceptor... interceptors) throws IOException {
-        return startLoopback(host, map, clock, scanPageLimit, scans, 0, interceptors);
-    }
-
-    static Server startLoopback(RatisPointHost host, KeyspaceMap map, Clock clock, int scanPageLimit,
-            boolean scans, int port, ServerInterceptor... interceptors) throws IOException {
-        return PointRpcService.startLoopback(new HostRpcService(host, map, clock, scanPageLimit, scans), port,
-                interceptors);
+        return PointRpcService.startLoopback(new HostRpcService(host, map, clock, scanPageLimit, scans), interceptors);
     }
 
     @Override
