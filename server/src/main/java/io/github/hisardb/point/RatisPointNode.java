@@ -231,18 +231,13 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         if (incarnation.size() != PointCommand.IDENTITY_BYTES || group.getPeer(localId) == null) {
             throw new IllegalArgumentException("A 16-byte incarnation and a local voter in the group are required");
         }
-        var ports = new HashSet<Integer>();
-        for (RaftPeer peer : group.getPeers()) {
-            if (peer.getStartupRole() != RaftPeerRole.FOLLOWER || !ports.add(loopbackPort(peer))) {
-                throw new IllegalArgumentException("Every voter must have a distinct local peer port");
-            }
-        }
+        int port = requireAddresses(group, localId, hosting == null ? null : hosting.peers());
         if (hosting != null) {
-            hosting.peers().requireRoom(group, loopbackPort(group.getPeer(localId)));
+            hosting.peers().requireRoom(group);
         }
         boolean existing = option == StartupOption.RECOVER;
         Path log = directory.resolve("raft");
-        var raftProperties = properties(log, loopbackPort(group.getPeer(localId)), tuning);
+        var raftProperties = properties(log, port, tuning);
         // Before anything is written, so that a refused new voter leaves nothing behind.
         var limits = hosting == null ? ProcessLimits.single(raftProperties) : hosting.limits();
         var volumeCheck = requireVolume(directory, raftProperties, limits, limitsKey(group, ownership), !existing);
@@ -2625,6 +2620,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      */
     static final String CHECKPOINT_TRANSFER_KEY = "hisardb.point.checkpoint.transfer";
 
+    /** The addresses of voters are the IDs of their nodes, and {@link NodePlaces} knows where these are. */
+    static final String NAMED_PEERS_KEY = "hisardb.point.peer.named";
+
     /**
      * Internal switch, read from the Ratis properties that a test tuning sets. It lets the leader's installation
      * notification reach the follower and runs the install attempt. On by default in the reference profile (M1-08);
@@ -3104,8 +3102,39 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 && properties.getBoolean(CHECKPOINT_TRANSFER_KEY, true);
     }
 
-    /** Why no voter of this build can start in a group with a voter at {@code address}, or null. */
-    static String unusable(String address) {
+    /** The port of this voter. Either all addresses are the IDs of the nodes, or all are places on this host. */
+    private static int requireAddresses(RaftGroup group, RaftPeerId localId, PeerServer server) {
+        boolean named = server != null && server.namesPeers();
+        var ports = new HashSet<Integer>();
+        for (RaftPeer peer : group.getPeers()) {
+            boolean fits = named ? NodePlaces.address(peer.getId().toString()).equals(peer.getAddress())
+                    : ports.add(loopbackPort(peer));
+            if (peer.getStartupRole() != RaftPeerRole.FOLLOWER || !fits) {
+                throw new IllegalArgumentException(named
+                        ? "The address of the voter on " + peer.getId() + " must be the ID of its node, not " + peer.getAddress()
+                        : "Every voter must have a distinct local peer port");
+            }
+        }
+        if (named) {
+            return server.port();
+        }
+        int port = loopbackPort(group.getPeer(localId));
+        if (server != null && server.port() != port) {
+            throw new IllegalArgumentException("The voter's peer port is not the port of its server");
+        }
+        return port;
+    }
+
+    /**
+     * Why no voter of this build can start in a group with a voter at {@code address}, or null. With {@code named} the
+     * nodes know each other by their IDs.
+     */
+    static String unusable(String address, boolean named) {
+        String node = NodePlaces.nodeOf(address);
+        if (named) {
+            return node == null ? "The address is not the ID of a node"
+                    : NodePlaces.PROCESS.knows(node) ? null : "The configuration does not say where the node is";
+        }
         try {
             loopbackPort(RaftPeer.newBuilder().setId("any").setAddress(address).build());
             return null;

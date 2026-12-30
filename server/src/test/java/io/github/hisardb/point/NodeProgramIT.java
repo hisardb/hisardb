@@ -93,24 +93,35 @@ class NodeProgramIT {
             healthPorts[n] = sockets.get(3 * n + 2).getLocalPort();
         }
         for (int n = 0; n < NODES; n++) {
-            Files.writeString(directory.resolve("node-" + n + ".yaml"), """
-                    version: 1
-                    node: "node-%d"
-                    data: "%s/data-%d"
-                    map: {file: "%s", digest: "%s"}
-                    peers:
-                      listen: "127.0.0.1:%d"
-                      addresses: {node-0: ["127.0.0.1:%d"], node-1: ["127.0.0.1:%d"], node-2: ["127.0.0.1:%d"]}
-                    clients: {listen: "127.0.0.1:%d"}
-                    health: {listen: "127.0.0.1:%d"}
-                    """.formatted(n, directory, n, file, HexFormat.of().formatHex(map.digest().toByteArray()),
-                    peerPorts[n], peerPorts[0], peerPorts[1], peerPorts[2], clientPorts[n],
-                    healthPorts[n]));
+            write(n, List.of(peerPorts[0]), List.of(peerPorts[1]), List.of(peerPorts[2]));
             channels[n] = NettyChannelBuilder.forAddress("127.0.0.1", clientPorts[n]).usePlaintext().disableRetry().build();
         }
         for (var socket : sockets) {
             socket.close();
         }
+    }
+
+    /** The configuration of a node. {@code places} has the ports at which it looks for each node. */
+    @SafeVarargs
+    private void write(int n, List<Integer>... places) throws IOException {
+        var addresses = new ArrayList<String>();
+        for (int other = 0; other < NODES; other++) {
+            addresses.add("node-" + other + ": [" + String.join(", ",
+                    places[other].stream().map(port -> "\"127.0.0.1:" + port + "\"").toList()) + "]");
+        }
+        Files.writeString(directory.resolve("node-" + n + ".yaml"), """
+                version: 1
+                node: "node-%d"
+                data: "%s/data-%d"
+                map: {file: "%s", digest: "%s"}
+                peers:
+                  listen: "127.0.0.1:%d"
+                  addresses: {%s}
+                clients: {listen: "127.0.0.1:%d"}
+                health: {listen: "127.0.0.1:%d"}
+                """.formatted(n, directory, n, directory.resolve("map.yaml"),
+                HexFormat.of().formatHex(map.digest().toByteArray()), peerPorts[n], String.join(", ", addresses),
+                clientPorts[n], healthPorts[n]));
     }
 
     private static ByteString letter(int range) {
@@ -534,7 +545,7 @@ class NodeProgramIT {
         configure();
         var file = directory.resolve("node-0.yaml");
         String good = Files.readString(file);
-        for (String wrong : List.of(good.replace("node-0: [\"127", "node-0: [\"127.0.0.1:1\", \"127"),
+        for (String wrong : List.of(good.replaceFirst("node-0: \\[\"127[^\"]*", "node-0: [\"127.0.0.1:1"),
                 good.replace("health: {listen: \"127.0.0.1", "health: {listen: \"no-such-host.invalid"))) {
             assertFalse(wrong.equals(good));
             Files.writeString(file, wrong);
@@ -569,5 +580,151 @@ class NodeProgramIT {
         await(2, " serves clients on ", 0);
         awaitReady();
         awaitStatus(0, 0);
+    }
+
+    private void restart(int node) throws Exception {
+        nodes[node].destroy();
+        assertTrue(nodes[node].waitFor(40, TimeUnit.SECONDS), () -> "The node does not end: " + text(node));
+        assertEquals(0, nodes[node].exitValue(), () -> text(node));
+        start(node);
+    }
+
+    private void assertFirstGroups() throws Exception {
+        String metrics = health(0, "/metrics").body();
+        for (var range : map.ranges()) {
+            assertTrue(metrics.contains("\nhisardb_voter_group{range=\"" + range.groupId() + "\"} 1\n"),
+                    "no voter was replaced: " + metrics);
+        }
+    }
+
+    /** M3-04a: what is on disk names a node only by its ID. */
+    @Test
+    void allPortsOfTheNodesChangeInTwoRoundsOfRestarts() throws Exception {
+        configure();
+        found(0);
+        var sockets = new ArrayList<ServerSocket>();
+        var both = new ArrayList<List<Integer>>();
+        for (int n = 0; n < NODES; n++) {
+            sockets.add(new ServerSocket(0, 1, InetAddress.getLoopbackAddress()));
+            both.add(List.of(peerPorts[n], sockets.get(n).getLocalPort()));
+        }
+        for (var socket : sockets) {
+            socket.close();
+        }
+        try (var load = new Load()) {
+            load.slow = true;
+            for (int round = 0; round < 2; round++) {
+                for (int n = 0; n < NODES; n++) {
+                    awaitReady();
+                    awaitStatus(0, n);
+                    peerPorts[n] = both.get(n).get(round);
+                    write(n, both.get(0), both.get(1), both.get(2));
+                    load.awaitWrites();
+                    load.longestMillis();
+                    restart(n);
+                    load.awaitWrites();
+                    System.out.println("M3-04a round " + round + ", node " + n + ", longest pause of a range "
+                            + load.longestMillis() + " ms");
+                }
+            }
+            awaitReady();
+            awaitStatus(0, 0);
+            // The old places are not needed any more.
+            for (int n = 0; n < NODES; n++) {
+                write(n, List.of(peerPorts[0]), List.of(peerPorts[1]), List.of(peerPorts[2]));
+            }
+            restart(0);
+            awaitReady();
+            awaitStatus(0, 0);
+            assertFirstGroups();
+            load.close();
+            for (var written : load.acknowledged.entrySet()) {
+                assertEquals(written.getValue(), get(written.getKey()), written.getKey());
+            }
+        }
+    }
+
+    /** Without the check node-0 would count one node as two. */
+    @Test
+    void aPlaceThatLeadsToAnotherNodeIsRefusedAndBothLogsNameTheIds() throws Exception {
+        configure();
+        found(0);
+        awaitReady();
+        write(0, List.of(peerPorts[0]), List.of(peerPorts[2]), List.of(peerPorts[1]));
+        restart(0);
+        await(0, "The configuration says that the node node-1 is at", 0);
+        await(0, "but the node node-2 is there", 0);
+        await(2, "This is the node node-2, and ", 0);
+        assertTrue(lines(2, "for the node node-1 came here") > 0, text(2));
+        for (int g = 0; g < RANGES; g++) {
+            put((char) ('a' + g) + "-0", "v", g + 1);
+        }
+        assertEquals(1, command("status", 0), () -> said(0));
+
+        write(0, List.of(peerPorts[0]), List.of(peerPorts[1]), List.of(peerPorts[2]));
+        restart(0);
+        awaitReady();
+        awaitStatus(0, 0);
+    }
+
+    /** Ratis and HisarDB have connections of their own, and both have to get past places that are closed, silent or another node. */
+    @Test
+    void theLastPlaceOfANodeIsUsedIfTheOthersDoNotLeadToIt() throws Exception {
+        configure();
+        found(0);
+        final int closed;
+        try (var socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            closed = socket.getLocalPort();
+        }
+        try (var silent = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+                var other = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            Thread.ofVirtual().start(() -> forward(other, peerPorts[2]));
+            awaitReady();
+            write(0, List.of(peerPorts[0]),
+                    List.of(closed, silent.getLocalPort(), other.getLocalPort(), peerPorts[1]), List.of(peerPorts[2]));
+            restart(0);
+            awaitReady();
+            awaitStatus(0, 0);
+            // The leadership goes back to the preferred node after a minute.
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(150);
+            while (!leadsItsRange()) {
+                assertTrue(System.nanoTime() < until, () -> text(0));
+                Thread.sleep(100);
+            }
+            // Now node-0 leads only if node-1 follows it.
+            nodes[2].destroyForcibly().waitFor();
+            long later = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            for (int i = 1; System.nanoTime() < later; i++) {
+                put("a-0", "v" + i, i);
+            }
+            assertTrue(leadsItsRange(), () -> text(0));
+            assertTrue(lines(0, "but the node node-2 is there") > 0, () -> text(0));
+        }
+    }
+
+    private boolean leadsItsRange() throws Exception {
+        return health(0, "/metrics").body().contains("\nhisardb_voter_leads{range=\"" + map.ranges().getFirst().groupId()
+                + "\"} 1\n");
+    }
+
+    private static void forward(ServerSocket from, int port) {
+        try {
+            while (true) {
+                var in = from.accept();
+                var out = new java.net.Socket(InetAddress.getLoopbackAddress(), port);
+                Thread.ofVirtual().start(() -> copy(in, out));
+                Thread.ofVirtual().start(() -> copy(out, in));
+            }
+        } catch (IOException closed) {
+            // The test is over.
+        }
+    }
+
+    private static void copy(java.net.Socket from, java.net.Socket to) {
+        try (from; to) {
+            from.getInputStream().transferTo(to.getOutputStream());
+        } catch (IOException closed) {
+            // One side has ended.
+        }
     }
 }

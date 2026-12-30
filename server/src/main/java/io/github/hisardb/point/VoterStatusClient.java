@@ -5,7 +5,6 @@ import io.github.hisardb.v1.VoterStatusRequest;
 import io.github.hisardb.v1.VoterStatusResponse;
 import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.MethodDescriptor;
 import io.grpc.stub.ClientCalls;
 import java.io.ByteArrayInputStream;
@@ -43,7 +42,7 @@ final class VoterStatusClient {
         try {
             var calls = new LinkedHashMap<String, Future<byte[]>>();
             targets.forEach((id, target) -> {
-                var channel = ManagedChannelBuilder.forTarget(target).usePlaintext().build();
+                var channel = PeerConnection.open(target);
                 channels.add(channel);
                 calls.put(id, ClientCalls.futureUnaryCall(channel.newCall(method(),
                         CallOptions.DEFAULT.withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS)), request));

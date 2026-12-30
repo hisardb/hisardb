@@ -9,7 +9,6 @@ import io.github.hisardb.v1.EndGroupResponse;
 import io.github.hisardb.v1.IdentifyRequest;
 import io.github.hisardb.v1.IdentifyResponse;
 import io.grpc.CallOptions;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ClientCalls;
 import java.io.ByteArrayInputStream;
@@ -151,7 +150,7 @@ final class Replacement {
     private static byte[] call(String method, String address, byte[] request, Duration deadline) throws IOException {
         final io.grpc.ManagedChannel channel;
         try {
-            channel = ManagedChannelBuilder.forTarget(address).usePlaintext().build();
+            channel = PeerConnection.open(address);
         } catch (IllegalArgumentException noAddress) {
             throw new Refused("gRPC cannot use the address " + address);
         }

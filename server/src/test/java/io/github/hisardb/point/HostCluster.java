@@ -38,9 +38,11 @@ final class HostCluster implements AutoCloseable {
 
     final Path directory;
     final ByteString incarnation = PointFaultCluster.newIncarnation();
-    final List<RaftPeer> peers = PointFaultCluster.newPeers();
+    /** With a keyspace map the address of a node is its ID, as in the program. {@link #place} says where it is. */
+    final List<RaftPeer> peers;
     final List<RaftGroup> groups;
-    final List<RaftPeer> spares = spares(peers);
+    final List<RaftPeer> spares;
+    private final Map<String, String> places = new java.util.HashMap<>();
     final RatisPointHost[] hosts = new RatisPointHost[HOSTS + SPARES];
     /** Fail stops that would have ended a host's process. */
     final List<String> processStops = new CopyOnWriteArrayList<>();
@@ -74,6 +76,18 @@ final class HostCluster implements AutoCloseable {
             properties.setLong(RatisPointNode.PREFERRED_LEADER_AFTER_KEY, 0);
             tuning.accept(properties);
         };
+        var local = PointFaultCluster.newPeers();
+        var localSpares = spares(local);
+        local.forEach(peer -> places.put(peer.getId().toString(), peer.getAddress()));
+        localSpares.forEach(peer -> places.put(peer.getId().toString(), peer.getAddress()));
+        // Nodes that do not exist.
+        places.put("a-new-node", "127.0.0.1:9");
+        places.put("another-new-node", "127.0.0.1:10");
+        this.peers = bounds.isEmpty() ? local : named(local);
+        this.spares = bounds.isEmpty() ? localSpares : named(localSpares);
+        if (!bounds.isEmpty()) {
+            configure(places);
+        }
         var made = new ArrayList<RaftGroup>();
         for (int g = 0; g < groupCount; g++) {
             made.add(RaftGroup.valueOf(RaftGroupId.randomId(), peers));
@@ -81,6 +95,30 @@ final class HostCluster implements AutoCloseable {
         this.groups = List.copyOf(made);
         this.maps = new KeyspaceMap[bounds.isEmpty() ? 0 : HOSTS];
         Arrays.fill(maps, bounds.isEmpty() ? null : map(bounds));
+    }
+
+    private static List<RaftPeer> named(List<RaftPeer> peers) {
+        return peers.stream().map(peer -> RaftPeer.newBuilder().setId(peer.getId())
+                .setAddress(NodePlaces.address(peer.getId().toString())).build()).toList();
+    }
+
+    /** Tells this process where the nodes are. */
+    static void configure(Map<String, String> places) {
+        NodePlaces.PROCESS.configure(node -> !places.containsKey(node) ? List.of()
+                : List.of(java.net.InetSocketAddress.createUnresolved("127.0.0.1", port(places.get(node)))));
+    }
+
+    Map<String, String> places() {
+        return Map.copyOf(places);
+    }
+
+    static int port(String place) {
+        return Integer.parseInt(place.substring(place.indexOf(':') + 1));
+    }
+
+    /** The host and the port at which the peer endpoint of the host listens. */
+    String place(int host) {
+        return places.get(id(host).toString());
     }
 
     KeyspaceMap mapOf(int host) {
@@ -262,8 +300,7 @@ final class HostCluster implements AutoCloseable {
     }
 
     private RatisPointHost open(int host) throws IOException {
-        String address = peer(host).getAddress();
-        int port = Integer.parseInt(address.substring(address.indexOf(':') + 1));
+        int port = port(place(host));
         FailStop stop = (reason, cause) -> {
             var text = new java.io.StringWriter();
             if (cause != null) {
@@ -274,6 +311,7 @@ final class HostCluster implements AutoCloseable {
         var opened = mapOf(host) == null
                 ? RatisPointHost.open(hostRoot(host), id(host), port, groups.size(), tuning, stop)
                 : RatisPointHost.open(hostRoot(host), id(host), port, mapOf(host), properties -> {
+                    properties.setBoolean(RatisPointNode.NAMED_PEERS_KEY, true);
                     if (host >= SPARE) {
                         properties.setInt(RatisPointHost.VOTERS_KEY, groups.size());
                     }
@@ -315,7 +353,7 @@ final class HostCluster implements AutoCloseable {
                 voters.add(new Succession.Voter(node, group.voters().get(node), peer.getAddress()));
             }
         }
-        voters.add(new Succession.Voter("a-new-node", VoterId.draw(), "127.0.0.1:9"));
+        voters.add(new Succession.Voter("a-new-node", VoterId.draw(), NodePlaces.address("a-new-node")));
         return new Succession(group.rangeId(), group.groupId(), java.util.UUID.randomUUID(), group.number() + 1, voters,
                 voters.getFirst().node());
     }

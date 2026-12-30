@@ -94,6 +94,7 @@ final class PeerReturn implements AutoCloseable {
         } catch (IOException | RuntimeException failure) {
             var code = Status.fromThrowable(failure).getCode();
             if (code != Status.Code.UNAVAILABLE && code != Status.Code.DEADLINE_EXCEEDED) {
+                NodePlaces.PROCESS.ratisAnswered(peer.toString());
                 if (missing.remove(peer)) {
                     LOG.log(System.Logger.Level.INFO, peer + " answers again");
                 }
@@ -103,6 +104,8 @@ final class PeerReturn implements AutoCloseable {
                 LOG.log(System.Logger.Level.INFO, peer + " does not answer (" + code + "), and a voter here sends requests to it. "
                         + "Its connection is replaced until it does");
             }
+            var trailers = Status.trailersFromThrowable(failure);
+            NodePlaces.PROCESS.ratisFailed(peer.toString(), trailers == null ? null : trailers.get(PeerIdentity.NODE));
             try {
                 rpc.handleException(peer, new IOException("No answer from " + peer, failure), true);
             } catch (RuntimeException closing) {

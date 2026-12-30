@@ -453,19 +453,20 @@ class ReplaceVoterIT {
             assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, goes, node, id, address,
                     UUID.randomUUID()))).contains("no copy"));
             assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, goes, node, id, "localhost:1234",
-                    group))).contains("mutual TLS"));
+                    group))).contains("not the ID of a node"));
             assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, goes, node, id, "nonsense", group)))
                     .contains("address"));
             assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, goes, node, VoterId.draw(), address,
                     group))).contains("another voter"));
             assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, goes, node, id,
-                    cluster.peer(stays).getAddress(), group))).contains("SHARED_NODE"));
+                    cluster.peer(stays).getAddress(), group))).contains("address of its node"));
             assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, goes, cluster.id(stays).toString(), id,
-                    address, group))).contains("SHARED_NODE"));
+                    cluster.peer(stays).getAddress(), group))).contains("SHARED_NODE"));
             assertTrue(refused(() -> knows.ask(leader, new Replacement.Wish(group, "nobody", node, id, address, group)))
                     .length() > 0);
             // These may pass, so they are no refusals.
-            assertTrue(open(() -> knows.ask(leader, new Replacement.Wish(group, goes, node, id, "127.0.0.1:9", group)))
+            assertTrue(open(() -> knows.ask(leader, new Replacement.Wish(group, goes, "a-new-node", id,
+                    NodePlaces.address("a-new-node"), group)))
                     .contains("did not answer"));
             assertTrue(open(() -> knows.ask(stays, good)).contains("does not lead"));
             assertTrue(open(() -> knows.ask(leader, new Replacement.Wish(UUID.randomUUID(), goes, node, id, address,

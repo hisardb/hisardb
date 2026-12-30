@@ -163,8 +163,7 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
                 ByteString.copyFrom(HexFormat.of().parseHex(digest)));
         String pattern = peers.has("address") ? peers.text("address") : null;
         var addresses = addresses(peers, pattern, map, node);
-        // The first place, because the others use only that one until M3-04.
-        if (!addresses.get(node).getFirst().equals(peerListen)) {
+        if (!addresses.get(node).contains(peerListen)) {
             throw new IllegalArgumentException("The other nodes would reach this one at " + addresses.get(node)
                     + ", and it listens on " + peerListen);
         }
@@ -231,11 +230,25 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
                 positive(memory, "memtableBytes"), positive(memory, "logCacheBytes"));
     }
 
-    /** What the running node needs. A node has one place until nodes find each other by their IDs (M3-04). */
+    /** Where a node is. One that the file does not name, because it is new, is where the pattern says. */
+    List<Place> places(String id) {
+        var named = addresses.get(id);
+        if (named != null || addressPattern == null || !KeyspaceMap.isNodeId(id)) {
+            return named == null ? List.of() : named;
+        }
+        try {
+            var place = Place.parse(addressPattern.replace(NODE, id), "The address of " + id);
+            requireLoopback(place, "The address of " + id);
+            return List.of(place);
+        } catch (IllegalArgumentException noPlace) {
+            return List.of();
+        }
+    }
+
+    /** What the running node needs. */
     NodeRuntime.Settings settings() {
-        var first = new HashMap<String, String>();
-        addresses.forEach((id, places) -> first.put(id, places.getFirst().toString()));
-        return new NodeRuntime.Settings(node, data, map, first, peerListen.port(), clientListen.port(),
+        return new NodeRuntime.Settings(node, data, map, addresses.keySet(), id -> places(id).stream()
+                .map(place -> java.net.InetSocketAddress.createUnresolved(place.host(), place.port())).toList(), peerListen.port(), clientListen.port(),
                 new java.net.InetSocketAddress(healthListen.host(), healthListen.port()), limits);
     }
 

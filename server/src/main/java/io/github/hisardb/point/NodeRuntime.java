@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -55,18 +56,21 @@ public final class NodeRuntime {
     /**
      * What a node needs to know.
      *
-     * @param addresses where this node and the others listen for each other, as {@code host:port}
+     * @param nodes all that the configuration names, this one included
+     * @param places gives the places of a node, in the order in which they are tried, or nothing if it is not known
      * @param health where the node listens for probes. Unlike the other endpoints it may be outside loopback
      */
-    public record Settings(String node, Path data, KeyspaceMap map, Map<String, String> addresses, int peerPort,
-            int clientPort, java.net.InetSocketAddress health, Limits limits) {
+    public record Settings(String node, Path data, KeyspaceMap map, java.util.Set<String> nodes,
+            java.util.function.Function<String, List<java.net.InetSocketAddress>> places, int peerPort, int clientPort,
+            java.net.InetSocketAddress health, Limits limits) {
         public Settings {
             Objects.requireNonNull(node, "node");
             Objects.requireNonNull(data, "data");
             Objects.requireNonNull(map, "map");
             Objects.requireNonNull(health, "health");
             Objects.requireNonNull(limits, "limits");
-            addresses = Map.copyOf(addresses);
+            nodes = java.util.Set.copyOf(nodes);
+            Objects.requireNonNull(places, "places");
         }
     }
 
@@ -168,10 +172,13 @@ public final class NodeRuntime {
         }
         var mark = ClusterMark.open(settings.data(), settings.map().incarnation(), any);
         var id = RaftPeerId.valueOf(settings.node());
+        NodePlaces.PROCESS.configure(settings.places());
+        var addresses = settings.nodes().stream().collect(java.util.stream.Collectors.toMap(node -> node,
+                NodePlaces::address));
         var opened = RatisPointHost.open(voters, id, settings.peerPort(), settings.map(),
                 properties -> tune(properties, settings.limits()), null);
         host = opened;
-        opened.introduce(settings.addresses());
+        opened.introduce(addresses);
         status = new NodeStatus(opened, settings.map(),
                 () -> isServing() ? null : "the node serves no clients: it starts, or the cluster is not founded");
         opened.tells(status);
@@ -200,7 +207,7 @@ public final class NodeRuntime {
         }
         founding = new ClusterFounding(opened, mark, settings.map(), settings.map().ranges().stream()
                 .filter(range -> range.voters().contains(settings.node())).map(range -> voter(voters, range)).toList(),
-                settings.addresses(), this::serveClients, FailStop.EXIT);
+                addresses, this::serveClients, FailStop.EXIT);
         opened.take(founding);
         synchronized (this) {
             recovered = true;
@@ -380,7 +387,7 @@ public final class NodeRuntime {
     /** The voter that this node has or would have of the range. */
     private RatisPointHost.Voter voter(Path directory, KeyspaceMap.Range range) {
         var group = RaftGroup.valueOf(RaftGroupId.valueOf(range.groupId()), range.voters().stream()
-                .map(node -> RaftPeer.newBuilder().setId(node).setAddress(settings.addresses().get(node)).build()).toList());
+                .map(node -> RaftPeer.newBuilder().setId(node).setAddress(NodePlaces.address(node)).build()).toList());
         return new RatisPointHost.Voter(directory.resolve(range.groupId().toString()), group,
                 settings.map().incarnation(), Ownership.of(settings.map(), range.groupId()));
     }
@@ -411,6 +418,7 @@ public final class NodeRuntime {
     }
 
     private static void tune(RaftProperties properties, Limits limits) {
+        properties.setBoolean(RatisPointNode.NAMED_PEERS_KEY, true);
         if (limits.voters() != null) {
             properties.setInt(RatisPointHost.VOTERS_KEY, limits.voters());
         }

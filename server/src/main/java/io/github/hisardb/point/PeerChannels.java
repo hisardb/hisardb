@@ -3,7 +3,6 @@ package io.github.hisardb.point;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
@@ -28,7 +27,7 @@ import java.util.concurrent.TimeUnit;
  */
 final class PeerChannels implements AutoCloseable {
     /** gRPC takes 30 days or more as never. */
-    private static final int NEVER_DAYS = 365;
+    private static final Duration NEVER = Duration.ofDays(365);
 
     private final Duration deadline;
     private final Map<String, ManagedChannel> channels = new HashMap<>();
@@ -53,8 +52,7 @@ final class PeerChannels implements AutoCloseable {
             return result;
         }
         var channel = channels.computeIfAbsent(address,
-                target -> ManagedChannelBuilder.forTarget(target).usePlaintext().idleTimeout(NEVER_DAYS, TimeUnit.DAYS)
-                        .build());
+                target -> PeerConnection.open(target, NEVER));
         // Within the monitor, so that the channel is not taken out of use before the call has begun.
         ListenableFuture<byte[]> answer = ClientCalls.futureUnaryCall(channel.newCall(method,
                 CallOptions.DEFAULT.withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS)), request);

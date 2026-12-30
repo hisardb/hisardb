@@ -48,7 +48,7 @@ class PointReturnIT {
             cluster.fill(0, 5, 20, 100, written);
             stop(cluster, gone);
             if (away == Away.SILENT) {
-                silent.answerNothingAt(cluster.peers.get(back).getAddress());
+                silent.answerNothingAt(cluster.place(back));
             }
             Thread.sleep(TimeUnit.SECONDS.toMillis(away.seconds));
             if (away == Away.SILENT) {
@@ -81,7 +81,7 @@ class PointReturnIT {
             var written = new TreeMap<String, String>();
             cluster.fill(0, 0, 5, 100, written);
             stop(cluster, back);
-            silent.answerNothingAt(cluster.peers.get(back).getAddress());
+            silent.answerNothingAt(cluster.place(back));
             cluster.fill(0, 5, 20, 100, written);
             cluster.await(() -> silent.connections() > 0, "a connection is opened");
             Thread.sleep(10_000);
@@ -113,7 +113,7 @@ class PointReturnIT {
             var written = new TreeMap<String, String>();
             cluster.fill(0, 0, 5, 100, written);
             cluster.awaitQuiet();
-            try (var relay = new FreezingRelay(cluster.peers.get(follower).getAddress())) {
+            try (var relay = new FreezingRelay(cluster.place(follower))) {
                 var channel = org.apache.ratis.thirdparty.io.grpc.netty.NettyChannelBuilder.forTarget(relay.address())
                         .usePlaintext().build();
                 try {

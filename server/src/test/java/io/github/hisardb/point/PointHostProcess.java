@@ -25,6 +25,7 @@ final class PointHostProcess implements AutoCloseable {
 
     /** The file with the keyspace map of the node, or empty. */
     private static final String MAP = "hisardb.test.map";
+    private static final String PLACES = "hisardb.test.places";
 
     private final Path control;
     private final Process process;
@@ -42,7 +43,9 @@ final class PointHostProcess implements AutoCloseable {
         var command = new ArrayList<String>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "--enable-native-access=ALL-UNNAMED", "-D" + MAP + "=" + (map == null ? "" : map),
                 "-D" + MAP + ".digest=" + (map == null ? "" : java.util.HexFormat.of()
-                        .formatHex(cluster.maps[host].digest().toByteArray())), "-cp",
+                        .formatHex(cluster.maps[host].digest().toByteArray())),
+                "-D" + PLACES + "=" + String.join(",", cluster.places().entrySet().stream()
+                        .map(place -> place.getKey() + "=" + place.getValue()).toList()), "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                 Child.class.getName(), cluster.hostRoot(host).toString(), control.toString(),
                 cluster.id(host).toString(), Base64.getEncoder().encodeToString(cluster.incarnation.toByteArray()),
@@ -131,13 +134,18 @@ final class PointHostProcess implements AutoCloseable {
             for (int i = 7; i < arguments.length; i++) {
                 groups.add(PointVoterProcess.Child.readGroup(arguments[i]));
             }
-            String address = groups.getFirst().getPeer(id).getAddress();
-            int port = Integer.parseInt(address.substring(address.indexOf(':') + 1));
+            var places = java.util.Arrays.stream(System.getProperty(PLACES).split(",")).map(place -> place.split("="))
+                    .collect(java.util.stream.Collectors.toMap(place -> place[0], place -> place[1]));
+            int port = HostCluster.port(places.get(id.toString()));
+            HostCluster.configure(places);
             var map = System.getProperty(MAP).isEmpty() ? null
                     : io.github.hisardb.placement.KeyspaceMapFile.read(Path.of(System.getProperty(MAP)),
                             ByteString.copyFrom(java.util.HexFormat.of().parseHex(System.getProperty(MAP + ".digest"))));
             var host = map == null ? RatisPointHost.open(root, id, port, groups.size(), PointHostProcess::following)
-                    : RatisPointHost.open(root, id, port, map, PointHostProcess::following, null);
+                    : RatisPointHost.open(root, id, port, map, properties -> {
+                        properties.setBoolean(RatisPointNode.NAMED_PEERS_KEY, true);
+                        following(properties);
+                    }, null);
             if (dieAt.startsWith(CREATED)) {
                 String name = dieAt.substring(CREATED.length());
                 boolean grows = name.endsWith("+");

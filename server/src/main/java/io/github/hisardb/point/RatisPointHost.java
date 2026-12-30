@@ -766,7 +766,7 @@ final class RatisPointHost implements AutoCloseable {
 
     /** Where the other nodes reach this one. */
     private String address() {
-        return "127.0.0.1:" + peerPort;
+        return peers.namesPeers() ? NodePlaces.address(id()) : "127.0.0.1:" + peerPort;
     }
 
     /** {@code copied} is null before the first copy is whole, and {@code failure} after a success. */
@@ -1863,7 +1863,7 @@ final class RatisPointHost implements AutoCloseable {
             // After the end there is no way back: a group with a voter that nobody reaches, or whose address this build
             // cannot use, would never begin.
             for (var each : voters) {
-                String unusable = RatisPointNode.unusable(each.address());
+                String unusable = RatisPointNode.unusable(each.address(), RatisPointHost.this.peers.namesPeers());
                 if (unusable != null) {
                     throw new Replacement.Refused("The voter on " + each.node() + " at " + each.address() + ": " + unusable);
                 }

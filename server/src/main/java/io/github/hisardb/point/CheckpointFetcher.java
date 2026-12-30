@@ -5,7 +5,6 @@ import io.github.hisardb.point.CheckpointManifest.Identity;
 import io.github.hisardb.v1.CheckpointFetchRequest;
 import io.github.hisardb.v1.CheckpointFetchResponse;
 import io.grpc.CallOptions;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.MethodDescriptor;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ClientCalls;
@@ -110,7 +109,7 @@ final class CheckpointFetcher {
                 .setRequesterId(requesterId).setMinimumIndex(minimumIndex).setPreparedVoterId(wish.preparedId())
                 .addAllKnownSha256(wish.known().files().stream().map(CheckpointManifest.FileEntry::sha256).distinct()
                         .toList()).build();
-        var channel = ManagedChannelBuilder.forTarget(target).usePlaintext().build();
+        var channel = PeerConnection.open(target);
         Iterator<byte[]> raw = ClientCalls.blockingServerStreamingCall(channel, method,
                 CallOptions.DEFAULT.withDeadlineAfter(deadline.toMillis(), TimeUnit.MILLISECONDS),
                 request.toByteArray());

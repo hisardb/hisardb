@@ -222,7 +222,7 @@ class NextGroupIT {
             assertEquals(now, staying.stream().map(host -> cluster.node(host, A)).toList(), "the new instances stay");
             cluster.fill(A, 100, 20, 100, written);
             var voters = new ArrayList<>(step.voters().subList(0, 2));
-            voters.add(new Succession.Voter("another-new-node", VoterId.draw(), "127.0.0.1:10"));
+            voters.add(new Succession.Voter("another-new-node", VoterId.draw(), NodePlaces.address("another-new-node")));
             var next = new Succession(step.rangeId(), step.successor(), java.util.UUID.randomUUID(), 3, voters,
                     voters.getFirst().node());
             submit(cluster, next);

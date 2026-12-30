@@ -39,12 +39,22 @@ memory:
 ```
 
 - `data` is a directory that exists or whose parent does. A second process with the same directory is refused.
-- `peers.address` can hold a pattern with `{node}` for the nodes that `addresses` does not name. Of several places for a node only the first is used until M3-04.
+- `peers.address` can hold a pattern with `{node}` for the nodes that `addresses` does not name. A node may have several places. A connection uses one of them; if the right node does not answer there, the next connection tries the next place, and the one that works is kept.
 - `storage` may have `voters` (at most 48; the default is what the map gives the node), `reserveBytes` and `headroomBytes` (1 GiB each).
 - `memory` may have `blockCacheBytes`, `memtableBytes` (512 MiB each) and `logCacheBytes` (256 MiB). All voters of the node share them. This is not all that the process needs.
 - `health.listen` may be outside `127.0.0.1`. It has no TLS and no password, so only those who watch the cluster should reach it.
-- The place of this node in `peers.addresses`, the first one if it has several, has to be `peers.listen`.
+- `peers.listen` has to be one of the places of this node in `peers.addresses`.
 - Nothing unknown is accepted. A reserve that is too small for the log of a voter is refused here and not when the voter starts.
+
+## Move nodes to other addresses
+
+What is on disk names a node only by its ID, never by a host or port. So all addresses can change without a new voter:
+
+1. Add the new place of each node to `peers.addresses` on all nodes, behind the old one, and restart the nodes one after the other ([how](#restart-all-nodes)).
+2. Set `peers.listen` of each node to its new place, and restart them again one after the other. Keep both places in the lists.
+3. Take the old places out before a later restart.
+
+Every request says for which node it is, and each answer says which node gives it. If a place leads to another node, that one refuses, and both logs name the two IDs.
 
 ## Found a new cluster
 
@@ -126,5 +136,6 @@ After 30 s the process ends as if killed. That loses nothing, but the next start
 | A node is ready only when it has caught up, and what makes it unready | `ReadinessTest` |
 | A disk is lost, another node takes its voters, and then all nodes restart one after the other: each is ready again, and `status` says no while one is away or a follower gets nothing. A node whose voter was replaced is ready, also after a restart | `NodeStatusIT` |
 | `/live`, `/ready`, `/metrics` and `status` of real processes; each node is stopped and killed as soon as all are ready | `NodeProgramIT` |
+| All peer ports change in two rounds of restarts under load: no write is lost and no voter is replaced. A place that leads to another node is refused, and both logs name the IDs. Places that are closed, silent or another node are passed over | `NodeProgramIT`, `NodePlacesTest` |
 | A port that is taken ends the start with code 1; a place where the node does not listen and an unknown host are refused | `NodeProgramIT` |
 | An empty node creates no voter; a second process with the same directory ends and disturbs nothing | `NodeProgramIT` |

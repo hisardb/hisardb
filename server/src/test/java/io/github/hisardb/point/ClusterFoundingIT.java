@@ -402,7 +402,7 @@ class ClusterFoundingIT {
             };
             var status = new NodeStatus(nodes.cluster.hosts[1], nodes.cluster.mapOf(1), () -> null);
             nodes.cluster.hosts[1].tells(status);
-            var channel = io.grpc.ManagedChannelBuilder.forTarget(nodes.cluster.peer(1).getAddress()).usePlaintext().build();
+            var channel = PeerConnection.open(nodes.cluster.peer(1).getAddress());
             try {
                 for (String method : new String[] {ClusterFounding.STEP, NodeStatus.ASK, RangePlaces.EXCHANGE, Founding.ASK,
                         NewestGroup.ASK, Replacement.IDENTIFY, Replacement.END_GROUP, Replacement.CHECK_IMAGE}) {

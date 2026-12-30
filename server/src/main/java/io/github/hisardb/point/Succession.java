@@ -31,17 +31,19 @@ record Succession(UUID rangeId, UUID ended, UUID successor, long number, List<Vo
     /**
      * A voter is its node and the ID that it drew there (ADR 0014 decision 3).
      *
-     * @param address of the node's peer endpoint. All voters of a group must have the same addresses, so they come with the
+     * @param address of the node's peer endpoint, which is the ID of the node again unless all nodes are on one host. All voters of a group must have the same addresses, so they come with the
      *     step and not from what each node was told.
      */
     record Voter(String node, ByteString id, String address) {
         Voter {
-            if (address == null || !ADDRESS.matcher(address).matches()) {
-                throw new IllegalArgumentException("A voter needs the address of its node, not '" + address + "'");
-            }
-            int port = Integer.parseInt(address.substring(address.lastIndexOf(':') + 1));
-            if (port < 1 || port > 65_535) {
-                throw new IllegalArgumentException("No node can listen on the port of '" + address + "'");
+            if (!NodePlaces.address(node).equals(address)) {
+                if (address == null || !ADDRESS.matcher(address).matches()) {
+                    throw new IllegalArgumentException("A voter needs the address of its node, not '" + address + "'");
+                }
+                int port = Integer.parseInt(address.substring(address.lastIndexOf(':') + 1));
+                if (port < 1 || port > 65_535) {
+                    throw new IllegalArgumentException("No node can listen on the port of '" + address + "'");
+                }
             }
             if (!KeyspaceMap.isNodeId(node) || id == null || id.size() != VoterId.BYTES) {
                 throw new IllegalArgumentException("A voter needs a node ID and " + VoterId.BYTES + " bytes of its own");

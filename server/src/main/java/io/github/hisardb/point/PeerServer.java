@@ -120,6 +120,7 @@ final class PeerServer implements AutoCloseable {
     private final ConcurrentMap<RaftGroupId, Member> members = new ConcurrentHashMap<>();
     private final ClientId clientId = ClientId.randomId();
     private final boolean hosting;
+    private final PeerIdentity identity;
     /** The rounds of snapshots over several groups, or null if this endpoint does not offer them. */
     private java.util.function.Supplier<SnapshotPeers> snapshots;
     /** The ranges whose founding this endpoint answers for, or null in a cluster without a keyspace map. */
@@ -138,6 +139,7 @@ final class PeerServer implements AutoCloseable {
         this.localId = localId;
         this.properties = properties;
         this.hosting = hosting;
+        this.identity = new PeerIdentity(localId, namesPeers());
     }
 
     /** Builds and starts a server around one voter. The server ends with it. */
@@ -200,7 +202,11 @@ final class PeerServer implements AutoCloseable {
                 guarded.addService(ClusterFounding.definition(cluster));
                 guarded.addService(NodeStatus.definition(status));
             }
-            return transfer ? guarded.addService(CheckpointTransferService.definition(this::transferOf)) : guarded;
+            if (transfer) {
+                guarded.addService(CheckpointTransferService.definition(this::transferOf));
+            }
+            // Added last, so it comes first.
+            return guarded.intercept(identity);
         });
         var builder = RaftServer.newBuilder()
                 .setServerId(localId)
@@ -306,11 +312,17 @@ final class PeerServer implements AutoCloseable {
         return RaftGroupMemberId.valueOf(localId, groupId);
     }
 
+    int port() {
+        return GrpcConfigKeys.Server.port(properties, ignored -> {});
+    }
+
+    /** Whether the addresses of voters are the IDs of their nodes. */
+    boolean namesPeers() {
+        return properties.getBoolean(RatisPointNode.NAMED_PEERS_KEY, false);
+    }
+
     /** Refuses a voter that this server cannot hold, before anything of it exists. */
-    void requireRoom(RaftGroup group, int port) {
-        if (GrpcConfigKeys.Server.port(properties, ignored -> {}) != port) {
-            throw new IllegalArgumentException("The voter's peer port is not the port of its server");
-        }
+    void requireRoom(RaftGroup group) {
         var before = members.get(group.getGroupId());
         if (before != null && !before.gate.isShut()) {
             throw new IllegalStateException("The group " + group.getGroupId() + " already has a voter here");
@@ -466,6 +478,12 @@ final class PeerServer implements AutoCloseable {
                 @Override
                 public void onMessage(Req message) {
                     if (rejected) {
+                        return;
+                    }
+                    var raft = requestHeader(message);
+                    var misled = raft == null ? null : identity.refusal(raft);
+                    if (misled != null) {
+                        reject(misled);
                         return;
                     }
                     var header = headerOf(message);

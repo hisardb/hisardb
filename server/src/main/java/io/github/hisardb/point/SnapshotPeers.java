@@ -11,7 +11,6 @@ import io.github.hisardb.v1.SnapshotRoundRequest;
 import io.grpc.CallOptions;
 import io.grpc.ClientCall;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
@@ -20,6 +19,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -88,13 +88,13 @@ final class SnapshotPeers implements AutoCloseable {
     SnapshotPeers(KeyspaceMap map, String node, Function<UUID, Optional<? extends RoundGroup>> voters,
             Map<String, String> addresses, RangePlaces places) {
         this(map, node, voters, addresses, places,
-                address -> ManagedChannelBuilder.forTarget(address).usePlaintext().build());
+                PeerConnection::open);
     }
 
     /** For tests: no range goes on in another group. */
     SnapshotPeers(KeyspaceMap map, String node, Function<UUID, Optional<? extends RoundGroup>> voters,
             Map<String, String> addresses) {
-        this(map, node, voters, addresses, address -> ManagedChannelBuilder.forTarget(address).usePlaintext().build());
+        this(map, node, voters, addresses, PeerConnection::open);
     }
 
     /** For tests: {@code connect} makes the connection to an address. */
@@ -289,6 +289,8 @@ final class SnapshotPeers implements AutoCloseable {
     /** The client side. Used on the coordinator's thread only, but for what gRPC calls. */
     private final class Links implements SnapshotCoordinator.Groups, SnapshotRouter.Coordinators, AutoCloseable {
         private final Map<String, ManagedChannel> channels = new HashMap<>();
+        /** Replaced by others. Their calls may go on. */
+        private final List<ManagedChannel> retired = new ArrayList<>();
         private final Map<UUID, Stream> streams = new HashMap<>();
         /** When a node last answered anything. */
         private final Map<String, Long> heard = new HashMap<>();
@@ -479,7 +481,9 @@ final class SnapshotPeers implements AutoCloseable {
             var last = heard.get(target);
             if (last == null || System.nanoTime() - last > SnapshotCoordinator.WAIT.toNanos()) {
                 var channel = channels.remove(target);
-                if (channel != null) {
+                if (channel instanceof PeerConnection connection) {
+                    connection.giveUp();
+                } else if (channel != null) {
                     channel.shutdownNow();
                 }
             }
@@ -558,6 +562,13 @@ final class SnapshotPeers implements AutoCloseable {
         }
 
         private ManagedChannel channel(String target) {
+            if (channels.get(target) instanceof PeerConnection connection && connection.isBroken()) {
+                // Another one may find the node at another place.
+                channels.remove(target);
+                retired.removeIf(ManagedChannel::isTerminated);
+                retired.add(connection);
+                connection.shutdown();
+            }
             var channel = channels.computeIfAbsent(target, name -> connect.apply(places.address(name)));
             // Without this a node that comes back is not tried again for a growing time.
             channel.resetConnectBackoff();
@@ -568,6 +579,7 @@ final class SnapshotPeers implements AutoCloseable {
         @Override
         public void close() {
             channels.values().forEach(ManagedChannel::shutdownNow);
+            retired.forEach(ManagedChannel::shutdownNow);
         }
     }
 
