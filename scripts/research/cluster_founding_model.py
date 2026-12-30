@@ -8,8 +8,7 @@ The rules:
   2. If no node is finished, every node throws away what an earlier founding left. When all have, every node creates its
      voters. When the voters of every range have the first entry, every node writes "finished". When all have, every node
      writes "open".
-  3. If a node is finished or open, nothing is created. The other nodes take the mark over and keep only voters with the
-     first entry. Then every node writes "open".
+  3. If a node is finished or open, nothing is created. The other nodes take the mark over. Then every node writes "open".
   4. A node serves clients only when it is open.
   5. A node without a mark, and one that is finished, take over "open" from any node that has it.
 
@@ -17,7 +16,7 @@ Commands may stop at any point and overlap. Disks may be lost at any point. A st
 a command that waits before it.
 
 Checked in every state: once a node has served, no range gets a first entry a second time, and no voter with data is
-thrown away. And from every state one more command, alone, opens the cluster, and a voter is missing only on a node that has
+thrown away. A node with voters that takes the mark over has the first entry in all of them, so it removes none. And from every state one more command, alone, opens the cluster, and a voter is missing only on a node that has
 lost its disk since it got its voters. If the disks of all nodes are lost, nothing remembers the cluster: that case is
 shown as the known limit.
 
@@ -115,7 +114,9 @@ class Model:
         if phase == ADOPT:
             if node.mark >= FINISHED:
                 return node
-            return node._replace(mark=FINISHED, voters=tuple(v if v is not None and v[3] else None for v in node.voters))
+            if node.mark == BEGUN and not self.complete(node, n):
+                raise Broken('a node takes the mark over while a voter has no first entry')
+            return node._replace(mark=FINISHED)
         if phase == OPENING:
             return node._replace(mark=OPEN) if node.mark >= FINISHED else None
         raise AssertionError(phase)

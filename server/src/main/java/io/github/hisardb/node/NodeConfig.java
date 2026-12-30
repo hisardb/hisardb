@@ -53,7 +53,7 @@ import org.yaml.snakeyaml.error.YAMLException;
 public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerListen, Map<String, List<Place>> addresses,
         String addressPattern, Place clientListen, Place healthListen, NodeRuntime.Limits limits) {
     /** The file for the commands of an operator, in the data directory. */
-    public static final String CONTROL_SOCKET = "control.sock";
+    public static final String CONTROL_SOCKET = io.github.hisardb.point.ControlSocket.FILE;
     /** What the address of a Unix domain socket holds on macOS, without the final zero. Linux has 107. */
     private static final int MAX_SOCKET_PATH_BYTES = 103;
     private static final int MAX_FILE_BYTES = 1024 * 1024;

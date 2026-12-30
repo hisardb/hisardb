@@ -21,4 +21,6 @@ message RangePlaces {
   // For each range that has gone on in a later group, the step to the newest one that the node knows, in the form that the
   // log has. The answer leaves out those that the request has too.
   repeated bytes steps = 4;
+  // The node serves clients, so the cluster is founded for good (ADR 0015 decision 6).
+  bool open = 5;
 }

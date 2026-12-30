@@ -67,6 +67,8 @@ final class RangePlaces implements AutoCloseable {
     /** The peer endpoints of the nodes that this one was told of. A step names those of its voters. */
     private final Map<String, String> introduced = new ConcurrentHashMap<>();
     private final PeerChannels channels;
+    private volatile java.util.function.BooleanSupplier open = () -> false;
+    private volatile Runnable heardOpen = () -> {};
     private Thread thread;
     private volatile boolean closed;
 
@@ -141,6 +143,12 @@ final class RangePlaces implements AutoCloseable {
         if (thread == null && !closed) {
             thread = Thread.ofPlatform().daemon().name("hisardb-range-places").start(() -> run(interval));
         }
+    }
+
+    /** The nodes also tell each other that the cluster is founded (ADR 0015 decision 6). */
+    void follow(java.util.function.BooleanSupplier open, Runnable heardOpen) {
+        this.heardOpen = heardOpen;
+        this.open = open;
     }
 
     /** Where to reach other nodes of the cluster. */
@@ -255,7 +263,7 @@ final class RangePlaces implements AutoCloseable {
     /** What this node says to another one, without what that one knows already. */
     private io.github.hisardb.v1.RangePlaces says(String other, Map<UUID, Long> knows) {
         var says = io.github.hisardb.v1.RangePlaces.newBuilder().setIncarnation(map.incarnation())
-                .setMapDigest(map.digest()).setNodeId(node);
+                .setMapDigest(map.digest()).setNodeId(node).setOpen(open.getAsBoolean());
         for (var range : map.ranges()) {
             var step = newest(range.groupId());
             if (step != null && step.number() > knows.getOrDefault(range.groupId(), 0L)
@@ -280,6 +288,9 @@ final class RangePlaces implements AutoCloseable {
             // Fails for a range that the map does not have.
             map.range(step.rangeId());
             steps.add(step);
+        }
+        if (said.getOpen()) {
+            heardOpen.run();
         }
         var numbers = new HashMap<UUID, Long>();
         for (var step : steps) {

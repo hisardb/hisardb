@@ -215,13 +215,15 @@ final class ClusterMark {
         write(new Held(Mark.FINISHED, held.promised(), null));
     }
 
-    /** Another node is finished or open. {@code cleaning} removes the voters without a first entry. */
-    synchronized void adopt(Number number, Work cleaning) throws IOException, InterruptedException {
+    /**
+     * Another node is finished or open. If this one has begun, it has the voters of the same founding, and all of them had
+     * the first entry before any node finished. So none is removed: one that does not have it now has only just started.
+     */
+    synchronized void adopt(Number number) throws IOException {
         requirePromise(number);
         if (held.mark().compareTo(Mark.FINISHED) >= 0) {
             return;
         }
-        cleaning.run();
         write(new Held(Mark.FINISHED, held.promised(), null));
     }
 

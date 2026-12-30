@@ -1,6 +1,8 @@
 package io.github.hisardb.node;
 
+import io.github.hisardb.point.ControlSocket;
 import io.github.hisardb.point.NodeRuntime;
+import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
@@ -31,14 +33,23 @@ public final class HisarDb {
     }
 
     static int run(String[] arguments, PrintStream out, PrintStream err) {
-        if (arguments.length != 2 || !arguments[0].equals("check")) {
+        if (arguments.length != 2 || !arguments[0].equals("check") && !arguments[0].equals("found")) {
             err.println("Usage: hisardb check <configuration file>");
             err.println("       hisardb run <configuration file>");
+            err.println("       hisardb found <configuration file>");
             return USAGE;
         }
         var config = read(arguments[1], err);
         if (config == null) {
             return CONFIGURATION;
+        }
+        if (arguments[0].equals("found")) {
+            try {
+                return ControlSocket.call(config.data(), NodeRuntime.FOUND, out::println);
+            } catch (IOException failed) {
+                err.println(failed.getMessage());
+                return FAILED;
+            }
         }
         out.println("The configuration of " + config.node() + " can be used. The map gives it "
                 + config.map().votersOn(config.node()) + " of " + config.map().ranges().size() + " ranges.");
@@ -69,6 +80,11 @@ public final class HisarDb {
         }
         try {
             node.start();
+            if (!node.isServing() && !stops.get()) {
+                System.out.println("HisarDB node " + config.node() + " has started. It serves no clients until the cluster is"
+                        + " founded, which an operator does once: hisardb found <configuration file>");
+            }
+            node.awaitServing();
             if (!stops.get()) {
                 System.out.println("HisarDB node " + config.node() + " serves clients on " + config.clientListen()
                         + " with " + node.voters() + " voters" + (node.failed().isEmpty() ? ""

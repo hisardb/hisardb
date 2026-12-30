@@ -22,7 +22,8 @@ import org.apache.ratis.protocol.RaftPeerId;
 
 /**
  * The node that a process runs (ADR 0015 decision 7): it recovers the voters that its data directory has, serves the
- * other nodes and clients, and stops in order. It creates no voter: a node with an empty disk waits.
+ * other nodes and clients, and stops in order. It creates no voter by itself: a node with an empty disk waits. It serves no
+ * clients before the whole cluster is founded (decision 6).
  *
  * <p>A fail stop ends the process with {@link FailStop#EXIT_STATUS}, also while the node starts or stops.
  */
@@ -41,6 +42,11 @@ public final class NodeRuntime {
     static final Duration REQUESTS_LIMIT = Duration.ofSeconds(5);
 
     private static final int CLOSE_AT_ONCE = 8;
+
+    /** The command that founds the cluster (ADR 0015 decision 6). */
+    public static final String FOUND = "found";
+    /** A command could not do what it was asked for. */
+    private static final int FAILED = 1;
 
     private static final System.Logger LOG = System.getLogger(NodeRuntime.class.getName());
 
@@ -74,6 +80,10 @@ public final class NodeRuntime {
     private volatile boolean stopping;
     private volatile RatisPointHost host;
     private volatile Server clients;
+    private volatile ClusterFounding founding;
+    /** Whether all voters that the start found were asked to start. */
+    private boolean recovered;
+    private final java.util.concurrent.CountDownLatch serves = new java.util.concurrent.CountDownLatch(1);
     /** Held until the process ends. */
     private DirectoryLock lock;
 
@@ -126,7 +136,7 @@ public final class NodeRuntime {
 
     /**
      * Starts the node and returns when each voter that is here serves, follows its range, waits for room or has failed,
-     * and clients are served. After a {@link #stop} it may throw or return with a part of that.
+     * and clients are served if the cluster is founded. After a {@link #stop} it may throw or return with a part of that.
      */
     public void start() throws IOException, InterruptedException {
         Path voters = settings.data().resolve(VOTERS);
@@ -139,32 +149,97 @@ public final class NodeRuntime {
         }
         lock = DirectoryLock.acquire(settings.data().resolve(LOCK_FILE));
         createDirectory(voters);
+        final boolean any;
+        try (var files = Files.list(voters)) {
+            any = files.findAny().isPresent();
+        }
+        var mark = ClusterMark.open(settings.data(), settings.map().incarnation(), any);
         var id = RaftPeerId.valueOf(settings.node());
         var opened = RatisPointHost.open(voters, id, settings.peerPort(), settings.map(),
                 properties -> tune(properties, settings.limits()), null);
         host = opened;
         opened.introduce(settings.addresses());
-        recover(opened, voters);
+        ControlSocket.open(settings.data(), this::command);
+        if (mark.held().founding() != null) {
+            // Those whose first start was cut short begin where the others do.
+            opened.beginIn(ClusterMark.firstTerm(mark.held().founding()));
+        }
+        recover(opened, voters, mark.held().mark().compareTo(ClusterMark.Mark.FINISHED) >= 0);
         if (stopping) {
             return;
         }
-        clients = opened.serve(Clock.systemUTC(), settings.clientPort());
+        founding = new ClusterFounding(opened, mark, settings.map(), settings.map().ranges().stream()
+                .filter(range -> range.voters().contains(settings.node())).map(range -> voter(voters, range)).toList(),
+                settings.addresses(), this::serveClients, FailStop.EXIT);
+        opened.take(founding);
+        synchronized (this) {
+            recovered = true;
+        }
+        if (mark.isOpen()) {
+            serveClients();
+        } else {
+            LOG.log(System.Logger.Level.WARNING, "The node " + settings.node() + " waits until the cluster is founded: "
+                    + mark.held().mark());
+        }
+    }
+
+    /** Runs when the cluster is founded, also if it was before. */
+    private synchronized void serveClients() {
+        if (!recovered || clients != null || stopping) {
+            return;
+        }
+        try {
+            clients = host.serve(Clock.systemUTC(), settings.clientPort());
+        } catch (IOException failed) {
+            throw new java.io.UncheckedIOException("The node cannot serve clients", failed);
+        }
         if (stopping) {
             // The stop may have looked before.
             clients.shutdown();
         }
+        serves.countDown();
     }
 
-    private void recover(RatisPointHost opened, Path directory) throws IOException, InterruptedException {
+    /** Waits until the node serves clients, which it does once the cluster is founded. */
+    public void awaitServing() throws InterruptedException {
+        serves.await();
+    }
+
+    public boolean isServing() {
+        return serves.getCount() == 0;
+    }
+
+    /** A command of an operator. Returns the exit code. */
+    private int command(String command, java.util.function.Consumer<String> say) throws IOException, InterruptedException {
+        if (!command.equals(FOUND)) {
+            say.accept("The node does not know the command '" + command + "'");
+            return FAILED;
+        }
+        var part = founding;
+        if (part == null || stopping) {
+            say.accept("The node starts or stops");
+            return FAILED;
+        }
+        try {
+            part.found(ClusterFounding.Limits.DEFAULT, say);
+            return 0;
+        } catch (ClusterFounding.NotFounded ended) {
+            say.accept(ended.getMessage());
+            say.accept("The founding did not come to its end. Put that right and give the command again");
+            return FAILED;
+        }
+    }
+
+    private void recover(RatisPointHost opened, Path directory, boolean founded) throws IOException, InterruptedException {
         var map = settings.map();
         var present = new ArrayList<RatisPointHost.Voter>();
         for (var range : map.ranges()) {
             Path voter = directory.resolve(range.groupId().toString());
-            if (Files.exists(voter.resolve(RangeDirectory.RECORD)) || Files.exists(voter.resolve(RangeDirectory.DELETED))) {
-                var group = RaftGroup.valueOf(RaftGroupId.valueOf(range.groupId()), range.voters().stream()
-                        .map(node -> RaftPeer.newBuilder().setId(node).setAddress(settings.addresses().get(node)).build())
-                        .toList());
-                present.add(new RatisPointHost.Voter(voter, group, map.incarnation(), Ownership.of(map, range.groupId())));
+            if (!founded && Files.exists(voter.resolve(RangeDirectory.DELETED))) {
+                // The next command that founds the cluster goes on with it.
+                LOG.log(System.Logger.Level.INFO, "The directory " + voter + " has a voter that is being thrown away");
+            } else if (Files.exists(voter.resolve(RangeDirectory.RECORD)) || Files.exists(voter.resolve(RangeDirectory.DELETED))) {
+                present.add(voter(directory, range));
             } else if (Files.exists(voter)) {
                 LOG.log(System.Logger.Level.WARNING, "The directory " + voter + " holds no voter that was created completely");
             }
@@ -183,6 +258,14 @@ public final class NodeRuntime {
         for (var start : starting) {
             start.join();
         }
+    }
+
+    /** The voter that this node has or would have of the range. */
+    private RatisPointHost.Voter voter(Path directory, KeyspaceMap.Range range) {
+        var group = RaftGroup.valueOf(RaftGroupId.valueOf(range.groupId()), range.voters().stream()
+                .map(node -> RaftPeer.newBuilder().setId(node).setAddress(settings.addresses().get(node)).build()).toList());
+        return new RatisPointHost.Voter(directory.resolve(range.groupId().toString()), group,
+                settings.map().incarnation(), Ownership.of(settings.map(), range.groupId()));
     }
 
     private void recover(RatisPointHost opened, RatisPointHost.Voter voter) {
@@ -260,6 +343,11 @@ public final class NodeRuntime {
         var opened = host;
         if (opened == null) {
             return;
+        }
+        var part = founding;
+        if (part != null) {
+            // Before the voters close. Its next step would find a node that is not there.
+            part.close();
         }
         long began = System.nanoTime();
         int left = opened.leave(LEAVE_LIMIT);

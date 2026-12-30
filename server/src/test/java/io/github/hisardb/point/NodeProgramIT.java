@@ -3,7 +3,6 @@ package io.github.hisardb.point;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
 
 import com.google.protobuf.ByteString;
 import io.github.hisardb.node.HisarDb;
@@ -30,10 +29,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLongArray;
-import org.apache.ratis.protocol.RaftGroup;
-import org.apache.ratis.protocol.RaftGroupId;
-import org.apache.ratis.protocol.RaftPeer;
-import org.apache.ratis.protocol.RaftPeerId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -119,56 +114,43 @@ class NodeProgramIT {
         return ByteString.copyFromUtf8("" + (char) ('a' + range));
     }
 
-    /** In this process, until the program can do it (M3-08c). */
-    private void found() throws Exception {
-        var hosts = new ArrayList<RatisPointHost>();
-        try {
-            var addresses = new java.util.HashMap<String, String>();
-            for (int n = 0; n < NODES; n++) {
-                addresses.put("node-" + n, "127.0.0.1:" + peerPorts[n]);
-            }
-            for (int n = 0; n < NODES; n++) {
-                Path voters = Files.createDirectories(directory.resolve("data-" + n).resolve(NodeRuntime.VOTERS));
-                hosts.add(RatisPointHost.open(voters, RaftPeerId.valueOf("node-" + n), peerPorts[n], map, properties -> {}, null));
-                hosts.get(n).introduce(addresses);
-            }
-            for (var range : map.ranges()) {
-                var group = RaftGroup.valueOf(RaftGroupId.valueOf(range.groupId()), range.voters().stream().map(id ->
-                        RaftPeer.newBuilder().setId(id).setAddress(addresses.get(id)).build()).toList());
-                for (int n = 0; n < NODES; n++) {
-                    hosts.get(n).found(new RatisPointHost.Voter(directory.resolve("data-" + n).resolve(NodeRuntime.VOTERS)
-                            .resolve(range.groupId().toString()), group, map.incarnation(),
-                            Ownership.of(map, range.groupId())));
-                }
-            }
-            for (var range : map.ranges()) {
-                bootstrap(hosts, range.groupId());
-            }
-        } finally {
-            for (var host : hosts) {
-                host.close();
-            }
+    /** Starts all nodes, gives the command on one of them, and waits until all serve clients. */
+    private void found(int by) throws Exception {
+        for (int n = 0; n < NODES; n++) {
+            nodes[n] = launch("run", n);
+        }
+        for (int n = 0; n < NODES; n++) {
+            await(n, "serves no clients until the cluster is founded", 0);
+            assertFalse(serves(n), "nobody serves before the founding");
+        }
+        assertEquals(0, command("found", by), () -> said(by));
+        assertTrue(said(by).contains("The cluster is founded and its nodes are open"), said(by));
+        for (int n = 0; n < NODES; n++) {
+            await(n, " serves clients on ", 0);
         }
     }
 
-    private void bootstrap(List<RatisPointHost> hosts, UUID range) throws Exception {
-        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-        while (System.nanoTime() < until) {
-            for (var host : hosts) {
-                var node = host.node(range).orElse(null);
-                try {
-                    if (node != null) {
-                        node.submit(new PointCommand.Bootstrap(map.incarnation(), System.currentTimeMillis(),
-                                node.clusterProfile())).get(2, TimeUnit.SECONDS);
-                        return;
-                    }
-                } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException notLeading) {
-                    // Another one may lead.
-                }
-            }
-            Thread.sleep(50);
+    private boolean serves(int node) {
+        try (var socket = new java.net.Socket(InetAddress.getLoopbackAddress(), clientPorts[node])) {
+            return true;
+        } catch (IOException refused) {
+            return false;
         }
-        fail("The range " + range + " got no first entry");
+    }
+
+    /** Runs a command of an operator and returns its exit code. Its text is in {@link #said}. */
+    private int command(String command, int node) throws Exception {
+        var process = launch(command, node, directory.resolve("command-" + node + ".log"));
+        assertTrue(process.waitFor(120, TimeUnit.SECONDS), "the command ends");
+        return process.exitValue();
+    }
+
+    private String said(int node) {
+        try {
+            return Files.readString(directory.resolve("command-" + node + ".log"));
+        } catch (IOException unreadable) {
+            return unreadable.toString();
+        }
     }
 
     private Path console(int node) {
@@ -176,12 +158,16 @@ class NodeProgramIT {
     }
 
     private Process launch(String command, int node) throws IOException {
+        return launch(command, node, console(node));
+    }
+
+    private Process launch(String command, int node, Path output) throws IOException {
         var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "--enable-native-access=ALL-UNNAMED", "-Xmx512m",
                 "-D" + io.github.hisardb.testlog.ChildLogProvider.LEVEL_PROPERTY + "=INFO", "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                 HisarDb.class.getName(), command, directory.resolve("node-" + node + ".yaml").toString())
-                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(console(node).toFile())).start();
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(output.toFile())).start();
         started.add(process);
         return process;
     }
@@ -189,10 +175,14 @@ class NodeProgramIT {
     private void start(int node) throws Exception {
         long before = Files.exists(console(node)) ? lines(node, " serves clients on ") : 0;
         nodes[node] = launch("run", node);
+        await(node, " serves clients on ", before);
+    }
+
+    private void await(int node, String text, long before) throws Exception {
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
-        while (lines(node, " serves clients on ") == before) {
+        while (lines(node, text) == before) {
             assertTrue(nodes[node].isAlive(), () -> "The node ended: " + text(node));
-            assertTrue(System.nanoTime() < until, () -> "The node does not serve: " + text(node));
+            assertTrue(System.nanoTime() < until, () -> "The node does not say '" + text + "': " + text(node));
             Thread.sleep(50);
         }
     }
@@ -218,6 +208,7 @@ class NodeProgramIT {
                 .setClusterIncarnation(map.incarnation())
                 .setMutationId(PointFaultCluster.uuidV7(System.currentTimeMillis(), suffix)).build();
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(50);
+        var answers = new java.util.TreeMap<String, Integer>();
         StatusRuntimeException last = null;
         for (int turn = suffix; System.nanoTime() < until; turn++) {
             try {
@@ -226,10 +217,12 @@ class NodeProgramIT {
                 return;
             } catch (StatusRuntimeException failed) {
                 last = failed;
+                answers.merge("node " + Math.floorMod(turn, NODES) + ": " + failed.getStatus().getCode() + " "
+                        + failed.getStatus().getDescription(), 1, Integer::sum);
                 Thread.sleep(5);
             }
         }
-        throw new AssertionError("Nobody acknowledged " + key, last);
+        throw new AssertionError("Nobody acknowledged " + key + ". Answers: " + answers, last);
     }
 
     private String get(String key) throws InterruptedException {
@@ -328,20 +321,7 @@ class NodeProgramIT {
     @Test
     void survivesTheStopAndTheKillOfEachNodeUnderLoad() throws Exception {
         configure();
-        found();
-        var starts = new ArrayList<java.util.concurrent.FutureTask<Void>>();
-        for (int n = 0; n < NODES; n++) {
-            int node = n;
-            var start = new java.util.concurrent.FutureTask<Void>(() -> {
-                start(node);
-                return null;
-            });
-            Thread.ofPlatform().daemon().start(start);
-            starts.add(start);
-        }
-        for (var start : starts) {
-            start.get();
-        }
+        found(1);
         var stops = new ArrayList<Long>();
         var kills = new ArrayList<Long>();
         try (var load = new Load()) {
@@ -383,6 +363,9 @@ class NodeProgramIT {
             for (var thread : load.threads) {
                 thread.join();
             }
+            if (load.failure.get() != null) {
+                throw new AssertionError("A client failed", load.failure.get());
+            }
             assertTrue(load.acknowledged.size() == 50 * RANGES, "keys: " + load.acknowledged.size());
             for (var written : load.acknowledged.entrySet()) {
                 assertEquals(written.getValue(), get(written.getKey()), written.getKey());
@@ -401,12 +384,16 @@ class NodeProgramIT {
     @Test
     void anEmptyNodeCreatesNoVoterAndStops() throws Exception {
         configure();
-        start(0);
+        nodes[0] = launch("run", 0);
+        await(0, "serves no clients until the cluster is founded", 0);
+        assertFalse(serves(0));
         Path voters = directory.resolve("data-0").resolve(NodeRuntime.VOTERS);
         try (var files = Files.list(voters)) {
             assertEquals(List.of(), files.filter(Files::isDirectory).toList());
         }
-        assertTrue(text(0).contains("has no data") && text(0).contains("with 0 voters"), text(0));
+        assertTrue(text(0).contains("has no data"), text(0));
+        assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions.toString(
+                Files.getPosixFilePermissions(directory.resolve("data-0").resolve(ControlSocket.FILE))));
 
         // The directory has one owner. The second process does not disturb the first one.
         var second = launch("run", 0);
@@ -417,6 +404,27 @@ class NodeProgramIT {
         nodes[0].destroy();
         assertTrue(nodes[0].waitFor(40, TimeUnit.SECONDS));
         assertEquals(0, nodes[0].exitValue(), text(0));
+    }
+
+    @Test
+    void theCommandSaysWhatIsMissingAndCanBeRepeated() throws Exception {
+        configure();
+        assertEquals(1, command("found", 0), said(0));
+        assertTrue(said(0).contains("Is it running?"), said(0));
+        found(0);
+        assertEquals(0, command("found", 2), () -> said(2));
+        assertTrue(said(2).contains("is founded and all nodes are open"), said(2));
+        // A disk is lost. The node learns that the cluster is founded, and gets no voter by itself.
+        nodes[1].destroyForcibly().waitFor();
+        Files.move(directory.resolve("data-1"), directory.resolve("lost-1"));
+        put("a-0", "v", 1);
+        start(1);
+        assertTrue(lines(1, "with 0 voters") == 1, text(1));
+        assertEquals("v", get("a-0"));
+        nodes[2].destroy();
+        assertTrue(nodes[2].waitFor(40, TimeUnit.SECONDS));
+        assertEquals(1, command("found", 0), () -> said(0));
+        assertTrue(said(0).contains("node-2="), said(0));
     }
 
     @Test

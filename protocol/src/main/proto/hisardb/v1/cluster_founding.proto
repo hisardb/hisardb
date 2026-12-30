@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package hisardb.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "ClusterFoundingProto";
+option java_package = "io.github.hisardb.v1";
+
+// Internal peer protocol: one command founds all ranges of a keyspace map (ADR 0015 decision 6). It is framed by hand on
+// the Ratis peer endpoint as the unary method hisardb.v1.ClusterFounding/Step, because Ratis shades its gRPC. It is not a
+// client API. The node checks each step against its durable mark, because a request can be late or repeated.
+
+message ClusterFoundingRequest {
+  bytes incarnation = 1;
+  // The digest of the keyspace map, which covers its epoch.
+  bytes map_digest = 2;
+  // The node on which the command runs. Not authenticated yet.
+  string requester_id = 3;
+
+  enum Step {
+    STEP_UNSPECIFIED = 0;
+    // Changes nothing, and needs no number.
+    STEP_ASK = 1;
+    STEP_PROMISE = 2;
+    STEP_CONFIRM = 3;
+    STEP_DISCARD = 4;
+    STEP_BEGIN = 5;
+    // Answers at once whether the voters of the node have the first entry of their groups.
+    STEP_WAIT = 6;
+    STEP_FINISH = 7;
+    STEP_ADOPT = 8;
+    STEP_OPEN = 9;
+  }
+  Step step = 4;
+  FoundingNumber number = 5;
+}
+
+// No two commands have the same one. They are ordered by round, node ID and draw.
+message FoundingNumber {
+  uint64 round = 1;
+  string node_id = 2;
+  // 16 random bytes.
+  bytes draw = 3;
+}
+
+message ClusterFoundingResponse {
+  string node_id = 1;
+
+  enum Mark {
+    MARK_UNSPECIFIED = 0;
+    MARK_NONE = 1;
+    MARK_BEGUN = 2;
+    MARK_FINISHED = 3;
+    MARK_OPEN = 4;
+  }
+  // After the step.
+  Mark mark = 2;
+  // The highest number that the node follows, if any.
+  FoundingNumber promised = 3;
+  // What the node still waits for. The step is then asked for again.
+  string waits_for = 4;
+}

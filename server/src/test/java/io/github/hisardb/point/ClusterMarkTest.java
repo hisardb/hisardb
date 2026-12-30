@@ -78,7 +78,7 @@ class ClusterMarkTest {
         assertThrows(Refused.class, () -> mark.discard(first, NEVER));
         assertThrows(Refused.class, () -> mark.begin(first, NEVER));
         assertThrows(Refused.class, () -> mark.finish(first, NEVER));
-        assertThrows(Refused.class, () -> mark.adopt(first, NEVER));
+        assertThrows(Refused.class, () -> mark.adopt(first));
         assertThrows(Refused.class, () -> mark.open(first));
         expect(Mark.NONE, second);
     }
@@ -130,11 +130,11 @@ class ClusterMarkTest {
         mark.promise(second);
         assertThrows(Refused.class, () -> mark.discard(second, NEVER));
         assertThrows(Refused.class, () -> mark.begin(second, NEVER));
-        mark.adopt(second, NEVER);
+        mark.adopt(second);
         expect(Mark.FINISHED, second);
         mark.open(second);
         assertThrows(Refused.class, () -> mark.discard(second, NEVER));
-        mark.adopt(second, NEVER);
+        mark.adopt(second);
         mark.finish(second, NEVER);
         expect(Mark.OPEN, second);
     }
@@ -152,8 +152,6 @@ class ClusterMarkTest {
         expect(Mark.BEGUN, first);
         assertThrows(IOException.class, () -> mark.finish(first, failing));
         expect(Mark.BEGUN, first);
-        assertThrows(IOException.class, () -> mark.adopt(first, failing));
-        expect(Mark.BEGUN, first);
     }
 
     @Test
@@ -166,7 +164,7 @@ class ClusterMarkTest {
         mark.begin(first, NOTHING);
         assertFalse(mark.hearOpen());
         expect(Mark.BEGUN, first);
-        mark.adopt(first, NOTHING);
+        mark.adopt(first);
         assertTrue(mark.hearOpen());
         expect(Mark.OPEN, first);
     }

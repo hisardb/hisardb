@@ -199,6 +199,7 @@ final class RatisPointHost implements AutoCloseable {
     private volatile RangeDirectory.Hook foundingHook = step -> {};
     private volatile boolean staysInEndedGroups;
     private volatile boolean closed;
+    private volatile ClusterFounding founding;
     /** One founding is given up at a time. */
     private final Object givingUp = new Object();
 
@@ -312,7 +313,8 @@ final class RatisPointHost implements AutoCloseable {
             peers = PeerServer.empty(localId, properties, nothing,
                     properties.getBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true),
                     snapshots == null ? null : snapshots::get, map == null ? null : ranges::get,
-                    () -> opened.get() == null ? null : opened.get().places);
+                    () -> opened.get() == null ? null : opened.get().places,
+                    () -> opened.get() == null ? null : opened.get().founding);
         } catch (IOException | RuntimeException | Error failure) {
             limits.close();
             throw failure;
@@ -341,6 +343,17 @@ final class RatisPointHost implements AutoCloseable {
      */
     void introduce(java.util.Map<String, String> addresses) {
         places.introduce(addresses);
+    }
+
+    /** From now on the node takes part in the founding of the cluster, and hears and tells whether it is founded. */
+    void take(ClusterFounding founding) {
+        this.founding = founding;
+        places.follow(founding::isOpen, founding::hearOpen);
+    }
+
+    /** Whether the node has a voter of the range, whatever its state is. */
+    boolean holds(RaftGroupId range) {
+        return slots.containsKey(range);
     }
 
     /** Where the ranges are now, or null without a keyspace map. */
