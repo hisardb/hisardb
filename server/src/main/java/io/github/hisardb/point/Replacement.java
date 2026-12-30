@@ -66,10 +66,10 @@ final class Replacement {
     /** The voter of a range on this node. */
     interface Served {
         /**
-         * Ends the group as its leader. Returns the step that ended it, or null if the wish names no copy and the images
-         * are whole. Any failure but {@link Refused} leaves it open whether it has ended.
+         * Ends the group as its leader. If the wish names no copy, it only sees that the images are whole. Any failure
+         * but {@link Refused} leaves it open whether it has ended.
          */
-        Succession end(Wish wish) throws IOException, InterruptedException;
+        End end(Wish wish) throws IOException, InterruptedException;
 
         /** Whether the image is whole from which the voter would leave the group, see {@link ImageRead}. */
         ImageRead.Answer image(ImageWish wish) throws IOException;
@@ -84,6 +84,12 @@ final class Replacement {
     /** The term of a leader that has applied an entry of its own in it, and the last entry that it knows to be committed. */
     record Position(long term, long committed) {}
 
+    /**
+     * What the leader did. {@code step} is null if the group did not end. Then {@code silent} has the nodes of the voters
+     * that stay and did not say whether their image is whole, so nobody should copy it.
+     */
+    record End(Succession step, java.util.Set<String> silent) {}
+
     /** The voter of a node. */
     record Identity(String node, ByteString voterId) {}
 
@@ -97,8 +103,8 @@ final class Replacement {
         return new Identity(answer.getNodeId(), answer.getVoterId());
     }
 
-    /** Asks the node at {@code address} to end the group. Returns null if the wish names no copy. */
-    static Succession end(String address, Ownership range, ByteString incarnation, Wish wish, Duration deadline)
+    /** Asks the node at {@code address} to end the group. */
+    static End end(String address, Ownership range, ByteString incarnation, Wish wish, Duration deadline)
             throws IOException {
         var request = EndGroupRequest.newBuilder().setRangeId(bytes(range.rangeId()))
                 .setIncarnation(incarnation).setMapDigest(range.mapDigest())
@@ -111,7 +117,9 @@ final class Replacement {
         }
         try {
             var answer = EndGroupResponse.parseFrom(call(END_GROUP, address, request.build().toByteArray(), deadline));
-            return wish.copied() == null && answer.getStep().isEmpty() ? null : Succession.decode(answer.getStep());
+            return wish.copied() == null && answer.getStep().isEmpty()
+                    ? new End(null, java.util.Set.copyOf(answer.getSilentNodeIdsList()))
+                    : new End(Succession.decode(answer.getStep()), java.util.Set.of());
         } catch (IllegalArgumentException malformed) {
             throw new StorageErrors.TransferFailed("Malformed step", malformed);
         }
@@ -202,11 +210,11 @@ final class Replacement {
             var request = EndGroupRequest.parseFrom(encoded);
             var served = served(localId, ranges, request.getRangeId(), request.getIncarnation(), request.getMapDigest(),
                     request.getRequesterId());
-            var step = served.voter().end(new Wish(id(request.getGroupId()), request.getReplacedNodeId(),
+            var done = served.voter().end(new Wish(id(request.getGroupId()), request.getReplacedNodeId(),
                     request.getRequesterId(), request.getVoterId(), request.getAddress(),
                     request.getOnlyImages() ? null : id(request.getCopiedGroupId())));
-            out.onNext(EndGroupResponse.newBuilder().setStep(step == null ? ByteString.EMPTY : step.encode()).build()
-                    .toByteArray());
+            out.onNext(EndGroupResponse.newBuilder().setStep(done.step() == null ? ByteString.EMPTY : done.step().encode())
+                    .addAllSilentNodeIds(done.silent()).build().toByteArray());
             out.onCompleted();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
             out.onError(Status.INVALID_ARGUMENT.withDescription("Malformed request").asRuntimeException());

@@ -72,6 +72,22 @@ class LeaderHandoverTest {
         assertEquals(Optional.of("b"), chosen(unreadable, third), "but better than a leader that cannot work");
     }
 
+    /** A leader that nothing holds gives its role up for an I/O error in its image, but not to another one with an error. */
+    @Test
+    void aLeaderWithAnIoErrorInItsImageHandsOver() throws Exception {
+        node.held = -1;
+        assertEquals(Outcome.NOT_DUE, handover.step());
+        node.unreadable = true;
+        node.answers = List.of(new Voter("b", true, 0, 100, true, FAST, true, false), voter("c", 0, 99, FAST));
+        assertEquals(Outcome.NOT_DUE, handover.step(), "one has an error too, and one lacks an entry");
+        node.answers = List.of(new Voter("b", true, 0, 100, true, FAST, true, false), voter("c", 0, 100, FAST));
+        assertEquals(Outcome.NOT_DUE, handover.step(), "it does not ask all the time");
+        now += LeaderHandover.UNREADABLE_LOOK.toNanos();
+        assertEquals(Outcome.HANDED_OVER, handover.step());
+        assertTrue(node.calls.stream().anyMatch(call -> call.contains("transfer c")), node.calls.toString());
+        assertEquals(1, handover.handovers());
+    }
+
     /** The cause of the handover that timed out: no candidate wins while the votes take longer than an election. */
     @Test
     void staysWhileAMajorityCannotVoteInTime() {
@@ -557,11 +573,17 @@ class LeaderHandoverTest {
         IOException failure;
         Error error;
         long ownSync = FAST;
+        boolean unreadable;
         List<Voter> answers = List.of(voter("b", 500, 100, FAST), voter("c", 400, 100, FAST));
 
         @Override
         public long heldNanos() {
             return held;
+        }
+
+        @Override
+        public boolean imageUnreadable() {
+            return unreadable;
         }
 
         @Override

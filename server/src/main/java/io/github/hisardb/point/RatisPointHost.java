@@ -441,7 +441,7 @@ final class RatisPointHost implements AutoCloseable {
      * {@link #copyOf} says that it ended; one that runs already is left alone.
      */
     void copyInAdvance(RaftGroupId range, String gone) throws IOException {
-        requireVoter(range).copyInAdvance(gone);
+        requireVoter(range).copyInAdvance(java.util.Set.of(gone));
     }
 
     /** What a voter has copied in advance, whether it copies now, and why the last try failed. */
@@ -637,15 +637,25 @@ final class RatisPointHost implements AutoCloseable {
             return newest;
         }
 
+        /** The voters that stay and did not say lately whether their image is whole. */
+        private java.util.Set<String> silent = java.util.Set.of();
+
         /** Whether the copy in advance is here and as fresh as it can get. */
         private boolean copy(Slot slot, Succession newest) throws IOException, InterruptedException {
+            var state = slot.status().state();
+            if (state != State.PREPARED && state != State.ENDED) {
+                waits("The voter on this node is " + state, slot.status().failure());
+                return false;
+            }
+            var notFrom = new java.util.HashSet<>(silent);
+            notFrom.add(gone);
             // A copy that is there is brought up to date once: the leader is asked again soon.
             int rounds = copyTook == 0 ? COPIES : 1;
             copiedAt = null;
             long started = 0;
             for (int round = 0; round < rounds; round++) {
                 started = System.nanoTime();
-                slot.copyInAdvance(gone);
+                slot.copyInAdvance(notFrom);
                 while (slot.copyStatus().running()) {
                     if (over.getAsBoolean()) {
                         waits("The state is being copied, which goes on", null);
@@ -693,11 +703,12 @@ final class RatisPointHost implements AutoCloseable {
                     continue;
                 }
                 try {
-                    var step = Replacement.end(peer.getAddress(), voter.ownership(), voter.incarnation(), wish,
+                    var done = Replacement.end(peer.getAddress(), voter.ownership(), voter.incarnation(), wish,
                             END_DEADLINE);
-                    if (step != null) {
+                    silent = done.silent();
+                    if (done.step() != null) {
                         // Whether it names this voter is seen in the next round, as after an answer that was lost.
-                        slot.range.hear(step);
+                        slot.range.hear(done.step());
                     }
                     return true;
                 } catch (Replacement.Refused refused) {
@@ -1391,14 +1402,27 @@ final class RatisPointHost implements AutoCloseable {
          *
          * @param beforeCopy the group does not end now. The new voter may copy the state while a voter that stays does not
          *     answer, so that the wait for that one is not followed by a long copy.
+         * @return the voters that stay and did not answer. Only {@code beforeCopy} there can be any.
          */
-        private void requireWholeImages(RatisPointNode serving, org.apache.ratis.protocol.RaftGroup peers,
+        private java.util.Set<String> requireWholeImages(RatisPointNode serving, org.apache.ratis.protocol.RaftGroup peers,
                 List<String> staying, String gone, boolean beforeCopy) throws IOException, InterruptedException {
             java.util.UUID group = peers.getGroupId().getUuid();
             var damaged = new java.util.TreeMap<String, String>();
             // Each begins to read when it is asked, so they read at the same time.
             var silent = new java.util.TreeMap<String, IOException>();
-            if (reads(serving, peers, staying, false, damaged, silent)) {
+            boolean reading = reads(serving, peers, staying, false, damaged, silent);
+            if (serving.imageUnreadable()) {
+                // It would stop at the next read of the bad place. It gives its image to nobody, not even to a follower that
+                // needs one. And its node may be stopped for a repair of the disk, while nobody else knows yet that its last
+                // entries are committed. So any other voter should lead, also the one that goes.
+                String why = serving.handLeadershipTo(staying.stream().filter(node -> !node.equals(id())
+                        && !damaged.containsKey(node)).findFirst().orElse(gone));
+                throw new RatisPointNode.UnavailableException("The image on " + id() + " is damaged ("
+                        + damaged.getOrDefault(id(), "an I/O error") + "). " + (why == null
+                        ? "Another voter leads now, because this one may stop"
+                        : "Do not stop its node yet: another voter has to lead first, and " + why));
+            }
+            if (reading) {
                 throw new RatisPointNode.UnavailableException("The voters on " + staying
                         + " read their images, from which the next group starts"
                         + (damaged.isEmpty() ? "" : ". Damaged: " + damaged));
@@ -1410,7 +1434,7 @@ final class RatisPointHost implements AutoCloseable {
                         + (damaged.isEmpty() ? "" : ". Damaged: " + damaged));
             }
             if (damaged.isEmpty()) {
-                return;
+                return silent.keySet();
             }
             var sources = staying.stream().filter(node -> !damaged.containsKey(node)).toList();
             if (sources.isEmpty()) {
@@ -1445,6 +1469,7 @@ final class RatisPointHost implements AutoCloseable {
                         + " by itself. Without the voter on " + gone + " the whole range stops with it. If that one is lost,"
                         + " take the data out of the copies before that, and keep both");
             }
+            var stay = new ArrayList<String>();
             for (var each : damaged.entrySet()) {
                 if (!each.getKey().equals(id()) && staying.contains(each.getKey())) {
                     var settled = serving.settledPosition();
@@ -1453,30 +1478,28 @@ final class RatisPointHost implements AutoCloseable {
                                 + each.getValue() + "), and this leader is not ready yet to have it replaced");
                     }
                     var answer = image(serving, peers, each.getKey(), new Replacement.ImageWish(group, false, settled));
-                    throw new RatisPointNode.UnavailableException("The image on " + each.getKey() + " is damaged ("
-                            + each.getValue() + "). " + (answer.notRepaired().isEmpty()
-                            ? "The voter restarts and takes a whole one from a peer"
-                            : stays(each.getValue(), answer.notRepaired())));
+                    String said = "The image on " + each.getKey() + " is damaged (" + each.getValue() + "). ";
+                    if (answer.notRepaired().isEmpty()) {
+                        throw new RatisPointNode.UnavailableException(said
+                                + "The voter restarts and takes a whole one from a peer");
+                    }
+                    // Another one may still be replaced.
+                    stay.add(said + stays(each.getValue(), answer.notRepaired()));
                 }
+            }
+            if (!damaged.containsKey(id())) {
+                throw new RatisPointNode.UnavailableException(String.join(". ", stay));
             }
             String other = staying.stream().filter(node -> !node.equals(id())).findFirst().orElseThrow();
             var own = serving.image(new Replacement.ImageWish(group, false, null));
             String kept = own.notRepaired().isEmpty() ? serving.notRepairable() : own.notRepaired();
-            if (serving.imageUnreadable()) {
-                // It would stop at the next read of the bad place. And its node may be stopped for a repair of the disk,
-                // while nobody else knows yet that its last entries are committed.
-                String leads = serving.handLeadershipTo(other);
-                throw new RatisPointNode.UnavailableException("The image on " + id() + " is damaged (" + damaged.get(id())
-                        + "). " + (leads == null ? "The voter on " + other + " leads now, because this one may stop"
-                        : "Do not stop its node yet: the voter on " + other + " has to lead first, and " + leads));
-            }
             if (kept == null) {
                 kept = serving.handLeadershipTo(other);
-                kept = kept == null ? null : "the voter on " + other + " has to lead first, and " + kept;
+                kept = kept == null ? null : "another voter has to lead first, and " + kept;
             }
-            throw new RatisPointNode.UnavailableException("The image on " + id() + " is damaged (" + damaged.get(id())
-                    + "). " + (kept == null ? "The voter on " + other + " leads now, so that this one can take a whole one"
-                    : stays(damaged.get(id()), kept)));
+            stay.add("The image on " + id() + " is damaged (" + damaged.get(id()) + "). " + (kept == null
+                    ? "Another voter leads now, so that this one can take a whole one" : stays(damaged.get(id()), kept)));
+            throw new RatisPointNode.UnavailableException(String.join(". ", stay));
         }
 
         /** Why a damaged voter stays as it is, unless {@code damage} says so already. */
@@ -1534,7 +1557,7 @@ final class RatisPointHost implements AutoCloseable {
 
         /** Checks a replacement and ends the group with it, if this voter leads (ADR 0014 decisions 6 and 7). */
         @Override
-        public Succession end(Replacement.Wish wish) throws IOException, InterruptedException {
+        public Replacement.End end(Replacement.Wish wish) throws IOException, InterruptedException {
             final RatisPointNode serving;
             synchronized (this) {
                 serving = closed || state != State.SERVING ? null : node;
@@ -1574,8 +1597,7 @@ final class RatisPointHost implements AutoCloseable {
                 throw new Replacement.Refused("The group " + wish.group() + " cannot end so: " + refusal);
             }
             if (wish.copied() == null) {
-                requireWholeImages(serving, peers, staying, wish.gone(), true);
-                return null;
+                return new Replacement.End(null, requireWholeImages(serving, peers, staying, wish.gone(), true));
             }
             // After the end there is no way back: a group with a voter that nobody reaches, or whose address this build
             // cannot use, would never begin.
@@ -1600,20 +1622,20 @@ final class RatisPointHost implements AutoCloseable {
             }
             LOG.log(System.Logger.Level.INFO, "Ends the group " + wish.group() + " with " + step);
             try {
-                return switch (serving.submit(new PointCommand.Succeed(step)).get()) {
+                return new Replacement.End(switch (serving.submit(new PointCommand.Succeed(step)).get()) {
                     case PointResult.Ack _ -> step;
                     case PointResult.Ended before -> before.succession();
                     case PointResult.NotEnded why ->
                             throw new Replacement.Refused("The group " + wish.group() + " did not end: " + why);
                     case PointResult other -> throw new RatisPointNode.UnavailableException("Unexpected " + other);
-                };
+                }, java.util.Set.of());
             } catch (java.util.concurrent.ExecutionException failed) {
                 throw new IOException("It is unknown whether the group has ended: " + failed.getCause().getMessage(),
                         failed.getCause());
             }
         }
 
-        void copyInAdvance(String gone) throws StorageErrors.Inactive {
+        void copyInAdvance(java.util.Set<String> notFrom) throws StorageErrors.Inactive {
             synchronized (this) {
                 if (closed || following || beingGivenUp || state != State.PREPARED && state != State.ENDED) {
                     throw new StorageErrors.Inactive("The voter of " + groupId() + " does not wait to be named: " + state);
@@ -1621,7 +1643,7 @@ final class RatisPointHost implements AutoCloseable {
                 if (copier == null) {
                     copyFailure = null;
                     copier = Thread.ofPlatform().daemon().name("hisardb-voter-copies-" + groupId())
-                            .start(() -> copy(gone));
+                            .start(() -> copy(notFrom));
                 }
             }
         }
@@ -1630,7 +1652,7 @@ final class RatisPointHost implements AutoCloseable {
             return new CopyStatus(copier != null, range == null ? null : range.copied(), copyFailure);
         }
 
-        private void copy(String gone) {
+        private void copy(java.util.Set<String> notFrom) {
             Throwable failure = null;
             try {
                 // The range would go on with this voter in the place of one whose volume may be good.
@@ -1638,7 +1660,10 @@ final class RatisPointHost implements AutoCloseable {
                 var newest = range.newest();
                 var group = newest == null ? voter.group() : newest.group();
                 var sources = new ArrayList<>(group.getPeers().stream().filter(peer -> !peer.getId().equals(localId)
-                        && !peer.getId().toString().equals(gone)).toList());
+                        && !notFrom.contains(peer.getId().toString())).toList());
+                if (sources.isEmpty()) {
+                    failure = new RatisPointNode.UnavailableException("No voter that stays can give its state now");
+                }
                 preferSourceOfCopy(sources, peer -> peer.getId().toString());
                 for (var peer : sources) {
                     try {

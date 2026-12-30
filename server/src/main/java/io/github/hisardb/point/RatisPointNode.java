@@ -1548,7 +1548,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 stays |= !isCommitted(wish.repair());
             }
             return new ImageRead.Answer(answer.state(), answer.damage(), answer.notRepaired() + (stays
-                    ? ". Do not stop its node yet" : ". Its node can be stopped now for a repair of the disk"));
+                    ? ". Do not stop its node yet"
+                    : ". Its node can be stopped now for a repair of the disk. Keep the files of the node"));
         }
         if (answer.state() != ImageRead.State.DAMAGED || !answer.notRepaired().isEmpty()) {
             return answer;
@@ -1626,9 +1627,12 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return null;
     }
 
-    /** Asks {@code voter} to lead instead of this one. Returns null if it does, and otherwise why not. */
-    String handLeadershipTo(String voter) throws IOException, InterruptedException {
-        return handover == null ? "this voter hands its role to nobody" : handover.handTo(voter);
+    /**
+     * Asks {@code first} or, if that voter cannot, another one to lead instead of this one. Returns null if one does, and
+     * otherwise why not.
+     */
+    String handLeadershipTo(String first) throws IOException, InterruptedException {
+        return handover == null ? "this voter hands its role to nobody" : handover.handTo(first);
     }
 
     /** What {@link LeaderHandover} needs from this node. */
@@ -1646,6 +1650,11 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         @Override
         public long term() throws IOException {
             return currentTerm();
+        }
+
+        @Override
+        public boolean imageUnreadable() {
+            return RatisPointNode.this.imageUnreadable();
         }
 
         @Override

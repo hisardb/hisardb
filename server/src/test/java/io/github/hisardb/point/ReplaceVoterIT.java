@@ -532,7 +532,7 @@ class ReplaceVoterIT {
     private record Asker(HostCluster cluster, ByteString id) {
         Succession ask(int host, Replacement.Wish wish) throws IOException {
             return Replacement.end(cluster.peer(host).getAddress(), cluster.voter(SPARE, A).ownership(),
-                    cluster.incarnation, wish, Duration.ofSeconds(40));
+                    cluster.incarnation, wish, Duration.ofSeconds(40)).step();
         }
     }
 

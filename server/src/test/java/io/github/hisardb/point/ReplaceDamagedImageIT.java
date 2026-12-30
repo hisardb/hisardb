@@ -321,6 +321,40 @@ class ReplaceDamagedImageIT {
         }
     }
 
+    /** It gives its image to nobody, so it must not lead while a follower needs one, whether or not a command runs. */
+    @Test
+    void aFollowerThatLagsGetsAnImageWhenTheLeaderCannotReadItsOwn() throws Exception {
+        try (var cluster = started("automatic")) {
+            var order = cluster.groups.get(A).getPeers().stream().map(cluster.peers::indexOf).toList();
+            int unreadable = order.get(0);
+            int lagging = order.get(1);
+            int third = order.get(2);
+            cluster.lead(A, unreadable);
+            away(cluster, lagging);
+            for (int round = 0; round < 3; round++) {
+                for (int i = 1; i <= 60; i++) {
+                    cluster.put(A, "a-more-" + i, "v" + round, 5_000 + round * 100 + i);
+                    written.put("a-more-" + i, "v" + round);
+                }
+                cluster.node(unreadable, A).takeCheckpoint(30).orElseThrow();
+                cluster.node(third, A).takeCheckpoint(30).orElseThrow();
+            }
+            long applied = cluster.node(unreadable, A).machine().getLastAppliedTermIndex().getIndex();
+            assertTrue(cluster.node(unreadable, A).division().getRaftLog().getStartIndex() > 0, "the log was purged");
+            // Its last read is too old by then, so the command lets it read again.
+            Thread.sleep(AGE.toMillis() + 500);
+            Files.setPosixFilePermissions(largestTable(cluster, unreadable), java.util.Set.of());
+            assertThrows(Replacement.Unfinished.class, () -> replace(cluster, third, Duration.ofSeconds(8)));
+            assertTrue(cluster.node(unreadable, A).imageUnreadable(), "the command found it");
+            assertEquals(third, cluster.awaitLeader(A, -1), "the only other one that can lead");
+            cluster.recover(lagging);
+            cluster.await(() -> cluster.node(lagging, A).machine().getLastAppliedTermIndex().getIndex() >= applied,
+                    "the follower caught up");
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
     /** A copy may be made while a voter that stays is silent, but not from an image with an I/O error. */
     @Test
     void anIoErrorIsReportedWhileTheOtherVoterIsSilent() throws Exception {
@@ -335,6 +369,7 @@ class ReplaceDamagedImageIT {
                     () -> replace(cluster, order.get(2), Duration.ofSeconds(15))).getMessage();
             assertTrue(said.contains("I/O error") && said.contains(table.getFileName().toString())
                     && said.contains("The voter on " + cluster.id(order.get(1)) + " cannot be asked"), said);
+            assertEquals(order.get(2), cluster.awaitLeader(A, -1), "the only other one that can lead");
             cluster.put(A, "after", "x", 1_000);
             assertEquals(List.of(), cluster.processStops);
         }

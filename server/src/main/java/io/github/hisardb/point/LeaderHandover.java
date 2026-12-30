@@ -12,7 +12,7 @@ import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 
 /**
- * Hands the leadership to another voter, for one of two reasons. The first is a leader that cannot work: it goes to a
+ * Hands the leadership to another voter, for one of three reasons. The first is a leader that cannot work: it goes to a
  * voter with a low replay debt when this leader has held proposals at its debt bound for too
  * long (ADR 0009, the M1-15 amendment). A leader whose checkpoints fail or hang keeps its role and would otherwise
  * hold the group for good.
@@ -21,6 +21,10 @@ import java.util.stream.Stream;
  * spread over its nodes (ADR 0012, M2-01f). A healthy leader hands over to that voter only if the voter is as healthy.
  * Each time makes the wait before the next one twice as long, so a leadership that keeps coming back does not move
  * without end.
+ *
+ * <p>The third is an I/O error in the leader's published image (ADR 0007, exception of M2B-07). Such a leader would stop
+ * at the next read of the bad place, and it cannot give its image to a voter that lags behind. So it hands over to any
+ * voter that qualifies and has no such error.
  *
  * <p>A handover ends the scan views of the group. The one to the preferred leader is not urgent, so it waits for the
  * scans that run when it is first possible (ADR 0013, "How long a client may read", rule 6). Scans that follow each
@@ -88,6 +92,9 @@ final class LeaderHandover {
         WAITS_FOR_SCANS
     }
 
+    /** The least time between two looks for a voter that can lead instead of one whose image met an I/O error. */
+    static final Duration UNREADABLE_LOOK = Duration.ofSeconds(5);
+
     /** Points at which a test can hold a handover. */
     enum Step { HELD, TRANSFERRED }
 
@@ -99,6 +106,11 @@ final class LeaderHandover {
         boolean leads() throws IOException;
 
         long term() throws IOException;
+
+        /** Whether a read of the published image met an I/O error. */
+        default boolean imageUnreadable() {
+            return false;
+        }
 
         /** Whether a scan view stays that was reserved at {@code nanoTime} or before. */
         boolean scansFrom(long nanoTime);
@@ -144,6 +156,8 @@ final class LeaderHandover {
     /** When a move was last asked for, or null. Guarded by {@link #moves}. */
     private Long askedAt;
     private boolean attempted;
+    private boolean lookedForReadable;
+    private long lookedForReadableAt;
     private long attemptedAt;
     /** Null when this voter is the preferred leader itself, or without a map. */
     private final Preference preference;
@@ -256,10 +270,35 @@ final class LeaderHandover {
         }
     }
 
-    /** One look at the hold and then at the preference, and one attempt if it is due. */
+    /** One look at the image, the hold and then the preference, and one attempt if it is due. */
     Outcome step() throws IOException, InterruptedException {
+        if (stepOnImage()) {
+            return lastAttempt = Outcome.HANDED_OVER;
+        }
         var outcome = stepOnHold();
         return outcome == Outcome.NOT_DUE && preference != null ? stepOnPreference() : outcome;
+    }
+
+    private boolean stepOnImage() throws IOException, InterruptedException {
+        if (!node.imageUnreadable() || !leads()) {
+            return false;
+        }
+        long now = nanoTime.getAsLong();
+        if (lookedForReadable && now - lookedForReadableAt < UNREADABLE_LOOK.toNanos()) {
+            return false;
+        }
+        boolean first = !lookedForReadable;
+        lookedForReadable = true;
+        lookedForReadableAt = now;
+        String why = handTo(null);
+        if (why != null) {
+            LOG.log(first ? System.Logger.Level.WARNING : System.Logger.Level.DEBUG, self
+                    + ": its image met an I/O error, and it still leads: " + why);
+            return false;
+        }
+        handovers++;
+        LOG.log(System.Logger.Level.WARNING, self + ": its image met an I/O error, so another voter leads now");
+        return true;
     }
 
     private Outcome stepOnPreference() throws IOException, InterruptedException {
@@ -498,10 +537,11 @@ final class LeaderHandover {
     static final Duration ASKED_SPACING = Duration.ofSeconds(10);
 
     /**
-     * Hands the leadership to {@code voter} because a replacement needs this voter to restart. The voter must qualify like
-     * any other one. Returns null if it leads now, and otherwise why it does not.
+     * Hands the leadership over because this voter has to restart or may stop: to the voter {@code first}, or if that one
+     * does not qualify or is null, to another one. It must have no I/O error in its image. Returns null if another voter
+     * leads now, and otherwise why not.
      */
-    String handTo(String voter) throws IOException, InterruptedException {
+    String handTo(String first) throws IOException, InterruptedException {
         if (!moves.tryLock()) {
             return "another handover is under way";
         }
@@ -512,9 +552,11 @@ final class LeaderHandover {
             }
             long committed = node.committed();
             var others = node.ask(committed);
-            if (qualified(others, node.syncNanos(), committed, syncLimitNanos).noneMatch(each -> each.id().equals(voter)
-                    && each.imageReadable())) {
-                return "it cannot take over now: " + others;
+            var target = qualified(others, node.syncNanos(), committed, syncLimitNanos).filter(Voter::imageReadable)
+                    .min(Comparator.comparing((Voter voter) -> !voter.id().equals(first)).thenComparingLong(Voter::debt)
+                            .thenComparing(Voter::id));
+            if (target.isEmpty()) {
+                return "no other one can take over now: " + others;
             }
             askedAt = now;
             node.hold(true);
@@ -522,7 +564,8 @@ final class LeaderHandover {
                 if (!node.awaitQuiet(QUIET_LIMIT)) {
                     return "the log did not come to rest";
                 }
-                return node.transfer(voter, TRANSFER_TIMEOUT) ? null : "it did not take over in time";
+                return node.transfer(target.get().id(), TRANSFER_TIMEOUT) ? null
+                        : "the voter on " + target.get().id() + " did not take over in time";
             } finally {
                 node.hold(false);
             }

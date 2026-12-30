@@ -198,6 +198,7 @@ final class CheckpointPublisher implements AutoCloseable {
                 } else {
                     unreadableImage = image;
                 }
+                lookForUnreadable();
             }
         }
 
@@ -253,6 +254,8 @@ final class CheckpointPublisher implements AutoCloseable {
     private final Map<String, NotRead> unreadable = new HashMap<>();
     /** The last image whose read met an I/O error that names no file, or null. */
     private String unreadableImage;
+    /** Written under this, after each change of what it depends on. */
+    private volatile boolean currentUnreadable;
     private final AtomicLong generation = new AtomicLong();
     private IOException failure;
     private boolean closed;
@@ -546,6 +549,7 @@ final class CheckpointPublisher implements AutoCloseable {
         stamps = checked;
         allRead = readAll;
         justRead = readAll ? checked : null;
+        lookForUnreadable();
         pruneSuperseded();
         return current;
     }
@@ -636,9 +640,16 @@ final class CheckpointPublisher implements AutoCloseable {
         return found;
     }
 
-    /** Whether a read of the published image met an I/O error. Nobody should read it again without need. */
-    synchronized boolean isUnreadable() {
-        return current != null && current.imageName().equals(unreadableImage) || !unreadableFiles().isEmpty();
+    /**
+     * Whether a read of the published image met an I/O error. Nobody should read it again without need. It waits for
+     * nothing, also not for a publication.
+     */
+    boolean isUnreadable() {
+        return currentUnreadable;
+    }
+
+    private void lookForUnreadable() {
+        currentUnreadable = current != null && current.imageName().equals(unreadableImage) || !unreadableFiles().isEmpty();
     }
 
     /**

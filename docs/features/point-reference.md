@@ -930,7 +930,7 @@ Until a new voter has the state, its range has only two voters. So the voter get
 
 A checkpoint takes the tables that it keeps from the image before without reading them, and a voter that stays starts the next group from such an image. If both had a damaged table then, no automatic way back might be left. So the damage has to be found while the old group goes on ([ADR 0009](../adr/0009-checkpoint-off-the-apply-path.md#amendment-read-the-images-of-the-voters-that-stay-before-a-group-ends-m2b-07-december-30-2026), M2B-07).
 
-The leader asks both voters (`Replacement/CheckImage`), before the new voter copies the state and again before the group ends. If one does not answer, the state is copied from the other, and the group does not end yet. Each one knows since when all files of its published image were read whole. If that is more than 10 minutes, or twice as long as its last read took, it reads the image next to its clients, and the command waits. Then:
+The leader asks both voters (`Replacement/CheckImage`), before the new voter copies the state and again before the group ends. If one does not answer, the state is copied only from the other, and the group does not end yet. Each one knows since when all files of its published image were read whole. If that is more than 10 minutes, or twice as long as its last read took, it reads the image next to its clients, and the command waits. Then:
 
 | The images | What happens |
 | --- | --- |
@@ -946,11 +946,15 @@ A file that was found damaged stays known in later images that share it. It is f
 
 **An I/O error of this read** counts as damage and does not stop the process, unlike every other one ([ADR 0007](../adr/0007-local-storage-io-errors-fail-stop.md)). The voter goes on, and the command names the file and the error. The voter gives no image to another one and hands the leadership over. It does not restart by itself, because a start that meets the error again is refused. To repair it:
 
-1. Repeat the command until it says that the node can be stopped now. If you stop the node earlier and the replaced voter is gone, the range may not come back: the other voter may not know yet that the last entries are committed.
-2. Stop the node, repair its disk and start it again. If the bad place reads as something else then, the voter takes an image from the other one.
+1. Repeat the command until it says that the node can be stopped now, and stop it right after that. If you stop the node earlier and the replaced voter is gone, the range may not come back: the other voter may not know yet that the last entries are committed. The same holds if time has passed since the message, because the voter may have led again.
+2. Repair the disk, **keep the files of the node** or copy them to the new disk, and start it again. If the bad place reads as something else then, the voter takes an image from the other one. With an empty disk the voter is lost: if the replaced one is gone too, the range has no majority any more and nothing brings it back. Do not restart the node of the other voter meanwhile.
 3. Repeat the command.
 
-If the message names "Too many open files", the disk is not the cause; raise the limit of the process and start it again.
+If the replaced voter is gone, the range does not serve while the node is stopped.
+
+If the command keeps saying that the node must not be stopped yet, no other voter can take the leadership, for example because the bad disk is also too slow for an election. Then stop the writes of the clients, wait until the other voter has applied everything, and stop the node.
+
+If the message names "Too many open files", the disk is not the cause; raise the limit of the process and start it again. Until then the voter counts as unreadable all the same.
 
 Until then the first other operation that meets the error stops the process: a Get, a scan, a compaction, or the next checkpoint if the error is in the part of a table that it opens.
 

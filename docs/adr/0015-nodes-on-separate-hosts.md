@@ -181,7 +181,7 @@ If the time is over, the process ends as if killed. That is safe, because every 
 | --- | --- | --- |
 | No certificate, another CA, expired, a certificate for clients on the peer port | Cannot vote, replicate, fetch or serve a checkpoint, found or end a group | M3-04 |
 | A client meets a server with: a valid client certificate, one without key usages, one for another node, one of an unknown CA, one that a client certificate has signed, no TLS | The client sends nothing | M3-04 |
-| A client shows the node a certificate that is also good for servers, or one without key usages | Refused | M3-04 |
+| A client shows the node a certificate that is also good for servers, one without key usages, or one that may sign others | Refused | M3-04 |
 | A valid node names another node as the sender | Refused, for every method of the peer port. The test lists the methods that are registered | M3-04 |
 | The configuration leads to the wrong node, also with one certificate for all | Refused, and the log names both IDs. With the right place the node is reached without a restart of the others | M3-04 |
 | The first of two places is closed, silent or another node | The second one is used | M3-04 |

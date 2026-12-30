@@ -53,6 +53,9 @@ message EndGroupResponse {
   // The step that ended the group, in the form of the log. It may be the one of another replacement that came first.
   // Empty if only the images were asked for, and those of all voters that answered are whole.
   bytes step = 1;
+  // With only the images: the nodes of the voters that stay and did not answer. Their images may be damaged, so the new
+  // voter does not copy from them.
+  repeated string silent_node_ids = 2;
 }
 
 // The unary method hisardb.v1.Replacement/CheckImage: whether the voter would start the next group from an image that is
