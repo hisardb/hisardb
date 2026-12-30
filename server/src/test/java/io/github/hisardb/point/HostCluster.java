@@ -506,7 +506,7 @@ final class HostCluster implements AutoCloseable {
         }
     }
 
-    private String states() throws IOException {
+    String states() throws IOException {
         var text = new StringBuilder();
         for (int h = 0; h < hosts.length; h++) {
             for (int g = 0; hosts[h] != null && g < groups.size(); g++) {
