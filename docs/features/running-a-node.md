@@ -71,13 +71,13 @@ A node takes a message only if the certificate of the connection is for the node
 
 **Put the new files in the place of the old ones.** A restart is not needed. The node looks at its files every 10 s and loads them if all of them can be used: the same rules count as at the start. Otherwise it goes on with what it has, and its log, `hisardb status` and a metric say why. If the certificate is there before its key, the node waits for the key.
 
-After a change every new connection uses the new certificate. The node also replaces the connections that it has, to one node after the other. It first asks the other node over a new connection, and keeps the old one if that does not work. So certificates that come too early do not stop a group. A node also replaces its connections to one that has a new certificate itself.
+After a change every new connection uses the new certificate. The node also replaces the connections that it has, to one node after the other. It first asks the other node over a new connection, and keeps the old one if that does not work. So certificates that come before the others trust their CA do not stop a group as long as its connections hold. A new connection fails meanwhile, also the one for a copy of a checkpoint or for a replacement, so finish the first step below soon. A node also replaces its connections to one that has a new certificate itself.
 
 **Exchange a CA in three steps:**
 
 1. Put both CAs into the CA file of every node.
 2. Give every node a certificate of the new CA.
-3. Wait until `hisardb status` shows `not needed by any node` below the old CA. Then take it out of all CA files.
+3. Wait until `hisardb status` shows `not needed by any node` below the old CA. Then take it out of all CA files. If a node of the map is gone for good, `status` says that nothing is known of it. It may be ignored if its voters were replaced. Look on a node that is just being prepared as a replacement yourself: `status` does not know it yet.
 
 ```text
 certificate of node-0 for other nodes: ends at 2027-01-29T21:31:56Z
@@ -91,7 +91,7 @@ If the old CA leaves too early, the others refuse a node that still uses its old
 
 **When a certificate or its CA ends,** open connections go on and new ones fail. A group then keeps its leader, but may not get another one. The node warns in its log from 14 days before the end, once a day, and `status` says `ENDS SOON` or `ENDED`. New files heal it without a restart. `status` and `found` work with files that have ended, but a node does not start with them.
 
-**Limits.** A node refuses a caller whose CA has left its file, but it goes on with connections that it opened itself, until it can replace them. A removed CA does not cut the answer to a request that is under way, for example a checkpoint that is being copied. To shut out one stolen key, exchange the CA: there is no list of revoked certificates.
+**Limits.** A node refuses a caller whose CA has left its file. But it goes on with a connection that it opened itself while the other node still shows a certificate of that CA: `status` names that node below `are not renewed`, and the connection is replaced as soon as a new one works. So after an exchange because of a stolen key, look for that line and restart the node that shows it. A removed CA does not cut the answer to a request that is under way, for example a checkpoint that is being copied. To shut out one stolen key, exchange the CA: there is no list of revoked certificates.
 
 ## Move nodes to other addresses
 
@@ -134,7 +134,7 @@ A voter that does not start is named in that line and in the log, and the others
 | --- | --- |
 | `/live` | 200 as long as the process answers, also in a group without a majority: a restart would not help |
 | `/ready` | 200 when the node has caught up since its start. Otherwise 503 with one reason per line, in fixed words. `hisardb status` shows the text of a failure |
-| `/metrics` | The text format of Prometheus: whether the node is ready and serves clients, and for each voter whether it serves and leads, its group, and the last log entry that it knows as committed and has applied. With certificates between nodes also `hisardb_peer_certificate_end_timestamp_seconds`, `hisardb_peer_certificate_files_usable` and `hisardb_peer_connections_not_renewed` |
+| `/metrics` | The text format of Prometheus: whether the node is ready and serves clients, and for each voter whether it serves and leads, its group, and the last log entry that it knows as committed and has applied. With certificates between nodes also `hisardb_peer_certificate_end_timestamp_seconds`, `hisardb_peer_certificate_files_usable` and `hisardb_peer_connections_not_renewed`. The last one also counts a node that is gone, until this node restarts |
 
 A node is ready when
 

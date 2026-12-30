@@ -212,6 +212,9 @@ final class PeerServer implements AutoCloseable {
                 // Ratis would also take TLS 1.2 and give session tickets.
                 builder.sslContext(accepting);
                 builder.addTransportFilter(inbound);
+                // Otherwise the connection of a node that lost its power counts for hours as one that needs its CA.
+                builder.keepAliveTime(1, java.util.concurrent.TimeUnit.MINUTES)
+                        .keepAliveTimeout(20, java.util.concurrent.TimeUnit.SECONDS);
             }
             var guarded = loops.use(builder).intercept(new PeerProtocolOnly(transfer, snapshots != null, unknownGroup));
             if (snapshots != null) {

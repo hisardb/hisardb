@@ -81,14 +81,16 @@ final class PeerRenewal implements AutoCloseable {
         }
     }
 
-    private void look() throws InterruptedException {
+    /** One round. Only the thread and tests call it. */
+    void look() throws InterruptedException {
         var before = tls.loaded();
         if (tls.readAgain()) {
             var loaded = tls.loaded();
             LOG.log(System.Logger.Level.INFO, node + " uses new files for its connections to other nodes. Its certificate ends"
                     + " at " + loaded.ends + ", and it trusts " + loaded.authorities.size() + " CAs");
             warned = null;
-            if (!Arrays.equals(before.chain, loaded.chain)) {
+            // If a CA has left, others may still show a certificate of it on connections that this node has opened.
+            if (!Arrays.equals(before.chain, loaded.chain) || !loaded.authorities.containsAll(before.authorities)) {
                 NodePlaces.PROCESS.contacted().forEach(this::mustRenew);
             }
         }

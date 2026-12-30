@@ -425,6 +425,56 @@ class PeerTlsTest {
         assertEquals(by, inbound.authorities().get(authority).neededBy());
     }
 
+    /** M3-04c: what the handshake takes, the check of open connections has to take too. */
+    @Test
+    void aLongPathToTheCaIsAPath() throws Exception {
+        var signs = ca;
+        for (int i = 0; i < 8; i++) {
+            signs = signs.issue().asCa().make();
+        }
+        signs.issue("a").make().write(directory, "a");
+        signs.issue("b").make().write(directory, "b");
+        var a = read("a", "a.crt", "a.key");
+        var heard = new AtomicInteger();
+        assertEquals("OK", ask(read("b", "b.crt", "b.key"), start(endpoint(a), "a", true, heard), "b"));
+        assertEquals(List.of("its certificate"), new PeerInbound(a).authorities().getFirst().neededBy());
+    }
+
+    /** M3-04c: the other node still shows a certificate of a CA that has left the file of this one. */
+    @Test
+    void aConnectionToANodeWhoseCaIsGoneIsReportedAndReplacedLater() throws Exception {
+        var next = TestCertificates.ca();
+        trust(ca, next);
+        ca.issue("a").make().write(directory, "a");
+        next.issue("b").make().write(directory, "b");
+        var a = read("a", "a.crt", "a.key");
+        var b = read("b", "b.crt", "b.key");
+        var heard = new AtomicInteger();
+        NodePlaces.PROCESS.configure(Map.of("a", List.of(start(endpoint(a), "a", true, heard)))::get, b);
+        var connection = PeerConnection.open(NodePlaces.address("a"));
+        var replaced = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        try (var renewal = new PeerRenewal(b, "b", replaced::add)) {
+            assertEquals(Status.Code.OK, ask(connection).getCode());
+            var before = connection.current();
+            trust(next);
+            renewal.look();
+            assertEquals(java.util.Set.of("a"), renewal.waiting().keySet());
+            assertFalse(connection.hasLeft(before));
+            assertEquals(Status.Code.OK, ask(connection).getCode(), "the old connection is kept");
+            trust(ca, next);
+            next.issue("a").make().write(directory, "a");
+            assertTrue(a.readAgain());
+            trust(next);
+            renewal.look();
+            assertEquals(Map.of(), renewal.waiting());
+            assertEquals(List.of("a"), replaced);
+            assertTrue(connection.hasLeft(before));
+            assertEquals(Status.Code.OK, ask(connection).getCode());
+        } finally {
+            connection.shutdownNow();
+        }
+    }
+
     /** M3-04c: all connections would otherwise end at the same moment. */
     @Test
     void anOpenConnectionOutlivesItsCertificates() throws Exception {

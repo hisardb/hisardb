@@ -304,6 +304,9 @@ public final class PeerTls {
                 throw new InvalidTls("Other nodes with the CA file " + ca + " would refuse the certificate " + certificate
                         + ": " + refused.getMessage());
             }
+            if (path(chain, authorities, Instant.now()) == null) {
+                throw new InvalidTls("The certificate " + certificate + " has no path to a CA in the file " + ca);
+            }
             try {
                 tls.requireConnection(node);
             } catch (SSLException | RuntimeException refused) {
@@ -420,6 +423,8 @@ public final class PeerTls {
             var parameters = new PKIXBuilderParameters(authorities.stream().map(authority -> new TrustAnchor(authority, null))
                     .collect(Collectors.toSet()), wanted);
             parameters.setRevocationEnabled(false);
+            // TLS has no limit either.
+            parameters.setMaxPathLength(-1);
             parameters.setDate(Date.from(at));
             parameters.addCertStore(CertStore.getInstance("Collection",
                     new CollectionCertStoreParameters(Arrays.asList(chain))));
