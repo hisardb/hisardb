@@ -120,6 +120,8 @@ final class PeerServer implements AutoCloseable {
     private final ConcurrentMap<RaftGroupId, Member> members = new ConcurrentHashMap<>();
     private final ClientId clientId = ClientId.randomId();
     private final boolean hosting;
+    /** How the nodes prove who they are, or null if all are on this host. */
+    private final PeerTls tls;
     private final PeerIdentity identity;
     /** The rounds of snapshots over several groups, or null if this endpoint does not offer them. */
     private java.util.function.Supplier<SnapshotPeers> snapshots;
@@ -139,7 +141,8 @@ final class PeerServer implements AutoCloseable {
         this.localId = localId;
         this.properties = properties;
         this.hosting = hosting;
-        this.identity = new PeerIdentity(localId, namesPeers());
+        this.tls = namesPeers() ? NodePlaces.PROCESS.tls() : null;
+        this.identity = new PeerIdentity(localId, namesPeers(), tls != null);
     }
 
     /** Builds and starts a server around one voter. The server ends with it. */
@@ -189,21 +192,37 @@ final class PeerServer implements AutoCloseable {
 
     private void start(RaftGroup group, boolean transfer, BiPredicate<RaftPeerId, RaftPeerId> unknownGroup) throws IOException {
         var parameters = new Parameters();
+        final org.apache.ratis.thirdparty.io.netty.handler.ssl.SslContext accepting;
+        if (tls == null) {
+            accepting = null;
+        } else {
+            GrpcConfigKeys.TLS.setConf(parameters, tls.ofRatis());
+            try {
+                accepting = tls.accepting();
+            } catch (javax.net.ssl.SSLException unusable) {
+                // It says nothing about the disk.
+                throw new StorageErrors.CheckFailed("The peer endpoint cannot use TLS: " + unusable);
+            }
+        }
         GrpcConfigKeys.Server.setServicesCustomizer(parameters, (builder, services) -> {
+            if (accepting != null) {
+                // Ratis would also take TLS 1.2 and give session tickets.
+                builder.sslContext(accepting);
+            }
             var guarded = loops.use(builder).intercept(new PeerProtocolOnly(transfer, snapshots != null, unknownGroup));
             if (snapshots != null) {
-                guarded.addService(SnapshotPeers.definition(snapshots));
+                guarded.addService(PeerIdentity.requireSenders(SnapshotPeers.definition(snapshots)));
             }
             if (founding != null) {
-                guarded.addService(Founding.definition(localId, founding));
-                guarded.addService(NewestGroup.definition(localId, founding));
-                guarded.addService(Replacement.definition(localId, founding));
-                guarded.addService(RangePlaces.definition(places));
-                guarded.addService(ClusterFounding.definition(cluster));
-                guarded.addService(NodeStatus.definition(status));
+                guarded.addService(PeerIdentity.requireSenders(Founding.definition(localId, founding)));
+                guarded.addService(PeerIdentity.requireSenders(NewestGroup.definition(localId, founding)));
+                guarded.addService(PeerIdentity.requireSenders(Replacement.definition(localId, founding)));
+                guarded.addService(PeerIdentity.requireSenders(RangePlaces.definition(places)));
+                guarded.addService(PeerIdentity.requireSenders(ClusterFounding.definition(cluster)));
+                guarded.addService(PeerIdentity.requireSenders(NodeStatus.definition(status)));
             }
             if (transfer) {
-                guarded.addService(CheckpointTransferService.definition(this::transferOf));
+                guarded.addService(PeerIdentity.requireSenders(CheckpointTransferService.definition(this::transferOf)));
             }
             // Added last, so it comes first.
             return guarded.intercept(identity);
@@ -478,12 +497,6 @@ final class PeerServer implements AutoCloseable {
                 @Override
                 public void onMessage(Req message) {
                     if (rejected) {
-                        return;
-                    }
-                    var raft = requestHeader(message);
-                    var misled = raft == null ? null : identity.refusal(raft);
-                    if (misled != null) {
-                        reject(misled);
                         return;
                     }
                     var header = headerOf(message);

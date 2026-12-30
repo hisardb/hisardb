@@ -2,7 +2,7 @@
 
 One process is one node. It reads one YAML file, recovers the voters in its data directory and serves the other nodes and clients. The decisions are in [ADR 0015](../adr/0015-nodes-on-separate-hosts.md).
 
-**What is missing.** All nodes must be on one host, because peers and clients have no TLS yet (M3-04): every address has to be on `127.0.0.1`. There is no command that replaces a voter (M3-09), and no package or image.
+**What is missing.** Clients have no TLS yet (M3-04d), so `clients.listen` has to be on `127.0.0.1` and only programs on the same host reach a node. Nodes on other hosts need [certificates](#certificates-between-nodes), and new ones are loaded only at a restart (M3-04c). There is no command that replaces a voter (M3-09), and no package or image.
 
 ```
 java --enable-native-access=ALL-UNNAMED -cp <class path> io.github.hisardb.node.HisarDb check /etc/hisardb/node.yaml
@@ -43,8 +43,30 @@ memory:
 - `storage` may have `voters` (at most 48; the default is what the map gives the node), `reserveBytes` and `headroomBytes` (1 GiB each).
 - `memory` may have `blockCacheBytes`, `memtableBytes` (512 MiB each) and `logCacheBytes` (256 MiB). All voters of the node share them. This is not all that the process needs.
 - `health.listen` may be outside `127.0.0.1`. It has no TLS and no password, so only those who watch the cluster should reach it.
-- `peers.listen` has to be one of the places of this node in `peers.addresses`.
+- Without `peers.tls` all places of nodes have to be on `127.0.0.1`, and `peers.listen` has to be one of the places of this node.
 - Nothing unknown is accepted. A reserve that is too small for the log of a voter is refused here and not when the voter starts.
+
+## Certificates between nodes
+
+With `peers.tls` the nodes prove to each other who they are, and then they may be on any host:
+
+```yaml
+peers:
+  listen: "0.0.0.0:7400"
+  address: "{node}.hisardb-peers:7400"
+  tls: {certificate: "/etc/hisardb/peer/tls.crt", key: "/etc/hisardb/peer/tls.key", ca: "/etc/hisardb/peer/ca.crt"}
+```
+
+- **The certificate is for the ID of the node, not for its host.** The ID is a DNS name in the subject alternative names. A wildcard counts for nothing. So the IDs of all nodes need lower-case letters, digits and hyphens, at most 63.
+- It must state both usages, for servers (`serverAuth`) and for clients (`clientAuth`), and must not be one of a CA. The file has the certificate of the node first, then those between it and its CA.
+- The key is in PEM as PKCS #8 (`BEGIN PRIVATE KEY`) and not encrypted. cert-manager writes that with `privateKey.encoding: PKCS8`.
+- **Use a CA of its own for the nodes of each cluster.** Whoever gets a certificate of that CA with both usages and the ID of a node is that node. The CA also keeps apart two clusters whose nodes have the same IDs.
+- One certificate with the IDs of all nodes works. It proves only that the caller belongs to the cluster, and one stolen key is then enough to pass as every node.
+- All nodes have `tls`, or none. To switch it on in a cluster that runs, stop all nodes, because the two kinds do not understand each other.
+
+A node takes a message only if the certificate of the connection is for the node that the message names as its sender. `check` and `run` refuse files that the other nodes would refuse now, with exit code 78. Only TLS 1.3 is used, and no session is resumed.
+
+**Limits.** A certificate that ends while the node runs is noticed only when somebody connects anew: open connections go on, new ones fail. Restart each node with new files before that. A CA is exchanged in three rounds of restarts: all trust both, then all have new certificates, then all trust the new one only.
 
 ## Move nodes to other addresses
 
@@ -137,6 +159,9 @@ After 30 s the process ends as if killed. That loses nothing, but the next start
 | One command founds all ranges and nobody serves before. Interrupted at each step, one more command finishes. Two at once found the cluster once, and never in the same term. A malformed request ends no process. A disk lost meanwhile is noticed, and nothing that has served is founded again | `ClusterFoundingIT`, `NodeProgramIT` |
 | A node is ready only when it has caught up, and what makes it unready | `ReadinessTest` |
 | A disk is lost, another node takes its voters, and then all nodes restart one after the other: each is ready again, and `status` says no while one is away or a follower gets nothing. A node whose voter was replaced is ready, also after a restart | `NodeStatusIT` |
+| No certificate, one of another CA, an ended one, one for clients only, one without usages, one that a node has signed, and no TLS: refused by every method of the peer port. So is a node that names another one as the sender. The test compares the methods that it tries with those that are offered | `PeerTlsIT` |
+| A node sends nothing to a server with such a certificate, or with one for another node. Files that the others would refuse are refused at the start. No session is resumed, and TLS 1.2 is refused | `PeerTlsTest` |
+| Three processes with a certificate each move to other host names and ports under load, without a new voter or a lost write | `NodeProgramIT` |
 | `/live`, `/ready`, `/metrics` and `status` of real processes; each node is stopped and killed as soon as all are ready | `NodeProgramIT` |
 | All peer ports change in two rounds of restarts under load: no write is lost and no voter is replaced. A place that leads to another node is refused, and both logs name the IDs. Places that are closed, silent or another node are passed over | `NodeProgramIT`, `NodePlacesTest` |
 | A port that is taken ends the start with code 1; a place where the node does not listen and an unknown host are refused | `NodeProgramIT` |

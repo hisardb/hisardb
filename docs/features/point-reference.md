@@ -862,7 +862,7 @@ Three kinds of voters cannot go on by themselves: a new one, one that was away w
 - **A voter that fails, or hears of the end from its own group,** while it fetches gives up the fetch and restarts.
 - **Giving up a founding** and joining exclude each other.
 
-**Limits.** The answers are not authenticated until peers use mutual TLS (M3-04). If all first voters of the map were replaced, a node that knows no later group learns of it only from the [other nodes that it was told of](#finding-a-range). A joining voter without a [copy in advance](#copying-the-state-in-advance) fetches the whole base. A group begins only when its three first voters run, so a first voter that has not begun when its group ends does not occur in normal operation; the test goes around that check.
+**Limits.** The answers are authenticated only [with certificates](running-a-node.md#certificates-between-nodes). If all first voters of the map were replaced, a node that knows no later group learns of it only from the [other nodes that it was told of](#finding-a-range). A joining voter without a [copy in advance](#copying-the-state-in-advance) fetches the whole base. A group begins only when its three first voters run, so a first voter that has not begun when its group ends does not occur in normal operation; the test goes around that check.
 
 | Case | Test |
 | --- | --- |
@@ -924,7 +924,7 @@ Until a new voter has the state, its range has only two voters. So the voter get
 
 **Repeating it.** The same command goes on after any failure, also after a stop of the node. If the replacement has happened, it says so and changes nothing. That is also how it learns of a step whose answer was lost. Happened means that the group which follows the named one has a voter on this node and none on the replaced one, or that both are this node. The step does not say which voter came for which, so a command with another node than the one that was replaced can get that answer too, and so can one for a voter of this node that was there before. `Refused` says that the range has changed in another way or that the replacement is not possible, and that this try changed nothing. For the first of these, a step has to say so or two voters of the newest group that was found have to answer. One alone may be behind; two are only for a moment, and then the command can be repeated; `Unfinished` says that the time ended and what was missing. A command that names an earlier group is refused, so two operators cannot replace two voters by accident: the first step wins, and the other one gets the group that the range has now. One command after another runs on a node.
 
-**Limits.** The leader believes the requester as long as peers do not use mutual TLS (M3-04). The checks and the step are not one action: a voter that fails between them is not noticed, and then the range waits for it or for another replacement. No command forces a range that lost two disks (decision of the maintainer, December 25, 2026).
+**Limits.** Without [certificates](running-a-node.md#certificates-between-nodes) the leader believes the requester. The checks and the step are not one action: a voter that fails between them is not noticed, and then the range waits for it or for another replacement. No command forces a range that lost two disks (decision of the maintainer, December 25, 2026).
 
 #### The images of the voters that stay
 
@@ -1036,7 +1036,7 @@ The keyspace map keeps the first voters of each range for ever. After a replacem
 - **A founding** first asks all nodes that this one can reach, and refuses if one of them knows a later group of the range. A node that does not answer does not stop it.
 - **[Joining](#joining-a-later-group) and [replacing](#replacing-a-voter)** also start from what the node was told, so they find a range that has none of its first voters left.
 
-**Limits.** The hint names a node by its ID, not the address of its client endpoint. The nodes are not authenticated until peers use mutual TLS (M3-04). A node that was told of nobody and has no voter knows only the map. A range whose first voters all moved away is founded again if their three nodes lost their disks, or their directories were removed by hand, and no node that knows better answers. A node that comes back under its ID at another address is reached by scans over several groups only when every range that names it does so with the new address, which takes a [replacement](#replacing-a-voter) in each: steps of different ranges have no order between them.
+**Limits.** The hint names a node by its ID, not the address of its client endpoint. The nodes are authenticated only [with certificates](running-a-node.md#certificates-between-nodes). A node that was told of nobody and has no voter knows only the map. A range whose first voters all moved away is founded again if their three nodes lost their disks, or their directories were removed by hand, and no node that knows better answers. A node that comes back under its ID at another address is reached by scans over several groups only when every range that names it does so with the new address, which takes a [replacement](#replacing-a-voter) in each: steps of different ranges have no order between them.
 
 | Case | Test |
 | --- | --- |

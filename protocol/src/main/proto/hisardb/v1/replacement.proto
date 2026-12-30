@@ -8,7 +8,7 @@ option java_package = "io.github.hisardb.v1";
 
 // Internal peer protocol of the command that replaces a voter of a range (ADR 0014 decision 7). The node that gets the new
 // voter runs the command. It is framed by hand on the Ratis peer endpoint, because Ratis shades its gRPC. It is not a client
-// API, and the sender is not authenticated yet.
+// API, and only a certificate proves who the sender is.
 
 // The unary method hisardb.v1.Replacement/Identify: which voter of the range is behind an address. It changes nothing.
 message IdentifyRequest {

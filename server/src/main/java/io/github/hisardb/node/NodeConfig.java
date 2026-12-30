@@ -5,6 +5,7 @@ import io.github.hisardb.config.YamlFields;
 import io.github.hisardb.placement.KeyspaceMap;
 import io.github.hisardb.placement.KeyspaceMapFile;
 import io.github.hisardb.point.NodeRuntime;
+import io.github.hisardb.point.PeerTls;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -34,6 +35,7 @@ import org.yaml.snakeyaml.error.YAMLException;
  * peers:
  *   listen: "127.0.0.1:7401"
  *   addresses: {node-a: ["127.0.0.1:7401"], node-b: ["127.0.0.1:7402"], node-c: ["127.0.0.1:7403"]}
+ *   tls: {certificate: "/etc/hisardb/peer/tls.crt", key: "/etc/hisardb/peer/tls.key", ca: "/etc/hisardb/peer/ca.crt"}
  * clients:
  *   listen: "127.0.0.1:7501"
  * health:
@@ -45,19 +47,21 @@ import org.yaml.snakeyaml.error.YAMLException;
  * }</pre>
  *
  * <p>{@code peers} may have an {@code address} with {@code {node}} for the ID of a node, for all nodes that
- * {@code addresses} does not name. {@code storage}, {@code memory} and their entries may be left out. Everything else is required, and nothing
+ * {@code addresses} does not name. Without {@code tls} all nodes are on this host. {@code storage}, {@code memory} and their entries may be left out. Everything else is required, and nothing
  * unknown is accepted. Reading it writes nothing.
  *
  * @param addresses where each node is, for all nodes of the map and all that the file names
+ * @param peerTls how the nodes prove who they are, or null if all are on this host
  */
-public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerListen, Map<String, List<Place>> addresses,
-        String addressPattern, Place clientListen, Place healthListen, NodeRuntime.Limits limits) {
+public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerListen, PeerTls peerTls,
+        Map<String, List<Place>> addresses, String addressPattern, Place clientListen, Place healthListen, NodeRuntime.Limits limits) {
     /** The file for the commands of an operator, in the data directory. */
     public static final String CONTROL_SOCKET = io.github.hisardb.point.ControlSocket.FILE;
     /** What the address of a Unix domain socket holds on macOS, without the final zero. Linux has 107. */
     private static final int MAX_SOCKET_PATH_BYTES = 103;
     private static final int MAX_FILE_BYTES = 1024 * 1024;
     private static final int VERSION = 1;
+    private static final String PEER_TLS = "TLS, which is 'tls' in 'peers'";
     private static final String NODE = "{node}";
     private static final Pattern DIGEST = Pattern.compile("[0-9a-fA-F]{64}");
     private static final Pattern HOST = Pattern.compile("[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?");
@@ -137,8 +141,8 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         var peers = root.fields("peers", Set.of("listen", "address", "addresses", "tls"));
         var clients = root.fields("clients", Set.of("listen", "tls"));
         var health = root.fields("health", Set.of("listen"));
-        if (peers.has("tls") || clients.has("tls")) {
-            throw new IllegalArgumentException("This build has no TLS yet (M3-04)");
+        if (clients.has("tls")) {
+            throw new IllegalArgumentException("This build has no TLS for clients yet (M3-04d)");
         }
         var peerListen = Place.parse(peers.text("listen"), "The address on which the node listens for others");
         var clientListen = Place.parse(clients.text("listen"), "The address on which the node listens for clients");
@@ -147,8 +151,12 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
             throw new IllegalArgumentException("The health endpoint cannot listen on " + healthListen
                     + ", because nobody knows that host");
         }
-        requireLoopback(peerListen, "The endpoint for other nodes");
-        requireLoopback(clientListen, "The endpoint for clients");
+        var peerTls = peers.has("tls") ? tls(node, peers.fields("tls", Set.of("certificate", "key", "ca"))) : null;
+        if (peerTls == null) {
+            requireLoopback(peerListen, "The endpoint for other nodes", PEER_TLS);
+        }
+        requireLoopback(clientListen, "The endpoint for clients",
+                "TLS for clients, which this build does not have yet (M3-04d)");
         if (IntStream.of(peerListen.port(), clientListen.port(), healthListen.port()).distinct().count() != 3) {
             throw new IllegalArgumentException("Each endpoint needs a port of its own");
         }
@@ -162,8 +170,8 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         var map = KeyspaceMapFile.read(path(mapFields.text("file"), "The keyspace map"),
                 ByteString.copyFrom(HexFormat.of().parseHex(digest)));
         String pattern = peers.has("address") ? peers.text("address") : null;
-        var addresses = addresses(peers, pattern, map, node);
-        if (!addresses.get(node).contains(peerListen)) {
+        var addresses = addresses(peers, pattern, map, node, peerTls != null);
+        if (peerTls == null && !addresses.get(node).contains(peerListen)) {
             throw new IllegalArgumentException("The other nodes would reach this one at " + addresses.get(node)
                     + ", and it listens on " + peerListen);
         }
@@ -171,10 +179,11 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         if (objection != null) {
             throw new IllegalArgumentException(objection);
         }
-        return new NodeConfig(node, data, map, peerListen, addresses, pattern, clientListen, healthListen, limits);
+        return new NodeConfig(node, data, map, peerListen, peerTls, addresses, pattern, clientListen, healthListen, limits);
     }
 
-    private static Map<String, List<Place>> addresses(YamlFields peers, String pattern, KeyspaceMap map, String node) {
+    private static Map<String, List<Place>> addresses(YamlFields peers, String pattern, KeyspaceMap map, String node,
+            boolean tls) {
         var found = new TreeMap<String, List<Place>>();
         if (peers.has("addresses")) {
             if (!(peers.values().get("addresses") instanceof Map<?, ?> named)) {
@@ -211,7 +220,7 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         }
         var owners = new HashMap<Place, String>();
         found.forEach((id, places) -> places.forEach(place -> {
-            requireLoopback(place, "The address of " + id);
+            requireUsable(id, place, tls);
             String other = owners.put(place, id);
             if (other != null) {
                 throw new IllegalArgumentException("The nodes " + other + " and " + id + " are both at " + place);
@@ -238,7 +247,7 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         }
         try {
             var place = Place.parse(addressPattern.replace(NODE, id), "The address of " + id);
-            requireLoopback(place, "The address of " + id);
+            requireUsable(id, place, peerTls != null);
             return List.of(place);
         } catch (IllegalArgumentException noPlace) {
             return List.of();
@@ -248,7 +257,7 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
     /** What the running node needs. */
     NodeRuntime.Settings settings() {
         return new NodeRuntime.Settings(node, data, map, addresses.keySet(), id -> places(id).stream()
-                .map(place -> java.net.InetSocketAddress.createUnresolved(place.host(), place.port())).toList(), peerListen.port(), clientListen.port(),
+                .map(place -> java.net.InetSocketAddress.createUnresolved(place.host(), place.port())).toList(), peerListen.host(), peerListen.port(), peerTls, clientListen.port(),
                 new java.net.InetSocketAddress(healthListen.host(), healthListen.port()), limits);
     }
 
@@ -286,10 +295,28 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         }
     }
 
-    private static void requireLoopback(Place place, String what) {
+    private static PeerTls tls(String node, YamlFields files) {
+        try {
+            return PeerTls.read(node, path(files.text("certificate"), "The certificate"), path(files.text("key"), "The key"),
+                    path(files.text("ca"), "The CA file"));
+        } catch (PeerTls.InvalidTls unusable) {
+            throw new IllegalArgumentException(unusable.getMessage(), unusable);
+        }
+    }
+
+    /** With TLS a node may be anywhere, but its ID has to fit into a certificate. */
+    private static void requireUsable(String id, Place place, boolean tls) {
+        if (!tls) {
+            requireLoopback(place, "The address of " + id, PEER_TLS);
+        } else if (!PeerTls.canName(id)) {
+            throw new IllegalArgumentException("The node ID '" + id + "' cannot be in a certificate. It needs lower-case"
+                    + " letters, digits and hyphens, at most 63");
+        }
+    }
+
+    private static void requireLoopback(Place place, String what, String needs) {
         if (!place.isLoopback()) {
-            throw new IllegalArgumentException(what + ", " + place + ", is not on 127.0.0.1. That needs TLS, which this build"
-                    + " does not have yet (M3-04)");
+            throw new IllegalArgumentException(what + ", " + place + ", is not on 127.0.0.1. That needs " + needs);
         }
     }
 }

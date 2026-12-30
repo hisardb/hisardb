@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.hisardb.placement.KeyspaceMapFile;
 import io.github.hisardb.point.NodeRuntime;
+import io.github.hisardb.point.TestCertificates;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -147,7 +148,7 @@ class NodeConfigTest {
             clients:                       | storage: {voters: 0}\\nclients:     | must be positive
             clients:                       | storage: {voters: "9"}\\nclients:   | needs an integer
             clients:                       | storage: {disks: 9}\\nclients:      | unknown entry 'disks'
-            clients:                       | clients:\\n  tls: {}                | no TLS yet
+            clients:                       | clients:\\n  tls: {}                | no TLS for clients yet
             clients:                       | ? [                                 | Invalid configuration
             """)
     void refusesAFileThatIsWrong(String part, String instead, String why) throws IOException {
@@ -163,6 +164,35 @@ class NodeConfigTest {
         Files.writeString(directory.resolve("map.yaml"), MAP.replace("epoch: 1", "epoch: 2"));
         var refused = assertThrows(NodeConfig.InvalidConfigException.class, () -> read(valid));
         assertTrue(refused.getMessage().contains("expected was"), refused.getMessage());
+    }
+
+    @Test
+    void withTlsTheNodesMayBeAnywhere() throws Exception {
+        var ca = TestCertificates.ca();
+        Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ca.certificate()));
+        ca.issue("node-a").make().write(directory, "node-a");
+        ca.issue("node-b").make().write(directory, "node-b");
+        String tls = "  tls: {certificate: \"" + directory + "/node-a.crt\", key: \"" + directory + "/node-a.key\", ca: \""
+                + directory + "/ca.crt\"}\n";
+        String config = valid.replaceFirst("(?s)  listen: \"127.0.0.1:7401\".*?clients:", java.util.regex.Matcher
+                .quoteReplacement("  listen: \"0.0.0.0:7400\"\n  address: \"{node}.peers:7400\"\n" + tls + "clients:"));
+        var read = read(config);
+        assertEquals("node-c.peers:7400", read.places("node-c").getFirst().toString());
+        assertEquals("a-new-node.peers:7400", read.places("a-new-node").getFirst().toString());
+        assertEquals(List.of(), read.places("Not.a.label"));
+
+        for (var wrong : Map.of("node-a.crt", "is for [node-b] and not for the node node-a", "node-a.key", "does not belong",
+                "ca.crt", "no certificate").entrySet()) {
+            String other = wrong.getKey().equals("ca.crt") ? "node-b.key" : wrong.getKey().replace("node-a", "node-b");
+            var refused = assertThrows(NodeConfig.InvalidConfigException.class,
+                    () -> read(config.replace("/" + wrong.getKey(), "/" + other)));
+            assertTrue(refused.getMessage().contains(wrong.getValue()), refused.getMessage());
+        }
+        var refused = assertThrows(NodeConfig.InvalidConfigException.class, () -> read(config.replace(tls, "")));
+        assertTrue(refused.getMessage().contains("needs TLS"), refused.getMessage());
+        refused = assertThrows(NodeConfig.InvalidConfigException.class, () -> read(config.replace("  tls:",
+                "  addresses: {Node_D: [\"d.peers:7400\"]}\n  tls:")));
+        assertTrue(refused.getMessage().contains("cannot be in a certificate"), refused.getMessage());
     }
 
     @Test

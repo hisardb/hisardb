@@ -20,6 +20,7 @@ import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +61,10 @@ class NodeProgramIT {
     private final int[] healthPorts = new int[NODES];
     private final java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient();
     private KeyspaceMap map;
+    /** Whether the nodes use TLS, each with a certificate of its own. Then they listen on all addresses. */
+    private boolean tls;
+    /** The names of the hosts by the port of the node there. The others are on 127.0.0.1. */
+    private final Map<Integer, String> hosts = new HashMap<>();
 
     @AfterEach
     void end() throws InterruptedException {
@@ -107,7 +112,7 @@ class NodeProgramIT {
         var addresses = new ArrayList<String>();
         for (int other = 0; other < NODES; other++) {
             addresses.add("node-" + other + ": [" + String.join(", ",
-                    places[other].stream().map(port -> "\"127.0.0.1:" + port + "\"").toList()) + "]");
+                    places[other].stream().map(port -> "\"" + hosts.getOrDefault(port, "127.0.0.1") + ":" + port + "\"").toList()) + "]");
         }
         Files.writeString(directory.resolve("node-" + n + ".yaml"), """
                 version: 1
@@ -115,12 +120,15 @@ class NodeProgramIT {
                 data: "%s/data-%d"
                 map: {file: "%s", digest: "%s"}
                 peers:
-                  listen: "127.0.0.1:%d"
+                  listen: "%s:%d"
                   addresses: {%s}
+                  %s
                 clients: {listen: "127.0.0.1:%d"}
                 health: {listen: "127.0.0.1:%d"}
                 """.formatted(n, directory, n, directory.resolve("map.yaml"),
-                HexFormat.of().formatHex(map.digest().toByteArray()), peerPorts[n], String.join(", ", addresses),
+                HexFormat.of().formatHex(map.digest().toByteArray()), tls ? "0.0.0.0" : "127.0.0.1", peerPorts[n],
+                String.join(", ", addresses), !tls ? "" : "tls: {certificate: \"%1$s.crt\", key: \"%1$s.key\", ca: \"%2$s\"}"
+                        .formatted(directory.resolve("node-" + n), directory.resolve("ca.crt")),
                 clientPorts[n], healthPorts[n]));
     }
 
@@ -205,8 +213,9 @@ class NodeProgramIT {
     }
 
     private Process launch(String command, int node, Path output) throws IOException {
+        var names = Files.write(directory.resolve("hosts"), hosts.values().stream().map(host -> "127.0.0.1 " + host).toList());
         var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "--enable-native-access=ALL-UNNAMED", "-Xmx512m",
+                "--enable-native-access=ALL-UNNAMED", "-Xmx512m", "-Djdk.net.hosts.file=" + names,
                 "-D" + io.github.hisardb.testlog.ChildLogProvider.LEVEL_PROPERTY + "=INFO", "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                 HisarDb.class.getName(), command, directory.resolve("node-" + node + ".yaml").toString())
@@ -600,13 +609,40 @@ class NodeProgramIT {
     /** M3-04a: what is on disk names a node only by its ID. */
     @Test
     void allPortsOfTheNodesChangeInTwoRoundsOfRestarts() throws Exception {
+        moveAll();
+    }
+
+    /** Each node has another certificate, and its name in DNS is not in it. */
+    @Test
+    void allNodesMoveToOtherHostsWithTls() throws Exception {
+        tls = true;
+        var ca = TestCertificates.ca();
+        Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ca.certificate()));
+        for (int n = 0; n < NODES; n++) {
+            ca.issue("node-" + n).make().write(directory, "node-" + n);
+        }
+        moveAll();
+    }
+
+    private void moveAll() throws Exception {
         configure();
+        if (tls) {
+            for (int n = 0; n < NODES; n++) {
+                hosts.put(peerPorts[n], "old-" + n + ".example");
+            }
+            for (int n = 0; n < NODES; n++) {
+                write(n, List.of(peerPorts[0]), List.of(peerPorts[1]), List.of(peerPorts[2]));
+            }
+        }
         found(0);
         var sockets = new ArrayList<ServerSocket>();
         var both = new ArrayList<List<Integer>>();
         for (int n = 0; n < NODES; n++) {
             sockets.add(new ServerSocket(0, 1, InetAddress.getLoopbackAddress()));
             both.add(List.of(peerPorts[n], sockets.get(n).getLocalPort()));
+            if (tls) {
+                hosts.put(sockets.get(n).getLocalPort(), "new-" + n + ".example");
+            }
         }
         for (var socket : sockets) {
             socket.close();

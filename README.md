@@ -20,7 +20,7 @@ The [reference profile](docs/features/point-reference.md) describes the exact be
 - A client library. There are only [examples](docs/features/scan-usage.md) that run as tests.
 - Splitting, merging or moving ranges by itself. The boundaries are fixed when the cluster is founded, and an operator replaces one voter at a time.
 - A runnable server, operator tools, container image, Helm chart, backup and upgrades (M3).
-- Authentication and TLS. Until nodes authenticate each other, they refuse peers on other machines (M3).
+- Authentication and TLS for clients, which can reach a node only from its own machine until then (M3). Nodes authenticate each other with certificates.
 - Performance results that you could compare with other databases (M4).
 
 The [roadmap](docs/ROADMAP.md) defines each milestone and the evidence that completes it. The [backlog](docs/BACKLOG.md) tracks the tasks.
