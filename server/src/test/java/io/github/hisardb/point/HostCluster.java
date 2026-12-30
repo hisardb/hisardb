@@ -53,6 +53,8 @@ final class HostCluster implements AutoCloseable {
 
     /** What each host believes the groups own; empty in a cluster without a keyspace map. A test may change it. */
     final KeyspaceMap[] maps;
+    /** Whether the nodes know each other by their IDs, as those of the program do. */
+    private final boolean named;
 
     HostCluster(Path directory, int groupCount, Consumer<RaftProperties> tuning) throws IOException {
         this(directory, groupCount, tuning, new String[0]);
@@ -60,16 +62,23 @@ final class HostCluster implements AutoCloseable {
 
     /** With {@code bounds}, which divide the keys between the groups, the cluster has a keyspace map. */
     HostCluster(Path directory, int groupCount, Consumer<RaftProperties> tuning, String... bounds) throws IOException {
-        this(directory, groupCount, tuning, Arrays.stream(bounds).map(ByteString::copyFromUtf8).toList());
+        this(directory, groupCount, tuning, Arrays.stream(bounds).map(ByteString::copyFromUtf8).toList(), bounds.length > 0);
+    }
+
+    /** With a map, but the voters have a host and a port as their addresses, so that one can have a wrong one. */
+    static HostCluster withPlaces(Path directory, int groupCount, String... bounds) throws IOException {
+        return new HostCluster(directory, groupCount, properties -> {},
+                Arrays.stream(bounds).map(ByteString::copyFromUtf8).toList(), false);
     }
 
     static HostCluster withBounds(Path directory, Consumer<RaftProperties> tuning, ByteString... bounds)
             throws IOException {
-        return new HostCluster(directory, bounds.length + 1, tuning, List.of(bounds));
+        return new HostCluster(directory, bounds.length + 1, tuning, List.of(bounds), true);
     }
 
-    private HostCluster(Path directory, int groupCount, Consumer<RaftProperties> tuning, List<ByteString> bounds)
-            throws IOException {
+    private HostCluster(Path directory, int groupCount, Consumer<RaftProperties> tuning, List<ByteString> bounds,
+            boolean named) throws IOException {
+        this.named = named;
         this.directory = directory;
         // Leaders stay where a test puts them unless it asks for the preferred ones.
         this.tuning = properties -> {
@@ -83,9 +92,9 @@ final class HostCluster implements AutoCloseable {
         // Nodes that do not exist.
         places.put("a-new-node", "127.0.0.1:9");
         places.put("another-new-node", "127.0.0.1:10");
-        this.peers = bounds.isEmpty() ? local : named(local);
-        this.spares = bounds.isEmpty() ? localSpares : named(localSpares);
-        if (!bounds.isEmpty()) {
+        this.peers = named ? named(local) : local;
+        this.spares = named ? named(localSpares) : localSpares;
+        if (named) {
             configure(places);
         }
         var made = new ArrayList<RaftGroup>();
@@ -311,7 +320,7 @@ final class HostCluster implements AutoCloseable {
         var opened = mapOf(host) == null
                 ? RatisPointHost.open(hostRoot(host), id(host), port, groups.size(), tuning, stop)
                 : RatisPointHost.open(hostRoot(host), id(host), port, mapOf(host), properties -> {
-                    properties.setBoolean(RatisPointNode.NAMED_PEERS_KEY, true);
+                    properties.setBoolean(RatisPointNode.NAMED_PEERS_KEY, named);
                     if (host >= SPARE) {
                         properties.setInt(RatisPointHost.VOTERS_KEY, groups.size());
                     }
