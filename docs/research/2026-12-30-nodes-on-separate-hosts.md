@@ -112,14 +112,37 @@ python3 scripts/research/cluster_founding_model.py 1500000
 | Two commands with the same number | | A healthy voter is thrown away |
 | Without the promise, or without the second question about it | | A healthy voter is thrown away |
 | A node creates voters before all have thrown theirs away | | One more command does not get on |
-| "Finished" before all voters have the first entry | | A healthy voter is thrown away |
+| "Finished" before all voters have the first entry | | A node takes the mark over while a voter has no first entry |
 | "Open" before all have "finished" | | One more command does not open the cluster |
 | The disks of all nodes lost | | The range is founded a second time: the known limit |
 
 - In every state it lets one more command run alone. That one has to open the cluster, and a voter may be missing only on a node that has lost its disk since it got its voters.
+- A node that hears that the cluster is open takes the mark over and removes nothing. The model checks that each of its voters then has its first entry.
 - A first version asked for the promise once. The model found that two commands and one lost disk could then throw away a healthy voter, before any client was served.
 - The review found two more: commands with the same number, and a node that creates its voters before all others have thrown theirs away. Both are now among the variants.
 - The founding of a single range is taken from ADR 0014 in a simple form: a voter sees at once what the others hold. Replacements are not in the model.
+
+## Pauses after a stop or a kill on one machine
+
+`NodeProgramIT` stops and kills three processes one after the other under load. On the development machine (macOS, APFS, one disk) the longest time in which a range acknowledged nothing after a kill was between 1.7 s and 27 s, and above 100 s when two such tests ran at once.
+
+- **The election was not the cause** when the test ran alone. The test killed the next node while the one before still applied its log. The range then had to wait for it: for about 11 to 13 s to apply 3,000 to 4,500 entries, which take less than a second on an idle machine.
+- **Appends without a sync wait there for the flushes of other processes.** Thread samples showed the returned node in the write of RocksDB's WAL, which is not synced ([ADR 0010](../adr/0010-state-machine-sync-policy.md)). A probe without the database shows the same:
+
+  | Other processes that flush files of the same volume | Appends of 300 bytes per second | Median | p99 |
+  | --- | --- | --- | --- |
+  | 0 | 455,504 | 0.002 ms | 0.004 ms |
+  | 8 | 921 | 0.036 ms | 3.2 ms |
+  | 24 | 87 | 9.1 ms | 38 ms |
+
+  ```bash
+  python3 scripts/research/write_behind_flush_probe.py /tmp 24
+  ```
+
+- With two tests at once, elections failed too, because a voter stores its vote before it answers and that took up to 3.5 s.
+- In one run a leader's sender to the returned node failed and made that node take a whole image that it did not need, for 30 s (M1-69 in the [backlog](../BACKLOG.md)).
+- **Consequence:** the next node may be stopped only when the one before has caught up. `/ready` has to say that (M3-08d).
+- Three nodes that share one disk do not show what separate machines do. Linux has not been measured with this probe. M3-06 measures the pauses on real machines.
 
 ## What this does not show
 
