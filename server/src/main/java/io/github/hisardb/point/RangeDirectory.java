@@ -932,6 +932,38 @@ final class RangeDirectory implements AutoCloseable {
         }
     }
 
+    /**
+     * Deletes the first voter of a founding that is thrown away, whatever state its files are in. Nobody may have the
+     * directory open. Refused if the voter has been in a later group or waits to be named: no founding made that one.
+     */
+    static void throwAway(Path directory, RaftPeerId localId, RaftGroup group, ByteString incarnation,
+            Ownership ownership, Hook hook) throws IOException {
+        Path root = directory.toAbsolutePath();
+        if (!exists(root)) {
+            return;
+        }
+        requireDirectory(root);
+        if (!exists(root.resolve(LOCK_FILE))) {
+            createLockFile(root);
+        }
+        try (var range = new RangeDirectory(root, DirectoryLock.acquire(root.resolve(LOCK_FILE)), localId, group,
+                incarnation, ownership, hook)) {
+            if (!exists(root.resolve(DELETED))) {
+                if (range.newestGroup() > 1 || exists(root.resolve(WAITING))) {
+                    throw new StorageErrors.CheckFailed("The voter in " + root + " is not one of the first ones, so no"
+                            + " founding made it");
+                }
+                if (holdsOnly(root, LOCK_FILE::equals)) {
+                    return;
+                }
+                store(root, DELETED, new byte[0]);
+                hook.at(Step.MARKED);
+            }
+            range.deleteMarked();
+            hook.at(Step.DELETED);
+        }
+    }
+
     private List<Path> olderThan(long number) throws IOException {
         return groups().stream().filter(older -> older < number).map(this::groupDirectory).toList();
     }

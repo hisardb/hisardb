@@ -778,6 +778,41 @@ final class RatisPointHost implements AutoCloseable {
         }
     }
 
+    /**
+     * Stops and deletes the first voter of this node with all that it has, also if it has begun: the founding of the cluster
+     * that made it is thrown away (ADR 0015 decision 6). Only {@link ClusterMark#discard} may lead here, because it makes
+     * sure that no node has served a client. A node without such a voter has nothing to do. A call that failed or was cut
+     * short is repeated.
+     */
+    void throwAwayFounding(Voter voter) throws IOException, InterruptedException {
+        if (map == null || voter.ownership() == null) {
+            throw new IllegalArgumentException("Only the founding of a range of a keyspace map is thrown away");
+        }
+        synchronized (givingUp) {
+            var slot = slots.get(voter.group().getGroupId());
+            if (slot != null) {
+                if (!slot.voter.directory().equals(voter.directory())) {
+                    throw new IllegalArgumentException("The voter's directory is " + slot.voter.directory());
+                }
+                var held = slot.range == null ? null : slot.range.held();
+                if (held != null && held.number() != 1) {
+                    throw new StorageErrors.CheckFailed("The voter of " + slot.groupId()
+                            + " is not one of the first ones, so no founding made it");
+                }
+                slot.throwAway();
+            }
+            try {
+                RangeDirectory.throwAway(voter.directory(), localId, voter.group(), voter.incarnation(), voter.ownership(),
+                        foundingHook);
+            } catch (IOException | RuntimeException failed) {
+                if (StorageErrors.isIoError(failed)) {
+                    processStop.stop("The voter of " + voter.group().getGroupId() + " could not be deleted", failed);
+                }
+                throw failed;
+            }
+        }
+    }
+
     private Slot requireVoter(RaftGroupId range) {
         var slot = slots.get(range);
         if (slot == null) {
@@ -1220,6 +1255,8 @@ final class RatisPointHost implements AutoCloseable {
                 System::nanoTime);
         /** The voter's own log holds the end, so its next start needs no other voter's state. */
         private boolean knowsEnd;
+        /** The founding of the cluster is thrown away with this voter. From then on it is as if the host closed. */
+        private volatile boolean thrownAway;
         /** The operator gives up the founding, so the voter joins nothing meanwhile. */
         private volatile boolean beingGivenUp;
         /** An instance could not be stopped, so nobody else may take the directory while the process lives. */
@@ -1230,6 +1267,10 @@ final class RatisPointHost implements AutoCloseable {
         Slot(Voter voter, boolean onlyToGiveUp) {
             this.voter = Objects.requireNonNull(voter, "voter");
             this.onlyToGiveUp = onlyToGiveUp;
+        }
+
+        private boolean closed() {
+            return closed || thrownAway;
         }
 
         private Path directory() {
@@ -1282,7 +1323,7 @@ final class RatisPointHost implements AutoCloseable {
             final boolean ended;
             synchronized (this) {
                 ended = state == State.ENDED;
-                if (closed || staysInEndedGroups || onlyToGiveUp || range == null) {
+                if (closed() || staysInEndedGroups || onlyToGiveUp || range == null) {
                     return false;
                 }
                 switch (state) {
@@ -1367,7 +1408,7 @@ final class RatisPointHost implements AutoCloseable {
                 boolean newer = !found.isEmpty() && (offers.isEmpty()
                         || found.getFirst().number() > offers.getFirst().number());
                 offers = found;
-                if (closed) {
+                if (closed()) {
                     return;
                 }
                 if (state == State.STARTING || state == State.RECOVERING) {
@@ -1410,7 +1451,7 @@ final class RatisPointHost implements AutoCloseable {
                         wait();
                     }
                     before = state;
-                    if (closed || before != State.PREPARED && before != State.FOUNDING && before != State.SERVING
+                    if (closed() || before != State.PREPARED && before != State.FOUNDING && before != State.SERVING
                             && before != State.ENDED) {
                         return;
                     }
@@ -1505,7 +1546,7 @@ final class RatisPointHost implements AutoCloseable {
         public ImageRead.Answer image(Replacement.ImageWish wish) throws IOException {
             final RatisPointNode serving;
             synchronized (this) {
-                serving = closed || state != State.SERVING ? null : node;
+                serving = closed() || state != State.SERVING ? null : node;
             }
             var membership = serving == null ? null : serving.machine().membership();
             if (membership == null || !membership.groupId().equals(wish.group())) {
@@ -1751,7 +1792,7 @@ final class RatisPointHost implements AutoCloseable {
         public Replacement.End end(Replacement.Wish wish) throws IOException, InterruptedException {
             final RatisPointNode serving;
             synchronized (this) {
-                serving = closed || state != State.SERVING ? null : node;
+                serving = closed() || state != State.SERVING ? null : node;
             }
             if (serving == null || !serving.leads()) {
                 throw new RatisPointNode.UnavailableException("This voter does not lead");
@@ -1828,7 +1869,7 @@ final class RatisPointHost implements AutoCloseable {
 
         void copyInAdvance(java.util.Set<String> notFrom) throws StorageErrors.Inactive {
             synchronized (this) {
-                if (closed || following || beingGivenUp || state != State.PREPARED && state != State.ENDED) {
+                if (closed() || following || beingGivenUp || state != State.PREPARED && state != State.ENDED) {
                     throw new StorageErrors.Inactive("The voter of " + groupId() + " does not wait to be named: " + state);
                 }
                 if (copier == null) {
@@ -1897,7 +1938,7 @@ final class RatisPointHost implements AutoCloseable {
         /** Its voter joins a group or starts again, which may find it named. Both wait until the copy was given up. */
         private boolean needsNoCopy() {
             var now = state;
-            return closed || following || beingGivenUp || now != State.PREPARED && now != State.ENDED;
+            return closed() || following || beingGivenUp || now != State.PREPARED && now != State.ENDED;
         }
 
         /** The node that gave the copy in advance comes first, because its images share files with it. */
@@ -1913,7 +1954,7 @@ final class RatisPointHost implements AutoCloseable {
          */
         private boolean fetched(List<Succession> offered, java.util.function.BooleanSupplier givenUp) throws IOException {
             for (var step : offered) {
-                if (closed || givenUp.getAsBoolean()) {
+                if (closed() || givenUp.getAsBoolean()) {
                     break;
                 }
                 var others = new ArrayList<>(step.voters().stream().filter(other -> !other.node().equals(id())).toList());
@@ -1921,7 +1962,7 @@ final class RatisPointHost implements AutoCloseable {
                 var addresses = others.stream().map(Succession.Voter::address).toList();
                 try {
                     range.follow(step, RatisPointNode.sourceFrom(addresses, localId, voter.directory(), groupId(), tuning, limits,
-                            () -> closed || givenUp.getAsBoolean()));
+                            () -> closed() || givenUp.getAsBoolean()));
                     synchronized (this) {
                         pause.succeeded();
                         offerPause.succeeded();
@@ -1994,7 +2035,7 @@ final class RatisPointHost implements AutoCloseable {
                     throw failed;
                 }
                 synchronized (this) {
-                    if (closed) {
+                    if (closed()) {
                         throw failed;
                     }
                     // So that a close of the host waits.
@@ -2021,7 +2062,7 @@ final class RatisPointHost implements AutoCloseable {
         /** Goes on trying, after a first start that failed. Returns false if the host is closed. */
         private synchronized boolean recoverInBackground(Throwable failed) {
             failure = failed;
-            if (closed) {
+            if (closed()) {
                 return false;
             }
             state = State.RECOVERING;
@@ -2077,7 +2118,7 @@ final class RatisPointHost implements AutoCloseable {
                     throw new StorageErrors.CheckFailed("The voter of " + groupId() + " is kept: " + objection);
                 }
                 synchronized (this) {
-                    if (closed || state != State.PREPARED && state != State.ENDED) {
+                    if (closed() || state != State.PREPARED && state != State.ENDED) {
                         throw new StorageErrors.Inactive("The voter of " + groupId() + " is " + state);
                     }
                     // An ended voter may still run, without a leader. A close of the host waits from here.
@@ -2122,9 +2163,49 @@ final class RatisPointHost implements AutoCloseable {
             }
         }
 
+        /**
+         * Stops the voter in whatever it does and lets go of its directory. If that takes too long it throws, and the next
+         * call goes on. The voter never comes back.
+         */
+        void throwAway() throws IOException, InterruptedException {
+            thrownAway = true;
+            final RatisPointNode ending;
+            final Instance instance;
+            long until = System.nanoTime() + retireDeadline.toNanos();
+            synchronized (this) {
+                notifyAll();
+                while (supervisor != null || copier != null || state == State.STARTING) {
+                    long left = until - System.nanoTime();
+                    if (left <= 0) {
+                        throw new StorageErrors.Inactive("The voter of " + groupId() + " is still " + state
+                                + " and did not stop yet. Try again.");
+                    }
+                    TimeUnit.NANOSECONDS.timedWait(this, left);
+                }
+                state = State.CLOSED;
+                ending = node;
+                instance = current;
+                node = null;
+                if (range != null) {
+                    range.serves(0);
+                }
+            }
+            try {
+                if (ending != null) {
+                    retire(ending, ending.logOpen() ? (Long) System.nanoTime() : instance.logOpenAt);
+                }
+            } catch (Throwable failed) {
+                // Another instance on the same files would not be safe while this one may write.
+                notReleased = true;
+                processStop.stop("The voter of " + groupId() + " could not be thrown away", failed);
+                throw new IOException("The voter could not be stopped", failed);
+            }
+            givenUp();
+        }
+
         /** Keeps the voter from joining and copying. Refused unless it waits to be named or has ended. */
         private synchronized void stopForDeletion() throws IOException, InterruptedException {
-            if (closed || beingGivenUp) {
+            if (closed() || beingGivenUp) {
                 throw new StorageErrors.Inactive("The host is closing or the voter is being deleted");
             }
             if (following || state != State.PREPARED && state != State.ENDED) {
@@ -2185,7 +2266,7 @@ final class RatisPointHost implements AutoCloseable {
 
         synchronized void startFounding() {
             stopFounding = false;
-            if (closed) {
+            if (closed()) {
                 state = State.CLOSED;
             } else {
                 var opened = range;
@@ -2274,10 +2355,10 @@ final class RatisPointHost implements AutoCloseable {
                     }
                     synchronized (this) {
                         failure = new StorageErrors.Inactive(waiting);
-                        if (!closed && !stopFounding) {
+                        if (!closed() && !stopFounding) {
                             TimeUnit.MILLISECONDS.timedWait(this, FOUNDING_INTERVAL.toMillis());
                         }
-                        if (closed) {
+                        if (closed()) {
                             state = State.CLOSED;
                             return;
                         }
@@ -2361,7 +2442,7 @@ final class RatisPointHost implements AutoCloseable {
                         range == null ? voter.group() : range.group(), voter.incarnation(),
                         voter.ownership(), voter.beforeLogFlush(), voter.beforeWrite(), voter.allowPeerMessage(), option, tuning,
                         new RatisPointNode.Hosting(peers, instance, limits, preferredLeader(),
-                                range == null ? null : range.membership(), instance::ended, () -> closed || joinsLater(),
+                                range == null ? null : range.membership(), instance::ended, () -> closed() || joinsLater(),
                                 range == null ? null : range.takeWrittenBase(), waitsForRoom));
                 return started;
             } finally {
@@ -2477,7 +2558,7 @@ final class RatisPointHost implements AutoCloseable {
                 hook.at(groupId(), Step.ENDED);
                 try {
                     ending.succeed(range, step, limits.memory(), System.nanoTime() + SUCCEED_DEADLINE.toNanos(),
-                            () -> closed);
+                            () -> closed());
                     synchronized (this) {
                         // The fresh instance follows no failure.
                         pause.succeeded();
@@ -2496,8 +2577,8 @@ final class RatisPointHost implements AutoCloseable {
                     java.util.Set<String> unaware = staying;
                     do {
                         unaware = ending.awaitEndKnownTo(unaware, Math.min(until, System.nanoTime()
-                                + ANSWER_DEADLINE.toNanos()), () -> closed);
-                    } while (!unaware.isEmpty() && !closed && !ending.isFenced() && System.nanoTime() - until < 0
+                                + ANSWER_DEADLINE.toNanos()), () -> closed());
+                    } while (!unaware.isEmpty() && !closed() && !ending.isFenced() && System.nanoTime() - until < 0
                             && waitsForOne(step, unaware));
                     if (!unaware.isEmpty()) {
                         LOG.log(System.Logger.Level.WARNING, "The voter of " + groupId() + " leaves its group although "
@@ -2538,7 +2619,7 @@ final class RatisPointHost implements AutoCloseable {
         /** Ends the instance of the old group, if there is one, and serves in the group whose directory is newest. */
         private void leave(RatisPointNode ending, Instance instance, long began, String took) throws Throwable {
             synchronized (this) {
-                if (closed) {
+                if (closed()) {
                     // The close ends the instance.
                     return;
                 }
@@ -2575,13 +2656,13 @@ final class RatisPointHost implements AutoCloseable {
                 // A group whose end is known has committed that. The voter may have fetched its state with the end in it.
                 while (serving.machine().appliedTermIndex().getIndex() <= from.getAsLong() && !range.knowsEndOf(number)) {
                     synchronized (this) {
-                        if (closed || node != serving) {
+                        if (closed() || node != serving) {
                             return;
                         }
                         TimeUnit.MILLISECONDS.timedWait(this, 200);
                     }
                 }
-                if (!serving.machine().baseIsWhole(() -> closed || node() != serving)) {
+                if (!serving.machine().baseIsWhole(() -> closed() || node() != serving)) {
                     return;
                 }
                 if (range.settled(number)) {
@@ -2632,10 +2713,10 @@ final class RatisPointHost implements AutoCloseable {
                 synchronized (this) {
                     state = State.RECOVERING;
                     notifyAll();
-                    while (copier != null || !closed && !pause.ready()) {
+                    while (copier != null || !closed() && !pause.ready()) {
                         TimeUnit.MILLISECONDS.timedWait(this, 50);
                     }
-                    if (closed) {
+                    if (closed()) {
                         state = State.CLOSED;
                         return false;
                     }

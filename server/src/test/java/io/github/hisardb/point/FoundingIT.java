@@ -135,6 +135,74 @@ class FoundingIT {
         }
     }
 
+    private static void foundIn(HostCluster cluster, int host, long term) throws Exception {
+        cluster.hosts[host].beginIn(term);
+        for (int group = 0; group < 2; group++) {
+            cluster.hosts[host].found(cluster.voter(host, group));
+        }
+    }
+
+    /**
+     * Each voter is thrown away in another state: one leads or follows, one waits in the founding, one is not open. The
+     * others go on meanwhile, and nothing of the first founding is left in the second one.
+     */
+    @Test
+    void aFoundingIsThrownAwayInAnyStateAndASecondOneBeginsFromNothing() throws Exception {
+        long first = ClusterMark.firstTerm(new ClusterMark.Number(1, "a", new java.util.UUID(0, 1)));
+        long second = ClusterMark.firstTerm(new ClusterMark.Number(2, "a", new java.util.UUID(0, 1)));
+        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                Files.createDirectories(cluster.hostRoot(host));
+                cluster.openHost(host);
+            }
+            foundIn(cluster, 0, first);
+            foundIn(cluster, 1, first);
+            cluster.await(() -> failure(cluster, 0, 0).contains("waits for the voters on point-2"), "host 0 waits");
+            for (int group = 0; group < 2; group++) {
+                cluster.hosts[0].throwAwayFounding(cluster.voter(0, group));
+                cluster.hosts[2].throwAwayFounding(cluster.voter(2, group));
+                assertTrue(Files.notExists(cluster.voter(2, group).directory()), "there was nothing to throw away");
+            }
+            // The one that waited has fixed nothing yet, so it goes on with the new ones.
+            foundIn(cluster, 0, first);
+            foundIn(cluster, 2, first);
+            var old = List.of(new TreeMap<String, String>(), new TreeMap<String, String>());
+            for (int group = 0; group < 2; group++) {
+                cluster.awaitLeader(group, -1);
+                cluster.fill(group, 1, 5, 50, old.get(group));
+                cluster.requireAll(group, old.get(group));
+            }
+            close(cluster, 2);
+            cluster.openHost(2);
+            for (int host : new int[] {2, cluster.awaitLeader(0, -1), 1 - cluster.awaitLeader(0, -1)}) {
+                for (int group = 0; group < 2; group++) {
+                    cluster.hosts[host].throwAwayFounding(cluster.voter(host, group));
+                    try (var left = Files.list(cluster.voter(host, group).directory())) {
+                        assertEquals(List.of(RangeDirectory.LOCK_FILE), left.map(file -> file.getFileName().toString())
+                                .toList());
+                    }
+                    // The request may be repeated.
+                    cluster.hosts[host].throwAwayFounding(cluster.voter(host, group));
+                    var gone = cluster.voter(host, group);
+                    assertThrows(StorageErrors.CheckFailed.class, () -> cluster.hosts[host].recover(gone));
+                }
+            }
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                foundIn(cluster, host, second);
+            }
+            for (int group = 0; group < 2; group++) {
+                int leader = cluster.awaitLeader(group, -1);
+                assertTrue(cluster.node(leader, group).currentTerm() > second);
+                old.get(group).replaceAll((key, value) -> "missing");
+                cluster.requireAll(group, old.get(group));
+                var written = new TreeMap<String, String>();
+                cluster.fill(group, 1, 5, 50, written);
+                cluster.requireAll(group, written);
+            }
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
     /** A deployment that gave one node another map. The range begins once the operator has corrected it. */
     @Test
     void aRangeIsNotFoundedWithTwoMaps() throws Exception {
