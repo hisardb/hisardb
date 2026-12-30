@@ -41,12 +41,23 @@ class ReplaceAllPowerLossDiskFaultIT {
     private static final int B = 1;
     private static final int NODES = HostCluster.SPARE + 1;
     private static final int WRITERS = 3;
+    private static final String PREPARED = "new range PREPARED 1";
     /** Room for two voters with the default reserve. The images are sparse. */
     private static final int DEVICE_MEGABYTES = 8_192;
     private static final Duration LIMIT = Duration.ofSeconds(90);
 
     @TempDir
     Path directory;
+
+    /** Only a node that had no voter of the range before takes this step. */
+    @Test
+    @Timeout(300)
+    void whenTheNewVoterIsPrepared() throws Exception {
+        try (var nodes = new Nodes(2)) {
+            assertTrue(nodes.replaceOne(PREPARED, -1), "it is prepared");
+            nodes.replaceOne(null, -1);
+        }
+    }
 
     /** One replacement after the other, each with a power loss at another one of the durable steps that were seen. */
     @Test
@@ -56,6 +67,7 @@ class ReplaceAllPowerLossDiskFaultIT {
             nodes.replaceOne(null, -1);
             var cut = new LinkedHashSet<String>();
             var missed = new HashMap<String, Integer>();
+            missed.put(PREPARED, 3);
             for (String next; (next = nodes.seen.stream().filter(step -> !cut.contains(step)
                     && missed.getOrDefault(step, 0) < 3).findFirst().orElse(null)) != null; ) {
                 if (nodes.replaceOne(next, -1)) {
@@ -65,9 +77,9 @@ class ReplaceAllPowerLossDiskFaultIT {
                 }
             }
             System.out.println("M2B-08 power lost at " + cut.size() + " steps: " + cut);
-            // Some steps come only on a node that had no voter before, or the other way round.
-            System.out.println("M2B-08 steps that did not come again: " + missed);
-            for (String step : List.of("new range PREPARED 1", "new range COPIED 1", "new range RAISED 1",
+            missed.remove(PREPARED);
+            assertEquals(Map.of(), missed, "steps that did not come again");
+            for (String step : List.of("new range COPIED 1", "new range RAISED 1",
                     "staying host ENDED 1", "staying host ENDED 2", "staying range RAISED 1", "staying range RAISED 2",
                     "staying host LEFT 2", "staying host MOVED 1", "staying host FORGOTTEN 1")) {
                 assertTrue(cut.contains(step), step + " is not one of " + cut);
