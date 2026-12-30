@@ -602,6 +602,7 @@ final class CheckpointPublisher implements AutoCloseable {
         if (current.imageName().equals(image)) {
             // The content is right, so a stamp that something else has changed is the one that counts from now on.
             stamps = read;
+            lookForUnreadable();
         }
         var times = new HashMap<>(readAt);
         read.forEach((name, stamp) -> {

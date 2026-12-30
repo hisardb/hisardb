@@ -444,22 +444,117 @@ class ReplaceDamagedImageIT {
         }
     }
 
-    @Test
-    void aVoterWithAnIoErrorIsNoSourceForADamagedOne() throws Exception {
+    /** The leader may be unable to hand its role over. The operator has to learn all the same that no image is whole. */
+    @ParameterizedTest
+    @CsvSource({"true", "false"})
+    void aVoterWithAnIoErrorIsNoSourceForADamagedOne(boolean otherCanLead) throws Exception {
+        var applies = new java.util.concurrent.CountDownLatch(otherCanLead ? 0 : 1);
         try (var cluster = started("automatic")) {
             int leader = cluster.awaitLeader(A, -1);
             int damaged = (leader + 1) % 3;
             int gone = (leader + 2) % 3;
             away(cluster, gone);
             damage(cluster, damaged);
+            holdBack(cluster, damaged, applies);
             Files.setPosixFilePermissions(largestTable(cluster, leader), java.util.Set.of());
             String said = assertThrows(Replacement.Refused.class, () -> replace(cluster, gone, LIMIT)).getMessage();
             assertTrue(said.contains("no voter is known to have a whole image") && said.contains("I/O error")
                     && said.contains("differ from their digests"), said);
             assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED") || step.endsWith("RECOVERED")),
                     "nothing changed: " + steps);
+            applies.countDown();
             cluster.put(A, "after", "x", 1_000);
             assertEquals(List.of(), cluster.processStops);
+        } finally {
+            applies.countDown();
+        }
+    }
+
+    /** Lets the voter apply nothing until {@code applies}, and makes the others commit something that it lacks. */
+    private void holdBack(HostCluster cluster, int host, java.util.concurrent.CountDownLatch applies) throws Exception {
+        if (applies.getCount() == 0) {
+            return;
+        }
+        cluster.node(host, A).machine().beforeApply(() -> {
+            try {
+                applies.await();
+            } catch (InterruptedException closing) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        cluster.put(A, "held-back", "x", 900);
+        written.put("held-back", "x");
+    }
+
+    /**
+     * Repeats the command until its last word has {@code phrase}, as an operator does: it may also end with "the voters
+     * read their images". No answer may say {@code never}.
+     */
+    private static String untilSaid(HostCluster cluster, int gone, String phrase, String never) {
+        String said = "";
+        for (int i = 0; i < 8 && !said.contains(phrase); i++) {
+            said = assertThrows(Replacement.Unfinished.class, () -> replace(cluster, gone, Duration.ofSeconds(6)))
+                    .getMessage();
+            assertTrue(never == null || !said.contains(never), said);
+        }
+        assertTrue(said.contains(phrase), said);
+        return said;
+    }
+
+    /** If the operator stopped both, the range would have one voter left. */
+    @Test
+    void onlyOneOfTwoVotersWithAnIoErrorCanBeStopped() throws Exception {
+        try (var cluster = started("automatic")) {
+            var order = cluster.groups.get(A).getPeers().stream().map(cluster.peers::indexOf).toList();
+            int gone = order.get(2);
+            cluster.lead(A, gone);
+            for (int host : order.subList(0, 2)) {
+                Files.setPosixFilePermissions(largestTable(cluster, host), java.util.Set.of());
+            }
+            String said = untilSaid(cluster, gone, "can be stopped now", null);
+            assertEquals(2, said.split("can be stopped now", -1).length, "exactly one: " + said);
+            assertTrue(said.contains("Do not stop its node yet: first repair the disk of ")
+                    && said.contains("keep the voter on [" + cluster.id(gone) + "] running"), said);
+            assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED") || step.endsWith("RECOVERED")),
+                    "nothing changed: " + steps);
+            cluster.put(A, "after", "x", 1_000);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /**
+     * The replaced voter leads and may be lost at any time. If a damaged one restarts while the other one that stays lacks
+     * committed entries, nobody could give it an image that holds what it has applied.
+     */
+    @ParameterizedTest
+    @CsvSource({"false", "true"})
+    void aDamagedVoterWaitsUntilTheOtherOneThatStaysHasCaughtUp(boolean ioError) throws Exception {
+        var applies = new java.util.concurrent.CountDownLatch(1);
+        try (var cluster = started("automatic")) {
+            var order = cluster.groups.get(A).getPeers().stream().map(cluster.peers::indexOf).toList();
+            int damaged = order.get(0);
+            int gone = order.get(2);
+            cluster.lead(A, gone);
+            if (ioError) {
+                Files.setPosixFilePermissions(largestTable(cluster, damaged), java.util.Set.of());
+            } else {
+                damage(cluster, damaged);
+            }
+            holdBack(cluster, order.get(1), applies);
+            untilSaid(cluster, gone, "has not applied yet what is committed", "can be stopped now");
+            assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED") || step.endsWith("RECOVERED")),
+                    "nothing changed: " + steps);
+            applies.countDown();
+            if (ioError) {
+                untilSaid(cluster, gone, "can be stopped now", null);
+            } else {
+                replace(cluster, gone, LIMIT);
+                requireRepairedBeforeTheEnd(damaged);
+            }
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        } finally {
+            applies.countDown();
         }
     }
 

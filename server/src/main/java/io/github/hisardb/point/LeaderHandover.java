@@ -94,6 +94,8 @@ final class LeaderHandover {
 
     /** The least time between two looks for a voter that can lead instead of one whose image met an I/O error. */
     static final Duration UNREADABLE_LOOK = Duration.ofSeconds(5);
+    /** The most, after several voters did not take over: each try stops the writes for some seconds. */
+    static final Duration MAX_UNREADABLE_LOOK = Duration.ofMinutes(5);
 
     /** Points at which a test can hold a handover. */
     enum Step { HELD, TRANSFERRED }
@@ -158,6 +160,10 @@ final class LeaderHandover {
     private boolean attempted;
     private boolean lookedForReadable;
     private long lookedForReadableAt;
+    /** The wait before the next look because of the image. It grows while a voter was chosen and did not take over. */
+    private long lookNanos = UNREADABLE_LOOK.toNanos();
+    /** How often a voter was chosen on request and did not take over, for which the leader held its proposals. */
+    private volatile int notTakenOver;
     private long attemptedAt;
     /** Null when this voter is the preferred leader itself, or without a map. */
     private final Preference preference;
@@ -284,18 +290,23 @@ final class LeaderHandover {
             return false;
         }
         long now = nanoTime.getAsLong();
-        if (lookedForReadable && now - lookedForReadableAt < UNREADABLE_LOOK.toNanos()) {
+        if (lookedForReadable && now - lookedForReadableAt < lookNanos) {
             return false;
         }
         boolean first = !lookedForReadable;
         lookedForReadable = true;
         lookedForReadableAt = now;
+        int before = notTakenOver;
         String why = handTo(null);
         if (why != null) {
+            if (notTakenOver != before) {
+                lookNanos = Math.min(2 * lookNanos, MAX_UNREADABLE_LOOK.toNanos());
+            }
             LOG.log(first ? System.Logger.Level.WARNING : System.Logger.Level.DEBUG, self
                     + ": its image met an I/O error, and it still leads: " + why);
             return false;
         }
+        lookNanos = UNREADABLE_LOOK.toNanos();
         handovers++;
         LOG.log(System.Logger.Level.WARNING, self + ": its image met an I/O error, so another voter leads now");
         return true;
@@ -562,10 +573,14 @@ final class LeaderHandover {
             node.hold(true);
             try {
                 if (!node.awaitQuiet(QUIET_LIMIT)) {
+                    notTakenOver++;
                     return "the log did not come to rest";
                 }
-                return node.transfer(target.get().id(), TRANSFER_TIMEOUT) ? null
-                        : "the voter on " + target.get().id() + " did not take over in time";
+                if (!node.transfer(target.get().id(), TRANSFER_TIMEOUT)) {
+                    notTakenOver++;
+                    return "the voter on " + target.get().id() + " did not take over in time";
+                }
+                return null;
             } finally {
                 node.hold(false);
             }

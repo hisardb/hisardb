@@ -1526,6 +1526,17 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return reasons;
     }
 
+    /** Whether one of the voters on {@code nodes} has applied all up to {@code committed}, for which each has a moment. */
+    boolean anyHasApplied(java.util.Collection<String> nodes, long committed) throws InterruptedException {
+        if (nodes.contains(server.getId().toString())) {
+            return true;
+        }
+        var asked = new java.util.TreeMap<>(others);
+        asked.keySet().retainAll(nodes);
+        return VoterStatusClient.ask(asked, identity, server.getId().toString(), committed, STATUS_DEADLINE).stream()
+                .anyMatch(voter -> voter.serving() && voter.applied() >= committed);
+    }
+
     /**
      * Whether the voter would start again from a whole image. A voter that is asked to repair a damaged one restarts and
      * takes another one from a peer. It does so only if the leader knows every entry to be committed that this voter has
@@ -1548,8 +1559,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 stays |= !isCommitted(wish.repair());
             }
             return new ImageRead.Answer(answer.state(), answer.damage(), answer.notRepaired() + (stays
-                    ? ". Do not stop its node yet"
-                    : ". Its node can be stopped now for a repair of the disk. Keep the files of the node"));
+                    ? ", and the leader does not know yet that all is committed which this voter has applied" : ""), !stays);
         }
         if (answer.state() != ImageRead.State.DAMAGED || !answer.notRepaired().isEmpty()) {
             return answer;

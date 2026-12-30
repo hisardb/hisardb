@@ -88,6 +88,29 @@ class LeaderHandoverTest {
         assertEquals(1, handover.handovers());
     }
 
+    /** Each try holds the proposals of a leader that still serves, so it must not go on at the same pace. */
+    @Test
+    void triesLessOftenWhileNobodyTakesOverForAnIoErrorInTheImage() throws Exception {
+        node.held = -1;
+        node.unreadable = true;
+        node.moves = false;
+        node.leadsAfterTransfer = true;
+        node.answers = List.of(voter("b", 0, 100, FAST));
+        var tries = new java.util.ArrayList<Long>();
+        long began = now;
+        for (int second = 0; second <= 1_800; second++) {
+            int before = node.calls.size();
+            handover.step();
+            if (node.calls.stream().skip(before).anyMatch(call -> call.contains("transfer"))) {
+                tries.add((now - began) / 1_000_000_000);
+            }
+            now += 1_000_000_000L;
+        }
+        assertTrue(tries.size() >= 8 && tries.size() <= 12, "tries at " + tries);
+        assertTrue(tries.getLast() - tries.get(tries.size() - 2) >= LeaderHandover.MAX_UNREADABLE_LOOK.toSeconds(),
+                "tries at " + tries);
+    }
+
     /** The cause of the handover that timed out: no candidate wins while the votes take longer than an election. */
     @Test
     void staysWhileAMajorityCannotVoteInTime() {

@@ -935,24 +935,27 @@ The leader asks both voters (`Replacement/CheckImage`), before the new voter cop
 | The images | What happens |
 | --- | --- |
 | Both whole | The group ends |
-| One damaged | The other one reads its image again if its last read began more than a minute ago. Then the damaged voter restarts and takes a whole one [from a peer](#rebuild-a-damaged-base-from-a-peer), and the command goes on. If it leads, the other one takes the leadership first |
+| One damaged | The other one reads its image again if its last read began more than a minute ago. Then the damaged voter restarts and takes a whole one [from a peer](#rebuild-a-damaged-base-from-a-peer), and the command goes on. If it leads, another voter takes the leadership first, which may be the replaced one |
 | Both damaged, and the replaced voter has a whole one | They are repaired one after the other |
 | None known to be whole, also because the replaced voter does not answer | `Refused`, and nothing changes. The message names the nodes and the files |
 | A damaged voter that a restart could not repair: its disk reports an I/O error, rebuilds are off or at their limit, or there is no room for another image | It keeps serving, and the command ends with `Unfinished` and the reason |
 
-A damaged voter restarts only once the leader has applied an entry of its own term, and only if it has applied nothing that the leader does not know to be committed. Otherwise the peer that is left might not know that the last entries are committed. It could then give no image that holds them, and the range would stay down.
+A damaged voter restarts only once the leader has applied an entry of its own term, and only if it has applied nothing that the leader does not know to be committed. Otherwise the peer that is left might not know that the last entries are committed. It could then give no image that holds them, and the range would stay down. For the same reason the voter with the whole image must have applied all that is committed, also while the replaced voter leads: that one may be lost at any time.
 
 A file that was found damaged stays known in later images that share it. It is forgotten when a compaction replaces it, or when the voter starts again, which reads the image.
 
 **An I/O error of this read** counts as damage and does not stop the process, unlike every other one ([ADR 0007](../adr/0007-local-storage-io-errors-fail-stop.md)). The voter goes on, and the command names the file and the error. The voter gives no image to another one and hands the leadership over. It does not restart by itself, because a start that meets the error again is refused. To repair it:
 
-1. Repeat the command until it says that the node can be stopped now, and stop it right after that. If you stop the node earlier and the replaced voter is gone, the range may not come back: the other voter may not know yet that the last entries are committed. The same holds if time has passed since the message, because the voter may have led again.
+1. Repeat the command until it says that the node can be stopped now, and stop it right after that. If you stop the node earlier and the replaced voter is gone, the range may not come back: the other voter may not know yet that the last entries are committed. The same holds if time has passed since the message, because the voter may have led again. If both voters that stay have an I/O error, the command names only one of them. Repair one after the other, and keep the replaced voter running meanwhile, because only that one has a whole image then.
 2. Repair the disk, **keep the files of the node** or copy them to the new disk, and start it again. If the bad place reads as something else then, the voter takes an image from the other one. With an empty disk the voter is lost: if the replaced one is gone too, the range has no majority any more and nothing brings it back. Do not restart the node of the other voter meanwhile.
 3. Repeat the command.
 
 If the replaced voter is gone, the range does not serve while the node is stopped.
 
-If the command keeps saying that the node must not be stopped yet, no other voter can take the leadership, for example because the bad disk is also too slow for an election. Then stop the writes of the clients, wait until the other voter has applied everything, and stop the node.
+If the command keeps saying that the node must not be stopped yet, look at the reason that it gives:
+
+- The leader does not know yet that all is committed which the voter has applied, or the voter with the whole image is behind. That passes, and the command only has to be repeated. If the writes never leave a moment for it, stop them for a short time.
+- No other voter can take the leadership, for example because the bad disk is also too slow for an election. Then stop the writes of the clients, wait until the other voter has applied everything, and stop the node. The leader tries less and less often by itself, up to every 5 minutes, because each try holds the writes for some seconds.
 
 If the message names "Too many open files", the disk is not the cause; raise the limit of the process and start it again. Until then the voter counts as unreadable all the same.
 

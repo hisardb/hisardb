@@ -97,4 +97,7 @@ message CheckImageResponse {
   string damage = 2;
   // Why the voter cannot take another image now.
   string not_repaired = 3;
+  // With a repair, for an image with an I/O error: this voter does not lead, and the leader knows all to be committed that
+  // it has applied. So its node may be stopped for a repair of the disk, if the leader has nothing against it.
+  bool may_stop = 4;
 }
