@@ -609,7 +609,12 @@ class ReplaceAllPowerLossDiskFaultIT {
             try {
                 each(java.util.stream.IntStream.range(0, NODES).boxed().toList(), cluster::recover);
             } catch (Exception | AssertionError failed) {
-                System.out.println("M2B-08 not all nodes came back: " + rebuilds + cluster.states());
+                System.out.println("M2B-08 not all nodes came back: " + rebuilds);
+                try {
+                    System.out.println(cluster.states());
+                } catch (RuntimeException noVoter) {
+                    failed.addSuppressed(noVoter);
+                }
                 throw failed;
             }
             synchronized (this) {

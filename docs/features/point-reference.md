@@ -1064,7 +1064,7 @@ One compaction step, one image fetch for an install, one for a rebuild at the st
 
 **What a fault costs.** A follower that restarts has to receive and replay its log first. If a second node dies before that, the group waits for the first one, as with a single group. In the history test on macOS that took up to about 10 s.
 
-**Not covered:** voters on separate machines, a real disk for each node, 48 voters with full stores, and power loss with several groups in one process. A map cannot be changed.
+**Not covered:** voters on separate machines, a real disk for each node, 48 voters with full stores, and a power loss of a single node with several groups in one process. A map cannot be changed.
 
 ## Holding the answers of a group
 
@@ -1689,7 +1689,23 @@ Limits:
 - A dm-flakey cut drops what had not reached the device when the table changed. Writeback may already have written some unsynced data, so a cut shows a legal outcome of a power loss, not the worst one. Each cut follows the kill within 0.4 s, but data older than `vm.dirty_expire_centisecs` (30 s) may already have been written back, and the ext4 journal commit interval was the default. That is probably why the install suite's pointer rename survived at `POINTER_SWITCHED` while the checkpoint suite's did not; this is an inference, not traced. Enumerating every flush point would need dm-log-writes.
 - One kernel (the Azure variant) and ext4 with default mount options; since M2-10 with `dioread_lock`. The AWS kernel ran only the probe.
 - A partially durable purge was not produced: each purge cut kept either all old segments or none.
-- The power loss hits one voter at a time. A correlated loss of a majority was not tested.
+- The power loss of these suites hits one voter at a time. [All nodes at once](#all-nodes-at-once) are a test of their own.
+
+### All nodes at once
+
+`ReplaceAllPowerLossDiskFaultIT` (M2B-08) cuts the power of four nodes at the same moment while a voter of a range is replaced: the three of the range and the one of the new voter. Each has a device of its own. All devices first stop to answer, so that nobody hears of a sync that is lost. Then they drop what was not synced, the nodes close, and all of them start again. Clients write all the time.
+
+| When the power goes | Tests |
+| --- | --- |
+| At each durable step that a replacement was seen to take, on the new voter and on each voter that stays | `atEachDurableStep` |
+| Before the first, second and third node syncs the entry that ends the group, and before each applies it | `atEachDurableStep` |
+| At random moments, also again while the nodes come back or while the command is repeated | `atRandomMoments` |
+| While the new voter is prepared, copies the state and enters the group, on a node that had no voter before | `aNodeThatHadNoVoterBefore` |
+| While a voter that stays replaces a [damaged image](#the-images-of-the-voters-that-stay) | `whileADamagedImageIsReplaced` |
+
+After each power loss the same command has to end the replacement, with the same answer if it had answered before. Each acknowledged write has to be there, at the end of a test on each of the three voters. No voter may stop or take its image from a peer, and no older group may acknowledge a write after a newer one has.
+
+The test finds a missing sync: it failed when the syncs of directories and checkpoints were left out, and when the sync of the Raft log was ([numbers](../research/2026-12-30-all-nodes-power-loss.md)).
 
 ## Raft timing
 
