@@ -12,7 +12,6 @@ import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLEngine;
@@ -27,8 +26,6 @@ final class ClientIdentity extends ServerTransportFilter implements ServerInterc
     /** The value of a session that holds its {@link SSLEngine}. */
     static final String ENGINE = "hisardb-engine";
     private static final Attributes.Key<Caller> CALLER = Attributes.Key.create("hisardb-client-connection");
-    /** For the refusal to get to the client before the connection ends. */
-    private static final long LAST_WORD_MILLIS = 200;
     private static final System.Logger LOG = System.getLogger(ClientIdentity.class.getName());
 
     private record Caller(Inbound.Connection connection, SSLEngine engine, AtomicBoolean ends) {}
@@ -95,14 +92,15 @@ final class ClientIdentity extends ServerTransportFilter implements ServerInterc
     }
 
     private static <Req> ServerCall.Listener<Req> refuse(ServerCall<Req, ?> call, Caller caller) {
-        call.close(Status.UNAVAILABLE.withDescription("This node does not trust the CA of this connection any more"),
-                new Metadata());
         if (caller != null && caller.engine() != null && caller.ends().compareAndSet(false, true)) {
             LOG.log(System.Logger.Level.INFO, "A client is refused, and its connection ends: its CA is not in the file any"
                     + " more");
-            CompletableFuture.delayedExecutor(LAST_WORD_MILLIS, TimeUnit.MILLISECONDS).execute(
-                    caller.engine()::closeOutbound);
+            // Before the refusal, because only the next write ends the connection. The client hears no reason, but does not
+            // lose another call.
+            caller.engine().closeOutbound();
         }
+        call.close(Status.UNAVAILABLE.withDescription("This node does not trust the CA of this connection any more"),
+                new Metadata());
         return new ServerCall.Listener<>() {};
     }
 

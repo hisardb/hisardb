@@ -56,7 +56,12 @@ public final class NodeChannels implements AutoCloseable {
             try {
                 while (true) {
                     TimeUnit.NANOSECONDS.sleep(LOOK.toNanos());
-                    look();
+                    try {
+                        look();
+                    } catch (RuntimeException unexpected) {
+                        LOG.log(System.Logger.Level.WARNING, "The files for connections to the nodes were not looked at; the"
+                                + " next round tries again", unexpected);
+                    }
                 }
             } catch (InterruptedException closed) {
                 // Nobody needs the files any more.

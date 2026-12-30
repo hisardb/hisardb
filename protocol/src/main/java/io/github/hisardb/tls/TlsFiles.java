@@ -163,20 +163,23 @@ public final class TlsFiles {
      * Reads the files again. Returns whether they have changed and are used from now on by every new connection. If they
      * cannot be used, nothing changes and {@link #problem} says why.
      */
-    public synchronized boolean readAgain() {
-        try {
-            var current = now;
-            var fresh = load(node, certificate, key, ca, check, current);
-            problem = null;
-            if (fresh == null) {
+    public boolean readAgain() {
+        // One lock for all: the files of nodes and of clients are checked against each other, and both can change at once.
+        synchronized (TlsFiles.class) {
+            try {
+                var current = now;
+                var fresh = load(node, certificate, key, ca, check, current);
+                problem = null;
+                if (fresh == null) {
+                    return false;
+                }
+                before = current;
+                now = fresh;
+                return true;
+            } catch (InvalidTls unusable) {
+                problem = unusable.getMessage();
                 return false;
             }
-            before = current;
-            now = fresh;
-            return true;
-        } catch (InvalidTls unusable) {
-            problem = unusable.getMessage();
-            return false;
         }
     }
 

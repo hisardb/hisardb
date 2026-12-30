@@ -178,6 +178,63 @@ class ClientTlsTest {
         assertEquals(before, peers.loaded());
     }
 
+    /** Each of both looks at what the other one has in use, so one has to come after the other. */
+    @Test
+    void keepsThemApartAlsoIfBothFilesChangeAtOnce() throws Exception {
+        var peerCa = TestCertificates.ca();
+        peerCa.issue("a").make().write(directory, "peer");
+        trust("peer-ca", peerCa);
+        var shared = TestCertificates.ca();
+        for (int round = 0; round < 20; round++) {
+            trust("ca", clients);
+            trust("peer-ca", peerCa);
+            var peers = PeerTls.read("a", directory.resolve("peer.crt"), directory.resolve("peer.key"),
+                    directory.resolve("peer-ca.crt"));
+            var tls = read("a", peers);
+            trust("ca", clients, shared);
+            trust("peer-ca", peerCa, shared);
+            var begin = new java.util.concurrent.CyclicBarrier(2);
+            var other = CompletableFuture.supplyAsync(() -> {
+                try {
+                    begin.await();
+                } catch (InterruptedException | java.util.concurrent.BrokenBarrierException impossible) {
+                    throw new IllegalStateException(impossible);
+                }
+                return peers.readAgain();
+            });
+            begin.await();
+            boolean ofClients = tls.files().readAgain();
+            assertTrue(ofClients ^ other.get(30, TimeUnit.SECONDS), "one of them is refused");
+            assertTrue((ofClients ? peers.problem() : tls.files().problem()).contains("not separate"));
+        }
+    }
+
+    /** Only the caller shows how the CA of the clients leads to the one of the nodes. */
+    @Test
+    void believesNoNodeThatACaOfTheClientsHasSigned() throws Exception {
+        var peerCa = TestCertificates.ca();
+        var unknown = peerCa.issue().asCa().make();
+        var ofClients = unknown.issue().asCa().make();
+        peerCa.issue("a").make().write(directory, "peer");
+        trust("peer-ca", peerCa);
+        trust("ca", ofClients);
+        var peers = PeerTls.read("a", directory.resolve("peer.crt"), directory.resolve("peer.key"),
+                directory.resolve("peer-ca.crt"));
+        var caller = ofClients.issue("b").make();
+        var chain = java.util.stream.Stream.concat(java.util.stream.Stream.of(caller.certificate()), caller.path().stream())
+                .toArray(X509Certificate[]::new);
+        var trust = peers.ofRatis().getTrustManager().getTrustManager();
+        var manager = (javax.net.ssl.X509ExtendedTrustManager) trust;
+        manager.checkClientTrusted(chain, "EC");
+        // It cannot be seen in the files.
+        assertNotNull(read("a", peers));
+        var refused = assertThrows(java.security.cert.CertificateException.class,
+                () -> manager.checkClientTrusted(chain, "EC"));
+        assertTrue(refused.getMessage().contains("CA of the clients"), refused.getMessage());
+        var good = peerCa.issue("b").make();
+        manager.checkClientTrusted(new X509Certificate[] {good.certificate()}, "EC");
+    }
+
     /** An endpoint like the one of a node. It counts the requests that get to the service. */
     private int serve(ClientIdentity identity, AtomicInteger heard) throws IOException {
         Server server = PointRpcService.start(new PointServiceGrpc.PointServiceImplBase() {
@@ -338,18 +395,16 @@ class ClientTlsTest {
         assertTrue(tls.files().readAgain());
         begun.sendMessage(GetRequest.getDefaultInstance());
         begun.halfClose();
-        var refusal = ended.get(10, TimeUnit.SECONDS);
-        assertEquals(Status.Code.UNAVAILABLE, refusal.getCode());
-        assertTrue(refusal.getDescription().contains("does not trust the CA"), refusal::toString);
+        assertEquals(Status.Code.UNAVAILABLE, ended.get(10, TimeUnit.SECONDS).getCode());
         assertEquals(3, heard.get());
 
-        // The same channel goes on by itself, because the node ends the connection.
+        // The node has ended the connection by itself, without another call, and the same channel goes on.
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        for (var answer = ask(channel); !answer.isOk(); answer = ask(channel)) {
-            assertEquals(Status.Code.UNAVAILABLE, answer.getCode());
-            assertTrue(System.nanoTime() < until, answer::toString);
-            Thread.sleep(20);
+        while (!needs(identity).equals(List.of(List.of())) || channel.getState(false) == io.grpc.ConnectivityState.READY) {
+            assertTrue(System.nanoTime() < until, "the connection ends");
+            Thread.sleep(5);
         }
+        assertEquals(Status.Code.OK, ask(channel).getCode());
         assertEquals(4, heard.get());
         assertEquals(List.of(List.of("1 connection of a client")), needs(identity));
         // Whoever still has only the old one stays out.

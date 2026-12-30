@@ -41,6 +41,8 @@ try (var nodes = new NodeChannels(Map.of("node-a", "a.example:7500", "node-b", "
 5. **The chain:** the CA that has signed the certificate must be in the file. Do not take one that the other side sends.
 6. **No resumed sessions,** if a CA can leave the file while the program runs. A resumed session is not checked again.
 
+7. **Renewal:** load the files again when they change. When a CA has left, open new connections and send nothing more on the old ones, because TLS does not look at them again.
+
 These rules are for the certificate of the node. HisarDB cannot see whether a client follows them. They were tested only with the Java module here.
 
 ## When a connection is refused
@@ -48,7 +50,7 @@ These rules are for the certificate of the node. HisarDB cannot see whether a cl
 | What the client sees | Why |
 | --- | --- |
 | `UNAVAILABLE` at the first call | One side does not accept the certificate of the other. The cause of the failure in the client says more if the client refused |
-| `UNAVAILABLE` with `This node does not trust the CA of this connection any more` | The CA of the client has left the file of the node. The node ends the connection 0.2 s later, and gRPC connects anew by itself, with a new certificate if the client has loaded one |
+| `UNAVAILABLE` on a connection that worked, such as `Network closed for unknown reason` | The connection broke, or the CA of the client has left the file of the node. The node then ends the connection at the next call, and its log says so. gRPC connects anew by itself, with a new certificate if the client has loaded one |
 
 `UNAVAILABLE` does not tell whether a mutation was applied. Repeat it with the same mutation ID, as the [point API](../specifications/point-api.md) says.
 

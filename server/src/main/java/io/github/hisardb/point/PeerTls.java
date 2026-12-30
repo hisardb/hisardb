@@ -47,7 +47,7 @@ public final class PeerTls {
     private PeerTls(TlsFiles files, AtomicReference<TlsFiles> clients) throws SSLException {
         this.files = files;
         this.clients = clients;
-        this.trust = new Trust(files);
+        this.trust = new Trust(files, clients);
         this.connecting = io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts.forClient().keyManager(files.keys())
                 .trustManager(trust).protocols("TLSv1.3").build();
         ((io.grpc.netty.shaded.io.netty.handler.ssl.OpenSslSessionContext) connecting.sessionContext())
@@ -192,13 +192,34 @@ public final class PeerTls {
     /** Believes nodes only. */
     private static final class Trust extends X509ExtendedTrustManager {
         private final TlsFiles files;
+        private final AtomicReference<TlsFiles> clients;
 
-        Trust(TlsFiles files) {
+        Trust(TlsFiles files, AtomicReference<TlsFiles> clients) {
             this.files = files;
+            this.clients = clients;
+        }
+
+        /**
+         * A CA of the clients can be under one of the nodes through others that are in no file. Then only the caller shows
+         * them, and with them the CA of the clients.
+         */
+        private void requireNoClientCa(X509Certificate[] chain) throws CertificateException {
+            var ofClients = clients.get();
+            if (ofClients == null) {
+                return;
+            }
+            for (var authority : ofClients.loaded().authorities) {
+                for (var each : chain) {
+                    if (each.getPublicKey().equals(authority.getPublicKey())) {
+                        throw new CertificateException("A CA of the clients has signed for this node: "
+                                + authority.getSubjectX500Principal());
+                    }
+                }
+            }
         }
 
         /** What the JDK does not ask for. It accepts a certificate that states no usage for every one. */
-        private static void requireNode(X509Certificate[] chain) throws CertificateException {
+        private void requireNode(X509Certificate[] chain) throws CertificateException {
             var certificate = chain[0];
             var usages = certificate.getExtendedKeyUsage();
             if (usages == null || !usages.contains(Certificates.FOR_SERVERS) || !usages.contains(Certificates.FOR_CLIENTS)) {
@@ -210,6 +231,7 @@ public final class PeerTls {
             for (var each : chain) {
                 Certificates.requireSize(each);
             }
+            requireNoClientCa(chain);
         }
 
         @Override
