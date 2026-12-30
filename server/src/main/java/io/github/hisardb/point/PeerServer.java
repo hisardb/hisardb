@@ -123,6 +123,8 @@ final class PeerServer implements AutoCloseable {
     /** How the nodes prove who they are, or null if all are on this host. */
     private final PeerTls tls;
     private final PeerIdentity identity;
+    /** The connections of the others, or null if nobody proves anything. */
+    private final PeerInbound inbound;
     /** The rounds of snapshots over several groups, or null if this endpoint does not offer them. */
     private java.util.function.Supplier<SnapshotPeers> snapshots;
     /** The ranges whose founding this endpoint answers for, or null in a cluster without a keyspace map. */
@@ -143,6 +145,7 @@ final class PeerServer implements AutoCloseable {
         this.hosting = hosting;
         this.tls = namesPeers() ? NodePlaces.PROCESS.tls() : null;
         this.identity = new PeerIdentity(localId, namesPeers(), tls != null);
+        this.inbound = tls == null ? null : new PeerInbound(tls);
     }
 
     /** Builds and starts a server around one voter. The server ends with it. */
@@ -208,6 +211,7 @@ final class PeerServer implements AutoCloseable {
             if (accepting != null) {
                 // Ratis would also take TLS 1.2 and give session tickets.
                 builder.sslContext(accepting);
+                builder.addTransportFilter(inbound);
             }
             var guarded = loops.use(builder).intercept(new PeerProtocolOnly(transfer, snapshots != null, unknownGroup));
             if (snapshots != null) {
@@ -316,6 +320,16 @@ final class PeerServer implements AutoCloseable {
             }
         }
         return newest;
+    }
+
+    /** The connections of the others, or null if nobody proves anything. */
+    PeerInbound inbound() {
+        return inbound;
+    }
+
+    /** Replaces the connection of Ratis to the node. */
+    void renew(String node) {
+        returning.renew(RaftPeerId.valueOf(node));
     }
 
     RaftServer server() {

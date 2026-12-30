@@ -14,7 +14,7 @@ message NodeStatusRequest {
   bytes incarnation = 1;
   // The digest of the keyspace map, which covers its epoch.
   bytes map_digest = 2;
-  // The node that asks. Not authenticated yet.
+  // The node that asks. With TLS its certificate has to be for this node.
   string requester_id = 3;
 }
 
@@ -24,6 +24,29 @@ message NodeStatusResponse {
   // Why the node is not ready. Empty if it is.
   repeated string missing = 2;
   repeated VoterState voters = 3;
+  // Not set if all nodes are on one host and prove nothing.
+  PeerCertificates certificates = 4;
+}
+
+// The certificates that the node uses towards other nodes (ADR 0015 decision 3).
+message PeerCertificates {
+  // When nobody believes the node any more, because its certificate or its CA has ended. Seconds since 1970.
+  int64 ends_at_seconds = 1;
+  // Why the files of the node, as they are now, are not in use. Empty if they are.
+  string problem = 2;
+  // The nodes to which this one may have connections from before the last renewal, and why.
+  map<string, string> not_renewed = 3;
+  // The CAs in its file.
+  repeated PeerAuthority authorities = 4;
+}
+
+message PeerAuthority {
+  string name = 1;
+  // SHA-256 of the certificate, in hexadecimal digits.
+  string sha256 = 2;
+  int64 ends_at_seconds = 3;
+  // What of this node and of its open connections has no path to a CA of the file without this one.
+  repeated string needed_by = 4;
 }
 
 // A voter of the node that answers. The numbers are those of the moment of the answer.

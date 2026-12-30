@@ -33,7 +33,7 @@ class NodeStatusIT {
             addresses.put(cluster.id(other).toString(), cluster.peer(other).getAddress());
         }
         cluster.hosts[host].introduce(addresses);
-        statuses[host] = new NodeStatus(cluster.hosts[host], cluster.mapOf(host), () -> null);
+        statuses[host] = new NodeStatus(cluster.hosts[host], cluster.mapOf(host), () -> null, () -> null);
         cluster.hosts[host].tells(statuses[host]);
         statuses[host].start();
     }

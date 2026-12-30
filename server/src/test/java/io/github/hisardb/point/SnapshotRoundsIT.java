@@ -208,6 +208,49 @@ class SnapshotRoundsIT {
         }
     }
 
+    /** M3-04c: every node replaces its connections to every other one again and again, and no snapshot fails for it. */
+    @Test
+    void connectionsAreRenewedWhileSnapshotsAreTaken() throws Exception {
+        try (var cluster = cluster()) {
+            cluster.startAll();
+            var peers = snapshots(cluster, Map.of());
+            write(cluster, 1);
+            var ending = new AtomicBoolean();
+            var writing = chain(cluster, ending);
+            var renewals = new java.util.concurrent.atomic.AtomicInteger();
+            var renewing = CompletableFuture.runAsync(() -> {
+                try {
+                    while (!ending.get()) {
+                        for (int host = 0; host < 3; host++) {
+                            String target = cluster.id(host).toString();
+                            var old = PeerConnection.renew(target);
+                            // Each may take some seconds, because Ratis lets its old streams end first.
+                            var each = cluster.running().stream()
+                                    .map(node -> Thread.ofVirtual().start(() -> node.renew(target))).toList();
+                            for (var one : each) {
+                                one.join();
+                            }
+                            old.forEach(io.grpc.ManagedChannel::shutdown);
+                            renewals.incrementAndGet();
+                        }
+                    }
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
+                }
+            }, task -> Thread.ofVirtual().start(task));
+            int taken = 0;
+            for (long until = System.nanoTime() + Duration.ofSeconds(20).toNanos(); System.nanoTime() < until; taken++) {
+                check(cluster, peers.get(taken % 3), 0, GROUPS);
+            }
+            ending.set(true);
+            writing.get(60, TimeUnit.SECONDS);
+            renewing.get(60, TimeUnit.SECONDS);
+            System.out.println("M3-04c " + taken + " snapshots during " + renewals + " renewals");
+            assertTrue(renewals.get() >= 3 && taken >= 10, taken + " snapshots, " + renewals + " renewals");
+            quiet(cluster, peers);
+        }
+    }
+
     // Helpers
 
     private HostCluster cluster() throws Exception {

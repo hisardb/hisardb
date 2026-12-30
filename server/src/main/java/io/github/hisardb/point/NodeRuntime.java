@@ -94,6 +94,8 @@ public final class NodeRuntime {
     private volatile Server clients;
     private volatile ClusterFounding founding;
     private volatile NodeStatus status;
+    /** Null if all nodes are on this host and prove nothing. */
+    private volatile PeerRenewal renewal;
     /**
      * Bound to the port of the clients, without listening, until the node serves them. It finds a process that listens there
      * at the start. On Linux another one can still take the port later. Guarded by this.
@@ -185,13 +187,20 @@ public final class NodeRuntime {
                 }, null);
         host = opened;
         opened.introduce(addresses);
+        if (settings.peerTls() != null) {
+            renewal = new PeerRenewal(settings.peerTls(), settings.node(), opened::renew);
+        }
         status = new NodeStatus(opened, settings.map(),
-                () -> isServing() ? null : "the node serves no clients: it starts, or the cluster is not founded");
+                () -> isServing() ? null : "the node serves no clients: it starts, or the cluster is not founded",
+                this::certificates);
         opened.tells(status);
         if (stopping) {
             status.leave();
         }
         status.start();
+        if (renewal != null) {
+            renewal.start();
+        }
         // Before the voters start, so that a probe can tell a long start from a dead process.
         listen("probes on " + settings.health(), () -> HealthServer.open(settings.health(), status::missing, this::metrics));
         listen("commands in " + settings.data(), () -> ControlSocket.open(settings.data(), this::command));
@@ -326,6 +335,22 @@ public final class NodeRuntime {
         }
     }
 
+    private io.github.hisardb.v1.PeerCertificates certificates() {
+        var tls = settings.peerTls();
+        if (tls == null) {
+            return null;
+        }
+        String problem = tls.problem();
+        var shown = io.github.hisardb.v1.PeerCertificates.newBuilder().setEndsAtSeconds(tls.loaded().ends.getEpochSecond())
+                .setProblem(problem == null ? "" : problem).putAllNotRenewed(renewal.waiting());
+        for (var authority : host.inbound().authorities()) {
+            shown.addAuthorities(io.github.hisardb.v1.PeerAuthority.newBuilder().setName(authority.name())
+                    .setSha256(authority.sha256()).setEndsAtSeconds(authority.ends().getEpochSecond())
+                    .addAllNeededBy(authority.neededBy()));
+        }
+        return shown.build();
+    }
+
     /** In the text format of Prometheus. */
     private String metrics() {
         var text = new StringBuilder();
@@ -344,6 +369,18 @@ public final class NodeRuntime {
                 "The last log entry that the voter knows to be committed.", byRange(voters, Readiness.Voter::committed));
         metric(text, "hisardb_voter_applied_index", "gauge", "The last log entry that the voter has applied.",
                 byRange(voters, Readiness.Voter::applied));
+        var tls = settings.peerTls();
+        if (tls != null) {
+            metric(text, "hisardb_peer_certificate_end_timestamp_seconds", "gauge",
+                    "When no other node believes this one any more, because its certificate or its CA has ended.",
+                    Map.of("", tls.loaded().ends.getEpochSecond()));
+            metric(text, "hisardb_peer_certificate_files_usable", "gauge",
+                    "Whether the files for connections to other nodes are in use as they are now.",
+                    Map.of("", tls.problem() == null ? 1L : 0L));
+            metric(text, "hisardb_peer_connections_not_renewed", "gauge",
+                    "The number of nodes to which this one may have connections from before a renewal.",
+                    Map.of("", (long) renewal.waiting().size()));
+        }
         return text.toString();
     }
 
@@ -498,6 +535,10 @@ public final class NodeRuntime {
         if (part != null) {
             // Before the voters close. Its next step would find a node that is not there.
             part.close();
+        }
+        var renewing = renewal;
+        if (renewing != null) {
+            renewing.close();
         }
         long began = System.nanoTime();
         int left = opened.leave(LEAVE_LIMIT);

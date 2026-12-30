@@ -109,23 +109,47 @@ final class PeerReturn implements AutoCloseable {
             String who = trailers == null ? null : trailers.get(PeerIdentity.NODE);
             // Where nodes are found by their IDs, only an answer that names the peer comes from it. Any server may listen at
             // a place that the peer has left.
-            if (NodePlaces.PROCESS.findsForRatis(peer.toString()) ? peer.toString().equals(who)
-                    : code != Status.Code.UNAVAILABLE && code != Status.Code.DEADLINE_EXCEEDED) {
+            if (trailers != null && trailers.containsKey(PeerIdentity.RENEWED)) {
+                NodePlaces.PROCESS.renewed(peer.toString());
+            }
+            boolean anew = trailers != null && trailers.containsKey(PeerIdentity.ANEW);
+            if (!anew && (NodePlaces.PROCESS.findsForRatis(peer.toString()) ? peer.toString().equals(who)
+                    : code != Status.Code.UNAVAILABLE && code != Status.Code.DEADLINE_EXCEEDED)) {
                 NodePlaces.PROCESS.ratisAnswered(peer.toString());
                 if (missing.remove(peer)) {
                     LOG.log(System.Logger.Level.INFO, peer + " answers again");
                 }
                 return;
             }
+            if (anew) {
+                // The place is right. Only the connection is older than the CA file of the peer.
+                NodePlaces.PROCESS.ratisAnswered(peer.toString());
+                LOG.log(System.Logger.Level.INFO, peer + " does not trust the certificate of this connection any more. The"
+                        + " connection is replaced");
+                replace(peer, failure);
+                return;
+            }
             if (missing.add(peer)) {
                 LOG.log(System.Logger.Level.INFO, peer + " does not answer (" + code + "), and voters here have peers there. Its connection is replaced until it does");
             }
             NodePlaces.PROCESS.ratisFailed(peer.toString(), who);
-            try {
-                rpc.handleException(peer, new IOException("No answer from " + peer, failure), true);
-            } catch (RuntimeException closing) {
-                LOG.log(System.Logger.Level.DEBUG, "The connection to " + peer + " was not replaced", closing);
-            }
+            replace(peer, failure);
+        }
+    }
+
+    private void replace(RaftPeerId peer, Exception why) {
+        try {
+            rpc.handleException(peer, new IOException("The connection to " + peer + " is replaced", why), true);
+        } catch (RuntimeException closing) {
+            LOG.log(System.Logger.Level.DEBUG, "The connection to " + peer + " was not replaced", closing);
+        }
+    }
+
+    /** Replaces a connection that works, and opens the new one at once if a voter here has the peer. */
+    void renew(RaftPeerId peer) {
+        replace(peer, null);
+        if (all.get().contains(peer)) {
+            ask(peer);
         }
     }
 

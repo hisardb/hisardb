@@ -13,6 +13,10 @@ import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -22,17 +26,36 @@ import java.util.concurrent.TimeUnit;
  */
 final class PeerConnection extends ManagedChannel {
     static final NameResolver.Args.Key<PeerConnection> ITSELF = NameResolver.Args.Key.create("hisardb-connection");
-    private static final Metadata.Key<String> NODE =
-            Metadata.Key.of(NodePlaces.NODE_HEADER, Metadata.ASCII_STRING_MARSHALLER);
+    static final Metadata.Key<String> NODE = Metadata.Key.of(NodePlaces.NODE_HEADER, Metadata.ASCII_STRING_MARSHALLER);
+    static final Metadata.Key<String> ANEW = Metadata.Key.of(NodePlaces.ANEW_HEADER, Metadata.ASCII_STRING_MARSHALLER);
+    private static final Metadata.Key<String> RENEWED =
+            Metadata.Key.of(NodePlaces.RENEWED_HEADER, Metadata.ASCII_STRING_MARSHALLER);
+    /** All that use certificates and are not shut down. */
+    private static final Set<PeerConnection> OPEN = ConcurrentHashMap.newKeySet();
 
     /** Null if the address is a host and a port. */
     private final String node;
-    private final ManagedChannel channel;
+    private final String address;
+    private final Duration idle;
+    private volatile ManagedChannel channel;
+    /** Those before {@link #channel}, whose calls may go on. Guarded by this. */
+    private final List<ManagedChannel> before = new ArrayList<>();
+    /** Guarded by this. */
+    private boolean ending;
     private volatile InetSocketAddress place;
     private volatile boolean broken;
 
     private PeerConnection(String address, Duration idle) {
         this.node = NodePlaces.nodeOf(address);
+        this.address = address;
+        this.idle = idle;
+        this.channel = build();
+        if (node != null && NodePlaces.PROCESS.tls() != null) {
+            OPEN.add(this);
+        }
+    }
+
+    private ManagedChannel build() {
         var tls = node == null ? null : NodePlaces.PROCESS.tls();
         var builder = NettyChannelBuilder.forTarget(address);
         if (tls == null) {
@@ -46,7 +69,54 @@ final class PeerConnection extends ManagedChannel {
         if (idle != null) {
             builder.idleTimeout(idle.toMillis(), TimeUnit.MILLISECONDS);
         }
-        this.channel = builder.build();
+        return builder.build();
+    }
+
+    /**
+     * Lets the connections to the node begin anew, with the certificate that counts now. Calls that have begun go on where
+     * they are. Returns what has to be shut down when no call can begin there any more.
+     */
+    static List<ManagedChannel> renew(String node) {
+        var old = new ArrayList<ManagedChannel>();
+        for (var connection : OPEN) {
+            if (connection.node.equals(node)) {
+                connection.renew(old);
+            }
+        }
+        return old;
+    }
+
+    private synchronized void renew(List<ManagedChannel> old) {
+        if (ending) {
+            return;
+        }
+        var fresh = build();
+        before.removeIf(ManagedChannel::isTerminated);
+        before.add(channel);
+        old.add(channel);
+        channel = fresh;
+        broken = false;
+    }
+
+    /** Whether calls begin elsewhere since this one did, which got {@code used} from {@link #current}. */
+    boolean hasLeft(ManagedChannel used) {
+        return channel != used;
+    }
+
+    ManagedChannel current() {
+        return channel;
+    }
+
+    private synchronized List<ManagedChannel> end() {
+        ending = true;
+        OPEN.remove(this);
+        return all();
+    }
+
+    private synchronized List<ManagedChannel> all() {
+        var all = new ArrayList<>(before);
+        all.add(channel);
+        return all;
     }
 
     /** @throws IllegalArgumentException if gRPC cannot use the address */
@@ -72,7 +142,7 @@ final class PeerConnection extends ManagedChannel {
     /** Ends the connection because the node is silent on it. */
     void giveUp() {
         fail(place);
-        channel.shutdownNow();
+        shutdownNow();
     }
 
     /** Counts once for each connection. */
@@ -85,7 +155,8 @@ final class PeerConnection extends ManagedChannel {
 
     @Override
     public <Req, Resp> ClientCall<Req, Resp> newCall(MethodDescriptor<Req, Resp> method, CallOptions options) {
-        return new SimpleForwardingClientCall<>(channel.newCall(method, options)) {
+        var through = channel;
+        return new SimpleForwardingClientCall<>(through.newCall(method, options)) {
             private volatile boolean canceled;
 
             @Override
@@ -116,7 +187,7 @@ final class PeerConnection extends ManagedChannel {
                         // or from a server that is no peer endpoint. Whoever ends a call because the node is silent also
                         // calls giveUp. It counts before the caller learns of it, whose next connection then uses the next
                         // place.
-                        if (!heard && !hear(trailers) && !status.isOk() && !canceled && !channel.isShutdown()) {
+                        if (!heard && !hear(trailers) && !status.isOk() && !canceled && !through.isShutdown()) {
                             fail(used);
                         }
                         super.onClose(status, trailers);
@@ -131,6 +202,11 @@ final class PeerConnection extends ManagedChannel {
                         if (node != null && used != null) {
                             if (who.equals(node)) {
                                 NodePlaces.PROCESS.answered(node, used);
+                                if (answer.containsKey(RENEWED)) {
+                                    NodePlaces.PROCESS.renewed(node);
+                                }
+                                // The certificate of this side was replaced, or has to be.
+                                broken |= answer.containsKey(ANEW) && through == channel;
                             } else {
                                 broken = true;
                                 NodePlaces.PROCESS.wrong(node, used, who);
@@ -150,13 +226,13 @@ final class PeerConnection extends ManagedChannel {
 
     @Override
     public ManagedChannel shutdown() {
-        channel.shutdown();
+        end().forEach(ManagedChannel::shutdown);
         return this;
     }
 
     @Override
     public ManagedChannel shutdownNow() {
-        channel.shutdownNow();
+        end().forEach(ManagedChannel::shutdownNow);
         return this;
     }
 
@@ -167,12 +243,18 @@ final class PeerConnection extends ManagedChannel {
 
     @Override
     public boolean isTerminated() {
-        return channel.isTerminated();
+        return all().stream().allMatch(ManagedChannel::isTerminated);
     }
 
     @Override
     public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
-        return channel.awaitTermination(timeout, unit);
+        long until = System.nanoTime() + unit.toNanos(timeout);
+        for (var each : all()) {
+            if (!each.awaitTermination(until - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override

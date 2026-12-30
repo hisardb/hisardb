@@ -2,7 +2,7 @@
 
 One process is one node. It reads one YAML file, recovers the voters in its data directory and serves the other nodes and clients. The decisions are in [ADR 0015](../adr/0015-nodes-on-separate-hosts.md).
 
-**What is missing.** Clients have no TLS yet (M3-04d), so `clients.listen` has to be on `127.0.0.1` and only programs on the same host reach a node. Nodes on other hosts need [certificates](#certificates-between-nodes), and new ones are loaded only at a restart (M3-04c). There is no command that replaces a voter (M3-09), and no package or image.
+**What is missing.** Clients have no TLS yet (M3-04d), so `clients.listen` has to be on `127.0.0.1` and only programs on the same host reach a node. Nodes on other hosts need [certificates](#certificates-between-nodes). There is no command that replaces a voter (M3-09), and no package or image.
 
 ```
 java --enable-native-access=ALL-UNNAMED -cp <class path> io.github.hisardb.node.HisarDb check /etc/hisardb/node.yaml
@@ -67,7 +67,31 @@ peers:
 
 A node takes a message only if the certificate of the connection is for the node that the message names as its sender. `check` and `run` refuse files that the other nodes would refuse now, with exit code 78. Only TLS 1.3 is used, and no session is resumed.
 
-**Limits.** A certificate that ends while the node runs is noticed only when somebody connects anew: open connections go on, new ones fail. Restart each node with new files before that. A CA is believed only until its own end. It is exchanged in three rounds of restarts: all trust both, then all have new certificates, then all trust the new one only.
+### Renew certificates
+
+**Put the new files in the place of the old ones.** A restart is not needed. The node looks at its files every 10 s and loads them if all of them can be used: the same rules count as at the start. Otherwise it goes on with what it has, and its log, `hisardb status` and a metric say why. If the certificate is there before its key, the node waits for the key.
+
+After a change every new connection uses the new certificate. The node also replaces the connections that it has, to one node after the other. It first asks the other node over a new connection, and keeps the old one if that does not work. So certificates that come too early do not stop a group. A node also replaces its connections to one that has a new certificate itself.
+
+**Exchange a CA in three steps:**
+
+1. Put both CAs into the CA file of every node.
+2. Give every node a certificate of the new CA.
+3. Wait until `hisardb status` shows `not needed by any node` below the old CA. Then take it out of all CA files.
+
+```text
+certificate of node-0 for other nodes: ends at 2027-01-29T21:31:56Z
+CA of the nodes CN=old, SHA-256 0bf5..., ends at 2027-02-01T00:00:00Z
+  needed by node-1 (its certificate), node-0 (a connection from node-1)
+CA of the nodes CN=new, SHA-256 8ac0..., ends at 2028-02-01T00:00:00Z
+  needed by node-0 (its certificate), node-1 (a connection from node-0)
+```
+
+If the old CA leaves too early, the others refuse a node that still uses its old certificate, also on connections that are open. It comes back by itself once it has loaded a new one. The other two voters of each range go on meanwhile.
+
+**When a certificate or its CA ends,** open connections go on and new ones fail. A group then keeps its leader, but may not get another one. The node warns in its log from 14 days before the end, once a day, and `status` says `ENDS SOON` or `ENDED`. New files heal it without a restart. `status` and `found` work with files that have ended, but a node does not start with them.
+
+**Limits.** A node refuses a caller whose CA has left its file, but it goes on with connections that it opened itself, until it can replace them. A removed CA does not cut the answer to a request that is under way, for example a checkpoint that is being copied. To shut out one stolen key, exchange the CA: there is no list of revoked certificates.
 
 ## Move nodes to other addresses
 
@@ -110,7 +134,7 @@ A voter that does not start is named in that line and in the log, and the others
 | --- | --- |
 | `/live` | 200 as long as the process answers, also in a group without a majority: a restart would not help |
 | `/ready` | 200 when the node has caught up since its start. Otherwise 503 with one reason per line, in fixed words. `hisardb status` shows the text of a failure |
-| `/metrics` | The text format of Prometheus: whether the node is ready and serves clients, and for each voter whether it serves and leads, its group, and the last log entry that it knows as committed and has applied |
+| `/metrics` | The text format of Prometheus: whether the node is ready and serves clients, and for each voter whether it serves and leads, its group, and the last log entry that it knows as committed and has applied. With certificates between nodes also `hisardb_peer_certificate_end_timestamp_seconds`, `hisardb_peer_certificate_files_usable` and `hisardb_peer_connections_not_renewed` |
 
 A node is ready when
 
@@ -163,6 +187,9 @@ After 30 s the process ends as if killed. That loses nothing, but the next start
 | No certificate, one of another CA, an ended one, one for clients only, one without usages, one that a node has signed, and no TLS: refused by every method of the peer port. So is a node that names another one as the sender. The test compares the methods that it tries with those that are offered | `PeerTlsIT` |
 | A node sends nothing to a server with such a certificate, or with one for another node. Files that the others would refuse are refused at the start. No session is resumed, and TLS 1.2 is refused | `PeerTlsTest` |
 | Three processes with a certificate each move to other host names and ports under load, without a new voter or a lost write | `NodeProgramIT` |
+| All certificates and the CA are exchanged under load, first in the wrong order: no acknowledged write is lost and no range gets another leader. A CA that leaves too early cuts off one node until it has its new certificate. Certificates of all nodes end and all connections break: the ranges stop, and new files heal them without a restart | `NodeProgramIT` |
+| Files that do not fit together are not loaded. A caller whose CA has left the file is refused by every method on an open connection, also in the middle of a stream. An open connection outlives its certificates | `PeerTlsTest`, `PeerTlsIT` |
+| Snapshots over several groups go on while all connections are replaced | `SnapshotRoundsIT` |
 | `/live`, `/ready`, `/metrics` and `status` of real processes; each node is stopped and killed as soon as all are ready | `NodeProgramIT` |
 | All peer ports change in two rounds of restarts under load: no write is lost and no voter is replaced. A place that leads to another node is refused, and both logs name the IDs. Places that are closed, silent or another node are passed over | `NodeProgramIT`, `NodePlacesTest` |
 | A port that is taken ends the start with code 1; a place where the node does not listen and an unknown host are refused | `NodeProgramIT` |

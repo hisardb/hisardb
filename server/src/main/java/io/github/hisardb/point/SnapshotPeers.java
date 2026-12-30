@@ -64,6 +64,8 @@ final class SnapshotPeers implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(SnapshotPeers.class.getName());
     /** For messages that nobody waits for. */
     private static final Duration LAST = Duration.ofSeconds(5);
+    /** So long a stream may be busy before it is moved to a new connection in the middle of an attempt. */
+    private static final Duration RENEW = Duration.ofSeconds(5);
 
     private final KeyspaceMap map;
     private final String node;
@@ -233,6 +235,11 @@ final class SnapshotPeers implements AutoCloseable {
         deaf = Set.copyOf(nodes);
     }
 
+    /** The connections to the node were replaced. Streams stay on the old one until they end, so they end. */
+    void renew(String target) {
+        run(() -> links.renew(target, System.nanoTime() + RENEW.toNanos()));
+    }
+
     /** Runs {@code question} on the coordinator's thread, for tests. */
     <T> T ask(Function<SnapshotCoordinator, T> question) throws Exception {
         return thread.submit(() -> question.apply(coordinator)).get(10, TimeUnit.SECONDS);
@@ -300,13 +307,19 @@ final class SnapshotPeers implements AutoCloseable {
             final UUID group;
             final String target;
             final ClientCall<byte[], byte[]> call;
+            /** What the call uses of a connection that can be renewed. */
+            private final PeerConnection connection;
+            private final ManagedChannel used;
             /** What ended attempts and views here lately. It has no answer, so it may not have arrived. */
             private final ArrayDeque<Ending> endings = new ArrayDeque<>();
 
             Stream(UUID group, String target) {
                 this.group = group;
                 this.target = target;
-                call = channel(target).newCall(ROUNDS_CALL, CallOptions.DEFAULT);
+                var channel = channel(target);
+                connection = channel instanceof PeerConnection own ? own : null;
+                used = connection == null ? null : connection.current();
+                call = channel.newCall(ROUNDS_CALL, CallOptions.DEFAULT);
             }
 
             @Override
@@ -580,6 +593,25 @@ final class SnapshotPeers implements AutoCloseable {
             // Without this a node that comes back is not tried again for a growing time.
             channel.resetConnectBackoff();
             return channel;
+        }
+
+        void renew(String target, long until) {
+            boolean again = false;
+            for (var stream : List.copyOf(streams.values())) {
+                if (!stream.target.equals(target) || stream.connection == null || !stream.connection.hasLeft(stream.used)) {
+                    continue;
+                }
+                if (coordinator.waitsFor(stream.group) && System.nanoTime() < until) {
+                    again = true;
+                    continue;
+                }
+                removed(stream);
+                stream.call.cancel("The connection is renewed", null);
+                coordinator.lost(stream.group, true);
+            }
+            if (again) {
+                after(Duration.ofMillis(5), () -> renew(target, until));
+            }
         }
 
         /** After the coordinator's thread has ended. */

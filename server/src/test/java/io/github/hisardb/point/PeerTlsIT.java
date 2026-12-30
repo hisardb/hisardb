@@ -146,6 +146,16 @@ class PeerTlsIT {
     /** Sends entries of an old term in the own name and then in another one, also while the first are being answered. */
     private static Status.Code changeSender(ManagedChannel channel, Map<String, byte[]> own, Map<String, byte[]> other,
             long pauseMillis) throws Exception {
+        return sendTwo(channel, own, other, () -> Thread.sleep(pauseMillis));
+    }
+
+    @FunctionalInterface
+    private interface Step {
+        void run() throws Exception;
+    }
+
+    private static Status.Code sendTwo(ManagedChannel channel, Map<String, byte[]> own, Map<String, byte[]> other,
+            Step between) throws Exception {
         String append = org.apache.ratis.proto.grpc.RaftServerProtocolServiceGrpc.SERVICE_NAME + "/appendEntries";
         var ended = new CompletableFuture<Status.Code>();
         var call = channel.newCall(MethodDescriptor.<byte[], byte[]>newBuilder()
@@ -161,7 +171,7 @@ class PeerTlsIT {
         for (var from : List.of(own, other)) {
             call.sendMessage(AppendEntriesRequestProto.parseFrom(from.get(append)).toBuilder().setLeaderTerm(0).build()
                     .toByteArray());
-            Thread.sleep(pauseMillis);
+            between.run();
         }
         return ended.get(20, TimeUnit.SECONDS);
     }
@@ -176,6 +186,68 @@ class PeerTlsIT {
         }
         return NettyChannelBuilder.forAddress("127.0.0.1", port).sslContext(context.build()).overrideAuthority("point-0")
                 .disableRetry().build();
+    }
+
+    private static void trust(TestCertificates.Issued... authorities) throws Exception {
+        java.nio.file.Files.writeString(HostCluster.tlsFiles().resolve("ca.crt"), TestCertificates.pem(java.util.Arrays
+                .stream(authorities).map(TestCertificates.Issued::certificate)
+                .toArray(java.security.cert.X509Certificate[]::new)));
+        assertTrue(HostCluster.tls().readAgain(), HostCluster.tls().problem());
+    }
+
+    /** M3-04c: on connections that are open, and also in the middle of a stream. */
+    @Test
+    void nobodyIsHeardAnyMoreWhoseCaIsGone() throws Exception {
+        var issuer = HostCluster.issuer();
+        var leaving = TestCertificates.ca();
+        trust(issuer, leaving);
+        try (var cluster = new HostCluster(directory, 2, properties -> {
+            HostCluster.installing(properties);
+            properties.setBoolean(RatisPointHost.SNAPSHOTS_KEY, true);
+        }, "1")) {
+            cluster.startAll();
+            var addresses = new HashMap<String, String>();
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                addresses.put(cluster.id(host).toString(), cluster.peer(host).getAddress());
+            }
+            for (var host : cluster.running()) {
+                host.startSnapshots(addresses);
+            }
+            cluster.put(0, "0-a", "before", 1);
+            var messages = messages(cluster, "point-1", "point-0");
+            var gone = channel(HostCluster.port(cluster.place(0)), leaving.issue("point-1").make());
+            var stays = channel(HostCluster.port(cluster.place(0)), issuer.issue("point-1").make());
+            try {
+                for (var channel : List.of(gone, stays)) {
+                    assertEquals(Status.Code.OK,
+                            call(channel, RangePlaces.EXCHANGE, messages.get(RangePlaces.EXCHANGE), "point-0"));
+                }
+                // Its stream is open when the CA leaves, and its next message is refused.
+                var steps = new java.util.concurrent.atomic.AtomicInteger();
+                assertEquals(Status.Code.UNAVAILABLE, sendTwo(gone, messages, messages, () -> {
+                    if (steps.getAndIncrement() == 0) {
+                        Thread.sleep(500);
+                        trust(issuer);
+                    }
+                }));
+                for (var message : messages.entrySet()) {
+                    assertEquals(Status.Code.UNAVAILABLE, call(gone, message.getKey(), message.getValue(), "point-0"),
+                            message.getKey());
+                }
+                assertEquals(Status.Code.OK,
+                        call(stays, RangePlaces.EXCHANGE, messages.get(RangePlaces.EXCHANGE), "point-0"));
+            } finally {
+                gone.shutdownNow();
+                stays.shutdownNow();
+            }
+            assertTrue(cluster.node(0, 0).division().getInfo().getCurrentTerm() < TERM, "nobody listened to the term");
+            cluster.put(0, "0-a", "after", 2);
+            assertEquals(List.of(), cluster.processStops);
+        } finally {
+            java.nio.file.Files.writeString(HostCluster.tlsFiles().resolve("ca.crt"),
+                    TestCertificates.pem(issuer.certificate()));
+            HostCluster.tls().readAgain();
+        }
     }
 
     @Test

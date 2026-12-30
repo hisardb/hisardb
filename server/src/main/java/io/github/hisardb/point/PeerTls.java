@@ -11,24 +11,37 @@ import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.KeyStore;
 import java.security.Principal;
+import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.Signature;
+import java.security.cert.CertPathBuilder;
+import java.security.cert.CertPathBuilderException;
+import java.security.cert.CertStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.CertificateParsingException;
+import java.security.cert.CollectionCertStoreParameters;
+import java.security.cert.PKIXBuilderParameters;
+import java.security.cert.PKIXCertPathBuilderResult;
+import java.security.cert.TrustAnchor;
+import java.security.cert.X509CertSelector;
 import java.security.cert.X509Certificate;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collection;
+import java.util.Date;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLEngineResult;
 import javax.net.ssl.SSLException;
@@ -52,6 +65,9 @@ import org.apache.ratis.thirdparty.io.netty.internal.tcnative.SSL;
  * ID of a node, which is a DNS name in it, and for servers and clients. The ID is compared exactly.
  *
  * <p>Whoever holds a certificate for several IDs can pass as each of these nodes.
+ *
+ * <p>The files can change while the node runs (decision 3). Ratis makes its TLS settings once, so they ask here at every
+ * new connection for what counts now.
  */
 public final class PeerTls {
     private static final int MAX_FILE_BYTES = 1 << 20;
@@ -77,13 +93,125 @@ public final class PeerTls {
         }
     }
 
+    /** What the files said when they were last usable. */
+    static final class Loaded {
+        /** Counts from 1. */
+        final long version;
+        final X509Certificate[] chain;
+        final List<X509Certificate> authorities;
+        /** From when on nobody believes this node any more. */
+        final Instant ends;
+        private final PrivateKey key;
+        private final byte[] digest;
+        private volatile Chains last;
+
+        /** The JDK does not look at the dates of a CA that it is given. So it gets only those that are valid now. */
+        private record Chains(List<X509Certificate> authorities, X509ExtendedTrustManager checks) {}
+
+        private Loaded(long version, X509Certificate[] chain, PrivateKey key, List<X509Certificate> authorities,
+                byte[] digest) {
+            this.version = version;
+            this.chain = chain;
+            this.key = key;
+            this.authorities = List.copyOf(authorities);
+            this.digest = digest;
+            this.ends = end(chain, authorities);
+        }
+
+        private String alias() {
+            return "node-" + version;
+        }
+
+        private X509ExtendedTrustManager chains() throws CertificateException {
+            var valid = authorities.stream().filter(Loaded::isValidNow).toList();
+            if (valid.isEmpty()) {
+                throw new CertificateException("No CA in the file is valid now");
+            }
+            var chains = last;
+            if (chains == null || !chains.authorities().equals(valid)) {
+                try {
+                    chains = new Chains(valid, checks(valid));
+                } catch (GeneralSecurityException unusable) {
+                    throw new CertificateException("The CAs cannot be used: " + unusable.getMessage(), unusable);
+                }
+                last = chains;
+            }
+            return chains.checks();
+        }
+
+        private static boolean isValidNow(X509Certificate authority) {
+            try {
+                authority.checkValidity();
+                return true;
+            } catch (CertificateExpiredException | CertificateNotYetValidException other) {
+                return false;
+            }
+        }
+
+        private static X509ExtendedTrustManager checks(List<X509Certificate> authorities) throws GeneralSecurityException {
+            var store = KeyStore.getInstance(KeyStore.getDefaultType());
+            try {
+                store.load(null, null);
+            } catch (IOException impossible) {
+                throw new GeneralSecurityException(impossible);
+            }
+            for (int i = 0; i < authorities.size(); i++) {
+                store.setCertificateEntry("ca-" + i, authorities.get(i));
+            }
+            var factory = TrustManagerFactory.getInstance("PKIX");
+            factory.init(store);
+            return (X509ExtendedTrustManager) factory.getTrustManagers()[0];
+        }
+
+        /** The latest of the ends of all paths to a CA in the file. */
+        private static Instant end(X509Certificate[] chain, List<X509Certificate> authorities) {
+            Date latest = null;
+            for (var authority : authorities) {
+                var path = path(chain, List.of(authority), Instant.now());
+                if (path == null) {
+                    continue;
+                }
+                var end = authority.getNotAfter();
+                for (var one : path.getCertPath().getCertificates()) {
+                    var other = ((X509Certificate) one).getNotAfter();
+                    end = other.before(end) ? other : end;
+                }
+                latest = latest == null || end.after(latest) ? end : latest;
+            }
+            return (latest == null ? chain[0].getNotAfter() : latest).toInstant();
+        }
+    }
+
+    /** What new connections use. */
+    private static final class Held {
+        volatile Loaded now;
+        /** A handshake may have begun with it. */
+        volatile Loaded before;
+
+        Held(Loaded now) {
+            this.now = now;
+        }
+    }
+
+    private final String node;
+    private final Path certificate;
+    private final Path key;
+    private final Path ca;
+    private final Held held;
     private final Own own;
     private final Trust trust;
     private final io.grpc.netty.shaded.io.netty.handler.ssl.SslContext connecting;
+    /** Why the files as they are now were not loaded, or null. */
+    private volatile String problem;
 
-    private PeerTls(Own own, Trust trust) throws SSLException {
-        this.own = own;
-        this.trust = trust;
+    private PeerTls(String node, Path certificate, Path key, Path ca, Loaded loaded) throws SSLException {
+        this.node = node;
+        this.certificate = certificate;
+        this.key = key;
+        this.ca = ca;
+        this.held = new Held(loaded);
+        this.own = new Own(held);
+        this.trust = new Trust(held);
         this.connecting = io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts.forClient().keyManager(own)
                 .trustManager(trust).protocols("TLSv1.3").build();
     }
@@ -102,12 +230,54 @@ public final class PeerTls {
      * @throws InvalidTls if {@code node} cannot take part with them
      */
     public static PeerTls read(String node, Path certificate, Path key, Path ca) throws InvalidTls {
+        return load(node, certificate, key, ca, null);
+    }
+
+    /**
+     * Reads the files again. Returns whether they have changed and are used from now on by every new connection. If they
+     * cannot be used, nothing changes and {@link #problem} says why.
+     */
+    synchronized boolean readAgain() {
+        try {
+            var now = held.now;
+            var fresh = load(node, certificate, key, ca, now);
+            problem = null;
+            if (fresh == null) {
+                return false;
+            }
+            held.before = now;
+            held.now = fresh.held.now;
+            return true;
+        } catch (InvalidTls unusable) {
+            problem = unusable.getMessage();
+            return false;
+        }
+    }
+
+    String problem() {
+        return problem;
+    }
+
+    Loaded loaded() {
+        return held.now;
+    }
+
+    /** Returns null if the files are those of {@code before}. */
+    private static PeerTls load(String node, Path certificate, Path key, Path ca, Loaded before) throws InvalidTls {
         if (!canName(node)) {
             throw new InvalidTls("The node ID '" + node + "' cannot be in a certificate. It needs lower-case letters, digits"
                     + " and hyphens, at most 63, and not digits alone");
         }
-        var chain = certificates(certificate, "The certificate").toArray(X509Certificate[]::new);
-        var authorities = certificates(ca, "The CA file");
+        // Each file is read once, so that what is checked is what is used.
+        String certificateText = text(certificate, "The certificate");
+        String keyText = text(key, "The key");
+        String caText = text(ca, "The CA file");
+        byte[] digest = digest(certificateText, keyText, caText);
+        if (before != null && MessageDigest.isEqual(digest, before.digest)) {
+            return null;
+        }
+        var chain = certificates(certificate, certificateText, "The certificate").toArray(X509Certificate[]::new);
+        var authorities = certificates(ca, caText, "The CA file");
         for (var authority : authorities) {
             if (authority.getBasicConstraints() < 0) {
                 throw new InvalidTls("The CA file " + ca + " has a certificate that is no CA: "
@@ -120,20 +290,20 @@ public final class PeerTls {
             }
         }
         try {
-            var trust = new Trust(authorities);
             if (!names(chain[0]).contains(node)) {
                 throw new InvalidTls("The certificate " + certificate + " is for " + names(chain[0]) + " and not for the node "
                         + node);
             }
-            var secret = key(key, chain[0]);
+            var secret = key(key, keyText, chain[0]);
+            var tls = new PeerTls(node, certificate, key, ca,
+                    new Loaded(before == null ? 1 : before.version + 1, chain, secret, authorities, digest));
             try {
-                trust.checkServerTrusted(chain, "UNKNOWN");
-                trust.checkClientTrusted(chain, chain[0].getPublicKey().getAlgorithm());
+                tls.trust.checkServerTrusted(chain, "UNKNOWN");
+                tls.trust.checkClientTrusted(chain, chain[0].getPublicKey().getAlgorithm());
             } catch (CertificateException refused) {
                 throw new InvalidTls("Other nodes with the CA file " + ca + " would refuse the certificate " + certificate
                         + ": " + refused.getMessage());
             }
-            var tls = new PeerTls(new Own(chain, secret), trust);
             try {
                 tls.requireConnection(node);
             } catch (SSLException | RuntimeException refused) {
@@ -223,8 +393,45 @@ public final class PeerTls {
         }
     }
 
-    private static List<X509Certificate> certificates(Path file, String what) throws InvalidTls {
-        String text = text(file, what);
+    private static byte[] digest(String... texts) {
+        try {
+            var digest = MessageDigest.getInstance("SHA-256");
+            for (String text : texts) {
+                digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(text.length()).flip());
+                digest.update(text.getBytes(StandardCharsets.ISO_8859_1));
+            }
+            return digest.digest();
+        } catch (GeneralSecurityException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    /**
+     * The path from a certificate to one of the authorities, or null. It has to be valid at {@code at}, but for the dates of
+     * the authority.
+     */
+    static PKIXCertPathBuilderResult path(X509Certificate[] chain, Collection<X509Certificate> authorities, Instant at) {
+        if (chain.length == 0 || authorities.isEmpty()) {
+            return null;
+        }
+        try {
+            var wanted = new X509CertSelector();
+            wanted.setCertificate(chain[0]);
+            var parameters = new PKIXBuilderParameters(authorities.stream().map(authority -> new TrustAnchor(authority, null))
+                    .collect(Collectors.toSet()), wanted);
+            parameters.setRevocationEnabled(false);
+            parameters.setDate(Date.from(at));
+            parameters.addCertStore(CertStore.getInstance("Collection",
+                    new CollectionCertStoreParameters(Arrays.asList(chain))));
+            return (PKIXCertPathBuilderResult) CertPathBuilder.getInstance("PKIX").build(parameters);
+        } catch (CertPathBuilderException none) {
+            return null;
+        } catch (GeneralSecurityException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    private static List<X509Certificate> certificates(Path file, String text, String what) throws InvalidTls {
         try {
             var found = new ArrayList<X509Certificate>();
             for (Certificate one : CertificateFactory.getInstance("X.509").generateCertificates(
@@ -241,8 +448,8 @@ public final class PeerTls {
     }
 
     /** No message holds anything of the key. */
-    private static PrivateKey key(Path file, X509Certificate certificate) throws InvalidTls {
-        var found = KEY.matcher(text(file, "The key"));
+    private static PrivateKey key(Path file, String text, X509Certificate certificate) throws InvalidTls {
+        var found = KEY.matcher(text);
         if (!found.find()) {
             throw new InvalidTls("The key " + file + " has no 'BEGIN PRIVATE KEY'. It must be in PKCS #8 and not encrypted");
         }
@@ -331,38 +538,45 @@ public final class PeerTls {
 
     /** The key of this node. */
     private static final class Own extends X509ExtendedKeyManager {
-        private static final String ALIAS = "node";
-        private final X509Certificate[] chain;
-        private final PrivateKey key;
+        private final Held held;
 
-        Own(X509Certificate[] chain, PrivateKey key) {
-            this.chain = chain;
-            this.key = key;
+        Own(Held held) {
+            this.held = held;
+        }
+
+        /** The certificate and the key are asked for one after the other, and must belong together. */
+        private Loaded of(String alias) {
+            var now = held.now;
+            var before = held.before;
+            return now.alias().equals(alias) ? now : before != null && before.alias().equals(alias) ? before : null;
         }
 
         @Override
         public X509Certificate[] getCertificateChain(String alias) {
-            return ALIAS.equals(alias) ? chain.clone() : null;
+            var loaded = of(alias);
+            return loaded == null ? null : loaded.chain.clone();
         }
 
         @Override
         public PrivateKey getPrivateKey(String alias) {
-            return ALIAS.equals(alias) ? key : null;
+            var loaded = of(alias);
+            return loaded == null ? null : loaded.key;
         }
 
         private String alias(String... types) {
-            String algorithm = key.getAlgorithm();
-            return types == null || Arrays.stream(types).anyMatch(type -> type.startsWith(algorithm)) ? ALIAS : null;
+            var now = held.now;
+            String algorithm = now.key.getAlgorithm();
+            return types == null || Arrays.stream(types).anyMatch(type -> type.startsWith(algorithm)) ? now.alias() : null;
         }
 
         @Override
         public String[] getClientAliases(String type, Principal[] issuers) {
-            return new String[] {ALIAS};
+            return new String[] {held.now.alias()};
         }
 
         @Override
         public String[] getServerAliases(String type, Principal[] issuers) {
-            return new String[] {ALIAS};
+            return new String[] {held.now.alias()};
         }
 
         @Override
@@ -388,55 +602,10 @@ public final class PeerTls {
 
     /** Believes nodes only. */
     private static final class Trust extends X509ExtendedTrustManager {
-        /** The JDK does not look at the dates of a CA that it is given. So it gets only those that are valid now. */
-        private record Chains(List<X509Certificate> authorities, X509ExtendedTrustManager checks) {}
+        private final Held held;
 
-        private final List<X509Certificate> authorities;
-        private volatile Chains last;
-
-        Trust(List<X509Certificate> authorities) {
-            this.authorities = List.copyOf(authorities);
-        }
-
-        private X509ExtendedTrustManager chains() throws CertificateException {
-            var valid = authorities.stream().filter(Trust::isValidNow).toList();
-            if (valid.isEmpty()) {
-                throw new CertificateException("No CA in the file is valid now");
-            }
-            var chains = last;
-            if (chains == null || !chains.authorities().equals(valid)) {
-                try {
-                    chains = new Chains(valid, checks(valid));
-                } catch (GeneralSecurityException unusable) {
-                    throw new CertificateException("The CAs cannot be used: " + unusable.getMessage(), unusable);
-                }
-                last = chains;
-            }
-            return chains.checks();
-        }
-
-        private static boolean isValidNow(X509Certificate authority) {
-            try {
-                authority.checkValidity();
-                return true;
-            } catch (CertificateExpiredException | CertificateNotYetValidException other) {
-                return false;
-            }
-        }
-
-        private static X509ExtendedTrustManager checks(List<X509Certificate> authorities) throws GeneralSecurityException {
-            var store = KeyStore.getInstance(KeyStore.getDefaultType());
-            try {
-                store.load(null, null);
-            } catch (IOException impossible) {
-                throw new GeneralSecurityException(impossible);
-            }
-            for (int i = 0; i < authorities.size(); i++) {
-                store.setCertificateEntry("ca-" + i, authorities.get(i));
-            }
-            var factory = TrustManagerFactory.getInstance("PKIX");
-            factory.init(store);
-            return (X509ExtendedTrustManager) factory.getTrustManagers()[0];
+        Trust(Held held) {
+            this.held = held;
         }
 
         /** What the JDK does not ask for. It accepts a certificate that states no usage for every one. */
@@ -463,27 +632,27 @@ public final class PeerTls {
 
         @Override
         public void checkClientTrusted(X509Certificate[] chain, String type, SSLEngine engine) throws CertificateException {
-            chains().checkClientTrusted(chain, type, engine);
+            held.now.chains().checkClientTrusted(chain, type, engine);
             requireNode(chain);
         }
 
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String type, SSLEngine engine) throws CertificateException {
-            chains().checkServerTrusted(chain, type, engine);
+            held.now.chains().checkServerTrusted(chain, type, engine);
             requireNode(chain);
             requireName(chain[0], engine.getPeerHost());
         }
 
         @Override
         public void checkClientTrusted(X509Certificate[] chain, String type) throws CertificateException {
-            chains().checkClientTrusted(chain, type);
+            held.now.chains().checkClientTrusted(chain, type);
             requireNode(chain);
         }
 
         /** Only for the certificate of this node: nothing says who was called. */
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String type) throws CertificateException {
-            chains().checkServerTrusted(chain, type);
+            held.now.chains().checkServerTrusted(chain, type);
             requireNode(chain);
         }
 
@@ -499,7 +668,8 @@ public final class PeerTls {
 
         @Override
         public X509Certificate[] getAcceptedIssuers() {
-            return authorities.toArray(X509Certificate[]::new);
+            // The server would send them to those that connect, but only as they were at the start.
+            return new X509Certificate[0];
         }
     }
 }

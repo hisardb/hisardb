@@ -400,7 +400,7 @@ class ClusterFoundingIT {
                     }
                 }
             };
-            var status = new NodeStatus(nodes.cluster.hosts[1], nodes.cluster.mapOf(1), () -> null);
+            var status = new NodeStatus(nodes.cluster.hosts[1], nodes.cluster.mapOf(1), () -> null, () -> null);
             nodes.cluster.hosts[1].tells(status);
             var channel = PeerConnection.open(nodes.cluster.peer(1).getAddress());
             try {

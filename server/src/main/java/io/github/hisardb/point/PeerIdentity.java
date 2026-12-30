@@ -25,7 +25,6 @@ import org.apache.ratis.proto.grpc.RaftServerProtocolServiceGrpc;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.thirdparty.io.grpc.ForwardingServerCall.SimpleForwardingServerCall;
 import org.apache.ratis.thirdparty.io.grpc.ForwardingServerCallListener.SimpleForwardingServerCallListener;
-import org.apache.ratis.thirdparty.io.grpc.Grpc;
 import org.apache.ratis.thirdparty.io.grpc.Metadata;
 import org.apache.ratis.thirdparty.io.grpc.ServerCall;
 import org.apache.ratis.thirdparty.io.grpc.ServerCallHandler;
@@ -42,11 +41,17 @@ import org.apache.ratis.thirdparty.io.grpc.Status;
  * connects anew and tries the next place.
  *
  * <p><b>Who asks.</b> With TLS the certificate of the connection has to be for the node that the message names as its
- * sender. Ratis does not compare them.
+ * sender. Ratis does not compare them. And its CA has to be one that this node trusts now, also if the connection is older
+ * than the CA file (decision 3). Otherwise the status is {@code UNAVAILABLE}: with another one Ratis would stay on the
+ * connection, although the sender may have a new certificate already.
  */
 final class PeerIdentity implements ServerInterceptor {
     static final Metadata.Key<String> NODE =
             Metadata.Key.of(NodePlaces.NODE_HEADER, Metadata.ASCII_STRING_MARSHALLER);
+    static final Metadata.Key<String> ANEW =
+            Metadata.Key.of(NodePlaces.ANEW_HEADER, Metadata.ASCII_STRING_MARSHALLER);
+    static final Metadata.Key<String> RENEWED =
+            Metadata.Key.of(NodePlaces.RENEWED_HEADER, Metadata.ASCII_STRING_MARSHALLER);
     private static final System.Logger LOG = System.getLogger(PeerIdentity.class.getName());
     private static final int LOGGED = 100;
 
@@ -136,6 +141,8 @@ final class PeerIdentity implements ServerInterceptor {
     @Override
     public <Req, Resp> ServerCall.Listener<Req> interceptCall(ServerCall<Req, Resp> original, Metadata headers,
             ServerCallHandler<Req, Resp> next) {
+        // Set for every connection if the nodes prove who they are.
+        var connection = proven ? original.getAttributes().get(PeerInbound.CONNECTION) : null;
         // A refusal in the middle of a stream meets an answer of a thread of Ratis, or the gate that closes the call.
         var call = new SimpleForwardingServerCall<>(new PeerGate.GuardedCall<>(original)) {
             private boolean introduced;
@@ -143,18 +150,28 @@ final class PeerIdentity implements ServerInterceptor {
             @Override
             public void sendHeaders(Metadata answer) {
                 introduced = true;
-                answer.put(NODE, localId.toString());
+                introduce(answer);
                 super.sendHeaders(answer);
             }
 
             @Override
             public void close(Status status, Metadata trailers) {
                 if (!introduced) {
-                    trailers.put(NODE, localId.toString());
+                    introduce(trailers);
                 }
                 super.close(status, trailers);
             }
+
+            private void introduce(Metadata answer) {
+                answer.put(NODE, localId.toString());
+                if (connection != null && connection.isOutdated()) {
+                    answer.put(RENEWED, "true");
+                }
+            }
         };
+        if (proven && (connection == null || !connection.isTrusted())) {
+            return anew(call, connection);
+        }
         String method = original.getMethodDescriptor().getFullMethodName();
         var sender = SENDERS.get(method);
         if (sender == null) {
@@ -169,13 +186,18 @@ final class PeerIdentity implements ServerInterceptor {
                 return refuse(call, refusal);
             }
         }
-        var proof = proven ? PeerTls.names(original.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION)) : null;
+        var proof = proven ? connection.names : null;
         return new SimpleForwardingServerCallListener<>(next.startCall(call, headers)) {
             private boolean refused;
 
             @Override
             public void onMessage(Req message) {
                 if (refused) {
+                    return;
+                }
+                if (proven && !connection.isTrusted()) {
+                    refused = true;
+                    anew(call, connection);
                     return;
                 }
                 var refusal = refusal(message, sender.apply(message), proof, method);
@@ -199,6 +221,16 @@ final class PeerIdentity implements ServerInterceptor {
 
     private static <Req> ServerCall.Listener<Req> refuse(ServerCall<Req, ?> call, Status status) {
         call.close(status, new Metadata());
+        return new ServerCall.Listener<>() {};
+    }
+
+    private <Req> ServerCall.Listener<Req> anew(ServerCall<Req, ?> call, PeerInbound.Connection connection) {
+        LOG.log(System.Logger.Level.DEBUG, () -> localId + " refused a call of " + (connection == null ? "nobody"
+                : connection.names) + ", whose CA it trusts no more");
+        var trailers = new Metadata();
+        trailers.put(ANEW, "true");
+        call.close(Status.UNAVAILABLE.withDescription("The node " + localId + " does not trust the CA of this connection any"
+                + " more"), trailers);
         return new ServerCall.Listener<>() {};
     }
 

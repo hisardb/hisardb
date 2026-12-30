@@ -5,12 +5,14 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import io.github.hisardb.placement.KeyspaceMap;
 import io.github.hisardb.v1.NodeStatusRequest;
 import io.github.hisardb.v1.NodeStatusResponse;
+import io.github.hisardb.v1.PeerCertificates;
 import io.github.hisardb.v1.VoterState;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -46,6 +48,7 @@ final class NodeStatus implements AutoCloseable {
     private final RatisPointHost host;
     private final KeyspaceMap map;
     private final Supplier<String> closedToClients;
+    private final Supplier<PeerCertificates> certificates;
     private final Readiness readiness;
     private final PeerChannels channels = new PeerChannels(ANSWER);
     private volatile List<String> missing = List.of("the node starts");
@@ -53,8 +56,13 @@ final class NodeStatus implements AutoCloseable {
     private volatile boolean closed;
     private final Thread thread;
 
-    /** @param closedToClients why the node serves no clients, or null if it does */
-    NodeStatus(RatisPointHost host, KeyspaceMap map, Supplier<String> closedToClients) {
+    /**
+     * @param closedToClients why the node serves no clients, or null if it does
+     * @param certificates those towards other nodes, or null if it uses none
+     */
+    NodeStatus(RatisPointHost host, KeyspaceMap map, Supplier<String> closedToClients,
+            Supplier<PeerCertificates> certificates) {
+        this.certificates = certificates;
         this.host = host;
         this.map = map;
         this.closedToClients = closedToClients;
@@ -123,7 +131,11 @@ final class NodeStatus implements AutoCloseable {
     // What the other nodes say.
 
     /** @param voters null if the node did not answer. Then {@code missing} says why */
-    record Answer(List<String> missing, List<Readiness.Voter> voters) {
+    record Answer(List<String> missing, List<Readiness.Voter> voters, PeerCertificates certificates) {
+        Answer(List<String> missing, List<Readiness.Voter> voters) {
+            this(missing, voters, null);
+        }
+
         boolean ready() {
             return voters != null && missing.isEmpty();
         }
@@ -156,7 +168,8 @@ final class NodeStatus implements AutoCloseable {
                 if (!answer.getNodeId().equals(node)) {
                     throw new IllegalArgumentException("its address leads to " + answer.getNodeId());
                 }
-                answers.put(node, new Answer(answer.getMissingList(), decode(answer.getVotersList())));
+                answers.put(node, new Answer(answer.getMissingList(), decode(answer.getVotersList()),
+                        answer.hasCertificates() ? answer.getCertificates() : null));
             } catch (ExecutionException failed) {
                 answers.put(node, new Answer(List.of("it does not answer: "
                         + PeerChannels.failure(question.getValue())), null));
@@ -169,7 +182,8 @@ final class NodeStatus implements AutoCloseable {
 
     private Map<String, Answer> askAll() throws InterruptedException {
         var answers = new TreeMap<>(ask());
-        answers.put(host.id(), new Answer(missing(), host.voters().stream().map(Readiness.Own::voter).toList()));
+        answers.put(host.id(), new Answer(missing(), host.voters().stream().map(Readiness.Own::voter).toList(),
+                certificates.get()));
         return answers;
     }
 
@@ -260,7 +274,49 @@ final class NodeStatus implements AutoCloseable {
                 good = false;
             }
         }
+        tellCertificates(answers, say);
         return good;
+    }
+
+    /**
+     * What an operator needs to know to renew certificates and to exchange a CA. It does not count for the exit code: open
+     * connections go on, and to stop a node does not make this worse.
+     */
+    private static void tellCertificates(Map<String, Answer> answers, Consumer<String> say) {
+        var names = new TreeMap<String, String>();
+        var neededBy = new TreeMap<String, List<String>>();
+        var silent = new ArrayList<String>();
+        answers.forEach((node, answer) -> {
+            var of = answer.certificates();
+            if (of == null) {
+                silent.add(node);
+                return;
+            }
+            var ends = Instant.ofEpochSecond(of.getEndsAtSeconds());
+            say.accept("certificate of " + node + " for other nodes: " + (ends.isBefore(Instant.now()) ? "ENDED at "
+                    : ends.isBefore(Instant.now().plus(PeerRenewal.WARNING)) ? "ENDS SOON, at " : "ends at ") + ends);
+            if (!of.getProblem().isEmpty()) {
+                say.accept("  the new files cannot be used: " + of.getProblem());
+            }
+            new TreeMap<>(of.getNotRenewedMap()).forEach((other, why) -> say.accept("  its connections to " + other
+                    + " are not renewed: " + why));
+            for (var authority : of.getAuthoritiesList()) {
+                names.put(authority.getSha256(), authority.getName() + ", SHA-256 " + authority.getSha256() + ", ends at "
+                        + Instant.ofEpochSecond(authority.getEndsAtSeconds()));
+                var by = neededBy.computeIfAbsent(authority.getSha256(), unknown -> new ArrayList<>());
+                authority.getNeededByList().forEach(what -> by.add(node + " (" + what + ")"));
+            }
+        });
+        if (names.isEmpty()) {
+            return;
+        }
+        names.forEach((sha256, name) -> {
+            var by = neededBy.get(sha256);
+            say.accept("CA of the nodes " + name);
+            say.accept(!by.isEmpty() ? "  needed by " + String.join(", ", by)
+                    : silent.isEmpty() ? "  not needed by any node"
+                    : "  not needed by the nodes that answer, and nothing is known of " + silent);
+        });
     }
 
     @Override
@@ -296,6 +352,10 @@ final class NodeStatus implements AutoCloseable {
                     .setGroup(voter.group()).setServing(voter.serving()).setLeads(voter.leads())
                     .setCommittedIndex(voter.committed()).setAppliedIndex(voter.applied()).setState(voter.state())
                     .setDetail(voter.detail()));
+        }
+        var shown = certificates.get();
+        if (shown != null) {
+            response.setCertificates(shown);
         }
         return response.build();
     }
@@ -340,7 +400,12 @@ final class NodeStatus implements AutoCloseable {
         out.onCompleted();
     }
 
-    private static final io.grpc.MethodDescriptor<byte[], byte[]> CALL = call();
+    static final io.grpc.MethodDescriptor<byte[], byte[]> CALL = call();
+
+    /** A question that a node refuses once it knows who asks. */
+    static byte[] question(String requester) {
+        return NodeStatusRequest.newBuilder().setRequesterId(requester).build().toByteArray();
+    }
 
     private static io.grpc.MethodDescriptor<byte[], byte[]> call() {
         var marshaller = new io.grpc.MethodDescriptor.Marshaller<byte[]>() {

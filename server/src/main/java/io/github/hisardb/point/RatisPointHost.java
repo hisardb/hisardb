@@ -373,6 +373,20 @@ final class RatisPointHost implements AutoCloseable {
         return places;
     }
 
+    /** The connections of other nodes, or null if nobody proves anything. */
+    PeerInbound inbound() {
+        return peers.inbound();
+    }
+
+    /** Replaces the connections to the node that calls keep open for long. */
+    void renew(String node) {
+        peers.renew(node);
+        var part = snapshots();
+        if (part != null) {
+            part.renew(node);
+        }
+    }
+
     /** This node's part in snapshots over several groups, or null while it takes none. */
     SnapshotPeers snapshots() {
         return snapshots == null ? null : snapshots.get();

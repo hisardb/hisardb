@@ -106,15 +106,7 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
 
     /** @throws InvalidConfigException if a node cannot start with this file, or with the map that it names */
     public static NodeConfig read(Path file) throws InvalidConfigException {
-        final byte[] yaml;
-        try (var in = Files.newInputStream(file)) {
-            yaml = in.readNBytes(MAX_FILE_BYTES + 1);
-        } catch (IOException unreadable) {
-            throw new InvalidConfigException("The configuration " + file + " cannot be read: " + unreadable, unreadable);
-        }
-        if (yaml.length > MAX_FILE_BYTES) {
-            throw new InvalidConfigException("The configuration has more than " + MAX_FILE_BYTES + " bytes");
-        }
+        byte[] yaml = load(file);
         try {
             return parse(yaml);
         } catch (YAMLException | IllegalArgumentException invalid) {
@@ -125,18 +117,56 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         }
     }
 
-    private static NodeConfig parse(byte[] yaml) throws IOException {
+    /**
+     * Where a node that runs with this file has its data, for a command to it. Nothing else is looked at: its certificates may
+     * have ended meanwhile, and then an operator needs the command most.
+     *
+     * @throws InvalidConfigException if the file does not say it
+     */
+    public static Path data(Path file) throws InvalidConfigException {
+        byte[] yaml = load(file);
+        try {
+            return data(root(yaml));
+        } catch (YAMLException | IllegalArgumentException invalid) {
+            throw new InvalidConfigException("Invalid configuration " + file + ": " + invalid.getMessage(), invalid);
+        }
+    }
+
+    private static byte[] load(Path file) throws InvalidConfigException {
+        final byte[] yaml;
+        try (var in = Files.newInputStream(file)) {
+            yaml = in.readNBytes(MAX_FILE_BYTES + 1);
+        } catch (IOException unreadable) {
+            throw new InvalidConfigException("The configuration " + file + " cannot be read: " + unreadable, unreadable);
+        }
+        if (yaml.length > MAX_FILE_BYTES) {
+            throw new InvalidConfigException("The configuration has more than " + MAX_FILE_BYTES + " bytes");
+        }
+        return yaml;
+    }
+
+    private static YamlFields root(byte[] yaml) {
         var root = new YamlFields(YamlFields.load(yaml), "The configuration",
                 Set.of("version", "node", "data", "map", "peers", "clients", "health", "storage", "memory"));
         if (root.integer("version") != VERSION) {
             throw new IllegalArgumentException("Unsupported version of the configuration");
         }
+        return root;
+    }
+
+    private static Path data(YamlFields root) {
+        Path data = path(root.text("data"), "The data directory");
+        requireData(data);
+        return data;
+    }
+
+    private static NodeConfig parse(byte[] yaml) throws IOException {
+        var root = root(yaml);
         String node = root.text("node");
         if (!KeyspaceMap.isNodeId(node)) {
             throw new IllegalArgumentException("Invalid node ID '" + node + "'");
         }
-        Path data = path(root.text("data"), "The data directory");
-        requireData(data);
+        Path data = data(root);
 
         var peers = root.fields("peers", Set.of("listen", "address", "addresses", "tls"));
         var clients = root.fields("clients", Set.of("listen", "tls"));

@@ -32,6 +32,10 @@ final class NodePlaces {
     static final NodePlaces PROCESS = new NodePlaces(System::nanoTime);
     /** Names the node that a request is for, and in each answer the one that gives it. */
     static final String NODE_HEADER = "hisardb-node";
+    /** In a refusal: the node trusts this connection no more, but may trust a new one. */
+    static final String ANEW_HEADER = "hisardb-connect-anew";
+    /** In any answer: the node has another certificate by now than the one that it showed on this connection. */
+    static final String RENEWED_HEADER = "hisardb-certificate-renewed";
 
     private static final System.Logger LOG = System.getLogger(NodePlaces.class.getName());
     private static final String SCHEME = "hisardb";
@@ -57,6 +61,8 @@ final class NodePlaces {
         InetSocketAddress ratis;
         /** Reported once until the right node answers. */
         final Set<String> wrong = new HashSet<>();
+        /** The node said that its certificate is another one than when a connection was opened. */
+        boolean renewed;
 
         Known(List<InetSocketAddress> places) {
             this.places = places;
@@ -103,6 +109,31 @@ final class NodePlaces {
     /** How the nodes prove who they are, or null if they do not. */
     PeerTls tls() {
         return tls;
+    }
+
+    /** The nodes to which this process has opened connections. */
+    synchronized Set<String> contacted() {
+        return Set.copyOf(known.keySet());
+    }
+
+    /** The node has another certificate than when a connection to it was opened. */
+    synchronized void renewed(String node) {
+        var found = known.get(node);
+        if (found != null) {
+            found.renewed = true;
+        }
+    }
+
+    /** The nodes that said so since the last call. */
+    synchronized Set<String> takeRenewed() {
+        var renewed = new HashSet<String>();
+        known.forEach((node, of) -> {
+            if (of.renewed) {
+                of.renewed = false;
+                renewed.add(node);
+            }
+        });
+        return renewed;
     }
 
     /** Keeps nothing, because others may ask for any name. */

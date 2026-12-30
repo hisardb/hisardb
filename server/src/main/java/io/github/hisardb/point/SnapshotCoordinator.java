@@ -920,6 +920,11 @@ final class SnapshotCoordinator {
         }
     }
 
+    /** Whether an answer of the group is awaited, so that the end of its stream would do harm. */
+    boolean waitsFor(UUID group) {
+        return busy.containsKey(group) || health.get(group).probe != 0;
+    }
+
     /**
      * The connection to the leader of a group ended, and with it everything that this coordinator has begun there.
      * {@code reached} says that the node answered, usually because it does not lead the group any more.

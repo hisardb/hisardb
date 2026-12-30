@@ -43,17 +43,24 @@ public final class HisarDb {
             err.println("       hisardb status <configuration file>");
             return USAGE;
         }
-        var config = read(arguments[1], err);
-        if (config == null) {
-            return CONFIGURATION;
-        }
         if (!arguments[0].equals("check")) {
+            final Path data;
             try {
-                return ControlSocket.call(config.data(), arguments[0], out::println);
+                data = NodeConfig.data(Path.of(arguments[1]));
+            } catch (NodeConfig.InvalidConfigException | InvalidPathException invalid) {
+                err.println(invalid.getMessage());
+                return CONFIGURATION;
+            }
+            try {
+                return ControlSocket.call(data, arguments[0], out::println);
             } catch (IOException failed) {
                 err.println(failed.getMessage());
                 return FAILED;
             }
+        }
+        var config = read(arguments[1], err);
+        if (config == null) {
+            return CONFIGURATION;
         }
         out.println("The configuration of " + config.node() + " can be used. The map gives it "
                 + config.map().votersOn(config.node()) + " of " + config.map().ranges().size() + " ranges.");

@@ -1,7 +1,10 @@
 package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -128,6 +131,12 @@ class PeerTlsTest {
         return start(builder, "a", false, heard);
     }
 
+    /** The one of a node. */
+    private static NettyServerBuilder endpoint(PeerTls tls) throws IOException {
+        return NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+                .sslContext(tls.accepting()).addTransportFilter(new PeerInbound(tls));
+    }
+
     private InetSocketAddress start(NettyServerBuilder builder, String id, boolean proven, AtomicInteger heard)
             throws IOException {
         var marshaller = new org.apache.ratis.thirdparty.io.grpc.MethodDescriptor.Marshaller<byte[]>() {
@@ -220,8 +229,7 @@ class PeerTlsTest {
         ca.issue("a").make().write(directory, "a");
         ca.issue("b", "c").make().write(directory, "bc");
         var heard = new AtomicInteger();
-        var place = start(NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
-                .sslContext(read("a", "a.crt", "a.key").accepting()), "a", true, heard);
+        var place = start(endpoint(read("a", "a.crt", "a.key")), "a", true, heard);
         var caller = read("b", "bc.crt", "bc.key");
         assertEquals("OK", ask(caller, place, "b"));
         assertEquals("OK", ask(caller, place, "c"));
@@ -241,8 +249,7 @@ class PeerTlsTest {
                 ca.issue("a").key(key).make().write(directory, "a");
                 ca.issue("b").key(key).make().write(directory, "b");
                 var heard = new AtomicInteger();
-                var place = start(NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
-                        .sslContext(read("a", "a.crt", "a.key").accepting()), "a", true, heard);
+                var place = start(endpoint(read("a", "a.crt", "a.key")), "a", true, heard);
                 assertEquals("OK", ask(read("b", "b.crt", "b.key"), place, "b"), key + " of a CA with " + authority);
                 assertEquals(1, heard.get());
             }
@@ -276,8 +283,7 @@ class PeerTlsTest {
         ca.issue("b").make().write(directory, "b");
         Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ends.certificate(), ca.certificate()));
         var heard = new AtomicInteger();
-        var a = start(NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
-                .sslContext(read("a", "a.crt", "a.key").accepting()), "a", true, heard);
+        var a = start(endpoint(read("a", "a.crt", "a.key")), "a", true, heard);
         var b = read("b", "b.crt", "b.key");
         assertEquals("OK", ask(b, a, "b"));
         Thread.sleep(Math.max(0, Duration.between(Instant.now(), now.plusSeconds(10)).toMillis()));
@@ -287,6 +293,165 @@ class PeerTlsTest {
         assertNotNull(read("b", "b.crt", "b.key"));
         Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ends.certificate()));
         refused("No CA in the file is valid now", "a", "a.crt", "a.key");
+    }
+
+    /** M3-04c: what a node has stays in use until all of what is new can be used. */
+    @Test
+    void loadsNewFilesOnlyIfTheyCanBeUsed() throws Exception {
+        ca.issue("a").make().write(directory, "a");
+        var tls = read("a", "a.crt", "a.key");
+        var first = tls.loaded();
+        assertFalse(tls.readAgain());
+        var next = TestCertificates.ca();
+        var files = new java.util.LinkedHashMap<String, TestCertificates.Issued>();
+        files.put("would refuse", next.issue("a").make());
+        files.put("and not for the node a", ca.issue("b").make());
+        files.put("No connection works", ca.issue("a").key("Ed25519").make());
+        for (var file : files.entrySet()) {
+            file.getValue().write(directory, "a");
+            assertFalse(tls.readAgain(), file.getKey());
+            assertTrue(tls.problem().contains(file.getKey()), tls.problem());
+            assertSame(first, tls.loaded());
+        }
+        // The certificate comes before its key.
+        var renewed = ca.issue("a").make();
+        Files.writeString(directory.resolve("a.crt"), TestCertificates.pem(renewed.certificate()));
+        assertFalse(tls.readAgain());
+        assertTrue(tls.problem().contains("does not belong to the certificate")
+                || tls.problem().contains("is not one for the certificate"), tls.problem());
+        Files.delete(directory.resolve("a.key"));
+        assertFalse(tls.readAgain());
+        assertTrue(tls.problem().contains("cannot be read"), tls.problem());
+        renewed.write(directory, "a");
+        assertTrue(tls.readAgain());
+        assertNull(tls.problem());
+        assertEquals(renewed.certificate(), tls.loaded().chain[0]);
+        assertEquals(renewed.certificate().getNotAfter().toInstant(), tls.loaded().ends);
+        assertFalse(tls.readAgain());
+        // The CA of the certificate must not leave the file before the certificate is another one.
+        Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(next.certificate()));
+        assertFalse(tls.readAgain());
+        assertTrue(tls.problem().contains("would refuse"), tls.problem());
+        var until = Instant.now().plusSeconds(3_600).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var ends = TestCertificates.ca("EC secp256r1", until);
+        Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ends.certificate()));
+        ends.issue("a").make().write(directory, "a");
+        assertTrue(tls.readAgain());
+        assertEquals(until, tls.loaded().ends, "the CA ends before the certificate");
+    }
+
+    private void trust(TestCertificates.Issued... authorities) throws Exception {
+        Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(java.util.Arrays.stream(authorities)
+                .map(TestCertificates.Issued::certificate).toArray(X509Certificate[]::new)));
+    }
+
+    private static Status ask(PeerConnection connection) {
+        try {
+            io.grpc.stub.ClientCalls.blockingUnaryCall(connection, ASK,
+                    io.grpc.CallOptions.DEFAULT.withDeadlineAfter(5, java.util.concurrent.TimeUnit.SECONDS),
+                    NodeStatus.question("b"));
+            return Status.OK;
+        } catch (io.grpc.StatusRuntimeException failed) {
+            return failed.getStatus();
+        }
+    }
+
+    /** M3-04c: the exchange of a CA as each side sees it, over a connection that stays open. */
+    @Test
+    void refusesAnOpenConnectionOnceItsCaIsGone() throws Exception {
+        var next = TestCertificates.ca();
+        trust(ca, next);
+        ca.issue("a").make().write(directory, "a");
+        ca.issue("b").make().write(directory, "b");
+        var a = read("a", "a.crt", "a.key");
+        var b = read("b", "b.crt", "b.key");
+        var heard = new AtomicInteger();
+        var inbound = new PeerInbound(a);
+        var place = start(NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+                .sslContext(a.accepting()).addTransportFilter(inbound), "a", true, heard);
+        NodePlaces.PROCESS.configure(Map.of("a", List.of(place))::get, b);
+        var connection = PeerConnection.open(NodePlaces.address("a"));
+        try {
+            assertEquals(Status.Code.OK, ask(connection).getCode());
+            assertEquals(java.util.Set.of(), NodePlaces.PROCESS.takeRenewed());
+            assertEquals(List.of("its certificate", "a connection from b"), inbound.authorities().get(0).neededBy());
+            assertEquals(List.of(), inbound.authorities().get(1).neededBy());
+
+            // The node has a new certificate, and says so on the connection that has seen the old one.
+            next.issue("a").make().write(directory, "a");
+            assertTrue(a.readAgain());
+            assertEquals(Status.Code.OK, ask(connection).getCode());
+            assertEquals(java.util.Set.of("a"), NodePlaces.PROCESS.takeRenewed());
+            assertEquals(List.of("a connection from b"), inbound.authorities().get(0).neededBy());
+            assertEquals(List.of("its certificate"), inbound.authorities().get(1).neededBy());
+
+            // A new connection, but still the old certificate of the caller.
+            PeerConnection.renew("a").forEach(io.grpc.ManagedChannel::shutdown);
+            assertEquals(Status.Code.OK, ask(connection).getCode());
+            assertEquals(java.util.Set.of(), NodePlaces.PROCESS.takeRenewed());
+            awaitNeeds(inbound, 0, List.of("a connection from b"));
+            awaitNeeds(inbound, 1, List.of("its certificate", "a connection from b"));
+
+            trust(next);
+            assertTrue(a.readAgain());
+            assertEquals(4, heard.get() + 1);
+            var refused = ask(connection);
+            assertEquals(Status.Code.UNAVAILABLE, refused.getCode());
+            assertTrue(refused.getDescription().contains("does not trust the CA"), refused.toString());
+            assertTrue(connection.isBroken(), "whoever has the connection opens another one");
+            assertEquals(3, heard.get());
+            assertEquals(place, NodePlaces.PROCESS.current("a"));
+            PeerConnection.renew("a").forEach(io.grpc.ManagedChannel::shutdown);
+            assertEquals(Status.Code.UNAVAILABLE, ask(connection).getCode(), "the old certificate");
+
+            next.issue("b").make().write(directory, "b");
+            assertTrue(b.readAgain());
+            PeerConnection.renew("a").forEach(io.grpc.ManagedChannel::shutdown);
+            assertFalse(connection.isBroken());
+            assertEquals(Status.Code.OK, ask(connection).getCode());
+            awaitNeeds(inbound, 0, List.of("its certificate", "a connection from b"));
+        } finally {
+            connection.shutdownNow();
+        }
+        assertTrue(connection.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS));
+        awaitNeeds(inbound, 0, List.of("its certificate"));
+    }
+
+    /** A connection that was closed is gone a moment later. */
+    private static void awaitNeeds(PeerInbound inbound, int authority, List<String> by) throws InterruptedException {
+        for (int i = 0; i < 500 && !inbound.authorities().get(authority).neededBy().equals(by); i++) {
+            Thread.sleep(10);
+        }
+        assertEquals(by, inbound.authorities().get(authority).neededBy());
+    }
+
+    /** M3-04c: all connections would otherwise end at the same moment. */
+    @Test
+    void anOpenConnectionOutlivesItsCertificates() throws Exception {
+        var until = Instant.now().plusSeconds(8);
+        var ends = TestCertificates.ca("EC secp256r1", until);
+        trust(ends);
+        ends.issue("a").valid(Instant.now().minusSeconds(60), until).make().write(directory, "a");
+        ends.issue("b").valid(Instant.now().minusSeconds(60), until).make().write(directory, "b");
+        var a = read("a", "a.crt", "a.key");
+        var heard = new AtomicInteger();
+        var place = start(endpoint(a), "a", true, heard);
+        NodePlaces.PROCESS.configure(Map.of("a", List.of(place))::get, read("b", "b.crt", "b.key"));
+        var connection = PeerConnection.open(NodePlaces.address("a"));
+        try {
+            assertEquals(Status.Code.OK, ask(connection).getCode());
+            // Another CA next to it, so that the node looks at the connection again.
+            trust(ends, ca);
+            assertTrue(a.readAgain());
+            Thread.sleep(Math.max(0, Duration.between(Instant.now(), until.plusSeconds(2)).toMillis()));
+            assertEquals(Status.Code.OK, ask(connection).getCode());
+            assertEquals(2, heard.get());
+            PeerConnection.renew("a").forEach(io.grpc.ManagedChannel::shutdown);
+            assertEquals(Status.Code.UNAVAILABLE, ask(connection).getCode());
+            assertEquals(2, heard.get());
+        } finally {
+            connection.shutdownNow();
+        }
     }
 
     /** A session that is resumed is not checked again. */

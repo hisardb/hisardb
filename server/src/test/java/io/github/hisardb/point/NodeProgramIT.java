@@ -128,7 +128,7 @@ class NodeProgramIT {
                 """.formatted(n, directory, n, directory.resolve("map.yaml"),
                 HexFormat.of().formatHex(map.digest().toByteArray()), tls ? "0.0.0.0" : "127.0.0.1", peerPorts[n],
                 String.join(", ", addresses), !tls ? "" : "tls: {certificate: \"%1$s.crt\", key: \"%1$s.key\", ca: \"%2$s\"}"
-                        .formatted(directory.resolve("node-" + n), directory.resolve("ca.crt")),
+                        .formatted(directory.resolve("node-" + n), directory.resolve("ca-" + n + ".crt")),
                 clientPorts[n], healthPorts[n]));
     }
 
@@ -617,11 +617,277 @@ class NodeProgramIT {
     void allNodesMoveToOtherHostsWithTls() throws Exception {
         tls = true;
         var ca = TestCertificates.ca();
-        Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(ca.certificate()));
         for (int n = 0; n < NODES; n++) {
-            ca.issue("node-" + n).make().write(directory, "node-" + n);
+            trust(n, ca);
+            certify(n, ca.issue("node-" + n));
         }
         moveAll();
+    }
+
+    /** Puts another file in the place of the old one, as Kubernetes and careful operators do. */
+    private void replace(String name, String text) throws IOException {
+        var fresh = Files.writeString(directory.resolve(name + ".new"), text);
+        Files.move(fresh, directory.resolve(name), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private void trust(int node, TestCertificates.Issued... authorities) throws Exception {
+        replace("ca-" + node + ".crt", TestCertificates.pem(java.util.Arrays.stream(authorities)
+                .map(TestCertificates.Issued::certificate).toArray(java.security.cert.X509Certificate[]::new)));
+    }
+
+    private void certify(int node, TestCertificates.Request request) throws Exception {
+        request.make().write(directory, "fresh");
+        for (String kind : List.of(".crt", ".key")) {
+            replace("node-" + node + kind, Files.readString(directory.resolve("fresh" + kind)));
+        }
+    }
+
+    /** Each range goes to its preferred node, after a minute if another one was elected. */
+    private void awaitPreferredLeaders() throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(150);
+        for (int g = 0; g < RANGES; g++) {
+            String leads = "\nhisardb_voter_leads{range=\"" + map.ranges().get(g).groupId() + "\"} 1\n";
+            while (!health(g % NODES, "/metrics").body().contains(leads)) {
+                assertTrue(System.nanoTime() < until, "the leaders do not move: " + leaders());
+                Thread.sleep(100);
+            }
+        }
+    }
+
+    private String leaders() throws Exception {
+        var leaders = new StringBuilder();
+        for (int n = 0; n < NODES; n++) {
+            leaders.append(n).append(health(n, "/metrics").body().lines()
+                    .filter(line -> line.startsWith("hisardb_voter_leads{") && line.endsWith(" 1")).sorted().toList());
+        }
+        return leaders.toString();
+    }
+
+    /** Repeats the command until it says all of this. */
+    private void awaitSaid(int node, String... texts) throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (true) {
+            Files.deleteIfExists(directory.resolve("command-" + node + ".log"));
+            command("status", node);
+            if (java.util.Arrays.stream(texts).allMatch(said(node)::contains)) {
+                return;
+            }
+            assertTrue(System.nanoTime() < until, () -> List.of(texts) + " is not in " + said(node));
+        }
+    }
+
+    /** M3-04c, and the order in which an operator does it. */
+    @Test
+    void certificatesAndTheCaAreExchangedUnderLoad() throws Exception {
+        tls = true;
+        var old = TestCertificates.ca();
+        var next = TestCertificates.ca();
+        for (int n = 0; n < NODES; n++) {
+            trust(n, old);
+            certify(n, old.issue("node-" + n));
+        }
+        String oldCa = old.certificate().getSubjectX500Principal().getName();
+        String nextCa = next.certificate().getSubjectX500Principal().getName();
+        configure();
+        found(0);
+        awaitReady();
+        try (var load = new Load()) {
+            load.slow = true;
+            load.awaitWrites();
+            awaitStatus(0, 0);
+            awaitPreferredLeaders();
+            String leaders = leaders();
+            load.longestMillis();
+
+            // Too early: nobody trusts its CA, not even the node itself.
+            certify(0, next.issue("node-0"));
+            await(0, "The new files cannot be used", 0);
+            awaitSaid(1, "the new files cannot be used", "CA of the nodes " + oldCa);
+            // Still too early: the others do not trust it.
+            trust(0, old, next);
+            await(0, "node-0 uses new files", 0);
+            await(0, "node-0 keeps its old connections to node-1", 0);
+            await(0, "node-0 keeps its old connections to node-2", 0);
+            awaitSaid(2, "its connections to node-1 are not renewed");
+            load.awaitWrites();
+            assertEquals(leaders, leaders());
+            // The first step comes to its end, and then the second one.
+            trust(1, old, next);
+            trust(2, old, next);
+            for (int other = 1; other < NODES; other++) {
+                await(0, "node-0 has replaced its connections to node-" + other, 0);
+                assertEquals(0, lines(other, "keeps its old connections"), text(other));
+            }
+            for (int n = 1; n < NODES; n++) {
+                certify(n, next.issue("node-" + n));
+                await(n, "node-" + n + " has replaced its connections to node-0", 0);
+                await(n, "node-" + n + " has replaced its connections to node-" + (3 - n), 0);
+            }
+            awaitSaid(0, "CA of the nodes " + oldCa, "not needed by any node", "CA of the nodes " + nextCa,
+                    "needed by node-0 (its certificate), node-0 (a connection from node-1)");
+            load.awaitWrites();
+            assertEquals(leaders, leaders(), "no range has another leader");
+            System.out.println("M3-04c longest pause of a range while all certificates were renewed "
+                    + load.longestMillis() + " ms");
+            // The third step.
+            for (int n = 0; n < NODES; n++) {
+                trust(n, next);
+                await(n, "it trusts 1 CAs", 0);
+            }
+            load.awaitWrites();
+            assertEquals(leaders, leaders());
+            for (int n = 0; n < NODES; n++) {
+                assertEquals(0, lines(n, "does not trust the certificate of this connection"), text(n));
+            }
+            awaitStatus(0, 0);
+            Files.delete(directory.resolve("command-0.log"));
+            command("status", 0);
+            assertTrue(said(0).contains(nextCa) && !said(0).contains(oldCa), said(0));
+            assertTrue(health(0, "/metrics").body().contains("\nhisardb_peer_certificate_files_usable 1\n"));
+            System.out.println("M3-04c longest pause of a range in the third step " + load.longestMillis() + " ms");
+            load.close();
+            for (var written : load.acknowledged.entrySet()) {
+                assertEquals(written.getValue(), get(written.getKey()), written.getKey());
+            }
+        }
+    }
+
+    /** M3-04c: the others refuse node-0 on the connections that it has, until it uses its new certificate. */
+    @Test
+    void aCaThatIsRemovedTooEarlyCutsOffOneNodeForAMoment() throws Exception {
+        tls = true;
+        var old = TestCertificates.ca();
+        var next = TestCertificates.ca();
+        for (int n = 0; n < NODES; n++) {
+            trust(n, old, next);
+            certify(n, (n == 0 ? old : next).issue("node-" + n));
+        }
+        configure();
+        found(1);
+        awaitReady();
+        try (var load = new Load()) {
+            load.slow = true;
+            load.awaitWrites();
+            trust(1, next);
+            trust(2, next);
+            await(1, "it trusts 1 CAs", 0);
+            await(2, "it trusts 1 CAs", 0);
+            // It is cut off now, and the two others go on.
+            load.longestMillis();
+            await(0, "does not trust the certificate of this connection any more", 0);
+            load.awaitWrites();
+            certify(0, next.issue("node-0"));
+            await(0, "node-0 uses new files", 0);
+            awaitReady();
+            awaitStatus(0, 0);
+            awaitStatus(0, 1);
+            load.awaitWrites();
+            System.out.println("M3-04c longest pause of a range with a CA that was removed too early "
+                    + load.longestMillis() + " ms");
+            load.close();
+            for (var written : load.acknowledged.entrySet()) {
+                assertEquals(written.getValue(), get(written.getKey()), written.getKey());
+            }
+        }
+    }
+
+    /** Lets connections through until they are cut. */
+    private static final class Way implements AutoCloseable {
+        private final ServerSocket socket;
+        private final java.util.Set<java.net.Socket> open = ConcurrentHashMap.newKeySet();
+
+        Way(int port) throws IOException {
+            socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+            Thread.ofVirtual().start(() -> {
+                try {
+                    while (true) {
+                        var from = socket.accept();
+                        open.add(from);
+                        try {
+                            var to = new java.net.Socket(InetAddress.getLoopbackAddress(), port);
+                            open.add(to);
+                            Thread.ofVirtual().start(() -> copy(from, to));
+                            Thread.ofVirtual().start(() -> copy(to, from));
+                        } catch (IOException nobody) {
+                            from.close();
+                        }
+                    }
+                } catch (IOException over) {
+                    // The test ends.
+                }
+            });
+        }
+
+        void cut() throws IOException {
+            for (var each : java.util.Set.copyOf(open)) {
+                each.close();
+                open.remove(each);
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            socket.close();
+            cut();
+        }
+    }
+
+    /** M3-04c: a cluster whose certificates have ended goes on as long as its connections, and comes back without a restart. */
+    @Test
+    void newFilesHealAClusterWhoseCertificatesHaveEnded() throws Exception {
+        tls = true;
+        var ca = TestCertificates.ca();
+        configure();
+        var ways = new ArrayList<Way>();
+        try {
+            var places = new ArrayList<List<Integer>>();
+            for (int n = 0; n < NODES; n++) {
+                ways.add(new Way(peerPorts[n]));
+                places.add(List.of(ways.get(n).socket.getLocalPort()));
+            }
+            var ends = java.time.Instant.now().plusSeconds(60);
+            for (int n = 0; n < NODES; n++) {
+                write(n, places.get(0), places.get(1), places.get(2));
+                trust(n, ca);
+                certify(n, ca.issue("node-" + n).valid(java.time.Instant.now().minusSeconds(60), ends));
+            }
+            found(0);
+            awaitReady();
+            assertTrue(java.time.Instant.now().isBefore(ends), "this machine is too slow for the test");
+            awaitSaid(0, "certificate of node-0 for other nodes: ENDS SOON");
+            for (int g = 0; g < RANGES; g++) {
+                put((char) ('a' + g) + "-0", "before", g + 1);
+            }
+            Thread.sleep(Math.max(0, java.time.Duration.between(java.time.Instant.now(), ends.plusSeconds(12)).toMillis()));
+            awaitSaid(0, "certificate of node-0 for other nodes: ENDED", "certificate of node-1 for other nodes: ENDED");
+            await(0, "has a certificate for other nodes that has ended", 0);
+            for (int g = 0; g < RANGES; g++) {
+                put((char) ('a' + g) + "-0", "after", g + 11);
+            }
+            for (var way : ways) {
+                way.cut();
+            }
+            for (int n = 0; n < NODES; n++) {
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                while (led(n) > 0) {
+                    assertTrue(System.nanoTime() < until, text(n));
+                    Thread.sleep(100);
+                }
+            }
+            awaitSaid(0, "no leader", "certificate of node-0 for other nodes: ENDED");
+            for (int n = 0; n < NODES; n++) {
+                certify(n, ca.issue("node-" + n));
+            }
+            awaitStatus(0, 0);
+            for (int g = 0; g < RANGES; g++) {
+                assertEquals("after", get((char) ('a' + g) + "-0"));
+                put((char) ('a' + g) + "-0", "healed", g + 21);
+            }
+        } finally {
+            for (var way : ways) {
+                way.close();
+            }
+        }
     }
 
     private void moveAll() throws Exception {
