@@ -41,6 +41,8 @@ class ReplaceAllPowerLossDiskFaultIT {
     private static final int B = 1;
     private static final int NODES = HostCluster.SPARE + 1;
     private static final int WRITERS = 3;
+    /** Room for two voters with the default reserve. The images are sparse. */
+    private static final int DEVICE_MEGABYTES = 8_192;
     private static final Duration LIMIT = Duration.ofSeconds(90);
 
     @TempDir
@@ -137,7 +139,7 @@ class ReplaceAllPowerLossDiskFaultIT {
                     DiskFaultDevice.requireAvailable();
                     for (int node = 0; node < NODES; node++) {
                         devices.add(DiskFaultDevice.create(directory.resolve("disk-" + node + ".img"),
-                                cluster.hostRoot(node), 512));
+                                cluster.hostRoot(node), DEVICE_MEGABYTES));
                     }
                 }
                 cluster.steps = (host, step) -> at(host, "host " + step);
