@@ -1526,14 +1526,17 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return reasons;
     }
 
+    private static final String NO_ROOM_FOR_IMAGE = "its disk has no room for another image";
+
     /** Whether one of the voters on {@code nodes} has applied all up to {@code committed}, for which each has a moment. */
-    boolean anyHasApplied(java.util.Collection<String> nodes, long committed) throws InterruptedException {
+    boolean anyHasApplied(java.util.Collection<String> nodes, long committed, Duration deadline)
+            throws InterruptedException {
         if (nodes.contains(server.getId().toString())) {
             return true;
         }
         var asked = new java.util.TreeMap<>(others);
         asked.keySet().retainAll(nodes);
-        return VoterStatusClient.ask(asked, identity, server.getId().toString(), committed, true, STATUS_DEADLINE).stream()
+        return VoterStatusClient.ask(asked, identity, server.getId().toString(), committed, true, deadline).stream()
                 .anyMatch(voter -> voter.serving() && voter.applied() >= committed);
     }
 
@@ -1567,7 +1570,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         synchronized (stateMachine) {
             if (!isCommitted(wish.repair())) {
                 return new ImageRead.Answer(answer.state(), answer.damage(), (kept == null ? "" : kept + ", and ")
-                        + "the leader does not know yet that all is committed which this voter has applied", false, true);
+                        + "the leader does not know yet that all is committed which this voter has applied", false, true,
+                        NO_ROOM_FOR_IMAGE.equals(kept));
             }
             if (kept == null) {
                 stateMachine.failStopDivision("A replacement needs a whole image here, and this one is damaged",
@@ -1576,7 +1580,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             }
         }
         // It needs an operator, and then a start. What it reads then may be damaged, so it may need a peer's image too.
-        return new ImageRead.Answer(answer.state(), answer.damage(), kept, true, false);
+        return new ImageRead.Answer(answer.state(), answer.damage(), kept, true, false, NO_ROOM_FOR_IMAGE.equals(kept));
     }
 
     /** Whether the leader of {@code known} knows all to be committed that this voter has applied. */
@@ -1622,7 +1626,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         if (space != null && base.isPresent()) {
             long free = space.usable();
             if (free - base.get().manifest().totalBytes() < rebuilds.left().applyAsLong(free)) {
-                return "its disk has no room for another image";
+                return NO_ROOM_FOR_IMAGE;
             }
         }
         return null;
@@ -1632,8 +1636,9 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      * Asks {@code first} or, if that voter cannot, another one to lead instead of this one. Returns null if one does, and
      * otherwise why not.
      */
-    String handLeadershipTo(String first) throws IOException, InterruptedException {
-        return handover == null ? "this voter hands its role to nobody" : handover.handTo(first);
+    LeaderHandover.Stays handLeadershipTo(String first) throws IOException, InterruptedException {
+        return handover == null ? new LeaderHandover.Stays("this voter hands its role to nobody", false)
+                : handover.handTo(first);
     }
 
     /**

@@ -157,11 +157,15 @@ final class LeaderHandover {
     private final java.util.concurrent.locks.ReentrantLock moves = new java.util.concurrent.locks.ReentrantLock();
     /** When a move was last asked for, or null. Guarded by {@link #moves}. */
     private Long askedAt;
+    /** When {@link #whileQuiet} last let the proposals go on, or null. Guarded by {@link #moves}. */
+    private Long quietAt;
     private boolean attempted;
     private boolean lookedForReadable;
     private long lookedForReadableAt;
     /** The wait before the next look because of the image. It grows while a voter was chosen and did not take over. */
     private long lookNanos = UNREADABLE_LOOK.toNanos();
+    /** Since when a voter with such an image does not lead, or null. */
+    private Long unreadableAwaySince;
     /** How often a voter was chosen on request and did not take over, for which the leader held its proposals. */
     private volatile int notTakenOver;
     private long attemptedAt;
@@ -286,13 +290,22 @@ final class LeaderHandover {
     }
 
     private boolean stepOnImage() throws IOException, InterruptedException {
-        if (!node.imageUnreadable() || !leads()) {
-            // Another leadership begins with the short wait.
-            lookedForReadable = false;
-            lookNanos = UNREADABLE_LOOK.toNanos();
+        if (!node.imageUnreadable()) {
             return false;
         }
         long now = nanoTime.getAsLong();
+        if (!leads()) {
+            if (unreadableAwaySince == null) {
+                unreadableAwaySince = now;
+            }
+            return false;
+        }
+        if (unreadableAwaySince != null && now - unreadableAwaySince >= lookNanos) {
+            // Another voter led meanwhile. A shorter time may only be the election after a transfer that failed.
+            lookedForReadable = false;
+            lookNanos = UNREADABLE_LOOK.toNanos();
+        }
+        unreadableAwaySince = null;
         if (lookedForReadable && now - lookedForReadableAt < lookNanos) {
             return false;
         }
@@ -300,13 +313,13 @@ final class LeaderHandover {
         lookedForReadable = true;
         lookedForReadableAt = now;
         int before = notTakenOver;
-        String why = handTo(null);
-        if (why != null) {
+        var stays = handTo(null);
+        if (stays != null) {
             if (notTakenOver != before) {
                 lookNanos = Math.min(2 * lookNanos, MAX_UNREADABLE_LOOK.toNanos());
             }
             LOG.log(first ? System.Logger.Level.WARNING : System.Logger.Level.DEBUG, self
-                    + ": its image met an I/O error, and it still leads: " + why);
+                    + ": its image met an I/O error, and it still leads: " + stays.why());
             return false;
         }
         lookNanos = UNREADABLE_LOOK.toNanos();
@@ -550,19 +563,22 @@ final class LeaderHandover {
     /** The least time between two moves that are asked for: the group refuses every request for some seconds. */
     static final Duration ASKED_SPACING = Duration.ofSeconds(10);
 
+    /** Why this voter still leads. {@code passing}: another try soon may succeed. Otherwise no voter qualifies. */
+    record Stays(String why, boolean passing) {}
+
     /**
      * Hands the leadership over because this voter has to restart or may stop: to the voter {@code first}, or if that one
      * does not qualify or is null, to another one. It must have no I/O error in its image. Returns null if another voter
      * leads now, and otherwise why not.
      */
-    String handTo(String first) throws IOException, InterruptedException {
+    Stays handTo(String first) throws IOException, InterruptedException {
         if (!moves.tryLock()) {
-            return "another handover is under way";
+            return new Stays("another handover is under way", true);
         }
         try {
             long now = nanoTime.getAsLong();
             if (askedAt != null && now - askedAt < ASKED_SPACING.toNanos()) {
-                return "the last try was a moment ago";
+                return new Stays("the last try was a moment ago", true);
             }
             long committed = node.committed();
             var others = node.ask(committed);
@@ -570,18 +586,18 @@ final class LeaderHandover {
                     .min(Comparator.comparing((Voter voter) -> !voter.id().equals(first)).thenComparingLong(Voter::debt)
                             .thenComparing(Voter::id));
             if (target.isEmpty()) {
-                return "no other one can take over now: " + others;
+                return new Stays("no other one can take over now: " + others, false);
             }
             askedAt = now;
             node.hold(true);
             try {
                 if (!node.awaitQuiet(QUIET_LIMIT)) {
                     notTakenOver++;
-                    return "the log did not come to rest";
+                    return new Stays("the log did not come to rest", true);
                 }
                 if (!node.transfer(target.get().id(), TRANSFER_TIMEOUT)) {
                     notTakenOver++;
-                    return "the voter on " + target.get().id() + " did not take over in time";
+                    return new Stays("the voter on " + target.get().id() + " did not take over in time", true);
                 }
                 return null;
             } finally {
@@ -599,8 +615,9 @@ final class LeaderHandover {
 
     /**
      * Runs {@code work} while the leader holds its proposals and all of its log is committed, so that what it knows to be
-     * committed does not change meanwhile. The work must be short. Returns null without running it if another move is under
-     * way or was a moment ago, or if the log does not come to rest.
+     * committed does not change meanwhile. The work must be short. Returns null without running it if a move is under way or
+     * was asked for a moment ago, if the last such work was a moment ago, or if the log does not come to rest. It does not
+     * put off a move that is asked for next: that one may be needed for the same repair.
      */
     <T> T whileQuiet(Work<T> work) throws IOException, InterruptedException {
         if (!moves.tryLock()) {
@@ -608,15 +625,16 @@ final class LeaderHandover {
         }
         try {
             long now = nanoTime.getAsLong();
-            if (askedAt != null && now - askedAt < ASKED_SPACING.toNanos()) {
+            if (askedAt != null && now - askedAt < ASKED_SPACING.toNanos()
+                    || quietAt != null && now - quietAt < ASKED_SPACING.toNanos()) {
                 return null;
             }
-            askedAt = now;
             node.hold(true);
             try {
                 return node.awaitQuiet(QUIET_LIMIT) ? work.run() : null;
             } finally {
                 node.hold(false);
+                quietAt = nanoTime.getAsLong();
             }
         } finally {
             moves.unlock();

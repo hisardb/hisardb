@@ -503,6 +503,62 @@ class ReplaceDamagedImageIT {
     }
 
     /**
+     * The leader can be repaired once the replaced voter leads. Until then nobody may stop the node of the other one: the
+     * leader's question to that one, for which it holds the writes, must not keep it from handing its role over.
+     */
+    @Test
+    void theLeaderIsRepairedBeforeTheNodeOfTheOtherVoterCanBeStopped() throws Exception {
+        try (var cluster = started("automatic")) {
+            var order = cluster.groups.get(A).getPeers().stream().map(cluster.peers::indexOf).toList();
+            int damaged = order.get(0);
+            int unreadable = order.get(1);
+            int gone = order.get(2);
+            cluster.lead(A, damaged);
+            damage(cluster, damaged);
+            Files.setPosixFilePermissions(largestTable(cluster, unreadable), java.util.Set.of());
+            var writes = new java.util.concurrent.atomic.AtomicLong();
+            try (var writing = new Writing(cluster, writes)) {
+                String said = assertThrows(Replacement.Refused.class, () -> replace(cluster, gone, LIMIT)).getMessage();
+                assertTrue(said.contains("Its node can be stopped now") && said.contains("I/O error"), said);
+                assertTrue(steps.contains(damaged + " " + RatisPointHost.Step.RECOVERED), "repaired first: " + steps);
+            }
+            assertTrue(writes.get() > 100, "clients wrote: " + writes.get());
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** Six clients that write without a pause until the close. */
+    private static final class Writing implements AutoCloseable {
+        private final java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+        private final List<Thread> writers = new java.util.ArrayList<>();
+
+        Writing(HostCluster cluster, java.util.concurrent.atomic.AtomicLong writes) {
+            for (int w = 0; w < 6; w++) {
+                int writer = w;
+                writers.add(Thread.ofVirtual().start(() -> {
+                    for (int i = 1; !stop.get(); i++) {
+                        try {
+                            cluster.put(A, "a-writer-" + writer + "-" + i % 20, "v" + i, 10_000 * (writer + 1) + i);
+                            writes.incrementAndGet();
+                        } catch (Exception | AssertionError again) {
+                            java.util.concurrent.locks.LockSupport.parkNanos(50_000_000);
+                        }
+                    }
+                }));
+            }
+        }
+
+        @Override
+        public void close() throws InterruptedException {
+            stop.set(true);
+            for (var writer : writers) {
+                writer.join();
+            }
+        }
+    }
+
+    /**
      * The replaced voter leads and is not the source, and the damaged one has always applied more than the leader knew a
      * moment ago. Without a rest of the group the repair could wait as long as clients write.
      */
@@ -519,22 +575,7 @@ class ReplaceDamagedImageIT {
             } else {
                 damage(cluster, damaged);
             }
-            var stop = new java.util.concurrent.atomic.AtomicBoolean();
             var writes = new java.util.concurrent.atomic.AtomicLong();
-            var writers = new java.util.ArrayList<Thread>();
-            for (int w = 0; w < 6; w++) {
-                int writer = w;
-                writers.add(Thread.ofVirtual().start(() -> {
-                    for (int i = 1; !stop.get(); i++) {
-                        try {
-                            cluster.put(A, "a-writer-" + writer + "-" + i % 20, "v" + i, 10_000 * (writer + 1) + i);
-                            writes.incrementAndGet();
-                        } catch (Exception | AssertionError again) {
-                            java.util.concurrent.locks.LockSupport.parkNanos(50_000_000);
-                        }
-                    }
-                }));
-            }
             long began = System.nanoTime();
             var repaired = new java.util.concurrent.atomic.AtomicLong();
             cluster.steps = (host, step) -> {
@@ -544,17 +585,12 @@ class ReplaceDamagedImageIT {
                             + writes.get() + " writes");
                 }
             };
-            try {
+            try (var writing = new Writing(cluster, writes)) {
                 if (ioError) {
                     untilSaid(cluster, gone, "can be stopped now", null);
                 } else {
                     replace(cluster, gone, LIMIT);
                     requireRepairedBeforeTheEnd(damaged);
-                }
-            } finally {
-                stop.set(true);
-                for (var writer : writers) {
-                    writer.join();
                 }
             }
             assertTrue(writes.get() > 100, "clients wrote: " + writes.get());

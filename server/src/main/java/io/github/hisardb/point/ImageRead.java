@@ -25,14 +25,15 @@ final class ImageRead {
      * {@code damage} says what is wrong with a damaged image, and {@code notRepaired} why the voter cannot take another one
      * now. Both are empty otherwise. {@code mayStop}: such a voter does not lead and has applied nothing that the leader does
      * not know to be committed. {@code ahead}: it has, and only that keeps it from being replaced or stopped.
+     * {@code waitsForRoom}: only the room on its disk is missing, which may pass.
      */
-    record Answer(State state, String damage, String notRepaired, boolean mayStop, boolean ahead) {
+    record Answer(State state, String damage, String notRepaired, boolean mayStop, boolean ahead, boolean waitsForRoom) {
         static final Answer READING = new Answer(State.READING, "", "");
         static final Answer WHOLE = new Answer(State.WHOLE, "", "");
         static final Answer NONE = new Answer(State.NONE, "", "");
 
         Answer(State state, String damage, String notRepaired) {
-            this(state, damage, notRepaired, false, false);
+            this(state, damage, notRepaired, false, false, false);
         }
     }
 

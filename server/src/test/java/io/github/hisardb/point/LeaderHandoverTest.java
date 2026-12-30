@@ -111,6 +111,39 @@ class LeaderHandoverTest {
                 "tries at " + tries);
     }
 
+    /** After a transfer that failed there is an election, and this voter may win it. */
+    @Test
+    void onlyALongerTimeWithoutTheRoleMakesTheWaitForAReadableVoterShortAgain() throws Exception {
+        node.held = -1;
+        node.unreadable = true;
+        node.moves = false;
+        node.leadsAfterTransfer = true;
+        node.answers = List.of(voter("b", 0, 100, FAST));
+        for (int second = 0; second < 1_200; second++) {
+            handover.step();
+            now += 1_000_000_000L;
+        }
+        node.leads = false;
+        handover.step();
+        now += 2_000_000_000L;
+        node.leads = true;
+        assertTrue(transfersWithin(60) <= 1, "the wait stays long");
+        node.leads = false;
+        handover.step();
+        now += LeaderHandover.MAX_UNREADABLE_LOOK.toNanos();
+        node.leads = true;
+        assertTrue(transfersWithin(60) >= 2, "another leadership begins with the short wait");
+    }
+
+    private long transfersWithin(int seconds) throws Exception {
+        int before = node.calls.size();
+        for (int second = 0; second < seconds; second++) {
+            handover.step();
+            now += 1_000_000_000L;
+        }
+        return node.calls.stream().skip(before).filter(call -> call.contains("transfer")).count();
+    }
+
     /** Writes wait meanwhile, so it always lets go again and does not follow itself at once. */
     @Test
     void holdsTheProposalsOnlyDuringTheWorkAndNotAllTheTime() throws Exception {
@@ -122,6 +155,9 @@ class LeaderHandoverTest {
         int before = node.calls.size();
         org.junit.jupiter.api.Assertions.assertNull(handover.whileQuiet(() -> "too soon"));
         assertEquals(before, node.calls.size(), "nothing was held");
+        // A move that is needed does not wait for that.
+        node.answers = List.of(voter("b", 0, 100, FAST));
+        org.junit.jupiter.api.Assertions.assertNull(handover.handTo(null));
         now += LeaderHandover.ASKED_SPACING.toNanos();
         assertThrows(IOException.class, () -> handover.whileQuiet(() -> {
             throw new IOException("no answer");

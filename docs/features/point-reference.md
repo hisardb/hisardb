@@ -938,11 +938,11 @@ The leader asks both voters (`Replacement/CheckImage`), before the new voter cop
 | One damaged | The other one reads its image again if its last read began more than a minute ago. Then the damaged voter restarts and takes a whole one [from a peer](#rebuild-a-damaged-base-from-a-peer), and the command goes on. If it leads, another voter takes the leadership first, which may be the replaced one |
 | Both damaged, and the replaced voter has a whole one | They are repaired one after the other |
 | None known to be whole, also because the replaced voter does not answer | `Refused`, and nothing changes. The message names the nodes and the files |
-| A damaged voter that a restart could not repair: its disk reports an I/O error, rebuilds are off or at their limit, or there is no room for another image | It keeps serving. Once its node can be stopped, the command ends with `Refused`, which says so and names the reason: the operator is next. Until then it goes on, up to its limit. The settings of a rebuild count from the next start on, so they need that stop too |
+| A damaged voter that a restart could not repair: its disk reports an I/O error, rebuilds are off or at their limit, or there is no room for another image | It keeps serving. Once its node can be stopped, the command ends with `Refused`, which says so and names the reason: the operator is next. Until then it goes on, up to its limit. The settings of a rebuild count from the next start on, so they need that stop too. If only the room on its disk is missing, the command goes on up to its limit, because that may pass |
 
 A damaged voter restarts only once the leader has applied an entry of its own term, and only if it has applied nothing that the leader does not know to be committed. Otherwise the peer that is left might not know that the last entries are committed. It could then give no image that holds them, and the range would stay down. For the same reason the voter with the whole image must have applied all that is committed, also while the replaced voter leads: that one may be lost at any time.
 
-If clients write all the time, the leader holds their writes for a short time to find that out: until its log is at rest, at most 2 s, and at most once every 10 s.
+If clients write all the time, the leader holds their writes for a short time to find that out: normally some milliseconds, at most 4 s, and at most once every 10 s.
 
 Replace one voter of a range at a time. A command looks only at the two voters that stay from its own point of view, so two commands that replace different voters could name two nodes to stop.
 

@@ -103,4 +103,6 @@ message CheckImageResponse {
   // With a repair: nothing happens and the node may not be stopped, only because the leader does not know all to be
   // committed that this voter has applied. Asked again while the group is at rest, the answer is another one.
   bool ahead = 5;
+  // The voter cannot replace its image only because its disk has no room for another one now. That may pass.
+  bool waits_for_room = 6;
 }
