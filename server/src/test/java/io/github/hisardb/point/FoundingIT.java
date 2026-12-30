@@ -97,6 +97,44 @@ class FoundingIT {
         }
     }
 
+    /** The voters of a founding that was thrown away had lower terms, so nobody takes a late message of theirs. */
+    @Test
+    void aFoundingBeginsInItsOwnTermsAlsoAfterARestart() throws Exception {
+        long first = ClusterMark.firstTerm(ClusterMark.Number.after(null, "a"));
+        try (var cluster = new HostCluster(directory, 2, properties -> {}, "m")) {
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                Files.createDirectories(cluster.hostRoot(host));
+                cluster.openHost(host);
+                cluster.hosts[host].beginIn(first);
+                for (int group = 0; group < 2; group++) {
+                    cluster.hosts[host].found(cluster.voter(host, group));
+                }
+            }
+            var written = new TreeMap<String, String>();
+            for (int group = 0; group < 2; group++) {
+                int leader = cluster.awaitLeader(group, -1);
+                long term = cluster.node(leader, group).currentTerm();
+                assertTrue(term > first && term < first + 1_000, "term " + term);
+            }
+            cluster.fill(0, 1, 5, 50, written);
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                cluster.awaitConfigured(host, 0);
+                cluster.node(host, 0).takeCheckpoint(30);
+            }
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                close(cluster, host);
+            }
+            // It is durable, and a later start needs no setting.
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                cluster.recover(host);
+            }
+            int leader = cluster.awaitLeader(0, -1);
+            assertTrue(cluster.node(leader, 0).currentTerm() > first);
+            cluster.requireAll(0, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
     /** A deployment that gave one node another map. The range begins once the operator has corrected it. */
     @Test
     void aRangeIsNotFoundedWithTwoMaps() throws Exception {

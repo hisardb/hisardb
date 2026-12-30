@@ -372,7 +372,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 // A stop between the format and the removal of the mark leaves the mark.
                 FirstStart.finished(directory);
             } else {
-                FirstStart.format(directory, group);
+                FirstStart.format(directory, group, raftProperties.getLong(FIRST_TERM_KEY, 0L));
             }
             // The store may compact from now on, and that must not keep the process from ending.
             ProcessExit.skipHandlers();
@@ -2701,6 +2701,12 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
 
     /** How often the free space is sampled, in milliseconds (default 1000). Internal, for tests. */
     static final String STORAGE_SAMPLE_KEY = "hisardb.point.storage.sample-ms";
+
+    /**
+     * The term in which a new voter begins, without a vote in it (default 0). Internal: a founding that follows one that was
+     * thrown away begins above every term of that one, so that no late message of its leaders counts (ADR 0014).
+     */
+    static final String FIRST_TERM_KEY = "hisardb.point.first-term";
 
     /** The spacing of checkpoints asked for because space is low, in milliseconds (default 30 s). Internal. */
     static final String STORAGE_CHECKPOINT_SPACING_KEY = "hisardb.point.storage.checkpoint-spacing-ms";

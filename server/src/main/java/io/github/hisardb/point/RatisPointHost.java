@@ -174,6 +174,7 @@ final class RatisPointHost implements AutoCloseable {
 
     private final RaftPeerId localId;
     private final Consumer<RaftProperties> tuning;
+    private volatile long firstTerm;
     private final FailStop processStop;
     private final Duration retireDeadline;
     private final long settledMillis;
@@ -211,7 +212,12 @@ final class RatisPointHost implements AutoCloseable {
         this.peerPort = peerPort;
         this.newestGroups = map == null ? null : new NewestGroup(localId, ASK_DEADLINE);
         this.localId = localId;
-        this.tuning = tuning;
+        this.tuning = properties -> {
+            tuning.accept(properties);
+            if (firstTerm > 0) {
+                properties.setLong(RatisPointNode.FIRST_TERM_KEY, firstTerm);
+            }
+        };
         this.processStop = processStop;
         this.retireDeadline = retireDeadline;
         this.settledMillis = settledMillis;
@@ -364,6 +370,14 @@ final class RatisPointHost implements AutoCloseable {
         }
         started.close();
         throw new IllegalStateException("The host is closed or takes part in snapshots already");
+    }
+
+    /**
+     * The voters that are created from now on, and those whose first start was cut short, begin in this term
+     * ({@link ClusterMark#firstTerm}). It has no effect on voters that have a term.
+     */
+    void beginIn(long term) {
+        firstTerm = term;
     }
 
     /** Creates a new voter of a cluster without a keyspace map. Only tests have such clusters. */
