@@ -195,6 +195,8 @@ final class CheckpointPublisher implements AutoCloseable {
                         seen.add(publishedStamps.get(found.file));
                     }
                     unreadable.put(found.file, new NotRead(seen, String.valueOf(found.getMessage())));
+                } else {
+                    unreadableImage = image;
                 }
             }
         }
@@ -249,6 +251,8 @@ final class CheckpointPublisher implements AutoCloseable {
     private final Map<String, java.util.Set<CheckpointStage.Stamp>> damaged = new HashMap<>();
     /** The same for files that a read could not read, see {@link Pin#wasUnreadable}. */
     private final Map<String, NotRead> unreadable = new HashMap<>();
+    /** The last image whose read met an I/O error that names no file, or null. */
+    private String unreadableImage;
     private final AtomicLong generation = new AtomicLong();
     private IOException failure;
     private boolean closed;
@@ -630,6 +634,11 @@ final class CheckpointPublisher implements AutoCloseable {
             });
         }
         return found;
+    }
+
+    /** Whether a read of the published image met an I/O error. Nobody should read it again without need. */
+    synchronized boolean isUnreadable() {
+        return current != null && current.imageName().equals(unreadableImage) || !unreadableFiles().isEmpty();
     }
 
     /**

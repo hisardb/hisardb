@@ -281,9 +281,10 @@ class ReplaceDamagedImageIT {
             System.out.println("M2B-07 I/O error: " + said);
             assertTrue(said.contains("I/O error") && said.contains(table.getFileName().toString())
                     && said.contains(cluster.id(unreadable).toString()) && said.contains("It stays"), said);
+            assertTrue(said.contains("Its node can be stopped now"), said);
             assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED") || step.endsWith("RECOVERED")),
                     "nothing changed: " + steps);
-            assertEquals(leader, cluster.awaitLeader(A, -1), "the leadership does not move for nothing");
+            assertEquals(order.get(1), cluster.awaitLeader(A, -1), "the one with a whole image leads");
             assertEquals(RatisPointHost.State.SERVING, cluster.status(unreadable, A).state());
             cluster.put(A, "after", "x", 1_000);
             written.put("after", "x");
@@ -295,6 +296,114 @@ class ReplaceDamagedImageIT {
             cluster.recover(unreadable);
             cluster.awaitLeader(A, -1);
             replace(cluster, gone, LIMIT);
+            cluster.requireAll(A, written);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** The replaced voter can give an image, and the one with the I/O error comes before it in the group. */
+    @Test
+    void theRepairOfAVoterDoesNotStopTheOneWithAnIoError() throws Exception {
+        try (var cluster = started("automatic")) {
+            var order = cluster.groups.get(A).getPeers().stream().map(cluster.peers::indexOf).toList();
+            int unreadable = order.get(0);
+            int damaged = order.get(1);
+            cluster.lead(A, unreadable);
+            damage(cluster, damaged);
+            Files.setPosixFilePermissions(largestTable(cluster, unreadable), java.util.Set.of());
+            String said = assertThrows(Replacement.Unfinished.class,
+                    () -> replace(cluster, order.get(2), Duration.ofSeconds(25))).getMessage();
+            assertTrue(said.contains("I/O error"), said);
+            assertTrue(steps.contains(damaged + " " + RatisPointHost.Step.RECOVERED), "it got a whole image: " + steps);
+            assertFalse(steps.stream().anyMatch(step -> step.endsWith("ENDED")), "the group goes on: " + steps);
+            cluster.put(A, "after", "x", 1_000);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** A copy may be made while a voter that stays is silent, but not from an image with an I/O error. */
+    @Test
+    void anIoErrorIsReportedWhileTheOtherVoterIsSilent() throws Exception {
+        try (var cluster = started("automatic")) {
+            var order = cluster.groups.get(A).getPeers().stream().map(cluster.peers::indexOf).toList();
+            int unreadable = order.get(0);
+            cluster.lead(A, unreadable);
+            away(cluster, order.get(1));
+            var table = largestTable(cluster, unreadable);
+            Files.setPosixFilePermissions(table, java.util.Set.of());
+            String said = assertThrows(Replacement.Unfinished.class,
+                    () -> replace(cluster, order.get(2), Duration.ofSeconds(15))).getMessage();
+            assertTrue(said.contains("I/O error") && said.contains(table.getFileName().toString())
+                    && said.contains("The voter on " + cluster.id(order.get(1)) + " cannot be asked"), said);
+            cluster.put(A, "after", "x", 1_000);
+            assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /**
+     * After the repair the bad place has other content, so the voter needs an image from the only other one. That one can
+     * give it only if it knows all to be committed that this voter has applied.
+     */
+    @Test
+    void aLeaderWithAnIoErrorComesBackAfterARepairThatLostData() throws Exception {
+        try (var cluster = started("automatic")) {
+            var order = cluster.groups.get(A).getPeers().stream().map(cluster.peers::indexOf).toList();
+            int unreadable = order.get(0);
+            int gone = order.get(2);
+            cluster.lead(A, unreadable);
+            away(cluster, gone);
+            var table = largestTable(cluster, unreadable);
+            Files.setPosixFilePermissions(table, java.util.Set.of());
+            slowSync = 50;
+            var stop = new java.util.concurrent.atomic.AtomicBoolean();
+            var acknowledged = new java.util.concurrent.ConcurrentHashMap<String, String>();
+            var writers = new java.util.ArrayList<Thread>();
+            for (int w = 0; w < 6; w++) {
+                int writer = w;
+                writers.add(Thread.ofVirtual().start(() -> {
+                    for (int i = 1; !stop.get(); i++) {
+                        String key = "a-writer-" + writer + "-" + i % 20;
+                        long until = System.nanoTime() + java.util.concurrent.TimeUnit.MINUTES.toNanos(3);
+                        boolean done = false;
+                        while (!done && System.nanoTime() < until) {
+                            try {
+                                // It repeats the same write while the leadership moves and while the voter is away.
+                                cluster.put(A, key, "v" + i, 10_000 * (writer + 1) + i);
+                                done = true;
+                            } catch (Exception | AssertionError again) {
+                                java.util.concurrent.locks.LockSupport.parkNanos(50_000_000);
+                            }
+                        }
+                        acknowledged.put(key, done ? "v" + i : "no answer to v" + i);
+                    }
+                }));
+            }
+            String said = "";
+            try {
+                // It may also end with "the voters read their images". Then an operator repeats it.
+                for (int i = 0; i < 8 && !said.contains("Its node can be stopped now"); i++) {
+                    said = assertThrows(Replacement.Unfinished.class, () -> replace(cluster, gone, Duration.ofSeconds(5)))
+                            .getMessage();
+                }
+            } finally {
+                // Clients still write, so the last entries may be committed without anybody else knowing it.
+                away(cluster, unreadable);
+                stop.set(true);
+                slowSync = 0;
+            }
+            assertTrue(said.contains("Its node can be stopped now"), said);
+            assertEquals(List.of(), cluster.processStops);
+            Files.setPosixFilePermissions(table, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+            byte[] bytes = Files.readAllBytes(table);
+            bytes[bytes.length / 4] ^= 1;
+            Files.write(table, bytes);
+            cluster.recover(unreadable);
+            for (var writer : writers) {
+                writer.join();
+            }
+            replace(cluster, gone, LIMIT);
+            written.putAll(acknowledged);
+            assertTrue(acknowledged.size() > 20, "clients wrote: " + acknowledged.size());
             cluster.requireAll(A, written);
             assertEquals(List.of(), cluster.processStops);
         }

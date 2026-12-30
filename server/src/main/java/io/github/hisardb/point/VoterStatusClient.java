@@ -47,7 +47,8 @@ final class VoterStatusClient {
                     var answer = VoterStatusResponse.parseFrom(call.getValue().get());
                     answers.add(new LeaderHandover.Voter(call.getKey(), answer.getServing(),
                             answer.getReplayDebtBytes(), answer.getAppliedIndex(), answer.getSpaceNormal(),
-                            answer.getSyncNanos(), answer.getRoomForNextGroup()));
+                            answer.getSyncNanos(), answer.getRoomForNextGroup(),
+                            !answer.getImageUnreadable()));
                 } catch (ExecutionException | com.google.protobuf.InvalidProtocolBufferException missing) {
                     LOG.log(System.Logger.Level.INFO, requesterId + ": voter " + call.getKey()
                             + " did not say whether it can take over: " + missing.getMessage());

@@ -1477,7 +1477,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 .setServing(health().serving() && !stateMachine.installTryRunning())
                 .setReplayDebtBytes(replayDebt()).setAppliedIndex(applied)
                 .setSpaceNormal(space == null || space.level() == StorageSpace.Level.NORMAL)
-                .setSyncNanos(sync).setRoomForNextGroup(hasRoomForNextGroup()).build();
+                .setSyncNanos(sync).setRoomForNextGroup(hasRoomForNextGroup())
+                .setImageUnreadable(imageUnreadable()).build();
     }
 
     /**
@@ -1540,6 +1541,15 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             // It may have to give one to another voter.
             requestCheckpointQuietly();
         }
+        if (answer.state() == ImageRead.State.DAMAGED && wish.repair() != null && imageUnreadable()) {
+            // The disk may read as something else after its repair. Then this voter needs an image from a peer too.
+            boolean stays = leads();
+            synchronized (stateMachine) {
+                stays |= !isCommitted(wish.repair());
+            }
+            return new ImageRead.Answer(answer.state(), answer.damage(), answer.notRepaired() + (stays
+                    ? ". Do not stop its node yet" : ". Its node can be stopped now for a repair of the disk"));
+        }
         if (answer.state() != ImageRead.State.DAMAGED || !answer.notRepaired().isEmpty()) {
             return answer;
         }
@@ -1553,8 +1563,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         if (kept == null) {
             // Under the monitor, so that nothing is applied between the look and the fence.
             synchronized (stateMachine) {
-                if (currentTerm() != wish.repair().term()
-                        || stateMachine.appliedTermIndex().getIndex() > wish.repair().committed()) {
+                if (!isCommitted(wish.repair())) {
                     kept = "the leader does not know yet that all is committed which this voter has applied";
                 } else {
                     stateMachine.failStopDivision("A replacement needs a whole image here, and this one is damaged",
@@ -1566,6 +1575,16 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             return new ImageRead.Answer(answer.state(), answer.damage(), kept);
         }
         return new ImageRead.Answer(ImageRead.State.REPAIRING, answer.damage(), "");
+    }
+
+    /** Whether the leader of {@code known} knows all to be committed that this voter has applied. */
+    private boolean isCommitted(Replacement.Position known) throws IOException {
+        return currentTerm() == known.term() && stateMachine.appliedTermIndex().getIndex() <= known.committed();
+    }
+
+    /** Whether a read of the published image met an I/O error. */
+    boolean imageUnreadable() {
+        return publisher != null && publisher.isUnreadable();
     }
 
     /**

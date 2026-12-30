@@ -63,9 +63,9 @@ final class LeaderHandover {
 
     /** What a voter answered. {@code debt} is negative when it does not bound its debt. */
     record Voter(String id, boolean serving, long debt, long applied, boolean spaceNormal, long syncNanos,
-            boolean roomForNextGroup) {
+            boolean roomForNextGroup, boolean imageReadable) {
         Voter(String id, boolean serving, long debt, long applied, boolean spaceNormal, long syncNanos) {
-            this(id, serving, debt, applied, spaceNormal, syncNanos, true);
+            this(id, serving, debt, applied, spaceNormal, syncNanos, true, true);
         }
     }
 
@@ -411,13 +411,13 @@ final class LeaderHandover {
 
     /**
      * The preferred leader if it qualifies as any other voter does and its disk is no slower than this leader's. This
-     * leader is healthy and nothing presses, so the votes must also fit into the shortest election timeout. Between the
+     * leader is healthy and nothing presses, so the target's image must not have met an I/O error, and the votes must also fit into the shortest election timeout. Between the
      * two timeouts the target may need several rounds, and the group would have no leader meanwhile.
      */
     Optional<Voter> preferred(List<Voter> others, long ownSync, long committed) {
         long slowest = Math.max(PREFERRED_SYNC.toNanos(), ownSync > syncLimitNanos ? 0 : 2 * ownSync);
         return qualified(others, ownSync, committed, preference.syncLimit().toNanos()).filter(voter -> voter.id().equals(preference.voter())
-                && voter.syncNanos() <= slowest).findFirst();
+                && voter.imageReadable() && voter.syncNanos() <= slowest).findFirst();
     }
 
     /** One look at the hold, and one attempt if it is due. */
@@ -512,7 +512,8 @@ final class LeaderHandover {
             }
             long committed = node.committed();
             var others = node.ask(committed);
-            if (qualified(others, node.syncNanos(), committed, syncLimitNanos).noneMatch(each -> each.id().equals(voter))) {
+            if (qualified(others, node.syncNanos(), committed, syncLimitNanos).noneMatch(each -> each.id().equals(voter)
+                    && each.imageReadable())) {
                 return "it cannot take over now: " + others;
             }
             askedAt = now;
@@ -532,11 +533,12 @@ final class LeaderHandover {
 
     /**
      * The voter to hand over to: serving, with a debt below the mark, enough space, everything the leader had committed
-     * applied, and a fast sync. Enough voters must sync fast to elect it, this leader included.
+     * applied, and a fast sync. Enough voters must sync fast to elect it, this leader included. One whose image met an I/O
+     * error comes last: it stops at the next one, but this leader cannot work at all.
      */
     Optional<Voter> choose(List<Voter> others, long ownSync, long committed) {
-        return qualified(others, ownSync, committed, syncLimitNanos).min(Comparator.comparingLong(Voter::debt)
-                .thenComparing(Voter::id));
+        return qualified(others, ownSync, committed, syncLimitNanos).min(Comparator.comparing((Voter voter) -> !voter.imageReadable())
+                .thenComparingLong(Voter::debt).thenComparing(Voter::id));
     }
 
     private Stream<Voter> qualified(List<Voter> others, long ownSync, long committed, long limit) {

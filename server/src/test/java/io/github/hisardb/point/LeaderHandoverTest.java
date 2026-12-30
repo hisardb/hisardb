@@ -67,6 +67,9 @@ class LeaderHandoverTest {
         assertEquals(Optional.empty(), chosen(voter("b", 0, 100, SLOW), third), "its votes take too long");
         assertEquals(Optional.empty(), chosen(new Voter("b", false, 0, 100, true, FAST), third), "it does not serve");
         assertEquals(Optional.empty(), chosen(new Voter("b", true, 0, 100, false, FAST), third), "it is low on space");
+        var unreadable = new Voter("b", true, 0, 100, true, FAST, true, false);
+        assertEquals(Optional.of("c"), chosen(unreadable, voter("c", 1, 100, FAST)), "an I/O error in its image: the last one");
+        assertEquals(Optional.of("b"), chosen(unreadable, third), "but better than a leader that cannot work");
     }
 
     /** The cause of the handover that timed out: no candidate wins while the votes take longer than an election. */

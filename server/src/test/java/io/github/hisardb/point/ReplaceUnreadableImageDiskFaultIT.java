@@ -84,7 +84,7 @@ class ReplaceUnreadableImageDiskFaultIT {
                     "nothing changed: " + steps);
             cluster.put(A, "a-after", "x", 1_000);
             written.put("a-after", "x");
-            assertEquals(0, cluster.awaitLeader(A, -1));
+            assertEquals(leads ? 1 : 0, cluster.awaitLeader(A, -1), "the one with a whole image leads");
             assertEquals(List.of(), cluster.processStops);
 
             // The next image has the same table, and nobody forgets the error.
@@ -96,7 +96,12 @@ class ReplaceUnreadableImageDiskFaultIT {
             assertEquals(List.of(), cluster.processStops);
 
             if (leads) {
-                // The exception is only for the read of the image.
+                // The exception is only for the read of the image. An operator moves the leadership back, and a client reads.
+                var division = cluster.node(1, A).division();
+                division.getRaftServer().transferLeadership(new org.apache.ratis.protocol.TransferLeadershipRequest(
+                        org.apache.ratis.protocol.ClientId.randomId(), division.getId(), cluster.groupId(A), 1,
+                        cluster.id(unreadable), 5_000));
+                cluster.await(() -> cluster.awaitLeader(A, -1) == unreadable, "the voter leads again");
                 var node = cluster.node(unreadable, A);
                 for (var key : written.keySet()) {
                     try {

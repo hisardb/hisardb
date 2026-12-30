@@ -498,9 +498,14 @@ final class CheckpointStage {
         long total = 0;
         int count = 0;
         for (String name : sorted) {
-            Path file = data.resolve(name);
-            requireRegular(file);
-            total += Files.size(file);
+            try {
+                total += stamp(data.resolve(name)).size();
+            } catch (IOException failed) {
+                if (StorageErrors.isIoError(failed)) {
+                    throw new StorageErrors.Unreadable(name, null, failed);
+                }
+                throw failed;
+            }
             if (total > maxBytes || count++ == CheckpointManifest.MAX_FILES) {
                 throw new StorageErrors.CheckFailed("Checkpoint exceeds its file or size limit");
             }

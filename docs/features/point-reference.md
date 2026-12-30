@@ -930,7 +930,7 @@ Until a new voter has the state, its range has only two voters. So the voter get
 
 A checkpoint takes the tables that it keeps from the image before without reading them, and a voter that stays starts the next group from such an image. If both had a damaged table then, no automatic way back might be left. So the damage has to be found while the old group goes on ([ADR 0009](../adr/0009-checkpoint-off-the-apply-path.md#amendment-read-the-images-of-the-voters-that-stay-before-a-group-ends-m2b-07-december-30-2026), M2B-07).
 
-The leader asks both voters (`Replacement/CheckImage`), before the new voter copies the state and again before the group ends. Each one knows since when all files of its published image were read whole. If that is more than 10 minutes, or twice as long as its last read took, it reads the image next to its clients, and the command waits. Then:
+The leader asks both voters (`Replacement/CheckImage`), before the new voter copies the state and again before the group ends. If one does not answer, the state is copied from the other, and the group does not end yet. Each one knows since when all files of its published image were read whole. If that is more than 10 minutes, or twice as long as its last read took, it reads the image next to its clients, and the command waits. Then:
 
 | The images | What happens |
 | --- | --- |
@@ -944,7 +944,15 @@ A damaged voter restarts only once the leader has applied an entry of its own te
 
 A file that was found damaged stays known in later images that share it. It is forgotten when a compaction replaces it, or when the voter starts again, which reads the image.
 
-**An I/O error of this read** counts as damage and does not stop the process, unlike every other one ([ADR 0007](../adr/0007-local-storage-io-errors-fail-stop.md)). The voter goes on, and the command names the file and the error. The voter gives no image to another one and does not restart by itself, because a start that meets the error again is refused. Repair the disk, start the node again and repeat the command. Until then the first other operation that meets the error stops the process: a Get, a scan, a compaction, a copy for another voter, or the next checkpoint if the error is in the part of a table that it opens.
+**An I/O error of this read** counts as damage and does not stop the process, unlike every other one ([ADR 0007](../adr/0007-local-storage-io-errors-fail-stop.md)). The voter goes on, and the command names the file and the error. The voter gives no image to another one and hands the leadership over. It does not restart by itself, because a start that meets the error again is refused. To repair it:
+
+1. Repeat the command until it says that the node can be stopped now. If you stop the node earlier and the replaced voter is gone, the range may not come back: the other voter may not know yet that the last entries are committed.
+2. Stop the node, repair its disk and start it again. If the bad place reads as something else then, the voter takes an image from the other one.
+3. Repeat the command.
+
+If the message names "Too many open files", the disk is not the cause; raise the limit of the process and start it again.
+
+Until then the first other operation that meets the error stops the process: a Get, a scan, a compaction, or the next checkpoint if the error is in the part of a table that it opens.
 
 **While no voter has a whole image** the range still serves, but not for long. The first read, write or compaction that meets a damaged block stops that voter. It finds no peer that can give it a whole image, so it does not come back by itself. If the replaced voter is gone, the whole range stops then. The files of the live store stay on the disk, and the damaged image too unless a rebuild needs its space. HisarDB has no tool yet that takes the data out of them (M3-02).
 
@@ -961,7 +969,7 @@ A file that was found damaged stays known in later images that share it. It is f
 | None whole: refused; then a read stops the range, and neither voter comes back | `ReplaceDamagedImageIT` |
 | The leader is damaged and the replaced voter gone, while clients write to slow disks | `ReplaceDamagedImageIT` |
 | Rebuilds are off | `ReplaceDamagedImageIT` |
-| An I/O error in the image of a follower or the leader, also next to a damaged one; after a repair the command succeeds | `ReplaceDamagedImageIT`, with a real `EIO` `ReplaceUnreadableImageDiskFaultIT` |
+| An I/O error in the image of a follower or the leader, also next to a damaged one; after a repair, also one that lost data, the command succeeds | `ReplaceDamagedImageIT`, with a real `EIO` `ReplaceUnreadableImageDiskFaultIT` |
 | Damage after the read | `ReplaceVoterIT` |
 | Which reads count, and damage in later images | `ImageReadTest` |
 

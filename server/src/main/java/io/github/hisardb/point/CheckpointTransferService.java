@@ -223,6 +223,12 @@ final class CheckpointTransferService {
     private void fetch(CheckpointFetchRequest request, ServerCallStreamObserver<byte[]> out) {
         // A request that can only be refused, or that only asks for a newer capture, does not take the transfer slot.
         try {
+            if (publisher.isUnreadable()) {
+                // Reading it for somebody else would only meet the I/O error again and stop this process.
+                out.onError(Status.UNAVAILABLE.withDescription("The disk of this voter reports an I/O error in its"
+                        + " checkpoint").asRuntimeException());
+                return;
+            }
             var current = publisher.current();
             if (current.isEmpty() || current.get().index() < request.getMinimumIndex()) {
                 refuseOlder(out, request.getMinimumIndex());

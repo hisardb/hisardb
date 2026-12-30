@@ -45,13 +45,13 @@ message EndGroupRequest {
   // The Raft group whose state the new voter has copied in advance.
   bytes copied_group_id = 9;
   // Do not end the group. Only see that the voters that stay have whole images, and let a damaged one be replaced. The new
-  // voter asks for this when it cannot copy the state.
+  // voter asks for this before it copies the state.
   bool only_images = 10;
 }
 
 message EndGroupResponse {
   // The step that ended the group, in the form of the log. It may be the one of another replacement that came first.
-  // Empty if only the images were asked for, and they are whole.
+  // Empty if only the images were asked for, and those of all voters that answered are whole.
   bytes step = 1;
 }
 
