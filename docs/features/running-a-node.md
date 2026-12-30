@@ -54,7 +54,7 @@ memory:
 
 - **All nodes that the map or `peers.addresses` names have to answer.** If one does not within 30 s, the command names it and ends with code 1.
 - **It can be repeated.** After an interruption at any point, one more command finishes the work. Voters of an unfinished founding are thrown away first: no client was served by then.
-- Of two commands at once, one or both end with code 1. One more command finishes the work.
+- Give it on one node. Of two commands at once, one or both end with code 1, and one more command finishes the work.
 - On a cluster that is founded it creates nothing and only opens the nodes.
 - A node that was away at the end hears from the others that the cluster is founded, and opens.
 - **Never give it to bring back a cluster whose disks are all lost.** Nothing is left then that could tell the command so, and it founds the ranges anew, without their data.
@@ -85,7 +85,7 @@ A node is ready when
 
 So no node is ready before a second one runs, and one that lost its disk is not ready until another node has taken its voters. A voter that was replaced and one that is only prepared do not count. **A ready node stays ready** when a range loses its leader or another node goes away. It stops being ready when one of its voters stops serving, when a later group names it, and as soon as it is asked to stop.
 
-`hisardb status` asks all nodes. It prints what each node lacks and what the voters of each range do. **Its exit code is 0 only if one node may be stopped now:** every node that has a range is ready, every range has a leader, and each voter gets within 5 s to what its leader had committed. The last part finds a voter that gets nothing any more while its node stays ready. A leader that is just moving makes it 1 for a moment, so ask again.
+`hisardb status` asks all nodes. It prints what each node lacks and what the voters of each range do. **Its exit code is 0 only if one node may be stopped now:** every node that has a range is ready, every range has a leader, and each voter gets within 5 s to what its leader had committed. The last part finds a voter that gets nothing any more while its node stays ready. It compares log entries, so it cannot see that in a range to which nothing was written since. A leader that is just moving makes it 1 for a moment, so ask again.
 
 ## Restart all nodes
 

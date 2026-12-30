@@ -544,4 +544,30 @@ class NodeProgramIT {
             assertFalse(Files.exists(directory.resolve("data-0")));
         }
     }
+
+    /** The node keeps its voters and serves as soon as the port is free. */
+    @Test
+    void aClientPortThatIsTakenWhenTheClusterOpensEndsNoNode() throws Exception {
+        configure();
+        for (int n = 0; n < NODES; n++) {
+            nodes[n] = launch("run", n);
+        }
+        for (int n = 0; n < NODES; n++) {
+            await(n, "serves no clients until the cluster is founded", 0);
+        }
+        try (var taken = new ServerSocket()) {
+            taken.setReuseAddress(true);
+            try {
+                taken.bind(new java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), clientPorts[2]));
+            } catch (java.net.BindException kept) {
+                org.junit.jupiter.api.Assumptions.abort("Here nobody can take a port that the node holds: " + kept);
+            }
+            assertEquals(1, command("found", 0), () -> said(0));
+            assertTrue(said(0).contains("node-2=") && said(0).contains("cannot serve clients"), said(0));
+            assertTrue(nodes[2].isAlive(), () -> text(2));
+        }
+        await(2, " serves clients on ", 0);
+        awaitReady();
+        awaitStatus(0, 0);
+    }
 }

@@ -87,7 +87,10 @@ public final class NodeRuntime {
     private volatile Server clients;
     private volatile ClusterFounding founding;
     private volatile NodeStatus status;
-    /** Keeps the port of the clients for this node, without listening, until it serves them. Guarded by this. */
+    /**
+     * Bound to the port of the clients, without listening, until the node serves them. It finds a process that listens there
+     * at the start. On Linux another one can still take the port later. Guarded by this.
+     */
     private java.net.Socket clientPort;
     /** Guarded by this. */
     private boolean triesToServe;
@@ -243,8 +246,14 @@ public final class NodeRuntime {
                 clientPort.close();
                 clientPort = null;
             }
-            clients = listen("clients on port " + settings.clientPort(),
-                    () -> host.serve(Clock.systemUTC(), settings.clientPort()));
+            try {
+                clients = host.serve(Clock.systemUTC(), settings.clientPort());
+            } catch (IOException failed) {
+                // It touches no file. On Linux the failure of gRPC is no SocketException, and it is not kept as the cause,
+                // which would count as an I/O error of the disk.
+                throw new StorageErrors.CheckFailed("The node cannot listen for clients on port " + settings.clientPort()
+                        + ": " + failed + (failed.getCause() == null ? "" : ", " + failed.getCause()));
+            }
         } catch (IOException failed) {
             if (!triesToServe) {
                 triesToServe = true;
@@ -460,7 +469,7 @@ public final class NodeRuntime {
             for (long left = STOP_LIMIT.toNanos(); left > 0; left = until - System.nanoTime()) {
                 java.util.concurrent.locks.LockSupport.parkNanos(left);
             }
-            exit(STOP_TOOK_TOO_LONG);
+            exit(failedWhileStopping == null ? STOP_TOOK_TOO_LONG : FAIL_STOP);
         });
         var told = status;
         if (told != null) {
@@ -485,7 +494,14 @@ public final class NodeRuntime {
             serving.shutdownNow().awaitTermination(1, TimeUnit.SECONDS);
         }
         long closing = System.nanoTime();
-        opened.closeVoters(CLOSE_AT_ONCE);
+        try {
+            opened.closeVoters(CLOSE_AT_ONCE);
+        } catch (IOException | RuntimeException failure) {
+            if (failedWhileStopping != null) {
+                failure.addSuppressed(failedWhileStopping);
+            }
+            throw failure;
+        }
         LOG.log(System.Logger.Level.INFO, "The node " + settings.node() + " closed its voters in "
                 + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closing) + " ms");
         var ioError = failedWhileStopping;

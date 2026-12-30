@@ -142,6 +142,49 @@ class NodeStatusIT {
         }
     }
 
+    /** Under writes the followers are always a few entries behind the leader, so the command has to wait for them. */
+    @Test
+    void aNodeWithoutARangeThatIsAwayIsInNobodysWayUnderWrites() throws Exception {
+        try (var cluster = new HostCluster(directory, 2, HostCluster::installing, "m")) {
+            cluster.startAll();
+            cluster.openSpare();
+            for (int host = 0; host <= SPARE; host++) {
+                watch(cluster, host);
+            }
+            awaitReady(cluster, 0, 1, 2, SPARE);
+            stop(cluster, SPARE);
+            var over = new java.util.concurrent.atomic.AtomicBoolean();
+            var writers = new ArrayList<java.util.concurrent.CompletableFuture<Void>>();
+            for (int w = 0; w < 4; w++) {
+                int from = 1 + w * 100_000;
+                writers.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                    for (int i = from; !over.get(); i++) {
+                        try {
+                            cluster.fill(A, i, 1, 100, new TreeMap<>());
+                        } catch (Exception failed) {
+                            throw new AssertionError(failed);
+                        }
+                    }
+                }));
+            }
+            int yes = 0;
+            try {
+                for (int question = 0; question < 20; question++) {
+                    yes += mayStop(0) ? 1 : 0;
+                }
+            } finally {
+                over.set(true);
+            }
+            for (var writer : writers) {
+                writer.get(60, java.util.concurrent.TimeUnit.SECONDS);
+            }
+            // A leadership may move once.
+            assertTrue(yes >= 15, yes + " of 20, last: " + told);
+        } finally {
+            closeAll();
+        }
+    }
+
     /** Its node was ready, and it stays so. But without another one the range would have no majority. */
     @Test
     void noNodeMayStopWhileAFollowerGetsNothing() throws Exception {

@@ -196,6 +196,10 @@ final class NodeStatus implements AutoCloseable {
                 && voter.applied() >= index;
     }
 
+    private static boolean allAnswer(Map<String, Answer> answers, Collection<String> nodes) {
+        return nodes.stream().allMatch(node -> answers.containsKey(node) && answers.get(node).voters() != null);
+    }
+
     private boolean allHaveApplied(Map<String, Answer> answers, Map<UUID, Long> committed) {
         return committed.entrySet().stream().allMatch(range -> host.places().at(range.getKey()).nodes().stream()
                 .allMatch(node -> hasApplied(answers, range.getKey(), node, range.getValue())));
@@ -207,17 +211,18 @@ final class NodeStatus implements AutoCloseable {
      * this began. A node stays ready while one of its voters gets nothing any more, so the last part is needed too.
      */
     boolean tell(Consumer<String> say) throws InterruptedException {
+        var needed = new TreeSet<String>();
+        map.ranges().forEach(range -> needed.addAll(host.places().at(range.groupId()).nodes()));
         var answers = askAll();
         var committed = committed(answers);
         // The others learn of the last writes a moment later.
         for (long until = System.nanoTime() + FOLLOW.toNanos(); System.nanoTime() < until
-                && answers.values().stream().allMatch(answer -> answer.voters() != null)
-                && !allHaveApplied(answers, committed);) {
+                && allAnswer(answers, needed) && !allHaveApplied(answers, committed);) {
             Thread.sleep(100);
             answers = askAll();
+            // A range may have had no leader before.
+            committed(answers).forEach(committed::putIfAbsent);
         }
-        var needed = new TreeSet<String>();
-        map.ranges().forEach(range -> needed.addAll(host.places().at(range.groupId()).nodes()));
         boolean good = true;
         for (String node : needed) {
             answers.putIfAbsent(node, new Answer(List.of("its address is not known"), null));
