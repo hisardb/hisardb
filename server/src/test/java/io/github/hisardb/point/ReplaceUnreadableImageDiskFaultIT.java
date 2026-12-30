@@ -91,7 +91,8 @@ class ReplaceUnreadableImageDiskFaultIT {
             cluster.node(unreadable, A).takeCheckpoint(30).orElseThrow();
             said = assertThrows(Replacement.Unfinished.class, () -> replace(cluster, gone, Duration.ofSeconds(8)))
                     .getMessage();
-            assertTrue(said.contains("Input/output error") && said.contains("It stays"), said);
+            // The other voter may just read its image again, so the last obstacle differs.
+            assertTrue(said.contains("Input/output error"), said);
             assertEquals(List.of(), cluster.processStops);
 
             if (leads) {

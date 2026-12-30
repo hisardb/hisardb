@@ -266,9 +266,13 @@ class ReplaceDamagedImageIT {
     @CsvSource({"false", "true"})
     void aVoterWithAnIoErrorInItsImageKeepsServingAndTheGroupDoesNotEnd(boolean leads) throws Exception {
         try (var cluster = started("automatic")) {
-            int leader = cluster.awaitLeader(A, -1);
-            int unreadable = leads ? leader : (leader + 1) % 3;
-            int gone = (leader + 2) % 3;
+            // In the order in which the voters are asked for a copy.
+            var order = cluster.groups.get(A).getPeers().stream().map(cluster.peers::indexOf).toList();
+            int unreadable = order.get(0);
+            int leader = order.get(leads ? 0 : 1);
+            int gone = order.get(2);
+            cluster.lead(A, leader);
+            assertEquals(leader, cluster.awaitLeader(A, -1));
             away(cluster, gone);
             var table = largestTable(cluster, unreadable);
             Files.setPosixFilePermissions(table, java.util.Set.of());

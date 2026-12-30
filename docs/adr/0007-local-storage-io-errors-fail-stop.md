@@ -66,6 +66,7 @@ The first version of this ADR counted only EIO, recognized by the C library's te
    - **Corruption reported by RocksDB** (`Corruption`) keeps its path's handling until ADR 0008 is decided. A corrupt block under a scan fences, and in committed application it fails stop through ADR 0006 decision 6.
    - **State:** an interruption, a closed channel, a closing or fenced component, or a RocksDB shutdown is not a device error.
    - **The node's own close.** A failure to release the checkpoint publisher's lock at close is dropped, a Raft log failure during an orderly close only fences, and a fail stop started from another thread (decision 5) does nothing once the node closes itself or has already failed stop. The process is ending, the kernel releases the lock, and the next start verifies the voter.
+   - **The read of an image before a group ends** ([ADR 0009](0009-checkpoint-off-the-apply-path.md#amendment-read-the-images-of-the-voters-that-stay-before-a-group-ends-m2b-07-december-30-2026), M2B-07; maintainer decision, December 30, 2026): an I/O error of this read alone does not stop the process. The voter goes on, its image counts as damaged, and the group does not end. If the replaced voter is gone, a stop would take the whole range down, and the start after it would be refused for the same error. Every other read of the same file fails stop as before.
 4. **Paths.**
 
    | Path | Before M1-04g | Now |
@@ -76,6 +77,7 @@ The first version of this ADR counted only EIO, recognized by the C library's te
    | Pruning superseded checkpoint images | ignored | an I/O error fences the publisher and fails stop; other failures are left to the next prune |
    | Scan page read | fence | an I/O error fails stop; corruption and validation failures fence |
    | Serving a checkpoint transfer (reading the published image) | `INTERNAL` to the requester | an I/O error fails stop; a requester that goes away is not a storage error |
+   | Reading the published image before a group ends (M2B-07) | (did not exist) | an I/O error counts as damage of the image, see decision 3; the voter goes on |
    | Follower install: staging the fetched image, writing the install record, publishing | retried after a backoff, unless ambiguous | an I/O error fails stop; transfer, space and validation failures are retried |
    | Install record retirement while applying | retried with the next entry | an I/O error fails stop |
    | Retiring the generation an install replaced | recorded | an I/O error fails stop |

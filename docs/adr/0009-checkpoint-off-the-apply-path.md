@@ -385,6 +385,12 @@ The stalled restart found by test 7 was followed up separately as M1-16. It was 
 3. **One is repaired after the other.** The leader lets a damaged voter restart and take a base from a peer only if another voter has just read its own image without a fault: the read began at most a minute ago, or twice as long as it took. The leader must also have applied an entry of its own term, and the damaged voter nothing that the leader does not know to be committed. Otherwise a peer that is left alone could give no base that holds what the damaged voter has applied, and the range would never come back (found by the independent review). So a leader that is damaged hands its role over first. After that the replacement goes on by itself.
 4. **If no voter has a whole image, the group does not end.** The command says which files are damaged on which node, and what that means: the old group still serves, but the first operation that meets a damaged block stops that voter, and it cannot come back by itself, because no peer can give it a whole base. If the replaced voter is gone, the range has then lost its majority and stops as a whole.
 
+5. **An I/O error of this read counts as damage and does not stop the process** (maintainer decision, December 30, 2026, an exception to [ADR 0007](0007-local-storage-io-errors-fail-stop.md) for this read only).
+   - The voter goes on and reports the error. Its image is no source for another voter, and the group does not end.
+   - The voter does not restart to get another image, because a start that meets the error again is refused. An operator has to repair the disk and start the node again.
+   - The error stays known in later images that share the file, until a compaction replaces it or the voter starts again. A disk that answers again proves nothing.
+   - The leader now looks at the images before the copy in advance, and again before the end. The voter that gives the copy reads the same files, and there an I/O error stops it as before.
+
 **What stays.** The read after the start (point 4 of the amendment above), and every check at a transfer.
 
 **What it costs.**
