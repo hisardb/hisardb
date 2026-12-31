@@ -1,6 +1,6 @@
 # M3-12: partition keys and a map made from a number of ranges
 
-**Status:** proposal, December 31, 2026. **The maintainer has not decided.** Nothing of it is built.
+**Status:** proposal, December 31, 2026. **The maintainer has not decided.** Nothing of it is built. The [draft of ADR 0016](../adr/0016-collections.md) compares it with collections and recommends those.
 
 **Question.** May a client hash a part of the key, so that load spreads while the database stays range-based? And may a new cluster make its [keyspace map](../adr/0012-placement-and-ownership.md) from the number of ranges alone? What has to be fixed before the first release?
 
