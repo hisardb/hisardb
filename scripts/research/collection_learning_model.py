@@ -157,7 +157,9 @@ def steps(state, without, falls, deletes, most, loses, numbers):
             return (changes, ever, confirmed, groups[:n] + (new,) + groups[n + 1:], read | told, sent, writes0, data0,
                     fell, lost)
         for collection, had in read:
-            if (starts(had, taken) or without == "after the deletions" or without == "same past" and len(had) >= len(taken)) and collection[0] not in {c[0] for c in defs}:
+            may = (starts(had, taken) or without == "after the deletions"
+                   or without == "same past" and len(had) >= len(taken))
+            if may and collection[0] not in {c[0] for c in defs}:
                 yield changed(defs | {collection}, taken, writes, data)
             if (not numbers or collection in defs) and collection not in writes and (collection, collection) not in data:
                 yield changed(defs, taken, writes | {collection}, data)
