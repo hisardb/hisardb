@@ -54,6 +54,7 @@ public final class CollectionCountProbe {
             }
         }) {
             cluster.startAll();
+            cluster.bootstrap();
             System.out.println(label + "live heap of the nodes when empty, MiB: " + heaps(cluster));
             var used = new ArrayList<Used>();
             try (var client = open(cluster)) {

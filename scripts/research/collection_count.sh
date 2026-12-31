@@ -9,6 +9,6 @@ mkdir -p $work/classes $work/data
 ( cd $here && mvn -B -o -q -pl server -am test-compile dependency:build-classpath -Dmdep.outputFile=$work/cp.txt )
 classpath=$work/classes:$here/server/target/test-classes:$here/server/target/classes:$(cat $work/cp.txt)
 javac -d $work/classes -cp $classpath $here/scripts/research/CollectionCountProbe.java
-java --enable-native-access=ALL-UNNAMED -Xmx1g -Dhisardb.point.storage.reserve-bytes=524288000 \
-  -Dhisardb.point.storage.headroom-bytes=67108864 -Dhisardb.point.replay-debt.max-bytes=67108864 \
+java --enable-native-access=ALL-UNNAMED -Xmx1g -Dhisardb.point.storage.reserve-bytes=603979776 \
+  -Dhisardb.point.storage.headroom-bytes=67108864 -Dhisardb.point.replay-debt.max-bytes=109051904 \
   -cp $classpath io.github.hisardb.point.CollectionCountProbe $work/data $2 $3

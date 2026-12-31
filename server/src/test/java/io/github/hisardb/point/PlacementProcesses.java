@@ -417,6 +417,10 @@ abstract class PlacementProcesses implements AutoCloseable {
             }
             return -1;
         }
+        if (CollectionCatalog.COLLECTION_REFUSED.equals(reason)) {
+            // Also from a node that is about to die: its definitions do not fit what the first group says.
+            throw new AssertionError("A definition was refused: " + answer.getStatus(), answer);
+        }
         if (map.numbered() && CollectionCatalog.COLLECTION_UNKNOWN.equals(reason)) {
             // A node that is behind. Only the leader of the first group knows better.
             return -1;

@@ -9,6 +9,7 @@ import io.github.hisardb.point.LinearizableHistory.Kind;
 import io.github.hisardb.point.LinearizableHistory.Operation;
 import io.github.hisardb.v1.DeleteRequest;
 import io.github.hisardb.v1.GetRequest;
+import io.github.hisardb.v1.ListCollectionsRequest;
 import io.github.hisardb.v1.PutRequest;
 import io.github.hisardb.v1.Route;
 import io.github.hisardb.v1.ScanRequest;
@@ -156,13 +157,18 @@ class PlacementHistoryStormIT {
             random = new Random(seed);
         }
 
-        /** The devices of {@link VoterDisks#powerLoss} are small. */
+        /** The devices of {@link VoterDisks#powerLoss} are small. For a small volume, a run by hand gives the same. */
         @Override
         List<String> options(int node) {
-            return !disks.cutsPower() ? List.of() : List.of(
-                    "-D" + RatisPointNode.STORAGE_RESERVE_KEY + "=" + (440L << 20),
-                    "-D" + RatisPointNode.STORAGE_HEADROOM_KEY + "=" + (64L << 20),
-                    "-Dhisardb.point.replay-debt.max-bytes=" + (64L << 20));
+            var limits = new TreeMap<String, String>();
+            if (disks.cutsPower()) {
+                limits.put(RatisPointNode.STORAGE_RESERVE_KEY, Long.toString(440L << 20));
+                limits.put(RatisPointNode.STORAGE_HEADROOM_KEY, Long.toString(64L << 20));
+                limits.put(RatisPointNode.REPLAY_DEBT_MAX_KEY, Long.toString(64L << 20));
+            }
+            System.getProperties().stringPropertyNames().stream().filter(name -> name.startsWith("hisardb.point."))
+                    .forEach(name -> limits.put(name, System.getProperty(name)));
+            return limits.entrySet().stream().map(limit -> "-D" + limit.getKey() + "=" + limit.getValue()).toList();
         }
 
         @Override
@@ -316,6 +322,7 @@ class PlacementHistoryStormIT {
             }
             if (map.numbered()) {
                 requireEqualKeys(operations);
+                requireAllListed();
             }
             long returns = oneLeaderPerTerm();
             System.out.println("PLACEMENT seed=" + seed + " moves to a preferred leader=" + returns);
@@ -328,6 +335,25 @@ class PlacementHistoryStormIT {
                     "no node died while a voter was replaced");
             assertTrue(unknown > 0 && resent.sum() > 0 && hints.sum() > 0, "outcomes were unknown, mutations were sent"
                     + " again and nodes named the leader");
+        }
+
+        /** Every acknowledged creation is there, with its ID. One whose answer never came can be there too. */
+        private void requireAllListed() throws Exception {
+            var request = ListCollectionsRequest.newBuilder().setClusterIncarnation(map.incarnation()).build();
+            until(() -> {
+                var process = nodes.get(leaderOf(0));
+                try {
+                    var listed = new TreeMap<String, ByteString>();
+                    process.collections().withDeadlineAfter(5, TimeUnit.SECONDS).listCollections(request)
+                            .getCollectionsList().forEach(one -> listed.put(one.getName(), one.getId()));
+                    collections.forEach(made -> assertEquals(made.identity(), listed.remove(made.name()), made.name()));
+                    assertTrue(listed.size() <= 1, "nobody created " + listed.keySet());
+                    return true;
+                } catch (StatusRuntimeException unanswered) {
+                    requireUsual(process, unanswered, 0);
+                    return false;
+                }
+            }, "the first group lists the collections");
         }
 
         /** That the run was worth something: the same key was written in several collections, also in one group. */
