@@ -222,7 +222,7 @@ It copies the state while the range goes on, lets the range go on in a new group
 
 **Delete what is left.** A voter that was replaced on a node that still runs keeps its data and uses space. `hisardb delete <configuration file> <range ID>` on that node deletes it, also if it did not start, and also one that was only prepared by a command that nobody wants to finish. It refuses while the range needs the voter or may need it, for example until the new group has committed an entry. Then try again a little later.
 
-**A voter that does not start.** The log of its node says why, and `status` says that the node has no voter of the range. First deal with the reason: often no file is damaged, for example if the volume is refused or no other voter can be reached. If the voter is damaged for good, replace it on another node and then delete it on this one. To use the same node:
+**A voter that does not start.** The log of its node says why, and `status` says that the node has no voter of the range. After an I/O error the whole node ends, at every start. First deal with the reason: often no file is damaged, for example if the volume is refused or no other voter can be reached. If the voter is damaged for good, replace it on another node and then delete it on this one. If `delete` says that the directory itself is damaged, or if the node ends at every start, do steps 1 and 2 instead. To use the same node, do all four:
 
 1. `hisardb status` must show that **the other two voters of the range serve** in its present group. Otherwise stop here: this voter may have the only other copy of the state. **Never do this on two nodes at once.**
 2. Stop the node, move the directory `voters/<range ID>` in its data directory away, and start the node.

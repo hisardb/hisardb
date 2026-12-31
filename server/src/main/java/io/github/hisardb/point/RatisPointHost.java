@@ -909,6 +909,12 @@ final class RatisPointHost implements AutoCloseable {
      */
     private void deleteUnopened(Voter voter) throws IOException, InterruptedException {
         if (!java.nio.file.Files.exists(voter.directory().resolve(RangeDirectory.RECORD))) {
+            try (var left = java.nio.file.Files.exists(voter.directory()) ? java.nio.file.Files.list(voter.directory()) : null) {
+                if (left != null && left.anyMatch(file -> !file.endsWith(RangeDirectory.LOCK_FILE))) {
+                    throw new StorageErrors.CheckFailed("The voter is kept: its directory " + voter.directory()
+                            + " is not empty, and the record of the groups that it was in is missing");
+                }
+            }
             throw new IllegalArgumentException("The node has no voter of the range "
                     + voter.group().getGroupId().getUuid());
         }
@@ -2328,6 +2334,11 @@ final class RatisPointHost implements AutoCloseable {
             try {
                 if (ending != null) {
                     retire(ending, ending.logOpen() ? (Long) System.nanoTime() : instance.logOpenAt);
+                }
+                var known = range.newest();
+                if (known != null) {
+                    // The others do not hear of a voter that did not start, and so this node may not know its steps.
+                    places.learn(known);
                 }
                 var newest = places.newest(groupId().getUuid());
                 if (newest != null) {

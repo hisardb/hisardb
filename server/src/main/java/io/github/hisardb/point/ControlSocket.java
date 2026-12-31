@@ -118,18 +118,23 @@ public final class ControlSocket implements AutoCloseable {
                         gone::get);
             } catch (Throwable failed) {
                 LOG.log(System.Logger.Level.WARNING, "The command '" + command + "' failed", failed);
-                lines.offer(SAYS + String.valueOf(failed.getMessage()).replace('\n', ' '));
+                addLast(lines, SAYS + String.valueOf(failed.getMessage()).replace('\n', ' '));
                 status = 1;
             }
-            while (!lines.offer(ENDS + status)) {
-                lines.poll();
-            }
+            addLast(lines, ENDS + status);
             writer.join();
         } catch (InterruptedException impossible) {
             Thread.currentThread().interrupt();
         } catch (IOException gone) {
             // The caller went away.
             LOG.log(System.Logger.Level.DEBUG, "The caller of a command is gone", gone);
+        }
+    }
+
+    /** What must arrive if anything does. Others make room for it. */
+    private static void addLast(BlockingQueue<String> lines, String line) {
+        while (!lines.offer(line)) {
+            lines.poll();
         }
     }
 
