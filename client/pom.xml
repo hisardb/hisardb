@@ -11,6 +11,11 @@
     </parent>
     <artifactId>hisardb-client</artifactId>
 
+    <properties>
+        <!-- Programs of others run it. The server needs Java 25. -->
+        <maven.compiler.release>17</maven.compiler.release>
+    </properties>
+
     <!-- Its tests are in the server module, which has the nodes and the certificates for them. -->
     <dependencies>
         <dependency>
@@ -24,4 +29,26 @@
             <version>${grpc.version}</version>
         </dependency>
     </dependencies>
+
+    <build>
+        <plugins>
+            <!-- All that a program of a client needs, for the test that runs one with Java 17. -->
+            <plugin>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>classpath-of-clients</id>
+                        <phase>test-compile</phase>
+                        <goals>
+                            <goal>build-classpath</goal>
+                        </goals>
+                        <configuration>
+                            <includeScope>runtime</includeScope>
+                            <outputFile>${project.build.directory}/classpath</outputFile>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
 </project>

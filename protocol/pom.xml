@@ -11,6 +11,11 @@
     </parent>
     <artifactId>hisardb-protocol</artifactId>
 
+    <properties>
+        <!-- Programs of others run it. The server needs Java 25. -->
+        <maven.compiler.release>17</maven.compiler.release>
+    </properties>
+
     <dependencies>
         <dependency>
             <groupId>com.google.protobuf</groupId>

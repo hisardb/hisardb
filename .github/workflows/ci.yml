@@ -93,12 +93,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up JDK 25 and the Maven dependency cache
+      # The last one that is named builds and runs everything. Programs of clients may have Java 17 (M3-11).
+      - name: Set up JDK 17 and 25 and the Maven dependency cache
         id: java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: '25'
+          java-version: |
+            17
+            25
           cache: maven
           # Whichever workflow finishes first saves the cache for both, so both must resolve the same plugins ("clean"
           # included): one that is missing is fetched from Maven Central in every run, which fails at its rate limit.
@@ -124,6 +127,8 @@ jobs:
           getconf GNU_LIBC_VERSION
           java -version
           mvn -v
+          "$JAVA_HOME_17_X64/bin/java" -version
+          echo "HISARDB_JAVA_17_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
 
       # A name in PART_1, PART_3 or PART_4 without a test would be left out of part 2 and found in neither.
       - name: Check the split

@@ -5,7 +5,7 @@ HisarDB is an open-source, cloud-native ordered key-value database. Range scans 
 ## Non-negotiable rules
 - Prioritize correctness, durability, consistency, availability, performance, scalability and operational simplicity, in that order. Never weaken a documented guarantee silently.
 - Challenge questionable requirements or designs directly, with evidence, alternatives and consequences. Do not manufacture objections or agree merely to please the maintainer.
-- Use Java 25, Maven, Apache Ratis, RocksDB JNI, gRPC, Protobuf and YAML. Target Kubernetes/OpenShift. Changes to this baseline, product direction or consistency guarantees require maintainer approval.
+- Use Java 25 (the modules `client` and `protocol` run on Java 17 too), Maven, Apache Ratis, RocksDB JNI, gRPC, Protobuf and YAML. Target Kubernetes/OpenShift. Changes to this baseline, product direction or consistency guarantees require maintainer approval.
 - In normal replicated operation, mutations must go through committed Raft entries and deterministic state-machine application. Explicitly design recovery, snapshot installation and crash consistency; no bypass write paths.
 - Never claim a feature, guarantee, passing test or performance result without evidence. Identify assumptions, unverified claims and blocked checks.
 - Do not include private strategy, secrets, credentials or nonpublic business context in repository artifacts or external research queries.

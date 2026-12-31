@@ -59,7 +59,7 @@ public final class Certificates {
         var all = certificate.getSubjectAlternativeNames();
         if (all != null) {
             for (var name : all) {
-                if (name.getFirst().equals(DNS_NAME) && name.get(1) instanceof String text) {
+                if (name.get(0).equals(DNS_NAME) && name.get(1) instanceof String text) {
                     names.add(text);
                 }
             }

@@ -2,6 +2,8 @@
 
 Run `mvn clean verify` at the repository root with JDK 25 and Maven 3.9 or later. Maven generates the Java messages and gRPC stubs from [point.proto](../../protocol/src/main/proto/hisardb/v1/point.proto) and packages them in `protocol/target/hisardb-protocol-0.1.0-SNAPSHOT.jar`. The protocol module is independent of the server, consensus and storage. Build-time executables are selected for the build host. The official gRPC Java compiler executable for Linux uses glibc. [gRPC Java build guidance](https://github.com/grpc/grpc-java/tree/v1.86.0#generated-code)
 
+The modules `protocol` and `client` compile for Java 17, because programs of others run them; everything else needs Java 25. `NodeProgramIT.aProgramOfAClientRunsWithJava17` starts a program that has only these two modules and their dependencies, and checks the format of all their classes. It uses the Java in `HISARDB_JAVA_17_HOME`, as CI does. Without that variable it uses the Java of the build, so it does not show that Java 17 works.
+
 ## Initial build versions
 
 | Component | Version | Use |

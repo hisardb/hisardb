@@ -2,7 +2,7 @@
 
 A client uses the generated gRPC stubs of [point.proto](../../protocol/src/main/proto/hisardb/v1/point.proto). This page is about the connection: how a client proves who it is, and how it knows that it talks to a node. What the calls do is in the [point API](../specifications/point-api.md). The decisions are in [ADR 0015](../adr/0015-nodes-on-separate-hosts.md#4-clients-need-tls-and-a-certificate), decision 4.
 
-**There is no client library yet** that finds the right node and repeats a call. The Java module `hisardb-client` only connects.
+**There is no client library yet** that finds the right node and repeats a call. The Java module `hisardb-client` only connects. It needs Java 17 or later.
 
 ## Certificates
 

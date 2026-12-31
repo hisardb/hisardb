@@ -52,7 +52,7 @@ public final class NodeChannels implements AutoCloseable {
             return;
         }
         authorities = tls.files().loaded().authorities;
-        thread = Thread.ofPlatform().daemon().name("hisardb-client-certificates").start(() -> {
+        thread = new Thread(() -> {
             try {
                 while (true) {
                     TimeUnit.NANOSECONDS.sleep(LOOK.toNanos());
@@ -66,7 +66,9 @@ public final class NodeChannels implements AutoCloseable {
             } catch (InterruptedException closed) {
                 // Nobody needs the files any more.
             }
-        });
+        }, "hisardb-client-certificates");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     private static void check(String node, String place, boolean tls) {

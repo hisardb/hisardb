@@ -864,6 +864,99 @@ class NodeProgramIT {
         }
     }
 
+    /** The Java that a client may have. Without the variable it is the one of the test, as on a computer with only that. */
+    private static String javaOfClients() {
+        String home = System.getenv("HISARDB_JAVA_17_HOME");
+        return Path.of(home == null || home.isEmpty() ? System.getProperty("java.home") : home, "bin", "java").toString();
+    }
+
+    /** M3-11: a program that has only the two modules for clients and what they need, also while its files change. */
+    @Test
+    void aProgramOfAClientRunsWithJava17() throws Exception {
+        var client = Path.of("..", "client", "target").toAbsolutePath().normalize();
+        var needed = new ArrayList<>(List.of(client.resolve("classes").toString(), client.resolve("test-classes").toString()));
+        needed.addAll(List.of(Files.readString(client.resolve("classpath")).strip().split(java.io.File.pathSeparator)));
+        for (String each : needed) {
+            assertRunsWithJava17(Path.of(each));
+        }
+        var ofClients = TestCertificates.ca();
+        var ofNodes = TestCertificates.ca();
+        certifyAll(TestCertificates.ca(), ofClients, ofNodes);
+        configure();
+        found(0);
+        awaitReady();
+        var output = directory.resolve("client-program.log");
+        var command = new ArrayList<>(List.of(javaOfClients(), "-cp", String.join(java.io.File.pathSeparator, needed),
+                "io.github.hisardb.client.ClientProgram", directory.resolve("client.crt").toString(),
+                directory.resolve("client.key").toString(), directory.resolve("nodes.crt").toString(),
+                HexFormat.of().formatHex(map.incarnation().toByteArray())));
+        for (int n = 0; n < NODES; n++) {
+            command.add("node-" + n + "=localhost:" + clientPorts[n]);
+        }
+        var program = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile()).start();
+        started.add(program);
+        awaitProgram(program, output, "wrote and read");
+        if (System.getenv("HISARDB_JAVA_17_HOME") != null) {
+            assertTrue(Files.readString(output).contains("runs with Java 17\n"), Files.readString(output));
+        }
+        // Another certificate of the client, and another CA of the nodes.
+        var nextOfNodes = TestCertificates.ca();
+        trust("nodes", ofNodes, nextOfNodes);
+        certify("client", ofClients.issue("me").usages(TestCertificates.CLIENTS));
+        Thread.sleep(12_000);
+        for (int n = 0; n < NODES; n++) {
+            certify("serving-" + n, nextOfNodes.issue("node-" + n).usages(TestCertificates.SERVERS));
+        }
+        for (int n = 0; n < NODES; n++) {
+            await(n, "node-" + n + " uses new files for its connections to clients", 0);
+        }
+        trust("nodes", nextOfNodes);
+        Thread.sleep(12_000);
+        assertTrue(program.isAlive(), Files.readString(output));
+        program.getOutputStream().close();
+        assertTrue(program.waitFor(60, TimeUnit.SECONDS), "the program ends");
+        assertEquals(0, program.exitValue(), Files.readString(output));
+        assertTrue(Files.readString(output).contains("ends with problem none"), Files.readString(output));
+        System.out.println("M3-11 " + Files.readAllLines(output).stream().filter(line -> line.startsWith("runs with")).toList());
+    }
+
+    private static void awaitProgram(Process program, Path output, String text) throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (!Files.readString(output).contains(text)) {
+            assertTrue(program.isAlive() && System.nanoTime() < until, Files.readString(output));
+            Thread.sleep(50);
+        }
+    }
+
+    /** A class in the format of a later Java would only fail when it is used first. */
+    private static void assertRunsWithJava17(Path classes) throws IOException {
+        if (Files.isDirectory(classes)) {
+            try (var files = Files.walk(classes)) {
+                for (var file : files.filter(each -> each.toString().endsWith(".class")).toList()) {
+                    try (var in = Files.newInputStream(file)) {
+                        assertRunsWithJava17(in, file.toString());
+                    }
+                }
+            }
+            return;
+        }
+        try (var jar = new java.util.jar.JarFile(classes.toFile())) {
+            // Classes below META-INF/versions are only for the Java that is named there.
+            for (var entry : jar.stream().filter(each -> each.getName().endsWith(".class")
+                    && !each.getName().startsWith("META-INF/versions/")).toList()) {
+                try (var in = jar.getInputStream(entry)) {
+                    assertRunsWithJava17(in, classes.getFileName() + " " + entry.getName());
+                }
+            }
+        }
+    }
+
+    private static void assertRunsWithJava17(java.io.InputStream in, String name) throws IOException {
+        byte[] start = in.readNBytes(8);
+        int format = (start[6] & 0xff) << 8 | start[7] & 0xff;
+        assertTrue(format <= 61, () -> name + " has the class format " + format);
+    }
+
     /** M3-04c, and the order in which an operator does it. */
     @Test
     void certificatesAndTheCaAreExchangedUnderLoad() throws Exception {
