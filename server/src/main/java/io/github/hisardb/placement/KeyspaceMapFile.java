@@ -33,10 +33,14 @@ import org.yaml.snakeyaml.error.YAMLException;
  *
  * <p>A bound is {@code utf8:} and text or {@code hex:} and bytes. The first range has no {@code from} and the last no
  * {@code to}. Everything else is required, nothing unknown is accepted, and a text must not look like a number.
+ *
+ * <p>Version 2 is a map for collections (ADR 0016). It has {@code groups} instead of {@code ranges}, without bounds: the
+ * first group has the number 0, and the order is part of the map.
  */
 public final class KeyspaceMapFile {
     private static final int MAX_FILE_BYTES = 4 * 1024 * 1024;
     private static final int VERSION = 1;
+    private static final int VERSION_NUMBERED = 2;
 
     private KeyspaceMapFile() {}
 
@@ -82,9 +86,26 @@ public final class KeyspaceMapFile {
 
     static KeyspaceMap parse(byte[] yaml) throws InvalidMapException {
         try {
-            var root = new YamlFields(YamlFields.load(yaml), "The keyspace map", Set.of("version", "incarnation", "epoch", "ranges"));
-            if (root.integer("version") != VERSION) {
+            var root = new YamlFields(YamlFields.load(yaml), "The keyspace map",
+                    Set.of("version", "incarnation", "epoch", "ranges", "groups"));
+            long version = root.integer("version");
+            if (version != VERSION && version != VERSION_NUMBERED) {
                 throw new IllegalArgumentException("Unsupported version of the keyspace map");
+            }
+            boolean numbered = version == VERSION_NUMBERED;
+            if (root.has(numbered ? "ranges" : "groups")) {
+                throw new IllegalArgumentException("Version 1 of the keyspace map has 'ranges', and version 2 has"
+                        + " 'groups'");
+            }
+            if (numbered) {
+                var groups = new ArrayList<KeyspaceMap.Group>();
+                for (Object loaded : root.list("groups")) {
+                    var name = "Group " + groups.size();
+                    var fields = new YamlFields(loaded, name, Set.of("group", "voters", "preferredLeader"));
+                    groups.add(new KeyspaceMap.Group(id(fields, name), voters(fields, name),
+                            fields.text("preferredLeader")));
+                }
+                return KeyspaceMap.ofGroups(bytes(root.text("incarnation")), root.integer("epoch"), groups);
             }
             var ranges = new ArrayList<KeyspaceMap.Range>();
             for (Object range : root.list("ranges")) {
@@ -99,20 +120,29 @@ public final class KeyspaceMapFile {
     private static KeyspaceMap.Range range(Object loaded, int number) {
         var fields = new YamlFields(loaded, "Range " + number,
                 Set.of("from", "to", "group", "voters", "preferredLeader"));
+        return new KeyspaceMap.Range(fields.has("from") ? bound(fields.text("from")) : ByteString.EMPTY,
+                fields.has("to") ? bound(fields.text("to")) : null, id(fields, "Range " + number),
+                voters(fields, "Range " + number), fields.text("preferredLeader"));
+    }
+
+    private static List<String> voters(YamlFields fields, String name) {
         var voters = new ArrayList<String>();
         for (Object voter : fields.list("voters")) {
             if (!(voter instanceof String text)) {
-                throw new IllegalArgumentException("Range " + number + " has a voter that is not a text");
+                throw new IllegalArgumentException(name + " has a voter that is not a text");
             }
             voters.add(text);
         }
+        return voters;
+    }
+
+    private static UUID id(YamlFields fields, String name) {
         String group = fields.text("group");
         UUID id = UUID.fromString(group);
         if (!id.toString().equalsIgnoreCase(group)) {
-            throw new IllegalArgumentException("Range " + number + " has the malformed group ID '" + group + "'");
+            throw new IllegalArgumentException(name + " has the malformed group ID '" + group + "'");
         }
-        return new KeyspaceMap.Range(fields.has("from") ? bound(fields.text("from")) : ByteString.EMPTY,
-                fields.has("to") ? bound(fields.text("to")) : null, id, voters, fields.text("preferredLeader"));
+        return id;
     }
 
     private static ByteString bound(String text) {

@@ -222,7 +222,7 @@ class ScanPagesTest {
                 }
             }
             var places = List.of(number(250), number(200), number(0), ByteString.EMPTY, hex("ffff"),
-                    ByteString.copyFrom(new byte[PointCommand.MAX_KEY_BYTES + 1]));
+                    ByteString.copyFrom(new byte[PointCommand.MAX_STORED_KEY_BYTES + 1]));
             for (int i = 0; i < 2 * places.size(); i++) {
                 var wrong = places.get(i / 2);
                 // Every page has all the time it needs, or time for one step.
@@ -325,7 +325,7 @@ class ScanPagesTest {
         try (var store = bootstrapped()) {
             var value = ByteString.copyFrom(new byte[PointCommand.MAX_VALUE_BYTES]);
             for (int i = 0; i < 3; i++) {
-                var key = new byte[PointCommand.MAX_KEY_BYTES];
+                var key = new byte[PointCommand.MAX_STORED_KEY_BYTES];
                 java.util.Arrays.fill(key, (byte) (0xfd + i));
                 put(store, ByteString.copyFrom(key), value);
             }
@@ -722,7 +722,7 @@ class ScanPagesTest {
 
     @Test
     void theReservedTokenSizeIsTheIssuedTokenSize() {
-        for (int length : new int[] {1, 2, 127, 128, PointCommand.MAX_KEY_BYTES}) {
+        for (int length : new int[] {1, 2, 127, 128, PointCommand.MAX_STORED_KEY_BYTES}) {
             var lastKey = ByteString.copyFrom(new byte[length]);
             var token = ScanToken.issue(SECRET, INCARNATION, ByteString.copyFrom(new byte[16]),
                     ByteString.copyFrom(new byte[16]), lastKey);

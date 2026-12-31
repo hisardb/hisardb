@@ -68,9 +68,44 @@ class KeyspaceMapFileTest {
         assertEquals(parse(MAP), parse(other));
     }
 
+    private static final String GROUPS = """
+            version: 2
+            incarnation: "00112233445566778899aabbccddeeff"
+            epoch: 7
+            groups:
+              - group: "00000000-0000-0000-0000-000000000001"
+                voters: ["a", "b", "c"]
+                preferredLeader: "a"
+              - group: "00000000-0000-0000-0000-000000000002"
+                voters: ["a", "b", "c"]
+                preferredLeader: "b"
+            """;
+
+    /** ADR 0016 decision 2. */
+    @Test
+    void aMapForCollectionsHasGroupsWithoutBounds() throws Exception {
+        var map = parse(GROUPS);
+        assertTrue(map.numbered());
+        assertEquals(0, map.number(new UUID(0, 1)));
+        assertEquals(1, map.number(new UUID(0, 2)));
+        assertEquals(ByteString.copyFrom(new byte[] {0, 1}), map.ranges().getLast().lower());
+        assertEquals("b", map.ranges().getLast().preferredLeader());
+
+        var other = parse(GROUPS.replace("000000000001", "x").replace("000000000002", "000000000001")
+                .replace("00000000-0000-0000-0000-x", "00000000-0000-0000-0000-000000000002"));
+        assertTrue(!map.digest().equals(other.digest()), "the order of the groups is part of the map");
+        for (var wrong : new String[] {GROUPS.replace("groups:", "ranges:"), GROUPS.replace("version: 2", "version: 1"),
+                GROUPS.replace("  - group", "  - to: \"utf8:m\"\n    group"), GROUPS + "ranges: []\n",
+                GROUPS.substring(0, GROUPS.indexOf("groups:")) + "groups: []\n"}) {
+            assertThrows(KeyspaceMapFile.InvalidMapException.class, () -> parse(wrong), wrong);
+        }
+    }
+
     static Stream<Arguments> changes() {
         return Stream.of(
-                arguments("version: 1", "version: 2", "Unsupported version"),
+                arguments("version: 1", "version: 3", "Unsupported version"),
+                arguments("version: 1", "version: 2", "version 2 has 'groups'"),
+                arguments("ranges:", "groups:", "Version 1 of the keyspace map has 'ranges'"),
                 arguments("version: 1", "version: 1.0", "needs an integer"),
                 arguments("epoch: 7", "epoch: 0", "starts at 1"),
                 arguments("epoch: 7", "epoch: 99999999999999999999", "needs an integer"),

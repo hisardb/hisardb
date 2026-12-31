@@ -106,6 +106,11 @@ final class RatisPointHost implements AutoCloseable {
         RECOVERING,
         /** This voter goes on in the next group of its range, or joins a later one (ADR 0014 decision 5). */
         MOVING,
+        /**
+         * The voter met a committed command against the definition of its collection (ADR 0016 decision 6). Nothing of it
+         * runs, and it starts again only with another version of the software.
+         */
+        STOPPED,
         /** The range went on without this voter. It only keeps the state. */
         ENDED,
         /**
@@ -656,6 +661,10 @@ final class RatisPointHost implements AutoCloseable {
                 throw new Replacement.Refused("The range " + rangeId + " is in the group " + current + " now, with voters on "
                         + members + ", and not in " + group);
             }
+            if (slot != null && slot.range != null && slot.range.staysDown() != null) {
+                throw new Replacement.Refused("This node has the voter of the range that was stopped. " + slot.range.staysDown()
+                        + " Before the node gets another voter, delete this one or move its directory away");
+            }
             boolean founded = held != null && newest == null && held.number() == 1;
             if (!members.contains(gone) || named || founded || members.contains(id()) && !gone.equals(id())) {
                 throw new Replacement.Refused("The group " + group + " has voters on " + members + ", so the one on " + gone
@@ -1164,6 +1173,7 @@ final class RatisPointHost implements AutoCloseable {
             for (int round = 0; !closed; round++) {
                 var asked = new java.util.LinkedHashMap<Slot, NewestGroup.Asked>();
                 for (var slot : slots.values()) {
+                    slot.forgetMark();
                     if (slot.asksForNewest(round % roundsForEnded == 0)) {
                         asked.put(slot, slot.ask());
                     }
@@ -1463,6 +1473,9 @@ final class RatisPointHost implements AutoCloseable {
             range = opened;
             served = new Founding.Served(opened, voter.group(), voter.allowPeerMessage(), this);
             ranges.put(rangeKey(), served);
+            if (staysDown()) {
+                return false;
+            }
             if (opened.held().begun()) {
                 finishStep();
                 return true;
@@ -1476,6 +1489,39 @@ final class RatisPointHost implements AutoCloseable {
                 startFounding();
             }
             return false;
+        }
+
+        /** Leaves the voter as it is if it must not start. It still says what it knows of the range, and hears more. */
+        private boolean staysDown() {
+            String reason = range == null ? null : range.staysDown();
+            if (reason == null) {
+                return false;
+            }
+            synchronized (this) {
+                node = null;
+                failure = new StorageErrors.CheckFailed(reason);
+                state = closed() ? State.CLOSED : State.STOPPED;
+                notifyAll();
+            }
+            // Nobody has to leave room for its restart.
+            limits.restarts().ended(groupId());
+            LOG.log(System.Logger.Level.ERROR, "The voter of " + groupId() + " stays down. " + reason);
+            return true;
+        }
+
+        /** A voter of a later version forgets what an earlier one met, once its own image holds that. */
+        void forgetMark() throws IOException {
+            final RatisPointNode serving;
+            synchronized (this) {
+                serving = state == State.SERVING ? node : null;
+            }
+            if (serving == null || range == null || range.mark() == null) {
+                return;
+            }
+            var base = serving.machine().publishedBase();
+            if (base.isPresent()) {
+                range.passed(serving.machine().membership().number(), base.get().getIndex());
+            }
         }
 
         /** Whether the voter takes one of the places of this process. One that only keeps an old state does not. */
@@ -1493,7 +1539,7 @@ final class RatisPointHost implements AutoCloseable {
                     return false;
                 }
                 switch (state) {
-                    case STARTING, PREPARED, FOUNDING, RECOVERING -> {
+                    case STARTING, PREPARED, FOUNDING, RECOVERING, STOPPED -> {
                         return true;
                     }
                     case ENDED -> serving = null;
@@ -1585,16 +1631,16 @@ final class RatisPointHost implements AutoCloseable {
                     }
                     return;
                 }
-                if (found.isEmpty()) {
-                    if (state == State.SERVING && newest != null && newest.number() > held.number()
+                if (found.isEmpty() || state == State.STOPPED) {
+                    if ((state == State.SERVING || state == State.STOPPED) && newest != null && newest.number() > held.number()
                             && !opened.goesOn(newest)) {
                         state = State.ENDED;
                         notifyAll();
                     }
                     return;
                 }
-                if (following || beingGivenUp || state != State.PREPARED && state != State.FOUNDING
-                        && state != State.SERVING && state != State.ENDED) {
+                if (following || beingGivenUp || opened.staysDown() != null
+                        || state != State.PREPARED && state != State.FOUNDING && state != State.SERVING && state != State.ENDED) {
                     return;
                 }
                 following = true;
@@ -2200,6 +2246,10 @@ final class RatisPointHost implements AutoCloseable {
             try {
                 launch(option, false);
             } catch (IOException | RuntimeException failed) {
+                if (!(failed instanceof RatisPointNode.NotReleased) && !StorageErrors.isIoError(failed) && staysDown()) {
+                    // It met the command while it started.
+                    return;
+                }
                 if (failed instanceof RestartRoom.NoRoom && limits.voters() > 1) {
                     // The others serve meanwhile, and one of them may be what gives the room.
                     if (recoverInBackground(failed)) {
@@ -2664,6 +2714,9 @@ final class RatisPointHost implements AutoCloseable {
 
         /** Starts an instance on the calling thread and makes it the current one. */
         RatisPointNode launch(StartupOption option, boolean waitsForRoom) throws IOException {
+            if (range != null && range.staysDown() != null) {
+                throw new StorageErrors.CheckFailed("The voter must not start. " + range.staysDown());
+            }
             var instance = new Instance(this);
             synchronized (this) {
                 current = instance;
@@ -2675,7 +2728,8 @@ final class RatisPointHost implements AutoCloseable {
                         voter.ownership(), voter.beforeLogFlush(), voter.beforeWrite(), voter.allowPeerMessage(), option, tuning,
                         new RatisPointNode.Hosting(peers, instance, limits, preferredLeader(),
                                 range == null ? null : range.membership(), instance::ended, () -> closed() || joinsLater(),
-                                range == null ? null : range.takeWrittenBase(), waitsForRoom));
+                                range == null ? null : range.takeWrittenBase(), waitsForRoom,
+                                range == null ? null : range::keepDown));
                 return started;
             } finally {
                 if (started == null) {
@@ -2942,6 +2996,9 @@ final class RatisPointHost implements AutoCloseable {
         /** Tries until an instance serves, or returns false when the host closes. Other voters serve meanwhile. */
         private boolean recover() throws IOException, InterruptedException {
             while (true) {
+                if (staysDown()) {
+                    return false;
+                }
                 synchronized (this) {
                     state = State.RECOVERING;
                     notifyAll();

@@ -31,6 +31,9 @@ record ScanQuery(ByteString lower, ByteString upper, int limit) {
         if (limit < 1 || limit > MAX_ROWS) {
             throw new IllegalArgumentException("Scan limit must be 1 to 16,384 rows");
         }
+        if (start.getLower().size() > PointCommand.MAX_KEY_BYTES || start.getUpper().size() > PointCommand.MAX_KEY_BYTES) {
+            throw new IllegalArgumentException("A scan bound of a request must contain 1 to 1,024 bytes");
+        }
         return new ScanQuery(start.hasLower() ? start.getLower() : null, start.hasUpper() ? start.getUpper() : null,
                 (int) limit);
     }
@@ -46,8 +49,8 @@ record ScanQuery(ByteString lower, ByteString upper, int limit) {
     }
 
     private static void requireBound(ByteString bound, String name) {
-        if (bound != null && (bound.isEmpty() || bound.size() > PointCommand.MAX_KEY_BYTES)) {
-            throw new IllegalArgumentException("A set " + name + " scan bound must contain 1 to 1,024 bytes");
+        if (bound != null && (bound.isEmpty() || bound.size() > PointCommand.MAX_STORED_KEY_BYTES)) {
+            throw new IllegalArgumentException("A set " + name + " scan bound must contain 1 to 1,034 bytes");
         }
     }
 }

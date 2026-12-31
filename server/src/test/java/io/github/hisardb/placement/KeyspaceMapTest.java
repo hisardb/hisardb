@@ -66,6 +66,29 @@ class KeyspaceMapTest {
         }
     }
 
+    /** ADR 0016 decision 2: the same bounds without the mark are another map, and no such map can be made by hand. */
+    @Test
+    void aMapForCollectionsHasItsOwnDigest() {
+        var groups = java.util.stream.IntStream.range(0, 3).mapToObj(i -> new KeyspaceMap.Group(new UUID(0, i + 1), NODES,
+                "a")).toList();
+        var numbered = KeyspaceMap.ofGroups(INCARNATION, 1, groups);
+        var plain = map(hex("0001"), hex("0002"));
+        assertTrue(numbered.numbered());
+        assertTrue(!plain.numbered());
+        assertEquals(plain.ranges().stream().map(KeyspaceMap.Range::lower).toList(),
+                numbered.ranges().stream().map(KeyspaceMap.Range::lower).toList());
+        assertTrue(!plain.digest().equals(numbered.digest()));
+        assertTrue(!plain.equals(numbered));
+        assertEquals(numbered, KeyspaceMap.ofGroups(INCARNATION, 1, groups));
+        for (int number = 0; number < 3; number++) {
+            var group = numbered.ranges().get(number);
+            assertEquals(number, numbered.number(group.groupId()));
+            assertEquals(group, numbered.owner(KeyspaceMap.numberBytes(number).concat(hex("00000001ff"))));
+        }
+        assertThrows(IllegalStateException.class, () -> plain.number(new UUID(0, 1)));
+        assertThrows(IllegalArgumentException.class, () -> KeyspaceMap.ofGroups(INCARNATION, 1, List.of()));
+    }
+
     @Test
     void refusesWhatIsNotACompleteDivision() {
         refused("must start at the first key", List.of());

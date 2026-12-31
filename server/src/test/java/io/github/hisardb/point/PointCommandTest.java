@@ -93,7 +93,7 @@ class PointCommandTest {
 
     @Test
     void commandConstructionEnforcesBinaryInputLimits() {
-        var longestKey = ByteString.copyFrom(new byte[PointCommand.MAX_KEY_BYTES]);
+        var longestKey = ByteString.copyFrom(new byte[PointCommand.MAX_STORED_KEY_BYTES]);
         var largestValue = ByteString.copyFrom(new byte[PointCommand.MAX_VALUE_BYTES]);
         long maxTimestamp = PointCommand.MAX_TIMESTAMP_MILLIS;
         var maxId = bytes("ffffffffffff70008000000000000000");

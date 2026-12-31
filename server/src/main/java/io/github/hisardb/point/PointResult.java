@@ -27,6 +27,16 @@ sealed interface PointResult {
         RETRY_CAPACITY_EXHAUSTED
     }
 
+    /** Why a {@link PointCommand.Define} changed nothing. The group goes on. */
+    enum NotDefined implements PointResult {
+        /** The group knows another collection under this number. */
+        OTHER_COLLECTION,
+        /** {@link Definitions#MAX} */
+        TOO_MANY,
+        /** {@link Definitions#MAX_BYTES} */
+        TOO_LARGE
+    }
+
     /** Why a {@link Succession} changed nothing (ADR 0014 decision 2). The group goes on. */
     enum NotEnded implements PointResult {
         /** It is one of another range. */

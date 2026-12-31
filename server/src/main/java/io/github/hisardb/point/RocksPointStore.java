@@ -41,6 +41,8 @@ final class RocksPointStore implements AutoCloseable {
     private static final byte[] PROFILE_KEY = "cluster-profile".getBytes(StandardCharsets.US_ASCII);
     /** The {@link Succession} that ended the group, written with the state at the entry that took effect. */
     private static final byte[] SUCCESSION_KEY = "succession".getBytes(StandardCharsets.US_ASCII);
+    /** Before the number of a collection, four bytes: its definition (ADR 0016). */
+    static final byte[] DEFINITION_PREFIX = "collection/".getBytes(StandardCharsets.US_ASCII);
     private static final BeforeWrite NO_GATE = (term, index, command) -> {};
 
     private final Path directory;
@@ -65,6 +67,9 @@ final class RocksPointStore implements AutoCloseable {
      */
     private volatile Ended ended;
     private Succession pendingSuccession;
+    /** The collections that the group knows at {@link #state}. Read without the store's monitor. */
+    private volatile Definitions definitions = Definitions.NONE;
+    private Definitions pendingDefinitions;
     /** The last entry that was applied without an effect because the group had ended. Only in memory. */
     private PointRecoveryWitness.Position passed;
     /**
@@ -460,6 +465,7 @@ final class RocksPointStore implements AutoCloseable {
             store.compactionHeld = memory.holdsCompaction();
             store.state = restored;
             store.storedProfile = readProfile(opened, handles.get(0));
+            store.definitions = Definitions.read(opened, handles.get(0));
             store.ended = readEnd(opened, handles.get(0)).map(step -> new Ended(step, restored.index())).orElse(null);
             store.checkpointIdentity = expectedIdentity;
             store.pendingCheckpointBinding = pending;
@@ -679,28 +685,37 @@ final class RocksPointStore implements AutoCloseable {
     }
 
     synchronized PointResult apply(long term, long index, PointCommand command) throws IOException {
-        return apply(term, index, command, null, null);
+        return apply(term, index, command, null, null, false);
     }
 
     /** For a group without a keyspace map. */
     synchronized PointResult apply(long term, long index, PointCommand command, AfterMarker afterMarker)
             throws IOException {
-        return apply(term, index, command, afterMarker, null);
+        return apply(term, index, command, afterMarker, null, false);
+    }
+
+    /** For a group whose keys belong to no collection. */
+    synchronized PointResult apply(long term, long index, PointCommand command, AfterMarker afterMarker,
+            Membership membership) throws IOException {
+        return apply(term, index, command, afterMarker, membership, false);
     }
 
     /**
      * Applies a committed command. For a scan marker, {@code afterMarker} runs once the progress is durable.
      * {@code membership} decides on a {@link PointCommand.Succeed}; it is null for a group without a keyspace map, whose
-     * commands include none. Once the group has ended, no command changes anything.
+     * commands include none. Once the group has ended, no command changes anything. With {@code collections} every key has to
+     * fit the definition of its collection.
+     *
+     * @throws Definitions.Mismatch if it does not. Nothing has changed then, and the store takes no command any more
      */
     synchronized PointResult apply(long term, long index, PointCommand command, AfterMarker afterMarker,
-            Membership membership) throws IOException {
+            Membership membership, boolean collections) throws IOException {
         var end = ended;
         if (end != null) {
             pass(term, index);
             return new PointResult.Ended(end.succession());
         }
-        PointResult result = applyDurably(term, index, command, membership);
+        PointResult result = applyDurably(term, index, command, membership, collections);
         if (afterMarker != null && command instanceof PointCommand.ScanMarker marker) {
             try {
                 afterMarker.applied(term, marker);
@@ -717,16 +732,18 @@ final class RocksPointStore implements AutoCloseable {
         passed = new PointRecoveryWitness.Position(term, index);
     }
 
-    private PointResult applyDurably(long term, long index, PointCommand command, Membership membership)
-            throws IOException {
+    private PointResult applyDurably(long term, long index, PointCommand command, Membership membership,
+            boolean collections) throws IOException {
         ensureNext(term, index);
         pendingProfile = null;
         pendingSuccession = null;
+        pendingDefinitions = null;
         try (var batch = new WriteBatch()) {
             var application = switch (command) {
                 case PointCommand.Bootstrap bootstrap -> bootstrap(batch, bootstrap);
                 case PointCommand.Get get -> {
                     requireBootstrap();
+                    requireFit(get.key(), collections);
                     byte[] value = db.get(values, get.key().toByteArray());
                     PointResult result = value == null
                             ? PointResult.Missing.KEY
@@ -738,8 +755,9 @@ final class RocksPointStore implements AutoCloseable {
                     requireBootstrap();
                     yield new Applied(PointResult.Ack.OK, state.watermark(), state.outcomeCount());
                 }
-                case PointCommand.Mutation mutation -> applyMutation(batch, mutation);
+                case PointCommand.Mutation mutation -> applyMutation(batch, mutation, collections);
                 case PointCommand.Succeed succeed -> end(batch, succeed.succession(), membership);
+                case PointCommand.Define define -> define(batch, define.definition());
             };
             var next = new State(term, index, application.watermark(), application.outcomeCount());
             stageProgress(batch, next);
@@ -750,6 +768,9 @@ final class RocksPointStore implements AutoCloseable {
                 pins.wrote(batch.getDataSize());
             }
             return application.result();
+        } catch (Definitions.Mismatch mismatch) {
+            failure = mismatch;
+            throw mismatch;
         } catch (RocksDBException | IOException | RuntimeException e) {
             throw fence("Point application failed at index " + index, e);
         }
@@ -982,15 +1003,51 @@ final class RocksPointStore implements AutoCloseable {
         return new Applied(result, state.watermark(), state.outcomeCount());
     }
 
+    private Applied define(WriteBatch batch, io.github.hisardb.placement.CollectionDefinition definition)
+            throws IOException, RocksDBException {
+        requireBootstrap();
+        PointResult result = definitions.refusal(definition);
+        if (result == null) {
+            var next = definitions.with(definition);
+            if (next != definitions) {
+                batch.put(metadata, Definitions.key(definition.number()), definition.encode().toByteArray());
+                pendingDefinitions = next;
+            }
+            result = PointResult.Ack.OK;
+        }
+        return new Applied(result, state.watermark(), state.outcomeCount());
+    }
+
+    /** The collections that the group knows, as of the last entry that was applied. */
+    Definitions definitions() {
+        return definitions;
+    }
+
+    /** See {@link Definitions#requireCover}. */
+    synchronized void requireDefinitions(Ownership ownership) throws IOException {
+        ensureHealthy();
+        if (ownership != null && ownership.numbered()) {
+            definitions.requireCover(db, values, ownership.group());
+        }
+    }
+
     private void requireBootstrap() throws IOException {
         if (state.watermark() == UNINITIALIZED_WATERMARK) {
             throw new StorageErrors.CheckFailed("Point application requires a committed bootstrap");
         }
     }
 
-    private Applied applyMutation(WriteBatch batch, PointCommand.Mutation mutation)
+    private void requireFit(ByteString key, boolean collections) throws Definitions.Mismatch {
+        String objection = collections ? definitions.objection(key) : null;
+        if (objection != null) {
+            throw new Definitions.Mismatch(objection);
+        }
+    }
+
+    private Applied applyMutation(WriteBatch batch, PointCommand.Mutation mutation, boolean collections)
             throws RocksDBException, IOException {
         requireBootstrap();
+        requireFit(mutation.key(), collections);
         if (!incarnation.equals(mutation.incarnation())) {
             return new Applied(PointResult.Rejected.MUTATION_INCARNATION_MISMATCH,
                     state.watermark(), state.outcomeCount());
@@ -1042,7 +1099,7 @@ final class RocksPointStore implements AutoCloseable {
             for (int pruned = 0; iterator.isValid(); pruned++) {
                 byte[] entry = iterator.key();
                 if (entry.length <= Long.BYTES + ID_BYTES
-                        || entry.length > Long.BYTES + ID_BYTES + PointCommand.MAX_KEY_BYTES) {
+                        || entry.length > Long.BYTES + ID_BYTES + PointCommand.MAX_STORED_KEY_BYTES) {
                     throw new StorageErrors.CheckFailed("Malformed point expiry entry");
                 }
                 var encoded = ByteBuffer.wrap(entry);
@@ -1099,6 +1156,10 @@ final class RocksPointStore implements AutoCloseable {
         if (pendingSuccession != null) {
             ended = new Ended(pendingSuccession, next.index());
             pendingSuccession = null;
+        }
+        if (pendingDefinitions != null) {
+            definitions = pendingDefinitions;
+            pendingDefinitions = null;
         }
     }
 

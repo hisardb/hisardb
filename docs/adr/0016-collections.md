@@ -79,7 +79,7 @@ Every read and write is checked again when it is applied: the group knows the co
 
 - **After a change of the version: yes.** For Raft the voter was only away: its term, vote and log are what they were. For the state, the check only says "go on" or "stop" and never changes what a command does. So two voters that go on have the same state, whatever versions they run. If the new version also refuses the command, the voter was in its group for one short time per version.
 - **Because of a newer image alone: no.** For Raft it would be safe. But the image may come from the voter that made the mistake. It would bring the wrong row along, and the voter that had noticed would then confirm it. So an image does not end the mark. *(The comparison said that it would. This is stricter.)*
-- **After a change of the version, the leader may send an image that lies after the command,** because its log no longer reaches back. That is the same as for any voter that was away. So the image itself is checked, see below.
+- **After a change of the version, the leader may send an image that lies after the command,** because its log no longer reaches back. That is the same as for any voter that was away. Usually the voter meets the command again before, because its own log has it. But it can also learn first that it needs an image. So the image itself is checked, see below.
 
 **A store is checked when it is opened and before an image is adopted:** every collection with rows has a definition, and its first and its last row lie in the part of this group. That takes a few searches for each collection. It finds a wrong row outside that part. It does not find a wrong deletion, which leaves no row, nor a hash that does not fit its partition.
 

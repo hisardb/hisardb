@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import com.google.protobuf.ByteString;
+import io.github.hisardb.placement.CollectionDefinition;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -8,7 +9,10 @@ import java.security.NoSuchAlgorithmException;
 
 /** Immutable input to the point state machine. */
 sealed interface PointCommand {
-    int MAX_KEY_BYTES = 1_024;
+    /** What an application gives as a key. */
+    int MAX_KEY_BYTES = CollectionDefinition.MAX_KEY_BYTES;
+    /** A key as it is stored, with the group and the collection in front (ADR 0016). */
+    int MAX_STORED_KEY_BYTES = CollectionDefinition.MAX_STORED_KEY_BYTES;
     int MAX_VALUE_BYTES = 1_048_576;
     int MAX_MESSAGE_BYTES = 2 * 1_048_576;
     int IDENTITY_BYTES = 16;
@@ -50,6 +54,28 @@ sealed interface PointCommand {
     record Succeed(Succession succession) implements PointCommand {
         public Succeed {
             java.util.Objects.requireNonNull(succession, "succession");
+        }
+    }
+
+    /**
+     * Gives the group the definition of a collection (ADR 0016 decision 4). It changes nothing if the group has it.
+     *
+     * @param deletions a digest of the deletions that the copy had applied from which the definition was taken. There are
+     *     none yet, so it is always {@link #NO_DELETIONS}
+     */
+    record Define(CollectionDefinition definition, ByteString deletions) implements PointCommand {
+        static final ByteString NO_DELETIONS = ByteString.copyFrom(new byte[32]);
+
+        public Define {
+            java.util.Objects.requireNonNull(definition, "definition");
+            if (!NO_DELETIONS.equals(deletions)) {
+                throw new IllegalArgumentException("The definition comes from a copy that knows deletions of collections,"
+                        + " and this version does not");
+            }
+        }
+
+        Define(CollectionDefinition definition) {
+            this(definition, NO_DELETIONS);
         }
     }
 
@@ -110,8 +136,8 @@ sealed interface PointCommand {
     }
 
     private static void validateKey(ByteString key) {
-        if (key == null || key.isEmpty() || key.size() > MAX_KEY_BYTES) {
-            throw new IllegalArgumentException("Key must contain 1 to 1,024 bytes");
+        if (key == null || key.isEmpty() || key.size() > MAX_STORED_KEY_BYTES) {
+            throw new IllegalArgumentException("A stored key must contain 1 to 1,034 bytes");
         }
     }
 

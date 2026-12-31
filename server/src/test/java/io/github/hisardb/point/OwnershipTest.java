@@ -100,6 +100,47 @@ class OwnershipTest {
         assertNotEquals(mapped, LocalCheckpoints.identity(group, INCARNATION, Ownership.of(map(1, "b", "n"), GROUP)));
     }
 
+    /** ADR 0016 decision 3: the first range has no lower end and the last one no upper end, but a group has one number. */
+    @Test
+    void inAMapForCollectionsAGroupHoldsOnlyKeysWithItsNumber() {
+        var groups = java.util.stream.IntStream.range(0, 3).mapToObj(i -> new KeyspaceMap.Group(new UUID(0, i + 1),
+                List.of("a", "b", "c"), "a")).toList();
+        var map = KeyspaceMap.ofGroups(INCARNATION, 1, groups);
+        var keys = List.of("00000000000161", "00010000000161", "00020000000161", "00030000000161", "ffff0000000161");
+        for (int group = 0; group < 3; group++) {
+            var own = Ownership.of(map, new UUID(0, group + 1));
+            assertEquals(group, own.group());
+            for (int i = 0; i < keys.size(); i++) {
+                var key = ByteString.copyFrom(HexFormat.of().parseHex(keys.get(i)));
+                assertEquals(i == group, own.holds(key), keys.get(i) + " in group " + group);
+            }
+            var bare = ByteString.copyFrom(new byte[] {0, (byte) group, 0, 0, 0, 1});
+            assertFalse(own.holds(bare), "a stored key goes on after the collection");
+        }
+    }
+
+    @Test
+    void onlyAMapForCollectionsHasDefinitionsInItsLog() {
+        var map = KeyspaceMap.ofGroups(INCARNATION, 1, List.of(new KeyspaceMap.Group(new UUID(0, 1),
+                List.of("a", "b", "c"), "a")));
+        var numbered = Ownership.of(map, new UUID(0, 1));
+        var define = new PointCommand.Define(io.github.hisardb.placement.CollectionDefinition.hashed(1, INCARNATION, "c", 1));
+        var encoded = PointCommandCodec.encode(define, numbered);
+        assertEquals(define, PointCommandCodec.decode(encoded, numbered));
+        assertThrows(IllegalArgumentException.class, () -> PointCommandCodec.encode(define, RANGE));
+        assertThrows(IllegalArgumentException.class, () -> PointCommandCodec.encode(define));
+        refused(encoded, null, "");
+        for (int length = 0; length < encoded.size(); length++) {
+            var cut = encoded.substring(0, length);
+            assertThrows(IllegalArgumentException.class, () -> PointCommandCodec.decode(cut, numbered));
+        }
+
+        // The digest of the deletions follows the head and the operation.
+        byte[] deleted = encoded.toByteArray();
+        deleted[6 + Ownership.STAMP_BYTES + 5] ^= 1;
+        refused(ByteString.copyFrom(deleted), numbered, "knows deletions");
+    }
+
     private static void refused(ByteString encoded, Ownership ownership, String reason) {
         var refusal = assertThrows(IllegalArgumentException.class, () -> PointCommandCodec.decode(encoded, ownership));
         assertTrue(refusal.getMessage().contains(reason), refusal.getMessage());

@@ -22,6 +22,9 @@ import java.util.regex.Pattern;
  *
  * <p>The map does not change during the life of a cluster. Its {@link #digest} is a SHA-256 over one canonical form, so
  * two nodes with the same digest agree on the owner of every key. The addresses of the nodes are not part of the map.
+ *
+ * <p>A {@link #numbered} map is for collections (ADR 0016): its groups have the numbers 0, 1 and so on, which stand in front
+ * of every stored key, and so its bounds are these numbers.
  */
 public final class KeyspaceMap {
     /** A node refuses to hold more voters (ADR 0012 decision 2). */
@@ -30,9 +33,13 @@ public final class KeyspaceMap {
     public static final int DIGEST_BYTES = 32;
     public static final int INCARNATION_BYTES = 16;
     public static final int MAX_BOUND_BYTES = 1_024;
+    /** The number of a group in front of a stored key. */
+    public static final int NUMBER_BYTES = 2;
+    public static final int MAX_GROUPS = 1 << 16;
 
     private static final int MAGIC = 0x48534b4d; // HSKM
     private static final int VERSION = 1;
+    private static final int VERSION_NUMBERED = 2;
     private static final String COMPARATOR = "bytewise-unsigned";
     private static final Pattern NODE_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,62}");
     private static final Comparator<ByteString> ORDER = ByteString.unsignedLexicographicalComparator();
@@ -40,6 +47,7 @@ public final class KeyspaceMap {
     private final ByteString incarnation;
     private final long epoch;
     private final List<Range> ranges;
+    private final boolean numbered;
     private final ByteString digest;
 
     /**
@@ -85,10 +93,37 @@ public final class KeyspaceMap {
         }
     }
 
+    /** A group of a {@link #numbered} map. */
+    public record Group(UUID id, List<String> voters, String preferredLeader) {}
+
     public KeyspaceMap(ByteString incarnation, long epoch, List<Range> ranges) {
+        this(incarnation, epoch, ranges, false);
+    }
+
+    /** A {@link #numbered} map. The first group has the number 0. */
+    public static KeyspaceMap ofGroups(ByteString incarnation, long epoch, List<Group> groups) {
+        if (groups.isEmpty() || groups.size() > MAX_GROUPS) {
+            throw new IllegalArgumentException("A map has 1 to " + MAX_GROUPS + " groups");
+        }
+        var ranges = new java.util.ArrayList<Range>();
+        for (int number = 0; number < groups.size(); number++) {
+            var group = groups.get(number);
+            ranges.add(new Range(number == 0 ? ByteString.EMPTY : numberBytes(number),
+                    number == groups.size() - 1 ? null : numberBytes(number + 1), group.id(), group.voters(),
+                    group.preferredLeader()));
+        }
+        return new KeyspaceMap(incarnation, epoch, ranges, true);
+    }
+
+    static ByteString numberBytes(int number) {
+        return ByteString.copyFrom(new byte[] {(byte) (number >>> Byte.SIZE), (byte) number});
+    }
+
+    private KeyspaceMap(ByteString incarnation, long epoch, List<Range> ranges, boolean numbered) {
         this.incarnation = Objects.requireNonNull(incarnation, "incarnation");
         this.epoch = epoch;
         this.ranges = List.copyOf(ranges);
+        this.numbered = numbered;
         if (incarnation.size() != INCARNATION_BYTES) {
             throw new IllegalArgumentException("The cluster incarnation needs " + INCARNATION_BYTES + " bytes");
         }
@@ -156,6 +191,19 @@ public final class KeyspaceMap {
         return ranges;
     }
 
+    /** Whether the map is one for collections. */
+    public boolean numbered() {
+        return numbered;
+    }
+
+    /** The number of a group in a {@link #numbered} map. */
+    public int number(UUID groupId) {
+        if (!numbered) {
+            throw new IllegalStateException("The groups of this map have no numbers");
+        }
+        return ranges.indexOf(range(groupId));
+    }
+
     public ByteString digest() {
         return digest;
     }
@@ -194,7 +242,7 @@ public final class KeyspaceMap {
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
             out.writeInt(MAGIC);
-            out.writeInt(VERSION);
+            out.writeInt(numbered ? VERSION_NUMBERED : VERSION);
             writeText(out, COMPARATOR);
             incarnation.writeTo(out);
             out.writeLong(epoch);

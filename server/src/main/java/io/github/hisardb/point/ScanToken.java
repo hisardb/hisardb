@@ -23,7 +23,7 @@ record ScanToken(int version, ByteString scanId, ByteString lastKey, ByteString 
     static final int VERSION = 1;
     static final int MAC_BYTES = 32;
     static final int KEY_BYTES = 32;
-    static final int MAX_BYTES = 1 + PointCommand.IDENTITY_BYTES + Integer.BYTES + PointCommand.MAX_KEY_BYTES
+    static final int MAX_BYTES = 1 + PointCommand.IDENTITY_BYTES + Integer.BYTES + PointCommand.MAX_STORED_KEY_BYTES
             + MAC_BYTES;
     private static final byte[] DOMAIN = "hisardb-scan-token-v1\0".getBytes(StandardCharsets.US_ASCII);
 
@@ -50,7 +50,7 @@ record ScanToken(int version, ByteString scanId, ByteString lastKey, ByteString 
 
     ScanToken {
         if (scanId == null || scanId.size() != PointCommand.IDENTITY_BYTES || lastKey == null
-                || lastKey.size() > PointCommand.MAX_KEY_BYTES || mac == null || mac.size() != MAC_BYTES) {
+                || lastKey.size() > PointCommand.MAX_STORED_KEY_BYTES || mac == null || mac.size() != MAC_BYTES) {
             throw new IllegalArgumentException("Invalid scan token fields");
         }
     }
@@ -94,7 +94,7 @@ record ScanToken(int version, ByteString scanId, ByteString lastKey, ByteString 
             byte[] scanId = new byte[PointCommand.IDENTITY_BYTES];
             input.readFully(scanId);
             int length = input.readInt();
-            if (length < 0 || length > PointCommand.MAX_KEY_BYTES || length + MAC_BYTES != input.available()) {
+            if (length < 0 || length > PointCommand.MAX_STORED_KEY_BYTES || length + MAC_BYTES != input.available()) {
                 throw new Invalid(Rejection.MALFORMED, "Invalid scan token layout");
             }
             byte[] lastKey = new byte[length];

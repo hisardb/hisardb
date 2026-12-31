@@ -234,7 +234,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
             if (!request.hasValue()) {
                 throw new IllegalArgumentException("Put value is required");
             }
-            return new PointCommand.Put(request.getKey(), request.getValue(), request.getClusterIncarnation(),
+            return new PointCommand.Put(key(request.getKey()), request.getValue(), request.getClusterIncarnation(),
                     request.getMutationId(), clock.millis());
         }, result -> acknowledge(result, PutResponse.getDefaultInstance()), response);
     }
@@ -244,7 +244,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         if (hasNoMap(request.hasRoute(), response)) {
             return;
         }
-        execute(request, () -> new PointCommand.Get(request.getKey()), result -> switch (result) {
+        execute(request, () -> new PointCommand.Get(key(request.getKey())), result -> switch (result) {
             case PointResult.Found found -> GetResponse.newBuilder().setValue(found.value()).build();
             case PointResult.Missing ignored -> GetResponse.newBuilder()
                     .setMissing(GetResponse.Missing.getDefaultInstance())
@@ -258,7 +258,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         if (hasNoMap(request.hasRoute(), response)) {
             return;
         }
-        execute(request, () -> new PointCommand.Delete(request.getKey(), request.getClusterIncarnation(),
+        execute(request, () -> new PointCommand.Delete(key(request.getKey()), request.getClusterIncarnation(),
                 request.getMutationId(), clock.millis()),
                 result -> acknowledge(result, DeleteResponse.getDefaultInstance()), response);
     }
@@ -516,6 +516,14 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         }
         node.submit(command).whenComplete((result, failure) ->
                 context.run(() -> complete(node, result, failure, context, mapResult, response)));
+    }
+
+    /** What a client may give as a key. A stored one can be longer (ADR 0016). */
+    private static ByteString key(ByteString given) {
+        if (given.isEmpty() || given.size() > PointCommand.MAX_KEY_BYTES) {
+            throw new IllegalArgumentException("Key must contain 1 to 1,024 bytes");
+        }
+        return given;
     }
 
     private <T> void complete(RatisPointNode node, PointResult result, Throwable failure, Context context,

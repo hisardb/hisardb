@@ -360,7 +360,7 @@ final class ScanPages {
             ByteString stopped = null;
             while (!found) {
                 var place = ByteString.copyFrom(stepping.key());
-                if (place.isEmpty() || place.size() > PointCommand.MAX_KEY_BYTES || !query.contains(place)
+                if (place.isEmpty() || place.size() > PointCommand.MAX_STORED_KEY_BYTES || !query.contains(place)
                         || after != null && ScanQuery.ORDER.compare(place, after) <= 0
                         || stopped != null && ScanQuery.ORDER.compare(place, stopped) <= 0) {
                     return withoutSteps(after);
@@ -452,7 +452,7 @@ final class ScanPages {
         if (query.upper() != null && ScanQuery.ORDER.compare(key, query.upper()) >= 0) {
             return null;
         }
-        if (key.isEmpty() || key.size() > PointCommand.MAX_KEY_BYTES) {
+        if (key.isEmpty() || key.size() > PointCommand.MAX_STORED_KEY_BYTES) {
             throw new IllegalStateException("A stored key has an illegal length of " + key.size() + " bytes");
         }
         if (previous != null && ScanQuery.ORDER.compare(key, previous) <= 0

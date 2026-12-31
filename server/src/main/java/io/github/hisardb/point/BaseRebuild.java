@@ -326,6 +326,7 @@ final class BaseRebuild {
                 throw new java.io.InterruptedIOException("Interrupted while waiting to fetch the base");
             }
             settings.hook().at(Step.FETCHED);
+            PointRecoveryWitness.requireDefinitions(staged.directory().resolve(CheckpointStage.DATA), ownership);
             var offered = new PointRecoveryWitness.Position(staged.manifest().term(), staged.manifest().index());
             if (offered.index() < need) {
                 throw new StorageErrors.CheckFailed("The offered base " + offered + " lies below the need " + need);

@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import com.google.protobuf.ByteString;
+import io.github.hisardb.placement.CollectionDefinition;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -21,7 +22,8 @@ import java.util.Objects;
  * <p>v3 is v2 with the stamp of an {@link Ownership} after the operation byte: map epoch, map digest and range ID. A group
  * of a cluster with a keyspace map writes and accepts only v3, and every other group only the versions before it.
  * Succeed (5), only in v3, carries a {@link Succession} in its own form. The stamp names the range, whatever Raft group of
- * the range the command goes to.
+ * the range the command goes to. Define (6), only in v3 and only in a map for collections, carries the digest of the
+ * deletions, 32 bytes, and a length-prefixed definition.
  */
 final class PointCommandCodec {
     private static final int MAGIC = 0x48534442;
@@ -36,6 +38,8 @@ final class PointCommandCodec {
     private static final int DELETE = 3;
     private static final int SCAN_MARKER = 4;
     private static final int SUCCEED = 5;
+    private static final int DEFINE = 6;
+    private static final int DIGEST_BYTES = 32;
 
     private PointCommandCodec() {}
 
@@ -85,6 +89,13 @@ final class PointCommandCodec {
                     }
                     writeField(output, succeed.succession().encode());
                 }
+                case PointCommand.Define define -> {
+                    if (ownership == null || !ownership.numbered()) {
+                        throw new IllegalArgumentException("The keyspace map is not one for collections");
+                    }
+                    define.deletions().writeTo(output);
+                    writeField(output, define.definition().encode());
+                }
             }
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot encode point command", failure);
@@ -100,6 +111,7 @@ final class PointCommandCodec {
             case PointCommand.Delete _ -> DELETE;
             case PointCommand.ScanMarker _ -> SCAN_MARKER;
             case PointCommand.Succeed _ -> SUCCEED;
+            case PointCommand.Define _ -> DEFINE;
         };
     }
 
@@ -162,6 +174,11 @@ final class PointCommandCodec {
                     }
                     yield new PointCommand.Succeed(Succession.decode(readField(input, 1, MAX_SUCCESSION_BYTES)));
                 }
+                case DEFINE -> {
+                    var deletions = readBytes(input, DIGEST_BYTES);
+                    yield new PointCommand.Define(CollectionDefinition.decode(
+                            readField(input, 1, CollectionDefinition.MAX_ENCODED_BYTES)), deletions);
+                }
                 default -> throw new IllegalArgumentException("Unknown point operation " + operation);
             };
             if (input.read() != -1) {
@@ -201,7 +218,7 @@ final class PointCommandCodec {
     }
 
     private static ByteString readKey(DataInputStream input) throws IOException {
-        return readField(input, 1, PointCommand.MAX_KEY_BYTES);
+        return readField(input, 1, PointCommand.MAX_STORED_KEY_BYTES);
     }
 
     private static ByteString readField(DataInputStream input, int minimum, int maximum) throws IOException {

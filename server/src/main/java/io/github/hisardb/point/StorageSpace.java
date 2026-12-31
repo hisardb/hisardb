@@ -250,7 +250,8 @@ final class StorageSpace implements AutoCloseable {
             // replaced (M2B-04c). The leader has looked at the disks of the voters that stay.
             return;
         }
-        if (now == Level.CRITICAL || (now == Level.LOW && command instanceof PointCommand.Put)) {
+        if (now == Level.CRITICAL || (now == Level.LOW
+                && (command instanceof PointCommand.Put || command instanceof PointCommand.Define))) {
             throw new SpaceLow("Storage space is " + now.name().toLowerCase(java.util.Locale.ROOT)
                     + " on the leader (" + lastUsable + " usable bytes, reserve " + reserveBytes() + ", headroom "
                     + headroomBytes + ")");

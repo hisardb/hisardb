@@ -63,6 +63,7 @@ final class SuccessorDirectory {
             // The fetch compares the identity, which covers the group, and the digest of every file.
             var staged = source.fetch(LocalCheckpoints.identity(successor, incarnation, ownership),
                     publisher.stagingDirectory().resolve("first-" + java.util.UUID.randomUUID()), publisher.maxBytes(), known);
+            PointRecoveryWitness.requireDefinitions(staged.directory().resolve(CheckpointStage.DATA), ownership);
             var published = publisher.publish(publisher.begin(), staged);
             from = new PointRecoveryWitness.Position(published.term(), published.index());
             base = publisher.evidence();

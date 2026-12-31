@@ -76,6 +76,16 @@ final class HostCluster implements AutoCloseable {
         return new HostCluster(directory, bounds.length + 1, tuning, List.of(bounds), true);
     }
 
+    /** With a map for collections (ADR 0016). */
+    static HostCluster forCollections(Path directory, int groupCount, Consumer<RaftProperties> tuning) throws IOException {
+        var cluster = new HostCluster(directory, groupCount, tuning, java.util.stream.IntStream.range(1, groupCount)
+                .mapToObj(number -> ByteString.copyFrom(new byte[] {0, (byte) number})).toList(), true);
+        var numbered = KeyspaceMap.ofGroups(cluster.incarnation, 1, cluster.maps[0].ranges().stream()
+                .map(range -> new KeyspaceMap.Group(range.groupId(), range.voters(), range.preferredLeader())).toList());
+        Arrays.fill(cluster.maps, numbered);
+        return cluster;
+    }
+
     private HostCluster(Path directory, int groupCount, Consumer<RaftProperties> tuning, List<ByteString> bounds,
             boolean named) throws IOException {
         this.named = named;
@@ -239,6 +249,17 @@ final class HostCluster implements AutoCloseable {
     void onLogFlush(int group, LongConsumer hook) {
         logHooks.put(group, hook);
     }
+
+    /** As {@link #onApply(int, RocksPointStore.BeforeWrite)}, for one voter. Null removes it. */
+    void onApply(int host, int group, RocksPointStore.BeforeWrite hook) {
+        if (hook == null) {
+            voterHooks.remove(host + "/" + group);
+        } else {
+            voterHooks.put(host + "/" + group, hook);
+        }
+    }
+
+    private final Map<String, RocksPointStore.BeforeWrite> voterHooks = new ConcurrentHashMap<>();
 
     /** Runs inside the apply of every voter of {@code group} in this process, before its store writes. */
     void onApply(int group, RocksPointStore.BeforeWrite hook) {
@@ -459,6 +480,10 @@ final class HostCluster implements AutoCloseable {
                     if (hook != null) {
                         hook.beforeWrite(term, index, command);
                     }
+                    var own = voterHooks.get(host + "/" + group);
+                    if (own != null) {
+                        own.beforeWrite(term, index, command);
+                    }
                 }, connected);
     }
 
@@ -525,6 +550,12 @@ final class HostCluster implements AutoCloseable {
 
     /** One write, sent to the voters in turn until one acknowledges it. Repeating it is safe: its mutation ID is one. */
     void put(int group, String key, String value, int suffix) throws Exception {
+        commit(group, new PointCommand.Put(ByteString.copyFromUtf8(key), ByteString.copyFromUtf8(value), incarnation,
+                PointFaultCluster.uuidV7(PointFaultCluster.NOW, suffix), PointFaultCluster.NOW));
+    }
+
+    /** One command that can be repeated, sent to the voters in turn until one acknowledges it. */
+    void commit(int group, PointCommand command) throws Exception {
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         Throwable last = null;
         while (System.nanoTime() < until) {
@@ -534,9 +565,7 @@ final class HostCluster implements AutoCloseable {
                     continue;
                 }
                 try {
-                    assertEquals(PointResult.Ack.OK, node.submit(new PointCommand.Put(ByteString.copyFromUtf8(key),
-                            ByteString.copyFromUtf8(value), incarnation, PointFaultCluster.uuidV7(PointFaultCluster.NOW,
-                                    suffix), PointFaultCluster.NOW)).get(6, TimeUnit.SECONDS));
+                    assertEquals(PointResult.Ack.OK, node.submit(command).get(6, TimeUnit.SECONDS));
                     return;
                 } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failed) {
                     last = failed;
@@ -544,7 +573,7 @@ final class HostCluster implements AutoCloseable {
             }
             Thread.sleep(10);
         }
-        throw new AssertionError("No voter of group " + group + " acknowledged " + key + "; process stops: "
+        throw new AssertionError("No voter of group " + group + " acknowledged " + command + "; process stops: "
                 + processStops + System.lineSeparator() + states(), last);
     }
 

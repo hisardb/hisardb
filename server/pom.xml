@@ -84,6 +84,13 @@
     </dependencies>
 
     <build>
+        <resources>
+            <resource>
+                <!-- Holds only the version of the software (ADR 0016 decision 6). -->
+                <directory>src/main/resources</directory>
+                <filtering>true</filtering>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <artifactId>maven-enforcer-plugin</artifactId>

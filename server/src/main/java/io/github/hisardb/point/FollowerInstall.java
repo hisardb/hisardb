@@ -419,8 +419,15 @@ final class FollowerInstall implements AutoCloseable {
             throw new StorageErrors.CheckFailed("The notifying leader is not a peer of the group");
         }
         Path stage = publisher.stagingDirectory().resolve("install-" + UUID.randomUUID());
-        return CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need(), stage,
+        var staged = CheckpointFetcher.fetch(peer.getAddress(), identity, localId.toString(), need(), stage,
                 publisher.maxBytes(), fetchDeadline, left, limits, () -> givenUp(attempt));
+        try {
+            PointRecoveryWitness.requireDefinitions(staged.directory().resolve(CheckpointStage.DATA), machine.ownership());
+        } catch (IOException | RuntimeException refused) {
+            CheckpointStage.deleteTree(staged.directory());
+            throw refused;
+        }
+        return staged;
     }
 
     private TermIndex publishFetched(CheckpointStage.Staged staged) throws IOException, InterruptedException {
@@ -515,9 +522,16 @@ final class FollowerInstall implements AutoCloseable {
             throw new StorageErrors.CheckFailed("The published base " + current.term() + ":" + current.index()
                     + " is not the installed position " + expected);
         }
-        return CheckpointRestore.restore(publisher, voterRoot.resolve(GENERATION_PREFIX + UUID.randomUUID()),
+        var reopened = CheckpointRestore.restore(publisher, voterRoot.resolve(GENERATION_PREFIX + UUID.randomUUID()),
                 voterRoot.resolve(RESTORE_PREFIX + UUID.randomUUID()), identity, publisher.maxBytes(),
                 beforeWrite, mayCompact.getAsBoolean() ? limits.memory() : limits.memory().holdingCompaction());
+        try {
+            reopened.requireDefinitions(machine.ownership());
+            return reopened;
+        } catch (IOException | RuntimeException refused) {
+            reopened.close();
+            throw refused;
+        }
     }
 
     /**

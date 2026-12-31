@@ -104,6 +104,35 @@ final class PointRecoveryWitness {
         return readCheckpoint(checkpoint, incarnation, expectedBinding).position();
     }
 
+    /**
+     * Requires that the state in {@code data} fits its collections, before a voter takes it from another one (ADR 0016
+     * decision 6). A group of a map without collections has nothing to check. Nothing is modified.
+     */
+    static void requireDefinitions(Path data, Ownership ownership) throws IOException {
+        if (ownership == null || !ownership.numbered()) {
+            return;
+        }
+        RocksDB.loadLibrary();
+        var handles = new ArrayList<ColumnFamilyHandle>();
+        try (var logger = new SilentLogger(); var options = RocksPointStore.writableOptions();
+                var familyOptions = new ColumnFamilyOptions()) {
+            // A few searches, so the tables are not all opened.
+            options.setLogger(logger).setParanoidChecks(true).setMaxOpenFiles(16)
+                    .setWalRecoveryMode(WALRecoveryMode.AbsoluteConsistency);
+            var descriptors = List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions),
+                    new ColumnFamilyDescriptor(ascii("values"), familyOptions));
+            try (var db = RocksDB.openReadOnly(options, data.toString(), descriptors, handles)) {
+                try {
+                    Definitions.read(db, handles.getFirst()).requireCover(db, handles.get(1), ownership.group());
+                } finally {
+                    handles.forEach(ColumnFamilyHandle::close);
+                }
+            }
+        } catch (RocksDBException failure) {
+            throw new IOException("Could not compare the image with its collections: " + data, failure);
+        }
+    }
+
     /** The step that ended the group, if the state in {@code data} holds it. Nothing is verified or modified. */
     static java.util.Optional<Succession> readEnd(Path data) throws IOException {
         RocksDB.loadLibrary();

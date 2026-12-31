@@ -186,7 +186,16 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      */
     record Hosting(PeerServer peers, FailStop failStop, ProcessLimits limits, String preferredLeader,
             Membership membership, Consumer<Succession> ended, java.util.function.BooleanSupplier baseNotNeeded,
-            CheckpointPublisher.Evidence writtenBase, boolean waitsForRoom) {}
+            CheckpointPublisher.Evidence writtenBase, boolean waitsForRoom, KeepDown keepDown) {}
+
+    /**
+     * Makes sure that the voter stays down after it met a command against its definition (ADR 0016 decision 6). In this
+     * process it does so in any case, also if this throws because the mark cannot be written.
+     */
+    @FunctionalInterface
+    interface KeepDown {
+        void at(long group, long term, long index, String reason) throws IOException;
+    }
 
     /**
      * A failure after Ratis was asked to add the division. Its files and threads may be in use, so nothing was closed:
@@ -381,6 +390,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                 RatisLogRecovery.settle(log, group, accepted);
             }
             started.add(System.nanoTime());
+            store.requireDefinitions(ownership);
             checkpoints = LocalCheckpoints.over(publisher, store, identity);
             TermIndex restoredBase = base.map(b -> TermIndex.valueOf(b.term(), b.index())).orElse(null);
             var machine = new RatisPointStateMachine(store, group, incarnation, beforeLogFlush, replayThroughIndex,
@@ -389,6 +399,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             machine.useOwnership(ownership, hosting == null ? null : hosting.membership());
             if (hosting != null) {
                 machine.onEnd(hosting.ended());
+                machine.onMismatch(hosting.keepDown());
             }
             machine.useLimits(limits);
             boolean followerInstall = raftProperties.getBoolean(FOLLOWER_INSTALL_KEY, true);
@@ -2185,7 +2196,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                     if (command instanceof PointCommand.Succeed) {
                         debt.admitLast(currentTerm(), encoded.size());
                     } else {
-                        debt.admit(currentTerm(), command instanceof PointCommand.Put, encoded.size());
+                        debt.admit(currentTerm(), command instanceof PointCommand.Put
+                                || command instanceof PointCommand.Define, encoded.size());
                     }
                 } catch (IOException sampling) {
                     failStopOnSampling(sampling);

@@ -80,7 +80,14 @@ final class RangeDirectory implements AutoCloseable {
     private static final int MAX_VOTERS_BYTES = 64 * 1024;
 
     /** The durable steps of a founding, of giving one up, and of going on in the next group. */
-    enum Step { ASKED, PREPARED, FIXED, BEGUN, MOVED, FORGOTTEN, FILLED, APPEARED, RAISED, COPIED, MARKED, EMPTIED,
+    enum Step {
+        /** Not durable: the mark that keeps the voter down is about to be written. */
+        STOPPING,
+        /** The mark is there. */
+        STOPPED,
+        /** The mark is gone. */
+        CLEARED,
+        ASKED, PREPARED, FIXED, BEGUN, MOVED, FORGOTTEN, FILLED, APPEARED, RAISED, COPIED, MARKED, EMPTIED,
         DELETED }
 
     /** Test seam: runs after a step is durable, and before anybody can learn of it. */
@@ -156,6 +163,14 @@ final class RangeDirectory implements AutoCloseable {
     private volatile Copy copy;
     /** See {@link #takeWrittenBase}. */
     private CheckpointPublisher.Evidence writtenBase;
+    /** Guards {@link #mark}. Never held together with a transfer, because the apply of a voter needs it. */
+    private final Object marking = new Object();
+    /** What the disk says about a command against its definition, or null. It may come from another version. */
+    private volatile MismatchMark mark;
+    /** Why no instance of this voter may start in this process, or null (ADR 0016 decision 6). */
+    private volatile String staysDown;
+    /** Of the software, when the directory was opened. */
+    private final String version = SoftwareVersion.current();
     /** Whoever owned the directory does not change it any more: another owner may have it. */
     private boolean closed;
 
@@ -324,6 +339,7 @@ final class RangeDirectory implements AutoCloseable {
             // What an earlier process renamed into place may not have been synced. Nothing here counts before it is.
             StoreGenerations.syncDirectory(root);
             StoreGenerations.syncDirectory(root.getParent());
+            range.readMark();
             setup.run(range);
             return range;
         } catch (IOException | RuntimeException | Error failure) {
@@ -748,6 +764,59 @@ final class RangeDirectory implements AutoCloseable {
     boolean knowsEndOf(long number) {
         var last = end;
         return last != null && last.number() == number + 1;
+    }
+
+    private void readMark() throws IOException {
+        try {
+            mark = MismatchMark.read(root);
+            if (mark != null && mark.version().equals(version)) {
+                staysDown = mark.told();
+            }
+        } catch (StorageErrors.CheckFailed damaged) {
+            // Nothing says which version refused what, so none may start.
+            staysDown = damaged.getMessage();
+        }
+    }
+
+    /** Why no instance of this voter may start in this process, or null. */
+    String staysDown() {
+        return staysDown;
+    }
+
+    /** What the disk says about a command against its definition, or null. */
+    MismatchMark mark() {
+        return mark;
+    }
+
+    /**
+     * No instance of this voter starts any more in this process, nor in a later one with the same version (ADR 0016
+     * decision 6). If the mark cannot be written this throws, and the first of the two still holds.
+     */
+    void keepDown(long number, long term, long index, String reason) throws IOException {
+        synchronized (marking) {
+            var next = new MismatchMark(number, term, index, version, reason);
+            staysDown = next.told();
+            requireOpen();
+            hook.at(Step.STOPPING);
+            next.write(root);
+            mark = next;
+            hook.at(Step.STOPPED);
+        }
+    }
+
+    /**
+     * Removes the mark of another version, once this one has an image at {@code index} of the group with this number that
+     * holds what the command did.
+     */
+    void passed(long number, long index) throws IOException {
+        synchronized (marking) {
+            if (closed || mark == null || staysDown != null || !mark.isCoveredBy(number, index)) {
+                return;
+            }
+            MismatchMark.remove(root);
+            mark = null;
+            hook.at(Step.CLEARED);
+        }
     }
 
     /** The voter's group has ended with this step. */
@@ -1266,7 +1335,9 @@ final class RangeDirectory implements AutoCloseable {
     /** Releases the directory. From then on this object changes nothing in it. */
     @Override
     public synchronized void close() throws IOException {
-        closed = true;
+        synchronized (marking) {
+            closed = true;
+        }
         lock.close();
     }
 }

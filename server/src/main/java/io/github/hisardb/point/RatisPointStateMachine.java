@@ -1320,6 +1320,17 @@ final class RatisPointStateMachine extends BaseStateMachine
             if (ownership != null && !ownership.holds(command)) {
                 throw ownership.refusal("A key");
             }
+            if (ownership != null && ownership.numbered()) {
+                // Every voter checks the same again when it applies the command, at a position where it knows no less.
+                String objection = switch (command) {
+                    case PointCommand.Get get -> store.definitions().objection(get.key());
+                    case PointCommand.Mutation mutation -> store.definitions().objection(mutation.key());
+                    default -> null;
+                };
+                if (objection != null) {
+                    throw new Ownership.NotOwned(objection);
+                }
+            }
         }
     }
 
@@ -1328,6 +1339,17 @@ final class RatisPointStateMachine extends BaseStateMachine
         if (ownership != null && !ownership.holds(query)) {
             throw ownership.refusal("A scan");
         }
+        if (ownership != null && ownership.numbered()) {
+            String objection = store.definitions().objection(query, ownership.group());
+            if (objection != null) {
+                throw new Ownership.NotOwned(objection);
+            }
+        }
+    }
+
+    /** The collections that this voter knows. */
+    Definitions definitions() {
+        return store.definitions();
     }
 
     Ownership ownership() {
@@ -1403,7 +1425,8 @@ final class RatisPointStateMachine extends BaseStateMachine
             // Capture runs inside the store's apply, after the marker's progress is durable (ADR 0004 decision 3).
             PointResult result = applying.apply(entry.getTerm(), entry.getIndex(), command, registry == null ? null
                     : (term, marker) -> registry.capture(marker.scanId(), term, entry.getIndex(), leader,
-                            applying.generation(), applying.pins()), membership);
+                            applying.generation(), applying.pins()), membership,
+                    ownership != null && ownership.numbered());
             syncAtReplayEnd(applying, entry.getIndex());
             updateLastAppliedTermIndex(entry.getTerm(), entry.getIndex());
             retireInstallRecord(entry.getIndex());
@@ -1421,6 +1444,8 @@ final class RatisPointStateMachine extends BaseStateMachine
                 bootstrapped = true;
             }
             return CompletableFuture.completedFuture(new LocalResult(entry.getIndex(), result));
+        } catch (Definitions.Mismatch mismatch) {
+            return CompletableFuture.failedFuture(staysDown(transaction.getLogEntry(), mismatch));
         } catch (IOException | RuntimeException e) {
             return CompletableFuture.failedFuture(applyFailed("Committed point application failed", e));
         }
@@ -1475,6 +1500,40 @@ final class RatisPointStateMachine extends BaseStateMachine
         } catch (IOException | RuntimeException e) {
             applyFailed("Committed point metadata application failed", e);
         }
+    }
+
+    /**
+     * ADR 0016 decision 6, the only exception from ADR 0008 decision 1: this voter alone stops, and the mark on the disk
+     * keeps it down. Callers hold the monitor.
+     */
+    private IOException staysDown(LogEntryProto entry, Definitions.Mismatch mismatch) {
+        String reason = "A committed command does not fit the definition of its collection";
+        if (keepDown == null) {
+            return fenceForGood(reason, mismatch);
+        }
+        try {
+            // Before anything of this instance ends.
+            keepDown.at(membership.number(), entry.getTerm(), entry.getIndex(), mismatch.getMessage());
+        } catch (IOException | RuntimeException failed) {
+            if (StorageErrors.isIoError(failed)) {
+                failStop("The mark that keeps a voter down could not be written", failed);
+                return failure;
+            }
+            // The host keeps it down in this process. The next one meets the command again.
+            LOG.log(System.Logger.Level.WARNING, "The mark that keeps the voter of " + getGroupId()
+                    + " down could not be written", failed);
+        }
+        if (orderlyClose) {
+            return fence(reason, mismatch);
+        }
+        failStopDivision(reason, mismatch);
+        return failure;
+    }
+
+    private RatisPointNode.KeepDown keepDown;
+
+    synchronized void onMismatch(RatisPointNode.KeepDown action) {
+        keepDown = action;
     }
 
     /**

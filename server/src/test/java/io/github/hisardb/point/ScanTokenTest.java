@@ -76,12 +76,12 @@ class ScanTokenTest {
 
     @Test
     void theLargestLastKeyFitsTheTokenLimit() throws Exception {
-        var largest = ByteString.copyFrom(new byte[PointCommand.MAX_KEY_BYTES]);
+        var largest = ByteString.copyFrom(new byte[PointCommand.MAX_STORED_KEY_BYTES]);
         var encoded = ScanToken.issue(SECRET, INCARNATION, GENERATION, SCAN, largest);
         assertEquals(ScanToken.MAX_BYTES, encoded.size());
         assertTrue(ScanToken.decode(encoded).verify(SECRET, INCARNATION, GENERATION));
         assertThrows(IllegalArgumentException.class, () -> ScanToken.issue(SECRET, INCARNATION, GENERATION, SCAN,
-                ByteString.copyFrom(new byte[PointCommand.MAX_KEY_BYTES + 1])));
+                ByteString.copyFrom(new byte[PointCommand.MAX_STORED_KEY_BYTES + 1])));
         assertThrows(IllegalArgumentException.class,
                 () -> ScanToken.issue(new byte[16], INCARNATION, GENERATION, SCAN, largest), "a short key");
     }
