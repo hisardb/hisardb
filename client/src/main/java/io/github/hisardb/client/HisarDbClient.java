@@ -45,8 +45,8 @@ public final class HisarDbClient {
     private static final Set<String> FULL = Set.of("STORAGE_SPACE_LOW", "CHECKPOINT_BACKLOG", "RETRY_CAPACITY_EXHAUSTED",
             "COLLECTION_LOOKUPS_BUSY");
     /** With one of these an attempt that found no leader had no effect. Without one nobody knows. */
-    private static final Set<String> NOTHING_HAPPENED = Set.of("NOT_LEADER", "GROUP_NOT_ON_NODE", "GROUP_ENDED", "LEADERSHIP_MOVING",
-            "COLLECTION_NOT_REACHED", COLLECTION_UNKNOWN);
+    private static final Set<String> NOTHING_HAPPENED = Set.of("NOT_LEADER", "GROUP_NOT_ON_NODE", "GROUP_ENDED",
+            "LEADERSHIP_MOVING", "COLLECTION_NOT_REACHED", COLLECTION_UNKNOWN);
 
     private final NodeChannels nodes;
     private final List<String> names;
@@ -125,6 +125,18 @@ public final class HisarDbClient {
      * @param doubt of what the request changes, or null if it only reads
      */
     <T> T ask(int group, ByteString collection, long until, Doubt doubt, Attempt<T> call) {
+        if (doubt == null) {
+            return attempts(group, collection, until, null, call);
+        }
+        doubt.begin();
+        try {
+            return attempts(group, collection, until, doubt, call);
+        } finally {
+            doubt.end();
+        }
+    }
+
+    private <T> T attempts(int group, ByteString collection, long until, Doubt doubt, Attempt<T> call) {
         String node = leaders.get(group);
         int turn = ThreadLocalRandom.current().nextInt(names.size());
         long pause = PAUSE_MILLIS;
@@ -134,19 +146,17 @@ public final class HisarDbClient {
             }
             StatusRuntimeException failure = null;
             boolean nothing = false;
-            if (doubt != null) {
-                doubt.begin();
-            }
             try {
-                T answer = call.at(nodes.to(node).orElseThrow(), Math.max(1, Math.min(ATTEMPT_NANOS, until - System.nanoTime())));
+                long left = Math.max(1, Math.min(ATTEMPT_NANOS, until - System.nanoTime()));
+                T answer = call.at(nodes.to(node).orElseThrow(), left);
                 leaders.put(group, node);
                 return answer;
             } catch (StatusRuntimeException noAnswer) {
                 failure = noAnswer;
                 nothing = hadNoEffect(noAnswer);
             } finally {
-                if (doubt != null) {
-                    doubt.end(nothing);
+                if (doubt != null && !nothing) {
+                    doubt.remains();
                 }
             }
             var trailers = failure.getTrailers() == null ? new Metadata() : failure.getTrailers();
@@ -227,7 +237,7 @@ public final class HisarDbClient {
     }
 
     private static HisarDbException ended(String message, String reason, Doubt doubt, Throwable cause) {
-        boolean unknown = doubt != null && doubt.exists();
+        boolean unknown = doubt != null && doubt.existsForCaller();
         return new HisarDbException(message + (unknown ? ". It is not known whether it happened" : ""), reason, unknown, cause);
     }
 }

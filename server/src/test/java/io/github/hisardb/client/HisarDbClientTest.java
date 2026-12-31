@@ -199,4 +199,27 @@ class HisarDbClientTest {
         assertFalse(first.get(20, TimeUnit.SECONDS).outcomeUnknown());
         assertFalse(fails(write, LONG).outcomeUnknown(), "all attempts were refused");
     }
+
+    /** The other thread waits before its next attempt, and that one may succeed. */
+    @Test
+    void aCallThatWaitsBetweenTwoAttemptsCountsToo() throws Exception {
+        say(Status.RESOURCE_EXHAUSTED, "STORAGE_SPACE_LOW");
+        var write = collection.newPut(KEY, ID);
+        var waits = CompletableFuture.runAsync(() -> collection.send(write, LONG));
+        // Its pauses are the longest by then.
+        while (puts.size() < 10) {
+            Thread.sleep(5);
+        }
+        assertTrue(fails(write, SHORT).outcomeUnknown());
+        now(OK, null);
+        waits.get(20, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void aValueThatIsTooLargeIsNotSent() {
+        say(OK, null);
+        collection.put(KEY, ByteString.copyFrom(new byte[1 << 20]), LONG);
+        assertThrows(IllegalArgumentException.class, () -> collection.newPut(KEY, ByteString.copyFrom(new byte[(1 << 20) + 1])));
+        assertEquals(1, puts.size());
+    }
 }

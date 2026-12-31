@@ -1,25 +1,30 @@
 package io.github.hisardb.client;
 
 /**
- * Whether something that was sent may have happened. Any attempt counts, also one of another thread that has no answer yet,
- * and a later attempt that is refused does not take the doubt away.
+ * Whether something that is sent may have happened, or may still happen. A call that goes on counts, also while it waits
+ * between two attempts, and a later attempt that is refused does not take the doubt away.
  */
 final class Doubt {
-    private int open;
+    private int calls;
     private boolean lasting;
 
-    /** Before an attempt is sent. */
+    /** A call begins to send it. */
     synchronized void begin() {
-        open++;
+        calls++;
     }
 
-    /** @param nothing whether the attempt certainly had no effect. False also if it is confirmed */
-    synchronized void end(boolean nothing) {
-        open--;
-        lasting |= !nothing;
+    /** The call sends it no more. */
+    synchronized void end() {
+        calls--;
     }
 
-    synchronized boolean exists() {
-        return lasting || open > 0;
+    /** An attempt has succeeded, or nobody knows what it did. */
+    synchronized void remains() {
+        lasting = true;
+    }
+
+    /** For a call that has not ended and has no attempt open. */
+    synchronized boolean existsForCaller() {
+        return lasting || calls > 1;
     }
 }

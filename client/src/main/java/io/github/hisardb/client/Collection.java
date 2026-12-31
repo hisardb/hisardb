@@ -11,6 +11,8 @@ import java.util.concurrent.TimeUnit;
 
 /** The keys and values of one collection. What it is never changes, so an object can be kept for as long as its cluster. */
 public final class Collection {
+    private static final int MAX_VALUE_BYTES = 1 << 20;
+
     private final HisarDbClient cluster;
     private final io.github.hisardb.v1.Collection description;
 
@@ -55,8 +57,15 @@ public final class Collection {
         send(newDelete(key), within);
     }
 
-    /** A write to {@link #send}, for a program that wants to go on with it after an unknown outcome. */
+    /**
+     * A write to {@link #send}, for a program that wants to go on with it after an unknown outcome.
+     *
+     * @param value at most 1 MiB
+     */
     public Mutation newPut(Key key, ByteString value) {
+        if (value.size() > MAX_VALUE_BYTES) {
+            throw new IllegalArgumentException("A value has at most " + MAX_VALUE_BYTES + " bytes, not " + value.size());
+        }
         int group = Groups.of(description, key);
         var request = PutRequest.newBuilder().setClusterIncarnation(cluster.incarnation()).setCollection(description.getId())
                 .setMutationId(Mutation.identity()).setKey(key.key()).setValue(value).setGroup(group);
