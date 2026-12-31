@@ -95,12 +95,15 @@ class PeerEventLoopsTest {
         assertEquals(0, limit.open());
     }
 
-    /** As when a client resets its connection at once: Netty closes it, but its close future never completes. */
+    /**
+     * As when a client resets its connection at once: Netty closes it, but its close future never completes. Netty itself
+     * refuses this option, so it does not depend on the system.
+     */
     @Test
     void aConnectionThatCannotBeSetUpGivesItsPlaceBack() throws Exception {
         var limit = new ConnectionLimit("clients", 2);
         var server = ClientEventLoops.start(io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forAddress(ANY)
-                .withChildOption(io.grpc.netty.shaded.io.netty.channel.ChannelOption.SO_RCVBUF, -5), limit, false);
+                .withChildOption(io.grpc.netty.shaded.io.netty.channel.ChannelOption.CONNECT_TIMEOUT_MILLIS, -1), limit, false);
         try {
             for (int i = 0; i < 5; i++) {
                 assertTrue(refused(server.getPort()));
