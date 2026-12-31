@@ -137,6 +137,94 @@ class VoterDirectoryDiskFaultIT {
         });
     }
 
+    /** ADR 0016 decision 6: at every step the mark is whole or not there, and what a step says is on the disk. */
+    @ParameterizedTest
+    @ValueSource(strings = {"ext4 STOPPING", "ext4 STOPPED", "ext4 CLEARED", "xfs STOPPING", "xfs STOPPED", "xfs CLEARED",
+            "ext4-nojournal STOPPING", "ext4-nojournal STOPPED", "ext4-nojournal CLEARED"})
+    @Timeout(180)
+    void theMarkOfAStoppedVoter(String filesystemAndStep) throws Exception {
+        var last = RangeDirectory.Step.valueOf(filesystemAndStep.split(" ")[1]);
+        onDisk(filesystemAndStep.split(" ")[0], last.name(), (root, loss) -> {
+            new SuccessorDirectoryTest.Voter(root).close();
+            loss.device().sync();
+            try {
+                if (last == RangeDirectory.Step.CLEARED) {
+                    try (var range = open(root)) {
+                        range.keepDown(1, 4, 9, "Because.");
+                    }
+                    SoftwareVersion.pretended = "next";
+                }
+                try (var range = RangeDirectory.open(root, NODE, SuccessorDirectoryTest.FIRST,
+                        SuccessorDirectoryTest.CLUSTER, SuccessorDirectoryTest.OWNERSHIP, loss.after(last))) {
+                    assertEquals("power loss", assertThrows(IOException.class, () -> {
+                        if (last == RangeDirectory.Step.CLEARED) {
+                            range.passed(1, 9);
+                        } else {
+                            range.keepDown(1, 4, 9, "Because.");
+                        }
+                    }).getMessage());
+                }
+            } finally {
+                SoftwareVersion.pretended = null;
+            }
+            loss.powerIsBack();
+            try (var range = open(root)) {
+                assertEquals(last == RangeDirectory.Step.STOPPED, range.staysDown() != null);
+                range.keepDown(1, 4, 9, "Because.");
+            }
+            try (var range = open(root)) {
+                assertEquals(new MismatchMark(1, 4, 9, SoftwareVersion.BUILT, "Because."), range.mark());
+            }
+        });
+    }
+
+    /** What the real errors look like: a full disk only leaves the voter down, a failed write stops the process. */
+    @ParameterizedTest
+    @ValueSource(strings = {"ext4 full", "ext4 broken", "xfs full", "xfs broken"})
+    @Timeout(180)
+    void theMarkCannotBeWritten(String filesystemAndFault) throws Exception {
+        boolean full = filesystemAndFault.endsWith("full");
+        onDisk(filesystemAndFault.split(" ")[0], "mark", (root, loss) -> {
+            new SuccessorDirectoryTest.Voter(root).close();
+            loss.device().sync();
+            Path ballast = root.resolveSibling("ballast");
+            try (var range = open(root)) {
+                if (full) {
+                    fillUp(ballast);
+                } else {
+                    loss.device().failWrites();
+                }
+                var failed = assertThrows(IOException.class, () -> range.keepDown(1, 4, 9, "Because."));
+                System.out.println("M3-13 " + filesystemAndFault + " " + failed);
+                assertEquals(full ? StorageErrors.Kind.OUT_OF_SPACE : StorageErrors.Kind.IO_ERROR, StorageErrors.classify(failed));
+                assertTrue(range.staysDown() != null, "it stays down as long as the process lives");
+                assertFalse(Files.exists(root.resolve(MismatchMark.FILE)));
+                if (full) {
+                    Files.delete(ballast);
+                    range.keepDown(1, 4, 9, "Because.");
+                    assertTrue(Files.exists(root.resolve(MismatchMark.FILE)));
+                }
+            }
+        });
+    }
+
+    /** Down to the last block, so that a small file has no room either. */
+    private static void fillUp(Path ballast) throws IOException {
+        for (int size = 1 << 20; size >= 512; size /= 2) {
+            try (var out = java.nio.channels.FileChannel.open(ballast, java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND)) {
+                while (true) {
+                    out.write(java.nio.ByteBuffer.allocate(size));
+                    out.force(false);
+                }
+            } catch (IOException full) {
+                if (!String.valueOf(full.getMessage()).contains(StorageErrors.ENOSPC)) {
+                    throw full;
+                }
+            }
+        }
+    }
+
     /** Some files of the older group may be back, and the voter goes on in the newer one all the same. */
     @ParameterizedTest
     @ValueSource(strings = {"ext4", "xfs", "ext4-nojournal"})

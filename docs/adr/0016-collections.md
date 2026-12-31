@@ -44,7 +44,7 @@ hashed  = group, 2 bytes | collection, 4 bytes | hash, 2 bytes | length of parti
 - That a collection does **not** exist can only be said by the first group, with a committed read. `COLLECTION_UNKNOWN` from anywhere else is a hint.
 - A creation that times out has an unknown outcome. Asking again with the same name and the same definition returns the collection; with another definition it is refused.
 - A definition counts like a new value for the limits of disk space and the log.
-- **Starting limits:** 1,000 collections, 64 KiB for a definition, 4 MiB for all.
+- **Starting limits:** 1,000 collections, 64 KiB for a definition, 4 MiB for all. The definition of a hashed collection holds only the number of its groups, because it always uses all of them.
 
 ### 5. The API
 
@@ -74,6 +74,13 @@ Every read and write is checked again when it is applied: the group knows the co
 | **Damaged** | The voter does not start |
 | **Removed** | By a voter of another version that has a published image at or after the command |
 | **Replaced by an operator** (ADR 0014) | The new voter has a directory of its own, without a mark |
+
+**Details that the implementation fixed (M3-13b):**
+
+- The mark lies in the directory of the voter's range and not in that of a group. So it also holds when the range goes on to its next group.
+- A stopped voter still hears of later groups. Once its range has gone on without it, the operator can delete it.
+- The version is the one of the build. Two builds with the same version, for example of a snapshot, cannot be told apart.
+- The mark is removed a moment after the image was published, and not in one step with it. A stop between the two keeps the mark, and the next start of that version removes it.
 
 **Is it safe to take part again?** The maintainer asked for this.
 

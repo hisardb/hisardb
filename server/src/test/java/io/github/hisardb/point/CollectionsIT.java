@@ -51,7 +51,10 @@ class CollectionsIT {
 
     @BeforeEach
     void start() throws Exception {
-        cluster = HostCluster.forCollections(directory, 2, HostCluster::installing);
+        cluster = HostCluster.forCollections(directory, 2, properties -> {
+            HostCluster.installing(properties);
+            properties.setLong(RatisPointNode.REBUILD_DEADLINE_KEY, 15_000);
+        });
         cluster.startAll();
         for (int group : new int[] {A, B}) {
             cluster.commit(group, new PointCommand.Define(orders));
@@ -99,6 +102,25 @@ class CollectionsIT {
     private void requireAll() throws Exception {
         for (int group : new int[] {A, B}) {
             requireAll(group, cluster.awaitLeader(group, -1));
+        }
+    }
+
+    /** Until no voter but this one still has the log after {@code own}, so that this one needs an image. */
+    private void purgeAfter(long own, int away) throws Exception {
+        long until = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (true) {
+            boolean purged = true;
+            for (int host = 0; host < 3; host++) {
+                if (host != away) {
+                    checkpoint(host);
+                    purged &= cluster.node(host, A).logStartIndex() > own + 1;
+                }
+            }
+            if (purged) {
+                return;
+            }
+            assertTrue(System.nanoTime() < until, "the others purge what the voter needs");
+            fill(10);
         }
     }
 
@@ -156,17 +178,12 @@ class CollectionsIT {
     void collectionsSurviveRestartInstallRebuildAndReplacement() throws Exception {
         requireAll();
         int away = (cluster.awaitLeader(A, -1) + 1) % 3;
+        long own = cluster.node(away, A).logProgress().flushed();
         cluster.hosts[away].close();
         var late = DefinitionsTest.ordered(3, 3);
         cluster.commit(A, new PointCommand.Define(new CollectionDefinition(3, late.identity(), "late", Strategy.ORDERED,
                 List.of(), List.of(A))));
-        fill(40);
-        for (int host = 0; host < 3; host++) {
-            if (host != away) {
-                checkpoint(host);
-            }
-        }
-        fill(3);
+        purgeAfter(own, away);
         cluster.recover(away);
         cluster.awaitQuiet();
         assertEquals(3, cluster.node(away, A).machine().definitions().all().size());
@@ -251,6 +268,59 @@ class CollectionsIT {
         assertEquals(before, files(down));
     }
 
+    /** Puts a row into the store of a running voter that no definition covers, as wrong software would. */
+    private void corrupt(int host) throws Exception {
+        var machine = cluster.node(host, A).machine();
+        var store = field(machine, "store");
+        ((org.rocksdb.RocksDB) field(store, "db")).put((org.rocksdb.ColumnFamilyHandle) field(store, "values"),
+                new byte[] {0, 0, 0, 0, 0, 9, 'x'}, new byte[] {1});
+    }
+
+    private static Object field(Object of, String name) throws Exception {
+        var field = of.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(of);
+    }
+
+    /** The mistake of another voter does not come along with its image, in an install as little as in a rebuild. */
+    @Test
+    void anImageThatDoesNotFitIsNotTaken() throws Exception {
+        int leader = cluster.awaitLeader(A, -1);
+        int away = (leader + 1) % 3;
+        checkpoint(away);
+        long own = cluster.node(away, A).logProgress().flushed();
+        cluster.hosts[away].close();
+        for (int host = 0; host < 3; host++) {
+            if (host != away) {
+                corrupt(host);
+            }
+        }
+        purgeAfter(own, away);
+        cluster.recover(away);
+        cluster.await(() -> {
+            var node = cluster.node(away, A);
+            var failure = node == null ? null : node.installFailure().orElse(null);
+            return failure != null && String.valueOf(failure).contains("the number 9");
+        }, "it refuses the image");
+        try (var files = Files.list(cluster.voterRoot(away, A).resolve(BaseRebuild.ROOT)
+                .resolve(CheckpointPublisher.STAGING))) {
+            assertTrue(files.count() <= 1, "refused images do not stay");
+        }
+        cluster.hosts[away].close();
+        loseImage(away);
+        var refused = assertThrows(IOException.class, () -> cluster.recover(away));
+        assertTrue(refused.getMessage().contains("the number 9"), refused.getMessage());
+        assertNull(cluster.node(away, A), "nor does it serve after a rebuild");
+
+        // A store that has such a row does not open.
+        cluster.hosts[leader].close();
+        var damaged = assertThrows(IOException.class, () -> cluster.recover(leader));
+        assertTrue(damaged.getMessage().contains("the number 9"), damaged.getMessage());
+        assertNull(cluster.node(leader, A));
+        cluster.hosts[leader].recover(cluster.voter(leader, B));
+        assertEquals(RatisPointHost.State.SERVING, cluster.status(leader, B).state());
+    }
+
     @Test
     void anotherVersionCatchesUpAndEndsTheMarkWithItsOwnImage() throws Exception {
         int down = (cluster.awaitLeader(A, -1) + 1) % 3;
@@ -297,10 +367,7 @@ class CollectionsIT {
         int leader = cluster.awaitLeader(A, -1);
         int down = (leader + 1) % 3;
         stopBy(down);
-        fill(60);
-        checkpoint(leader);
-        checkpoint((leader + 2) % 3);
-        fill(1);
+        purgeAfter(MismatchMark.read(cluster.rangeRoot(down, A)).index(), down);
         cluster.onApply(down, A, null);
         restart(down, NEXT);
         cluster.awaitQuiet();
