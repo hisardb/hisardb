@@ -51,6 +51,14 @@ public final class NodeRuntime {
     public static final String FOUND = "found";
     /** The command that shows what all nodes and ranges do. Its exit code is 0 if one node may be stopped now. */
     public static final String STATUS = "status";
+    /**
+     * The command that gives a range a voter on this node in the place of another one (ADR 0014 decision 7). It goes on with
+     * the ID of the range, the ID of the group that it has now, and the node whose voter is replaced. It ends when its caller
+     * goes away, and can be repeated.
+     */
+    public static final String REPLACE = "replace";
+    /** The command that deletes a voter of this node which its range does not need any more. The ID of the range follows. */
+    public static final String DELETE = "delete";
     /** A command could not do what it was asked for. */
     private static final int FAILED = 1;
 
@@ -209,6 +217,9 @@ public final class NodeRuntime {
                     + " or more are better");
         }
         opened.introduce(addresses);
+        if (opened.mayTakeSnapshots()) {
+            opened.startSnapshots(addresses);
+        }
         if (settings.peerTls() != null) {
             renewal = new PeerRenewal(settings.peerTls(), settings.node(), opened::renew);
         }
@@ -337,9 +348,14 @@ public final class NodeRuntime {
     }
 
     /** A command of an operator. Returns the exit code. */
-    private int command(String command, java.util.function.Consumer<String> say) throws IOException, InterruptedException {
+    private int command(String command, java.util.function.Consumer<String> say, java.util.function.BooleanSupplier gone)
+            throws IOException, InterruptedException {
         if (command.equals(STATUS)) {
             return status.tell(say) ? 0 : FAILED;
+        }
+        var words = command.split(" ");
+        if (words[0].equals(REPLACE) && words.length == 4 || words[0].equals(DELETE) && words.length == 2) {
+            return commandForVoter(words, say, gone);
         }
         if (!command.equals(FOUND)) {
             say.accept("The node does not know the command '" + command + "'");
@@ -356,6 +372,51 @@ public final class NodeRuntime {
         } catch (ClusterFounding.NotFounded ended) {
             say.accept(ended.getMessage());
             say.accept("The founding did not come to its end. Put that right and give the command again");
+            return FAILED;
+        }
+    }
+
+    private int commandForVoter(String[] words, java.util.function.Consumer<String> say,
+            java.util.function.BooleanSupplier gone) throws InterruptedException {
+        if (stopping || !isServing()) {
+            // An empty node learns from the others that the cluster is founded. Before that a founding might need its place.
+            say.accept("The node starts or stops, or does not know yet that the cluster is founded. Nothing was done");
+            return FAILED;
+        }
+        final UUID id;
+        final KeyspaceMap.Range range;
+        try {
+            id = UUID.fromString(words[1]);
+            range = settings.map().ranges().stream().filter(one -> one.groupId().equals(id)).findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException("The keyspace map has no range " + id));
+        } catch (IllegalArgumentException unknown) {
+            say.accept(unknown.getMessage());
+            return FAILED;
+        }
+        var voter = voter(settings.data().resolve(VOTERS), range);
+        try {
+            if (words[0].equals(DELETE)) {
+                host.delete(voter);
+                failed.remove(id);
+                say.accept("The node " + settings.node() + " has no voter of the range " + id + " any more");
+                return 0;
+            }
+            var group = UUID.fromString(words[2]);
+            var step = host.replace(voter, group, words[3], () -> stopping || gone.getAsBoolean(), say);
+            failed.remove(id);
+            say.accept("The voter on " + settings.node() + " serves. The range " + id + " has the group " + step.number()
+                    + " on " + step.voters().stream().map(Succession.Voter::node).toList() + ", ID of the group "
+                    + step.successor());
+            return 0;
+        } catch (IOException | RuntimeException failure) {
+            // These two are no failures of the storage. One that a voter meets meanwhile ends the process by itself.
+            boolean answered = failure instanceof Replacement.Refused || failure instanceof Replacement.Unfinished;
+            if (!answered && StorageErrors.isIoError(failure)) {
+                FailStop.EXIT.stop("The command '" + String.join(" ", words) + "' met an I/O error", failure);
+            }
+            LOG.log(System.Logger.Level.WARNING, "The command '" + String.join(" ", words) + "' did not come to its end",
+                    failure);
+            say.accept(String.valueOf(failure.getMessage()));
             return FAILED;
         }
     }
@@ -515,7 +576,11 @@ public final class NodeRuntime {
         }
     }
 
+    /** Test seam: what tests turn on that operators cannot. */
+    static volatile java.util.function.Consumer<RaftProperties> alsoTune = properties -> {};
+
     private static void tune(RaftProperties properties, Limits limits) {
+        alsoTune.accept(properties);
         properties.setBoolean(RatisPointNode.NAMED_PEERS_KEY, true);
         if (limits.voters() != null) {
             properties.setInt(RatisPointHost.VOTERS_KEY, limits.voters());

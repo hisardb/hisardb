@@ -252,7 +252,9 @@ final class NodeStatus implements AutoCloseable {
         }
         for (var range : map.ranges()) {
             var place = host.places().at(range.groupId());
-            say.accept("range " + range.groupId() + ": group " + place.number() + " on " + place.nodes());
+            var newest = host.places().newest(range.groupId());
+            say.accept("range " + range.groupId() + ": group " + place.number() + " on " + place.nodes() + ", ID of the group "
+                    + (newest == null ? range.groupId() : newest.successor()));
             boolean led = false;
             for (var answer : answers.entrySet()) {
                 for (var voter : answer.getValue().voters() == null ? List.<Readiness.Voter>of()

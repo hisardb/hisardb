@@ -2,7 +2,7 @@
 
 One process is one node. It reads one YAML file, recovers the voters in its data directory and serves the other nodes and clients. The decisions are in [ADR 0015](../adr/0015-nodes-on-separate-hosts.md).
 
-**What is missing.** Nodes on other hosts need [certificates](#certificates-between-nodes), and so do [clients](#certificates-for-clients). There is no command that replaces a voter (M3-09), and no package or image.
+**What is missing.** Nodes on other hosts need [certificates](#certificates-between-nodes), and so do [clients](#certificates-for-clients). There is no package or image.
 
 ```
 java --enable-native-access=ALL-UNNAMED -cp <class path> io.github.hisardb.node.HisarDb check /etc/hisardb/node.yaml
@@ -11,7 +11,7 @@ java --enable-native-access=ALL-UNNAMED -cp <class path> io.github.hisardb.node.
 java --enable-native-access=ALL-UNNAMED -cp <class path> io.github.hisardb.node.HisarDb status /etc/hisardb/node.yaml
 ```
 
-`check` reads the configuration and the [keyspace map](point-reference.md) and says whether a node can start with them. It writes nothing. `run` checks the same first. `found` creates a new cluster and is given once. `status` shows what all nodes and ranges do.
+`check` reads the configuration and the [keyspace map](point-reference.md) and says whether a node can start with them. It writes nothing. `run` checks the same first. `found` creates a new cluster and is given once. `status` shows what all nodes and ranges do. `replace` and `delete` [give a range another voter](#replace-a-voter).
 
 ## Configuration
 
@@ -200,6 +200,29 @@ So no node is ready before a second one runs, and one that lost its disk is not 
 
 A node that comes back applies its log since its last checkpoint, and it is not ready before that. Under full load on one shared disk of a Mac this took up to two minutes ([why](../research/2026-12-30-nodes-on-separate-hosts.md#pauses-after-a-stop-or-a-kill-on-one-machine)).
 
+## Replace a voter
+
+A range has three voters. If a disk is lost for good, or a voter should be somewhere else, the range gets a new voter in the place of the old one ([ADR 0014](../adr/0014-membership-change.md)). **HisarDB never does that by itself:** it cannot tell a node that is away for an hour from one that will not come back.
+
+1. **Choose the node** that gets the voter. It must not have a voter of the range already. After a disk was lost it can be the same node with an empty disk. A node that the map does not name needs `storage.voters`, and a place in the configuration of all others: in `peers.addresses`, or by the pattern in `peers.address`.
+2. `hisardb status` shows the ID of each range, the ID of the group that it has now, and the nodes of its voters.
+3. Give the command **on the node that gets the voter**:
+
+```text
+hisardb replace <configuration file> <range ID> <group ID> <node to replace>
+```
+
+It copies the state while the range goes on, lets the range go on in a new group with the new voter, and ends with 0 when that voter serves. It says what it waits for, and how much of a large state has arrived. Writes to the range pause meanwhile, for 2.2 to 4.8 s with 2 GiB of data in our [measurement](../research/2026-12-26-replacement-pause.md).
+
+- **It can be repeated, always with the same IDs.** If the replacement has happened, it says so and ends with 0. That is why it needs the ID of the group: a command that was meant for an earlier group is refused and cannot replace a second voter.
+- **It ends when its caller goes away,** for example with Ctrl-C or when the connection to the host breaks. Nothing is lost, and the same command goes on from there. If the group has ended by then, the change comes to its end without the command.
+- It has no time limit. If the two voters that stay cannot both be reached, it waits and says so.
+- Each command replaces one voter. For a lost disk give it once for each range of the node. Several at once on a node run one after the other.
+- **A range that lost two disks cannot be repaired,** and there is no command that forces it.
+- A voter that does not start because its files are damaged keeps its place on that node. Replace it on another node. To use the same one, stop the node, move the directory of the voter, `voters/<range ID>` in its data directory, away, start the node, and give the command there. **Never put such a directory or an old copy of a disk back.**
+
+**Delete what is left.** A voter that was replaced on a node that still runs keeps its data and uses space. `hisardb delete <configuration file> <range ID>` on that node deletes it, and also one that was only prepared by a command that nobody wants to finish. It refuses while the range needs the voter or may need it, for example until the new group has committed an entry. Then try again a little later.
+
 ## Stop
 
 `SIGTERM` or `SIGINT` stops the node in order:
@@ -215,7 +238,7 @@ After 30 s the process ends as if killed. That loses nothing, but the next start
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Stopped as asked |
-| 1 | The node could not start, or did not stop in order. `found` did not finish. `status`: do not stop a node now |
+| 1 | The node could not start, or did not stop in order. `found`, `replace` or `delete` did not finish or was refused, and says why. `status`: do not stop a node now |
 | 64 | Wrong command line |
 | 70 | Fail stop, for example after an I/O error, also during a stop |
 | 75 | The stop took more than 30 s |
@@ -228,6 +251,8 @@ After 30 s the process ends as if killed. That loses nothing, but the next start
 | Wrong, incomplete or unknown entries are refused and nothing is written | `NodeConfigTest`, `NodeProgramIT` |
 | Three processes are stopped and killed one after the other under load: no acknowledged write is lost, and a stopped leader hands its ranges over sooner than a killed one is replaced | `NodeProgramIT` |
 | One command founds all ranges and nobody serves before. Interrupted at each step, one more command finishes. Two at once found the cluster once, and never in the same term. A malformed request ends no process. A disk lost meanwhile is noticed, and nothing that has served is founded again | `ClusterFoundingIT`, `NodeProgramIT` |
+| A disk is lost under load, and an operator who has only the commands replaces its four voters on the same node. A command that cannot end is cut off, and the same one goes on. Then a voter moves to a fourth node and the old one is deleted. No acknowledged write is lost, and one scan over all groups finds every row, also after restarts. Each node has a certificate of its own. Wrong ranges, groups and nodes are refused | `NodeProgramIT` |
+| What a replacement and a deletion do when nodes fail at any step | `ReplaceVoterIT`, `ReplaceFullDiskIT`, `DeleteVoterIT` |
 | A node is ready only when it has caught up, and what makes it unready | `ReadinessTest` |
 | A disk is lost, another node takes its voters, and then all nodes restart one after the other: each is ready again, and `status` says no while one is away or a follower gets nothing. A node whose voter was replaced is ready, also after a restart | `NodeStatusIT` |
 | No certificate, one of another CA, an ended one, one for clients only, one without usages, one that a node has signed, and no TLS: refused by every method of the peer port. So is a node that names another one as the sender. The test compares the methods that it tries with those that are offered | `PeerTlsIT` |

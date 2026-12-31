@@ -1,11 +1,15 @@
 package io.github.hisardb.node;
 
+import io.github.hisardb.placement.KeyspaceMap;
 import io.github.hisardb.point.ControlSocket;
 import io.github.hisardb.point.NodeRuntime;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import sun.misc.Signal;
 
@@ -19,8 +23,10 @@ public final class HisarDb {
     /** The configuration, a certificate or the map is not usable (ADR 0015 decision 7). Nothing was written. */
     static final int CONFIGURATION = 78;
 
-    /** Besides {@code run}. All but {@code check} are for a node that runs. */
-    private static final java.util.Set<String> COMMANDS = java.util.Set.of("check", NodeRuntime.FOUND, NodeRuntime.STATUS);
+    /** Besides {@code run}, with what follows the configuration file. All but {@code check} are for a node that runs. */
+    private static final java.util.Map<String, String> COMMANDS = java.util.Map.of("check", "", NodeRuntime.FOUND, "",
+            NodeRuntime.STATUS, "", NodeRuntime.REPLACE, " <range ID> <group ID> <node to replace>",
+            NodeRuntime.DELETE, " <range ID>");
 
     private HisarDb() {}
 
@@ -36,11 +42,14 @@ public final class HisarDb {
     }
 
     static int run(String[] arguments, PrintStream out, PrintStream err) {
-        if (arguments.length != 2 || !COMMANDS.contains(arguments[0])) {
-            err.println("Usage: hisardb check <configuration file>");
-            err.println("       hisardb run <configuration file>");
-            err.println("       hisardb found <configuration file>");
-            err.println("       hisardb status <configuration file>");
+        if (!isCommand(arguments)) {
+            err.println("Usage: hisardb run <configuration file>");
+            for (String name : List.of("check", NodeRuntime.FOUND, NodeRuntime.STATUS, NodeRuntime.REPLACE,
+                    NodeRuntime.DELETE)) {
+                err.println("       hisardb " + name + " <configuration file>" + COMMANDS.get(name));
+            }
+            err.println("The IDs of ranges and groups are in the output of status. A voter is replaced by one on the node that"
+                    + " gets the command");
             return USAGE;
         }
         if (!arguments[0].equals("check")) {
@@ -52,7 +61,7 @@ public final class HisarDb {
                 return CONFIGURATION;
             }
             try {
-                return ControlSocket.call(data, arguments[0], out::println);
+                return ControlSocket.call(data, String.join(" ", command(arguments)), out::println);
             } catch (IOException failed) {
                 err.println(failed.getMessage());
                 return FAILED;
@@ -65,6 +74,36 @@ public final class HisarDb {
         out.println("The configuration of " + config.node() + " can be used. The map gives it "
                 + config.map().votersOn(config.node()) + " of " + config.map().ranges().size() + " ranges.");
         return DONE;
+    }
+
+    /** Without the configuration file. */
+    private static List<String> command(String[] arguments) {
+        var command = new ArrayList<>(List.of(arguments));
+        command.remove(1);
+        return command;
+    }
+
+    private static boolean isCommand(String[] arguments) {
+        if (arguments.length < 2) {
+            return false;
+        }
+        var follows = command(arguments);
+        return switch (follows.removeFirst()) {
+            case "check", NodeRuntime.FOUND, NodeRuntime.STATUS -> follows.isEmpty();
+            case NodeRuntime.REPLACE -> follows.size() == 3 && isId(follows.get(0)) && isId(follows.get(1))
+                    && KeyspaceMap.isNodeId(follows.get(2));
+            case NodeRuntime.DELETE -> follows.size() == 1 && isId(follows.get(0));
+            default -> false;
+        };
+    }
+
+    private static boolean isId(String text) {
+        try {
+            // It also takes shorter forms, which would only be mistakes here.
+            return UUID.fromString(text).toString().equalsIgnoreCase(text);
+        } catch (IllegalArgumentException other) {
+            return false;
+        }
     }
 
     private static NodeConfig read(String file, PrintStream err) {

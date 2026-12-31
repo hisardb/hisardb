@@ -15,6 +15,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -22,7 +24,7 @@ import java.util.function.Consumer;
  * which only the owner of the node can use. No command has a network port.
  *
  * <p>The caller sends one line, and the node answers with lines of text and a last one with the exit code. Both are of the
- * same build, so the form has no version.
+ * same build, so the form has no version. A command learns when its caller goes away, and decides itself whether it ends.
  */
 public final class ControlSocket implements AutoCloseable {
     /** The name in the data directory. The path of a socket may have only about 100 bytes. */
@@ -34,10 +36,10 @@ public final class ControlSocket implements AutoCloseable {
     private static final int MAX_COMMAND = 1024;
     private static final System.Logger LOG = System.getLogger(ControlSocket.class.getName());
 
-    /** Runs a command. It tells {@code say} what happens and returns the exit code. */
+    /** Runs a command. It tells {@code say} what happens and returns the exit code. {@code gone}: nobody listens any more. */
     @FunctionalInterface
     interface Commands {
-        int run(String command, Consumer<String> say) throws Exception;
+        int run(String command, Consumer<String> say, BooleanSupplier gone) throws Exception;
     }
 
     private final ServerSocketChannel server;
@@ -93,9 +95,19 @@ public final class ControlSocket implements AutoCloseable {
                 }
                 command.append((char) c);
             }
+            var gone = new AtomicBoolean();
+            // The caller sends nothing more, so the next that comes is its end.
+            Thread.ofVirtual().name("hisardb-command-caller").start(() -> {
+                try {
+                    in.read();
+                } catch (IOException ended) {
+                    // The caller or the command has ended.
+                }
+                gone.set(true);
+            });
             int status;
             try {
-                status = commands.run(command.toString(), text -> say(out, text));
+                status = commands.run(command.toString(), text -> say(out, text), gone::get);
             } catch (Exception failed) {
                 LOG.log(System.Logger.Level.WARNING, "The command '" + command + "' failed", failed);
                 say(out, String.valueOf(failed.getMessage()));
@@ -103,7 +115,7 @@ public final class ControlSocket implements AutoCloseable {
             }
             out.write(ENDS + status + "\n");
         } catch (IOException gone) {
-            // The caller went away. The command went on without it.
+            // The caller went away.
             LOG.log(System.Logger.Level.DEBUG, "The caller of a command is gone", gone);
         }
     }
@@ -115,7 +127,7 @@ public final class ControlSocket implements AutoCloseable {
             }
             out.flush();
         } catch (IOException gone) {
-            // The command must not end because nobody listens.
+            // Whether the command goes on without a listener is its own decision.
             LOG.log(System.Logger.Level.DEBUG, "The caller of a command is gone", gone);
         }
     }
