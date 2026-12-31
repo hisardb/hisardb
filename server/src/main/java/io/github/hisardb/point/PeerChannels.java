@@ -45,7 +45,7 @@ final class PeerChannels implements AutoCloseable {
      *
      * @throws IllegalArgumentException if gRPC cannot use the address
      */
-    synchronized Future<byte[]> ask(String address, MethodDescriptor<byte[], byte[]> method, byte[] request) {
+    synchronized CompletableFuture<byte[]> ask(String address, MethodDescriptor<byte[], byte[]> method, byte[] request) {
         var result = new CompletableFuture<byte[]>();
         if (closed) {
             result.completeExceptionally(Status.CANCELLED.withDescription("Closed").asRuntimeException());

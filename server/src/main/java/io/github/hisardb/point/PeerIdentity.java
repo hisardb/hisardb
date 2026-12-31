@@ -7,6 +7,7 @@ import io.github.hisardb.v1.ClusterFoundingRequest;
 import io.github.hisardb.v1.EndGroupRequest;
 import io.github.hisardb.v1.FoundingRequest;
 import io.github.hisardb.v1.IdentifyRequest;
+import io.github.hisardb.v1.KnownCollectionRequest;
 import io.github.hisardb.v1.NewestGroupRequest;
 import io.github.hisardb.v1.NodeStatusRequest;
 import io.github.hisardb.v1.SnapshotAcquireRequest;
@@ -76,6 +77,7 @@ final class PeerIdentity implements ServerInterceptor {
             own(Replacement.END_GROUP, request -> EndGroupRequest.parseFrom(request).getRequesterId()),
             own(Replacement.CHECK_IMAGE, request -> CheckImageRequest.parseFrom(request).getRequesterId()),
             own(RangePlaces.EXCHANGE, request -> io.github.hisardb.v1.RangePlaces.parseFrom(request).getNodeId()),
+            own(KnownCollection.FIND, request -> KnownCollectionRequest.parseFrom(request).getRequesterId()),
             own(ClusterFounding.STEP, request -> ClusterFoundingRequest.parseFrom(request).getRequesterId()),
             own(NodeStatus.ASK, request -> NodeStatusRequest.parseFrom(request).getRequesterId()));
 

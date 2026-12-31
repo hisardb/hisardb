@@ -970,6 +970,22 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return server.getDivision(groupId);
     }
 
+    /** The collections that this voter has applied. Others may be committed, see {@link #confirm}. */
+    Definitions definitions() {
+        return stateMachine.definitions();
+    }
+
+    /**
+     * Commits an entry that changes nothing. If that succeeds, this voter leads and has applied all that was committed
+     * before the call.
+     */
+    CompletableFuture<Void> confirm() {
+        byte[] nobody = new byte[PointCommand.IDENTITY_BYTES];
+        java.util.concurrent.ThreadLocalRandom.current().nextBytes(nobody);
+        // Without a reservation the marker pins nothing.
+        return propose(new PointCommand.ScanMarker(ByteString.copyFrom(nobody))).thenApply(applied -> null);
+    }
+
     /** Test hook. */
     RatisPointStateMachine machine() {
         return stateMachine;
@@ -2161,6 +2177,15 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
             return isLeader();
         } catch (IOException closed) {
             return false;
+        }
+    }
+
+    /** The node whose voter leads, as far as this voter knows. */
+    Optional<String> leader() {
+        try {
+            return Optional.ofNullable(server.getDivision(groupId).getInfo().getLeaderId()).map(Object::toString);
+        } catch (IOException | RuntimeException closed) {
+            return Optional.empty();
         }
     }
 

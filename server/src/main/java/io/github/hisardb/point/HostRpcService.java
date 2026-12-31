@@ -1,6 +1,7 @@
 package io.github.hisardb.point;
 
 import com.google.protobuf.ByteString;
+import io.github.hisardb.placement.CollectionDefinition;
 import io.github.hisardb.placement.KeyspaceMap;
 import io.github.hisardb.v1.CloseScanRequest;
 import io.github.hisardb.v1.CloseScanResponse;
@@ -36,6 +37,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -66,6 +68,17 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
     static final Metadata.Key<String> FAILED_GROUP = Metadata.Key.of("hisardb-failed-group",
             Metadata.ASCII_STRING_MARSHALLER);
 
+    /** The voter here does not lead. The leader is in {@link PointRpcService#LEADER_HINT}, if it knows one. */
+    static final String NOT_LEADER = "NOT_LEADER";
+    /** A request other than a mutation is for another cluster. */
+    static final String CLUSTER_MISMATCH = "CLUSTER_MISMATCH";
+    /** The number of the group that holds the key, with {@link #WRONG_GROUP}, if the node knows it. */
+    static final Metadata.Key<String> RIGHT_GROUP = Metadata.Key.of("hisardb-group", Metadata.ASCII_STRING_MARSHALLER);
+
+    /** What a request counts for while it waits for a definition, besides its own size. */
+    private static final long WAITING_BYTES = 16 * 1024;
+    private static final long MAX_WAITING_BYTES = 64L << 20;
+
     /** The scan pages that all groups of a node serve at once, when each group may serve more than two. */
     private static final int SCAN_PAGES = 64;
     /** What is left of a client's deadline for the answer to {@link #openScan}. */
@@ -79,15 +92,21 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
     private final int pages;
     private final boolean scans;
     private final Supplier<SnapshotPeers> snapshots;
+    /** Null if the map is not one for collections, which only tests of the layer below have. */
+    private final CollectionCatalog collections;
+    /** What the requests that wait for a definition hold of the memory. */
+    private final AtomicLong waiting = new AtomicLong();
 
     HostRpcService(RatisPointHost host, KeyspaceMap map, Clock clock, int scanPageLimit, boolean scans) {
         this.map = map;
-        this.scans = scans;
+        // Scans of collections are M3-15. Until then nobody may read stored keys.
+        this.scans = scans && !map.numbered();
         this.snapshots = host::snapshots;
         // Each group has its own page slots and threads, so that a group that stalls does not hold those of the others.
         this.pages = Math.min(scanPageLimit, Math.max(2, SCAN_PAGES / host.limits().voters()));
         this.host = host;
         this.clock = clock;
+        this.collections = host.collections();
     }
 
     /** The groups that this node has a voter of. Views are also opened by other nodes, before any request of a client. */
@@ -106,23 +125,56 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     static Server startLoopback(RatisPointHost host, KeyspaceMap map, Clock clock, int scanPageLimit,
             boolean scans, ServerInterceptor... interceptors) throws IOException {
-        return PointRpcService.startLoopback(new HostRpcService(host, map, clock, scanPageLimit, scans), interceptors);
+        return PointRpcService.start(new HostRpcService(host, map, clock, scanPageLimit, scans).services(),
+                new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0), null, null, interceptors);
+    }
+
+    /** All that clients can call on a node. */
+    List<io.grpc.BindableService> services() {
+        return collections == null ? List.of(this) : List.of(this, new CollectionRpcService(this, collections));
     }
 
     @Override
     public void put(PutRequest request, StreamObserver<PutResponse> response) {
+        if (map.numbered()) {
+            var at = new At(request.getCollection(), request.hasPartition() ? request.getPartition() : null, request.getKey(),
+                    request.hasGroup() ? request.getGroup() : -1, sameCluster(request.getClusterIncarnation())
+                    && request.hasRoute() ? request.getRoute() : null, request.getSerializedSize());
+            inCollection(at, request.getClusterIncarnation(), true, response,
+                    (group, stored) -> group.put(request, () -> stored, response));
+            return;
+        }
         forKey(request.getKey(), sameCluster(request.getClusterIncarnation()) && request.hasRoute()
                 ? request.getRoute() : null, response, group -> group.put(request, response));
     }
 
     @Override
     public void get(GetRequest request, StreamObserver<GetResponse> response) {
+        if (map.numbered()) {
+            if (isOtherCluster(request.getClusterIncarnation(), response)) {
+                return;
+            }
+            var at = new At(request.getCollection(), request.hasPartition() ? request.getPartition() : null, request.getKey(),
+                    request.hasGroup() ? request.getGroup() : -1, request.hasRoute() ? request.getRoute() : null,
+                    request.getSerializedSize());
+            inCollection(at, request.getClusterIncarnation(), false, response,
+                    (group, stored) -> group.get(request, () -> stored, response));
+            return;
+        }
         forKey(request.getKey(), request.hasRoute() ? request.getRoute() : null, response,
                 group -> group.get(request, response));
     }
 
     @Override
     public void delete(DeleteRequest request, StreamObserver<DeleteResponse> response) {
+        if (map.numbered()) {
+            var at = new At(request.getCollection(), request.hasPartition() ? request.getPartition() : null, request.getKey(),
+                    request.hasGroup() ? request.getGroup() : -1, sameCluster(request.getClusterIncarnation())
+                    && request.hasRoute() ? request.getRoute() : null, request.getSerializedSize());
+            inCollection(at, request.getClusterIncarnation(), true, response,
+                    (group, stored) -> group.delete(request, () -> stored, response));
+            return;
+        }
         forKey(request.getKey(), sameCluster(request.getClusterIncarnation()) && request.hasRoute()
                 ? request.getRoute() : null, response, group -> group.delete(request, response));
     }
@@ -130,6 +182,139 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
     /** The group refuses a mutation of another cluster by the rules of the point API, whatever its route says. */
     private boolean sameCluster(ByteString incarnation) {
         return map.incarnation().equals(incarnation);
+    }
+
+    /**
+     * Where a request says that its key is.
+     *
+     * @param partition null if there is none
+     * @param group the number, or -1 if there is none. Numbers above 2^31 are negative too
+     */
+    private record At(ByteString collection, ByteString partition, ByteString key, int group, Route route, int bytes) {}
+
+    private interface InGroup {
+        void serve(PointRpcService group, ByteString stored);
+    }
+
+    /**
+     * Finds the group and the stored key (ADR 0016 decision 5). If the group does not know the collection yet, the request
+     * waits until it has learned it.
+     */
+    private void inCollection(At at, ByteString incarnation, boolean mutation, StreamObserver<?> response, InGroup serve) {
+        if (at.collection().size() != CollectionDefinition.IDENTITY_BYTES || at.group() < 0
+                || at.bytes() > PointCommand.MAX_MESSAGE_BYTES) {
+            response.onError(Status.INVALID_ARGUMENT.withDescription("A request names its collection by the 16 bytes of the ID,"
+                    + " and the number of the group that holds the key").asRuntimeException());
+            return;
+        }
+        if (at.group() >= groupCount()) {
+            wrongGroup("This cluster has " + groupCount() + " groups", null, response);
+            return;
+        }
+        var range = map.ranges().get(at.group());
+        if (refused(at.route(), range.groupId(), response)) {
+            return;
+        }
+        var node = voter(at.group(), response);
+        if (node == null) {
+            return;
+        }
+        if (mutation && !node.incarnation().equals(incarnation)) {
+            // Before the group learns anything for it.
+            response.onError(PointRpcService.rejection(PointResult.Rejected.MUTATION_INCARNATION_MISMATCH));
+            return;
+        }
+        var known = node.definitions().get(at.collection());
+        if (known != null) {
+            serve(known, at, response, serve);
+            return;
+        }
+        // The value stays in memory while the request waits.
+        long bytes = WAITING_BYTES + at.bytes();
+        if (waiting.addAndGet(bytes) > MAX_WAITING_BYTES) {
+            waiting.addAndGet(-bytes);
+            response.onError(PointRpcService.requestFailure(new CollectionCatalog.Refused(Status.RESOURCE_EXHAUSTED,
+                    CollectionCatalog.COLLECTION_LOOKUPS_BUSY, "Too many requests wait for a collection that their group has"
+                    + " not used yet; nothing was proposed")));
+            return;
+        }
+        var context = Context.current();
+        collections.learn(range.groupId(), node, at.collection()).whenComplete((learned, failure) -> context.run(() -> {
+            waiting.addAndGet(-bytes);
+            if (context.isCancelled()) {
+                return;
+            }
+            if (failure != null) {
+                response.onError(PointRpcService.requestFailure(failure));
+                return;
+            }
+            serve(learned, at, response, serve);
+        }));
+    }
+
+    private void serve(CollectionDefinition collection, At at, StreamObserver<?> response, InGroup serve) {
+        final ByteString stored;
+        try {
+            stored = at.partition() == null ? collection.stored(at.key()) : collection.stored(at.partition(), at.key());
+        } catch (IllegalArgumentException invalid) {
+            response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
+            return;
+        }
+        int owner = CollectionDefinition.group(stored);
+        if (owner != at.group()) {
+            wrongGroup("Group " + owner + " holds this key of the " + collection + ", and the request names group "
+                    + at.group(), owner, response);
+            return;
+        }
+        serve.serve(group(map.ranges().get(owner).groupId()), stored);
+    }
+
+    private void wrongGroup(String message, Integer right, StreamObserver<?> response) {
+        var trailers = trailers(WRONG_GROUP);
+        if (right != null) {
+            trailers.put(RIGHT_GROUP, Integer.toString(right));
+        }
+        response.onError(Status.FAILED_PRECONDITION.withDescription(message + "; nothing was proposed")
+                .asRuntimeException(trailers));
+    }
+
+    int groupCount() {
+        return map.ranges().size();
+    }
+
+    /** Refuses a request for another cluster, but not a mutation, for which the point API has a reason of its own. */
+    boolean isOtherCluster(ByteString incarnation, StreamObserver<?> response) {
+        if (sameCluster(incarnation)) {
+            return false;
+        }
+        response.onError(Status.FAILED_PRECONDITION.withDescription("The request is for a cluster with another incarnation")
+                .asRuntimeException(trailers(CLUSTER_MISMATCH)));
+        return true;
+    }
+
+    /**
+     * The voter here of the group with this number, or null after an answer that there is none or that it does not lead.
+     * It may stop leading right after this. Then Ratis refuses what it is given, and nobody can tell whether it was proposed.
+     */
+    RatisPointNode voter(int number, StreamObserver<?> response) {
+        var range = map.ranges().get(number);
+        if (isElsewhere(range, response)) {
+            return null;
+        }
+        var node = host.node(range.groupId()).orElse(null);
+        if (node == null) {
+            response.onError(PointRpcService.requestFailure(new RatisPointNode.UnavailableException("The voter restarts")));
+            return null;
+        }
+        if (!node.leads()) {
+            var trailers = trailers(NOT_LEADER);
+            node.leader().filter(leader -> !leader.equals(host.id()))
+                    .ifPresent(leader -> trailers.put(PointRpcService.LEADER_HINT, leader));
+            response.onError(Status.UNAVAILABLE.withDescription("The voter on this node does not lead group " + number
+                    + "; nothing was proposed").asRuntimeException(trailers));
+            return null;
+        }
+        return node;
     }
 
     private void forKey(ByteString key, Route route, StreamObserver<?> response, Consumer<PointRpcService> serve) {
@@ -143,19 +328,23 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     private void in(KeyspaceMap.Range range, Route route, StreamObserver<?> response,
             Consumer<PointRpcService> serve) {
-        if (refused(route, range.groupId(), response)) {
-            return;
+        if (!refused(route, range.groupId(), response) && !isElsewhere(range, response)) {
+            serve.accept(group(range.groupId()));
         }
+    }
+
+    /** Whether this node has no voter of the group. Then it has said so. */
+    private boolean isElsewhere(KeyspaceMap.Range range, StreamObserver<?> response) {
         // The voters move when one is replaced, and the map keeps the first ones.
         var place = host.places().at(range.groupId());
         if (!place.nodes().contains(host.id())) {
             var trailers = trailers(GROUP_NOT_ON_NODE);
             trailers.put(PointRpcService.LEADER_HINT, place.preferredLeader());
             response.onError(Status.UNAVAILABLE.withDescription("This node has no voter of group " + range.groupId()
-                    + ", which holds the key; its voters are on " + place.nodes()).asRuntimeException(trailers));
-            return;
+                    + "; its voters are on " + place.nodes()).asRuntimeException(trailers));
+            return true;
         }
-        serve.accept(group(range.groupId()));
+        return false;
     }
 
     /** Answers a request whose route does not match, and says so. A request without a route is never refused. */

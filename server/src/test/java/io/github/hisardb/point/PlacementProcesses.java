@@ -109,15 +109,15 @@ abstract class PlacementProcesses implements AutoCloseable {
     }
 
     static String yaml(KeyspaceMap map) {
-        var text = new StringBuilder("version: 1\nincarnation: \""
+        var text = new StringBuilder("version: " + (map.numbered() ? 2 : 1) + "\nincarnation: \""
                 + HexFormat.of().formatHex(map.incarnation().toByteArray()) + "\"\nepoch: " + map.epoch()
-                + "\nranges:\n");
+                + (map.numbered() ? "\ngroups:\n" : "\nranges:\n"));
         for (var range : map.ranges()) {
             text.append("  - group: \"").append(range.groupId()).append("\"\n");
-            if (!range.lower().isEmpty()) {
+            if (!map.numbered() && !range.lower().isEmpty()) {
                 text.append("    from: \"utf8:").append(range.lower().toStringUtf8()).append("\"\n");
             }
-            if (range.upper() != null) {
+            if (!map.numbered() && range.upper() != null) {
                 text.append("    to: \"utf8:").append(range.upper().toStringUtf8()).append("\"\n");
             }
             text.append("    voters: [\"").append(String.join("\", \"", range.voters()))

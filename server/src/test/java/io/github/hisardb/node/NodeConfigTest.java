@@ -24,16 +24,14 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 class NodeConfigTest {
     private static final String MAP = """
-            version: 1
+            version: 2
             incarnation: "00112233445566778899aabbccddeeff"
             epoch: 1
-            ranges:
-              - to: "utf8:m"
-                group: "6f1c0f1e-6f0e-4a53-9d5e-0d6f1f3f0a01"
+            groups:
+              - group: "6f1c0f1e-6f0e-4a53-9d5e-0d6f1f3f0a01"
                 voters: ["node-a", "node-b", "node-c"]
                 preferredLeader: "node-a"
-              - from: "utf8:m"
-                group: "6f1c0f1e-6f0e-4a53-9d5e-0d6f1f3f0a02"
+              - group: "6f1c0f1e-6f0e-4a53-9d5e-0d6f1f3f0a02"
                 voters: ["node-a", "node-b", "node-c"]
                 preferredLeader: "node-b"
             """;

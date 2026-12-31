@@ -131,6 +131,8 @@ final class PeerServer implements AutoCloseable {
     private java.util.function.Function<com.google.protobuf.ByteString, Founding.Served> founding;
     /** Where the ranges are now. Null together with {@link #founding}. */
     private java.util.function.Supplier<RangePlaces> places;
+    /** What this node knows of the collections. Null together with {@link #founding}. */
+    private java.util.function.Supplier<KnownCollection> collections;
     /** The founding of the whole cluster. Null together with {@link #founding}. */
     private java.util.function.Supplier<ClusterFounding> cluster;
     /** What the node and its voters do. Null together with {@link #founding}. */
@@ -166,18 +168,19 @@ final class PeerServer implements AutoCloseable {
      */
     static PeerServer empty(RaftPeerId localId, RaftProperties properties, Path nothing, boolean transfer)
             throws IOException {
-        return empty(localId, properties, nothing, transfer, null, null, null, null, null);
+        return empty(localId, properties, nothing, transfer, null, null, null, null, null, null);
     }
 
     /**
      * With {@code snapshots} the endpoint also offers the rounds of snapshots over several groups, and with
      * {@code founding} it tells the first voters of a range what this node holds of it, and with {@code places} every node
-     * where the ranges are now.
+     * where the ranges are now, and with {@code collections} which collections it knows.
      */
     static PeerServer empty(RaftPeerId localId, RaftProperties properties, Path nothing, boolean transfer,
             java.util.function.Supplier<SnapshotPeers> snapshots,
             java.util.function.Function<com.google.protobuf.ByteString, Founding.Served> founding,
             java.util.function.Supplier<RangePlaces> places,
+            java.util.function.Supplier<KnownCollection> collections,
             java.util.function.Supplier<ClusterFounding> cluster,
             java.util.function.Supplier<NodeStatus> status) throws IOException {
         if (java.nio.file.Files.exists(nothing, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
@@ -188,6 +191,7 @@ final class PeerServer implements AutoCloseable {
         peers.snapshots = snapshots;
         peers.founding = founding;
         peers.places = places;
+        peers.collections = collections;
         peers.cluster = cluster;
         peers.status = status;
         peers.start(null, transfer, (sender, receiver) -> false);
@@ -226,6 +230,7 @@ final class PeerServer implements AutoCloseable {
                 guarded.addService(PeerIdentity.requireSenders(NewestGroup.definition(localId, founding)));
                 guarded.addService(PeerIdentity.requireSenders(Replacement.definition(localId, founding)));
                 guarded.addService(PeerIdentity.requireSenders(RangePlaces.definition(places)));
+                guarded.addService(PeerIdentity.requireSenders(KnownCollection.definition(collections)));
                 guarded.addService(PeerIdentity.requireSenders(ClusterFounding.definition(cluster)));
                 guarded.addService(PeerIdentity.requireSenders(NodeStatus.definition(status)));
             }
@@ -499,7 +504,8 @@ final class PeerServer implements AutoCloseable {
             if (founding != null && (method.equals(Founding.ASK) || method.equals(NewestGroup.ASK)
                     || method.equals(Replacement.IDENTIFY) || method.equals(Replacement.END_GROUP)
                     || method.equals(Replacement.CHECK_IMAGE)
-                    || method.equals(RangePlaces.EXCHANGE) || method.equals(ClusterFounding.STEP)
+                    || method.equals(RangePlaces.EXCHANGE) || method.equals(KnownCollection.FIND)
+                    || method.equals(ClusterFounding.STEP)
                     || method.equals(NodeStatus.ASK))) {
                 // They need no voter that runs. Each service checks who asks for what.
                 return next.startCall(original, headers);

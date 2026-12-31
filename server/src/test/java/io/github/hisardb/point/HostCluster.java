@@ -526,6 +526,9 @@ final class HostCluster implements AutoCloseable {
         return hosts[host].status(groupId(group));
     }
 
+    /** Where the clock of each group begins. A test with real clocks sets it to its own time. */
+    long bootstrapAt = PointFaultCluster.NOW;
+
     /** Bootstraps the group if needed and returns the host whose voter leads and serves. */
     int awaitLeader(int group, int excluded) throws Exception {
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
@@ -536,7 +539,7 @@ final class HostCluster implements AutoCloseable {
                     continue;
                 }
                 try {
-                    node.submit(new PointCommand.Bootstrap(incarnation, PointFaultCluster.NOW, node.clusterProfile()))
+                    node.submit(new PointCommand.Bootstrap(incarnation, bootstrapAt, node.clusterProfile()))
                             .get(1, TimeUnit.SECONDS);
                     return h;
                 } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException notLeading) {

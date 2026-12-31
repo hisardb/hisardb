@@ -8,9 +8,12 @@ import com.google.protobuf.ByteString;
 import io.github.hisardb.node.HisarDb;
 import io.github.hisardb.placement.KeyspaceMap;
 import io.github.hisardb.placement.KeyspaceMapFile;
+import io.github.hisardb.v1.CollectionServiceGrpc;
+import io.github.hisardb.v1.CreateCollectionRequest;
 import io.github.hisardb.v1.GetRequest;
 import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutRequest;
+import io.github.hisardb.v1.OrderedRanges;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.io.IOException;
@@ -63,6 +66,7 @@ class NodeProgramIT {
     private final int[] healthPorts = new int[NODES + 1];
     private final java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient();
     private KeyspaceMap map;
+    private ByteString letters;
     /** Whether the nodes use TLS, each with a certificate of its own. Then they listen on all addresses. */
     private boolean tls;
     /** The same for the endpoint for clients. */
@@ -92,12 +96,11 @@ class NodeProgramIT {
             sockets.add(new ServerSocket(0, 1, InetAddress.getLoopbackAddress()));
         }
         var ids = List.of("node-0", "node-1", "node-2");
-        var ranges = new ArrayList<KeyspaceMap.Range>();
+        var groups = new ArrayList<KeyspaceMap.Group>();
         for (int g = 0; g < RANGES; g++) {
-            ranges.add(new KeyspaceMap.Range(g == 0 ? ByteString.EMPTY : letter(g), g == RANGES - 1 ? null : letter(g + 1),
-                    UUID.randomUUID(), ids, ids.get(g % NODES)));
+            groups.add(new KeyspaceMap.Group(UUID.randomUUID(), ids, ids.get(g % NODES)));
         }
-        map = new KeyspaceMap(PointFaultCluster.newIncarnation(), 1, ranges);
+        map = KeyspaceMap.ofGroups(PointFaultCluster.newIncarnation(), 1, groups);
         var file = Files.writeString(directory.resolve("map.yaml"), PlacementProcesses.yaml(map));
         assertEquals(map.digest(), KeyspaceMapFile.readUnchecked(file).digest());
         for (int n = 0; n < named; n++) {
@@ -272,9 +275,43 @@ class NodeProgramIT {
         }
     }
 
+    /** An ordered collection in which group g holds the keys that begin with letter g. The first request creates it. */
+    private synchronized ByteString letters() throws InterruptedException {
+        if (letters == null) {
+            var ranges = OrderedRanges.newBuilder();
+            for (int g = 0; g < RANGES; g++) {
+                ranges.addGroups(g);
+                if (g > 0) {
+                    ranges.addBounds(letter(g));
+                }
+            }
+            var request = CreateCollectionRequest.newBuilder().setClusterIncarnation(map.incarnation()).setName("letters")
+                    .setOrdered(ranges).build();
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(50);
+            for (int turn = 0; letters == null; turn++) {
+                try {
+                    letters = CollectionServiceGrpc.newBlockingStub(channels[turn % named])
+                            .withDeadlineAfter(3, TimeUnit.SECONDS).createCollection(request).getCollection().getId();
+                } catch (StatusRuntimeException failed) {
+                    if (System.nanoTime() > until) {
+                        throw failed;
+                    }
+                    Thread.sleep(5);
+                }
+            }
+        }
+        return letters;
+    }
+
+    private GetRequest read(String key) throws InterruptedException {
+        return GetRequest.newBuilder().setClusterIncarnation(map.incarnation()).setCollection(letters())
+                .setGroup(key.charAt(0) - 'a').setKey(ByteString.copyFromUtf8(key)).build();
+    }
+
     /** One write until it is acknowledged. The same mutation each time, so it happens once. */
     private void put(String key, String value, int suffix) throws InterruptedException {
-        var request = PutRequest.newBuilder().setKey(ByteString.copyFromUtf8(key)).setValue(ByteString.copyFromUtf8(value))
+        var request = PutRequest.newBuilder().setCollection(letters()).setGroup(key.charAt(0) - 'a')
+                .setKey(ByteString.copyFromUtf8(key)).setValue(ByteString.copyFromUtf8(value))
                 .setClusterIncarnation(map.incarnation())
                 .setMutationId(PointFaultCluster.uuidV7(System.currentTimeMillis(), suffix)).build();
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(50);
@@ -301,7 +338,7 @@ class NodeProgramIT {
         for (int turn = 0; System.nanoTime() < until; turn++) {
             try {
                 var found = PointServiceGrpc.newBlockingStub(channels[turn % named]).withDeadlineAfter(3, TimeUnit.SECONDS)
-                        .get(GetRequest.newBuilder().setKey(ByteString.copyFromUtf8(key)).build());
+                        .get(read(key));
                 return found.hasValue() ? found.getValue().toStringUtf8() : "missing";
             } catch (StatusRuntimeException failed) {
                 last = failed;
@@ -312,18 +349,26 @@ class NodeProgramIT {
     }
 
     /** How many ranges the node leads: only a leader answers a read. */
-    private int led(int node) {
+    private int led(int node) throws InterruptedException {
         int led = 0;
         for (int g = 0; g < RANGES; g++) {
             try {
                 PointServiceGrpc.newBlockingStub(channels[node]).withDeadlineAfter(3, TimeUnit.SECONDS)
-                        .get(GetRequest.newBuilder().setKey(ByteString.copyFromUtf8((char) ('a' + g) + "-0")).build());
+                        .get(read((char) ('a' + g) + "-0"));
                 led++;
             } catch (StatusRuntimeException elsewhere) {
                 // Another node leads it.
             }
         }
         return led;
+    }
+
+    private int ledNow(int node) {
+        try {
+            return led(node);
+        } catch (InterruptedException interrupted) {
+            throw new AssertionError(interrupted);
+        }
     }
 
     /** Clients that write to each range, and the longest time in which a range acknowledged nothing. */
@@ -418,7 +463,7 @@ class NodeProgramIT {
                             + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waits) + " ms");
                     // The preferred leaders lead again, so that there is one to stop.
                     Thread.sleep(6_000);
-                    int node = left.stream().max(java.util.Comparator.comparingInt(this::led)).orElseThrow();
+                    int node = left.stream().max(java.util.Comparator.comparingInt(this::ledNow)).orElseThrow();
                     left.remove((Integer) node);
                     int led = led(node);
                     load.longestMillis();
@@ -860,12 +905,12 @@ class NodeProgramIT {
             load.close();
 
             var expected = new java.util.TreeMap<>(load.acknowledged);
-            assertEquals(expected, scanAll(), "one scan over the groups on four nodes");
+            assertEquals(expected, readAll(expected.keySet()), "the groups on four nodes");
             // All that the commands did is on disk.
             restart(1);
             restart(0);
             awaitReady();
-            assertEquals(expected, scanAll());
+            assertEquals(expected, readAll(expected.keySet()));
         }
     }
 
@@ -949,33 +994,13 @@ class NodeProgramIT {
         }
     }
 
-    /** All rows of one moment, with OpenScan. A round may fail while a leader moves. */
-    private Map<String, String> scanAll() throws Exception {
-        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-        for (int turn = 0;; turn++) {
-            try {
-                var rows = new java.util.TreeMap<String, String>();
-                var opened = PointServiceGrpc.newBlockingStub(channels[turn % named]).withDeadlineAfter(10, TimeUnit.SECONDS)
-                        .openScan(io.github.hisardb.v1.OpenScanRequest.newBuilder()
-                                .setStart(io.github.hisardb.v1.ScanStart.newBuilder().setLimit(20)).build());
-                assertEquals(RANGES, opened.getPartsCount());
-                for (var part : opened.getPartsList()) {
-                    var stub = PointServiceGrpc.newBlockingStub(channels[Integer.parseInt(part.getNode().substring(5))]);
-                    for (var token = part.getToken(); !token.isEmpty();) {
-                        var page = stub.withDeadlineAfter(10, TimeUnit.SECONDS)
-                                .scan(io.github.hisardb.v1.ScanRequest.newBuilder().setContinuation(token).build());
-                        page.getRowsList().forEach(row -> rows.put(row.getKey().toStringUtf8(), row.getValue().toStringUtf8()));
-                        token = page.getContinuation();
-                    }
-                }
-                return rows;
-            } catch (StatusRuntimeException failed) {
-                if (System.nanoTime() >= until) {
-                    throw failed;
-                }
-                Thread.sleep(200);
-            }
+    /** The rows with these keys. M3-15 scans the collection again, which also finds what should not be there. */
+    private Map<String, String> readAll(java.util.Set<String> keys) throws Exception {
+        var rows = new java.util.TreeMap<String, String>();
+        for (String key : keys) {
+            rows.put(key, get(key));
         }
+        return rows;
     }
 
     private long metric(int node, String name) throws Exception {
@@ -1118,6 +1143,72 @@ class NodeProgramIT {
     private static String javaOfClients() {
         String home = System.getenv("HISARDB_JAVA_17_HOME");
         return Path.of(home == null || home.isEmpty() ? System.getProperty("java.home") : home, "bin", "java").toString();
+    }
+
+    /** M3-14: collections are created, and used for the first time in each group, while each node is killed once. */
+    @Test
+    void collectionsAreCreatedAndFirstUsedWhileNodesAreKilled() throws Exception {
+        configure();
+        found(0);
+        awaitReady();
+        var places = new java.util.TreeMap<String, String>();
+        for (int n = 0; n < NODES; n++) {
+            places.put("node-" + n, "127.0.0.1:" + clientPorts[n]);
+        }
+        var limit = java.time.Duration.ofSeconds(50);
+        var over = new AtomicBoolean();
+        var created = new ConcurrentHashMap<String, io.github.hisardb.client.Collection>();
+        try (var channels = new io.github.hisardb.client.NodeChannels(places, null);
+                var threads = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var client = new io.github.hisardb.client.HisarDbClient(channels, map.incarnation());
+            var creators = new ArrayList<java.util.concurrent.Future<?>>();
+            for (int c = 0; c < 3; c++) {
+                int creator = c;
+                creators.add(threads.submit(() -> {
+                    for (int i = 0; !over.get(); i++) {
+                        // Two creators want each name.
+                        String name = "c-" + (creator == 2 ? i % 2 : creator) + "-" + (creator == 2 ? i / 2 : i);
+                        var collection = client.createHashed(name, limit);
+                        var before = created.putIfAbsent(name, collection);
+                        assertEquals((before == null ? collection : before).description(), collection.description());
+                        for (int p = 0; p < 8; p++) {
+                            var key = io.github.hisardb.client.Key.of(ByteString.copyFromUtf8("p" + p),
+                                    ByteString.copyFromUtf8("by-" + creator));
+                            collection.put(key, ByteString.copyFromUtf8(name + p), limit);
+                            assertEquals(java.util.Optional.of(ByteString.copyFromUtf8(name + p)), collection.get(key, limit));
+                        }
+                        // A node that comes back has to catch up on the same disk.
+                        Thread.sleep(400);
+                    }
+                    return null;
+                }));
+            }
+            for (int node = 0; node < NODES; node++) {
+                Thread.sleep(4_000);
+                nodes[node].destroyForcibly().waitFor();
+                Thread.sleep(3_000);
+                start(node);
+                awaitReady();
+            }
+            over.set(true);
+            for (var creator : creators) {
+                creator.get(120, TimeUnit.SECONDS);
+            }
+            assertEquals(List.copyOf(new java.util.TreeSet<>(created.keySet())), client.collections(limit));
+            System.out.println("M3-14 created while nodes were killed: " + created.size());
+            for (var each : created.entrySet()) {
+                assertEquals(each.getValue().description(), client.collection(each.getKey(), limit).description());
+                int creator = each.getKey().charAt(2) - '0';
+                for (int p = 0; p < 8; p++) {
+                    var by = ByteString.copyFromUtf8("p" + p);
+                    var own = each.getValue().get(io.github.hisardb.client.Key.of(by,
+                            ByteString.copyFromUtf8("by-" + creator)), limit);
+                    var other = each.getValue().get(io.github.hisardb.client.Key.of(by, ByteString.copyFromUtf8("by-2")), limit);
+                    // One of its creators may have ended before the other one.
+                    assertTrue(own.or(() -> other).equals(java.util.Optional.of(ByteString.copyFromUtf8(each.getKey() + p))));
+                }
+            }
+        }
     }
 
     /** M3-11: a program that has only the two modules for clients and what they need, also while its files change. */

@@ -197,6 +197,8 @@ final class RatisPointHost implements AutoCloseable {
     private final NewestGroup newestGroups;
     /** Where the ranges are now. Null without a keyspace map. */
     private final RangePlaces places;
+    /** Null if the keyspace map is not one for collections. */
+    private final CollectionCatalog collections;
     private Thread watch;
     /** Null unless {@link #SNAPSHOTS_KEY} is on. Holds null until {@link #startSnapshots}. */
     private final java.util.concurrent.atomic.AtomicReference<SnapshotPeers> snapshots;
@@ -247,6 +249,12 @@ final class RatisPointHost implements AutoCloseable {
                         || served.allowPeerMessage().test(RaftPeerId.valueOf(from), RaftPeerId.valueOf(to));
             }
         }, ASK_DEADLINE);
+        this.collections = map == null || !map.numbered() ? null : new CollectionCatalog(map, places,
+                new KnownCollection(map, localId.toString(), (range, from) -> {
+                    var served = ranges.get(HostRpcService.bytes(range));
+                    return served == null || !served.allowPeerMessage().test(RaftPeerId.valueOf(from), localId) ? null
+                            : node(range).map(RatisPointNode::definitions).orElse(null);
+                }, places, CollectionCatalog.FIND_DEADLINE));
         if (places != null) {
             places.start(Duration.ofMillis(placesMillis));
         }
@@ -322,6 +330,7 @@ final class RatisPointHost implements AutoCloseable {
                     properties.getBoolean(RatisPointNode.CHECKPOINT_TRANSFER_KEY, true),
                     snapshots == null ? null : snapshots::get, map == null ? null : ranges::get,
                     () -> opened.get() == null ? null : opened.get().places,
+                    () -> opened.get() == null || opened.get().collections == null ? null : opened.get().collections.copies(),
                     () -> opened.get() == null ? null : opened.get().founding,
                     () -> opened.get() == null ? null : opened.get().status);
         } catch (IOException | RuntimeException | Error failure) {
@@ -380,7 +389,11 @@ final class RatisPointHost implements AutoCloseable {
         return places;
     }
 
-    /** The connections of other nodes, or null if nobody proves anything. */
+    /** The collections of the cluster, or null if its keyspace map is not one for them. */
+    CollectionCatalog collections() {
+        return collections;
+    }
+
     /** Those of the other nodes to this one. */
     ConnectionLimit connections() {
         return peers.connections();
@@ -1255,7 +1268,7 @@ final class RatisPointHost implements AutoCloseable {
     Server serve(Clock clock, java.net.InetSocketAddress at, ClientIdentity identity, ConnectionLimit limit)
             throws IOException {
         return PointRpcService.start(new HostRpcService(this, Objects.requireNonNull(map, "map"), clock, scanPageLimit,
-                scanRpc), at, identity, limit);
+                scanRpc).services(), at, identity, limit);
     }
 
     /** How many voters are here, whatever their state is. */
@@ -1357,6 +1370,9 @@ final class RatisPointHost implements AutoCloseable {
         if (newestGroups != null) {
             newestGroups.close();
             places.close();
+        }
+        if (collections != null) {
+            collections.close();
         }
         if (snapshots != null && snapshots.get() != null) {
             snapshots.get().close();

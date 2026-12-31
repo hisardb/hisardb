@@ -108,21 +108,27 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     static Server startLoopback(PointServiceGrpc.PointServiceImplBase service, int port, ServerInterceptor... interceptors)
             throws IOException {
-        return start(service, new InetSocketAddress(InetAddress.getLoopbackAddress(), port), null, null,
+        return start(List.of(service), new InetSocketAddress(InetAddress.getLoopbackAddress(), port), null, null,
                 interceptors);
+    }
+
+    /** With one service, which only tests have. */
+    static Server start(PointServiceGrpc.PointServiceImplBase service, InetSocketAddress at, ClientIdentity identity,
+            ConnectionLimit limit, ServerInterceptor... interceptors) throws IOException {
+        return start(List.of(service), at, identity, limit, interceptors);
     }
 
     /**
      * @param identity what clients have to prove, or null, which is only for loopback
      * @param limit counts the connections, or null for any number, which is for tests
      */
-    static Server start(PointServiceGrpc.PointServiceImplBase service, InetSocketAddress at, ClientIdentity identity,
+    static Server start(List<? extends io.grpc.BindableService> services, InetSocketAddress at, ClientIdentity identity,
             ConnectionLimit limit, ServerInterceptor... interceptors) throws IOException {
         if (identity == null && !at.getAddress().isLoopbackAddress()) {
             throw new IllegalArgumentException("Without TLS clients are served only on loopback, not on " + at);
         }
-        var builder = NettyServerBuilder.forAddress(at).maxInboundMessageSize(PointCommand.MAX_MESSAGE_BYTES)
-                .addService(service);
+        var builder = NettyServerBuilder.forAddress(at).maxInboundMessageSize(PointCommand.MAX_MESSAGE_BYTES);
+        services.forEach(builder::addService);
         for (ServerInterceptor interceptor : interceptors) {
             builder.intercept(interceptor);
         }
@@ -227,24 +233,31 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     @Override
     public void put(PutRequest request, StreamObserver<PutResponse> response) {
-        if (hasNoMap(request.hasRoute(), response)) {
-            return;
+        if (!hasNoMap(request.hasRoute(), response)) {
+            put(request, () -> key(request.getKey()), response);
         }
+    }
+
+    /** @param stored gives the key as it is stored, or throws */
+    void put(PutRequest request, Supplier<ByteString> stored, StreamObserver<PutResponse> response) {
         execute(request, () -> {
             if (!request.hasValue()) {
                 throw new IllegalArgumentException("Put value is required");
             }
-            return new PointCommand.Put(key(request.getKey()), request.getValue(), request.getClusterIncarnation(),
+            return new PointCommand.Put(stored.get(), request.getValue(), request.getClusterIncarnation(),
                     request.getMutationId(), clock.millis());
         }, result -> acknowledge(result, PutResponse.getDefaultInstance()), response);
     }
 
     @Override
     public void get(GetRequest request, StreamObserver<GetResponse> response) {
-        if (hasNoMap(request.hasRoute(), response)) {
-            return;
+        if (!hasNoMap(request.hasRoute(), response)) {
+            get(request, () -> key(request.getKey()), response);
         }
-        execute(request, () -> new PointCommand.Get(key(request.getKey())), result -> switch (result) {
+    }
+
+    void get(GetRequest request, Supplier<ByteString> stored, StreamObserver<GetResponse> response) {
+        execute(request, () -> new PointCommand.Get(stored.get()), result -> switch (result) {
             case PointResult.Found found -> GetResponse.newBuilder().setValue(found.value()).build();
             case PointResult.Missing ignored -> GetResponse.newBuilder()
                     .setMissing(GetResponse.Missing.getDefaultInstance())
@@ -255,10 +268,13 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     @Override
     public void delete(DeleteRequest request, StreamObserver<DeleteResponse> response) {
-        if (hasNoMap(request.hasRoute(), response)) {
-            return;
+        if (!hasNoMap(request.hasRoute(), response)) {
+            delete(request, () -> key(request.getKey()), response);
         }
-        execute(request, () -> new PointCommand.Delete(key(request.getKey()), request.getClusterIncarnation(),
+    }
+
+    void delete(DeleteRequest request, Supplier<ByteString> stored, StreamObserver<DeleteResponse> response) {
+        execute(request, () -> new PointCommand.Delete(stored.get(), request.getClusterIncarnation(),
                 request.getMutationId(), clock.millis()),
                 result -> acknowledge(result, DeleteResponse.getDefaultInstance()), response);
     }
@@ -578,6 +594,8 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
                     .withDescription("Point group cannot serve this request").asRuntimeException(leader(unavailable));
             case Ownership.NotOwned misrouted -> reason(Status.FAILED_PRECONDITION.withDescription(
                     misrouted.getMessage() + "; nothing was proposed"), HostRpcService.WRONG_GROUP);
+            case CollectionCatalog.Refused refused -> reason(refused.status(), refused.reason());
+            case io.grpc.StatusRuntimeException answer -> answer;
             case TimeoutException ignored -> Status.DEADLINE_EXCEEDED
                     .withDescription("Point consensus timed out").asRuntimeException();
             default -> {
@@ -597,7 +615,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         return trailers;
     }
 
-    private static RuntimeException rejection(PointResult.Rejected reason) {
+    static RuntimeException rejection(PointResult.Rejected reason) {
         Status status = switch (reason) {
             case MUTATION_ID_CONFLICT -> Status.ALREADY_EXISTS;
             case MUTATION_EXPIRED, MUTATION_TIMESTAMP_AHEAD, MUTATION_INCARNATION_MISMATCH ->

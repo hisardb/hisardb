@@ -7,7 +7,9 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.TreeMap;
 import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.RocksDB;
@@ -26,13 +28,17 @@ final class Definitions {
      */
     static final int MAX = 1_000;
     static final long MAX_BYTES = 4L << 20;
-    static final Definitions NONE = new Definitions(Collections.emptyMap(), 0);
+    static final Definitions NONE = new Definitions(Collections.emptyNavigableMap(), Map.of(), 0);
 
-    private final Map<Integer, CollectionDefinition> byNumber;
+    private final NavigableMap<Integer, CollectionDefinition> byNumber;
+    /** If a wrong restore brought one identity under two numbers, one of them. */
+    private final Map<ByteString, CollectionDefinition> byIdentity;
     private final long bytes;
 
-    private Definitions(Map<Integer, CollectionDefinition> byNumber, long bytes) {
-        this.byNumber = Collections.unmodifiableMap(byNumber);
+    private Definitions(NavigableMap<Integer, CollectionDefinition> byNumber,
+            Map<ByteString, CollectionDefinition> byIdentity, long bytes) {
+        this.byNumber = Collections.unmodifiableNavigableMap(byNumber);
+        this.byIdentity = byIdentity;
         this.bytes = bytes;
     }
 
@@ -56,6 +62,16 @@ final class Definitions {
         return byNumber.get(number);
     }
 
+    /** The collection with this identity, or null. */
+    CollectionDefinition get(ByteString identity) {
+        return byIdentity.get(identity);
+    }
+
+    /** The highest number that is taken, or 0. */
+    int highest() {
+        return byNumber.isEmpty() ? 0 : byNumber.lastKey();
+    }
+
     /** Why the group cannot take the definition, or null if it can or has it already. */
     PointResult.NotDefined refusal(CollectionDefinition definition) {
         var known = byNumber.get(definition.number());
@@ -75,7 +91,9 @@ final class Definitions {
         }
         var more = new TreeMap<>(byNumber);
         more.put(definition.number(), definition);
-        return new Definitions(more, bytes + definition.encode().size());
+        var identities = new HashMap<>(byIdentity);
+        identities.put(definition.identity(), definition);
+        return new Definitions(more, identities, bytes + definition.encode().size());
     }
 
     /** Why the stored key belongs to no collection here, or null. */

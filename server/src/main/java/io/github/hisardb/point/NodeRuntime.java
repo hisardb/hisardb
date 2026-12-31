@@ -140,6 +140,9 @@ public final class NodeRuntime {
 
     /** Why no node with this map can have these limits, or null. It writes nothing. */
     public static String objection(KeyspaceMap map, String node, Limits limits) {
+        if (!map.numbered()) {
+            return "The keyspace map has bounds of keys and no group numbers, so it is not one for collections";
+        }
         int first = map.votersOn(node);
         int voters = limits.voters() == null ? first : limits.voters();
         if (voters < first) {
