@@ -6,26 +6,29 @@
 
 ## Answer
 
-**Yes, and I recommend both together, instead of my draft.** The design is simpler, a group that is down or full no longer holds up creations, and no limit for disk space or the log needs an exception. So decision 3 is not needed any more. Four things belong to it:
+**Yes, and I recommend both together, instead of my draft.** A group that is down or full no longer holds up creations, and no limit for disk space or the log needs an exception. So decision 3 is not needed any more.
 
-1. **The group number alone does not keep the check of ownership.** It keeps its form. What the check is worth comes from the definition in the group's own log, against which every write is checked when it is applied.
-2. **A write that fails that check has no effect, and the process goes on.** Today the process stops. This changes a sentence of [ADR 0012](../adr/0012-placement-and-ownership.md) and needs a decision.
-3. **Every request names a random identity of the collection,** not only its number.
-4. **One property of my draft is lost:** that every group knows a collection once its creation is confirmed. [Below](#what-gets-worse) is what that means.
+Three things have to be known before the decision:
+
+1. **The group number alone does not keep the check of ownership.** It keeps its form and its code. What the check is worth comes from the definition in the group's own log, against which every command is checked when it is applied.
+2. **One property of my draft is lost:** that every group can use a collection as soon as its creation is confirmed. [Below](#what-gets-worse) is what that means.
+3. **One sentence of [ADR 0012](../adr/0012-placement-and-ownership.md) should change:** a command that fails the new check stops its voter, and not the whole process.
+
+An independent review found a serious mistake in the first version of this note, [described below](#why-the-voter-stops-and-the-command-is-not-just-refused).
 
 ## The design
 
 **Creating.** The first group commits the definition: number, random identity, name, strategy, boundaries, groups. That one commit confirms the creation. Nothing has to be brought to the other groups, so no creation is ever half done, and none waits for the one before.
 
-**First write in another group.**
+**First request in another group,** be it a write, a read or a scan:
 
-1. The leader does not find the collection in the state of its own group. Its node takes the definition from any copy: a voter of another group on the same node, or another node. On three nodes each has a voter of the first group.
+1. The leader does not find the collection in the state of its own group. Its node takes the definition from any copy: a voter of another group on the same node, or another node. On three nodes each normally has a voter of the first group.
 2. The leader commits the definition in its own group. The same one twice changes nothing. Another identity under a known number is refused.
-3. Only when its own group has applied the definition does the leader admit the write.
+3. **Only when its own group has applied the definition does the leader admit the request.** So in every log the definition stands before the first command that needs it, whoever leads.
 
 **A copy may be old, but never wrong,** if it was applied from a Raft log. A definition never changes. That a collection does *not* exist can only be said by the first group, with a committed read, as in the draft.
 
-**Reads** put nothing into the log. The node needs the definition to see that the key belongs to this group. If the group itself does not have it, no write for that collection was ever applied there, so "no such key" is the right answer.
+**Every request names the incarnation of the cluster and the identity of the collection,** not only its number. An old client can then never reach another collection, also not after a wrong restore.
 
 **The stored key:**
 
@@ -38,74 +41,95 @@ The number is the place of the range in the map, not the ID of a Raft group, so 
 
 ## What the group number keeps
 
-A command in the log is checked today when it is admitted, when it is stored, before a start, in a rebuild and when it is applied. Two things are compared: the **stamp** (map and range that the leader wrote) and the **key** (does it lie in the range of the map).
+A command in the log carries a **stamp** (map and range that the leader wrote) and a **key**. The stamp is checked at every step. The key is compared with the range of the map when a command is admitted, before a start, in a rebuild and when it is applied.
 
-| What goes wrong | Today | Group number only | Group number, and the definition when the write is applied |
+| What goes wrong | Today | Group number only | Group number, and the definition when a command is applied |
 | --- | --- | --- | --- |
 | A command of another group or cluster lies in the log | Found by the stamp, before a start too | The same | The same |
 | The node sends a key to another group than it computed | Found by the key | Found by the number | Found by both |
-| **The node computes the wrong group for a key** | Found: every voter looks into the map | **Not found.** The number is wrong in the same way, and later reads look elsewhere | Found when applied. No effect, and the client gets an error |
-| The group does not know the collection | Does not exist today | **Not found** | Found when applied. No effect |
+| **The node computes the wrong group for a key** | Found: every voter looks into the map | **Not found.** The number is wrong in the same way, and later reads look elsewhere | Found by every voter that computes it right |
+| The group does not know the collection | Does not exist today | **Not found** | Found |
 
-So the number says "this key was labeled for this group", and the stamp says nearly the same. **It is not needed for correctness.** What it gives is this:
+So the number says "this key was labeled for this group", and the stamp says nearly the same. **It is not needed for correctness.** What it gives is less change below:
 
-- **The layer below stays as it is.** `hisardb map create --groups 12` writes an ordinary map whose boundaries are the numbers. The rest of the map, the identity of voters and images, founding, replacement and the check of the log before a start keep their formats and their code. The only change is a mark in the map that its keys belong to collections.
-- **The check before a start needs no list of collections.** My draft carries that list along. I had not seen what that costs: the check runs before the store is opened, so the list would have to come out of the image first. The retained log may also begin before the image, and with deletion it then holds writes for collections that are no longer in the list.
+- **`hisardb map create --groups 12` writes an ordinary map** whose boundaries are the numbers, with a mark that its keys belong to collections. The identity of voters and images, founding, replacement and the check of the log before a start keep their formats and their code.
+- **The check before a start needs no list of collections.** My draft carries that list along. I had not seen what that costs: the check runs before the store is opened, so the list would have to come out of the image first. The retained log may also begin before the image, and with deletion it then holds commands for collections that are no longer in the list.
 
 **Cost, [measured](../../scripts/research/GroupPrefixProbe.java)** (RocksDB 9.10.0 with its defaults, without HisarDB, one million keys, one run on a Mac): 2 bytes a key in the log, and 0.13 to 0.14 bytes a key in the tables, because neighbors share the beginning.
 
 **What it makes harder:** if ranges ever move between groups, their keys have to be rewritten. Such moves are not planned, and the number is not part of the API.
 
-**A detail to get right:** the last range of a map has no upper end. The check has to ask for exactly the group's own number, not only for the interval.
+**A detail to get right:** the first range of a map has no lower end and the last one no upper end. The check has to ask for exactly the group's own number, not only for the interval.
 
-## Why a refusal and not a stop
+## Why the voter stops, and the command is not just refused
 
-ADR 0012 says that a committed command which fails the check has no effect, and that the process stops. For the stamp, the group number and a malformed command that stays: they are found before a start, and then one voter stays down while the others on its node go on.
+With correct software and an intact state the check when applying never fails, because the leader has made the same check before. The model shows it. A failure means an error in the software or a damaged state.
 
-A write without a definition can only be found when it is applied. If that stopped the process, one such entry would stop all three nodes of the group, again at every start, with all their other groups. A refusal is safe because every voter comes to the same result from the same log, nothing is stored and nobody is told that it was. There are precedents: an expired mutation, and every command after the end of a group ([ADR 0014](../adr/0014-membership-change.md)).
+My first version let such a command pass without effect. **That was wrong.** Two examples from the review, derived from the code and not reproduced:
 
-**Kept:** no key is ever written by a group that does not own it, and no such write is confirmed. **Changed:** the error is reported in the log and in the status instead of by a stop. It takes the place of the exception that deletion would need, because a write that comes after a deletion gets the same refusal.
+- The leader's node computes the wrong group. Its own voter makes the same mistake and stores the write, and the client gets OK. The two others skip it. After a change of the leader a confirmed write is gone, without a word.
+- One voter has lost a definition. It skips confirmed writes, and answers wrongly once it leads.
+
+So a voter that disagrees has to stop, as today. The question is only how much stops with it:
+
+| | Before a start | When a command is applied |
+| --- | --- | --- |
+| Today | Only that voter stays down. The others on its node go on | The whole process stops |
+| With the new check, as ADR 0012 says now | The definitions are not checked | **The whole process stops,** again at every start, with all other groups of the node |
+| **Proposed** | The definitions are not checked | **Only that voter stops.** It is started again with a growing pause |
+
+Stopping one voter exists already, for errors of an install (`failStopDivision`). I/O errors keep stopping the process.
+
+**A second protection:** when a store is opened or an image installed, HisarDB checks that every collection that has rows has a definition. That takes one search for each collection.
 
 ## Comparison
 
-| | Draft: brought to all groups at the creation | On demand, without the number | **On demand, with the number** |
+| | Draft: brought to all groups at the creation | The draft with the group number | **On demand, with the group number** |
 | --- | --- | --- | --- |
-| **Correctness** | Every copy is the beginning of the same list | Each group has a set of definitions that never change. Checked when applied | The same, and the number is checked before a start |
-| Definitions that differ after a wrong restore | Found at the next creation. **All** creations stop | Found when a group meets another identity. Only that collection is refused there | The same |
-| **Availability: creating** | Needs a majority in **every** group, one at a time | Needs the first group | The same |
-| Availability: using a confirmed collection | Never needs another group | The first write in each group needs one reachable copy | The same |
-| **Disk and log limits** | **Exception from ADR 0006 and ADR 0009,** with an allowance in every place that plans space: by calculation 120 MiB more reserve on a node with 12 voters | None. A group that refuses a definition would refuse the write too | None |
-| Creating while the first group is full | Goes on, within the allowance | Refused, like every write there | The same |
-| **Recovery: check before a start** | Has to carry the list | Stamp only. The key is no longer checked | **Unchanged,** stamp and key |
-| Durable formats that change | Map, identity of voters and images, commands, store | The same | Mark in the map, one new command, definitions in the store |
-| Install, replacement, founding | The list moves with the state. Tests with a creation in progress | The definitions move with the state | The same |
-| Two disks of the first group lost | No creation any more. Every group knows every collection | No creation any more. Every group knows the collections it has data of | The same |
-| **Deletion later** | Every group must hear of it. An exception to an invariant, and the allowance | Every group must hear of it. No exception to an invariant | The same |
-| **Work** | Large, three parts with high risk | Medium to large: every durable format changes | **Medium.** No part with high risk that I can see, but the check when applying is new |
-| Existing tests | 47 files build commands for the log and 59 name a map | Most need a new map | Tests of the layer below keep their maps without collections |
+| **Correctness** | Definition before each command, checked when applied | The same | The same |
+| Definitions that differ after a wrong restore | Found at the next creation. **All** creations stop | The same | Found when a group meets another identity. A new collection can then fail in only some of its groups |
+| **Availability: creating** | Needs a majority in **every** group, one at a time | The same | Needs the first group |
+| **Availability: using a confirmed collection** | **Never needs another group** | The same | The first request in each group needs one reachable copy |
+| **Disk and log limits** | **Exception from ADR 0006 and ADR 0009,** with an allowance wherever space is planned: by calculation 120 MiB more reserve on a node with 12 voters | The same | No exception |
+| Creating while the first group is full | Goes on, within the allowance | The same | Refused, like every write there |
+| **Recovery: check before a start** | Has to carry the list | Code unchanged. It proves the label, not the place | The same |
+| Durable formats that change | Map, identity of voters and images, commands, store | Mark in the map, new commands, definitions in the store | Mark in the map, one new command, definitions in the store |
+| Install, replacement, founding | The list moves with the state. Tests with a creation in progress | The same | The definitions move with the state |
+| Two disks of the first group lost for good | No creation any more. Every group knows every collection | The same | No creation any more. Every group knows the collections that it was asked for |
+| **Deletion later** | Every group must hear of it. Late commands need an exception to an invariant | The same | The same |
+| **Work** | Large, three parts with high risk | Large, the allowance keeps its high risk | **Medium to large.** Medium risk in the new check |
 
-The refusal could be used in the draft too. Then its check before a start would also get simpler. The order of all changes, the wait for every group and the allowance would remain.
+On demand **without** the number has the advantages of the last column, but changes as many formats as the draft, and before a start only the stamp would be left. I see no reason to take it.
+
+**Why I would take the last column:** it removes the only step that spans all groups, and with it the allowance, where a mistake keeps a voter from starting. The price is the first request in a group.
+
+**Work that my first estimate left out:** fetching a definition from another node, with a deadline and once for all waiting requests; one proposal for many first requests; keys that are longer than the present 1,024 bytes; and for `OpenScan`, that every group has the definition before the round begins.
 
 ## What gets worse
 
-- **The first write needs a copy.** A collection is created, one group never got a write for it, and later no node that knows the definition can be reached. Then that group cannot take its first write, though it is healthy. On three nodes this cannot happen while a group has a majority, except in the moment before the first group's voters on those nodes have applied the creation. With more nodes it takes the loss of all three nodes of the first group, and of all others that have learned it.
-  - It gets smaller if the first group tells the others once after each creation, without waiting for them. That changes no format, so it can come later. I would leave it out at first.
-- **The first write in each group waits for one more commit.** A hashed collection on 12 groups does that 12 times in its life.
-- **No single group knows all collections any more** besides the first one. Each group still explains all of its own data, which is what the [salvage of M3-02](../BACKLOG.md) needs. If the first group is lost for good, collections that were never written may be forgotten.
-- **A wrong restore is noticed later:** not at the next creation, but when a group meets the other identity.
+- **The first request in a group needs a copy.** If none can be reached, that group cannot use the collection yet, though it is healthy. Collections that it has already used are never touched by this. On three nodes it takes two failures in the first group: for example one node was behind when the collection was created, another is lost, and the first group's voter on the third does not start.
+  - It gets rarer if the first group tells the others once after each creation, without waiting for them. That changes no format, so it can come later. I would leave it out at first.
+- **The first request in each group waits for one more commit.** A hashed collection on 12 groups does that 12 times in its life.
+- **A group that is short of space refuses the first request, also a read or a delete.** Today only new values are refused at that level. A definition can have 64 KiB, so it has to count like a new value. This concerns only collections that the group never used, so there is nothing in it to read or to delete. The API specification has to say so.
+- **A full first group:** at the first level no collection can be created. At the critical level it refuses reads too, as today, and then nobody can say that a collection does not exist.
+- **Only the first group knows all collections.** Each group still explains all of its own data, which is what the [salvage of M3-02](../BACKLOG.md) needs. If the first group is lost for good, collections that were never used may be forgotten.
+- **A wrong restore is noticed later.** The first group could give a number again, and the new collection would then work in some groups and be refused in others, for good. **So a restore (M3-02) has to collect the definitions of all groups and go on above the highest number that any of them knows.** The draft needs a similar rule, but would notice a mistake sooner.
 
 ## Deletion, after the first release
 
-Deletion still has to reach every group before it is confirmed, because any group may have learned the collection. A group without a majority would hold up deletions, but not creations. A group must also not learn a deleted collection again from an old copy: it takes a definition only from a copy that has applied every deletion that the group has.
+Deletion still has to reach every group before it is confirmed, because any group may have learned the collection. A group without a majority would hold up deletions, but not creations.
 
 **Four rules are needed from the first release,** instead of six:
 
-1. Requests carry the identity of the collection.
-2. A definition that a group takes names the deletions that its copy had applied, as a digest. In the first release that is always the one of "none".
+1. Requests carry the incarnation and the identity of the collection.
+2. A definition that a group takes names the deletions that its copy had applied, as a digest. In the first release that is always the one of "none". Later it keeps a group from learning a deleted collection again from an old copy.
 3. A client that gets `COLLECTION_UNKNOWN` asks the first group before it gives up.
 4. A new kind of command or strategy is used only when all nodes that hold voters understand it.
 
-**Open until then:** a deletion has to work on a full disk. So the question of an exception from the limits comes back there, but only for one small entry at a time and not for definitions of 64 KiB.
+**Work that comes with it then:**
+
+- A command can be applied after the deletion of its collection. It must have no effect, and only then: a group has to remember the numbers of the collections that it has deleted. An unknown number still stops the voter.
+- A deletion has to work on a full disk. So the question of an exception from the limits comes back, but for one small entry at a time and not for definitions of 64 KiB.
 
 ## The model
 
@@ -113,18 +137,18 @@ Deletion still has to reach every group before it is confirmed, because any grou
 
 | Case | States | Result |
 | --- | --- | --- |
-| Creations only | 431,192 | No contradiction. Every group can still learn everything |
-| With deletion | 228,888 | The same |
-| As proposed: a leader waits for its own group, and writes in the log carry only the number | 64,051 | The same |
-| As proposed, and the first group falls back to an older state, with one other group | 108,290 | No contradiction. From 65,330 states not everything can be completed any more |
+| Creations only | 114,830 | No contradiction, and no command ever fails the check. Every group can still learn everything |
+| With deletion | 64,051 | The same |
+| With deletion, and the first group falls back to an older state, with one other group | 108,290 | No contradiction. From 65,330 states not everything can be completed any more |
 
-Seven rules were left out one at a time (four of them only matter with deletion). Each gave a contradiction. One came out of the model: comparing deletions by their number is not enough after a wrong restore, so rule 2 above names a digest.
+Nine rules were left out one at a time: four that the first release needs, and five for deletion. Each gave a contradiction.
 
-**Limits:** no leaders, terms, disks, names or successor groups. That a group keeps what it has committed, and that an applied entry is a committed one, is taken from Raft. The probe did not measure writes per second.
+**Limits:** no leaders, terms, disks, names or successor groups. A group is one unit, so voters that disagree do not appear; that is how the mistake in the first version got through. That a group keeps what it has committed is taken from Raft.
 
 ## Alternatives that I looked at and would not take
 
-- **Definitions only in the first group,** and the others trust what their nodes remember. Simpler still. But after a restart a group could not serve its own data while the first group is away, and nothing would check a write when it is applied.
+- **Definitions only in the first group,** and the others trust what their nodes remember. Simpler still. But after a restart a group could not serve its own data while the first group is away, and nothing would check a command when it is applied.
+- **Reads without the definition in the group's log:** no data can be there yet, so the answer "no such key" would be right. But a voter that has lost a definition would then give the same answer for data that exists. That was in the first version.
 - **The definition in each write.** No group would depend on another, but each write would carry up to 64 KiB.
 - **Each name belongs to one group by its hash,** which decides about it. Creations would not depend on a single group. But a limit for all collections and a full list would need all groups, and creations are rare.
 
@@ -132,4 +156,4 @@ Seven rules were left out one at a time (four of them only matter with deletion)
 
 1. Definitions on demand in the log of each group, with the first group deciding which collections exist. It takes the place of decision 2 of the draft. **Decision 3, the exception from the limits, is dropped.**
 2. The group number in front of the stored key.
-3. The change of ADR 0012: a write for an unknown collection, or with a key that the definition gives to another group, is refused without effect when it is applied. It does not stop the process. If you want to keep the stop for the second case, that is possible. The price is that one wrong entry then stops all three nodes at every start.
+3. The change of ADR 0012: a command that does not fit the definition stops its voter and not the process. Without this change the design works too, but one wrong entry can then stop all three nodes of the group at every start, with their other groups.
