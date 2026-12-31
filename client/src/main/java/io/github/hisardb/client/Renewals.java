@@ -47,7 +47,8 @@ final class Renewals implements AutoCloseable {
         var known = new WeakReference<>(reader);
         synchronized (this) {
             if (closed) {
-                throw new IllegalStateException("The client is closed");
+                // The next request of the reader says so.
+                return known;
             }
             readers.add(known);
             if (thread == null) {

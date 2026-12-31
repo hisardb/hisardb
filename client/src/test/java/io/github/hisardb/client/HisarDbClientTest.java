@@ -240,6 +240,18 @@ class HisarDbClientTest {
         assertTrue(failed.outcomeUnknown(), "the last attempt may have come through");
     }
 
+    /** The group is only behind. A program that hears that there is no such collection could make it again. */
+    @Test
+    void aCollectionThatExistsIsNotReportedAsUnknown() {
+        say(Status.NOT_FOUND, "COLLECTION_UNKNOWN");
+        says.add(new CompletableFuture<>());
+        var failed = fails(collection.newPut(KEY, ID), Duration.ofSeconds(1));
+        assertEquals(1, looks.get());
+        assertEquals("DEADLINE_EXCEEDED", failed.reason());
+        now(Status.NOT_FOUND, "COLLECTION_UNKNOWN");
+        assertEquals("DEADLINE_EXCEEDED", fails(collection.newPut(KEY, ID), Duration.ofSeconds(1)).reason());
+    }
+
     /** Many programs set one for the web. It would not even know the names of the nodes. */
     @Test
     void aProxyOfTheProgramIsNotUsed() {

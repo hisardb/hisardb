@@ -39,7 +39,7 @@ try (var cluster = HisarDbClient.open(Map.of("node-a", "a.example:7500", "node-b
 - **Creating is safe to repeat.** With the same name and the same definition it returns the collection that exists. With another definition it fails with `COLLECTION_EXISTS`.
 - The library computes the group of a key, finds its leader and asks again until the time that you give is over. A write keeps its identity, so it happens once at most.
 - **If a write fails, look at `outcomeUnknown()`.** If it is true, the write may have happened or may still happen. It covers every time that the same object was sent, also by other threads. For a creation it covers only that call. To be able to go on, make the write with `newPut` or `newDelete` and give the same object to `send` again. That works for 60 seconds after it was made.
-- `reason()` has the reason of the last node, for programs.
+- `reason()` has the last reason that a node gave, for programs, or the name of the gRPC status if none gave one.
 
 ### Scans
 

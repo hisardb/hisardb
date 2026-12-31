@@ -192,6 +192,7 @@ public final class HisarDbClient implements AutoCloseable {
         long pause = PAUSE_MILLIS;
         // The last failure that a node has given a reason for. One that only ran out of time says less.
         StatusRuntimeException told = null;
+        String toldBy = null;
         for (int failed = 0; ; ) {
             requireOpen(doubt, told);
             if (node == null) {
@@ -214,8 +215,11 @@ public final class HisarDbClient implements AutoCloseable {
             }
             var trailers = failure.getTrailers() == null ? new Metadata() : failure.getTrailers();
             String reason = reason(failure);
-            told = trailers.containsKey(REASON) || told == null || told.getTrailers() == null
-                    || !told.getTrailers().containsKey(REASON) ? failure : told;
+            if (told == null || trailers.containsKey(REASON) || told.getTrailers() == null
+                    || !told.getTrailers().containsKey(REASON)) {
+                told = failure;
+                toldBy = node;
+            }
             boolean full = FULL.contains(reason);
             boolean again = switch (failure.getStatus().getCode()) {
                 case UNAVAILABLE, DEADLINE_EXCEEDED, CANCELLED, INTERNAL, UNKNOWN, ABORTED -> true;
@@ -232,8 +236,10 @@ public final class HisarDbClient implements AutoCloseable {
             }
             if (reason.equals(COLLECTION_UNKNOWN)) {
                 requireExists(collection, until, doubt);
+                // So the caller must not hear that there is no such collection.
+                told = Status.DEADLINE_EXCEEDED.withDescription("The group has not learned the collection yet")
+                        .withCause(failure).asRuntimeException();
             }
-            String asked = node;
             String hint = trailers.get(LEADER);
             if (full) {
                 // It leads. Another node would only name it.
@@ -253,8 +259,8 @@ public final class HisarDbClient implements AutoCloseable {
                 pause = Math.min(2 * pause, MAX_PAUSE_MILLIS);
             }
             if (until - System.nanoTime() < LEAST_NANOS) {
-                throw ended("No answer in time. The last node was " + asked + ". What was said last: " + said(told),
-                        reason(told), doubt, told);
+                throw ended("No answer in time. The last reason, from " + toldBy + ": " + said(told), reason(told),
+                        doubt, told);
             }
         }
     }

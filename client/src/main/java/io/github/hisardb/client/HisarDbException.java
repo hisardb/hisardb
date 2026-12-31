@@ -14,8 +14,8 @@ public final class HisarDbException extends RuntimeException {
     }
 
     /**
-     * What the last node said: a reason of the API such as {@code COLLECTION_UNKNOWN}, or the name of the gRPC status. It is
-     * for programs, and the message is for people.
+     * The last reason that a node gave, such as {@code COLLECTION_UNKNOWN}, or the name of the gRPC status if none gave one.
+     * It is for programs, and the message is for people.
      */
     public String reason() {
         return reason;

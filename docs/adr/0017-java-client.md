@@ -25,7 +25,7 @@
 
 **What it costs:**
 
-- **A security update of an embedded library needs a new release of the client.** A program cannot replace it. A scanner that looks only at the POM does not see these libraries. `META-INF/sbom/hisardb-client.cdx.json` in the jar lists them with their versions in the CycloneDX format, and a test compares it with what was embedded. We have not tried it with a scanner.
+- **A security update of an embedded library needs a new release of the client.** A program cannot replace it. A scanner that looks only at the POM does not see these libraries. `META-INF/sbom/hisardb-client.cdx.json` in the jar lists them with their versions in the CycloneDX format, also the parts of Netty, tcnative and BoringSSL. Tests compare it with the class path and with the packages in the jar. Two entries are kept by hand: the version of tcnative comes from the build of gRPC, and BoringSSL has none. We have not tried it with a scanner.
 - The jar has 19 MB. Most of it is Netty and its native code for TLS on Linux, macOS and Windows.
 - `META-INF/NOTICE` and the licenses of all of them are in the jar.
 
@@ -51,6 +51,6 @@
 | --- | --- |
 | No foreign type in the API | `PublicApiTest` |
 | No class, service or native library outside our own names, all licenses, no dependencies in the POM | `ClientJarIT` |
-| The list of embedded libraries is complete and has the right versions | `EmbeddedLibrariesTest` |
+| The list of embedded libraries is complete and has the right versions | `EmbeddedLibrariesTest`, `ClientJarIT` |
 | A program with nothing but the jar and Java 17 writes, reads and scans over TLS while its certificates change. Damaged classes with the names of Protobuf, gRPC, Guava and our stubs come first in its class path | `NodeProgramIT` |
 | The rules for scans | `HisarDbScanTest`, `CollectionScanIT` |

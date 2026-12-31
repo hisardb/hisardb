@@ -196,14 +196,252 @@
     {
       "type": "library",
       "group": "io.netty",
+      "name": "netty-buffer",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-buffer@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-codec-base",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-codec-base@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-codec-compression",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-codec-compression@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-codec-http",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-codec-http@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-codec-http2",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-codec-http2@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-codec-socks",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-codec-socks@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
       "name": "netty-common",
       "version": "4.2.17.Final",
-      "description": "With the other parts of Netty and netty-tcnative (BoringSSL), inside grpc-netty-shaded",
+      "description": "Inside grpc-netty-shaded",
       "purl": "pkg:maven/io.netty/netty-common@4.2.17.Final",
       "licenses": [
         {
           "license": {
             "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-handler",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-handler@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-handler-proxy",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-handler-proxy@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-resolver",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-resolver@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-transport",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-transport@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-transport-classes-epoll",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-transport-classes-epoll@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-transport-native-epoll",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-transport-native-epoll@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-transport-native-unix-common",
+      "version": "4.2.17.Final",
+      "description": "Inside grpc-netty-shaded",
+      "purl": "pkg:maven/io.netty/netty-transport-native-unix-common@4.2.17.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-tcnative-classes",
+      "version": "2.0.81.Final",
+      "description": "Inside grpc-netty-shaded, with the version in the build of gRPC 1.86.0",
+      "purl": "pkg:maven/io.netty/netty-tcnative-classes@2.0.81.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-tcnative-boringssl-static",
+      "version": "2.0.81.Final",
+      "description": "Inside grpc-netty-shaded, with the version in the build of gRPC 1.86.0",
+      "purl": "pkg:maven/io.netty/netty-tcnative-boringssl-static@2.0.81.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "com.google",
+      "name": "boringssl",
+      "description": "Inside netty-tcnative-boringssl-static, which does not tell its revision",
+      "licenses": [
+        {
+          "license": {
+            "name": "BoringSSL, see META-INF/license/LICENSE.boringssl.txt"
           }
         }
       ]

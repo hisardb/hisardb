@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Test;
 
 /** Nobody else tells users which versions are in the jar, so the list has to be right (ADR 0017). */
 class EmbeddedLibrariesTest {
+    private static final String GRPC = "1.86.0";
     /** Those that the packaging leaves out, and what only tests use. */
     private static final Pattern NOT_EMBEDDED = Pattern.compile("(jsr305|annotations|error_prone_annotations|"
             + "j2objc-annotations|animal-sniffer-annotations|jspecify|proto-google-common-protos|listenablefuture|"
@@ -26,11 +27,12 @@ class EmbeddedLibrariesTest {
             list = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
         var listed = new TreeSet<String>();
-        String netty = null;
+        var netty = new TreeSet<String>();
         for (var purl = Pattern.compile("pkg:maven/([^/]+)/([^@]+)@([^\"]+)").matcher(list).results().iterator(); purl.hasNext();) {
             var each = purl.next();
             if (each.group(1).equals("io.netty")) {
-                netty = each.group(3);
+                // gRPC does not tell the version of tcnative in its jar. Read it again in its build with a new gRPC.
+                netty.add(each.group(2).startsWith("netty-tcnative-") ? "tcnative of gRPC " + GRPC : each.group(3));
             } else {
                 listed.add(each.group(2) + "-" + each.group(3) + ".jar");
             }
@@ -50,6 +52,7 @@ class EmbeddedLibrariesTest {
         try (var in = Bytes.class.getResourceAsStream("/META-INF/io.grpc.netty.shaded.io.netty.versions.properties")) {
             versions.load(in);
         }
-        assertEquals(versions.getProperty("netty-common.version"), netty);
+        assertEquals(new TreeSet<>(List.of(versions.getProperty("netty-common.version"), "tcnative of gRPC " + GRPC)), netty);
+        assertTrue(listed.contains("grpc-netty-shaded-" + GRPC + ".jar"), "look at the version of tcnative");
     }
 }

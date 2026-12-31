@@ -14,6 +14,39 @@ import org.junit.jupiter.api.Test;
 /** What programs get as the client library (ADR 0017): one jar with all that it needs, under names of its own. */
 class ClientJarIT {
     private static final String INTERNAL = "io/github/hisardb/client/internal/";
+    /** The packages of the embedded libraries. Our own have no name here. */
+    private static final java.util.Map<String, String> LIBRARIES = java.util.Map.ofEntries(
+            java.util.Map.entry("v1/", ""),
+            java.util.Map.entry("tls/", ""),
+            java.util.Map.entry("perfmark/", "perfmark-api"),
+            java.util.Map.entry("google/protobuf/", "protobuf-java"),
+            java.util.Map.entry("google/gson/", "gson"),
+            java.util.Map.entry("google/common/", "guava"),
+            java.util.Map.entry("google/thirdparty/publicsuffix/", "guava"),
+            java.util.Map.entry("grpc/", "grpc-api"),
+            java.util.Map.entry("grpc/internal/", "grpc-core"),
+            java.util.Map.entry("grpc/util/", "grpc-util"),
+            java.util.Map.entry("grpc/stub/", "grpc-stub"),
+            java.util.Map.entry("grpc/protobuf/", "grpc-protobuf"),
+            java.util.Map.entry("grpc/protobuf/lite/", "grpc-protobuf-lite"),
+            java.util.Map.entry("grpc/netty/shaded/io/grpc/netty/", "grpc-netty-shaded"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/buffer/", "netty-buffer"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/util/", "netty-common"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/handler/", "netty-handler"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/handler/codec/", "netty-codec-base"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/handler/codec/compression/", "netty-codec-compression"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/handler/codec/http/", "netty-codec-http"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/handler/codec/rtsp/", "netty-codec-http"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/handler/codec/spdy/", "netty-codec-http"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/handler/codec/http2/", "netty-codec-http2"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/handler/codec/socks", "netty-codec-socks"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/handler/proxy/", "netty-handler-proxy"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/resolver/", "netty-resolver"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/bootstrap/", "netty-transport"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/channel/", "netty-transport"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/channel/epoll/", "netty-transport-classes-epoll"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/channel/unix/", "netty-transport-native-unix-common"),
+            java.util.Map.entry("grpc/netty/shaded/io/netty/internal/tcnative/", "netty-tcnative-classes"));
 
     @Test
     void theJarNeedsNothingAndCollidesWithNothing() throws Exception {
@@ -33,6 +66,20 @@ class ClientJarIT {
                     assertFalse(files.contains(name.substring(0, end).toLowerCase(java.util.Locale.ROOT)), name);
                 }
             });
+            // The list of embedded libraries has the one that each class is from.
+            final String sbom;
+            try (var in = jar.getInputStream(jar.getEntry("META-INF/sbom/hisardb-client.cdx.json"))) {
+                sbom = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            }
+            for (String name : names) {
+                if (name.startsWith(INTERNAL) && name.endsWith(".class")) {
+                    String inside = name.substring(INTERNAL.length());
+                    String library = LIBRARIES.entrySet().stream().filter(each -> inside.startsWith(each.getKey()))
+                            .max(java.util.Comparator.comparingInt(each -> each.getKey().length()))
+                            .orElseThrow(() -> new AssertionError("from no known library: " + name)).getValue();
+                    assertTrue(library.isEmpty() || sbom.contains("/" + library + "@"), name);
+                }
+            }
             // Whoever looks for a service by its real name must not find ours.
             var services = names.stream().filter(name -> name.startsWith("META-INF/services/")).toList();
             assertFalse(services.isEmpty());

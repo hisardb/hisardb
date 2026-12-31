@@ -86,8 +86,12 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     /** The scan pages that all groups of a node serve at once, when each group may serve more than two. */
     private static final int SCAN_PAGES = 64;
-    /** What is left of a client's deadline for the answer to {@link #openScan}. */
-    private static final Duration ANSWER = Duration.ofMillis(50);
+    /**
+     * What is left of a client's deadline for the answer to {@link #openScan}: a tenth, within these bounds. With less, a
+     * busy machine tells the client only that its time is over, and not which group was missing.
+     */
+    private static final Duration LEAST_ANSWER = Duration.ofMillis(50);
+    private static final Duration MOST_ANSWER = Duration.ofMillis(500);
 
     private final KeyspaceMap map;
     /** Those that this node has or had a voter of. Filled as requests come, because a voter can come and go. */
@@ -602,7 +606,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
     }
 
     /** For what goes on after the method has returned: gRPC does not see an exception there, and the client would wait. */
-    private static void answering(StreamObserver<?> response, Runnable work, Runnable undo) {
+    static void answering(StreamObserver<?> response, Runnable work, Runnable undo) {
         try {
             work.run();
         } catch (RuntimeException unexpected) {
@@ -627,7 +631,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
         var longest = SnapshotRouter.LONGEST;
         if (context.getDeadline() != null) {
             // The answer still needs its way to the client.
-            var left = Duration.ofNanos(context.getDeadline().timeRemaining(TimeUnit.NANOSECONDS)).minus(ANSWER);
+            var left = withoutAnswer(Duration.ofNanos(context.getDeadline().timeRemaining(TimeUnit.NANOSECONDS)));
             longest = left.compareTo(longest) < 0 ? left : longest;
         }
         if (longest.isNegative() || longest.isZero()) {
@@ -635,7 +639,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
             return;
         }
         var intervals = scan.parts(map);
-        opening.begin(scan, longest).whenComplete((parts, failure) -> context.run(() -> {
+        opening.begin(scan, longest).whenComplete((parts, failure) -> context.run(() -> answering(response, () -> {
             if (failure != null) {
                 if (!opening.call.isCancelled()) {
                     response.onError(unavailable(failure));
@@ -665,7 +669,13 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
             });
             response.onNext(result.build());
             response.onCompleted();
-        }));
+        }, opening::end)));
+    }
+
+    static Duration withoutAnswer(Duration left) {
+        var tenth = left.dividedBy(10);
+        return left.minus(tenth.compareTo(LEAST_ANSWER) < 0 ? LEAST_ANSWER
+                : tenth.compareTo(MOST_ANSWER) > 0 ? MOST_ANSWER : tenth);
     }
 
     private RuntimeException unavailable(Throwable failure) {

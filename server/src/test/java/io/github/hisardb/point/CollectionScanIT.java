@@ -52,7 +52,7 @@ class CollectionScanIT {
     private static final Duration LONG = Duration.ofSeconds(60);
     /** The lease of the tests that wait for its end. It is longer than the pause between two renewals of the client. */
     private static final long LEASE_MILLIS = 12_000;
-    private static final String SHORT_LEASE = "short lease";
+    private static final String SHORT_LEASE = "short-lease";
 
     @TempDir
     Path directory;
