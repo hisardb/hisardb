@@ -11,6 +11,7 @@ import com.google.protobuf.ByteString;
 import io.github.hisardb.placement.CollectionDefinition;
 import io.github.hisardb.placement.CollectionDefinition.Strategy;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
@@ -92,6 +93,34 @@ class DefinitionsTest {
         }
         PointRecoveryWitness.requireDefinitions(image, OWN);
         PointRecoveryWitness.requireDefinitions(image, null);
+    }
+
+    /** With whole tables, so that only the definition itself tells: a store and an image of it are both refused. */
+    @Test
+    void aDamagedOrMisplacedDefinitionIsRefused() throws Exception {
+        byte[] good = ORDERS.encode().toByteArray();
+        byte[] version = good.clone();
+        version[0] = 99;
+        for (byte[] value : List.of(version, java.util.Arrays.copyOf(good, good.length - 1), new byte[0],
+                LATER.encode().toByteArray())) {
+            Path image = Files.createTempDirectory(directory, "damaged").resolve("image");
+            try (var store = store(image.resolveSibling("store").toString())) {
+                apply(store, 1, define(ORDERS));
+                var db = RocksPointStore.class.getDeclaredField("db");
+                var metadata = RocksPointStore.class.getDeclaredField("metadata");
+                db.setAccessible(true);
+                metadata.setAccessible(true);
+                byte[] key = java.nio.ByteBuffer.allocate(RocksPointStore.DEFINITION_PREFIX.length + 4)
+                        .put(RocksPointStore.DEFINITION_PREFIX).putInt(ORDERS.number()).array();
+                var handle = (org.rocksdb.ColumnFamilyHandle) metadata.get(store);
+                assertTrue(java.util.Arrays.equals(good, ((org.rocksdb.RocksDB) db.get(store)).get(handle, key)));
+                ((org.rocksdb.RocksDB) db.get(store)).put(handle, key, value);
+                store.checkpointTo(image);
+            }
+            assertThrows(StorageErrors.CheckFailed.class, () -> PointRecoveryWitness.requireDefinitions(image, OWN));
+            assertThrows(StorageErrors.CheckFailed.class, () -> RocksPointStore.restore(image.resolveSibling("again"),
+                    image, CLUSTER, 1, 1, (t, i, c) -> {}).close());
+        }
     }
 
     @Test
