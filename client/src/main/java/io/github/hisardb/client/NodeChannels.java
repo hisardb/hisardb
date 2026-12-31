@@ -9,9 +9,11 @@ import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -141,6 +143,11 @@ public final class NodeChannels implements AutoCloseable {
     /** The channel to a node, always the same one. Empty if nothing says where the node is, because it is new. */
     public Optional<Channel> to(String node) {
         return Optional.ofNullable(channels.get(node));
+    }
+
+    /** The IDs of the nodes that have a channel. */
+    public Set<String> nodes() {
+        return Collections.unmodifiableSet(channels.keySet());
     }
 
     /** Why the files, as they are now, are not in use, or empty if they are or there are none. */
