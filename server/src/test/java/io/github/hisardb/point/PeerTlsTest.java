@@ -330,7 +330,9 @@ class PeerTlsTest {
         assertTrue(tls.readAgain());
         assertNull(tls.problem());
         assertEquals(renewed.certificate(), tls.loaded().chain[0]);
-        assertEquals(renewed.certificate().getNotAfter().toInstant(), tls.loaded().ends);
+        // Both live for 30 days, and the CA may have been made in the second before.
+        assertEquals(java.util.Collections.min(List.of(ca.certificate().getNotAfter().toInstant(),
+                renewed.certificate().getNotAfter().toInstant())), tls.loaded().ends);
         assertFalse(tls.readAgain());
         // The CA of the certificate must not leave the file before the certificate is another one.
         Files.writeString(directory.resolve("ca.crt"), TestCertificates.pem(next.certificate()));
