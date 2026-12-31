@@ -710,6 +710,18 @@ An I/O error of the local storage, a Java `Error`, and every fail stop that does
 
 A keyspace map divides the keys into ranges and gives each to one Raft group ([ADR 0012](../adr/0012-placement-and-ownership.md), M2-01).
 
+**A node needs a map for [collections](collections.md)** (version 2, M3-14). It has `groups` in the place of `ranges`, and no bounds: the group with the number *i* is the one at place *i*, from 0. The rest of this page describes the layer below, and its tests also use maps with bounds of keys (version 1), which a node refuses.
+
+```yaml
+version: 2
+incarnation: "00112233445566778899aabbccddeeff"
+epoch: 1
+groups:
+  - group: "6f1c0f1e-6f0e-4a53-9d5e-0d6f1f3f0a01"
+    voters: ["node-a", "node-b", "node-c"]
+    preferredLeader: "node-a"
+```
+
 **The map** is a YAML file (`KeyspaceMapFile`) with the cluster incarnation, an epoch, and for each range its bounds, group ID, three voters and preferred leader. A bound is `utf8:` and text or `hex:` and bytes. The deployment gives the SHA-256 digest of the canonical form separately, and a node whose file does not match does not start. A gap, an overlap, a wrong order, a group or a voter twice, an unknown field and more than 48 voters on a node are refused. The map does not change during the life of a cluster.
 
 **Ownership.** Every voter keeps the epoch, the digest, its group and its range. It refuses to start with another map, also at the same epoch. The leader checks the key before it proposes, and every voter checks map, group and range again when it applies. A committed command that fails this is a broken invariant: it has no effect and stops the process.

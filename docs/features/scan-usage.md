@@ -1,5 +1,7 @@
 # Scanning with the generated Java bindings
 
+> **Not on a node at the moment.** A node serves only [collections](collections.md), and scans of them come with [M3-15](../BACKLOG.md). Until then it answers `UNIMPLEMENTED`. The examples run against a group without collections, which only tests have.
+
 A scan reads the keys of an interval in unsigned byte order, one page per call, from one point group (ADR 0004). Since M1-03e4 every voter serves Scan and CloseScan by default; the leader answers them. This guide uses only the Java messages and stubs that Maven generates from [point.proto](../../protocol/src/main/proto/hisardb/v1/point.proto) ([build](../development/java-build.md)) and gRPC. The contract is in the [point API](../specifications/point-api.md), and the behavior and its evidence in the [reference profile](point-reference.md#scan-rpc).
 
 Every example below is copied from [`ScanUsageExampleIT`](../../server/src/test/java/io/github/hisardb/point/ScanUsageExampleIT.java), which runs them against three voters and checks that this page shows them exactly. The examples talk to one endpoint, the leader. A client of a real group retargets on `UNAVAILABLE`, which a follower answers; this release has no SDK that does it.

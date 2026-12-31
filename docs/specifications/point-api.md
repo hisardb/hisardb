@@ -2,6 +2,35 @@
 
 The [Protobuf schema](../../protocol/src/main/proto/hisardb/v1/point.proto) and [generated binding tests](../development/java-build.md) establish the v1 message shapes and binary presence rules. The [point reference profile](../features/point-reference.md) records the execution and retry behavior exercised on a local fixed group. Cluster fault, recovery and SDK behavior require further verification. [ADR 0002](../adr/0002-ordered-keyspace-and-replication.md) and the [Ratis read and write trace](../research/2026-12-06-ratis-read-write.md) explain the consensus paths.
 
+## Collections
+
+Every key belongs to a [collection](../features/collections.md) ([ADR 0016](../adr/0016-collections.md)). Put, Get and Delete carry these fields besides those in the table below. On a node they are required. Only a group without collections, which tests of the layer below have, takes a request without them.
+
+| Field | Content |
+| --- | --- |
+| `cluster_incarnation` | Also in Get |
+| `collection` | The 16-byte ID |
+| `group` | The number of the group that holds the key, which the client computes as `point.proto` says |
+| `partition` | Only in a hashed collection, and always there. `key` is then the sort key and may be empty |
+
+The node builds the stored key from the collection and the parts of the key. Where this page speaks of the key of a mutation, for its identity and its fingerprint, it means the stored key. So equal keys in two collections are different, and so are two partitions that begin alike.
+
+`hisardb.v1.CollectionService` creates, describes and lists collections. Only the leader of group 0 answers, after a committed marker. A creation is confirmed once its definition is committed there. An outcome that is unknown is settled by the same request again.
+
+| Observation | RPC status or application reason | SDK behavior |
+| --- | --- | --- |
+| No such collection | `NOT_FOUND` / `COLLECTION_UNKNOWN` | Nothing was proposed. From CollectionService it is final. From Put, Get and Delete it is a hint: ask DescribeCollection with the ID, and go on if the collection exists. |
+| The name belongs to a collection with another definition | `ALREADY_EXISTS` / `COLLECTION_EXISTS` | Stop. |
+| 1,000 collections, or no room for the definition | `RESOURCE_EXHAUSTED` / `COLLECTION_LIMIT_REACHED` | Stop. |
+| The group has not used the collection yet, and no copy of the definition is reached | `UNAVAILABLE` / `COLLECTION_NOT_REACHED` | The request was not proposed. Ask again. |
+| Too many requests wait for definitions | `RESOURCE_EXHAUSTED` / `COLLECTION_LOOKUPS_BUSY` | The request was not proposed. Back off. |
+| The group knows another collection under the same number, after a wrong restore | `FAILED_PRECONDITION` / `COLLECTION_REFUSED` | Stop. This collection cannot be used in this group. |
+| `group` is not the one that holds the key | `FAILED_PRECONDITION` / `WRONG_GROUP` | Nothing was proposed. The trailer `hisardb-group` has the right number, if the node knows it. |
+| The voter here does not lead the group | `UNAVAILABLE` / `NOT_LEADER` | Nothing was proposed. `hisardb-leader` names the leader, if it is known. |
+| A request other than a mutation is for another cluster | `FAILED_PRECONDITION` / `CLUSTER_MISMATCH` | Stop. |
+
+The first request for a collection in a group also commits its definition there. That counts like a new value for the limits of space and of the log, so such a Get or Delete can be refused with `STORAGE_SPACE_LOW` or `CHECKPOINT_BACKLOG` where others are not.
+
 ## Binary API
 
 The `hisardb.v1.PointService` schema defines seven unary gRPC operations. Scan and CloseScan serve the single-group scan of [ADR 0004](../adr/0004-single-group-scan.md) on the leader. Since M1-03e4 they are served by default; an operator can turn them off with `hisardb.point.scan.rpc`, and the server then answers them `UNIMPLEMENTED`. The [scan usage guide](../features/scan-usage.md) shows tested Java examples. The schema assigns the field numbers and generates Java messages and stubs at build time.

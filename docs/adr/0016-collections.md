@@ -1,6 +1,6 @@
 # ADR 0016 | Collections that share a fixed number of data groups
 
-**Status:** accepted by the maintainer on December 31, 2026 (M3-12). Not implemented yet; [the tasks](../BACKLOG.md) are M3-13 to M3-17.
+**Status:** accepted by the maintainer on December 31, 2026 (M3-12). Implemented except for scans ([guide](../features/collections.md)); [the tasks](../BACKLOG.md) that are left are M3-15 to M3-17.
 
 It replaces decision 1 of [ADR 0012](0012-placement-and-ownership.md) for applications, and changes what happens when a committed command does not belong to its group (ADR 0012) and decision 1 of [ADR 0008](0008-fenced-voter-by-role-and-evidence.md). The limits for disk space and the log of [ADR 0006](0006-storage-failure-restart-and-disk-full.md) and [ADR 0009](0009-checkpoint-off-the-apply-path.md) stay as they are, without an exception.
 
@@ -53,6 +53,14 @@ hashed  = group, 2 bytes | collection, 4 bytes | hash, 2 bytes | length of parti
 - A hashed collection can also be read as a whole, in the order of the hash.
 - New: `CreateCollection`, `DescribeCollection` and `ListCollections`.
 - The identity of a mutation is made from the stored key, which says where the partition ends.
+
+**Details that the implementation fixed (M3-14):**
+
+- **The first group never takes a definition from a copy,** also after it fell back to an older state. So its numbers have no gaps. A creator reads names and numbers in one look, and the group refuses a number that was taken since. That keeps the names unique without a check of the name when the command is applied.
+- A request also names the number of the group. So a node that has no voter of the group, or does not lead it, refuses at once and looks for nothing. The route of [ADR 0012](0012-placement-and-ownership.md) stays, and is optional as before.
+- If a majority of the voters of the first group say that they do not have a collection, a node answers `COLLECTION_UNKNOWN`. With fewer answers it is `UNAVAILABLE`.
+- One node learns at most 16 definitions at once for each group, so a group that hangs does not hold up the others.
+- A creation may leave out the groups of an ordered collection. The cluster then takes those that hold the fewest ranges.
 
 ### 6. A committed command that does not fit its definition
 

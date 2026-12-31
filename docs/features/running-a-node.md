@@ -11,7 +11,7 @@ java --enable-native-access=ALL-UNNAMED -cp <class path> io.github.hisardb.node.
 java --enable-native-access=ALL-UNNAMED -cp <class path> io.github.hisardb.node.HisarDb status /etc/hisardb/node.yaml
 ```
 
-`check` reads the configuration and the [keyspace map](point-reference.md) and says whether a node can start with them. It writes nothing. `run` checks the same first. `found` creates a new cluster and is given once. `status` shows what all nodes and ranges do. `replace` and `delete` [give a range another voter](#replace-a-voter).
+`check` reads the configuration and the [keyspace map](point-reference.md#several-groups-on-a-node) and says whether a node can start with them. It writes nothing. `run` checks the same first. `found` creates a new cluster and is given once. `status` shows what all nodes and ranges do. `replace` and `delete` [give a range another voter](#replace-a-voter).
 
 ## Configuration
 

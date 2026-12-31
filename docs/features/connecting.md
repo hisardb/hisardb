@@ -2,7 +2,7 @@
 
 A client uses the generated gRPC stubs of [point.proto](../../protocol/src/main/proto/hisardb/v1/point.proto). This page is about the connection: how a client proves who it is, and how it knows that it talks to a node. What the calls do is in the [point API](../specifications/point-api.md). The decisions are in [ADR 0015](../adr/0015-nodes-on-separate-hosts.md#4-clients-need-tls-and-a-certificate), decision 4.
 
-**There is no client library yet** that finds the right node and repeats a call. The Java module `hisardb-client` only connects. It needs Java 17 or later.
+In Java, `HisarDbClient` finds the right node and repeats a call ([collections](collections.md)). It uses the connections that this page describes. The module `hisardb-client` needs Java 17 or later.
 
 ## Certificates
 
@@ -21,6 +21,8 @@ Keys are EC with P-256 or P-384, or RSA with at least 2,048 bits. **Whoever has 
 ```java
 var tls = NodeTls.read(Path.of("client.crt"), Path.of("client.key"), Path.of("nodes.crt"));
 try (var nodes = new NodeChannels(Map.of("node-a", "a.example:7500", "node-b", "b.example:7500"), tls)) {
+    var cluster = new HisarDbClient(nodes, incarnation);
+    // Or the generated stubs, for a program that looks for the right node itself.
     var stub = PointServiceGrpc.newBlockingStub(nodes.to("node-a").orElseThrow());
 }
 ```

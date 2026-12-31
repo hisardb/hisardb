@@ -6,9 +6,10 @@ HisarDB is an ordered key-value database under development. It replicates data w
 
 ## What works today
 
+- **Collections:** programs create them while the cluster runs, with keys in one order or spread by a hash ([guide](docs/features/collections.md)). A Java library finds the right node and repeats calls.
 - **Put, Get and Delete** over gRPC, with committed reads and retries that do not apply a mutation twice ([point API](docs/specifications/point-api.md)).
-- **Several ranges:** the keyspace is divided into ranges when a cluster is founded, and each range has its own Raft group of three voters. A node serves voters of many ranges. A request that reaches the wrong node or group is refused with a hint where to go.
-- **Ordered range scans** within one range: every page of a scan reads the same snapshot ([usage](docs/features/scan-usage.md)). A scan over several ranges from one common snapshot is implemented and tested, but switched off until it has been measured on real machines.
+- **Several groups:** a cluster is founded with a fixed number of Raft groups of three voters, which share the data. A node serves voters of many groups. A request that reaches the wrong node or group is refused with a hint where to go.
+- **Ordered range scans** within one group, so far only below the collections: a node does not serve them until the next task is done. Every page of a scan reads the same snapshot ([usage](docs/features/scan-usage.md)). A scan over several groups from one common snapshot is implemented and tested, but switched off until it has been measured on real machines.
 - **Replication and recovery:** every write goes through a committed Raft entry. A voter restarts from its log and its latest checkpoint, a lagging voter installs a checkpoint from a peer, and a voter with a damaged checkpoint can rebuild it from one.
 - **Replacing a voter:** a voter whose disk is lost, or that has to move to another node, is replaced while the range goes on. Writes to that range pause meanwhile, for 2.2 to 4.8 s with 2 GiB of data in our [measurement](docs/research/2026-12-26-replacement-pause.md) on one Linux machine.
 - **Certificates for everybody:** nodes on other hosts and clients prove who they are with TLS 1.3, and a client checks that it talks to a node. Certificates are renewed without a restart ([nodes](docs/features/running-a-node.md#certificates-between-nodes), [clients](docs/features/connecting.md)).
@@ -18,7 +19,8 @@ The [reference profile](docs/features/point-reference.md) describes the exact be
 
 ## What does not exist yet
 
-- A client library that finds the right node and repeats calls. There are a Java module that [connects](docs/features/connecting.md) and [examples](docs/features/scan-usage.md) that run as tests.
+- Scans of collections, and deleting a collection.
+- Client libraries for other languages than Java.
 - Splitting, merging or moving ranges by itself. The boundaries are fixed when the cluster is founded, and an operator replaces one voter at a time.
 - Container image, Helm chart, backup and upgrades (M3).
 - Rights for single clients: whoever has a certificate can read and write everything.
