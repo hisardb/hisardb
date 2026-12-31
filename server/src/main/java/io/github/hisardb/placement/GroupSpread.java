@@ -118,15 +118,27 @@ public final class GroupSpread {
      * that are possible whenever fractions are.
      */
     private void balanceLeaders(List<int[]> groups) {
-        for (int from = 0; from < nodes; from++) {
-            while (handOn(groups, from)) {
-                // The nodes before it can have more than others again.
-                from = 0;
+        boolean again = true;
+        while (again) {
+            again = false;
+            for (int from = 0; from < nodes; from++) {
+                while (handOn(groups, from)) {
+                    // The nodes before it can have more than others again.
+                    again = true;
+                }
             }
         }
     }
 
     private boolean handOn(List<int[]> groups, int from) {
+        if (Arrays.stream(leads).min().orElseThrow() + 2 > leads[from]) {
+            return false;
+        }
+        var led = new ArrayList<List<int[]>>();
+        for (int node = 0; node < nodes; node++) {
+            led.add(new ArrayList<>());
+        }
+        groups.forEach(group -> led.get(group[0]).add(group));
         var by = new int[nodes][];
         var next = new ArrayDeque<>(List.of(from));
         while (!next.isEmpty()) {
@@ -142,8 +154,8 @@ public final class GroupSpread {
                 }
                 return true;
             }
-            for (var group : groups) {
-                for (int i = 1; group[0] == node && i < group.length; i++) {
+            for (var group : led.get(node)) {
+                for (int i = 1; i < group.length; i++) {
                     if (group[i] != from && by[group[i]] == null) {
                         by[group[i]] = group;
                         next.add(group[i]);

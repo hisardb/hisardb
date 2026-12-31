@@ -24,6 +24,7 @@ hisardb map create --nodes node-a,node-b,node-c --groups 12 --output map.yaml
 - The command writes the file and prints its digest. Every node gets both, in [`map`](#configuration). `hisardb map digest map.yaml` prints the digest again.
 - Without `--output` the map itself goes to the standard output, and the digest is in the message on the standard error.
 - **It never overwrites a file,** and each call makes a map with new IDs, for another cluster. So keep the file: a node does not start with any other.
+- A file that was cut off is refused, because its last line, `epoch`, is missing then.
 - It spreads the voters and the preferred leaders: between two nodes their numbers differ by one at most.
 - It needs at least three nodes. It warns of IDs that no [certificate](#certificates-between-nodes) can have.
 
@@ -34,7 +35,7 @@ hisardb map create --nodes node-a,node-b,node-c --groups 12 --output map.yaml
 | **Start with** | Four groups for each node, which is 12 voters on each: `--groups 12` for three nodes, 20 for five |
 | **More, up to 16 for each node** | If the cluster will grow. Every group has three voters, so 12 groups can use 36 nodes at most, and voters are [moved](#replace-a-voter) one by one |
 | **The price of more** | Each group syncs its own log. With 48 voters on a node, a cluster wrote about half as much as with 12 on a model of fast disks, and about a quarter less on slow ones ([measurement](../research/2026-12-23-m2-placement.md#voters-per-node-on-separate-disks)). Each voter took about 12 threads and 10 MiB before it held data |
-| **The price of fewer** | A group with much data takes long to copy to a new voter, and one node has more of the load |
+| **The price of fewer** | Each group has more data. A new voter gets all of it, and only to check it took 8 to 12 s for each GiB on a small Linux machine ([measurement](../research/2026-12-15-checkpoint-cost.md)). The load is spread less evenly, too |
 | **The limit** | A node takes 48 voters |
 
 These numbers come from small machines and models of disks. Measurements on real machines follow with [M3-06](../BACKLOG.md).
@@ -293,7 +294,7 @@ After 30 s the process ends as if killed. That loses nothing, but the next start
 
 | Behavior | Test |
 | --- | --- |
-| A map for each possible number of groups on 3 to 9 nodes has its voters and leaders spread evenly. A file is never overwritten, and an incomplete one does not stay | `GroupSpreadTest`, `MapCommandTest` |
+| A map for each possible number of groups on 3 to 9 nodes has its voters and leaders spread evenly. A file is never overwritten, an incomplete one does not stay after an error, and one that was cut off anywhere is refused | `GroupSpreadTest`, `MapCommandTest` |
 | Nodes run and are founded with a map from the command | `NodeProgramIT` |
 | Wrong, incomplete or unknown entries are refused and nothing is written | `NodeConfigTest`, `NodeProgramIT` |
 | Three processes are stopped and killed one after the other under load: no acknowledged write is lost, and a stopped leader hands its ranges over sooner than a killed one is replaced | `NodeProgramIT` |

@@ -1290,7 +1290,7 @@ class NodeProgramIT {
                 .redirectOutput(compared.toFile()).start();
         started.add(check);
         assertEquals(0, check.waitFor(), Files.readString(compared));
-        assertTrue(Files.readString(compared).contains(" agrees with 15 partition keys"), Files.readString(compared));
+        assertTrue(Files.readString(compared).contains(" agrees with 17 partition keys"), Files.readString(compared));
         if (System.getenv("HISARDB_JAVA_17_HOME") != null) {
             assertTrue(Files.readString(compared).startsWith("Java 17 "), Files.readString(compared));
         }

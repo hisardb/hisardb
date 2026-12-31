@@ -76,6 +76,21 @@ class MapCommandTest {
         assertEquals(100, groups.size());
     }
 
+    /** The command may be killed while it writes, and a shell may write only a part of its output. */
+    @Test
+    void aMapThatWasCutOffIsNoMap() throws IOException {
+        assertEquals(HisarDb.DONE, run("map", "create", "--nodes", "a,b,c", "--groups", "4"));
+        String whole = out.toString();
+        var file = directory.resolve("cut.yaml");
+        // Without the last line feed it is still whole.
+        for (int length = 0; length < whole.length() - 1; length++) {
+            Files.writeString(file, whole.substring(0, length));
+            assertEquals(HisarDb.CONFIGURATION, run("map", "digest", file.toString()), "cut after " + length);
+        }
+        Files.writeString(file, whole);
+        assertEquals(HisarDb.DONE, run("map", "digest", file.toString()));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"map", "map create", "map make --nodes a,b,c --groups 3", "map create --nodes a,b,c",
             "map create --groups 3", "map create --nodes a,b,c --groups", "map create --nodes a,b,c --groups 0",
@@ -136,6 +151,22 @@ class MapCommandTest {
         assertEquals(HisarDb.FAILED, HisarDb.run(new String[] {"map", "create", "--nodes", "a,b,c", "--groups", "3"}, closed,
                 new PrintStream(err, true)));
         assertTrue(err.toString().contains("could not be written"), err::toString);
+
+        // The file is good then, and the operator has to know it.
+        var file = directory.resolve("map.yaml");
+        assertEquals(HisarDb.FAILED, HisarDb.run(new String[] {"map", "create", "--nodes", "a,b,c", "--groups", "3", "--output",
+                file.toString()}, closed, new PrintStream(err, true)));
+        assertTrue(err.toString().contains(file + " is complete"), err::toString);
+        assertEquals(HisarDb.DONE, run("map", "digest", file.toString()));
+    }
+
+    @Test
+    void aFileThatCannotBeMadeIsNamed() {
+        String[] command = {"map", "create", "--nodes", "a,b,c", "--groups", "3", "--output", ""};
+        assertEquals(HisarDb.USAGE, run(command));
+        command[7] = directory.resolve("absent/map.yaml").toString();
+        assertEquals(HisarDb.FAILED, run(command));
+        assertTrue(err.toString().contains(command[7] + " does not exist, or its directory"), err::toString);
     }
 
     /** The process may write a block of 512 or 1,024 bytes to a file, and then a write fails as on a full volume. */

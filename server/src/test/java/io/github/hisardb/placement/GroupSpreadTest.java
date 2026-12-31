@@ -2,10 +2,14 @@ package io.github.hisardb.placement;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
+import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
@@ -17,17 +21,34 @@ class GroupSpreadTest {
     @Test
     void votersAndLeadersAreSpreadEvenly() {
         for (int nodes = 3; nodes <= 9; nodes++) {
-            var names = names(nodes);
             for (int groups = 1; groups <= 16 * nodes; groups++) {
-                String which = groups + " groups on " + nodes + " nodes";
-                // The map checks that a group has three different voters, that one of them leads, and the room of a node.
-                var map = KeyspaceMap.ofGroups(INCARNATION, 1, GroupSpread.of(names, groups, UUID::randomUUID));
-                assertEquals(groups, map.ranges().size());
-                assertTrue(spread(names.stream().mapToInt(map::votersOn).toArray()) <= 1, "voters of " + which);
-                assertTrue(spread(names.stream().mapToInt(node -> (int) map.ranges().stream()
-                        .filter(range -> range.preferredLeader().equals(node)).count()).toArray()) <= 1, "leaders of " + which);
+                assertEven(nodes, groups);
             }
         }
+    }
+
+    /** It took minutes before the search for a node with fewer leaders ended early. */
+    @Test
+    void aThousandNodesTakeNoMinutes() {
+        for (int groups : new int[] {1_001, 4_000, 16_000}) {
+            assertTimeoutPreemptively(Duration.ofSeconds(30), () -> assertEven(1_000, groups));
+        }
+    }
+
+    private static void assertEven(int nodes, int groups) {
+        String which = groups + " groups on " + nodes + " nodes";
+        var names = names(nodes);
+        // The map checks that a group has three different voters, that one of them leads, and the room of a node.
+        var map = KeyspaceMap.ofGroups(INCARNATION, 1, GroupSpread.of(names, groups, UUID::randomUUID));
+        assertEquals(groups, map.ranges().size());
+        var voters = new HashMap<String, Integer>();
+        var leaders = new HashMap<String, Integer>();
+        for (var range : map.ranges()) {
+            range.voters().forEach(node -> voters.merge(node, 1, Integer::sum));
+            leaders.merge(range.preferredLeader(), 1, Integer::sum);
+        }
+        assertTrue(spread(names, voters) <= 1, "voters of " + which);
+        assertTrue(spread(names, leaders) <= 1, "leaders of " + which);
     }
 
     /** With few partners the death of one node would put all its load on the same two others. */
@@ -68,7 +89,8 @@ class GroupSpreadTest {
         return IntStream.range(0, count).mapToObj(i -> "node-" + i).toList();
     }
 
-    private static int spread(int[] counts) {
-        return IntStream.of(counts).max().orElseThrow() - IntStream.of(counts).min().orElseThrow();
+    private static int spread(List<String> names, Map<String, Integer> counts) {
+        var all = names.stream().mapToInt(name -> counts.getOrDefault(name, 0)).summaryStatistics();
+        return all.getMax() - all.getMin();
     }
 }

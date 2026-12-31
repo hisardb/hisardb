@@ -44,7 +44,7 @@ class CollectionDefinitionTest {
             lines = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.US_ASCII).lines().toList();
         }
         var names = lines.get(1).split("\t");
-        assertEquals(17, lines.size());
+        assertEquals(19, lines.size());
         for (var line : lines.subList(2, lines.size())) {
             var values = line.split("\t");
             assertEquals(names.length, values.length, line);

@@ -21,7 +21,7 @@ A cluster is founded with a fixed number of data groups. Programs create **colle
 | --- | --- |
 | Read and write single records by an ID | `hashed`, the ID as the partition key and an empty sort key |
 | List what belongs to one customer, device or conversation, in order | `hashed`, the owner as the partition key, and the time or number as the sort key |
-| Read intervals over all keys, such as all names from `a` to `c`, or all events of a day | `ordered`, with bounds that you know from your data |
+| Read intervals over all keys, such as all names from `a` to `c` | `ordered`, with bounds that you know from your data. An interval over a bound needs [`OpenScan`](#scans), which is off by default |
 | Keep a small collection that is always read as a whole | `ordered` without bounds. It lies in one group, so its scan needs no `OpenScan` |
 
 **`hashed` spreads partitions and not the load inside one.** With twelve groups and partitions of equal load, the busiest group had ([measured](../research/2026-12-31-partition-keys-and-generated-maps.md#why-equal-ranges-alone-are-not-enough) over 200 samples; even would be 8.3%):
@@ -41,20 +41,21 @@ So choose a partition key with many values, and none that gets much of the load 
 - Without bounds everything lies in one group.
 - Keys that grow, such as times, counters and UUIDv7, all go to the last range, whatever the bounds are.
 - Bounds of equal width rarely fit. Of twelve such ranges, keys like `user:<n>`, decimal numbers and UUIDv7 used one, and UUIDv4 as text used two. Take the bounds from a sample of your keys, so that each range gets as many of them.
-- More ranges than groups do not spread better. A range is always in one group.
+- A collection has at most one range in each group. More are refused.
 
 ### What each kind costs
 
 | | `ordered` | `hashed` |
 | --- | --- | --- |
-| Get, Put, Delete | One request to one group | The same. The hash is computed by the client and by the node |
-| Bytes in front of each stored key | 6 | 10: also two of the hash and two for the length of the partition key |
-| Scan of neighbors | One group, as long as the interval stays between two bounds | One group, inside a partition |
+| Get, Put, Delete | One request to one group, which commits one entry in its log ([point API](../specifications/point-api.md)) | The same. The hash is computed by the client and by the node |
+| Bytes in front of each stored key ([ADR 0016](../adr/0016-collections.md), `CollectionDefinitionTest`) | 6 | 10: also two of the hash and two for the length of the partition key |
+| Scan of neighbors (`GroupsTest`) | One group, as long as the interval stays between two bounds | One group, inside a partition |
 | Scan of everything | Over all its groups with `OpenScan`, or in one group if there are no bounds | Over all groups with `OpenScan` |
 | Most writes | About 1,000 a second for each group that has a range, and so for a collection without bounds | About 1,000 a second for each partition, and for each group |
 
-- **The limit of about 1,000 writes a second** comes from the outcomes that a group keeps for 60 s to recognize a repeated write, of which it has room for 65,536 ([ADR 0016](../adr/0016-collections.md#consequences)). It is shared by all collections in the group. Beyond it a write fails with `RETRY_CAPACITY_EXHAUSTED`. The disk may set a lower one.
-- **A write has the cost of three copies:** it is confirmed once two of the three voters have synced it to their disks. Both kinds are the same in that.
+- **The limit of about 1,000 writes a second** comes from the outcomes that a group keeps for 60 s to recognize a repeated write, of which it has room for 65,536 ([ADR 0016](../adr/0016-collections.md#consequences)). It is shared by all collections in the group. Beyond it a node refuses a write with `RETRY_CAPACITY_EXHAUSTED`. The Java library then tries again until the time that you gave is over, so writes become slow first. The disk may set a lower limit.
+- **A read is not a local lookup.** A Get and each page of a scan also commit an entry in the log of the group, so that they see every write before them. Like a write, that needs two of the three voters and a sync of their disks ([point API](../specifications/point-api.md)). So a scan with small pages is dear.
+- **A write is stored three times,** once on each voter ([ADR 0012](../adr/0012-placement-and-ownership.md)).
 - **`OpenScan` holds up the writes of its groups for a moment,** so that all rows are from one ([ADR 0013](../adr/0013-cross-group-snapshot.md)).
 - **There is no transaction over several keys.** Each write is about one key, also inside a partition.
 - **Rows with equal keys in two collections are two rows.** A collection costs little itself, see [below](#evidence), but the number that a cluster can hold is limited and none can be deleted yet. Make one for each kind of data and not for each customer.

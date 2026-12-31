@@ -12,6 +12,7 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.SecureRandom;
@@ -66,6 +67,9 @@ final class MapCommand {
             err.println(exists.getFile() + " exists and stays as it is. It may be the map of a cluster, which must never"
                     + " change");
             return HisarDb.FAILED;
+        } catch (NoSuchFileException absent) {
+            err.println(absent.getFile() + " does not exist, or its directory does not");
+            return HisarDb.FAILED;
         } catch (IOException failed) {
             err.println(failed);
             return HisarDb.FAILED;
@@ -106,11 +110,18 @@ final class MapCommand {
 
         String output = options.get(OUTPUT);
         if (output != null) {
+            if (output.isEmpty()) {
+                throw new IllegalArgumentException("The name of the file is empty");
+            }
             write(Path.of(output), yaml, map);
         }
-        int status = print(out, output == null ? yaml : digest + "\n");
-        if (status != HisarDb.DONE) {
-            return status;
+        try {
+            print(out, output == null ? yaml : digest + "\n");
+        } catch (IOException unread) {
+            if (output != null) {
+                err.println(output + " is complete, and only its digest could not be printed. hisardb map digest does that");
+            }
+            throw unread;
         }
         long most = nodes.stream().mapToInt(map::votersOn).max().orElseThrow();
         err.println((output == null ? "The map" : output) + " has " + count + (count == 1 ? " group" : " groups") + " on "
@@ -139,6 +150,9 @@ final class MapCommand {
                 Files.deleteIfExists(file);
                 throw incomplete;
             }
+        }
+        try (var directory = FileChannel.open(file.toAbsolutePath().getParent())) {
+            directory.force(true);
         }
     }
 

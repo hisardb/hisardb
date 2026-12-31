@@ -10,9 +10,10 @@ import hashlib
 import sys
 
 COUNTS = (1, 3, 7, 12, 1_000, 65_536)
-# Then keys whose hash is 0, 65,535, the last one of a group, or one for which hash * groups // 65536 is wrong.
+# Then keys whose hash is 0, 65,535, the last one of a group, or one for which hash * groups // 65536 or // 65535 is wrong.
 PARTITIONS = [b"user-1", b"\x00\xff\x80", "müşteri".encode(), b"\x00", b"\xff", b"a" * 1_000, b"\x00" * 1_024,
-              b"k78144", b"k66286", b"k38", b"k1587", b"k12187", b"k61", b"k10330", b"k17580"]
+              b"k78144", b"k66286", b"k38", b"k1587", b"k12187", b"k61", b"k10330", b"k17580",
+              b"k22009", b"k35499"]
 
 
 def hash_of(partition):
