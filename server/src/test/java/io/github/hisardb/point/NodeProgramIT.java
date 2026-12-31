@@ -775,13 +775,17 @@ class NodeProgramIT {
 
     /** From here on the test writes and reads with the client library, which follows the files of the client. */
     private void useTheClientLibrary() throws Exception {
+        client = openClient();
+        connected.add(client);
+    }
+
+    private HisarDbClient openClient() throws Exception {
         var places = new HashMap<String, String>();
         for (int n = 0; n < named; n++) {
-            places.put("node-" + n, "localhost:" + clientPorts[n]);
+            places.put("node-" + n, (tls ? "localhost:" : "127.0.0.1:") + clientPorts[n]);
         }
-        client = HisarDbClient.open(places, NodeTls.read(directory.resolve("client.crt"), directory.resolve("client.key"),
-                directory.resolve("nodes.crt")), incarnation());
-        connected.add(client);
+        return HisarDbClient.open(places, !tls ? null : NodeTls.read(directory.resolve("client.crt"),
+                directory.resolve("client.key"), directory.resolve("nodes.crt")), incarnation());
     }
 
     private Bytes incarnation() {
@@ -1040,11 +1044,7 @@ class NodeProgramIT {
 
     /** All rows of the collection of one moment, through the client library as a program would. */
     private Map<String, String> scanAll() throws Exception {
-        var places = new HashMap<String, String>();
-        for (int n = 0; n < named; n++) {
-            places.put("node-" + n, "127.0.0.1:" + clientPorts[n]);
-        }
-        try (var all = HisarDbClient.open(places, null, incarnation());
+        try (var all = openClient();
                 var scan = all.collection("letters", AWHILE).scan(ScanRange.all().pageRows(20), AWHILE)) {
             var rows = new java.util.TreeMap<String, String>();
             scan.forEachRemaining(row -> assertEquals(null, rows.put(row.key().key().toUtf8(), row.value().toUtf8())));
