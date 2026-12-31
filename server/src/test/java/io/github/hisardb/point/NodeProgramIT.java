@@ -2,6 +2,7 @@ package io.github.hisardb.point;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
@@ -11,6 +12,7 @@ import io.github.hisardb.placement.KeyspaceMapFile;
 import io.github.hisardb.v1.CollectionServiceGrpc;
 import io.github.hisardb.v1.CreateCollectionRequest;
 import io.github.hisardb.v1.GetRequest;
+import io.github.hisardb.v1.ListCollectionsRequest;
 import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutRequest;
 import io.github.hisardb.v1.OrderedRanges;
@@ -1385,8 +1387,13 @@ class NodeProgramIT {
         found(0);
         awaitReady();
         // Without a certificate nobody is heard.
-        for (int g = 0; g < RANGES; g++) {
-            assertEquals(0, led(g % NODES), "in the clear");
+        for (int n = 0; n < NODES; n++) {
+            var stub = CollectionServiceGrpc.newBlockingStub(channels[n]).withDeadlineAfter(10, TimeUnit.SECONDS);
+            var unheard = assertThrows(StatusRuntimeException.class, () -> stub.listCollections(
+                    ListCollectionsRequest.newBuilder().setClusterIncarnation(map.incarnation()).build()), "in the clear");
+            assertEquals(io.grpc.Status.Code.UNAVAILABLE, unheard.getStatus().getCode(), unheard::toString);
+            assertTrue(unheard.getTrailers() == null || !unheard.getTrailers().containsKey(PointRpcService.REJECTION_REASON),
+                    "no node has answered");
         }
         var nodesByName = connectWithCertificates();
         String oldCa = ofClients.certificate().getSubjectX500Principal().getName();
