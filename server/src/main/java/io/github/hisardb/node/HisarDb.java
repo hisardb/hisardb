@@ -5,6 +5,7 @@ import io.github.hisardb.point.ControlSocket;
 import io.github.hisardb.point.NodeRuntime;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.io.UncheckedIOException;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -61,8 +62,14 @@ public final class HisarDb {
                 return CONFIGURATION;
             }
             try {
-                return ControlSocket.call(data, String.join(" ", command(arguments)), out::println);
-            } catch (IOException failed) {
+                return ControlSocket.call(data, String.join(" ", command(arguments)), line -> {
+                    out.println(line);
+                    if (out.checkError()) {
+                        // Then the node hears that nobody listens any more.
+                        throw new UncheckedIOException(new IOException("Nobody reads the output"));
+                    }
+                });
+            } catch (IOException | UncheckedIOException failed) {
                 err.println(failed.getMessage());
                 return FAILED;
             }

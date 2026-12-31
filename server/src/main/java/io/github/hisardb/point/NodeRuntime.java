@@ -380,7 +380,8 @@ public final class NodeRuntime {
             java.util.function.BooleanSupplier gone) throws InterruptedException {
         if (stopping || !isServing()) {
             // An empty node learns from the others that the cluster is founded. Before that a founding might need its place.
-            say.accept("The node starts or stops, or does not know yet that the cluster is founded. Nothing was done");
+            say.accept("The node does not serve clients: it starts or stops, cannot open its port for them, or does not know yet"
+                    + " that the cluster is founded. Nothing was done");
             return FAILED;
         }
         final UUID id;

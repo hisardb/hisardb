@@ -282,12 +282,12 @@ class NodeProgramIT {
         StatusRuntimeException last = null;
         for (int turn = suffix; System.nanoTime() < until; turn++) {
             try {
-                PointServiceGrpc.newBlockingStub(channels[Math.floorMod(turn, NODES)])
+                PointServiceGrpc.newBlockingStub(channels[Math.floorMod(turn, named)])
                         .withDeadlineAfter(3, TimeUnit.SECONDS).put(request);
                 return;
             } catch (StatusRuntimeException failed) {
                 last = failed;
-                answers.merge("node " + Math.floorMod(turn, NODES) + ": " + failed.getStatus().getCode() + " "
+                answers.merge("node " + Math.floorMod(turn, named) + ": " + failed.getStatus().getCode() + " "
                         + failed.getStatus().getDescription(), 1, Integer::sum);
                 Thread.sleep(5);
             }
@@ -300,7 +300,7 @@ class NodeProgramIT {
         StatusRuntimeException last = null;
         for (int turn = 0; System.nanoTime() < until; turn++) {
             try {
-                var found = PointServiceGrpc.newBlockingStub(channels[turn % NODES]).withDeadlineAfter(3, TimeUnit.SECONDS)
+                var found = PointServiceGrpc.newBlockingStub(channels[turn % named]).withDeadlineAfter(3, TimeUnit.SECONDS)
                         .get(GetRequest.newBuilder().setKey(ByteString.copyFromUtf8(key)).build());
                 return found.hasValue() ? found.getValue().toStringUtf8() : "missing";
             } catch (StatusRuntimeException failed) {
@@ -783,6 +783,16 @@ class NodeProgramIT {
         try (var load = new Load()) {
             load.slow = true;
             load.awaitWrites();
+            // So much that the command says how much of it has arrived.
+            var random = new java.util.Random(1);
+            for (int i = 0; i < 40; i++) {
+                byte[] value = new byte[60_000];
+                random.nextBytes(value);
+                String key = "a-large-" + i;
+                String text = java.util.Base64.getEncoder().encodeToString(value);
+                put(key, text, 1_000_000 + i);
+                load.acknowledged.put(key, text);
+            }
             nodes[1].destroyForcibly().waitFor();
             Files.move(directory.resolve("data-1"), directory.resolve("lost-1"));
             start(1);
@@ -826,6 +836,7 @@ class NodeProgramIT {
                 System.out.println("M3-09 range " + g + ": " + said(1).lines().toList());
                 assertTrue(said(1).contains("The voter on node-1 serves. The range " + id(g) + " has the group 2 on ["),
                         said(1));
+                assertTrue(g != 0 || said(1).matches("(?s).*The state was copied: [1-9]\\d* MiB arrived.*"), said(1));
             }
             // The answer may have been lost.
             assertEquals(0, command("replace", 1, id(0), id(0), "node-1"), () -> said(1));
@@ -838,12 +849,7 @@ class NodeProgramIT {
             assertTrue(said(SPARE).contains("has the group 3 on ["), said(SPARE));
             assertEquals(group(0, 1), group(0, SPARE));
             assertEquals(1, command("delete", SPARE, id(0)));
-            until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-            while (command("delete", 0, id(0)) != 0) {
-                // The next group may have to commit first.
-                assertTrue(System.nanoTime() < until, () -> said(0));
-                Thread.sleep(200);
-            }
+            deleteOnceSettled(0, 0);
             try (var left = Files.list(directory.resolve("data-0").resolve(NodeRuntime.VOTERS).resolve(id(0)))) {
                 assertEquals(List.of("range.lock"), left.map(file -> file.getFileName().toString()).toList());
             }
@@ -860,6 +866,86 @@ class NodeProgramIT {
             restart(0);
             awaitReady();
             assertEquals(expected, scanAll());
+        }
+    }
+
+    /** M3-09: files of a voter are damaged. It is replaced on another node, and on its own one as the documentation says. */
+    @Test
+    void anOperatorReplacesVotersThatDoNotStart() throws Exception {
+        named = NODES + 1;
+        configure();
+        found(0);
+        awaitReady();
+        for (int g = 0; g < RANGES; g++) {
+            put((char) ('a' + g) + "-0", "v" + g, g + 1);
+        }
+        nodes[0].destroy();
+        assertTrue(nodes[0].waitFor(40, TimeUnit.SECONDS));
+        Path voters = directory.resolve("data-0").resolve(NodeRuntime.VOTERS);
+        for (int g : new int[] {1, 2}) {
+            try (var files = Files.walk(voters.resolve(id(g)))) {
+                var found = files.filter(file -> file.getFileName().toString().equals("raft-meta")).toList();
+                assertEquals(1, found.size());
+                Files.writeString(found.getFirst(), "damaged");
+            }
+        }
+        start(0);
+        assertEquals(1, lines(0, "with 2 voters. These did not start: "), text(0));
+
+        // The range needs them, although they do not run.
+        assertEquals(1, command("delete", 0, id(1)));
+        assertTrue(said(0).contains("is kept: "), said(0));
+        System.out.println("M3-09 a voter that did not start and is needed: " + said(0).lines().toList());
+        assertEquals(1, command("replace", 0, id(1), id(1), "node-0"));
+        assertTrue(said(0).contains("has or had a voter on node node-0"), said(0));
+
+        // On another node. What is left is deleted.
+        assertEquals(0, command("replace", SPARE, id(1), id(1), "node-0"), () -> said(SPARE) + text(SPARE));
+        deleteOnceSettled(0, 1);
+        assertEquals(1, command("delete", 0, id(1)));
+        assertTrue(said(0).contains("The node has no voter of the range " + id(1)), said(0));
+
+        // On the same node.
+        nodes[0].destroy();
+        assertTrue(nodes[0].waitFor(40, TimeUnit.SECONDS));
+        Files.move(voters.resolve(id(2)), directory.resolve("damaged"));
+        start(0);
+        assertEquals(0, command("replace", 0, id(2), id(2), "node-0"), () -> said(0) + text(0));
+        awaitReady();
+        awaitStatus(0, 0);
+
+        // The node of a command stops. The voter that was only prepared is deleted, and the range is as before.
+        nodes[1].destroyForcibly().waitFor();
+        var output = directory.resolve("command-" + SPARE + ".log");
+        Files.delete(output);
+        var cut = launch("replace", SPARE, output, id(3), id(3), "node-0");
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (!said(SPARE).contains("The voter was prepared")) {
+            assertTrue(System.nanoTime() < until && cut.isAlive(), () -> said(SPARE));
+            Thread.sleep(50);
+        }
+        nodes[SPARE].destroy();
+        assertTrue(nodes[SPARE].waitFor(60, TimeUnit.SECONDS));
+        assertEquals(0, nodes[SPARE].exitValue(), text(SPARE));
+        assertTrue(cut.waitFor(10, TimeUnit.SECONDS));
+        assertEquals(1, cut.exitValue(), said(SPARE));
+        start(1);
+        start(SPARE);
+        assertEquals(0, command("delete", SPARE, id(3)), () -> said(SPARE));
+        assertEquals(id(3), group(3, 0), "the first group goes on");
+        awaitReady();
+        awaitStatus(0, 0);
+        for (int g = 0; g < RANGES; g++) {
+            assertEquals("v" + g, get((char) ('a' + g) + "-0"));
+        }
+    }
+
+    /** The next group may have to commit an entry first. */
+    private void deleteOnceSettled(int node, int range) throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (command("delete", node, id(range)) != 0) {
+            assertTrue(System.nanoTime() < until, () -> said(node));
+            Thread.sleep(200);
         }
     }
 

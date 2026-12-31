@@ -15,6 +15,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -34,6 +36,8 @@ public final class ControlSocket implements AutoCloseable {
     private static final String SAYS = "> ";
     private static final String ENDS = "exit ";
     private static final int MAX_COMMAND = 1024;
+    /** What a caller has not read yet. More is dropped. */
+    private static final int MAX_WAITING_LINES = 10_000;
     private static final System.Logger LOG = System.getLogger(ControlSocket.class.getName());
 
     /** Runs a command. It tells {@code say} what happens and returns the exit code. {@code gone}: nobody listens any more. */
@@ -105,28 +109,43 @@ public final class ControlSocket implements AutoCloseable {
                 }
                 gone.set(true);
             });
+            // A caller that lives but does not read must not hold up the command, which may keep others waiting.
+            var lines = new LinkedBlockingQueue<String>(MAX_WAITING_LINES);
+            var writer = Thread.ofVirtual().name("hisardb-command-answers").start(() -> write(lines, out));
             int status;
             try {
-                status = commands.run(command.toString(), text -> say(out, text), gone::get);
-            } catch (Exception failed) {
+                status = commands.run(command.toString(), text -> text.lines().forEach(line -> lines.offer(SAYS + line)),
+                        gone::get);
+            } catch (Throwable failed) {
                 LOG.log(System.Logger.Level.WARNING, "The command '" + command + "' failed", failed);
-                say(out, String.valueOf(failed.getMessage()));
+                lines.offer(SAYS + String.valueOf(failed.getMessage()).replace('\n', ' '));
                 status = 1;
             }
-            out.write(ENDS + status + "\n");
+            while (!lines.offer(ENDS + status)) {
+                lines.poll();
+            }
+            writer.join();
+        } catch (InterruptedException impossible) {
+            Thread.currentThread().interrupt();
         } catch (IOException gone) {
             // The caller went away.
             LOG.log(System.Logger.Level.DEBUG, "The caller of a command is gone", gone);
         }
     }
 
-    private static void say(BufferedWriter out, String text) {
+    /** Writes the lines until the one with the exit code. */
+    private static void write(BlockingQueue<String> lines, BufferedWriter out) {
         try {
-            for (String line : text.lines().toList()) {
-                out.write(SAYS + line + "\n");
-            }
+            String line;
+            do {
+                line = lines.take();
+                out.write(line + "\n");
+                if (lines.isEmpty()) {
+                    out.flush();
+                }
+            } while (!line.startsWith(ENDS));
             out.flush();
-        } catch (IOException gone) {
+        } catch (IOException | InterruptedException gone) {
             // Whether the command goes on without a listener is its own decision.
             LOG.log(System.Logger.Level.DEBUG, "The caller of a command is gone", gone);
         }

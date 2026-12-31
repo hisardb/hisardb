@@ -204,7 +204,7 @@ A node that comes back applies its log since its last checkpoint, and it is not 
 
 A range has three voters. If a disk is lost for good, or a voter should be somewhere else, the range gets a new voter in the place of the old one ([ADR 0014](../adr/0014-membership-change.md)). **HisarDB never does that by itself:** it cannot tell a node that is away for an hour from one that will not come back.
 
-1. **Choose the node** that gets the voter. It must not have a voter of the range already. After a disk was lost it can be the same node with an empty disk. A node that the map does not name needs `storage.voters`, and a place in the configuration of all others: in `peers.addresses`, or by the pattern in `peers.address`.
+1. **Choose the node** that gets the voter. It must not have a voter of the range already. After a disk was lost it can be the same node with an empty disk. A node that then has more voters than the map gives it needs [`storage.voters`](#configuration). One that the map does not name also needs a place in the configuration of all others: in `peers.addresses`, or by the pattern in `peers.address`.
 2. `hisardb status` shows the ID of each range, the ID of the group that it has now, and the nodes of its voters.
 3. Give the command **on the node that gets the voter**:
 
@@ -214,14 +214,20 @@ hisardb replace <configuration file> <range ID> <group ID> <node to replace>
 
 It copies the state while the range goes on, lets the range go on in a new group with the new voter, and ends with 0 when that voter serves. It says what it waits for, and how much of a large state has arrived. Writes to the range pause meanwhile, for 2.2 to 4.8 s with 2 GiB of data in our [measurement](../research/2026-12-26-replacement-pause.md).
 
-- **It can be repeated, always with the same IDs.** If the replacement has happened, it says so and ends with 0. That is why it needs the ID of the group: a command that was meant for an earlier group is refused and cannot replace a second voter.
-- **It ends when its caller goes away,** for example with Ctrl-C or when the connection to the host breaks. Nothing is lost, and the same command goes on from there. If the group has ended by then, the change comes to its end without the command.
+- **It can be repeated with the same IDs** until the range changes once more. If the replacement has happened, it says so and ends with 0. That is why it needs the ID of the group: a command that was meant for an earlier group is refused and cannot replace a second voter.
+- **It ends when its caller ends,** for example with Ctrl-C. Nothing is lost, and the same command goes on from there; it may first wait up to a minute for the one before. If the group has ended by then, the change comes to its end without the command. When only the connection to the host breaks, the command may go on there.
 - It has no time limit. If the two voters that stay cannot both be reached, it waits and says so.
 - Each command replaces one voter. For a lost disk give it once for each range of the node. Several at once on a node run one after the other.
 - **A range that lost two disks cannot be repaired,** and there is no command that forces it.
-- A voter that does not start because its files are damaged keeps its place on that node. Replace it on another node. To use the same one, stop the node, move the directory of the voter, `voters/<range ID>` in its data directory, away, start the node, and give the command there. **Never put such a directory or an old copy of a disk back.**
 
-**Delete what is left.** A voter that was replaced on a node that still runs keeps its data and uses space. `hisardb delete <configuration file> <range ID>` on that node deletes it, and also one that was only prepared by a command that nobody wants to finish. It refuses while the range needs the voter or may need it, for example until the new group has committed an entry. Then try again a little later.
+**Delete what is left.** A voter that was replaced on a node that still runs keeps its data and uses space. `hisardb delete <configuration file> <range ID>` on that node deletes it, also if it did not start, and also one that was only prepared by a command that nobody wants to finish. It refuses while the range needs the voter or may need it, for example until the new group has committed an entry. Then try again a little later.
+
+**A voter that does not start.** The log of its node says why, and `status` says that the node has no voter of the range. First deal with the reason: often no file is damaged, for example if the volume is refused or no other voter can be reached. If the voter is damaged for good, replace it on another node and then delete it on this one. To use the same node:
+
+1. `hisardb status` must show that **the other two voters of the range serve** in its present group. Otherwise stop here: this voter may have the only other copy of the state. **Never do this on two nodes at once.**
+2. Stop the node, move the directory `voters/<range ID>` in its data directory away, and start the node.
+3. Give the command there, with the ID of the same node as the one to replace.
+4. Keep the moved directory until all three voters serve. As long as `replace` was not given, it may be put back into the stopped node, as if the node had only been down. **After that never put it back,** and never any older copy of a disk.
 
 ## Stop
 

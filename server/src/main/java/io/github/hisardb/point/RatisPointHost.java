@@ -811,6 +811,10 @@ final class RatisPointHost implements AutoCloseable {
                 waits("The copy is one of an earlier group", null);
                 return false;
             }
+            var progress = slot.copyProgress();
+            if (progress.arrived() >= 1 << 20) {
+                tell("The state was copied: " + (progress.arrived() >> 20) + " MiB arrived", Duration.ZERO);
+            }
             copiedAt = started;
             return true;
         }
@@ -888,8 +892,7 @@ final class RatisPointHost implements AutoCloseable {
             if (slot == null) {
                 if (!RangeDirectory.finishDeletion(voter.directory(), localId, voter.group(), voter.incarnation(),
                         voter.ownership(), foundingHook)) {
-                    throw new IllegalArgumentException("The node has no voter of the range "
-                            + voter.group().getGroupId() + ". One that is not open is opened first.");
+                    deleteUnopened(voter);
                 }
                 return;
             }
@@ -897,6 +900,33 @@ final class RatisPointHost implements AutoCloseable {
                 throw new IllegalArgumentException("The voter's directory is " + slot.voter.directory());
             }
             slot.delete();
+        }
+    }
+
+    /**
+     * Deletes a voter that did not start, for example because files of its group are damaged. The same has to hold as for
+     * one that runs. Otherwise everything stays as it was.
+     */
+    private void deleteUnopened(Voter voter) throws IOException, InterruptedException {
+        if (!java.nio.file.Files.exists(voter.directory().resolve(RangeDirectory.RECORD))) {
+            throw new IllegalArgumentException("The node has no voter of the range "
+                    + voter.group().getGroupId().getUuid());
+        }
+        introduceFirst(voter);
+        var slot = new Slot(voter, true);
+        synchronized (this) {
+            if (closed) {
+                throw new StorageErrors.Inactive("The host is closed");
+            }
+            if (slots.putIfAbsent(slot.groupId(), slot) != null) {
+                throw new StorageErrors.Inactive("The voter of " + slot.groupId() + " is being opened. Try again.");
+            }
+        }
+        try {
+            slot.openToDelete();
+            slot.delete();
+        } finally {
+            slot.leftUnopened();
         }
     }
 
@@ -2246,6 +2276,26 @@ final class RatisPointHost implements AutoCloseable {
                 LOG.log(System.Logger.Level.INFO, "The voter of " + groupId() + " goes on in the group "
                         + range.membership().number());
             }
+        }
+
+        /** Opens the directory of a voter that runs in no group. No other node hears of it. */
+        void openToDelete() throws IOException {
+            range = RangeDirectory.open(voter.directory(), localId, voter.group(), voter.incarnation(), voter.ownership(),
+                    foundingHook);
+            synchronized (this) {
+                state = State.ENDED;
+                notifyAll();
+            }
+        }
+
+        /** After {@link #openToDelete}, whether or not the voter was deleted. */
+        void leftUnopened() throws IOException {
+            synchronized (this) {
+                state = State.CLOSED;
+                notifyAll();
+            }
+            releaseRange();
+            slots.remove(groupId(), this);
         }
 
         /** See {@link RatisPointHost#delete}. */
