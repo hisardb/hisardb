@@ -1,6 +1,5 @@
 package io.github.hisardb.client;
 
-import com.google.protobuf.ByteString;
 import java.util.Objects;
 
 /**
@@ -9,18 +8,18 @@ import java.util.Objects;
  * @param partition only in a hashed collection, otherwise null. It has at least one byte
  * @param key the whole key in an ordered collection, which has at least one byte, or the sort key, which may be empty
  */
-public record Key(ByteString partition, ByteString key) {
+public record Key(Bytes partition, Bytes key) {
     public Key {
         Objects.requireNonNull(key, "key");
     }
 
     /** One of an ordered collection. */
-    public static Key of(ByteString key) {
+    public static Key of(Bytes key) {
         return new Key(null, key);
     }
 
     /** One of a hashed collection. */
-    public static Key of(ByteString partition, ByteString sort) {
+    public static Key of(Bytes partition, Bytes sort) {
         return new Key(Objects.requireNonNull(partition, "partition"), sort);
     }
 }

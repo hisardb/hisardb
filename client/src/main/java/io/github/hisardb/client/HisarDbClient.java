@@ -9,13 +9,13 @@ import io.github.hisardb.v1.HashedPartitions;
 import io.github.hisardb.v1.ListCollectionsRequest;
 import io.github.hisardb.v1.ListCollectionsResponse.Listed;
 import io.github.hisardb.v1.OrderedRanges;
-import io.grpc.Channel;
 import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
@@ -23,18 +23,24 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 /**
- * The collections of one cluster. It finds the node that serves a request and asks again until the time that the caller gives
- * is over. A write keeps its identity, so it happens once at most. Any number of threads may use one object.
+ * A cluster and its collections. A program opens one and keeps it: it has the connections to the nodes, and any number of
+ * threads may use it. It finds the node that serves a request and asks again until the time that the caller gives is over. A
+ * write keeps its identity, so it happens once at most.
  *
  * <p>All methods wait for the answer. They throw {@link HisarDbException} if there is none, and
  * {@link IllegalArgumentException} for a key of the wrong kind.
+ *
+ * <p>The files of {@link NodeTls} are looked at every 10 s, and new connections use the new ones. Open connections stay.
+ * Only if a CA has left the file, all are replaced.
  */
-public final class HisarDbClient {
+public final class HisarDbClient implements AutoCloseable {
     static final String COLLECTION_UNKNOWN = "COLLECTION_UNKNOWN";
     private static final Metadata.Key<String> REASON = Metadata.Key.of("hisardb-reason", Metadata.ASCII_STRING_MARSHALLER);
     private static final Metadata.Key<String> LEADER = Metadata.Key.of("hisardb-leader", Metadata.ASCII_STRING_MARSHALLER);
     /** The group that decides which collections exist. */
     private static final int FIRST = 0;
+    /** Instead of a group: every node can answer. */
+    static final int ANY = -1;
     /** A node that says nothing for so long is left for another one. */
     private static final long ATTEMPT_NANOS = TimeUnit.SECONDS.toNanos(5);
     /** With less time than this, another attempt would only hide what the last one said. */
@@ -43,7 +49,7 @@ public final class HisarDbClient {
     private static final long MAX_PAUSE_MILLIS = 500;
     /** The attempt had no effect, and it may go better in a moment. Each of them comes with RESOURCE_EXHAUSTED. */
     private static final Set<String> FULL = Set.of("STORAGE_SPACE_LOW", "CHECKPOINT_BACKLOG", "RETRY_CAPACITY_EXHAUSTED",
-            "COLLECTION_LOOKUPS_BUSY");
+            "COLLECTION_LOOKUPS_BUSY", "SCAN_CAPACITY_EXHAUSTED", "SCAN_PAGE_CAPACITY_EXHAUSTED");
     /** With one of these an attempt that found no leader had no effect. Without one nobody knows. */
     private static final Set<String> NOTHING_HAPPENED = Set.of("NOT_LEADER", "GROUP_NOT_ON_NODE", "GROUP_ENDED",
             "LEADERSHIP_MOVING", "COLLECTION_NOT_REACHED", COLLECTION_UNKNOWN);
@@ -54,17 +60,49 @@ public final class HisarDbClient {
     /** The node that answered last for a group. */
     private final Map<Integer, String> leaders = new ConcurrentHashMap<>();
 
+    /** Keeps the scans alive that are read slowly. */
+    private final Renewals renewals;
+
     /**
-     * @param nodes stays open and belongs to the caller
+     * Connects with the first request, and not yet here.
+     *
+     * @param places the host and the port of each node by its ID, such as {@code node-a.example:7500}
+     * @param tls null only if all of them are on 127.0.0.1. Then neither side proves anything
      * @param incarnation the 16 bytes that the keyspace map of the cluster has
+     * @throws IllegalArgumentException if a place cannot be used
      */
-    public HisarDbClient(NodeChannels nodes, ByteString incarnation) {
-        this.nodes = nodes;
-        this.names = List.copyOf(nodes.nodes());
-        this.incarnation = incarnation;
-        if (names.isEmpty() || incarnation.size() != 16) {
+    public static HisarDbClient open(Map<String, String> places, NodeTls tls, Bytes incarnation) {
+        if (places.isEmpty() || incarnation.size() != 16) {
             throw new IllegalArgumentException("A cluster has nodes and an incarnation of 16 bytes");
         }
+        return new HisarDbClient(new NodeChannels(places, tls), incarnation);
+    }
+
+    private HisarDbClient(NodeChannels nodes, Bytes incarnation) {
+        this.nodes = nodes;
+        this.names = List.copyOf(nodes.nodes());
+        this.incarnation = Wire.of(incarnation);
+        this.renewals = new Renewals(nodes);
+    }
+
+    /** Why the files of {@link NodeTls}, as they are now, are not in use, or empty if they are or there are none. */
+    public Optional<String> problem() {
+        return nodes.problem();
+    }
+
+    /** Ends all requests, scans and connections. */
+    @Override
+    public void close() {
+        renewals.close();
+        nodes.close();
+    }
+
+    NodeChannels nodes() {
+        return nodes;
+    }
+
+    Renewals renewals() {
+        return renewals;
     }
 
     /**
@@ -72,26 +110,28 @@ public final class HisarDbClient {
      *
      * @param bounds where the second and each later range begins, ascending. They never change. Empty for a single range
      */
-    public Collection createOrdered(String name, List<ByteString> bounds, Duration within) {
+    public HisarDbCollection createOrdered(String name, List<Bytes> bounds, Duration within) {
         return create(CreateCollectionRequest.newBuilder().setName(name)
-                .setOrdered(OrderedRanges.newBuilder().addAllBounds(bounds)), within);
+                .setOrdered(OrderedRanges.newBuilder().addAllBounds(bounds.stream().map(Wire::of).toList())), within);
     }
 
     /** Creates a collection whose partitions are spread over all groups, or returns the one that has this name. */
-    public Collection createHashed(String name, Duration within) {
+    public HisarDbCollection createHashed(String name, Duration within) {
         return create(CreateCollectionRequest.newBuilder().setName(name).setHashed(HashedPartitions.getDefaultInstance()),
                 within);
     }
 
-    private Collection create(CreateCollectionRequest.Builder request, Duration within) {
+    private HisarDbCollection create(CreateCollectionRequest.Builder request, Duration within) {
         var complete = request.setClusterIncarnation(incarnation).build();
-        return new Collection(this, first(until(within), new Doubt(), stub -> stub.createCollection(complete)).getCollection());
+        return new HisarDbCollection(this, Wire.of(first(until(within), new Doubt(),
+                stub -> stub.createCollection(complete)).getCollection()));
     }
 
     /** Fails with the reason {@code COLLECTION_UNKNOWN} if there is none with this name. */
-    public Collection collection(String name, Duration within) {
+    public HisarDbCollection collection(String name, Duration within) {
         var request = DescribeCollectionRequest.newBuilder().setClusterIncarnation(incarnation).setName(name).build();
-        return new Collection(this, first(until(within), null, stub -> stub.describeCollection(request)).getCollection());
+        return new HisarDbCollection(this, Wire.of(first(until(within), null,
+                stub -> stub.describeCollection(request)).getCollection()));
     }
 
     /** The names of all collections, in their order. */
@@ -115,11 +155,11 @@ public final class HisarDbClient {
     }
 
     interface Attempt<T> {
-        T at(Channel node, long nanos);
+        T at(NodeChannels.Node node, long nanos);
     }
 
     /**
-     * Asks until the leader of the group answers.
+     * Asks until the leader of the group answers, or for {@link #ANY} one node.
      *
      * @param collection the one that the request is for, or null
      * @param doubt of what the request changes, or null if it only reads
@@ -160,8 +200,7 @@ public final class HisarDbClient {
                 }
             }
             var trailers = failure.getTrailers() == null ? new Metadata() : failure.getTrailers();
-            String given = trailers.get(REASON);
-            String reason = given == null ? failure.getStatus().getCode().name() : given;
+            String reason = reason(failure);
             boolean full = FULL.contains(reason);
             boolean again = switch (failure.getStatus().getCode()) {
                 case UNAVAILABLE, DEADLINE_EXCEEDED, CANCELLED, INTERNAL, UNKNOWN, ABORTED -> true;
@@ -206,6 +245,12 @@ public final class HisarDbClient {
         }
     }
 
+    /** What the node said, or the name of the status. */
+    static String reason(StatusRuntimeException failure) {
+        String given = failure.getTrailers() == null ? null : failure.getTrailers().get(REASON);
+        return given == null ? failure.getStatus().getCode().name() : given;
+    }
+
     /** Whether the attempt that failed like this certainly changed nothing. Without a reason of a node nobody knows. */
     private static boolean hadNoEffect(StatusRuntimeException failure) {
         String reason = failure.getTrailers() == null ? null : failure.getTrailers().get(REASON);
@@ -227,7 +272,7 @@ public final class HisarDbClient {
         }
     }
 
-    private static void pause(long millis, Doubt doubt) {
+    static void pause(long millis, Doubt doubt) {
         try {
             Thread.sleep(Math.max(1, millis));
         } catch (InterruptedException interrupted) {
@@ -236,7 +281,7 @@ public final class HisarDbClient {
         }
     }
 
-    private static HisarDbException ended(String message, String reason, Doubt doubt, Throwable cause) {
+    static HisarDbException ended(String message, String reason, Doubt doubt, Throwable cause) {
         boolean unknown = doubt != null && doubt.existsForCaller();
         return new HisarDbException(message + (unknown ? ". It is not known whether it happened" : ""), reason, unknown, cause);
     }

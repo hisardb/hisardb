@@ -85,7 +85,7 @@ final class SnapshotRouter {
 
     private final class Search {
         final Set<UUID> groups;
-        final ScanQuery query;
+        final WholeScan scan;
         final long until;
         final CompletableFuture<List<Part>> result;
         /** The coordinators that this scan has given up in this turn. */
@@ -104,9 +104,9 @@ final class SnapshotRouter {
         /** The group that failed last, or null. It says more than what happened to a coordinator later. */
         UUID failedLast;
 
-        Search(Set<UUID> groups, ScanQuery query, long until, CompletableFuture<List<Part>> result) {
+        Search(Set<UUID> groups, WholeScan scan, long until, CompletableFuture<List<Part>> result) {
             this.groups = groups;
-            this.query = query;
+            this.scan = scan;
             this.until = until;
             this.result = result;
         }
@@ -134,8 +134,8 @@ final class SnapshotRouter {
      * Completes with one pinned view of the scan's interval for each group that it touches, all of the same moment and
      * in the order of the map. The views last as long as every view. To cancel the future ends the search.
      */
-    CompletableFuture<List<Part>> acquire(Set<UUID> groups, ScanQuery query, Duration longest) {
-        var search = new Search(Set.copyOf(groups), query, loop.nanoTime() + longest.toNanos(),
+    CompletableFuture<List<Part>> acquire(Set<UUID> groups, WholeScan scan, Duration longest) {
+        var search = new Search(Set.copyOf(groups), scan, loop.nanoTime() + longest.toNanos(),
                 new CompletableFuture<>());
         search.result.whenComplete((parts, failure) -> loop.after(Duration.ZERO, () -> over(search)));
         loop.after(longest, () -> fail(search));
@@ -182,14 +182,8 @@ final class SnapshotRouter {
         search.received = false;
         search.heard = loop.nanoTime();
         var request = SnapshotAcquireRequest.newBuilder().setGroupId(HostRpcService.bytes(group)).setNumber(search.number)
-                .setNumberedBy(search.numberedBy).setWaitNanos(search.until - loop.nanoTime()).setSentOn(search.sentOn)
-                .setLimit(search.query.limit());
-        if (search.query.lower() != null) {
-            request.setLower(search.query.lower());
-        }
-        if (search.query.upper() != null) {
-            request.setUpper(search.query.upper());
-        }
+                .setNumberedBy(search.numberedBy).setWaitNanos(search.until - loop.nanoTime()).setSentOn(search.sentOn);
+        search.scan.addTo(request);
         search.groups.forEach(wanted -> request.addGroups(HostRpcService.bytes(wanted)));
         search.cancel = coordinators.ask(node, request, answer -> {
             if (search.call == call && !over(search)) {

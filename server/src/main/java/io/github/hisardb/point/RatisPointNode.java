@@ -1976,7 +1976,31 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     @Override
     public java.util.List<ByteString> openViews(ByteString attempt, java.util.List<ScanRegistry.Part> parts)
             throws IOException {
-        return scans.split(attempt, parts).stream().map(view -> view == null ? ByteString.EMPTY : pages.begin(view)).toList();
+        // Only a wrong restore or another version of the software can have asked for one that is refused here.
+        var fit = parts.stream().filter(part -> {
+            String objection = stateMachine.objectionToView(part.query());
+            if (objection != null) {
+                LOG.log(System.Logger.Level.WARNING, "Group " + groupId + " gives a scan over several groups no view: " + objection);
+            }
+            return objection == null;
+        }).toList();
+        var views = scans.split(attempt, fit).iterator();
+        var tokens = new java.util.ArrayList<ByteString>();
+        for (var part : parts) {
+            var view = fit.contains(part) ? views.next() : null;
+            tokens.add(view == null ? ByteString.EMPTY : pages.begin(view));
+        }
+        return tokens;
+    }
+
+    /** The page as clients see it. */
+    ScanPages.Page shown(ScanQuery query, ScanPages.Page page) {
+        if (query.collection() == null || page.rows().isEmpty()) {
+            return page;
+        }
+        // A group that has rows of a collection has its definition, and keeps it.
+        return new ScanPages.Page(WholeScan.shown(definitions().get(query.collection()), query, page.rows()),
+                page.continuation());
     }
 
     @Override

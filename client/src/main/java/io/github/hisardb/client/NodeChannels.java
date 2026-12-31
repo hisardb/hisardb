@@ -19,14 +19,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
- * One gRPC channel to each node, for the generated stubs. It only connects: which node to ask, and when to ask again, is
- * up to the caller, as the point API says. The {@code hisardb-leader} trailer has the ID of a node, for {@link #to}.
+ * One gRPC channel to each node. It only connects: which node to ask, and when to ask again, is up to the caller. The
+ * {@code hisardb-leader} trailer has the ID of a node, for {@link #to}.
  *
  * <p>It looks every 10 s whether the files of {@link NodeTls} have changed, and new connections use the new ones. Open
  * connections stay. Only if a CA has left the file, all are replaced, and calls that have begun may still end on the old
  * ones.
  */
-public final class NodeChannels implements AutoCloseable {
+final class NodeChannels implements AutoCloseable {
     private static final Duration LOOK = Duration.ofSeconds(10);
     private static final long BEGIN_MILLIS = 1_000;
     private static final System.Logger LOG = System.getLogger(NodeChannels.class.getName());
@@ -45,7 +45,7 @@ public final class NodeChannels implements AutoCloseable {
      * @param tls null only if all of them are on 127.0.0.1. Then neither side proves anything
      * @throws IllegalArgumentException if a place cannot be used
      */
-    public NodeChannels(Map<String, String> places, NodeTls tls) {
+    NodeChannels(Map<String, String> places, NodeTls tls) {
         this.tls = tls;
         places.forEach((node, place) -> check(node, place, tls != null));
         places.forEach((node, place) -> channels.put(node, new Node(node, place)));
@@ -88,7 +88,7 @@ public final class NodeChannels implements AutoCloseable {
     }
 
     /** The way to one node. gRPC cannot replace the connection of a channel that is in use, so there is one more channel in it. */
-    private final class Node extends Channel {
+    final class Node extends Channel {
         private final String node;
         private final String host;
         private final int port;
@@ -103,6 +103,10 @@ public final class NodeChannels implements AutoCloseable {
             this.host = place.substring(0, colon);
             this.port = Integer.parseInt(place.substring(colon + 1));
             this.now = open();
+        }
+
+        String id() {
+            return node;
         }
 
         private ManagedChannel open() {
@@ -141,17 +145,17 @@ public final class NodeChannels implements AutoCloseable {
     }
 
     /** The channel to a node, always the same one. Empty if nothing says where the node is, because it is new. */
-    public Optional<Channel> to(String node) {
+    Optional<Node> to(String node) {
         return Optional.ofNullable(channels.get(node));
     }
 
     /** The IDs of the nodes that have a channel. */
-    public Set<String> nodes() {
+    Set<String> nodes() {
         return Collections.unmodifiableSet(channels.keySet());
     }
 
     /** Why the files, as they are now, are not in use, or empty if they are or there are none. */
-    public Optional<String> problem() {
+    Optional<String> problem() {
         return tls == null ? Optional.empty() : Optional.ofNullable(tls.files().problem());
     }
 

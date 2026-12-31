@@ -4,6 +4,11 @@ Copyright 2026 The HisarDB Authors
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 ------------------------------------------------------------------------------
+The hisardb-client artifact contains gRPC, Netty, Protocol Buffers, Guava, Gson
+and PerfMark. client/src/main/resources/META-INF/NOTICE names them and their
+licenses.
+
+------------------------------------------------------------------------------
 ratis-patch/ contains modified source files of Apache Ratis 3.2.1, and the
 hisardb-ratis-server artifact that it builds repackages the ratis-server 3.2.1
 library with those files. Each modified file says that it was changed, and the

@@ -118,7 +118,7 @@ final class SnapshotSimulation {
         scan.limit = 1 + queries++ % ScanQuery.MAX_ROWS;
         var longest = SnapshotRouter.LONGEST;
         var query = new ScanQuery(null, null, scan.limit);
-        at(delay, () -> nodes[node].router.acquire(wanted, query, longest).whenComplete((parts, failure) -> {
+        at(delay, () -> nodes[node].router.acquire(wanted, WholeScan.of(query), longest).whenComplete((parts, failure) -> {
             scan.taken = failure == null ? now : -1;
             scan.failure = failure;
             if (failure == null) {

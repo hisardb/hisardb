@@ -59,10 +59,12 @@ message SnapshotRoundRequest {
   message View {
     // Chosen by the coordinator, 16 random bytes.
     bytes id = 1;
-    // The part of the scan's interval that lies in this group, as in ScanStart.
+    // The part of the scan's interval that lies in this group, as stored keys.
     optional bytes lower = 2;
     optional bytes upper = 3;
     uint32 limit = 4;
+    // The 16-byte ID of the collection that the interval belongs to.
+    optional bytes collection = 5;
   }
   message EndViews {
     repeated bytes ids = 1;
@@ -159,6 +161,9 @@ message SnapshotAcquireRequest {
   optional bytes lower = 15;
   optional bytes upper = 16;
   uint32 limit = 17;
+  // The whole definition of the collection, so that the coordinator does not have to know it.
+  optional bytes collection = 18;
+  optional bytes partition = 19;
 }
 
 message SnapshotAcquireAnswer {

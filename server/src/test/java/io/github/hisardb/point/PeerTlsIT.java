@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.MessageLite;
+import io.github.hisardb.tls.TestCertificates;
 import io.github.hisardb.v1.CheckImageRequest;
 import io.github.hisardb.v1.CheckpointFetchRequest;
 import io.github.hisardb.v1.ClusterFoundingRequest;

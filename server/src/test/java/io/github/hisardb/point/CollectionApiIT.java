@@ -7,11 +7,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
-import io.github.hisardb.client.Collection;
+import io.github.hisardb.client.Bytes;
 import io.github.hisardb.client.HisarDbClient;
+import io.github.hisardb.client.HisarDbCollection;
 import io.github.hisardb.client.HisarDbException;
 import io.github.hisardb.client.Key;
-import io.github.hisardb.client.NodeChannels;
 import io.github.hisardb.placement.CollectionDefinition;
 import io.github.hisardb.v1.CollectionServiceGrpc;
 import io.github.hisardb.v1.CreateCollectionRequest;
@@ -27,6 +27,7 @@ import io.github.hisardb.v1.ScanStart;
 import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
@@ -64,7 +65,7 @@ class CollectionApiIT {
 
     private HostCluster cluster;
     private final Server[] servers = new Server[HostCluster.HOSTS];
-    private NodeChannels nodes;
+    private final io.grpc.ManagedChannel[] channels = new io.grpc.ManagedChannel[HostCluster.HOSTS];
     private HisarDbClient client;
 
     @BeforeEach
@@ -76,16 +77,19 @@ class CollectionApiIT {
         for (int host = 0; host < HostCluster.HOSTS; host++) {
             servers[host] = cluster.hosts[host].serveLoopback(Clock.systemUTC());
             places.put(cluster.id(host).toString(), "127.0.0.1:" + servers[host].getPort());
+            channels[host] = NettyChannelBuilder.forAddress("127.0.0.1", servers[host].getPort()).usePlaintext().build();
         }
-        nodes = new NodeChannels(places, null);
-        client = new HisarDbClient(nodes, cluster.incarnation);
+        client = HisarDbClient.open(places, null, Bytes.of(cluster.incarnation.toByteArray()));
     }
 
     @AfterEach
     void stop() throws Exception {
         SoftwareVersion.pretended = null;
         try (var all = cluster) {
-            nodes.close();
+            client.close();
+            for (var channel : channels) {
+                channel.shutdownNow();
+            }
             for (var server : servers) {
                 server.shutdownNow().awaitTermination(10, TimeUnit.SECONDS);
             }
@@ -93,17 +97,26 @@ class CollectionApiIT {
         }
     }
 
+    /** For the client library, whose API has nothing of Protobuf. */
+    private static Bytes bytes(String text) {
+        return Bytes.utf8(text);
+    }
+
+    private static ByteString raw(Bytes bytes) {
+        return ByteString.copyFrom(bytes.toByteArray());
+    }
+
     private static ByteString text(String text) {
         return ByteString.copyFromUtf8(text);
     }
 
     private CollectionServiceGrpc.CollectionServiceBlockingStub collections(int host) {
-        return CollectionServiceGrpc.newBlockingStub(nodes.to(cluster.id(host).toString()).orElseThrow())
+        return CollectionServiceGrpc.newBlockingStub(channels[host])
                 .withDeadlineAfter(20, TimeUnit.SECONDS);
     }
 
     private PointServiceGrpc.PointServiceBlockingStub points(int host) {
-        return PointServiceGrpc.newBlockingStub(nodes.to(cluster.id(host).toString()).orElseThrow())
+        return PointServiceGrpc.newBlockingStub(channels[host])
                 .withDeadlineAfter(20, TimeUnit.SECONDS);
     }
 
@@ -119,14 +132,20 @@ class CollectionApiIT {
         return failed;
     }
 
+    /** The groups of an ordered collection, which the client library does not show. */
+    private List<Integer> groups(HisarDbCollection collection) throws Exception {
+        return collections(cluster.awaitLeader(FIRST, -1)).describeCollection(DescribeCollectionRequest.newBuilder()
+                .setClusterIncarnation(cluster.incarnation).setId(raw(collection.id())).build()).getCollection().getOrdered()
+                .getGroupsList();
+    }
+
     /** A partition whose hash gives it to the group. */
-    private static Key partitionIn(Collection collection, int group) {
+    private static Key partitionIn(HisarDbCollection collection, int group) {
         for (int i = 0; ; i++) {
-            var partition = text("p" + i);
-            var stored = CollectionDefinition.hashed(1, collection.description().getId(), "any", GROUPS)
-                    .stored(partition, ByteString.EMPTY);
+            var stored = CollectionDefinition.hashed(1, raw(collection.id()), "any", GROUPS)
+                    .stored(text("p" + i), ByteString.EMPTY);
             if (CollectionDefinition.group(stored) == group) {
-                return Key.of(partition, text("sort"));
+                return Key.of(bytes("p" + i), bytes("sort"));
             }
         }
     }
@@ -161,45 +180,46 @@ class CollectionApiIT {
 
     @Test
     void createdDescribedListedAndUsed() throws Exception {
-        var orders = client.createOrdered("orders", List.of(text("g"), text("p")), LONG);
+        var orders = client.createOrdered("orders", List.of(bytes("g"), bytes("p")), LONG);
         var users = client.createHashed("users", LONG);
         assertEquals(List.of("orders", "users"), client.collections(LONG));
-        assertEquals(orders.description(), client.collection("orders", LONG).description());
-        assertEquals(GROUPS, users.description().getHashed().getGroups());
-        assertEquals(16, users.description().getId().size());
+        assertEquals(orders.id(), client.collection("orders", LONG).id());
+        assertTrue(users.isHashed() && !orders.isHashed());
+        assertEquals(List.of(bytes("g"), bytes("p")), orders.bounds());
+        assertEquals(16, users.id().size());
 
         // The same again, also with the groups that the cluster chose.
-        assertEquals(orders.description(), client.createOrdered("orders", List.of(text("g"), text("p")), LONG).description());
-        assertEquals(users.description(), client.createHashed("users", LONG).description());
+        assertEquals(orders.id(), client.createOrdered("orders", List.of(bytes("g"), bytes("p")), LONG).id());
+        assertEquals(users.id(), client.createHashed("users", LONG).id());
         assertFalse(assertFails("COLLECTION_EXISTS", () -> client.createHashed("orders", LONG)).outcomeUnknown());
-        assertFails("COLLECTION_EXISTS", () -> client.createOrdered("orders", List.of(text("h"), text("p")), LONG));
+        assertFails("COLLECTION_EXISTS", () -> client.createOrdered("orders", List.of(bytes("h"), bytes("p")), LONG));
 
         // One key in all groups and in both collections, and in the partitions that begin alike.
-        var written = new TreeMap<String, ByteString>();
+        var written = new TreeMap<String, Bytes>();
         for (String key : List.of("a", "g", "m", "p", "z")) {
-            orders.put(Key.of(text(key)), text("order " + key), LONG);
-            users.put(Key.of(text(key), ByteString.EMPTY), text("user " + key), LONG);
-            users.put(Key.of(text(key), text("x")), text("user x " + key), LONG);
-            users.put(Key.of(text(key + "x"), ByteString.EMPTY), ByteString.EMPTY, LONG);
+            orders.put(Key.of(bytes(key)), bytes("order " + key), LONG);
+            users.put(Key.of(bytes(key), Bytes.EMPTY), bytes("user " + key), LONG);
+            users.put(Key.of(bytes(key), bytes("x")), bytes("user x " + key), LONG);
+            users.put(Key.of(bytes(key + "x"), Bytes.EMPTY), Bytes.EMPTY, LONG);
         }
         for (String key : List.of("a", "g", "m", "p", "z")) {
-            assertEquals(Optional.of(text("order " + key)), orders.get(Key.of(text(key)), LONG));
-            assertEquals(Optional.of(text("user " + key)), users.get(Key.of(text(key), ByteString.EMPTY), LONG));
-            assertEquals(Optional.of(text("user x " + key)), users.get(Key.of(text(key), text("x")), LONG));
-            assertEquals(Optional.of(ByteString.EMPTY), users.get(Key.of(text(key + "x"), ByteString.EMPTY), LONG));
+            assertEquals(Optional.of(bytes("order " + key)), orders.get(Key.of(bytes(key)), LONG));
+            assertEquals(Optional.of(bytes("user " + key)), users.get(Key.of(bytes(key), Bytes.EMPTY), LONG));
+            assertEquals(Optional.of(bytes("user x " + key)), users.get(Key.of(bytes(key), bytes("x")), LONG));
+            assertEquals(Optional.of(Bytes.EMPTY), users.get(Key.of(bytes(key + "x"), Bytes.EMPTY), LONG));
         }
-        orders.delete(Key.of(text("g")), LONG);
-        assertEquals(Optional.empty(), orders.get(Key.of(text("g")), LONG));
-        assertEquals(Optional.of(text("user g")), users.get(Key.of(text("g"), ByteString.EMPTY), LONG));
-        assertThrows(IllegalArgumentException.class, () -> orders.get(Key.of(text("g"), text("h")), LONG));
-        assertThrows(IllegalArgumentException.class, () -> users.get(Key.of(text("g")), LONG));
+        orders.delete(Key.of(bytes("g")), LONG);
+        assertEquals(Optional.empty(), orders.get(Key.of(bytes("g")), LONG));
+        assertEquals(Optional.of(bytes("user g")), users.get(Key.of(bytes("g"), Bytes.EMPTY), LONG));
+        assertThrows(IllegalArgumentException.class, () -> orders.get(Key.of(bytes("g"), bytes("h")), LONG));
+        assertThrows(IllegalArgumentException.class, () -> users.get(Key.of(bytes("g")), LONG));
 
         // A write that is sent again happens once.
-        var first = orders.newPut(Key.of(text("k")), text("1"));
+        var first = orders.newPut(Key.of(bytes("k")), bytes("1"));
         orders.send(first, LONG);
-        orders.put(Key.of(text("k")), text("2"), LONG);
+        orders.put(Key.of(bytes("k")), bytes("2"), LONG);
         orders.send(first, LONG);
-        assertEquals(Optional.of(text("2")), orders.get(Key.of(text("k")), LONG));
+        assertEquals(Optional.of(bytes("2")), orders.get(Key.of(bytes("k")), LONG));
     }
 
     @Test
@@ -237,22 +257,22 @@ class CollectionApiIT {
                 .addBounds(text("b")).addGroups(2).addGroups(0)).build()).getCollection();
         assertEquals(List.of(2, 0), named.getOrdered().getGroupsList());
         // The next ones go to the groups with the fewest ranges.
-        assertEquals(List.of(1), client.createOrdered("d", List.of(), LONG).description().getOrdered().getGroupsList());
-        assertEquals(List.of(0), client.createOrdered("e", List.of(), LONG).description().getOrdered().getGroupsList());
+        assertEquals(List.of(1), groups(client.createOrdered("d", List.of(), LONG)));
+        assertEquals(List.of(0), groups(client.createOrdered("e", List.of(), LONG)));
     }
 
     @Test
     void aWrongRequestIsRefusedAndTeachesAGroupNothing() throws Exception {
-        var orders = client.createOrdered("orders", List.of(text("m")), LONG);
-        int home = orders.description().getOrdered().getGroups(0);
-        int second = orders.description().getOrdered().getGroups(1);
+        var orders = client.createOrdered("orders", List.of(bytes("m")), LONG);
+        int home = groups(orders).get(0);
+        int second = groups(orders).get(1);
         int none = 3 - home - second;
         int leader = cluster.awaitLeader(second, -1);
         var get = GetRequest.newBuilder().setClusterIncarnation(cluster.incarnation)
-                .setCollection(orders.description().getId()).setKey(text("z")).setGroup(second);
+                .setCollection(raw(orders.id())).setKey(text("z")).setGroup(second);
         var put = PutRequest.newBuilder().setClusterIncarnation(cluster.incarnation).setValue(text("v"))
                 .setMutationId(PointFaultCluster.uuidV7(System.currentTimeMillis(), 1))
-                .setCollection(orders.description().getId()).setKey(text("z")).setGroup(second);
+                .setCollection(raw(orders.id())).setKey(text("z")).setGroup(second);
 
         assertRefused(Status.Code.INVALID_ARGUMENT, null, () -> points(leader).get(get.clone().clearGroup().build()));
         assertRefused(Status.Code.INVALID_ARGUMENT, null, () -> points(leader).get(get.clone().clearCollection().build()));
@@ -265,8 +285,18 @@ class CollectionApiIT {
                 () -> points(leader).put(put.clone().setClusterIncarnation(PointFaultCluster.newIncarnation()).build()));
         assertRefused(Status.Code.NOT_FOUND, "COLLECTION_UNKNOWN",
                 () -> points(leader).get(get.clone().setCollection(DefinitionsTest.identity(9)).build()));
-        assertRefused(Status.Code.UNIMPLEMENTED, null, () -> points(leader).scan(ScanRequest.newBuilder()
-                .setStart(ScanStart.newBuilder().setLimit(1)).build()));
+        var start = ScanStart.newBuilder().setLimit(1).setClusterIncarnation(cluster.incarnation)
+                .setCollection(raw(orders.id())).setLower(text("n")).setGroup(second);
+        assertRefused(Status.Code.FAILED_PRECONDITION, "CLUSTER_MISMATCH", () -> points(leader).scan(ScanRequest.newBuilder()
+                .setStart(start.clone().clearClusterIncarnation()).build()));
+        assertRefused(Status.Code.NOT_FOUND, "COLLECTION_UNKNOWN", () -> points(leader).scan(ScanRequest.newBuilder()
+                .setStart(start.clone().setCollection(DefinitionsTest.identity(9))).build()));
+        assertRefused(Status.Code.INVALID_ARGUMENT, null, () -> points(leader).scan(ScanRequest.newBuilder()
+                .setStart(start.clone().clearGroup()).build()));
+        // The nodes of this cluster take no snapshots of several groups.
+        assertRefused(Status.Code.UNIMPLEMENTED, "SNAPSHOTS_DISABLED", () -> points(leader).openScan(
+                io.github.hisardb.v1.OpenScanRequest.newBuilder().setStart(start.clone().clearGroup().clearLower()).build()));
+        assertFails("SNAPSHOTS_DISABLED", () -> orders.scan(io.github.hisardb.client.ScanRange.all(), LONG).hasNext());
         int leaderOfNone = cluster.awaitLeader(none, -1);
         assertRefused(Status.Code.FAILED_PRECONDITION, "WRONG_GROUP",
                 () -> points(leaderOfNone).get(get.clone().setGroup(none).build()));
@@ -304,7 +334,7 @@ class CollectionApiIT {
             }
         });
         try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
-            var answers = new ArrayList<Future<Optional<ByteString>>>();
+            var answers = new ArrayList<Future<Optional<Bytes>>>();
             for (int i = 0; i < 100; i++) {
                 answers.add(threads.submit(() -> users.get(key, LONG)));
             }
@@ -328,7 +358,7 @@ class CollectionApiIT {
     void withoutAMajorityOfTheFirstGroupTheOthersGoOnAndLearnFromAnyCopyLeft() throws Exception {
         var used = client.createHashed("used", LONG);
         var never = client.createHashed("never", LONG);
-        used.put(partitionIn(used, 1), text("v"), LONG);
+        used.put(partitionIn(used, 1), bytes("v"), LONG);
         cluster.awaitQuiet();
         int left = 2;
         stopVoters(FIRST, 0, 1);
@@ -337,8 +367,8 @@ class CollectionApiIT {
         // The one copy that is left is enough for a group that never heard of the collection.
         cluster.lead(2, 0);
         assertEquals(Optional.empty(), never.get(partitionIn(never, 2), LONG));
-        used.put(partitionIn(used, 2), text("w"), LONG);
-        assertEquals(Optional.of(text("v")), used.get(partitionIn(used, 1), LONG));
+        used.put(partitionIn(used, 2), bytes("w"), LONG);
+        assertEquals(Optional.of(bytes("v")), used.get(partitionIn(used, 1), LONG));
 
         // Nobody can say what does not exist, and nothing can be created.
         assertTrue(assertThrows(HisarDbException.class, () -> client.createHashed("new", SHORT)).outcomeUnknown());
@@ -357,19 +387,19 @@ class CollectionApiIT {
     void withoutAnyCopyOnlyGroupsThatHaveUsedACollectionGoOn() throws Exception {
         var used = client.createHashed("used", LONG);
         var never = client.createHashed("never", LONG);
-        used.put(partitionIn(used, 1), text("v"), LONG);
+        used.put(partitionIn(used, 1), bytes("v"), LONG);
         cluster.awaitQuiet();
         stopVoters(FIRST, 0, 1);
         // The last one leads nobody, so it applies nothing more. Its node hides it from the others and from itself.
         cluster.isolate(2, FIRST);
 
-        assertEquals(Optional.of(text("v")), used.get(partitionIn(used, 1), LONG));
+        assertEquals(Optional.of(bytes("v")), used.get(partitionIn(used, 1), LONG));
         // The copy of another group than the first one is as good.
         assertEquals(Optional.empty(), used.get(partitionIn(used, 2), LONG));
         var key = partitionIn(never, 2);
         assertRefused(Status.Code.UNAVAILABLE, "COLLECTION_NOT_REACHED", () -> points(cluster.awaitLeader(2, -1)).put(
-                PutRequest.newBuilder().setClusterIncarnation(cluster.incarnation).setGroup(2).setKey(key.key())
-                        .setCollection(never.description().getId()).setPartition(key.partition()).setValue(text("v"))
+                PutRequest.newBuilder().setClusterIncarnation(cluster.incarnation).setGroup(2).setKey(raw(key.key()))
+                        .setCollection(raw(never.id())).setPartition(raw(key.partition())).setValue(text("v"))
                         .setMutationId(PointFaultCluster.uuidV7(System.currentTimeMillis(), 1)).build()));
         cluster.heal(2, FIRST);
         assertEquals(Optional.empty(), never.get(partitionIn(never, 2), LONG));
@@ -381,8 +411,8 @@ class CollectionApiIT {
         stopVoters(2, 0, 1);
         var created = client.createHashed("created", LONG);
         for (int group : new int[] {FIRST, 1}) {
-            created.put(partitionIn(created, group), text("v"), LONG);
-            assertEquals(Optional.of(text("v")), created.get(partitionIn(created, group), LONG));
+            created.put(partitionIn(created, group), bytes("v"), LONG);
+            assertEquals(Optional.of(bytes("v")), created.get(partitionIn(created, group), LONG));
         }
         assertThrows(HisarDbException.class, () -> created.get(partitionIn(created, 2), SHORT));
     }
@@ -392,17 +422,17 @@ class CollectionApiIT {
     void aGroupShortOfSpaceTakesNoNewCollection() throws Exception {
         var used = client.createHashed("used", LONG);
         var never = client.createHashed("never", LONG);
-        used.put(partitionIn(used, 1), text("v"), LONG);
+        used.put(partitionIn(used, 1), bytes("v"), LONG);
         int leader = cluster.awaitLeader(1, -1);
         var space = cluster.node(leader, 1).storage();
         space.useProbe(() -> space.reserveBytes() + 1);
         cluster.await(() -> space.level() == StorageSpace.Level.LOW, "the space is low");
 
-        assertEquals(Optional.of(text("v")), used.get(partitionIn(used, 1), LONG));
+        assertEquals(Optional.of(bytes("v")), used.get(partitionIn(used, 1), LONG));
         assertFalse(assertFails("STORAGE_SPACE_LOW", () -> never.get(partitionIn(never, 1), SHORT)).outcomeUnknown());
         assertFails("STORAGE_SPACE_LOW", () -> never.delete(partitionIn(never, 1), SHORT));
         client.createHashed("other", LONG);
-        never.put(partitionIn(never, 2), text("v"), LONG);
+        never.put(partitionIn(never, 2), bytes("v"), LONG);
 
         space.useProbe(() -> 1L << 50);
         assertEquals(Optional.empty(), never.get(partitionIn(never, 1), LONG));
@@ -412,9 +442,9 @@ class CollectionApiIT {
         first.useProbe(() -> first.reserveBytes() + 1);
         cluster.await(() -> first.level() == StorageSpace.Level.LOW, "the space of the first group is low");
         assertFalse(assertFails("STORAGE_SPACE_LOW", () -> client.createHashed("late", SHORT)).outcomeUnknown());
-        assertEquals(never.description(), client.createHashed("never", LONG).description());
+        assertEquals(never.id(), client.createHashed("never", LONG).id());
         assertEquals(List.of("never", "other", "used"), client.collections(LONG));
-        never.put(partitionIn(never, 2), text("w"), LONG);
+        never.put(partitionIn(never, 2), bytes("w"), LONG);
         first.useProbe(() -> 1L << 50);
         client.createHashed("late", LONG);
     }
@@ -434,7 +464,7 @@ class CollectionApiIT {
             }
         });
         try {
-            var created = client.createHashed("created", LONG).description();
+            var created = client.createHashed("created", LONG).id();
             long until = System.nanoTime() + LONG.toNanos();
             while (!cluster.node(behind, FIRST).leads()) {
                 assertTrue(System.nanoTime() < until, "the voter that is behind leads");
@@ -463,7 +493,7 @@ class CollectionApiIT {
             assertTrue(cluster.node(behind, FIRST).leads(), "it led all the time");
             assertEquals(0, known(behind, FIRST));
             release.countDown();
-            assertEquals(created, client.collection("created", LONG).description());
+            assertEquals(created, client.collection("created", LONG).id());
             assertEquals(List.of("created"), client.collections(LONG));
         } finally {
             release.countDown();
@@ -499,8 +529,8 @@ class CollectionApiIT {
             assertTrue(hanging.stream().noneMatch(Future::isDone));
             var key = partitionIn(users, 2);
             assertTrue(points(host).withDeadlineAfter(3, TimeUnit.SECONDS).get(GetRequest.newBuilder()
-                    .setClusterIncarnation(cluster.incarnation).setCollection(users.description().getId())
-                    .setPartition(key.partition()).setKey(key.key()).setGroup(2).build()).hasMissing());
+                    .setClusterIncarnation(cluster.incarnation).setCollection(raw(users.id()))
+                    .setPartition(raw(key.partition())).setKey(raw(key.key())).setGroup(2).build()).hasMissing());
             assertTrue(hanging.stream().noneMatch(Future::isDone), "group 1 still hangs");
             int busy = 0;
             for (var each : hanging) {
@@ -530,7 +560,7 @@ class CollectionApiIT {
         }
         assertFalse(assertFails("COLLECTION_LIMIT_REACHED", () -> client.createHashed("more", LONG)).outcomeUnknown());
         assertEquals(Definitions.MAX, client.collections(LONG).size());
-        assertEquals("c1000", client.createHashed("c1000", LONG).description().getName());
+        assertEquals("c1000", client.createHashed("c1000", LONG).name());
     }
 
     /** Only a mistake or a wrong restore can leave this behind. */
@@ -554,17 +584,17 @@ class CollectionApiIT {
         var forgotten = CollectionDefinition.hashed(1, DefinitionsTest.identity(7), "forgotten", GROUPS);
         cluster.commit(1, new PointCommand.Define(forgotten));
         var created = client.createHashed("created", LONG);
-        assertEquals(1, cluster.node(cluster.awaitLeader(FIRST, -1), FIRST).definitions().get(created.description().getId())
+        assertEquals(1, cluster.node(cluster.awaitLeader(FIRST, -1), FIRST).definitions().get(raw(created.id()))
                 .number());
 
-        assertFails("COLLECTION_REFUSED", () -> created.put(partitionIn(created, 1), text("v"), LONG));
-        created.put(partitionIn(created, 2), text("v"), LONG);
+        assertFails("COLLECTION_REFUSED", () -> created.put(partitionIn(created, 1), bytes("v"), LONG));
+        created.put(partitionIn(created, 2), bytes("v"), LONG);
         var get = GetRequest.newBuilder().setClusterIncarnation(cluster.incarnation).setCollection(forgotten.identity())
-                .setPartition(partitionIn(created, 1).partition()).setKey(text("sort"));
+                .setPartition(raw(partitionIn(created, 1).partition())).setKey(text("sort"));
         assertTrue(points(cluster.awaitLeader(1, -1)).get(get.clone().setGroup(1).build()).hasMissing());
         // The first group learns from nobody, although a copy is there.
         assertRefused(Status.Code.NOT_FOUND, "COLLECTION_UNKNOWN", () -> points(cluster.awaitLeader(FIRST, -1))
-                .get(get.clone().setPartition(partitionIn(created, FIRST).partition()).setGroup(FIRST).build()));
+                .get(get.clone().setPartition(raw(partitionIn(created, FIRST).partition())).setGroup(FIRST).build()));
     }
 
     /** Where a leader is lost while a definition gets into its group. */
@@ -645,10 +675,10 @@ class CollectionApiIT {
     @EnumSource(Step.class)
     void aCreationSurvivesTheLossOfTheLeader(Step step) throws Exception {
         for (boolean kill : new boolean[] {false, true}) {
-            var created = new ArrayList<Collection>();
+            var created = new ArrayList<HisarDbCollection>();
             String name = "created-" + kill;
             loseAndGoOn(step, kill, FIRST, () -> created.add(client.createHashed(name, LONG)));
-            assertEquals(created.getFirst().description(), client.createHashed(name, LONG).description());
+            assertEquals(created.getFirst().id(), client.createHashed(name, LONG).id());
         }
         assertEquals(List.of("created-false", "created-true"), client.collections(LONG));
         cluster.awaitQuiet();
@@ -663,8 +693,8 @@ class CollectionApiIT {
         for (boolean kill : new boolean[] {false, true}) {
             var used = client.createHashed("used-" + kill, LONG);
             var key = partitionIn(used, 1);
-            loseAndGoOn(step, kill, 1, () -> used.put(key, text("v"), LONG));
-            assertEquals(Optional.of(text("v")), used.get(key, LONG));
+            loseAndGoOn(step, kill, 1, () -> used.put(key, bytes("v"), LONG));
+            assertEquals(Optional.of(bytes("v")), used.get(key, LONG));
         }
         cluster.awaitQuiet();
         for (int host = 0; host < HostCluster.HOSTS; host++) {
@@ -681,7 +711,7 @@ class CollectionApiIT {
         // The first row of the table: the other groups go on meanwhile.
         var used = client.createHashed("c0", LONG);
         var key = partitionIn(used, 1);
-        used.put(key, text("v"), LONG);
+        used.put(key, bytes("v"), LONG);
         try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
             var mover = threads.submit(() -> {
                 int moves = 0;
@@ -700,7 +730,7 @@ class CollectionApiIT {
                 int requests = 0;
                 while (!over.get()) {
                     // Less than a change of the leader of the first group takes.
-                    assertEquals(Optional.of(text("v")), used.get(key, Duration.ofMillis(900)));
+                    assertEquals(Optional.of(bytes("v")), used.get(key, Duration.ofMillis(900)));
                     requests++;
                     Thread.sleep(20);
                 }
@@ -714,11 +744,11 @@ class CollectionApiIT {
                         String name = "c" + i;
                         try {
                             var got = hashed ? client.createHashed(name, LONG) : client.createOrdered(name, List.of(), LONG);
-                            assertEquals(hashed, got.description().hasHashed());
+                            assertEquals(hashed, got.isHashed());
                             seen.computeIfAbsent(name, any -> new TreeSet<>());
                             kinds.computeIfAbsent(name, any -> new TreeSet<>());
                             synchronized (seen) {
-                                seen.get(name).add(java.util.HexFormat.of().formatHex(got.description().getId().toByteArray()));
+                                seen.get(name).add(java.util.HexFormat.of().formatHex(got.id().toByteArray()));
                                 kinds.get(name).add(hashed);
                             }
                         } catch (HisarDbException refused) {

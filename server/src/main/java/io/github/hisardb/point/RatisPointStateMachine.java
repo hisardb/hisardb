@@ -1347,6 +1347,15 @@ final class RatisPointStateMachine extends BaseStateMachine
         }
     }
 
+    /** Why a scan over several groups must not read the interval here, or null. */
+    String objectionToView(ScanQuery query) {
+        if (ownership == null) {
+            return null;
+        }
+        return !ownership.holds(query) ? "A scan leaves the range of the group"
+                : ownership.numbered() ? store.definitions().objectionToView(query, ownership.group()) : null;
+    }
+
     /** The collections that this voter knows. */
     Definitions definitions() {
         return store.definitions();

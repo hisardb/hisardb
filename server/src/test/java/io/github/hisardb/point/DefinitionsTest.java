@@ -259,4 +259,34 @@ class DefinitionsTest {
             assertTrue(known.objection(query, GROUP) != null, query.toString());
         }
     }
+
+    /** For a scan over several groups. Only a group without the collection may be read without its definition. */
+    @Test
+    void aGroupWithoutTheCollectionGivesAnEmptyPart() {
+        var orders = new WholeScan(ORDERS, null, null, null, 1);
+        var part = part(orders);
+        assertNull(Definitions.NONE.objectionToView(part, GROUP));
+        assertNull(Definitions.NONE.with(LATER).objectionToView(part, GROUP));
+        assertNull(Definitions.NONE.with(ORDERS).objectionToView(part, GROUP));
+
+        // The number belongs to another one here, or the same collection has another number.
+        var other = new CollectionDefinition(ORDERS.number(), identity(99), "other", ORDERS.strategy(), ORDERS.bounds(),
+                ORDERS.groups());
+        assertTrue(Definitions.NONE.with(other).objectionToView(part, GROUP) != null);
+        var moved = new CollectionDefinition(ORDERS.number() + 1, ORDERS.identity(), "orders", ORDERS.strategy(),
+                ORDERS.bounds(), ORDERS.groups());
+        assertTrue(Definitions.NONE.with(moved).objectionToView(part, GROUP) != null);
+
+        // Without the definition the interval still has to stay below one number.
+        var tooFar = new ScanQuery(part.lower(), hexKey(GROUP, ORDERS.number() + 1, "a"), 1, ORDERS.identity());
+        assertTrue(Definitions.NONE.objectionToView(tooFar, GROUP) != null);
+        assertTrue(Definitions.NONE.objectionToView(new ScanQuery(part.lower(), part.upper(), 1), GROUP) != null);
+        assertTrue(Definitions.NONE.objectionToView(new ScanQuery(null, part.upper(), 1, ORDERS.identity()), GROUP) != null);
+        assertTrue(Definitions.NONE.objectionToView(new ScanQuery(part.lower(), null, 1, ORDERS.identity()), GROUP) != null);
+    }
+
+    private static ScanQuery part(WholeScan scan) {
+        var interval = scan.collection().interval(GROUP);
+        return new ScanQuery(interval.lower(), interval.upper(), 1, scan.collection().identity());
+    }
 }

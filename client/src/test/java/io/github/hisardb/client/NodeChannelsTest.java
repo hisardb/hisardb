@@ -6,7 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.hisardb.point.TestCertificates;
+import io.github.hisardb.tls.TestCertificates;
 import io.github.hisardb.tls.InvalidTls;
 import io.github.hisardb.v1.GetRequest;
 import io.github.hisardb.v1.GetResponse;
@@ -78,7 +78,7 @@ class NodeChannelsTest {
         return by.issue(name).usages(TestCertificates.SERVERS);
     }
 
-    private NodeTls files(String name) throws InvalidTls {
+    private NodeTls files(String name) throws java.security.GeneralSecurityException {
         return NodeTls.read(directory.resolve(name + ".crt"), directory.resolve(name + ".key"), directory.resolve("ca.crt"));
     }
 
@@ -129,7 +129,7 @@ class NodeChannelsTest {
         }
     }
 
-    private String ask(int port) throws InvalidTls {
+    private String ask(int port) throws java.security.GeneralSecurityException {
         return ask(channels(port, files("client")).to("a").orElseThrow());
     }
 

@@ -86,6 +86,11 @@ abstract class PlacementProcesses implements AutoCloseable {
 
     /** With up to three {@code spares}, nodes that the map does not name and that get voters later. */
     PlacementProcesses(Path directory, int lifeSeconds, int spares) throws Exception {
+        this(directory, lifeSeconds, spares, false);
+    }
+
+    /** With a map for {@code collections}, a letter is only the number of a group. */
+    PlacementProcesses(Path directory, int lifeSeconds, int spares, boolean collections) throws Exception {
         this.directory = directory;
         count = NODES + spares;
         nodes = new AtomicReferenceArray<>(count);
@@ -97,7 +102,9 @@ abstract class PlacementProcesses implements AutoCloseable {
                     g == LETTERS.length() - 1 ? null : bytes(LETTERS.substring(g + 1, g + 2)), UUID.randomUUID(),
                     ids, ids.get(g % NODES)));
         }
-        map = new KeyspaceMap(PointFaultCluster.newIncarnation(), 1, ranges);
+        map = !collections ? new KeyspaceMap(PointFaultCluster.newIncarnation(), 1, ranges)
+                : KeyspaceMap.ofGroups(PointFaultCluster.newIncarnation(), 1, ranges.stream().map(range ->
+                        new KeyspaceMap.Group(range.groupId(), range.voters(), range.preferredLeader())).toList());
         var others = spares == 0 ? List.<RaftPeer>of() : PointFaultCluster.newPeers();
         for (int i = 0; i < spares; i++) {
             peers.add(RaftPeer.newBuilder().setId("spare-" + i).setAddress(others.get(i).getAddress()).build());
@@ -367,6 +374,10 @@ abstract class PlacementProcesses implements AutoCloseable {
                 return IntStream.range(0, count).filter(i -> peers.get(i).getId().toString().equals(leader))
                         .findFirst().orElseThrow();
             }
+            return -1;
+        }
+        if (map.numbered() && CollectionCatalog.COLLECTION_UNKNOWN.equals(reason)) {
+            // A node that is behind. Only the leader of the first group knows better.
             return -1;
         }
         if (code == Status.Code.FAILED_PRECONDITION && ageMillis > EXPIRING_MILLIS

@@ -36,12 +36,15 @@ final class RoundMessages {
         if (query.upper() != null) {
             view.setUpper(query.upper());
         }
+        if (query.collection() != null) {
+            view.setCollection(query.collection());
+        }
         return view.build();
     }
 
     static ScanRegistry.Part decode(SnapshotRoundRequest.View view) {
         return new ScanRegistry.Part(view.getId(), new ScanQuery(view.hasLower() ? view.getLower() : null,
-                view.hasUpper() ? view.getUpper() : null, view.getLimit()));
+                view.hasUpper() ? view.getUpper() : null, view.getLimit(), view.hasCollection() ? view.getCollection() : null));
     }
 
     static SnapshotRoundAnswer.Wait encode(AnswerHold.Standing standing) {

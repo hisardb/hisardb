@@ -122,7 +122,7 @@ class SnapshotPeersTest {
             List<SnapshotRouter.Part> parts = null;
             for (int tries = 0; tries < 5 && parts == null; tries++) {
                 try {
-                    parts = asking.get().acquire(new ScanQuery(null, null, 1), Duration.ofSeconds(5)).get();
+                    parts = asking.get().acquire(WholeScan.of(new ScanQuery(null, null, 1)), Duration.ofSeconds(5)).get();
                 } catch (java.util.concurrent.ExecutionException slowMachine) {
                     // A client then asks again.
                 }
@@ -277,7 +277,7 @@ class SnapshotPeersTest {
         var channels = new java.util.concurrent.ConcurrentHashMap<String, Silent>();
         var peers = giving(channels, new AtomicReference<>("leader"));
         try {
-            var search = peers.acquire(new ScanQuery(null, null, 1), Duration.ofSeconds(5));
+            var search = peers.acquire(WholeScan.of(new ScanQuery(null, null, 1)), Duration.ofSeconds(5));
             var asked = channels.computeIfAbsent("leader", Silent::new).asked;
             var first = asked.poll(20, TimeUnit.SECONDS);
             peers.ask(coordinator -> {
@@ -306,11 +306,11 @@ class SnapshotPeersTest {
         var peers = giving(channels, new AtomicReference<>("leader"));
         try {
             var channel = channels.computeIfAbsent("leader", Silent::new);
-            var other = peers.acquire(new ScanQuery(null, null, 1), Duration.ofSeconds(5));
+            var other = peers.acquire(WholeScan.of(new ScanQuery(null, null, 1)), Duration.ofSeconds(5));
             assertNotNull(channel.asked.poll(20, TimeUnit.SECONDS));
             long until = System.nanoTime() + SnapshotCoordinator.WAIT.toNanos() + Duration.ofMillis(100).toNanos();
             Thread.sleep(100);
-            var search = peers.acquire(new ScanQuery(null, null, 1), Duration.ofSeconds(5));
+            var search = peers.acquire(WholeScan.of(new ScanQuery(null, null, 1)), Duration.ofSeconds(5));
             var asked = channel.asked.poll(20, TimeUnit.SECONDS);
             assertNotNull(asked);
             peers.ask(coordinator -> {

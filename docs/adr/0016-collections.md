@@ -1,6 +1,6 @@
 # ADR 0016 | Collections that share a fixed number of data groups
 
-**Status:** accepted by the maintainer on December 31, 2026 (M3-12). Implemented except for scans ([guide](../features/collections.md)); [the tasks](../BACKLOG.md) that are left are M3-15 to M3-17.
+**Status:** accepted by the maintainer on December 31, 2026 (M3-12). Implemented ([guide](../features/collections.md)); [the tasks](../BACKLOG.md) that are left are M3-16 and M3-17.
 
 It replaces decision 1 of [ADR 0012](0012-placement-and-ownership.md) for applications, and changes what happens when a committed command does not belong to its group (ADR 0012) and decision 1 of [ADR 0008](0008-fenced-voter-by-role-and-evidence.md). The limits for disk space and the log of [ADR 0006](0006-storage-failure-restart-and-disk-full.md) and [ADR 0009](0009-checkpoint-off-the-apply-path.md) stay as they are, without an exception.
 
@@ -61,6 +61,14 @@ hashed  = group, 2 bytes | collection, 4 bytes | hash, 2 bytes | length of parti
 - If a majority of the voters of the first group say that they do not have a collection, a node answers `COLLECTION_UNKNOWN`. With fewer answers it is `UNAVAILABLE`.
 - One node learns at most 16 definitions at once for each group, so a group that hangs does not hold up the others.
 - A creation may leave out the groups of an ordered collection. The cluster then takes those that hold the fewest ranges.
+
+**Details of scans (M3-15):**
+
+- **`OpenScan` makes no group learn a definition,** unlike the first version of this decision, which wanted it in every group first. The node that takes the call finds the definition from any copy. A group that does not know the collection gives an empty part. That is exact and not an approximation: a write is applied only after the definition in the same log, so at the moment of the snapshot the group has no row of it. Learning would cost a commit in every group for the first scan of each collection, and a group short of space would refuse the scan.
+- A group that knows another collection under the number, or the collection under another number, gives no view, and the scan fails.
+- `Scan` names its group and lets it learn the definition, as a `Get` does.
+- The parts of an `OpenScan` come in the order of the ranges of the collection. Their groups can be in any order.
+- Rows and bounds never show the group, the number or the hash. In a scan of a whole hashed collection each row also has its partition.
 
 ### 6. A committed command that does not fit its definition
 

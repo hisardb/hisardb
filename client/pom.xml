@@ -16,7 +16,12 @@
         <maven.compiler.release>17</maven.compiler.release>
     </properties>
 
-    <!-- Its tests are in the server module, which has the nodes and the certificates for them. -->
+    <description>
+        The client library for programs in Java. The jar has everything that it needs, under names of its own, and depends on
+        nothing (ADR 0017). A program can so have any version of Protobuf, gRPC and Guava, or none.
+    </description>
+
+    <!-- All of them are embedded. The server's tests use the library against real nodes. -->
     <dependencies>
         <dependency>
             <groupId>${project.groupId}</groupId>
@@ -28,23 +33,121 @@
             <artifactId>grpc-netty-shaded</artifactId>
             <version>${grpc.version}</version>
         </dependency>
+        <dependency>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>hisardb-protocol</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
         <plugins>
-            <!-- All that a program of a client needs, for the test that runs one with Java 17. -->
             <plugin>
-                <artifactId>maven-dependency-plugin</artifactId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <argLine>--enable-native-access=ALL-UNNAMED</argLine>
+                </configuration>
+            </plugin>
+            <plugin>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.6.2</version>
                 <executions>
                     <execution>
-                        <id>classpath-of-clients</id>
-                        <phase>test-compile</phase>
+                        <phase>package</phase>
                         <goals>
-                            <goal>build-classpath</goal>
+                            <goal>shade</goal>
                         </goals>
                         <configuration>
-                            <includeScope>runtime</includeScope>
-                            <outputFile>${project.build.directory}/classpath</outputFile>
+                            <dependencyReducedPomLocation>${project.build.directory}/dependency-reduced-pom.xml</dependencyReducedPomLocation>
+                            <artifactSet>
+                                <excludes>
+                                    <!-- Annotations, which nobody reads at runtime. -->
+                                    <exclude>com.google.code.findbugs:jsr305</exclude>
+                                    <exclude>com.google.android:annotations</exclude>
+                                    <exclude>com.google.errorprone:error_prone_annotations</exclude>
+                                    <exclude>com.google.j2objc:j2objc-annotations</exclude>
+                                    <exclude>org.codehaus.mojo:animal-sniffer-annotations</exclude>
+                                    <exclude>org.jspecify:jspecify</exclude>
+                                    <!-- The messages of other Google services. -->
+                                    <exclude>com.google.api.grpc:proto-google-common-protos</exclude>
+                                    <exclude>com.google.guava:listenablefuture</exclude>
+                                </excludes>
+                            </artifactSet>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>**/*.proto</exclude>
+                                        <exclude>**/module-info.class</exclude>
+                                        <!-- They name the classes as they were. -->
+                                        <exclude>META-INF/native-image/**</exclude>
+                                        <exclude>META-INF/proguard/**</exclude>
+                                        <exclude>META-INF/services/reactor.blockhound.integration.BlockHoundIntegration</exclude>
+                                        <exclude>META-INF/MANIFEST.MF</exclude>
+                                    </excludes>
+                                </filter>
+                                <filter>
+                                    <!-- The one that converts errors of those services. -->
+                                    <artifact>io.grpc:grpc-protobuf</artifact>
+                                    <excludes>
+                                        <exclude>io/grpc/protobuf/StatusProto*</exclude>
+                                    </excludes>
+                                </filter>
+                                <filter>
+                                    <!-- The build of the wrapper of Netty is not in here. -->
+                                    <artifact>io.grpc:grpc-netty-shaded</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/license/LICENSE.mvn-wrapper.txt</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                            <relocations>
+                                <relocation>
+                                    <pattern>io.github.hisardb.v1</pattern>
+                                    <shadedPattern>io.github.hisardb.client.internal.v1</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>io.github.hisardb.tls</pattern>
+                                    <shadedPattern>io.github.hisardb.client.internal.tls</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>io.grpc</pattern>
+                                    <shadedPattern>io.github.hisardb.client.internal.grpc</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>io.perfmark</pattern>
+                                    <shadedPattern>io.github.hisardb.client.internal.perfmark</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>com.google</pattern>
+                                    <shadedPattern>io.github.hisardb.client.internal.google</shadedPattern>
+                                </relocation>
+                                <!-- Netty looks for the libraries under the name of its own package. -->
+                                <relocation>
+                                    <pattern>META-INF/native/libio_grpc_netty_shaded_</pattern>
+                                    <shadedPattern>META-INF/native/libio_github_hisardb_client_internal_grpc_netty_shaded_</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>META-INF/native/io_grpc_netty_shaded_</pattern>
+                                    <shadedPattern>META-INF/native/io_github_hisardb_client_internal_grpc_netty_shaded_</shadedPattern>
+                                </relocation>
+                            </relocations>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <manifestEntries>
+                                        <Automatic-Module-Name>io.github.hisardb.client</Automatic-Module-Name>
+                                    </manifestEntries>
+                                </transformer>
+                            </transformers>
                         </configuration>
                     </execution>
                 </executions>

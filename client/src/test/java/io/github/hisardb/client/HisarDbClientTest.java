@@ -39,8 +39,8 @@ import org.junit.jupiter.api.Timeout;
 /** What the client makes of the answers of a node. The node here says what the test tells it. */
 @Timeout(60)
 class HisarDbClientTest {
-    private static final ByteString ID = ByteString.copyFrom(new byte[16]);
-    private static final Key KEY = Key.of(ByteString.copyFromUtf8("p"), ByteString.copyFromUtf8("s"));
+    private static final Bytes ID = Bytes.of(new byte[16]);
+    private static final Key KEY = Key.of(Bytes.utf8("p"), Bytes.utf8("s"));
     private static final Duration LONG = Duration.ofSeconds(30);
     private static final Duration SHORT = Duration.ofMillis(400);
     private static final Status OK = Status.OK;
@@ -51,8 +51,8 @@ class HisarDbClientTest {
     private final AtomicInteger looks = new AtomicInteger();
     private volatile boolean exists = true;
     private Server server;
-    private NodeChannels nodes;
-    private io.github.hisardb.client.Collection collection;
+    private HisarDbClient client;
+    private HisarDbCollection collection;
 
     @BeforeEach
     void start() throws Exception {
@@ -78,21 +78,21 @@ class HisarDbClientTest {
                         looks.incrementAndGet();
                         if (exists) {
                             response.onNext(DescribeCollectionResponse.newBuilder().setCollection(Collection.newBuilder()
-                                    .setId(ID).setName("c").setHashed(HashedPartitions.newBuilder().setGroups(3))).build());
+                                    .setId(ByteString.copyFrom(new byte[16])).setName("c").setHashed(HashedPartitions.newBuilder().setGroups(3))).build());
                             response.onCompleted();
                         } else {
                             response.onError(refusal(Status.NOT_FOUND, "COLLECTION_UNKNOWN"));
                         }
                     }
                 }).build().start();
-        nodes = new NodeChannels(Map.of("a", "127.0.0.1:" + server.getPort()), null);
-        collection = new HisarDbClient(nodes, ID).collection("c", LONG);
+        client = HisarDbClient.open(Map.of("a", "127.0.0.1:" + server.getPort()), null, ID);
+        collection = client.collection("c", LONG);
         looks.set(0);
     }
 
     @AfterEach
     void stop() throws Exception {
-        nodes.close();
+        client.close();
         server.shutdownNow().awaitTermination(10, TimeUnit.SECONDS);
     }
 
@@ -218,8 +218,8 @@ class HisarDbClientTest {
     @Test
     void aValueThatIsTooLargeIsNotSent() {
         say(OK, null);
-        collection.put(KEY, ByteString.copyFrom(new byte[1 << 20]), LONG);
-        assertThrows(IllegalArgumentException.class, () -> collection.newPut(KEY, ByteString.copyFrom(new byte[(1 << 20) + 1])));
+        collection.put(KEY, Bytes.of(new byte[1 << 20]), LONG);
+        assertThrows(IllegalArgumentException.class, () -> collection.newPut(KEY, Bytes.of(new byte[(1 << 20) + 1])));
         assertEquals(1, puts.size());
     }
 }

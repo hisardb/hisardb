@@ -6,9 +6,16 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
+import io.github.hisardb.client.Bytes;
+import io.github.hisardb.client.HisarDbClient;
+import io.github.hisardb.client.HisarDbCollection;
+import io.github.hisardb.client.Key;
+import io.github.hisardb.client.NodeTls;
+import io.github.hisardb.client.ScanRange;
 import io.github.hisardb.node.HisarDb;
 import io.github.hisardb.placement.KeyspaceMap;
 import io.github.hisardb.placement.KeyspaceMapFile;
+import io.github.hisardb.tls.TestCertificates;
 import io.github.hisardb.v1.CollectionServiceGrpc;
 import io.github.hisardb.v1.CreateCollectionRequest;
 import io.github.hisardb.v1.GetRequest;
@@ -17,6 +24,7 @@ import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutRequest;
 import io.github.hisardb.v1.OrderedRanges;
 import io.grpc.StatusRuntimeException;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.io.IOException;
 import java.net.InetAddress;
@@ -46,6 +54,7 @@ class NodeProgramIT {
     private static final int RANGES = 4;
     /** A node that the map does not name, which only some tests start. */
     private static final int SPARE = 3;
+    private static final java.time.Duration AWHILE = java.time.Duration.ofSeconds(50);
 
     /** In /tmp, because the path of a socket has to fit into the data directory. */
     @TempDir(factory = ShortDirectory.class)
@@ -69,6 +78,9 @@ class NodeProgramIT {
     private final java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient();
     private KeyspaceMap map;
     private ByteString letters;
+    /** Null while the requests go through the generated stubs, which know no certificates. */
+    private HisarDbClient client;
+    private HisarDbCollection lettersOfClient;
     /** Whether the nodes use TLS, each with a certificate of its own. Then they listen on all addresses. */
     private boolean tls;
     /** The same for the endpoint for clients. */
@@ -279,6 +291,12 @@ class NodeProgramIT {
 
     /** An ordered collection in which group g holds the keys that begin with letter g. The first request creates it. */
     private synchronized ByteString letters() throws InterruptedException {
+        if (letters == null && client != null) {
+            // In a new cluster the ranges go to the groups in their order.
+            lettersOfClient = client.createOrdered("letters", java.util.stream.IntStream.range(1, RANGES)
+                    .mapToObj(g -> Bytes.of(letter(g).toByteArray())).toList(), AWHILE);
+            letters = ByteString.copyFrom(lettersOfClient.id().toByteArray());
+        }
         if (letters == null) {
             var ranges = OrderedRanges.newBuilder();
             for (int g = 0; g < RANGES; g++) {
@@ -312,6 +330,11 @@ class NodeProgramIT {
 
     /** One write until it is acknowledged. The same mutation each time, so it happens once. */
     private void put(String key, String value, int suffix) throws InterruptedException {
+        letters();
+        if (client != null) {
+            lettersOfClient.put(Key.of(Bytes.utf8(key)), Bytes.utf8(value), AWHILE);
+            return;
+        }
         var request = PutRequest.newBuilder().setCollection(letters()).setGroup(key.charAt(0) - 'a')
                 .setKey(ByteString.copyFromUtf8(key)).setValue(ByteString.copyFromUtf8(value))
                 .setClusterIncarnation(map.incarnation())
@@ -335,6 +358,10 @@ class NodeProgramIT {
     }
 
     private String get(String key) throws InterruptedException {
+        letters();
+        if (client != null) {
+            return lettersOfClient.get(Key.of(Bytes.utf8(key)), AWHILE).map(Bytes::toUtf8).orElse("missing");
+        }
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(50);
         StatusRuntimeException last = null;
         for (int turn = 0; System.nanoTime() < until; turn++) {
@@ -730,20 +757,35 @@ class NodeProgramIT {
         certify("client", ofClients.issue("me").usages(TestCertificates.CLIENTS));
     }
 
-    /** From here on the clients of the test use the certificate of the client. */
-    private io.github.hisardb.client.NodeChannels connectWithCertificates() throws Exception {
-        var files = io.github.hisardb.client.NodeTls.read(directory.resolve("client.crt"), directory.resolve("client.key"),
-                directory.resolve("nodes.crt"));
+    /** From here on the generated stubs use the certificate of the client as it is now. */
+    private AutoCloseable connectWithCertificates() throws Exception {
+        var files = GrpcSslContexts.forClient().keyManager(directory.resolve("client.crt").toFile(),
+                directory.resolve("client.key").toFile()).trustManager(directory.resolve("nodes.crt").toFile()).build();
+        var opened = new ArrayList<io.grpc.ManagedChannel>();
+        for (int n = 0; n < named; n++) {
+            var channel = NettyChannelBuilder.forAddress("localhost", clientPorts[n]).sslContext(files)
+                    .overrideAuthority("node-" + n).disableRetry().build();
+            opened.add(channel);
+            channels[n] = channel;
+        }
+        AutoCloseable all = () -> opened.forEach(io.grpc.ManagedChannel::shutdownNow);
+        connected.add(all);
+        return all;
+    }
+
+    /** From here on the test writes and reads with the client library, which follows the files of the client. */
+    private void useTheClientLibrary() throws Exception {
         var places = new HashMap<String, String>();
         for (int n = 0; n < named; n++) {
             places.put("node-" + n, "localhost:" + clientPorts[n]);
         }
-        var nodesByName = new io.github.hisardb.client.NodeChannels(places, files);
-        connected.add(nodesByName);
-        for (int n = 0; n < named; n++) {
-            channels[n] = nodesByName.to("node-" + n).orElseThrow();
-        }
-        return nodesByName;
+        client = HisarDbClient.open(places, NodeTls.read(directory.resolve("client.crt"), directory.resolve("client.key"),
+                directory.resolve("nodes.crt")), incarnation());
+        connected.add(client);
+    }
+
+    private Bytes incarnation() {
+        return Bytes.of(map.incarnation().toByteArray());
     }
 
     /** Each range goes to its preferred node, after a minute if another one was elected. */
@@ -907,12 +949,12 @@ class NodeProgramIT {
             load.close();
 
             var expected = new java.util.TreeMap<>(load.acknowledged);
-            assertEquals(expected, readAll(expected.keySet()), "the groups on four nodes");
+            assertEquals(expected, scanAll(), "the groups on four nodes");
             // All that the commands did is on disk.
             restart(1);
             restart(0);
             awaitReady();
-            assertEquals(expected, readAll(expected.keySet()));
+            assertEquals(expected, scanAll());
         }
     }
 
@@ -996,13 +1038,18 @@ class NodeProgramIT {
         }
     }
 
-    /** The rows with these keys. M3-15 scans the collection again, which also finds what should not be there. */
-    private Map<String, String> readAll(java.util.Set<String> keys) throws Exception {
-        var rows = new java.util.TreeMap<String, String>();
-        for (String key : keys) {
-            rows.put(key, get(key));
+    /** All rows of the collection of one moment, through the client library as a program would. */
+    private Map<String, String> scanAll() throws Exception {
+        var places = new HashMap<String, String>();
+        for (int n = 0; n < named; n++) {
+            places.put("node-" + n, "127.0.0.1:" + clientPorts[n]);
         }
-        return rows;
+        try (var all = HisarDbClient.open(places, null, incarnation());
+                var scan = all.collection("letters", AWHILE).scan(ScanRange.all().pageRows(20), AWHILE)) {
+            var rows = new java.util.TreeMap<String, String>();
+            scan.forEachRemaining(row -> assertEquals(null, rows.put(row.key().key().toUtf8(), row.value().toUtf8())));
+            return rows;
+        }
     }
 
     private long metric(int node, String name) throws Exception {
@@ -1157,12 +1204,10 @@ class NodeProgramIT {
         for (int n = 0; n < NODES; n++) {
             places.put("node-" + n, "127.0.0.1:" + clientPorts[n]);
         }
-        var limit = java.time.Duration.ofSeconds(50);
         var over = new AtomicBoolean();
-        var created = new ConcurrentHashMap<String, io.github.hisardb.client.Collection>();
-        try (var channels = new io.github.hisardb.client.NodeChannels(places, null);
+        var created = new ConcurrentHashMap<String, HisarDbCollection>();
+        try (var client = HisarDbClient.open(places, null, incarnation());
                 var threads = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
-            var client = new io.github.hisardb.client.HisarDbClient(channels, map.incarnation());
             var creators = new ArrayList<java.util.concurrent.Future<?>>();
             for (int c = 0; c < 3; c++) {
                 int creator = c;
@@ -1170,14 +1215,14 @@ class NodeProgramIT {
                     for (int i = 0; !over.get(); i++) {
                         // Two creators want each name.
                         String name = "c-" + (creator == 2 ? i % 2 : creator) + "-" + (creator == 2 ? i / 2 : i);
-                        var collection = client.createHashed(name, limit);
+                        var collection = client.createHashed(name, AWHILE);
                         var before = created.putIfAbsent(name, collection);
-                        assertEquals((before == null ? collection : before).description(), collection.description());
+                        assertEquals((before == null ? collection : before).id(), collection.id());
                         for (int p = 0; p < 8; p++) {
-                            var key = io.github.hisardb.client.Key.of(ByteString.copyFromUtf8("p" + p),
-                                    ByteString.copyFromUtf8("by-" + creator));
-                            collection.put(key, ByteString.copyFromUtf8(name + p), limit);
-                            assertEquals(java.util.Optional.of(ByteString.copyFromUtf8(name + p)), collection.get(key, limit));
+                            var key = Key.of(Bytes.utf8("p" + p),
+                                    Bytes.utf8("by-" + creator));
+                            collection.put(key, Bytes.utf8(name + p), AWHILE);
+                            assertEquals(java.util.Optional.of(Bytes.utf8(name + p)), collection.get(key, AWHILE));
                         }
                         // A node that comes back has to catch up on the same disk.
                         Thread.sleep(400);
@@ -1196,32 +1241,41 @@ class NodeProgramIT {
             for (var creator : creators) {
                 creator.get(120, TimeUnit.SECONDS);
             }
-            assertEquals(List.copyOf(new java.util.TreeSet<>(created.keySet())), client.collections(limit));
+            assertEquals(List.copyOf(new java.util.TreeSet<>(created.keySet())), client.collections(AWHILE));
             System.out.println("M3-14 created while nodes were killed: " + created.size());
             for (var each : created.entrySet()) {
-                assertEquals(each.getValue().description(), client.collection(each.getKey(), limit).description());
+                assertEquals(each.getValue().id(), client.collection(each.getKey(), AWHILE).id());
                 int creator = each.getKey().charAt(2) - '0';
                 for (int p = 0; p < 8; p++) {
-                    var by = ByteString.copyFromUtf8("p" + p);
-                    var own = each.getValue().get(io.github.hisardb.client.Key.of(by,
-                            ByteString.copyFromUtf8("by-" + creator)), limit);
-                    var other = each.getValue().get(io.github.hisardb.client.Key.of(by, ByteString.copyFromUtf8("by-2")), limit);
+                    var by = Bytes.utf8("p" + p);
+                    var own = each.getValue().get(Key.of(by,
+                            Bytes.utf8("by-" + creator)), AWHILE);
+                    var other = each.getValue().get(Key.of(by, Bytes.utf8("by-2")), AWHILE);
                     // One of its creators may have ended before the other one.
-                    assertTrue(own.or(() -> other).equals(java.util.Optional.of(ByteString.copyFromUtf8(each.getKey() + p))));
+                    assertTrue(own.or(() -> other).equals(java.util.Optional.of(Bytes.utf8(each.getKey() + p))));
                 }
             }
         }
     }
 
-    /** M3-11: a program that has only the two modules for clients and what they need, also while its files change. */
+    /**
+     * M3-11: a program that has only the jar for clients, also while its files change. Before the jar come classes with the names
+     * of libraries that it uses inside, and none of them can be loaded (ADR 0017).
+     */
     @Test
     void aProgramOfAClientRunsWithJava17() throws Exception {
-        var client = Path.of("..", "client", "target").toAbsolutePath().normalize();
-        var needed = new ArrayList<>(List.of(client.resolve("classes").toString(), client.resolve("test-classes").toString()));
-        needed.addAll(List.of(Files.readString(client.resolve("classpath")).strip().split(java.io.File.pathSeparator)));
-        for (String each : needed) {
-            assertRunsWithJava17(Path.of(each));
+        var jar = Path.of(HisarDbClient.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        assertTrue(jar.getFileName().toString().endsWith(".jar"), jar + " is not the jar that programs get");
+        var program17 = jar.resolveSibling("test-classes");
+        assertRunsWithJava17(jar);
+        assertRunsWithJava17(program17);
+        var others = directory.resolve("others");
+        for (String each : List.of("com/google/protobuf/ByteString", "com/google/protobuf/GeneratedMessage",
+                "com/google/common/base/Preconditions", "io/grpc/Channel", "io/grpc/Status", "io/github/hisardb/v1/PutRequest")) {
+            Files.createDirectories(others.resolve(each).getParent());
+            Files.writeString(others.resolve(each + ".class"), "of another version");
         }
+        var needed = List.of(others.toString(), jar.toString(), program17.toString());
         var ofClients = TestCertificates.ca();
         var ofNodes = TestCertificates.ca();
         certifyAll(TestCertificates.ca(), ofClients, ofNodes);
@@ -1230,7 +1284,7 @@ class NodeProgramIT {
         awaitReady();
         var output = directory.resolve("client-program.log");
         var command = new ArrayList<>(List.of(javaOfClients(), "-cp", String.join(java.io.File.pathSeparator, needed),
-                "io.github.hisardb.client.ClientProgram", directory.resolve("client.crt").toString(),
+                "io.github.hisardb.program.ClientProgram", directory.resolve("client.crt").toString(),
                 directory.resolve("client.key").toString(), directory.resolve("nodes.crt").toString(),
                 HexFormat.of().formatHex(map.incarnation().toByteArray())));
         for (int n = 0; n < NODES; n++) {
@@ -1395,7 +1449,7 @@ class NodeProgramIT {
             assertTrue(unheard.getTrailers() == null || !unheard.getTrailers().containsKey(PointRpcService.REJECTION_REASON),
                     "no node has answered");
         }
-        var nodesByName = connectWithCertificates();
+        useTheClientLibrary();
         String oldCa = ofClients.certificate().getSubjectX500Principal().getName();
         try (var load = new Load()) {
             load.slow = true;
@@ -1444,7 +1498,7 @@ class NodeProgramIT {
             trust("nodes", nextOfNodes);
             Thread.sleep(12_000);
             load.awaitWrites();
-            assertEquals(java.util.Optional.empty(), nodesByName.problem());
+            assertEquals(java.util.Optional.empty(), client.problem());
             assertEquals(leaders, leaders());
             System.out.println("M3-04d longest pause of a range while the CA of the nodes was exchanged "
                     + load.longestMillis() + " ms");

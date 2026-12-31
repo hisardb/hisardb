@@ -74,7 +74,7 @@ final class CollectionCatalog implements AutoCloseable {
         }
     }
 
-    /** Which group is to learn which collection. */
+    /** Which group is to learn which collection. Without a group only this node is to know it. */
     private record Lesson(UUID range, ByteString identity) {}
 
     private final KeyspaceMap map;
@@ -101,7 +101,19 @@ final class CollectionCatalog implements AutoCloseable {
      * goes on if they leave. The future fails as a request does, or with {@link Refused}.
      */
     CompletableFuture<CollectionDefinition> learn(UUID range, RatisPointNode node, ByteString identity) {
-        var lesson = new Lesson(range, identity);
+        return share(new Lesson(range, identity), () -> inTurn(atOnce.computeIfAbsent(range, any -> new Semaphore(LESSONS)),
+                () -> learnNow(map.number(range), node, identity)));
+    }
+
+    /**
+     * The definition of the collection, for a scan over several groups. No group learns it: one that does not know it has no
+     * keys of it. The future fails with {@link Refused}, and {@link #COLLECTION_UNKNOWN} is only a hint.
+     */
+    CompletableFuture<CollectionDefinition> find(ByteString identity) {
+        return share(new Lesson(null, identity), () -> findNow(identity));
+    }
+
+    private CompletableFuture<CollectionDefinition> share(Lesson lesson, java.util.concurrent.Callable<CollectionDefinition> work) {
         var mine = new CompletableFuture<CollectionDefinition>();
         var running = lessons.putIfAbsent(lesson, mine);
         if (running != null) {
@@ -112,8 +124,7 @@ final class CollectionCatalog implements AutoCloseable {
                 CollectionDefinition learned = null;
                 Throwable failure = null;
                 try {
-                    learned = inTurn(atOnce.computeIfAbsent(range, any -> new Semaphore(LESSONS)),
-                            () -> learnNow(map.number(range), node, identity));
+                    learned = work.call();
                 } catch (Throwable failed) {
                     failure = failed instanceof ExecutionException wrapped ? wrapped.getCause() : failed;
                 }
@@ -159,6 +170,19 @@ final class CollectionCatalog implements AutoCloseable {
         if (group == FIRST) {
             throw unknown();
         }
+        var definition = findNow(identity);
+        if (definition.interval(group) == null) {
+            throw new Ownership.NotOwned("The " + definition + " has no keys in group " + group);
+        }
+        if (node.submit(new PointCommand.Define(definition)).get() instanceof PointResult.NotDefined refused) {
+            throw new Refused(Status.FAILED_PRECONDITION, COLLECTION_REFUSED, "Group " + group + " cannot take the "
+                    + definition + ": " + refused + ". The request was not proposed");
+        }
+        return definition;
+    }
+
+    /** From any copy, because a definition never changes. */
+    private CollectionDefinition findNow(ByteString identity) throws Exception {
         final KnownCollection.Found found;
         try {
             found = inTurn(lookups, () -> copies.find(identity).get(2 * FIND_DEADLINE.toMillis(), TimeUnit.MILLISECONDS));
@@ -179,19 +203,12 @@ final class CollectionCatalog implements AutoCloseable {
             throw new Refused(Status.FAILED_PRECONDITION, COLLECTION_REFUSED, misfit.getMessage()
                     + ". The request was not proposed");
         }
-        if (definition.interval(group) == null) {
-            throw new Ownership.NotOwned("The " + definition + " has no keys in group " + group);
-        }
-        if (node.submit(new PointCommand.Define(definition)).get() instanceof PointResult.NotDefined refused) {
-            throw new Refused(Status.FAILED_PRECONDITION, COLLECTION_REFUSED, "Group " + group + " cannot take the "
-                    + definition + ": " + refused + ". The request was not proposed");
-        }
         return definition;
     }
 
     private static Refused notReached() {
-        return new Refused(Status.UNAVAILABLE, COLLECTION_NOT_REACHED, "This group has not used the collection yet, and no"
-                + " copy of its definition can be reached; nothing was proposed");
+        return new Refused(Status.UNAVAILABLE, COLLECTION_NOT_REACHED, "The collection is not known here yet, and no copy of"
+                + " its definition can be reached; nothing was proposed");
     }
 
     static Refused unknown() {

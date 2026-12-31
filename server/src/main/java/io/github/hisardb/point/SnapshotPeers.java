@@ -200,12 +200,12 @@ final class SnapshotPeers implements AutoCloseable {
      * One pinned view for each group that the interval touches, all of the same moment. They are on the nodes that the
      * parts name, for as long as every view lasts. Fails with {@link SnapshotRouter.SnapshotUnavailable}.
      */
-    CompletableFuture<List<SnapshotRouter.Part>> acquire(ScanQuery query, Duration longest) {
+    CompletableFuture<List<SnapshotRouter.Part>> acquire(WholeScan scan, Duration longest) {
         var result = new CompletableFuture<List<SnapshotRouter.Part>>();
         open.add(result);
         result.whenComplete((parts, failure) -> open.remove(result));
         run(() -> {
-            var search = router.acquire(parts(map, query).keySet(), query, longest);
+            var search = router.acquire(scan.parts(map).keySet(), scan, longest);
             search.whenComplete((parts, failure) -> {
                 if (failure != null) {
                     result.completeExceptionally(failure);
@@ -942,8 +942,7 @@ final class SnapshotPeers implements AutoCloseable {
         Map<UUID, ScanQuery> parts;
         try {
             request = SnapshotAcquireRequest.parseFrom(encoded);
-            parts = parts(map, new ScanQuery(request.hasLower() ? request.getLower() : null,
-                    request.hasUpper() ? request.getUpper() : null, request.getLimit()));
+            parts = WholeScan.of(request).parts(map);
             // Both nodes have the same map, or the digest differs.
             if (parts.isEmpty() || !request.getGroupsList().stream().map(SnapshotRouter::uuid)
                     .collect(Collectors.toSet()).equals(parts.keySet())

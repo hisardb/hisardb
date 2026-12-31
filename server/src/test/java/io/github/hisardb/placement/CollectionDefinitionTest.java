@@ -15,6 +15,7 @@ import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 
 class CollectionDefinitionTest {
+    private static final java.util.Comparator<ByteString> ORDER = ByteString.unsignedLexicographicalComparator();
     private static final ByteString IDENTITY = hex("000102030405060708090a0b0c0d0e0f");
     private static final CollectionDefinition ORDERED = new CollectionDefinition(7, IDENTITY, "orders", Strategy.ORDERED,
             List.of(text("g"), text("p")), List.of(3, 0, 65_535));
@@ -71,6 +72,51 @@ class CollectionDefinitionTest {
             assertEquals(1, ORDERED.groups().stream().filter(group -> ORDERED.interval(group).contains(stored)).count());
         }
         assertNull(ORDERED.interval(1));
+    }
+
+    /** Against a plain filter, with short random keys, so that prefixes and equal bounds happen often. */
+    @Test
+    void aScanReadsExactlyItsKeys() {
+        var random = new Random(26);
+        for (int round = 0; round < 3_000; round++) {
+            var hashed = CollectionDefinition.hashed(9, IDENTITY, "c", 1 + random.nextInt(5));
+            var partition = random(random, 1);
+            var from = random.nextInt(4) == 0 ? null : random(random, 0);
+            var to = random.nextInt(4) == 0 ? null : random(random, 0);
+            if (from != null && to != null && ORDER.compare(from, to) > 0) {
+                continue;
+            }
+            var inPartition = hashed.intervals(partition, from, to);
+            var other = random.nextInt(3) > 0 ? partition : random(random, 1);
+            var sort = random(random, 0);
+            assertEquals(other.equals(partition) && isIn(sort, from, to), holds(inPartition, hashed.stored(other, sort)),
+                    () -> hex(other) + " " + hex(sort));
+            assertTrue(holds(hashed.intervals(null, null, null), hashed.stored(other, sort)));
+
+            var key = random(random, 1);
+            assertEquals(isIn(key, from, to), holds(ORDERED.intervals(null, from, to), ORDERED.stored(key)), () -> hex(key));
+        }
+        assertEquals(List.of(3, 0, 65_535), ORDERED.intervals(null, null, null).stream()
+                .map(interval -> CollectionDefinition.group(interval.lower())).toList());
+        assertEquals(List.of(), ORDERED.intervals(null, text("h"), text("h")));
+    }
+
+    private static boolean isIn(ByteString key, ByteString from, ByteString to) {
+        return (from == null || ORDER.compare(key, from) >= 0) && (to == null || ORDER.compare(key, to) < 0);
+    }
+
+    private static boolean holds(List<CollectionDefinition.Interval> intervals, ByteString stored) {
+        long holding = intervals.stream().filter(interval -> interval.contains(stored)).count();
+        assertTrue(holding < 2, "two parts have the same key");
+        return holding == 1;
+    }
+
+    private static ByteString random(Random random, int least) {
+        byte[] bytes = new byte[least + random.nextInt(3)];
+        for (int i = 0; i < bytes.length; i++) {
+            bytes[i] = new byte[] {0, 1, 'g', 'p', (byte) 0xfe, (byte) 0xff}[random.nextInt(6)];
+        }
+        return ByteString.copyFrom(bytes);
     }
 
     @Test

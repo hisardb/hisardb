@@ -7,7 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.hisardb.placement.KeyspaceMapFile;
 import io.github.hisardb.point.NodeRuntime;
-import io.github.hisardb.point.TestCertificates;
+import io.github.hisardb.tls.TestCertificates;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;

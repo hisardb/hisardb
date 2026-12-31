@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
 import io.github.hisardb.tls.InvalidTls;
+import io.github.hisardb.tls.TestCertificates;
 import io.github.hisardb.v1.GetRequest;
 import io.github.hisardb.v1.GetResponse;
 import io.github.hisardb.v1.PointServiceGrpc;

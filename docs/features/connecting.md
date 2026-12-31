@@ -1,8 +1,8 @@
 # Connecting a client
 
-A client uses the generated gRPC stubs of [point.proto](../../protocol/src/main/proto/hisardb/v1/point.proto). This page is about the connection: how a client proves who it is, and how it knows that it talks to a node. What the calls do is in the [point API](../specifications/point-api.md). The decisions are in [ADR 0015](../adr/0015-nodes-on-separate-hosts.md#4-clients-need-tls-and-a-certificate), decision 4.
+A client uses the Java library, or stubs that are generated from [point.proto](../../protocol/src/main/proto/hisardb/v1/point.proto). This page is about the connection: how a client proves who it is, and how it knows that it talks to a node. What the calls do is in the [point API](../specifications/point-api.md). The decisions are in [ADR 0015](../adr/0015-nodes-on-separate-hosts.md#4-clients-need-tls-and-a-certificate), decision 4.
 
-In Java, `HisarDbClient` finds the right node and repeats a call ([collections](collections.md)). It uses the connections that this page describes. The module `hisardb-client` needs Java 17 or later.
+In Java, `HisarDbClient` finds the right node and repeats a call ([collections](collections.md)). It makes the connections that this page describes. The module `hisardb-client` needs Java 17 or later and has no dependencies ([ADR 0017](../adr/0017-java-client.md)).
 
 ## Certificates
 
@@ -20,17 +20,17 @@ Keys are EC with P-256 or P-384, or RSA with at least 2,048 bits. **Whoever has 
 
 ```java
 var tls = NodeTls.read(Path.of("client.crt"), Path.of("client.key"), Path.of("nodes.crt"));
-try (var nodes = new NodeChannels(Map.of("node-a", "a.example:7500", "node-b", "b.example:7500"), tls)) {
-    var cluster = new HisarDbClient(nodes, incarnation);
-    // Or the generated stubs, for a program that looks for the right node itself.
-    var stub = PointServiceGrpc.newBlockingStub(nodes.to("node-a").orElseThrow());
+try (var cluster = HisarDbClient.open(Map.of("node-a", "a.example:7500", "node-b", "b.example:7500"), tls, incarnation)) {
+    // Requests go to the right node by themselves.
 }
 ```
 
 - The configuration gives the ID and the address of each node. The address is not in the certificate, the ID is.
-- The `hisardb-leader` trailer of an answer has the ID of a node, for `to`. It is empty if the configuration does not know that node, because it is new.
+- Give it all nodes of the cluster. It cannot use one that it was not told about, for example a new one that has got a voter.
 - Without `NodeTls` only `127.0.0.1` is accepted. It never falls back to a connection without TLS.
 - The files are looked at every 10 s. New connections use new files, and open ones stay as they are. If a CA has left the file, all connections are replaced within about 10 s, and calls that have begun go on. If the new files cannot be used, the old ones stay in use, and the log and `problem()` say why.
+
+**With the generated stubs in Java** a program makes its own channels, and has to follow the rules of the next section as in any other language.
 
 ## In another language
 

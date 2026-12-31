@@ -595,7 +595,8 @@ class SnapshotCoordinatorTest {
                     back.addAll(parts);
                 }
             }, simulation.nodes[0]);
-            var search = router.acquire(simulation.range(0, 1), new ScanQuery(null, null, 1), SnapshotRouter.LONGEST);
+            var search = router.acquire(simulation.range(0, 1), WholeScan.of(new ScanQuery(null, null, 1)),
+                    SnapshotRouter.LONGEST);
             simulation.run(1);
             if (over) {
                 search.cancel(false);

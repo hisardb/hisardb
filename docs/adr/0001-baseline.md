@@ -8,4 +8,4 @@ Rationale: reuse established consensus and storage primitives; explicit binary A
 
 Not decided: partition strategy, scan consistency protocol, module layout, dependency versions, dynamic topology or compute pushdown implementation. Research may challenge this baseline; protected changes require maintainer approval.
 
-**Amended on December 31, 2026** (maintainer decision, M3-11): the modules `hisardb-client` and `hisardb-protocol` compile for Java 17 and run on it, so that programs with an older Java can use them. The server stays on Java 25, and so does the build.
+**Amended on December 31, 2026** (maintainer decision, M3-11): the modules `hisardb-client` and `hisardb-protocol` compile for Java 17 and run on it, so that programs with an older Java can use them. The server stays on Java 25, and so does the build. The library shows no types of Protobuf or gRPC and embeds both ([ADR 0017](0017-java-client.md)).

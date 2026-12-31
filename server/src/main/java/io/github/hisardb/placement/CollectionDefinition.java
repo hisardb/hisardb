@@ -131,9 +131,12 @@ public record CollectionDefinition(int number, ByteString identity, String name,
     public ByteString stored(ByteString partition, ByteString sort) {
         requireStrategy(Strategy.HASHED);
         requireLength(partition.size(), sort.size());
-        int hash = hash(partition);
-        return prefix(groupOf(hash)).concat(twoBytes(hash)).concat(twoBytes(partition.size())).concat(partition)
-                .concat(sort);
+        return partitionPrefix(hash(partition), partition).concat(sort);
+    }
+
+    /** What every stored key of the partition begins with. The hash and the length never are all 0xff together. */
+    private ByteString partitionPrefix(int hash, ByteString partition) {
+        return prefix(groupOf(hash)).concat(twoBytes(hash)).concat(twoBytes(partition.size())).concat(partition);
     }
 
     /** The stored keys that the group may have, or null if it has no part of the collection. */
@@ -143,14 +146,68 @@ public record CollectionDefinition(int number, ByteString identity, String name,
             return null;
         }
         var all = prefix(group);
-        // The next number: the end of everything with this one.
-        var end = KeyspaceMap.numberBytes(group).concat(fourBytes(number + 1));
+        var end = end(group, number);
         boolean last = range == groups.size() - 1;
         if (strategy == Strategy.ORDERED) {
             return new Interval(range == 0 ? all : all.concat(bounds.get(range - 1)),
                     last ? end : all.concat(bounds.get(range)));
         }
         return new Interval(all.concat(twoBytes(firstHash(range))), last ? end : all.concat(twoBytes(firstHash(range + 1))));
+    }
+
+    /**
+     * What a scan reads, one interval for each group, in the order of the rows. An interval may have no key.
+     *
+     * @param partition null for all of a hashed collection, and always in an ordered one
+     * @param lower included, or null. In a hashed collection a sort key
+     * @param upper excluded, or null
+     */
+    public List<Interval> intervals(ByteString partition, ByteString lower, ByteString upper) {
+        requireScan(partition, lower, upper);
+        if (partition != null) {
+            int hash = hash(partition);
+            var all = partitionPrefix(hash, partition);
+            return List.of(new Interval(lower == null ? all : all.concat(lower), upper == null ? after(all) : all.concat(upper)));
+        }
+        var intervals = new ArrayList<Interval>();
+        for (int group : groups) {
+            var interval = interval(group);
+            if (lower != null && ORDER.compare(prefix(group).concat(lower), interval.lower()) > 0) {
+                interval = new Interval(prefix(group).concat(lower), interval.upper());
+            }
+            if (upper != null && ORDER.compare(prefix(group).concat(upper), interval.upper()) < 0) {
+                interval = new Interval(interval.lower(), prefix(group).concat(upper));
+            }
+            if (ORDER.compare(interval.lower(), interval.upper()) < 0) {
+                intervals.add(interval);
+            }
+        }
+        return intervals;
+    }
+
+    /** @throws IllegalArgumentException if the collection has no such scan */
+    public void requireScan(ByteString partition, ByteString lower, ByteString upper) {
+        if (partition == null && strategy == Strategy.HASHED) {
+            if (lower != null || upper != null) {
+                throw new IllegalArgumentException("The keys of the " + this + " have an order only inside a partition, so"
+                        + " bounds need one");
+            }
+            return;
+        }
+        requireStrategy(partition == null ? Strategy.ORDERED : Strategy.HASHED);
+        for (var bound : new ByteString[] {lower, upper}) {
+            requireLength(partition == null ? 1 : partition.size(),
+                    bound == null ? 0 : partition == null ? bound.size() - 1 : bound.size());
+        }
+    }
+
+    /** The first bytes after all that begin with these, which are not all 0xff. */
+    private static ByteString after(ByteString prefix) {
+        int last = prefix.size() - 1;
+        while (prefix.byteAt(last) == (byte) 0xff) {
+            last--;
+        }
+        return prefix.substring(0, last).concat(ByteString.copyFrom(new byte[] {(byte) (prefix.byteAt(last) + 1)}));
     }
 
     /** Whether {@code stored} is a key of this collection and lies in the group that it names. */
@@ -182,6 +239,33 @@ public record CollectionDefinition(int number, ByteString identity, String name,
     /** The number of the collection that a stored key names. */
     public static int number(ByteString stored) {
         return twoBytes(stored, KeyspaceMap.NUMBER_BYTES) << Short.SIZE | twoBytes(stored, KeyspaceMap.NUMBER_BYTES + 2);
+    }
+
+    /** The key that an application gave for a stored one of an ordered collection. */
+    public static ByteString key(ByteString stored) {
+        return stored.substring(PREFIX_BYTES);
+    }
+
+    /** The partition that an application gave for a stored key of a hashed collection. */
+    public static ByteString partition(ByteString stored) {
+        int start = PREFIX_BYTES + HASH_BYTES + LENGTH_BYTES;
+        return stored.substring(start, start + twoBytes(stored, PREFIX_BYTES + HASH_BYTES));
+    }
+
+    /** The sort key that an application gave for a stored key of a hashed collection. */
+    public static ByteString sort(ByteString stored) {
+        int length = twoBytes(stored, PREFIX_BYTES + HASH_BYTES);
+        return stored.substring(PREFIX_BYTES + HASH_BYTES + LENGTH_BYTES + length);
+    }
+
+    /** Whether a lower bound in a hashed collection is one in a partition. The bound of a group ends with the hash. */
+    public static boolean isInPartition(ByteString lower) {
+        return lower.size() > PREFIX_BYTES + HASH_BYTES;
+    }
+
+    /** After every stored key of the collection with this number in the group. */
+    public static ByteString end(int group, int number) {
+        return KeyspaceMap.numberBytes(group).concat(fourBytes(number + 1));
     }
 
     /** The first two bytes of the SHA-256. */

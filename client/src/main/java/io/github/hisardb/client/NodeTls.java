@@ -8,6 +8,7 @@ import io.grpc.netty.shaded.io.netty.handler.ssl.OpenSslSessionContext;
 import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
 import java.net.Socket;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import javax.net.ssl.SSLEngine;
@@ -40,14 +41,14 @@ public final class NodeTls {
     }
 
     /**
-     * Reads PEM files. {@link NodeChannels} reads them again when they change.
+     * Reads PEM files. An open {@link HisarDbClient} reads them again when they change.
      *
      * @param certificate the one of the client, only for clients, followed by those between it and its CA
      * @param key in PKCS #8, not encrypted
      * @param nodeCas the CAs that sign the certificates of the nodes themselves, also one that has a CA above it
-     * @throws InvalidTls if the nodes would refuse the client whatever CA they trust, or it could believe no node
+     * @throws GeneralSecurityException if the nodes would refuse the client whatever CA they trust, or it could believe no node
      */
-    public static NodeTls read(Path certificate, Path key, Path nodeCas) throws InvalidTls {
+    public static NodeTls read(Path certificate, Path key, Path nodeCas) throws GeneralSecurityException {
         var files = TlsFiles.read(null, certificate, key, nodeCas, NodeTls::check);
         try {
             return new NodeTls(files);

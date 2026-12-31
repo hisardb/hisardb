@@ -15,6 +15,16 @@ Every key belongs to a [collection](../features/collections.md) ([ADR 0016](../a
 
 The node builds the stored key from the collection and the parts of the key. Where this page speaks of the key of a mutation, for its identity and its fingerprint, it means the stored key. So equal keys in two collections are different, and so are two partitions that begin alike.
 
+**Scans.** `ScanStart` carries `cluster_incarnation` and `collection`, and for `Scan` also `group`, which has to hold the whole range. Its bounds are keys of the collection:
+
+| Range | `partition` | `lower`, `upper` | Rows |
+| --- | --- | --- | --- |
+| An ordered collection | Unset | Keys | By key |
+| Inside a partition of a hashed one | Set | Sort keys, which may be empty | By sort key |
+| A whole hashed collection | Unset | Not allowed | By the hash of the partition, each with its `partition`. Those of one partition are together and by sort key |
+
+`Scan` lets the group learn the collection first, as Get does. `OpenScan` does not: a group that does not know the collection has an empty part. Each part has the number of its `group`. In an ordered collection the parts come in the order of the ranges with their bounds as keys, and in a hashed one they have no bounds. While `OpenScan` is off, the reason of `UNIMPLEMENTED` is `SNAPSHOTS_DISABLED`.
+
 `hisardb.v1.CollectionService` creates, describes and lists collections. Only the leader of group 0 answers, after a committed marker. A creation is confirmed once its definition is committed there. An outcome that is unknown is settled by the same request again.
 
 | Observation | RPC status or application reason | SDK behavior |

@@ -132,7 +132,8 @@ class SnapshotPeersStormTest {
                 int to = from + 1 + random.nextInt(GROUPS - from);
                 var query = new ScanQuery(from == 0 ? null : letter(from), to == GROUPS ? null : letter(to), 10);
                 open.incrementAndGet();
-                var search = peers.get(random.nextInt(NODES)).get().acquire(query, Duration.ofMillis(500 + random.nextInt(4_500)));
+                var search = peers.get(random.nextInt(NODES)).get().acquire(WholeScan.of(query),
+                        Duration.ofMillis(500 + random.nextInt(4_500)));
                 search.whenComplete((parts, failure) -> {
                     open.decrementAndGet();
                     if (parts != null) {

@@ -31,6 +31,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.List;
 import java.util.Map;
@@ -62,6 +63,8 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
     static final String GROUP_NOT_ON_NODE = "GROUP_NOT_ON_NODE";
     /** The interval of a scan reaches over the range of one group. */
     static final String SCAN_CROSSES_GROUPS = "SCAN_CROSSES_GROUPS";
+    /** The operator has not turned on scans over several groups. */
+    static final String SNAPSHOTS_DISABLED = "SNAPSHOTS_DISABLED";
     /** The groups of a scan had no common snapshot in time. Nothing is pinned for it. */
     static final String SCAN_SNAPSHOT_UNAVAILABLE = "SCAN_SNAPSHOT_UNAVAILABLE";
     /** The group that failed last, as a UUID, with {@link #SCAN_SNAPSHOT_UNAVAILABLE}. */
@@ -102,8 +105,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     HostRpcService(RatisPointHost host, KeyspaceMap map, Clock clock, int scanPageLimit, boolean scans) {
         this.map = map;
-        // Scans of collections are M3-15. Until then nobody may read stored keys.
-        this.scans = scans && !map.numbered();
+        this.scans = scans;
         this.snapshots = host::snapshots;
         // Each group has its own page slots and threads, so that a group that stalls does not hold those of the others.
         this.pages = Math.min(scanPageLimit, Math.max(2, SCAN_PAGES / host.limits().voters()));
@@ -144,7 +146,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
             var at = new At(request.getCollection(), request.hasPartition() ? request.getPartition() : null, request.getKey(),
                     request.hasGroup() ? request.getGroup() : -1, sameCluster(request.getClusterIncarnation())
                     && request.hasRoute() ? request.getRoute() : null, request.getSerializedSize());
-            inCollection(at, request.getClusterIncarnation(), true, response,
+            forKey(at, request.getClusterIncarnation(), true, response,
                     (group, stored) -> group.put(request, () -> stored, response));
             return;
         }
@@ -161,7 +163,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
             var at = new At(request.getCollection(), request.hasPartition() ? request.getPartition() : null, request.getKey(),
                     request.hasGroup() ? request.getGroup() : -1, request.hasRoute() ? request.getRoute() : null,
                     request.getSerializedSize());
-            inCollection(at, request.getClusterIncarnation(), false, response,
+            forKey(at, request.getClusterIncarnation(), false, response,
                     (group, stored) -> group.get(request, () -> stored, response));
             return;
         }
@@ -175,7 +177,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
             var at = new At(request.getCollection(), request.hasPartition() ? request.getPartition() : null, request.getKey(),
                     request.hasGroup() ? request.getGroup() : -1, sameCluster(request.getClusterIncarnation())
                     && request.hasRoute() ? request.getRoute() : null, request.getSerializedSize());
-            inCollection(at, request.getClusterIncarnation(), true, response,
+            forKey(at, request.getClusterIncarnation(), true, response,
                     (group, stored) -> group.delete(request, () -> stored, response));
             return;
         }
@@ -192,6 +194,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
      * Where a request says that its key is.
      *
      * @param partition null if there is none
+     * @param key null for a scan
      * @param group the number, or -1 if there is none. Numbers above 2^31 are negative too
      */
     private record At(ByteString collection, ByteString partition, ByteString key, int group, Route route, int bytes) {}
@@ -200,11 +203,17 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
         void serve(PointRpcService group, ByteString stored);
     }
 
+    /** Finds the group and the stored key (ADR 0016 decision 5). */
+    private void forKey(At at, ByteString incarnation, boolean mutation, StreamObserver<?> response, InGroup serve) {
+        inCollection(at, incarnation, mutation, response, collection -> serve(collection, at, response, serve));
+    }
+
     /**
-     * Finds the group and the stored key (ADR 0016 decision 5). If the group does not know the collection yet, the request
-     * waits until it has learned it.
+     * Goes on with the definition of the collection. If the group that the request names does not know it yet, the request
+     * waits until the group has learned it.
      */
-    private void inCollection(At at, ByteString incarnation, boolean mutation, StreamObserver<?> response, InGroup serve) {
+    private void inCollection(At at, ByteString incarnation, boolean mutation, StreamObserver<?> response,
+            Consumer<CollectionDefinition> serve) {
         if (at.bytes() > PointCommand.MAX_MESSAGE_BYTES) {
             response.onError(Status.RESOURCE_EXHAUSTED.withDescription("Point message exceeds 2 MiB").asRuntimeException());
             return;
@@ -233,7 +242,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
         }
         var known = node.definitions().get(at.collection());
         if (known != null) {
-            serve(known, at, response, serve);
+            serve.accept(known);
             return;
         }
         // The value stays in memory while the request waits.
@@ -256,7 +265,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
                 response.onError(PointRpcService.requestFailure(failure));
                 return;
             }
-            serve(learned, at, response, serve);
+            serve.accept(learned);
         }));
     }
 
@@ -390,6 +399,10 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
         var route = request.hasRoute() ? request.getRoute() : null;
         switch (request.getPositionCase()) {
             case START -> {
+                if (map.numbered()) {
+                    scanInCollection(request, response);
+                    return;
+                }
                 ScanQuery query;
                 try {
                     query = ScanQuery.of(request.getStart());
@@ -433,6 +446,42 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
         }
     }
 
+    private void scanInCollection(ScanRequest request, StreamObserver<ScanResponse> response) {
+        var start = request.getStart();
+        if (isOtherCluster(start.getClusterIncarnation(), response)) {
+            return;
+        }
+        var at = new At(start.getCollection(), null, null, start.hasGroup() ? start.getGroup() : -1,
+                request.hasRoute() ? request.getRoute() : null, request.getSerializedSize());
+        inCollection(at, start.getClusterIncarnation(), false, response, collection -> {
+            final WholeScan scan;
+            try {
+                scan = WholeScan.of(collection, start);
+            } catch (IllegalArgumentException invalid) {
+                response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
+                return;
+            }
+            if (scan.empty()) {
+                response.onNext(ScanResponse.getDefaultInstance());
+                response.onCompleted();
+                return;
+            }
+            var parts = scan.parts(map);
+            var first = parts.entrySet().iterator().next();
+            int owner = map.number(first.getKey());
+            if (parts.size() > 1) {
+                response.onError(Status.FAILED_PRECONDITION.withDescription("The scan of the " + collection + " reaches over "
+                        + parts.size() + " groups; OpenScan takes one snapshot of several groups")
+                        .asRuntimeException(trailers(SCAN_CROSSES_GROUPS)));
+            } else if (owner != at.group()) {
+                wrongGroup("Group " + owner + " holds this part of the " + collection + ", and the request names group "
+                        + at.group(), owner, response);
+            } else {
+                group(first.getKey()).scan(request, first::getValue, response);
+            }
+        });
+    }
+
     /**
      * Takes one snapshot of every group that the interval touches and answers with the parts to read (ADR 0013
      * decision 6). A client that leaves before the answer ends the search and gives back what was pinned for it.
@@ -441,7 +490,13 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
     public void openScan(OpenScanRequest request, StreamObserver<OpenScanResponse> response) {
         var peers = snapshots.get();
         if (!scans || peers == null) {
-            super.openScan(request, response);
+            response.onError(Status.UNIMPLEMENTED.withDescription("The operator of the nodes has not turned on scans over"
+                    + " several groups").asRuntimeException(trailers(SNAPSHOTS_DISABLED)));
+            return;
+        }
+        var opening = new Opening(peers, (ServerCallStreamObserver<OpenScanResponse>) response);
+        if (map.numbered()) {
+            openScanOfCollection(opening, request, response);
             return;
         }
         ScanQuery query;
@@ -451,11 +506,101 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
             response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
             return;
         }
-        if (refused(request.hasRoute() ? request.getRoute() : null, null, response)) {
+        if (!refused(request.hasRoute() ? request.getRoute() : null, null, response)) {
+            openScan(opening, WholeScan.of(query), response);
+        }
+    }
+
+    /** What ends if the client leaves. gRPC lets a call have a handler for that only before the service returns. */
+    private static final class Opening {
+        private final SnapshotPeers peers;
+        private final ServerCallStreamObserver<OpenScanResponse> call;
+        private final AtomicReference<CompletableFuture<List<SnapshotRouter.Part>>> search = new AtomicReference<>();
+        private final AtomicReference<List<SnapshotRouter.Part>> given = new AtomicReference<>();
+
+        Opening(SnapshotPeers peers, ServerCallStreamObserver<OpenScanResponse> call) {
+            this.peers = peers;
+            this.call = call;
+            // Also while the answer is on its way out. If it had left before the client did, only the lease ends its views.
+            call.setOnCancelHandler(this::end);
+        }
+
+        CompletableFuture<List<SnapshotRouter.Part>> begin(WholeScan scan, Duration longest) {
+            var begun = peers.acquire(scan, longest);
+            search.set(begun);
+            if (call.isCancelled()) {
+                end();
+            }
+            return begun;
+        }
+
+        /** Whether the client is there to take them. */
+        boolean give(List<SnapshotRouter.Part> parts) {
+            given.set(parts);
+            // Not the context: gRPC cancels it after it has called the handler.
+            if (call.isCancelled()) {
+                end();
+                return false;
+            }
+            return true;
+        }
+
+        private void end() {
+            var begun = search.get();
+            if (begun != null) {
+                begun.cancel(false);
+            }
+            var unknown = given.getAndSet(null);
+            if (unknown != null) {
+                // The client does not know them.
+                peers.giveBack(unknown);
+            }
+        }
+    }
+
+    private void openScanOfCollection(Opening opening, OpenScanRequest request, StreamObserver<OpenScanResponse> response) {
+        var start = request.getStart();
+        if (isOtherCluster(start.getClusterIncarnation(), response)
+                || refused(request.hasRoute() ? request.getRoute() : null, null, response)) {
             return;
         }
+        try {
+            // Before anything waits for it.
+            ScanQuery.of(start);
+            if (start.getCollection().size() != CollectionDefinition.IDENTITY_BYTES) {
+                throw new IllegalArgumentException("A scan names its collection by the 16 bytes of the ID");
+            }
+            if (start.getPartition().size() > CollectionDefinition.MAX_KEY_BYTES) {
+                throw new IllegalArgumentException("A partition has at most " + CollectionDefinition.MAX_KEY_BYTES + " bytes");
+            }
+        } catch (IllegalArgumentException invalid) {
+            response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
+            return;
+        }
+        var context = Context.current();
+        // Any copy will do: a group that does not know the collection yet has no keys of it, and its part is empty.
+        collections.find(start.getCollection()).whenComplete((collection, failure) -> context.run(() -> {
+            if (context.isCancelled()) {
+                return;
+            }
+            if (failure != null) {
+                response.onError(PointRpcService.requestFailure(failure));
+                return;
+            }
+            final WholeScan scan;
+            try {
+                scan = WholeScan.of(collection, start);
+            } catch (IllegalArgumentException invalid) {
+                response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
+                return;
+            }
+            openScan(opening, scan, response);
+        }));
+    }
+
+    private void openScan(Opening opening, WholeScan scan, StreamObserver<OpenScanResponse> response) {
         var result = OpenScanResponse.newBuilder().setMapEpoch(map.epoch()).setMapDigest(map.digest());
-        if (query.empty()) {
+        if (scan.empty()) {
             response.onNext(result.build());
             response.onCompleted();
             return;
@@ -471,47 +616,35 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
             response.onError(unavailable(new SnapshotRouter.SnapshotUnavailable("The deadline leaves no time")));
             return;
         }
-        var intervals = SnapshotPeers.parts(map, query);
-        var search = peers.acquire(query, longest);
-        var given = new AtomicReference<List<SnapshotRouter.Part>>();
-        Runnable takeBack = () -> {
-            var unknown = given.getAndSet(null);
-            if (unknown != null) {
-                peers.giveBack(unknown);
-            }
-        };
-        // Also while the answer is on its way out. If it had left before the client did, only the lease ends its views.
-        var call = (ServerCallStreamObserver<OpenScanResponse>) response;
-        call.setOnCancelHandler(() -> {
-            search.cancel(false);
-            takeBack.run();
-        });
-        search.whenComplete((parts, failure) -> context.run(() -> {
+        var intervals = scan.parts(map);
+        opening.begin(scan, longest).whenComplete((parts, failure) -> context.run(() -> {
             if (failure != null) {
-                if (!call.isCancelled()) {
+                if (!opening.call.isCancelled()) {
                     response.onError(unavailable(failure));
                 }
                 return;
             }
-            given.set(parts);
-            // Not the context: gRPC cancels it after it has called the handler.
-            if (call.isCancelled()) {
-                // The client does not know them.
-                takeBack.run();
+            if (!opening.give(parts)) {
                 return;
             }
-            for (var part : parts) {
-                var interval = intervals.get(part.group());
-                var answer = ScanPart.newBuilder().setGroupId(bytes(part.group())).setNode(part.node())
-                        .setToken(part.token());
-                if (interval.lower() != null) {
-                    answer.setLower(interval.lower());
+            var byGroup = new java.util.HashMap<UUID, SnapshotRouter.Part>();
+            parts.forEach(part -> byGroup.put(part.group(), part));
+            // The ranges of a collection can lie in the groups in any order, and the rows come in the order of the keys.
+            intervals.forEach((group, interval) -> {
+                var part = byGroup.get(group);
+                var answer = ScanPart.newBuilder().setGroupId(bytes(group)).setNode(part.node()).setToken(part.token());
+                if (map.numbered()) {
+                    answer.setGroup(map.number(group));
                 }
-                if (interval.upper() != null) {
-                    answer.setUpper(interval.upper());
+                var bounds = scan.shownBounds(interval);
+                if (bounds.lower() != null) {
+                    answer.setLower(bounds.lower());
+                }
+                if (bounds.upper() != null) {
+                    answer.setUpper(bounds.upper());
                 }
                 result.addParts(answer);
-            }
+            });
             response.onNext(result.build());
             response.onCompleted();
         }));

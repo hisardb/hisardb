@@ -119,6 +119,11 @@ final class PlacementNodeProcess implements AutoCloseable {
         return answer(60);
     }
 
+    /** In a cluster whose map is for collections. */
+    io.github.hisardb.v1.CollectionServiceGrpc.CollectionServiceBlockingStub collections() {
+        return io.github.hisardb.v1.CollectionServiceGrpc.newBlockingStub(channel);
+    }
+
     PointServiceGrpc.PointServiceBlockingStub stub() {
         return PointServiceGrpc.newBlockingStub(channel);
     }

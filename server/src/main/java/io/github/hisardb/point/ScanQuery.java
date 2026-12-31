@@ -8,8 +8,10 @@ import java.util.Comparator;
  * The interval and page size of a scan (ADR 0004). Keys compare as unsigned bytes. The lower bound is inclusive and
  * the upper bound exclusive; a null bound is unbounded on that side. Equal bounds describe an empty interval, which
  * needs no view. Reversed bounds are invalid.
+ *
+ * @param collection the identity of the one that the stored keys belong to, or null in a map without collections
  */
-record ScanQuery(ByteString lower, ByteString upper, int limit) {
+record ScanQuery(ByteString lower, ByteString upper, int limit, ByteString collection) {
     /** 2 MiB hold this many rows of up to 123 bytes with their framing; larger rows fill a page before (M2-07). */
     static final int MAX_ROWS = 16_384;
     static final Comparator<ByteString> ORDER = ByteString.unsignedLexicographicalComparator();
@@ -23,6 +25,10 @@ record ScanQuery(ByteString lower, ByteString upper, int limit) {
         if (lower != null && upper != null && ORDER.compare(lower, upper) > 0) {
             throw new IllegalArgumentException("Scan lower bound must not exceed its upper bound");
         }
+    }
+
+    ScanQuery(ByteString lower, ByteString upper, int limit) {
+        this(lower, upper, limit, null);
     }
 
     /** Validates a request's start message. Every field rule here is an invalid-argument rejection. */

@@ -287,6 +287,11 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
      */
     @Override
     public void scan(ScanRequest request, StreamObserver<ScanResponse> response) {
+        scan(request, () -> ScanQuery.of(request.getStart()), response);
+    }
+
+    /** @param interval the one of a request that starts a scan. Refuses one that is invalid */
+    void scan(ScanRequest request, Supplier<ScanQuery> interval, StreamObserver<ScanResponse> response) {
         if (hasNoMap(request.hasRoute(), response)) {
             return;
         }
@@ -314,7 +319,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         try {
             switch (request.getPositionCase()) {
                 case START -> {
-                    var query = ScanQuery.of(request.getStart());
+                    var query = interval.get();
                     start = true;
                     if (query.empty()) {
                         // An empty interval needs neither consensus nor a view.
@@ -419,7 +424,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
      */
     private static ScanPages.Page read(RatisPointNode node, PageRead read, ScanRegistry.Captured view, boolean first) {
         try {
-            var page = read.read();
+            var page = node.shown(view.query(), read.read());
             if (!(first && page.terminal())) {
                 try {
                     node.requireScanTerm(view);

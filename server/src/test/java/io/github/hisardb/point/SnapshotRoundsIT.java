@@ -193,7 +193,7 @@ class SnapshotRoundsIT {
             for (int host = 0; host < 3; host++) {
                 cluster.isolate(host, stopped);
             }
-            var both = peers.get(1).acquire(interval(stopped - 1, 2), Duration.ofSeconds(3));
+            var both = peers.get(1).acquire(WholeScan.of(interval(stopped - 1, 2)), Duration.ofSeconds(3));
             check(cluster, peers.get(1), 0, GROUPS - 1);
             var unavailable = assertThrows(ExecutionException.class, () -> both.get(10, TimeUnit.SECONDS));
             assertInstanceOf(SnapshotRouter.SnapshotUnavailable.class, unavailable.getCause());
@@ -306,7 +306,7 @@ class SnapshotRoundsIT {
         synchronized (written) {
             before = written.clone();
         }
-        var parts = node.acquire(interval(from, count), SnapshotRouter.LONGEST).get(20, TimeUnit.SECONDS);
+        var parts = node.acquire(WholeScan.of(interval(from, count)), SnapshotRouter.LONGEST).get(20, TimeUnit.SECONDS);
         assertEquals(cluster.groups.subList(from, from + count).stream().map(group -> group.getGroupId().getUuid())
                 .toList(), parts.stream().map(SnapshotRouter.Part::group).toList(), "in the order of the map");
         var read = new ArrayList<Integer>();

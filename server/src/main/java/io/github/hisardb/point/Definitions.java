@@ -121,6 +121,26 @@ final class Definitions {
                 : "A scan leaves the part of this group of the " + definition;
     }
 
+    /**
+     * Why a scan over several groups must not read the interval in {@code group}, or null. A group that does not know the
+     * collection yet has no keys of it: a write needs the definition before it in the log. So there is nothing to object.
+     */
+    String objectionToView(ScanQuery query, int group) {
+        if (query.collection() == null || query.lower() == null || query.upper() == null
+                || query.lower().size() < CollectionDefinition.PREFIX_BYTES) {
+            return "A scan has to stay in one collection";
+        }
+        int number = CollectionDefinition.number(query.lower());
+        var definition = byNumber.get(number);
+        if (definition == null && byIdentity.get(query.collection()) == null) {
+            // Nothing but the end of the number itself comes after its keys.
+            return ScanQuery.ORDER.compare(query.upper(), CollectionDefinition.end(group, number)) <= 0 ? null
+                    : "A scan leaves the collection with the number " + number;
+        }
+        return definition == null || !definition.identity().equals(query.collection())
+                ? "This group knows another collection under the number " + number : objection(query, group);
+    }
+
     static byte[] key(int number) {
         return ByteBuffer.allocate(RocksPointStore.DEFINITION_PREFIX.length + Integer.BYTES)
                 .put(RocksPointStore.DEFINITION_PREFIX).putInt(number).array();

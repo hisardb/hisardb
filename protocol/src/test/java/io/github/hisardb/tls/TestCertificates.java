@@ -1,4 +1,4 @@
-package io.github.hisardb.point;
+package io.github.hisardb.tls;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;

@@ -17,7 +17,7 @@ service PointService {
   rpc Put(PutRequest) returns (PutResponse);
   rpc Get(GetRequest) returns (GetResponse);
   rpc Delete(DeleteRequest) returns (DeleteResponse);
-  // Pages through one consistent view of an ordered key interval. Internal in M1 until scan budgets are set.
+  // Pages through one consistent view of an interval of keys that lies in one group.
   rpc Scan(ScanRequest) returns (ScanResponse);
   // Takes one snapshot of an interval over all its groups. Returns a token for each group.
   rpc OpenScan(OpenScanRequest) returns (OpenScanResponse);
@@ -106,24 +106,39 @@ message ScanRequest {
   optional Route route = 3;
 }
 
-// The interval and page size of a new scan. Keys compare as unsigned bytes.
+// The interval and page size of a new scan. Keys compare as unsigned bytes. The bounds are
+//   whole keys in an ordered collection;
+//   sort keys in a hashed one, if the partition is set. The scan then reads this partition;
+//   not allowed in a hashed one without a partition. The scan then reads the whole collection, ordered by the first two
+//   bytes of the hash, the length and the bytes of the partition, and the sort key.
 message ScanStart {
-  // Inclusive lower bound. Unset means no lower bound. A set bound holds 1 to 1024 bytes.
+  // Inclusive lower bound. Unset means no lower bound. A set bound holds 1 to 1024 bytes, together with the partition.
   optional bytes lower = 1;
-  // Exclusive upper bound. Unset means no upper bound. A set bound holds 1 to 1024 bytes.
+  // Exclusive upper bound. Unset means no upper bound. A set bound holds 1 to 1024 bytes, together with the partition.
   optional bytes upper = 2;
   // Rows per page, 1 to 16384. Every page of the scan uses it. A page also ends before 2 MiB, so rows of more than
   // about 120 bytes reach that first.
   uint32 limit = 3;
+  // The cluster's 16-byte incarnation.
+  bytes cluster_incarnation = 4;
+  // The 16-byte ID of the collection.
+  bytes collection = 5;
+  optional bytes partition = 6;
+  // Only for Scan, and always there: the number of the group that holds the interval. If it reaches over several groups,
+  // Scan refuses it, and OpenScan reads it.
+  optional uint32 group = 7;
 }
 
 message ScanRow {
+  // In a hashed collection the sort key.
   bytes key = 1;
   bytes value = 2;
+  // Only in the scan of a whole hashed collection.
+  optional bytes partition = 3;
 }
 
 message ScanResponse {
-  // Rows in ascending unsigned byte order of their keys.
+  // Rows in the order that ScanStart describes.
   repeated ScanRow rows = 1;
   // Its absence ends the scan. A page with a continuation can hold fewer rows than the limit, or none: a page can
   // end by time, usually over many deleted values, before it knows whether another row follows.
@@ -149,13 +164,15 @@ message OpenScanResponse {
 
 message ScanPart {
   bytes group_id = 1;
-  // The part of the interval in this group. Unset as in ScanStart.
+  // The part of the interval in this group. Unset as in ScanStart, and always in a hashed collection.
   optional bytes lower = 2;
   optional bytes upper = 3;
   // The ID of the node that holds the view. Only it can read the part.
   string node = 4;
   // The continuation of the first Scan request of this part.
   bytes token = 5;
+  // The number of the group.
+  uint32 group = 6;
 }
 
 // Says that the client still needs views on this node, without reading a page. A view ends 30 seconds after the last

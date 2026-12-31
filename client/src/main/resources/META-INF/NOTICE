@@ -1,0 +1,16 @@
+HisarDB client
+Copyright 2026 The HisarDB Authors
+
+This product is licensed under the Apache License, Version 2.0 (see META-INF/LICENSE).
+
+It contains these libraries. Their classes are unchanged but for the names of their packages, which begin with
+io.github.hisardb.client.internal here:
+
+- gRPC Java, Copyright The gRPC Authors, Apache License 2.0
+- Netty and netty-tcnative, as gRPC repackages them, Copyright The Netty Project, Apache License 2.0
+  (see META-INF/NOTICE.txt). The native libraries contain BoringSSL (see META-INF/license/LICENSE.boringssl.txt)
+  and code of Apache Tomcat Native (see META-INF/license/LICENSE.tomcat-native.txt)
+- Protocol Buffers, Copyright Google Inc., BSD 3-Clause License (see META-INF/license/LICENSE.protobuf.txt)
+- Guava, Copyright The Guava Authors, Apache License 2.0
+- Gson, Copyright Google Inc., Apache License 2.0
+- PerfMark, Copyright Carl Mastrangelo and Google LLC, Apache License 2.0

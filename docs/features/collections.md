@@ -1,8 +1,6 @@
 # Collections
 
-A cluster is founded with a fixed number of data groups. Programs create **collections** while it runs, and all collections share the groups. Every key belongs to a collection. The decisions are in [ADR 0016](../adr/0016-collections.md).
-
-**Scans of collections do not exist yet.** They are the next task ([M3-15](../BACKLOG.md)). Until then a node answers Scan, OpenScan, RenewScan and CloseScan with `UNIMPLEMENTED`.
+A cluster is founded with a fixed number of data groups. Programs create **collections** while it runs, and all collections share the groups. Every key belongs to a collection. The decisions are in [ADR 0016](../adr/0016-collections.md), and those about the Java library in [ADR 0017](../adr/0017-java-client.md).
 
 ## The two kinds
 
@@ -11,23 +9,29 @@ A cluster is founded with a fixed number of data groups. Programs create **colle
 | A key is | One value of 1 to 1,024 bytes | A partition key of at least 1 byte and a sort key, which may be empty. Together 1,024 bytes at most |
 | Where it lies | In ranges whose bounds you give at the creation | The hash of the partition key decides |
 | In order are | All keys | The keys inside a partition |
+| A scan reads | Any interval of keys | An interval inside a partition, or the whole collection |
 
 **The kind, the bounds and the name never change,** and a collection cannot be deleted yet. A cluster holds 1,000 at most, with 64 KiB for the definition of one and 4 MiB for all. Collections are not isolated from each other: they share the log, the memory and the disk of a group.
 
 ## In Java
 
-The module `hisardb-client` needs Java 17 or later. [Connecting a client](connecting.md) explains the certificates.
+The module `hisardb-client` needs Java 17 or later and nothing else: its jar brings its own Protobuf and gRPC, which do not meet those of your program. [Connecting a client](connecting.md) explains the certificates.
 
 ```java
-try (var nodes = new NodeChannels(Map.of("node-a", "a.example:7500", "node-b", "b.example:7500"), tls)) {
-    var cluster = new HisarDbClient(nodes, incarnation);
+try (var cluster = HisarDbClient.open(Map.of("node-a", "a.example:7500", "node-b", "b.example:7500"), tls, incarnation)) {
     var limit = Duration.ofSeconds(10);
 
-    var orders = cluster.createOrdered("orders", List.of(ByteString.copyFromUtf8("m")), limit);
-    orders.put(Key.of(ByteString.copyFromUtf8("a-17")), value, limit);
+    var orders = cluster.createOrdered("orders", List.of(Bytes.utf8("m")), limit);
+    orders.put(Key.of(Bytes.utf8("a-17")), Bytes.utf8("two shirts"), limit);
 
     var users = cluster.createHashed("users", limit);
-    Optional<ByteString> name = users.get(Key.of(ByteString.copyFromUtf8("user-5"), ByteString.copyFromUtf8("name")), limit);
+    Optional<Bytes> name = users.get(Key.of(Bytes.utf8("user-5"), Bytes.utf8("name")), limit);
+
+    try (var rows = users.scan(ScanRange.partition(Bytes.utf8("user-5")).prefix(Bytes.utf8("order-")), limit)) {
+        while (rows.hasNext()) {
+            Row row = rows.next();
+        }
+    }
 }
 ```
 
@@ -37,12 +41,28 @@ try (var nodes = new NodeChannels(Map.of("node-a", "a.example:7500", "node-b", "
 - **If a write fails, look at `outcomeUnknown()`.** If it is true, the write may have happened or may still happen. It covers every time that the same object was sent, also by other threads. For a creation it covers only that call. To be able to go on, make the write with `newPut` or `newDelete` and give the same object to `send` again. That works for 60 seconds after it was made.
 - `reason()` has the reason of the last node, for programs.
 
+### Scans
+
+| Range | Reads |
+| --- | --- |
+| `ScanRange.all()` | The whole collection. An ordered one comes in the order of its keys. A hashed one comes partition by partition, in no useful order of the partitions |
+| `ScanRange.all().from(a).to(b)` | An ordered collection from `a` to before `b` |
+| `ScanRange.partition(p)` | One partition of a hashed collection. `from`, `to` and `prefix` are then about sort keys |
+| `.prefix(x)` | Keys that begin with `x` |
+| `.pageRows(n)` | How many rows are fetched at once, 1,000 if you say nothing |
+
+- **All rows are from one moment,** which lies between the first `hasNext()` and its answer. Writes after it do not appear.
+- **A range over several groups needs `OpenScan`, which is off by default** until it has been measured on real machines ([M3-06](../BACKLOG.md)). The scan fails with `SNAPSHOTS_DISABLED` then. That concerns a whole hashed collection, and an interval that reaches over a bound of an ordered one. The library does not read the groups one after another in its place, because the rows would be from several moments.
+- If a group gets another leader, or a limit ends the scan, it fails with `SCAN_RESTART_REQUIRED`. Drop the rows that you have and scan again. If that happens before the first row, the scan begins again by itself.
+- The time that you give limits each wait for rows. The nodes end a scan after 10 minutes, whatever its reader does.
+- Close a scan that you do not read to the end. It holds old versions of rows on the nodes.
+
 ## In another language
 
 Use the stubs of [collections.proto](../../protocol/src/main/proto/hisardb/v1/collections.proto) and [point.proto](../../protocol/src/main/proto/hisardb/v1/point.proto).
 
 1. Create or describe the collection. Only the leader of group 0 answers. Keep the answer: it never changes.
-2. Compute the group of each key as `point.proto` says, and put its number into the request, with the ID of the collection and the incarnation of the cluster.
+2. Compute the group of each key as `point.proto` says, and put its number into the request, with the ID of the collection and the incarnation of the cluster. The same holds for a `Scan`: its range has to lie in the group that it names. `OpenScan` names none, and any node takes it.
 3. Ask any node. `UNAVAILABLE` with the trailer `hisardb-leader` names the node to ask instead.
 4. After `COLLECTION_UNKNOWN` ask `DescribeCollection` with the ID before you give up. Only that answer is final.
 
@@ -50,7 +70,7 @@ Use the stubs of [collections.proto](../../protocol/src/main/proto/hisardb/v1/co
 
 ## When nodes are away
 
-A group learns a collection with the first request for it, from any copy that it reaches, and keeps it in its own log. After that it needs no other group.
+A group learns a collection with the first request for it, from any copy that it reaches, and keeps it in its own log. After that it needs no other group. Only `OpenScan` makes no group learn anything: one that does not know the collection has no rows of it.
 
 | What happens | Existing collections | Creating |
 | --- | --- | --- |
@@ -75,6 +95,13 @@ A group learns a collection with the first request for it, from any copy that it
 | What the library makes of refusals: when it asks again, and when the outcome stays unknown, also over several calls and threads | `HisarDbClientTest` |
 | Creators and first requests while each of three node processes is killed once | `NodeProgramIT` |
 | The client and the nodes compute the same group, for up to 65,536 groups | `GroupsTest` |
-| The library in a program with Java 17, while certificates change | `NodeProgramIT` |
+| A program with nothing but the jar of the library and Java 17, while certificates change | `NodeProgramIT` |
+| Random ranges of two collections with the same keys against a model, in ordered ranges whose groups are in another order, in partitions, and as a whole | `CollectionScanIT` |
+| A scan stays at its moment, also in a group that learns the collection meanwhile. Groups that never used it have no rows and learn nothing from `OpenScan` | `CollectionScanIT` |
+| A group that knows another collection under the number gives no view | `CollectionScanIT`, `DefinitionsTest` |
+| A change of the leader, a slow reader, a forgotten scan, a client that leaves, wrong requests | `CollectionScanIT` |
+| Writes over several groups and scans of old and new collections have one order, while nodes die or stand still, the network is cut, voters move and a disk is lost | `SnapshotHistoryStormIT` |
+| What the library makes of lost views, pages without an answer and `OpenScan` that is off | `HisarDbScanTest` |
+| All rows of a collection after two voters were replaced and nodes restarted | `NodeProgramIT` |
 
-**Not covered yet:** a power loss at each step, histories over several collections with faults, and the memory for 1,000 collections ([M3-16](../BACKLOG.md)).
+**Not covered yet:** a power loss at each step, histories with equal keys in several collections, and the memory for 1,000 collections ([M3-16](../BACKLOG.md)).
