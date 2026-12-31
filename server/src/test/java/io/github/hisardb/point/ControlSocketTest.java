@@ -89,6 +89,34 @@ class ControlSocketTest {
         }
     }
 
+    /** The exit code takes no place away from a line that waits already. */
+    @Test
+    void asManyLinesAsMayWaitArriveBeforeTheExitCode() throws Exception {
+        var taken = new CountDownLatch(1);
+        var said = new CountDownLatch(1);
+        // More than a socket takes, so the node waits in the middle of this line and all others wait behind it.
+        String large = "x".repeat(20_000_000);
+        try (var socket = ControlSocket.open(directory, (command, say, gone) -> {
+            say.accept(large);
+            assertTrue(taken.await(20, TimeUnit.SECONDS));
+            IntStream.range(0, ControlSocket.MAX_WAITING_LINES).forEach(line -> say.accept("line " + line));
+            said.countDown();
+            return 7;
+        }); var caller = send("talk")) {
+            assertTrue(caller.read(ByteBuffer.allocate(3)) > 0);
+            taken.countDown();
+            assertTrue(said.await(20, TimeUnit.SECONDS));
+            Thread.sleep(300);
+            var heard = new java.io.BufferedReader(new java.io.InputStreamReader(
+                    java.nio.channels.Channels.newInputStream(caller), StandardCharsets.UTF_8)).lines().toList();
+            assertEquals(ControlSocket.MAX_WAITING_LINES + 2, heard.size());
+            for (int line = 0; line < ControlSocket.MAX_WAITING_LINES; line++) {
+                assertEquals("> line " + line, heard.get(line + 1));
+            }
+            assertEquals("exit 7", heard.getLast());
+        }
+    }
+
     @Test
     void anErrorIsAnAnswerToo() throws Exception {
         try (var socket = ControlSocket.open(directory, (command, say, gone) -> {

@@ -36,8 +36,8 @@ public final class ControlSocket implements AutoCloseable {
     private static final String SAYS = "> ";
     private static final String ENDS = "exit ";
     private static final int MAX_COMMAND = 1024;
-    /** What a caller has not read yet. More is dropped. */
-    private static final int MAX_WAITING_LINES = 10_000;
+    /** What a caller has not read yet. A command that says more is not heard until there is room again. */
+    static final int MAX_WAITING_LINES = 10_000;
     private static final System.Logger LOG = System.getLogger(ControlSocket.class.getName());
 
     /** Runs a command. It tells {@code say} what happens and returns the exit code. {@code gone}: nobody listens any more. */
@@ -110,31 +110,28 @@ public final class ControlSocket implements AutoCloseable {
                 gone.set(true);
             });
             // A caller that lives but does not read must not hold up the command, which may keep others waiting.
-            var lines = new LinkedBlockingQueue<String>(MAX_WAITING_LINES);
+            // The limit holds for what the command says. How it ends has to arrive, and must not take the place of a line.
+            var lines = new LinkedBlockingQueue<String>();
             var writer = Thread.ofVirtual().name("hisardb-command-answers").start(() -> write(lines, out));
             int status;
             try {
-                status = commands.run(command.toString(), text -> text.lines().forEach(line -> lines.offer(SAYS + line)),
-                        gone::get);
+                status = commands.run(command.toString(), text -> text.lines().forEach(line -> {
+                    if (lines.size() < MAX_WAITING_LINES) {
+                        lines.add(SAYS + line);
+                    }
+                }), gone::get);
             } catch (Throwable failed) {
                 LOG.log(System.Logger.Level.WARNING, "The command '" + command + "' failed", failed);
-                addLast(lines, SAYS + String.valueOf(failed.getMessage()).replace('\n', ' '));
+                lines.add(SAYS + String.valueOf(failed.getMessage()).replace('\n', ' '));
                 status = 1;
             }
-            addLast(lines, ENDS + status);
+            lines.add(ENDS + status);
             writer.join();
         } catch (InterruptedException impossible) {
             Thread.currentThread().interrupt();
         } catch (IOException gone) {
             // The caller went away.
             LOG.log(System.Logger.Level.DEBUG, "The caller of a command is gone", gone);
-        }
-    }
-
-    /** What must arrive if anything does. Others make room for it. */
-    private static void addLast(BlockingQueue<String> lines, String line) {
-        while (!lines.offer(line)) {
-            lines.poll();
         }
     }
 
