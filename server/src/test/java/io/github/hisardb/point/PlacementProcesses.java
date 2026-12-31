@@ -5,7 +5,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
+import io.github.hisardb.placement.CollectionDefinition;
 import io.github.hisardb.placement.KeyspaceMap;
+import io.github.hisardb.v1.CreateCollectionRequest;
+import io.github.hisardb.v1.HashedPartitions;
+import io.github.hisardb.v1.OrderedRanges;
 import io.github.hisardb.v1.Route;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -142,7 +146,7 @@ abstract class PlacementProcesses implements AutoCloseable {
         for (int node : which) {
             if (nodes.get(node) != null) {
                 count(node);
-                nodes.get(node).kill();
+                kill(node);
             }
         }
         TimeUnit.MILLISECONDS.sleep(pause);
@@ -158,6 +162,43 @@ abstract class PlacementProcesses implements AutoCloseable {
         for (var task : starting) {
             task.get(3, TimeUnit.MINUTES);
         }
+    }
+
+    void kill(int node) throws Exception {
+        nodes.get(node).kill();
+    }
+
+    /**
+     * Creates a collection with ranges in all groups, in an order that is drawn, or a hashed one. It asks under the same
+     * name until a node says that it exists, or until {@code ended}, and then there is none. The first group gives the
+     * numbers without a gap, and nobody else creates one, so the caller knows the {@code number}.
+     */
+    java.util.Optional<CollectionDefinition> create(int number, String name, boolean hashed, int first, java.util.Random random,
+            java.util.function.BooleanSupplier ended) throws Exception {
+        var request = CreateCollectionRequest.newBuilder().setClusterIncarnation(map.incarnation()).setName(name);
+        if (hashed) {
+            request.setHashed(HashedPartitions.getDefaultInstance());
+        } else {
+            var order = new ArrayList<>(IntStream.range(0, LETTERS.length()).boxed().toList());
+            Collections.shuffle(order, random);
+            request.setOrdered(OrderedRanges.newBuilder().addAllGroups(order).addAllBounds(IntStream.range(1,
+                    LETTERS.length()).mapToObj(i -> bytes(LETTERS.substring(i, i + 1))).toList()));
+        }
+        for (int node = first; !ended.getAsBoolean(); node = random.nextInt(count)) {
+            var process = nodes.get(node);
+            try {
+                var created = process.collections().withDeadlineAfter(2, TimeUnit.SECONDS)
+                        .createCollection(request.build()).getCollection();
+                return java.util.Optional.of(created.hasHashed()
+                        ? CollectionDefinition.hashed(number, created.getId(), name, created.getHashed().getGroups())
+                        : new CollectionDefinition(number, created.getId(), name, CollectionDefinition.Strategy.ORDERED,
+                                created.getOrdered().getBoundsList(), created.getOrdered().getGroupsList()));
+            } catch (StatusRuntimeException unanswered) {
+                requireUsual(process, unanswered, 0);
+                TimeUnit.MILLISECONDS.sleep(20);
+            }
+        }
+        return java.util.Optional.empty();
     }
 
     void start(int node) throws Exception {
@@ -302,7 +343,7 @@ abstract class PlacementProcesses implements AutoCloseable {
 
     /** The node loses for good what it has of the group, and gets a new voter of it. */
     void loseVoter(int group, int node, int pause) throws Exception {
-        nodes.get(node).kill();
+        kill(node);
         CheckpointStage.deleteTree(root(node).resolve(id(group)));
         TimeUnit.MILLISECONDS.sleep(pause);
         start(node);

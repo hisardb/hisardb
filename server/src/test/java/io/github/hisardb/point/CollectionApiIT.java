@@ -563,6 +563,45 @@ class CollectionApiIT {
         assertEquals("c1000", client.createHashed("c1000", LONG).name());
     }
 
+    /** An ID counts together with the stored key. Otherwise the second write would get the first one's answer and be lost. */
+    @Test
+    void oneMutationIdForTheSameKeyOfTwoCollectionsIsNoRepetition() throws Exception {
+        var one = client.createHashed("one", LONG);
+        var two = client.createHashed("two", LONG);
+        var key = partitionIn(one, 1);
+        long now = System.currentTimeMillis();
+        int suffix = 0;
+        for (var write : List.of("put", "delete")) {
+            var id = PointFaultCluster.uuidV7(now, ++suffix);
+            java.util.function.Consumer<HisarDbCollection> send = to -> {
+                try {
+                    var points = points(cluster.awaitLeader(1, -1));
+                    if (write.equals("put")) {
+                        points.put(PutRequest.newBuilder().setClusterIncarnation(cluster.incarnation).setMutationId(id)
+                                .setCollection(raw(to.id())).setGroup(1).setPartition(raw(key.partition()))
+                                .setKey(raw(key.key())).setValue(text("v")).build());
+                    } else {
+                        points.delete(io.github.hisardb.v1.DeleteRequest.newBuilder().setMutationId(id).setGroup(1)
+                                .setClusterIncarnation(cluster.incarnation).setCollection(raw(to.id()))
+                                .setPartition(raw(key.partition())).setKey(raw(key.key())).build());
+                    }
+                } catch (StatusRuntimeException refused) {
+                    throw refused;
+                } catch (Exception failed) {
+                    throw new AssertionError(failed);
+                }
+            };
+            two.put(key, bytes("of two"), LONG);
+            send.accept(one);
+            send.accept(one);
+            assertEquals(Optional.of(bytes("of two")), two.get(key, LONG));
+            send.accept(two);
+            var after = write.equals("put") ? Optional.of(bytes("v")) : Optional.<Bytes>empty();
+            assertEquals(after, one.get(key, LONG));
+            assertEquals(after, two.get(key, LONG));
+        }
+    }
+
     /** Only a mistake or a wrong restore can leave this behind. */
     @Test
     void aDefinitionForAnotherNumberOfGroupsIsNotTaken() throws Exception {

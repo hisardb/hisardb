@@ -9,11 +9,8 @@ import io.github.hisardb.point.SnapshotHistory.Write;
 import io.github.hisardb.placement.CollectionDefinition;
 import io.github.hisardb.placement.CollectionDefinition.Strategy;
 import io.github.hisardb.v1.CloseScanRequest;
-import io.github.hisardb.v1.CreateCollectionRequest;
 import io.github.hisardb.v1.GetRequest;
-import io.github.hisardb.v1.HashedPartitions;
 import io.github.hisardb.v1.OpenScanRequest;
-import io.github.hisardb.v1.OrderedRanges;
 import io.github.hisardb.v1.PutRequest;
 import io.github.hisardb.v1.ScanPart;
 import io.github.hisardb.v1.ScanRequest;
@@ -318,33 +315,10 @@ class SnapshotHistoryStormIT {
             check();
         }
 
-        /** Under the same name until a node says that it exists. */
         private void create(Random random) throws Exception {
-            String name = "c" + spaces.size();
-            var request = CreateCollectionRequest.newBuilder().setClusterIncarnation(map.incarnation()).setName(name);
-            if (spaces.size() % 2 == 1) {
-                request.setHashed(HashedPartitions.getDefaultInstance());
-            } else {
-                var order = new ArrayList<>(IntStream.range(0, LETTERS.length()).boxed().toList());
-                Collections.shuffle(order, random);
-                request.setOrdered(OrderedRanges.newBuilder().addAllGroups(order).addAllBounds(IntStream.range(1,
-                        LETTERS.length()).mapToObj(i -> bytes(LETTERS.substring(i, i + 1))).toList()));
-            }
-            for (int node = leading(0); !ended; node = random.nextInt(count)) {
-                var process = nodes.get(node);
-                try {
-                    var created = process.collections().withDeadlineAfter(2, TimeUnit.SECONDS)
-                            .createCollection(request.build()).getCollection();
-                    spaces.add(new Space("@" + name, created.hasHashed()
-                            ? CollectionDefinition.hashed(1, created.getId(), name, created.getHashed().getGroups())
-                            : new CollectionDefinition(1, created.getId(), name, Strategy.ORDERED,
-                                    created.getOrdered().getBoundsList(), created.getOrdered().getGroupsList())));
-                    return;
-                } catch (StatusRuntimeException unanswered) {
-                    requireUsual(process, unanswered, 0);
-                    TimeUnit.MILLISECONDS.sleep(20);
-                }
-            }
+            int number = spaces.size() + 1;
+            create(number, "c" + number, number % 2 == 0, leading(0), random, () -> ended)
+                    .ifPresent(made -> spaces.add(new Space("@" + made.name(), made)));
         }
 
         /** Mostly the newest one, which some groups do not know yet. */

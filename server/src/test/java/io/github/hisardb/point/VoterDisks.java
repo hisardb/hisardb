@@ -34,13 +34,17 @@ final class VoterDisks implements AutoCloseable {
      * and must never be killed. Fails without Linux and sudo.
      */
     static VoterDisks powerLoss(Path directory, int slots) throws IOException, InterruptedException {
+        return powerLoss(directory, slots, DEVICE_MEGABYTES);
+    }
+
+    static VoterDisks powerLoss(Path directory, int slots, int megabytes) throws IOException, InterruptedException {
         DiskFaultDevice.requireAvailable();
         var disks = new VoterDisks(directory);
         try {
             for (int slot = 0; slot < slots; slot++) {
                 Path mount = Files.createDirectory(directory.resolve("disk-" + slot));
                 disks.devices.put(slot, DiskFaultDevice.create(directory.resolve("disk-" + slot + ".img"), mount,
-                        DEVICE_MEGABYTES));
+                        megabytes));
             }
         } catch (IOException | InterruptedException | RuntimeException failure) {
             try {

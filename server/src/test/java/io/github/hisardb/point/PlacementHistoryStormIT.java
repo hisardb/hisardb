@@ -3,11 +3,14 @@ package io.github.hisardb.point;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.protobuf.ByteString;
+import io.github.hisardb.placement.CollectionDefinition;
 import io.github.hisardb.point.LinearizableHistory.Kind;
 import io.github.hisardb.point.LinearizableHistory.Operation;
 import io.github.hisardb.v1.DeleteRequest;
 import io.github.hisardb.v1.GetRequest;
 import io.github.hisardb.v1.PutRequest;
+import io.github.hisardb.v1.Route;
 import io.github.hisardb.v1.ScanRequest;
 import io.github.hisardb.v1.ScanStart;
 import io.grpc.StatusRuntimeException;
@@ -24,7 +27,9 @@ import java.util.Map;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
@@ -48,6 +53,8 @@ import org.junit.jupiter.params.provider.MethodSource;
  * {@code -Dhisardb.histories.seconds} work as for {@link PointHistoryStormIT}.
  */
 class PlacementHistoryStormIT {
+    /** With collections: requests go to the newest ones, which some groups do not know yet, and to the first two. */
+    private static final int USED_AT_ONCE = 4;
     private static final int SECONDS = Integer.getInteger("hisardb.histories.seconds", 60);
     /** From here on a run is long enough for the events that no fault forces. */
     private static final int LONG_RUN_SECONDS = 300;
@@ -93,8 +100,29 @@ class PlacementHistoryStormIT {
     @MethodSource("seeds")
     @Timeout(value = 4, unit = TimeUnit.HOURS)
     void everyGroupKeepsItsPromisesOnItsOwn(long seed) throws Exception {
-        System.out.println("PLACEMENT seed=" + seed + " seconds=" + SECONDS);
-        try (var run = new Run(directory, seed)) {
+        run(seed, false);
+    }
+
+    /**
+     * M3-16: the same with collections, which all have the same keys. A new one comes every few seconds, in turn an ordered
+     * and a hashed one, so creations and first requests meet the faults too. Every collection and key is a register of its
+     * own in the history, and each value is written once. So a row that shows up in another collection has no order.
+     */
+    @ParameterizedTest(name = "seed {0}")
+    @MethodSource("seeds")
+    @Timeout(value = 4, unit = TimeUnit.HOURS)
+    void equalKeysOfCollectionsStayApart(long seed) throws Exception {
+        run(seed, true);
+    }
+
+    /** Where the nodes keep their data, and what a kill leaves of it. */
+    VoterDisks disks(Path directory) throws Exception {
+        return VoterDisks.normal(directory);
+    }
+
+    private void run(long seed, boolean collections) throws Exception {
+        System.out.println("PLACEMENT seed=" + seed + " seconds=" + SECONDS + " collections=" + collections);
+        try (var disks = disks(directory); var run = new Run(directory, seed, collections, disks)) {
             try {
                 run.go();
             } catch (Exception | AssertionError failure) {
@@ -104,7 +132,14 @@ class PlacementHistoryStormIT {
         }
     }
 
+    /** A key of the history: the letter of its group, the number of its collection and the key that the client gives. */
+    private record Target(CollectionDefinition collection, String key, ByteString stored) {}
+
     private static final class Run extends PlacementProcesses {
+        private final VoterDisks disks;
+        private final List<CollectionDefinition> collections = new CopyOnWriteArrayList<>();
+        /** By the key of the history. Empty without collections. */
+        private final Map<String, Target> targets = new ConcurrentHashMap<>();
         private final long seed;
         private final Random random;
         private final ConcurrentLinkedQueue<Operation> history = new ConcurrentLinkedQueue<>();
@@ -114,16 +149,91 @@ class PlacementHistoryStormIT {
         private final Map<Fault, Integer> met = new EnumMap<>(Fault.class);
         private volatile boolean ended;
 
-        Run(Path directory, long seed) throws Exception {
-            super(directory, SECONDS + 1_200, 1);
+        Run(Path directory, long seed, boolean collections, VoterDisks disks) throws Exception {
+            super(directory, SECONDS + 1_200, 1, collections);
             this.seed = seed;
+            this.disks = disks;
             random = new Random(seed);
+        }
+
+        @Override
+        Path root(int node) {
+            return disks.parent(node).resolve("node-" + node);
+        }
+
+        @Override
+        void kill(int node) throws Exception {
+            super.kill(node);
+            disks.afterKill(node);
+        }
+
+        private void create(Random random) throws Exception {
+            int number = collections.size() + 1;
+            create(number, "c" + number, number % 2 == 0, random.nextInt(count), random, () -> ended)
+                    .ifPresent(collections::add);
+        }
+
+        /** One of the group. The same few keys are drawn for every collection. */
+        private String key(int group, String rest, Random random) {
+            if (!map.numbered()) {
+                return LETTERS.charAt(group) + "-" + rest;
+            }
+            while (true) {
+                int newest = collections.size() - 1;
+                int one = random.nextInt(USED_AT_ONCE + 2);
+                var collection = collections.get(one < 2 ? Math.min(one, newest) : Math.max(0, newest - (one - 2)));
+                String key = LETTERS.charAt(random.nextInt(LETTERS.length())) + "-" + rest;
+                var stored = collection.strategy() == CollectionDefinition.Strategy.ORDERED ? collection.stored(bytes(key))
+                        : collection.stored(bytes(key), ByteString.EMPTY);
+                if (CollectionDefinition.group(stored) == group) {
+                    String name = LETTERS.charAt(group) + "/" + collection.number() + "/" + key;
+                    targets.putIfAbsent(name, new Target(collection, key, stored));
+                    return name;
+                }
+            }
+        }
+
+        /** Adds what tells the key of the history to a request. */
+        private void address(String key, java.util.function.Consumer<ByteString> toKey,
+                java.util.function.Consumer<ByteString> toPartition,
+                java.util.function.BiConsumer<ByteString, Integer> toCollection) {
+            var target = targets.get(key);
+            if (target == null) {
+                toKey.accept(bytes(key));
+                return;
+            }
+            boolean hashed = target.collection().strategy() == CollectionDefinition.Strategy.HASHED;
+            toKey.accept(hashed ? ByteString.EMPTY : bytes(target.key()));
+            if (hashed) {
+                toPartition.accept(bytes(target.key()));
+            }
+            toCollection.accept(target.collection().identity(), group(key));
+        }
+
+        private String storedHex(String key) {
+            var target = targets.get(key);
+            return HexFormat.of().formatHex((target == null ? bytes(key) : target.stored()).toByteArray());
         }
 
         void go() throws Exception {
             startAll();
             bootstrap();
             var threads = new ArrayList<Thread>();
+            if (map.numbered()) {
+                create(random);
+                create(random);
+                var own = new Random(random.nextLong());
+                threads.add(Thread.ofPlatform().daemon().name("placement-creator").start(() -> {
+                    try {
+                        while (!ended) {
+                            TimeUnit.MILLISECONDS.sleep(2_000 + own.nextInt(4_000));
+                            create(own);
+                        }
+                    } catch (Throwable failed) {
+                        failure.compareAndSet(null, failed);
+                    }
+                }));
+            }
             for (int i = 0; i < ROAMING_CLIENTS + OWN_CLIENTS * LETTERS.length(); i++) {
                 int only = i < ROAMING_CLIENTS ? -1 : i % LETTERS.length();
                 threads.add(Thread.ofPlatform().daemon().name("placement-client-" + i)
@@ -158,7 +268,7 @@ class PlacementHistoryStormIT {
             var operations = List.copyOf(history);
             operations.stream().filter(operation -> operation.client().equals("last") && operation.value() != null)
                     .forEach(operation -> last.put(operation.key(), operation.value()));
-            for (int g = 0; g < LETTERS.length(); g++) {
+            for (int g = 0; g < LETTERS.length() && !map.numbered(); g++) {
                 int group = g;
                 var scanned = new TreeMap<String, String>();
                 until(() -> scan(group, scanned), "group " + group + " answers a scan");
@@ -190,8 +300,13 @@ class PlacementHistoryStormIT {
                     assertEquals(first, state, "the voters of group " + g + " hold the same state");
                 }
                 var values = new TreeMap<String, String>();
-                first.get("values").forEach((key, value) -> values.put(text(key), text(value)));
-                assertEquals(of(last, g), values, "group " + g + " holds the keys of its range and no other");
+                first.get("values").forEach((key, value) -> values.put(key, text(value)));
+                var expected = new TreeMap<String, String>();
+                of(last, g).forEach((key, value) -> expected.put(storedHex(key), value));
+                assertEquals(expected, values, "group " + g + " holds its own keys and no other");
+            }
+            if (map.numbered()) {
+                requireEqualKeys(operations);
             }
             long returns = oneLeaderPerTerm();
             System.out.println("PLACEMENT seed=" + seed + " moves to a preferred leader=" + returns);
@@ -204,6 +319,23 @@ class PlacementHistoryStormIT {
                     "no node died while a voter was replaced");
             assertTrue(unknown > 0 && resent.sum() > 0 && hints.sum() > 0, "outcomes were unknown, mutations were sent"
                     + " again and nodes named the leader");
+        }
+
+        /** That the run was worth something: the same key was written in several collections, also in one group. */
+        private void requireEqualKeys(List<Operation> operations) {
+            var written = new TreeMap<String, java.util.Set<String>>();
+            var inOneGroup = new TreeMap<String, java.util.Set<String>>();
+            operations.stream().filter(operation -> operation.kind() == Kind.PUT && operation.known()).forEach(put -> {
+                String key = targets.get(put.key()).key();
+                written.computeIfAbsent(key, any -> new TreeSet<>()).add(put.key());
+                inOneGroup.computeIfAbsent(put.key().charAt(0) + key, any -> new TreeSet<>()).add(put.key());
+            });
+            long several = written.values().stream().filter(places -> places.size() > 1).count();
+            long together = inOneGroup.values().stream().filter(places -> places.size() > 1).count();
+            System.out.println("PLACEMENT seed=" + seed + " collections=" + collections.size() + " keys=" + written.size()
+                    + " in several collections=" + several + " also in one group=" + together);
+            assertTrue(several > SECONDS / 2 && together > SECONDS / 4 && collections.size() > SECONDS / 10,
+                    "enough equal keys: " + several + ", " + together + " in " + collections.size() + " collections");
         }
 
         /** For each group the longest time without an acknowledged mutation, faults included. */
@@ -271,7 +403,7 @@ class PlacementHistoryStormIT {
                 case GROUP_WITHOUT_QUORUM -> withoutQuorum(group, pause);
                 case PURGE_WHILE_A_NODE_IS_AWAY -> {
                     int away = otherVoter(group, leaderOf(group));
-                    nodes.get(away).kill();
+                    kill(away);
                     long before = written(group, 0);
                     until(() -> written(group, 0) > before + 60, "the group writes what the node will miss");
                     until(() -> nodes.get(leaderOf(group)).ask("checkpoint " + id(group)).equals("ok"),
@@ -334,9 +466,11 @@ class PlacementHistoryStormIT {
             long start = now();
             var process = nodes.get(node);
             try {
-                var request = GetRequest.newBuilder().setKey(bytes(key));
+                var request = GetRequest.newBuilder();
+                address(key, request::setKey, request::setPartition, (collection, group) -> request
+                        .setClusterIncarnation(map.incarnation()).setCollection(collection).setGroup(group));
                 if ((start & 1) == 0) {
-                    request.setRoute(route(key));
+                    request.setRoute(routeOf(key));
                 }
                 var answer = process.stub().withDeadlineAfter(2, TimeUnit.SECONDS).get(request.build());
                 history.add(new Operation(key, Kind.GET, answer.hasValue() ? answer.getValue().toStringUtf8() : null,
@@ -412,11 +546,11 @@ class PlacementHistoryStormIT {
                 try {
                     while (!ended) {
                         int group = only >= 0 ? only : random.nextInt(LETTERS.length());
-                        String bucket = LETTERS.charAt(group) + "-" + now() / KEY_LIFE_NANOS;
+                        String bucket = Long.toString(now() / KEY_LIFE_NANOS);
                         int choice = random.nextInt(100);
                         if (choice < 25) {
                             // Nobody else writes this key, and no value of it is replaced before it was read.
-                            String own = bucket + "-own-" + name;
+                            String own = key(group, bucket + "-own-" + name, random);
                             boolean seen = false;
                             while (!seen && !ended) {
                                 seen = read(name, own, node(group), asked);
@@ -425,9 +559,9 @@ class PlacementHistoryStormIT {
                                 mutate(own, choice < 3);
                             }
                         } else if (choice < 55) {
-                            read(name, bucket + "-" + random.nextInt(KEYS), node(group), asked);
+                            read(name, key(group, bucket + "-" + random.nextInt(KEYS), random), node(group), asked);
                         } else {
-                            mutate(bucket + "-" + random.nextInt(KEYS), choice >= 90);
+                            mutate(key(group, bucket + "-" + random.nextInt(KEYS), random), choice >= 90);
                         }
                         if (acknowledged.size() > 5 && random.nextInt(4) == 0 && send(acknowledged.removeFirst())) {
                             // Acknowledged long ago: it must not take effect again.
@@ -470,13 +604,15 @@ class PlacementHistoryStormIT {
                 long start = now();
                 var mutationId = PointFaultCluster.uuidV7(System.currentTimeMillis(), id);
                 String value = delete ? null : name + "-" + id + "-" + "v".repeat(random.nextInt(400));
-                var put = PutRequest.newBuilder().setKey(bytes(key)).setClusterIncarnation(map.incarnation())
-                        .setMutationId(mutationId);
-                var removal = DeleteRequest.newBuilder().setKey(bytes(key)).setClusterIncarnation(map.incarnation())
-                        .setMutationId(mutationId);
+                var put = PutRequest.newBuilder().setClusterIncarnation(map.incarnation()).setMutationId(mutationId);
+                address(key, put::setKey, put::setPartition, (collection, group) -> put.setCollection(collection)
+                        .setGroup(group));
+                var removal = DeleteRequest.newBuilder().setClusterIncarnation(map.incarnation()).setMutationId(mutationId);
+                address(key, removal::setKey, removal::setPartition, (collection, group) -> removal.setCollection(collection)
+                        .setGroup(group));
                 if (random.nextBoolean()) {
-                    put.setRoute(route(key));
-                    removal.setRoute(route(key));
+                    put.setRoute(routeOf(key));
+                    removal.setRoute(routeOf(key));
                 }
                 var mutation = delete ? new Mutation(null, removal.build(), key, start)
                         : new Mutation(put.setValue(bytes(value)).build(), null, key, start);
@@ -493,12 +629,17 @@ class PlacementHistoryStormIT {
             }
         }
 
+        private Route routeOf(String key) {
+            return !map.numbered() ? route(key) : Route.newBuilder().setMapEpoch(map.epoch()).setMapDigest(map.digest())
+                    .setGroupId(HostRpcService.bytes(map.ranges().get(group(key)).groupId())).build();
+        }
+
         private static String text(String hex) {
             return new String(HexFormat.of().parseHex(hex), StandardCharsets.UTF_8);
         }
 
         Path keep() throws Exception {
-            return keep("placement-" + seed, history.stream().sorted(java.util.Comparator.comparingLong(Operation::start))
+            return keep("placement-" + (map.numbered() ? "collections-" : "") + seed, history.stream().sorted(java.util.Comparator.comparingLong(Operation::start))
                     .map(Operation::toString).toList());
         }
     }
