@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit;
  * last such sign. A scan that the program has forgotten without closing it gets no more signs.
  */
 final class Renewals implements AutoCloseable {
+    private static final System.Logger LOG = System.getLogger(Renewals.class.getName());
     /** Three signs can be lost. */
     private static final long EVERY_MILLIS = 7_000;
     private static final long DEADLINE_MILLIS = 5_000;
@@ -66,7 +67,11 @@ final class Renewals implements AutoCloseable {
         try {
             while (true) {
                 TimeUnit.MILLISECONDS.sleep(EVERY_MILLIS);
-                renew();
+                try {
+                    renew();
+                } catch (RuntimeException unexpected) {
+                    LOG.log(System.Logger.Level.WARNING, "Open scans were not renewed; the next round tries again", unexpected);
+                }
             }
         } catch (InterruptedException ending) {
             // The client is closed.

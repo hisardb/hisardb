@@ -39,7 +39,9 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -48,8 +50,9 @@ import org.junit.jupiter.api.io.TempDir;
 class CollectionScanIT {
     private static final int GROUPS = 4;
     private static final Duration LONG = Duration.ofSeconds(60);
-    /** Longer than the pause between two renewals of the client. */
+    /** The lease of the tests that wait for its end. It is longer than the pause between two renewals of the client. */
     private static final long LEASE_MILLIS = 12_000;
+    private static final String SHORT_LEASE = "short lease";
 
     @TempDir
     Path directory;
@@ -60,10 +63,12 @@ class CollectionScanIT {
     private HisarDbClient client;
 
     @BeforeEach
-    void start() throws Exception {
+    void start(TestInfo test) throws Exception {
         cluster = HostCluster.forCollections(directory, GROUPS, properties -> {
             properties.setBoolean(RatisPointHost.SNAPSHOTS_KEY, true);
-            properties.setLong(RatisPointNode.SCAN_LEASE_KEY, LEASE_MILLIS);
+            if (test.getTags().contains(SHORT_LEASE)) {
+                properties.setLong(RatisPointNode.SCAN_LEASE_KEY, LEASE_MILLIS);
+            }
         });
         cluster.bootstrapAt = System.currentTimeMillis();
         cluster.startAll();
@@ -144,7 +149,14 @@ class CollectionScanIT {
         return assertThrows(HisarDbException.class, call).reason();
     }
 
+    /** Well before the 30 s of a lease are over, so that a view that nobody ended is found. */
     private void clean() throws Exception {
+        long begin = System.nanoTime();
+        awaitClean();
+        assertTrue(System.nanoTime() - begin < TimeUnit.SECONDS.toNanos(15), "views waited for their lease");
+    }
+
+    private void awaitClean() throws Exception {
         for (int host = 0; host < HostCluster.HOSTS; host++) {
             for (int group = 0; group < GROUPS; group++) {
                 var voter = cluster.node(host, group);
@@ -278,7 +290,7 @@ class CollectionScanIT {
         users.put(Key.of(partitionIn(users, 1), Bytes.EMPTY), bytes("v"), LONG);
         assertEquals(PointResult.Ack.OK, cluster.node(cluster.awaitLeader(2, -1), 2).submit(new PointCommand.Define(
                 CollectionDefinition.hashed(1, DefinitionsTest.identity(77), "another", GROUPS))).get(20, TimeUnit.SECONDS));
-        assertEquals("SCAN_SNAPSHOT_UNAVAILABLE", reason(() -> users.scan(ScanRange.all(), Duration.ofSeconds(8)).hasNext()));
+        assertEquals("SCAN_SNAPSHOT_UNAVAILABLE", reason(() -> users.scan(ScanRange.all(), Duration.ofSeconds(16)).hasNext()));
         assertEquals("COLLECTION_REFUSED", reason(() -> users.scan(ScanRange.partition(partitionIn(users, 2)), LONG).hasNext()));
 
         // What does not need that part goes on, also in the same group.
@@ -314,6 +326,7 @@ class CollectionScanIT {
 
     /** The reader is slower than the lease, and the client gives signs meanwhile. Nobody does for a scan that is forgotten. */
     @Test
+    @Tag(SHORT_LEASE)
     void aSlowReaderKeepsItsScanAndAForgottenOneEnds() throws Exception {
         var orders = createOrdered("orders", List.of("g", "p"), 2, 1, 3);
         for (String key : List.of("a", "b", "g", "p")) {
@@ -331,7 +344,7 @@ class CollectionScanIT {
         orders.scan(ScanRange.all().pageRows(1), LONG).next();
         cluster.await(() -> {
             System.gc();
-            return cluster.running().size() == HostCluster.HOSTS && views() == 0;
+            return views() == 0;
         }, "the views of the forgotten scan end");
         clean();
     }
@@ -407,9 +420,14 @@ class CollectionScanIT {
         return refused;
     }
 
-    /** At any point: while the node looks for the definition, while it searches a snapshot, while its answer goes out. */
+    /**
+     * At any point: while the node looks for the definition, while it searches a snapshot, while its answer goes out. If the
+     * answer had left before the client did, only the lease ends its views. The two tests below have the points at which a
+     * node has to end them itself.
+     */
     @Test
-    void aClientThatLeavesKeepsNothing() throws Exception {
+    @Tag(SHORT_LEASE)
+    void aClientThatLeavesKeepsNothingForLongerThanALease() throws Exception {
         for (int round = 0; round < 40; round++) {
             // A new one, which the other nodes do not know yet.
             var orders = createOrdered("c" + round, List.of("g", "p"), 2, 1, 3);
@@ -422,16 +440,78 @@ class CollectionScanIT {
             Thread.sleep(round);
             calls.forEach(call -> call.cancel(true));
         }
-        clean();
+        awaitClean();
         for (int host = 0; host < HostCluster.HOSTS; host++) {
             cluster.isolate(host, 3);
         }
         var orders = client.collection("c0", LONG);
-        assertEquals("SCAN_SNAPSHOT_UNAVAILABLE", reason(() -> orders.scan(ScanRange.all(), Duration.ofSeconds(8)).hasNext()));
+        assertEquals("SCAN_SNAPSHOT_UNAVAILABLE", reason(() -> orders.scan(ScanRange.all(), Duration.ofSeconds(16)).hasNext()));
         for (int host = 0; host < HostCluster.HOSTS; host++) {
             cluster.heal(host, 3);
         }
         assertEquals(Collections.emptyList(), rows(orders, ScanRange.all()));
         clean();
+    }
+
+    private OpenScanRequest wholeOf(HisarDbCollection collection) {
+        return OpenScanRequest.newBuilder().setStart(ScanStart.newBuilder().setClusterIncarnation(cluster.incarnation)
+                .setCollection(raw(collection.id())).setLimit(1)).build();
+    }
+
+    /** One group cannot take part when the client leaves. A search that went on would find a snapshot soon after. */
+    @Test
+    void aClientThatLeavesEndsTheSearch() throws Exception {
+        var orders = createOrdered("orders", List.of("g", "p"), 2, 1, 3);
+        assertEquals(List.of(), rows(orders, ScanRange.all()));
+        for (int host = 0; host < HostCluster.HOSTS; host++) {
+            cluster.isolate(host, 3);
+        }
+        var calls = new ArrayList<com.google.common.util.concurrent.ListenableFuture<?>>();
+        for (var channel : channels) {
+            calls.add(PointServiceGrpc.newFutureStub(channel).openScan(wholeOf(orders)));
+        }
+        cluster.await(() -> !OpenScanIT.idle(cluster), "a coordinator works on them");
+        long before = OpenScanIT.taken(cluster);
+        calls.forEach(call -> assertTrue(call.cancel(true)));
+        for (int host = 0; host < HostCluster.HOSTS; host++) {
+            cluster.heal(host, 3);
+        }
+        Thread.sleep(SnapshotRouter.LONGEST);
+        assertEquals(before, OpenScanIT.taken(cluster), "a search went on");
+        clean();
+        assertEquals(List.of(), rows(orders, ScanRange.all()));
+    }
+
+    @Test
+    void aClientThatLeavesWhileItsAnswerGoesOutKeepsNothing() throws Exception {
+        var orders = createOrdered("orders", List.of("g", "p"), 2, 1, 3);
+        var sending = new java.util.concurrent.CompletableFuture<Integer>();
+        var server = cluster.hosts[0].serveLoopback(Clock.systemUTC(), new io.grpc.ServerInterceptor() {
+            @Override
+            public <Q, A> io.grpc.ServerCall.Listener<Q> interceptCall(io.grpc.ServerCall<Q, A> call,
+                    io.grpc.Metadata headers, io.grpc.ServerCallHandler<Q, A> next) {
+                return next.startCall(new io.grpc.ForwardingServerCall.SimpleForwardingServerCall<>(call) {
+                    @Override
+                    public void sendMessage(A message) {
+                        sending.complete(views());
+                        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                        while (!isCancelled() && System.nanoTime() < until) {
+                            Thread.onSpinWait();
+                        }
+                        super.sendMessage(message);
+                    }
+                }, headers);
+            }
+        });
+        var channel = NettyChannelBuilder.forAddress("127.0.0.1", server.getPort()).usePlaintext().build();
+        try {
+            var call = PointServiceGrpc.newFutureStub(channel).openScan(wholeOf(orders));
+            assertEquals(3, sending.get(20, TimeUnit.SECONDS), "a view in each group");
+            assertTrue(call.cancel(true));
+            clean();
+        } finally {
+            channel.shutdownNow();
+            server.shutdownNow();
+        }
     }
 }

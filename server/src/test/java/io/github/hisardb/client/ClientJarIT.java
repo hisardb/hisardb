@@ -25,6 +25,14 @@ class ClientJarIT {
                     && !name.startsWith("META-INF/")).toList());
             assertEquals(List.of(), names.stream().filter(name -> name.startsWith("META-INF/versions/")
                     && !name.contains("/" + INTERNAL)).toList());
+            // It can be unpacked where case does not matter: no name is there twice, or once as a file and once as a directory.
+            var files = new java.util.HashSet<String>();
+            names.forEach(name -> assertTrue(files.add(name.toLowerCase(java.util.Locale.ROOT)), name));
+            names.forEach(name -> {
+                for (int end = name.indexOf('/'); end >= 0; end = name.indexOf('/', end + 1)) {
+                    assertFalse(files.contains(name.substring(0, end).toLowerCase(java.util.Locale.ROOT)), name);
+                }
+            });
             // Whoever looks for a service by its real name must not find ours.
             var services = names.stream().filter(name -> name.startsWith("META-INF/services/")).toList();
             assertFalse(services.isEmpty());
@@ -39,7 +47,7 @@ class ClientJarIT {
             }
             for (String needed : List.of(INTERNAL + "google/protobuf/ByteString.class", INTERNAL + "v1/PutRequest.class",
                     "META-INF/native/libio_github_hisardb_client_internal_grpc_netty_shaded_netty_tcnative_linux_x86_64.so",
-                    "META-INF/LICENSE", "META-INF/NOTICE", "META-INF/license/LICENSE.protobuf.txt",
+                    "META-INF/LICENSE.txt", "META-INF/NOTICE", "META-INF/sbom/hisardb-client.cdx.json", "META-INF/license/LICENSE.protobuf.txt",
                     "META-INF/license/LICENSE.boringssl.txt")) {
                 assertTrue(names.contains(needed), needed);
             }

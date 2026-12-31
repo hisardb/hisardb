@@ -52,6 +52,7 @@ import java.util.function.Supplier;
  * proposed. The voter checks the range again before the proposal, and every voter at the apply.
  */
 final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
+    private static final System.Logger LOG = System.getLogger(HostRpcService.class.getName());
     /** The epoch of the map of the node that answered. */
     static final Metadata.Key<String> MAP_EPOCH = Metadata.Key.of("hisardb-map-epoch", Metadata.ASCII_STRING_MARSHALLER);
 
@@ -265,7 +266,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
                 response.onError(PointRpcService.requestFailure(failure));
                 return;
             }
-            serve.accept(learned);
+            answering(response, () -> serve.accept(learned), () -> {});
         }));
     }
 
@@ -587,15 +588,32 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
                 response.onError(PointRpcService.requestFailure(failure));
                 return;
             }
-            final WholeScan scan;
-            try {
-                scan = WholeScan.of(collection, start);
-            } catch (IllegalArgumentException invalid) {
-                response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
-                return;
-            }
-            openScan(opening, scan, response);
+            answering(response, () -> {
+                final WholeScan scan;
+                try {
+                    scan = WholeScan.of(collection, start);
+                } catch (IllegalArgumentException invalid) {
+                    response.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
+                    return;
+                }
+                openScan(opening, scan, response);
+            }, opening::end);
         }));
+    }
+
+    /** For what goes on after the method has returned: gRPC does not see an exception there, and the client would wait. */
+    private static void answering(StreamObserver<?> response, Runnable work, Runnable undo) {
+        try {
+            work.run();
+        } catch (RuntimeException unexpected) {
+            LOG.log(System.Logger.Level.ERROR, "A request failed unexpectedly", unexpected);
+            undo.run();
+            try {
+                response.onError(Status.INTERNAL.withDescription("The request failed unexpectedly").asRuntimeException());
+            } catch (IllegalStateException answered) {
+                // The answer was on its way.
+            }
+        }
     }
 
     private void openScan(Opening opening, WholeScan scan, StreamObserver<OpenScanResponse> response) {

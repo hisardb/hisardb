@@ -15,7 +15,7 @@ A cluster is founded with a fixed number of data groups. Programs create **colle
 
 ## In Java
 
-The module `hisardb-client` needs Java 17 or later and nothing else: its jar brings its own Protobuf and gRPC, which do not meet those of your program. [Connecting a client](connecting.md) explains the certificates.
+The module `hisardb-client` needs Java 17 or later and no other library: its jar brings its own Protobuf and gRPC, which do not meet those of your program. [Connecting a client](connecting.md) explains the certificates.
 
 ```java
 try (var cluster = HisarDbClient.open(Map.of("node-a", "a.example:7500", "node-b", "b.example:7500"), tls, incarnation)) {
@@ -53,9 +53,16 @@ try (var cluster = HisarDbClient.open(Map.of("node-a", "a.example:7500", "node-b
 
 - **All rows are from one moment,** which lies between the first `hasNext()` and its answer. Writes after it do not appear.
 - **A range over several groups needs `OpenScan`, which is off by default** until it has been measured on real machines ([M3-06](../BACKLOG.md)). The scan fails with `SNAPSHOTS_DISABLED` then. That concerns a whole hashed collection, and an interval that reaches over a bound of an ordered one. The library does not read the groups one after another in its place, because the rows would be from several moments.
-- If a group gets another leader, or a limit ends the scan, it fails with `SCAN_RESTART_REQUIRED`. Drop the rows that you have and scan again. If that happens before the first row, the scan begins again by itself.
+- If a group gets another leader, a node dies, or a limit ends the scan, it fails with `SCAN_RESTART_REQUIRED`. Drop the rows that you have and scan again. If that happens before the first row, the scan begins again by itself.
 - The time that you give limits each wait for rows. The nodes end a scan after 10 minutes, whatever its reader does.
 - Close a scan that you do not read to the end. It holds old versions of rows on the nodes.
+
+### In your program
+
+- Close the client when the program ends. Everything that waits then fails with `CLIENT_CLOSED`.
+- The embedded Netty uses native code for TLS. Java 24 and later print a warning about that unless the program starts with `--enable-native-access=ALL-UNNAMED`, or with the name of the module, `io.github.hisardb.client`.
+- The library connects to the nodes directly, also if the program has a proxy for the web.
+- It writes its log with `System.Logger`. The embedded Netty uses SLF4J or Log4j if the program has them.
 
 ## In another language
 

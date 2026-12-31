@@ -35,6 +35,7 @@ import java.util.function.Function;
  */
 public final class HisarDbClient implements AutoCloseable {
     static final String COLLECTION_UNKNOWN = "COLLECTION_UNKNOWN";
+    private static final String CLOSED = "CLIENT_CLOSED";
     private static final Metadata.Key<String> REASON = Metadata.Key.of("hisardb-reason", Metadata.ASCII_STRING_MARSHALLER);
     private static final Metadata.Key<String> LEADER = Metadata.Key.of("hisardb-leader", Metadata.ASCII_STRING_MARSHALLER);
     /** The group that decides which collections exist. */
@@ -62,6 +63,7 @@ public final class HisarDbClient implements AutoCloseable {
 
     /** Keeps the scans alive that are read slowly. */
     private final Renewals renewals;
+    private volatile boolean closed;
 
     /**
      * Connects with the first request, and not yet here.
@@ -90,11 +92,19 @@ public final class HisarDbClient implements AutoCloseable {
         return nodes.problem();
     }
 
-    /** Ends all requests, scans and connections. */
+    /** Ends all requests, scans and connections. Those that wait fail with the reason {@code CLIENT_CLOSED}. */
     @Override
     public void close() {
+        closed = true;
         renewals.close();
         nodes.close();
+    }
+
+    /** Without a connection every attempt would fail, and the caller would wait until its time is over. */
+    void requireOpen(Doubt doubt, Throwable last) {
+        if (closed) {
+            throw ended("The client is closed", CLOSED, doubt, last);
+        }
     }
 
     NodeChannels nodes() {
@@ -180,7 +190,10 @@ public final class HisarDbClient implements AutoCloseable {
         String node = leaders.get(group);
         int turn = ThreadLocalRandom.current().nextInt(names.size());
         long pause = PAUSE_MILLIS;
+        // The last failure that a node has given a reason for. One that only ran out of time says less.
+        StatusRuntimeException told = null;
         for (int failed = 0; ; ) {
+            requireOpen(doubt, told);
             if (node == null) {
                 node = names.get(turn++ % names.size());
             }
@@ -201,6 +214,8 @@ public final class HisarDbClient implements AutoCloseable {
             }
             var trailers = failure.getTrailers() == null ? new Metadata() : failure.getTrailers();
             String reason = reason(failure);
+            told = trailers.containsKey(REASON) || told == null || told.getTrailers() == null
+                    || !told.getTrailers().containsKey(REASON) ? failure : told;
             boolean full = FULL.contains(reason);
             boolean again = switch (failure.getStatus().getCode()) {
                 case UNAVAILABLE, DEADLINE_EXCEEDED, CANCELLED, INTERNAL, UNKNOWN, ABORTED -> true;
@@ -213,8 +228,7 @@ public final class HisarDbClient implements AutoCloseable {
             }
             if (!again) {
                 // One before it may have come through.
-                throw ended("Refused with " + reason + (failure.getStatus().getDescription() == null ? ""
-                        : ": " + failure.getStatus().getDescription()), reason, doubt, failure);
+                throw ended("Refused with " + said(failure), reason, doubt, failure);
             }
             if (reason.equals(COLLECTION_UNKNOWN)) {
                 requireExists(collection, until, doubt);
@@ -239,10 +253,16 @@ public final class HisarDbClient implements AutoCloseable {
                 pause = Math.min(2 * pause, MAX_PAUSE_MILLIS);
             }
             if (until - System.nanoTime() < LEAST_NANOS) {
-                throw ended("No answer in time. The last node, " + asked + ", said: " + failure.getStatus(), reason,
-                        doubt, failure);
+                throw ended("No answer in time. The last node was " + asked + ". What was said last: " + said(told),
+                        reason(told), doubt, told);
             }
         }
+    }
+
+    /** Without the cause, which the exception has already. */
+    static String said(StatusRuntimeException failure) {
+        var status = failure.getStatus();
+        return reason(failure) + (status.getDescription() == null ? "" : ": " + status.getDescription());
     }
 
     /** What the node said, or the name of the status. */

@@ -41,7 +41,7 @@ public final class ScanRange {
         return new ScanRange(Objects.requireNonNull(partition, "partition"), null, null, PAGE_ROWS);
     }
 
-    /** Begins with this key, or the first one after it. */
+    /** Begins with this key, or the first one after it. The nodes refuse a bound that is longer than a key can be. */
     public ScanRange from(Bytes first) {
         return new ScanRange(partition, Objects.requireNonNull(first, "first"), to, pageRows);
     }

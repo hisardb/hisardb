@@ -216,6 +216,43 @@ class HisarDbClientTest {
     }
 
     @Test
+    void theEndOfTheClientEndsAWriteWhoseOutcomeIsUnknown() throws Exception {
+        now(Status.UNAVAILABLE, null);
+        var write = collection.newPut(KEY, ID);
+        var waits = CompletableFuture.supplyAsync(() -> fails(write, LONG));
+        while (puts.size() < 3) {
+            Thread.sleep(5);
+        }
+        client.close();
+        var ended = waits.get(5, TimeUnit.SECONDS);
+        assertEquals("CLIENT_CLOSED", ended.reason());
+        assertTrue(ended.outcomeUnknown());
+        assertFalse(fails(collection.newPut(KEY, ID), LONG).outcomeUnknown(), "this one was never sent");
+    }
+
+    /** The last attempt often has little time left, and then only that is said about it. */
+    @Test
+    void theReasonOfANodeIsNotLostWhenTheTimeIsOver() {
+        say(Status.UNAVAILABLE, "NOT_LEADER");
+        says.add(new CompletableFuture<>());
+        var failed = fails(collection.newPut(KEY, ID), Duration.ofSeconds(1));
+        assertEquals("NOT_LEADER", failed.reason());
+        assertTrue(failed.outcomeUnknown(), "the last attempt may have come through");
+    }
+
+    /** Many programs set one for the web. It would not even know the names of the nodes. */
+    @Test
+    void aProxyOfTheProgramIsNotUsed() {
+        var before = java.net.ProxySelector.getDefault();
+        java.net.ProxySelector.setDefault(java.net.ProxySelector.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 9)));
+        try (var another = HisarDbClient.open(Map.of("a", "127.0.0.1:" + server.getPort()), null, ID)) {
+            assertEquals("c", another.collection("c", Duration.ofSeconds(10)).name());
+        } finally {
+            java.net.ProxySelector.setDefault(before);
+        }
+    }
+
+    @Test
     void aValueThatIsTooLargeIsNotSent() {
         say(OK, null);
         collection.put(KEY, Bytes.of(new byte[1 << 20]), LONG);

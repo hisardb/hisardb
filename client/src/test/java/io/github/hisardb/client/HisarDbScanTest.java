@@ -332,6 +332,113 @@ class HisarDbScanTest {
         assertTrue(took >= 300 && took < 5_000, "it took " + took + " ms");
     }
 
+    /** The node with the rest of the rows is gone, as after a crash. What a program has to do is the same. */
+    @Test
+    void aNodeThatDiesAfterARowEndsTheScan() {
+        open = turn -> parts("a=1", "b=2");
+        scan = token -> {
+            if (token.equals("1")) {
+                return page(null, "a");
+            }
+            throw Status.UNAVAILABLE.asRuntimeException();
+        };
+        try (var rows = ordered.scan(ScanRange.all(), Duration.ofSeconds(1))) {
+            rows.next();
+            var lost = assertThrows(HisarDbException.class, rows::hasNext);
+            assertEquals("SCAN_RESTART_REQUIRED", lost.reason());
+            assertTrue(lost.getMessage().contains("node b"), lost.getMessage());
+        }
+    }
+
+    /** Before the first row nothing is lost, so the scan does not wait for a node that says nothing. */
+    @Test
+    void aNodeThatSaysNothingIsLeftBeforeTheFirstRow() {
+        open = turn -> turn == 1 ? parts("a=1") : parts("b=2");
+        scan = token -> token.equals("1") ? null : page(null, "a");
+        long began = System.nanoTime();
+        try (var rows = ordered.scan(ScanRange.all(), LONG)) {
+            assertEquals(List.of("a"), keys(rows));
+        }
+        assertEquals(2, opens.size());
+        long took = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - began);
+        assertTrue(took >= 4 && took < 15, "it took " + took + " s");
+    }
+
+    /** A page and the word that its view has ended can cross. Only what is said about an unread view counts. */
+    @Test
+    void theEndOfAViewThatWasReadIsNoLoss() throws Exception {
+        var renewed = new java.util.concurrent.CountDownLatch(1);
+        open = turn -> parts("a=1", "b=2");
+        renew = token -> token.equals("1") ? RenewedScan.newBuilder().setEnded(RenewedScan.Ended.newBuilder()
+                .setReason("NO_SIGN")).build() : RenewedScan.newBuilder().setLive(RenewedScan.Live.getDefaultInstance()).build();
+        scan = token -> {
+            if (token.equals("1")) {
+                // The answer to the renewal overtakes this page.
+                client.renewals().renew();
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
+                }
+                renewed.countDown();
+                return page(null, "a");
+            }
+            return page(null, "z");
+        };
+        try (var rows = ordered.scan(ScanRange.all(), LONG)) {
+            assertEquals("a", rows.next().key().key().toUtf8());
+            assertTrue(renewed.await(0, TimeUnit.SECONDS));
+            // The token of a page that has been read since says nothing either.
+            renew = token -> RenewedScan.newBuilder().setLive(RenewedScan.Live.getDefaultInstance()).build();
+            assertEquals(List.of("z"), keys(rows));
+        }
+        assertEquals(1, opens.size());
+    }
+
+    /** The answer to a renewal comes when the scan has gone on to the next page of the same view. */
+    @Test
+    void aLateWordAboutAnEarlierPageIsNoLoss() throws Exception {
+        var go = new java.util.concurrent.CountDownLatch(1);
+        open = turn -> parts("a=1");
+        scan = token -> token.equals("1") ? page("2", "a") : token.equals("2") ? page("3", "b") : page(null, "c");
+        renew = token -> {
+            try {
+                assertTrue(go.await(20, TimeUnit.SECONDS));
+            } catch (InterruptedException interrupted) {
+                throw new AssertionError(interrupted);
+            }
+            return RenewedScan.newBuilder().setEnded(RenewedScan.Ended.newBuilder().setReason("NO_SIGN")).build();
+        };
+        try (var rows = ordered.scan(ScanRange.all(), LONG)) {
+            rows.next();
+            client.renewals().renew();
+            await(() -> renewals.size() == 1, "the renewal arrives");
+            // Another page of the view is fetched before its answer.
+            assertTrue(rows.hasNext());
+            go.countDown();
+            Thread.sleep(300);
+            assertEquals(List.of("b", "c"), keys(rows));
+        }
+    }
+
+    @Test
+    void theEndOfTheClientEndsWhoeverWaits() throws Exception {
+        open = turn -> parts("a=1");
+        scan = token -> token.equals("1") ? page("2", "a") : null;
+        var rows = ordered.scan(ScanRange.all(), LONG);
+        rows.next();
+        var waits = java.util.concurrent.CompletableFuture.supplyAsync(() -> assertThrows(HisarDbException.class, rows::hasNext));
+        await(() -> pages.contains("a:2"), "it waits for the next page");
+        long began = System.nanoTime();
+        client.close();
+        assertEquals("CLIENT_CLOSED", waits.get(20, TimeUnit.SECONDS).reason());
+        assertEquals("CLIENT_CLOSED", assertThrows(HisarDbException.class,
+                () -> ordered.scan(ScanRange.all(), LONG).hasNext()).reason());
+        assertEquals("CLIENT_CLOSED", assertThrows(HisarDbException.class,
+                () -> client.collection("hashed", LONG)).reason());
+        assertTrue(System.nanoTime() - began < TimeUnit.SECONDS.toNanos(5));
+    }
+
     @Test
     void whoeverMayNotReadSeveralGroupsHearsWhy() {
         open = turn -> {

@@ -39,7 +39,8 @@ import java.util.concurrent.TimeUnit;
  * <p>All rows are from one moment. The nodes keep that state for the scan, for 10 minutes at most, and give it up earlier if a
  * group changes its leader or a node is short of room. If that happens before the program has got a row, the scan begins again
  * by itself. Afterwards it cannot go on without mixing two moments, so it fails with the reason
- * {@code SCAN_RESTART_REQUIRED}. The program then drops the rows that it has and scans again.
+ * {@code SCAN_RESTART_REQUIRED}, also if the node with the next rows does not answer in time. The program then drops the
+ * rows that it has and scans again.
  */
 public final class HisarDbScan implements Iterator<Row>, AutoCloseable {
     private static final String RESTART = "SCAN_RESTART_REQUIRED";
@@ -63,6 +64,7 @@ public final class HisarDbScan implements Iterator<Row>, AutoCloseable {
         /** In key order. The first one is read, and the others wait. */
         private final Deque<View> open = new ArrayDeque<>();
         private String ended;
+        private ByteString endedToken;
 
         @Override
         public synchronized Map<String, List<ByteString>> views() {
@@ -76,6 +78,7 @@ public final class HisarDbScan implements Iterator<Row>, AutoCloseable {
             // A page may have come in between. Then the view has another token or was read to its end.
             if (open.stream().anyMatch(view -> view.token().equals(token))) {
                 ended = why;
+                endedToken = token;
             }
         }
 
@@ -89,7 +92,12 @@ public final class HisarDbScan implements Iterator<Row>, AutoCloseable {
 
         /** Replaces the first one, or takes it away if there is no next page. */
         synchronized void next(View next) {
-            open.removeFirst();
+            var read = open.removeFirst();
+            if (read.token().equals(endedToken)) {
+                // Its page has come all the same. If there is another one, its node says whether it has it.
+                ended = null;
+                endedToken = null;
+            }
             if (next != null) {
                 open.addFirst(next);
             }
@@ -103,6 +111,7 @@ public final class HisarDbScan implements Iterator<Row>, AutoCloseable {
             var all = List.copyOf(open);
             open.clear();
             ended = null;
+            endedToken = null;
             return all;
         }
     }
@@ -279,6 +288,7 @@ public final class HisarDbScan implements Iterator<Row>, AutoCloseable {
             }
         }
         if (views.first() != null) {
+            cluster.requireOpen(null, null);
             renewed = cluster.renewals().add(views);
         }
     }
@@ -291,6 +301,7 @@ public final class HisarDbScan implements Iterator<Row>, AutoCloseable {
         long patient = given ? until : Math.min(until, System.nanoTime() + PATIENCE_NANOS);
         long pause = PAUSE_MILLIS;
         while (true) {
+            cluster.requireOpen(null, null);
             try {
                 return PointServiceGrpc.newBlockingStub(node).withDeadlineAfter(
                         Math.max(1, Math.min(ATTEMPT_NANOS, patient - System.nanoTime())), TimeUnit.NANOSECONDS).scan(request);
@@ -309,15 +320,15 @@ public final class HisarDbScan implements Iterator<Row>, AutoCloseable {
                     throw restart(why == null ? "" : why, failed);
                 }
                 if (!again) {
-                    throw HisarDbClient.ended("Refused with " + reason + (failed.getStatus().getDescription() == null ? ""
-                            : ": " + failed.getStatus().getDescription()), reason, null, failed);
+                    throw HisarDbClient.ended("Refused with " + HisarDbClient.said(failed), reason, null, failed);
                 }
                 if (patient - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(pause)) {
-                    if (patient != until) {
-                        throw restart("node " + view.node() + " does not answer", failed);
+                    if (given || patient != until) {
+                        throw restart("the node " + view.node() + " gave no page in time: " + HisarDbClient.said(failed),
+                                failed);
                     }
-                    throw HisarDbClient.ended("No page in time. The node " + view.node() + " said: " + failed.getStatus(),
-                            reason, null, failed);
+                    throw HisarDbClient.ended("No page in time. The node " + view.node() + " said "
+                            + HisarDbClient.said(failed), reason, null, failed);
                 }
             }
             HisarDbClient.pause(pause, null);
@@ -326,7 +337,7 @@ public final class HisarDbScan implements Iterator<Row>, AutoCloseable {
     }
 
     private static HisarDbException restart(String why, Throwable cause) {
-        return new HisarDbException("The nodes have given up the state that the scan reads" + (why.isEmpty() ? "" : ": " + why)
+        return new HisarDbException("The state that the scan reads is lost" + (why.isEmpty() ? "" : ": " + why)
                 + ". Drop its rows and scan again", RESTART, false, cause);
     }
 }

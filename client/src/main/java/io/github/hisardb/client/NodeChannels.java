@@ -110,7 +110,8 @@ final class NodeChannels implements AutoCloseable {
         }
 
         private ManagedChannel open() {
-            var builder = NettyChannelBuilder.forAddress(host, port);
+            // A proxy that the program has set for the web is not a way to the nodes.
+            var builder = NettyChannelBuilder.forAddress(host, port).proxyDetector(address -> null);
             return (tls == null ? builder.usePlaintext() : builder.sslContext(tls.context()).overrideAuthority(node))
                     .build();
         }

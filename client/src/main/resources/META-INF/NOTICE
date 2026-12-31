@@ -1,10 +1,10 @@
 HisarDB client
 Copyright 2026 The HisarDB Authors
 
-This product is licensed under the Apache License, Version 2.0 (see META-INF/LICENSE).
+This product is licensed under the Apache License, Version 2.0 (see META-INF/LICENSE.txt).
 
-It contains these libraries. Their classes are unchanged but for the names of their packages, which begin with
-io.github.hisardb.client.internal here:
+It contains these libraries, with the versions in META-INF/sbom/hisardb-client.cdx.json. Their
+classes are unchanged but for the names of their packages, which begin with io.github.hisardb.client.internal here:
 
 - gRPC Java, Copyright The gRPC Authors, Apache License 2.0
 - Netty and netty-tcnative, as gRPC repackages them, Copyright The Netty Project, Apache License 2.0

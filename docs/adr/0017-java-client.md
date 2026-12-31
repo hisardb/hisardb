@@ -25,7 +25,7 @@
 
 **What it costs:**
 
-- **A security update of an embedded library needs a new release of the client.** A program cannot replace it. Scanners that look only at the POM do not see these libraries; `META-INF/maven` in the jar and `META-INF/NOTICE` name them.
+- **A security update of an embedded library needs a new release of the client.** A program cannot replace it. A scanner that looks only at the POM does not see these libraries. `META-INF/sbom/hisardb-client.cdx.json` in the jar lists them with their versions in the CycloneDX format, and a test compares it with what was embedded. We have not tried it with a scanner.
 - The jar has 19 MB. Most of it is Netty and its native code for TLS on Linux, macOS and Windows.
 - `META-INF/NOTICE` and the licenses of all of them are in the jar.
 
@@ -37,13 +37,13 @@
 
 - `collection.scan(range, within)` returns a `HisarDbScan`: an iterator that is closed. It fetches a page when `hasNext` needs one, so a range may be larger than the memory. `within` limits each wait for rows and not the whole scan.
 - **All rows are from one moment.** It lies between the first `hasNext` and its answer.
-- If the nodes give up that moment before the program has a row, the scan begins again by itself. After the first row it fails with `SCAN_RESTART_REQUIRED`, because going on would mix two moments.
+- If the nodes give up that moment before the program has a row, the scan begins again by itself. After the first row it fails with `SCAN_RESTART_REQUIRED`, because going on would mix two moments. It gives the same reason if the node with the next rows is gone and does not answer in time.
 - The library uses `Scan` for a range in one group, and `OpenScan` for one over several. **It never puts several scans together in place of a snapshot.** While the nodes have `OpenScan` turned off, such a range fails with `SNAPSHOTS_DISABLED`.
 - The library sends the signs that keep a scan alive while the program works on its rows. A scan that the program forgot gets none, and the nodes end it.
 
 ### 5. Errors
 
-`HisarDbException` has a reason as text, as the nodes give it, and tells whether the outcome of a write is unknown. The exception of gRPC stays its cause, for people who read a stack trace. Its class is an internal one, and programs must not look at it.
+`HisarDbException` has a reason as text, as the nodes give it, and tells whether the outcome of a write is unknown. The exception of gRPC stays its cause, for people who read a stack trace. Its class is an internal one, and programs must not look at it. After `close` everything that waits fails with `CLIENT_CLOSED`.
 
 ## How we check it
 
@@ -51,5 +51,6 @@
 | --- | --- |
 | No foreign type in the API | `PublicApiTest` |
 | No class, service or native library outside our own names, all licenses, no dependencies in the POM | `ClientJarIT` |
+| The list of embedded libraries is complete and has the right versions | `EmbeddedLibrariesTest` |
 | A program with nothing but the jar and Java 17 writes, reads and scans over TLS while its certificates change. Damaged classes with the names of Protobuf, gRPC, Guava and our stubs come first in its class path | `NodeProgramIT` |
 | The rules for scans | `HisarDbScanTest`, `CollectionScanIT` |

@@ -49,6 +49,17 @@
     </dependencies>
 
     <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+            </resource>
+            <resource>
+                <!-- The embedded libraries with their versions. A test compares it with the class path. -->
+                <directory>src/main/sbom</directory>
+                <targetPath>META-INF/sbom</targetPath>
+                <filtering>true</filtering>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <artifactId>maven-surefire-plugin</artifactId>
@@ -92,6 +103,9 @@
                                         <exclude>META-INF/proguard/**</exclude>
                                         <exclude>META-INF/services/reactor.blockhound.integration.BlockHoundIntegration</exclude>
                                         <exclude>META-INF/MANIFEST.MF</exclude>
+                                        <!-- The same text is in LICENSE.txt. Beside the directory "license" this name cannot
+                                             be unpacked where case does not matter. -->
+                                        <exclude>META-INF/LICENSE</exclude>
                                     </excludes>
                                 </filter>
                                 <filter>
