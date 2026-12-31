@@ -286,7 +286,13 @@ class CollectionsIT {
                 new byte[] {0, 0, 0, 0, 0, 9, 'x'}, new byte[] {1});
     }
 
-    private static Object field(Object of, String name) throws Exception {
+    static void set(Object of, String name, Object value) throws Exception {
+        var field = of.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(of, value);
+    }
+
+    static Object field(Object of, String name) throws Exception {
         var field = of.getClass().getDeclaredField(name);
         field.setAccessible(true);
         return field.get(of);

@@ -2006,13 +2006,20 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     }
 
     /** The page as clients see it. */
-    ScanPages.Page shown(ScanQuery query, ScanPages.Page page) {
+    ScanPages.Page shown(ScanQuery query, ScanPages.Page page) throws IOException {
         if (query.collection() == null || page.rows().isEmpty()) {
             return page;
         }
-        // A group that has rows of a collection has its definition, and keeps it.
-        return new ScanPages.Page(WholeScan.shown(definitions().get(query.collection()), query, page.rows()),
-                page.continuation());
+        // A group that has rows of a collection has its definition, and keeps it. A scan over several groups takes one
+        // without the definition for one without rows, so it must hear if that is wrong here.
+        var collection = definitions().get(query.collection());
+        if (collection == null) {
+            LOG.log(System.Logger.Level.ERROR, "Group " + groupId + " has rows of a collection that it does not know, so its"
+                    + " state is damaged. The scan is refused");
+            throw new CollectionCatalog.Refused(io.grpc.Status.FAILED_PRECONDITION, CollectionCatalog.COLLECTION_REFUSED,
+                    "Group " + groupId + " has rows of the collection and has lost its definition");
+        }
+        return new ScanPages.Page(WholeScan.shown(collection, query, page.rows()), page.continuation());
     }
 
     @Override

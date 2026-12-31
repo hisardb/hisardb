@@ -35,6 +35,7 @@ The node builds the stored key from the collection and the parts of the key. Whe
 | The group has not used the collection yet, and no copy of the definition is reached | `UNAVAILABLE` / `COLLECTION_NOT_REACHED` | The request was not proposed. Ask again. |
 | Too many requests wait for definitions | `RESOURCE_EXHAUSTED` / `COLLECTION_LOOKUPS_BUSY` | The request was not proposed. Back off. |
 | The group knows another collection under the same number, after a wrong restore | `FAILED_PRECONDITION` / `COLLECTION_REFUSED` | Stop. This collection cannot be used in this group. |
+| A scan over several groups met rows of the collection in a group that has lost its definition | `FAILED_PRECONDITION` / `COLLECTION_REFUSED` | Stop, and tell the operator: the state of the group is damaged. |
 | `group` is not the one that holds the key | `FAILED_PRECONDITION` / `WRONG_GROUP` | Nothing was proposed. The trailer `hisardb-group` has the right number, if the node knows it. |
 | The voter here does not lead the group | `UNAVAILABLE` / `NOT_LEADER` | Nothing was proposed. `hisardb-leader` names the leader, if it is known. |
 | A request other than a mutation is for another cluster | `FAILED_PRECONDITION` / `CLUSTER_MISMATCH` | Stop. |

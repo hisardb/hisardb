@@ -107,6 +107,7 @@ A group learns a collection with the first request for it, from any copy that it
 | A scan stays at its moment, also in a group that learns the collection meanwhile. Groups that never used it have no rows and learn nothing from `OpenScan` | `CollectionScanIT` |
 | A group that knows another collection under the number gives no view | `CollectionScanIT`, `DefinitionsTest` |
 | A change of the leader, a slow reader, a forgotten scan, a client that leaves, wrong requests | `CollectionScanIT` |
+| A group that lost the definition but still has rows never passes for one without rows, neither at once nor after a restart | `CollectionScanIT` |
 | Writes over several groups and scans of old and new collections have one order, while nodes die or stand still, the network is cut, voters move and a disk is lost | `SnapshotHistoryStormIT` |
 | What the library makes of lost views, pages without an answer and `OpenScan` that is off | `HisarDbScanTest` |
 | All rows of a collection after two voters were replaced and nodes restarted | `NodeProgramIT` |

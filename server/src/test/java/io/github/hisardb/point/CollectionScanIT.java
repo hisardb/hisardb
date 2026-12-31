@@ -72,6 +72,11 @@ class CollectionScanIT {
         });
         cluster.bootstrapAt = System.currentTimeMillis();
         cluster.startAll();
+        serve();
+    }
+
+    /** With new ports for clients, so with a new client. */
+    private void serve() throws Exception {
         var places = new HashMap<String, String>();
         cluster.peers.forEach(peer -> places.put(peer.getId().toString(), peer.getAddress()));
         for (var host : cluster.running()) {
@@ -80,7 +85,7 @@ class CollectionScanIT {
         places.clear();
         for (int host = 0; host < HostCluster.HOSTS; host++) {
             servers.add(cluster.hosts[host].serveLoopback(Clock.systemUTC()));
-            int port = servers.get(host).getPort();
+            int port = servers.getLast().getPort();
             places.put(cluster.id(host).toString(), "127.0.0.1:" + port);
             channels.add(NettyChannelBuilder.forAddress("127.0.0.1", port).usePlaintext().build());
         }
@@ -299,6 +304,70 @@ class CollectionScanIT {
         orders.put(Key.of(bytes("z")), bytes("2"), LONG);
         assertEquals(List.of("a", "z"), rows(orders, ScanRange.all()).stream().map(row -> row.key().key().toUtf8()).toList());
         clean();
+    }
+
+    /**
+     * What a group without the definition says about its rows is only as good as the reason for it: it has none, because a
+     * write needs the definition before it. Here that is not so. The scan fails, and no caller takes the rows for missing.
+     * After the next start the group says nothing at all.
+     */
+    @Test
+    void aGroupThatLostTheDefinitionButHasRowsNeverGivesAnEmptyPart() throws Exception {
+        var orders = createOrdered("orders", List.of("g", "p"), 2, 1, 3);
+        for (String key : List.of("a", "b", "g", "p")) {
+            orders.put(Key.of(bytes(key)), bytes("1"), LONG);
+        }
+        long written = cluster.node(cluster.awaitLeader(2, -1), 2).machine().getLastAppliedTermIndex().getIndex();
+        for (int host = 0; host < HostCluster.HOSTS; host++) {
+            var machine = cluster.node(host, 2).machine();
+            cluster.await(() -> machine.getLastAppliedTermIndex().getIndex() >= written, "every voter has the rows");
+            var store = CollectionsIT.field(machine, "store");
+            ((org.rocksdb.RocksDB) CollectionsIT.field(store, "db")).delete(
+                    (org.rocksdb.ColumnFamilyHandle) CollectionsIT.field(store, "metadata"), Definitions.key(1));
+            CollectionsIT.set(store, "definitions", Definitions.NONE);
+        }
+        long began = System.nanoTime();
+        for (var range : List.of(ScanRange.all(), ScanRange.all().pageRows(1), ScanRange.all().from(bytes("b")))) {
+            assertEquals("COLLECTION_REFUSED", reason(() -> rows(orders, range)));
+        }
+        assertTrue(System.nanoTime() - began < LONG.toNanos(), "asking again would not help");
+        assertEquals(List.of("g", "p"), keys(rows(orders, ScanRange.all().from(bytes("g")))));
+        // Where the group really has no row, the scan is right.
+        assertEquals(List.of("g", "p"), keys(rows(orders, ScanRange.all().from(bytes("c")))));
+        for (int host = 0; host < HostCluster.HOSTS; host++) {
+            assertEquals(List.of(), List.copyOf(cluster.node(host, 2).definitions().all()), "the scan taught it nothing");
+            cluster.node(host, 2).takeCheckpoint(30).orElseThrow();
+        }
+
+        client.close();
+        for (int host = 0; host < HostCluster.HOSTS; host++) {
+            servers.get(host).shutdownNow().awaitTermination(10, TimeUnit.SECONDS);
+            cluster.hosts[host].close();
+        }
+        for (int host = 0; host < HostCluster.HOSTS; host++) {
+            int at = host;
+            cluster.openHost(host);
+            cluster.hosts[host].announce(java.util.stream.IntStream.range(0, GROUPS)
+                    .mapToObj(group -> cluster.voter(at, group)).toList());
+            for (int group = 0; group < GROUPS; group++) {
+                var voter = cluster.voter(host, group);
+                if (group == 2) {
+                    var refused = assertThrows(java.io.IOException.class, () -> cluster.hosts[at].recover(voter));
+                    assertTrue(refused.getMessage().contains("does not know the collection with the number 1"),
+                            refused.getMessage());
+                } else {
+                    cluster.hosts[host].recover(voter);
+                }
+            }
+        }
+        serve();
+        var again = client.collection("orders", LONG);
+        assertEquals("SCAN_SNAPSHOT_UNAVAILABLE", reason(() -> again.scan(ScanRange.all(), Duration.ofSeconds(16)).hasNext()));
+        assertEquals(List.of("g", "p"), keys(rows(again, ScanRange.all().from(bytes("g")))), "the other groups serve");
+    }
+
+    private static List<String> keys(List<Row> rows) {
+        return rows.stream().map(row -> row.key().key().toUtf8()).toList();
     }
 
     @Test
