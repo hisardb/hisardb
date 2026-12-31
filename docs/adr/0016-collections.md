@@ -60,7 +60,7 @@ Every read and write is checked again when it is applied: the group knows the co
 
 **If it fails, the voter stops and stays down. The process and the other voters on the node go on.** The command has no effect on this voter and nobody is told that it had one.
 
-**This is the only exception from decision 1 of ADR 0008.** Everything else stops the process as before: a command that does not decode, has the wrong stamp or another group number, a failed check of stored rows, a gap in the log, and every I/O error, also one while this case is handled.
+**This is the only exception from decision 1 of ADR 0008.** Everything else stops the process as before: a command that does not decode, has the wrong stamp or another group number, a failed check of stored rows while a command is applied, a gap in the log, and every I/O error, also one while this case is handled.
 
 **A mark on the disk keeps the voter down.** Without it the voter would start again and again, take part in its group until it meets the command, confirm new entries for a leader that may be the wrong one, and let its log grow.
 
@@ -70,7 +70,7 @@ Every read and write is checked again when it is applied: the group knows the co
 | **It cannot be written** | An I/O error stops the process (ADR 0007). A full disk does not: the voter stays down as long as the process lives, and the next process meets the command again and tries to write again |
 | **Read** | At each start of the voter, before a rebuild and before it joins its group |
 | **Same version** | The voter does not start, whatever its image holds |
-| **Another version, newer or older** | It starts. If it meets such a command again, it writes a new mark |
+| **Another version, newer or older** | It starts. If it meets such a command again, it writes a new mark in the place of the old one. The version before may then try once more, too |
 | **Damaged** | The voter does not start |
 | **Removed** | By a voter of another version that has a published image at or after the command |
 | **Replaced by an operator** (ADR 0014) | The new voter has a directory of its own, without a mark |
@@ -79,12 +79,15 @@ Every read and write is checked again when it is applied: the group knows the co
 
 - The mark lies in the directory of the voter's range and not in that of a group. So it also holds when the range goes on to its next group.
 - A stopped voter still hears of later groups. Once its range has gone on without it, the operator can delete it.
+- From the command on the voter applies nothing. It closes a moment later, after the mark was synced. Until then it may still confirm entries that are durable in its log, or vote. That breaks nothing, because both concern only the log.
+- If a store fails the check at its opening, only that voter does not start, as with every store that cannot be opened.
 - The version is the one of the build. Two builds with the same version, for example of a snapshot, cannot be told apart.
 - The mark is removed a moment after the image was published, and not in one step with it. A stop between the two keeps the mark, and the next start of that version removes it.
 
 **Is it safe to take part again?** The maintainer asked for this.
 
-- **After a change of the version: yes.** For Raft the voter was only away: its term, vote and log are what they were. For the state, the check only says "go on" or "stop" and never changes what a command does. So two voters that go on have the same state, whatever versions they run. If the new version also refuses the command, the voter was in its group for one short time per version.
+- **After a change of the version: yes.** For Raft the voter was only away: its term, vote and log are what they were. For the state, the check only says "go on" or "stop" and never changes what a command does. So two voters that go on have the same state, whatever versions they run. **One condition:** the limits for the number and the size of definitions decide what a committed definition does. So they are part of the replicated state, and a version may change them only with a committed step that all voters of the group understand. If the new version also refuses the command, the voter was in its group for one short time per version.
+- **It does not always help.** If two voters stopped because the leader was the wrong one, the command is committed, and every correct version refuses it again. The group then stays unavailable. That is intended: nothing is confirmed on top of the mistake. But there is no tool for this case yet. It would need a version that knows this one entry and treats it the same way on all voters, or a recovery of the data. [M3-02](../BACKLOG.md) has to cover it.
 - **Because of a newer image alone: no.** For Raft it would be safe. But the image may come from the voter that made the mistake. It would bring the wrong row along, and the voter that had noticed would then confirm it. So an image does not end the mark. *(The comparison said that it would. This is stricter.)*
 - **After a change of the version, the leader may send an image that lies after the command,** because its log no longer reaches back. That is the same as for any voter that was away. Usually the voter meets the command again before, because its own log has it. But it can also learn first that it needs an image. So the image itself is checked, see below.
 

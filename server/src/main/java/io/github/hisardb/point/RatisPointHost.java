@@ -291,6 +291,8 @@ final class RatisPointHost implements AutoCloseable {
 
     private static RatisPointHost open(Path directory, RaftPeerId localId, int port, int voters, KeyspaceMap map,
             Consumer<RaftProperties> given, FailStop processStop) throws IOException {
+        // A build that does not know its version could not keep a voter down (ADR 0016), so it opens none.
+        SoftwareVersion.current();
         if (voters < 1 || voters > ProcessLimits.MAX_VOTERS) {
             throw new IllegalArgumentException("A node holds 1 to " + ProcessLimits.MAX_VOTERS + " voters, not "
                     + voters);
@@ -1503,8 +1505,7 @@ final class RatisPointHost implements AutoCloseable {
                 state = closed() ? State.CLOSED : State.STOPPED;
                 notifyAll();
             }
-            // Nobody has to leave room for its restart.
-            limits.restarts().ended(groupId());
+            limits.restarts().staysDown(groupId());
             LOG.log(System.Logger.Level.ERROR, "The voter of " + groupId() + " stays down. " + reason);
             return true;
         }
@@ -1520,7 +1521,11 @@ final class RatisPointHost implements AutoCloseable {
             }
             var base = serving.machine().publishedBase();
             if (base.isPresent()) {
-                range.passed(serving.machine().membership().number(), base.get().getIndex());
+                try {
+                    range.passed(serving.machine().membership().number(), base.get().getIndex());
+                } catch (IOException failed) {
+                    throw new IOException("Could not remove the mark of a voter that another version stopped", failed);
+                }
             }
         }
 

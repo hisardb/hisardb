@@ -20,7 +20,7 @@ record MismatchMark(long number, long term, long index, String version, String r
     static final String FILE = "voter-mismatch";
     private static final int MAGIC = 0x4853524d; // HSRM
     private static final int FORMAT = 1;
-    private static final int MAX_VERSION_BYTES = 256;
+    static final int MAX_VERSION_BYTES = 256;
     private static final int MAX_REASON_BYTES = 1_024;
     private static final int MAX_BYTES = 4 * Integer.BYTES + 3 * Long.BYTES + MAX_VERSION_BYTES + MAX_REASON_BYTES
             + Integer.BYTES;
@@ -70,7 +70,8 @@ record MismatchMark(long number, long term, long index, String version, String r
     }
 
     static void remove(Path root) throws IOException {
-        Files.delete(root.resolve(FILE));
+        // It may be gone already, if an operator removed it.
+        Files.deleteIfExists(root.resolve(FILE));
         StoreGenerations.syncDirectory(root);
     }
 

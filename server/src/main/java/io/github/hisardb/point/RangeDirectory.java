@@ -794,6 +794,8 @@ final class RangeDirectory implements AutoCloseable {
      */
     void keepDown(long number, long term, long index, String reason) throws IOException {
         synchronized (marking) {
+            // First, so that nothing that fails below lets the voter start again in this process.
+            staysDown = "It met a committed command that does not fit the definition of its collection. " + reason;
             var next = new MismatchMark(number, term, index, version, reason);
             staysDown = next.told();
             requireOpen();

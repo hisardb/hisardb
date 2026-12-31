@@ -19,7 +19,11 @@ import org.rocksdb.RocksIterator;
  * state of the group, so every voter has the same ones at the same position.
  */
 final class Definitions {
-    /** Collections of a cluster. A group knows a part of them. */
+    /**
+     * Collections of a cluster. A group knows a part of them. Both limits decide what a committed command does, so they
+     * are part of the replicated state. All voters of a group must have the same ones: with another limit in another
+     * version the voters of a rolling upgrade would come to different states. A change needs a committed step (ADR 0016).
+     */
     static final int MAX = 1_000;
     static final long MAX_BYTES = 4L << 20;
     static final Definitions NONE = new Definitions(Collections.emptyMap(), 0);

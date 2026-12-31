@@ -399,42 +399,119 @@ class CollectionsIT {
         assertTrue(Files.exists(mark(down)));
     }
 
-    /** Acceptance test 3. The one that goes on leads, so nobody confirms what the two others refuse. */
-    @Test
-    void ifTheLeaderIsTheWrongOneNothingIsConfirmed() throws Exception {
+    /** The two voters that follow refuse what the third one leads. Returns the leader. */
+    private int bothOthersRefuse(ByteString key) throws Exception {
         int leader = cluster.awaitLeader(A, -1);
         for (int host : new int[] {(leader + 1) % 3, (leader + 2) % 3}) {
             cluster.onApply(host, A, (term, index, command) -> {
-                if (command instanceof PointCommand.Put put && put.key().endsWith(text("wrong"))) {
+                if (command instanceof PointCommand.Put put && put.key().equals(key)) {
                     throw new Definitions.Mismatch("A test says so.");
                 }
             });
         }
         // They have it in their logs, so the leader may confirm it before they apply it. After that nobody confirms.
-        var first = orders.stored(text("a-wrong"));
         try {
-            var result = cluster.node(leader, A).submit(new PointCommand.Put(first, text("x"), cluster.incarnation,
+            var result = cluster.node(leader, A).submit(new PointCommand.Put(key, text("x"), cluster.incarnation,
                     PointFaultCluster.uuidV7(PointFaultCluster.NOW, ++suffix), PointFaultCluster.NOW)).get(6, TimeUnit.SECONDS);
             assertEquals(PointResult.Ack.OK, result);
         } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException unknown) {
             // Then the client does not know it.
         }
+        requireNoLeader(leader, key);
+        fillGroupB();
+        return leader;
+    }
+
+    private void requireNoLeader(int leader, ByteString key) throws Exception {
         awaitDown((leader + 1) % 3);
         awaitDown((leader + 2) % 3);
         cluster.await(() -> !cluster.node(leader, A).leads(), "the leader has no majority");
-        assertThrows(Exception.class, () -> cluster.node(leader, A).submit(new PointCommand.Get(first)).get(3, TimeUnit.SECONDS));
-        fillGroupB();
+        assertThrows(Exception.class, () -> cluster.node(leader, A).submit(new PointCommand.Get(key)).get(3, TimeUnit.SECONDS));
+    }
 
-        // A corrected version on both, and nothing is lost.
+    /** Acceptance test 3, if the two that stopped were wrong: a corrected version accepts the command. */
+    @Test
+    void ifTwoVotersWereWrongACorrectedVersionBringsTheGroupBack() throws Exception {
+        var key = orders.stored(text("a-wrong"));
+        int leader = bothOthersRefuse(key);
         for (int host : new int[] {(leader + 1) % 3, (leader + 2) % 3}) {
             cluster.onApply(host, A, null);
         }
         restart((leader + 1) % 3, NEXT);
         restart((leader + 2) % 3, NEXT);
-        written.put(first, text("x"));
+        written.put(key, text("x"));
         requireAll();
         cluster.lead(A, (leader + 1) % 3);
         requireAll(A, (leader + 1) % 3);
+    }
+
+    /**
+     * Acceptance test 3, if the leader was wrong: the command is committed, and every correct version refuses it. The
+     * group stays unavailable, and nobody confirms anything on top of the mistake.
+     */
+    @Test
+    void ifTheLeaderWasWrongTheGroupStaysDownWithEveryCorrectVersion() throws Exception {
+        var key = orders.stored(text("a-wrong"));
+        int leader = bothOthersRefuse(key);
+        for (String version : List.of(NEXT, "another")) {
+            restart((leader + 1) % 3, version);
+            restart((leader + 2) % 3, version);
+            requireNoLeader(leader, key);
+        }
+        fillGroupB();
+    }
+
+    /** One version after the other refuses the command. The mark is the one of the last, and the first tries once more. */
+    @Test
+    void theOldVersionTriesOnceMoreAfterTheNewOneStoppedToo() throws Exception {
+        int down = (cluster.awaitLeader(A, -1) + 1) % 3;
+        stopBy(down);
+        for (String version : new String[] {NEXT, null}) {
+            restart(down, version);
+            awaitDown(down);
+            String by = version == null ? SoftwareVersion.BUILT : version;
+            cluster.await(() -> MismatchMark.read(cluster.rangeRoot(down, A)).version().equals(by), "a mark of its own");
+        }
+        fill(3);
+        requireAll();
+    }
+
+    @Test
+    void aDamagedMarkKeepsTheVoterDown() throws Exception {
+        int down = (cluster.awaitLeader(A, -1) + 1) % 3;
+        stopBy(down);
+        cluster.onApply(down, A, null);
+        Files.write(mark(down), new byte[] {1, 2, 3});
+        restart(down, NEXT);
+        assertEquals(RatisPointHost.State.STOPPED, cluster.status(down, A).state());
+        assertTrue(cluster.status(down, A).failure().getMessage().contains("damaged"));
+        assertEquals(RatisPointHost.State.SERVING, cluster.status(down, B).state());
+        fill(3);
+        requireAll();
+    }
+
+    /** ADR 0007 has no exception, also not here. */
+    @Test
+    void anIoErrorWhileTheMarkIsWrittenStopsTheProcess() throws Exception {
+        int down = (cluster.awaitLeader(A, -1) + 1) % 3;
+        cluster.rangeSteps = (host, step) -> {
+            if (step == RangeDirectory.Step.STOPPING) {
+                throw new IOException("Input/output error");
+            }
+        };
+        restart(down, null);
+        cluster.awaitQuiet();
+        cluster.onApply(down, A, (term, index, command) -> {
+            if (command instanceof PointCommand.Put) {
+                throw new Definitions.Mismatch("A test says so.");
+            }
+        });
+        put(orders.stored(text("b")));
+        cluster.await(() -> !cluster.processStops.isEmpty(), "the process stops");
+        assertTrue(cluster.processStops.stream().allMatch(stop -> stop.startsWith(down + ": ")), cluster.processStops + "");
+        assertFalse(Files.exists(mark(down)));
+        cluster.processStops.clear();
+        cluster.rangeSteps = (host, step) -> {};
     }
 
     private void fillGroupB() throws Exception {

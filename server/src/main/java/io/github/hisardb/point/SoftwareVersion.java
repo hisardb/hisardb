@@ -20,8 +20,9 @@ final class SoftwareVersion {
     private static String read() {
         try (var in = SoftwareVersion.class.getResourceAsStream("software-version")) {
             String version = in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8).strip();
-            if (version.isEmpty() || version.contains("${")) {
-                throw new IllegalStateException("The build did not write its version");
+            if (version.isEmpty() || version.contains("${")
+                    || version.getBytes(StandardCharsets.UTF_8).length > MismatchMark.MAX_VERSION_BYTES) {
+                throw new IllegalStateException("The build did not write its version, or a longer one than fits: " + version);
             }
             return version;
         } catch (IOException failed) {

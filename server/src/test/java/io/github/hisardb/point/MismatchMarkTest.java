@@ -186,6 +186,32 @@ class MismatchMarkTest {
         }
     }
 
+    /** Nothing that goes wrong with the mark lets the voter start again in this process. */
+    @Test
+    void aMarkThatCannotBeMadeKeepsTheVoterDownToo() throws Exception {
+        new SuccessorDirectoryTest.Voter(root()).close();
+        SoftwareVersion.pretended = "v".repeat(MismatchMark.MAX_VERSION_BYTES + 1);
+        try (var range = open()) {
+            assertThrows(IllegalArgumentException.class, () -> range.keepDown(1, 4, 9, "Because."));
+            assertTrue(range.staysDown().endsWith("Because."));
+        }
+        assertFalse(Files.exists(file()));
+    }
+
+    @Test
+    void anOperatorMayHaveRemovedIt() throws Exception {
+        new SuccessorDirectoryTest.Voter(root()).close();
+        try (var range = open()) {
+            range.keepDown(1, 4, 9, "Because.");
+        }
+        SoftwareVersion.pretended = NEXT;
+        try (var range = open()) {
+            Files.delete(file());
+            range.passed(1, 9);
+            assertNull(range.mark());
+        }
+    }
+
     @Test
     void aStopAfterItWasRemoved() throws Exception {
         new SuccessorDirectoryTest.Voter(root()).close();

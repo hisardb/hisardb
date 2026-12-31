@@ -414,6 +414,16 @@ final class RestartRoom {
         }
     }
 
+    /** The voter was announced and will not start in this process. Nobody leaves room for it any more. */
+    synchronized void staysDown(RaftGroupId voter) {
+        ended(voter);
+        var entry = entries.get(voter);
+        if (entry != null && entry.announcedAt != null) {
+            entry.announcedAt = null;
+            changed();
+        }
+    }
+
     /** See the field. */
     synchronized long version() {
         return version;

@@ -56,6 +56,19 @@ class RestartRoomTest {
         return admitted;
     }
 
+    /** ADR 0016: a voter that must not start was announced with the others. */
+    @Test
+    void nobodyLeavesRoomForAVoterThatStaysDown() throws Exception {
+        long log = 100 * MIB;
+        room.announce(A, log);
+        room.announce(B, log);
+        free.set(room.need(log));
+        var second = waiting(B, log);
+        stillWaits(second);
+        room.staysDown(A);
+        second.get(10, TimeUnit.SECONDS);
+    }
+
     private static void stillWaits(CompletableFuture<?> start) throws InterruptedException {
         Thread.sleep(300);
         assertFalse(start.isDone());
