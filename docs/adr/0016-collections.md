@@ -1,6 +1,8 @@
 # ADR 0016 | Collections that share a fixed number of data groups
 
-**Status:** draft for the maintainer, December 31, 2026 (M3-12). **Nothing is decided or built.** If accepted, it replaces decision 1 of [ADR 0012](0012-placement-and-ownership.md) and the boundaries in its decision 3, and it needs a change of the [product baseline](../PRODUCT.md). It also changes when a request is refused for lack of space ([ADR 0006](0006-storage-failure-restart-and-disk-full.md) decision 4) or for the size of the log ([ADR 0009](0009-checkpoint-off-the-apply-path.md) decision C2), and the check of the log before a start. It takes the place of the [earlier proposal](../research/2026-12-31-partition-keys-and-generated-maps.md) of one form of key for each cluster. An independent review went over it twice. Its findings are included, the last ones without a third look, and what it did not check is [below](#how-we-would-check-it).
+**Status:** partly accepted, December 31, 2026 (M3-12). **Nothing is built.** The maintainer accepted [points 1, 4 and 5](#what-the-maintainer-decides): collections before the first release, deletion after it, and M3-06 in two parts. **Points 2 and 3 are open.** The maintainer asked for an alternative, and [the comparison](../research/2026-12-31-collections-on-demand.md) recommends it instead of the catalog that decisions 2 and 4 below describe. This text is brought in line after the decision.
+
+If accepted as a whole, it replaces decision 1 of [ADR 0012](0012-placement-and-ownership.md) and the boundaries in its decision 3, and it needs a change of the [product baseline](../PRODUCT.md). It also changes when a request is refused for lack of space ([ADR 0006](0006-storage-failure-restart-and-disk-full.md) decision 4) or for the size of the log ([ADR 0009](0009-checkpoint-off-the-apply-path.md) decision C2), and the check of the log before a start. It takes the place of the [earlier proposal](../research/2026-12-31-partition-keys-and-generated-maps.md) of one form of key for each cluster. An independent review went over it twice. Its findings are included, the last ones without a third look, and what it did not check is [below](#how-we-would-check-it).
 
 ## Recommendation
 
@@ -272,6 +274,8 @@ A group of its own would help only if collections could be created while a data 
 M3-09 (replacement by operators) does not depend on it. M3-01 (the package) needs only the number of groups, and should follow step 1.
 
 ## What the maintainer decides
+
+Accepted on December 31, 2026: 1, 4 and 5. Open: 2 and 3, see [the alternative](../research/2026-12-31-collections-on-demand.md#what-the-maintainer-decides).
 
 1. This model before the first release, instead of one form for each cluster.
 2. The catalog in the first data group, with a copy in every group.
