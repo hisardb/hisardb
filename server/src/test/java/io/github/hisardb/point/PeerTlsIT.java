@@ -11,6 +11,7 @@ import io.github.hisardb.v1.ClusterFoundingRequest;
 import io.github.hisardb.v1.EndGroupRequest;
 import io.github.hisardb.v1.FoundingRequest;
 import io.github.hisardb.v1.IdentifyRequest;
+import io.github.hisardb.v1.KnownCollectionRequest;
 import io.github.hisardb.v1.NewestGroupRequest;
 import io.github.hisardb.v1.NodeStatusRequest;
 import io.github.hisardb.v1.SnapshotAcquireRequest;
@@ -103,6 +104,8 @@ class PeerTlsIT {
         own.put(Replacement.END_GROUP, EndGroupRequest.newBuilder().setGroupId(group).setRequesterId(sender).build());
         own.put(Replacement.CHECK_IMAGE, CheckImageRequest.newBuilder().setGroupId(group).setRequesterId(sender).build());
         own.put(RangePlaces.EXCHANGE, io.github.hisardb.v1.RangePlaces.newBuilder().setNodeId(sender)
+                .setIncarnation(cluster.incarnation).setMapDigest(cluster.mapOf(0).digest()).build());
+        own.put(KnownCollection.FIND, KnownCollectionRequest.newBuilder().setRequesterId(sender)
                 .setIncarnation(cluster.incarnation).setMapDigest(cluster.mapOf(0).digest()).build());
         own.put(ClusterFounding.STEP, ClusterFoundingRequest.newBuilder().setRequesterId(sender).build());
         own.put(NodeStatus.ASK, NodeStatusRequest.newBuilder().setRequesterId(sender).build());
@@ -323,6 +326,33 @@ class PeerTlsIT {
             assertTrue(cluster.node(0, 0).division().getInfo().getCurrentTerm() < TERM && term < TERM, "nobody listened to the term");
             cluster.put(0, "0-a", "after", 2);
             assertEquals(List.of(), cluster.processStops);
+        }
+    }
+
+    /** M3-14: a node tells the definition of a collection only to a node of its cluster with the same map. */
+    @Test
+    void aCollectionIsToldOnlyToItsOwnCluster() throws Exception {
+        try (var cluster = HostCluster.forCollections(directory, 2, properties -> {})) {
+            cluster.startAll();
+            var definition = io.github.hisardb.placement.CollectionDefinition.hashed(1, DefinitionsTest.identity(1), "c", 2);
+            cluster.commit(0, new PointCommand.Define(definition));
+            cluster.awaitQuiet();
+            String asks = cluster.id(1).toString();
+            String told = cluster.id(0).toString();
+            var channel = channel(HostCluster.port(cluster.place(0)), HostCluster.issuer().issue(asks).make());
+            try {
+                var right = KnownCollectionRequest.newBuilder().setRequesterId(asks).setIncarnation(cluster.incarnation)
+                        .setMapDigest(cluster.mapOf(0).digest()).setCollection(definition.identity());
+                assertEquals(Status.Code.OK, call(channel, KnownCollection.FIND, right.build().toByteArray(), told));
+                for (var wrong : List.of(right.clone().setIncarnation(PointFaultCluster.newIncarnation()),
+                        right.clone().clearIncarnation(), right.clone().clearMapDigest(),
+                        right.clone().setMapDigest(ByteString.copyFrom(new byte[32])))) {
+                    assertEquals(Status.Code.FAILED_PRECONDITION,
+                            call(channel, KnownCollection.FIND, wrong.build().toByteArray(), told), wrong::toString);
+                }
+            } finally {
+                channel.shutdownNow();
+            }
         }
     }
 }
