@@ -535,11 +535,17 @@ final class RatisPointHost implements AutoCloseable {
      */
     Succession replace(Voter voter, java.util.UUID group, String gone, Duration limit)
             throws IOException, InterruptedException {
+        long until = System.nanoTime() + limit.toNanos();
+        return replace(voter, group, gone, () -> System.nanoTime() - until >= 0);
+    }
+
+    /** @param late whether the limit has ended, which stays so */
+    Succession replace(Voter voter, java.util.UUID group, String gone, java.util.function.BooleanSupplier late)
+            throws IOException, InterruptedException {
         if (map == null || voter.ownership() == null) {
             throw new IllegalArgumentException("Only a range of a keyspace map gets another voter");
         }
-        long until = System.nanoTime() + limit.toNanos();
-        java.util.function.BooleanSupplier over = () -> closed || System.nanoTime() - until >= 0;
+        java.util.function.BooleanSupplier over = () -> closed || late.getAsBoolean();
         var change = new Change(voter, group, gone, over);
         try (var turn = limits.replacements().take(over)) {
             while (turn != null && !over.getAsBoolean()) {
@@ -704,6 +710,9 @@ final class RatisPointHost implements AutoCloseable {
             return newest;
         }
 
+        /** What the voters said when all of them were asked last. The limit may end before the next round is over. */
+        private java.util.Map<String, String> said = java.util.Map.of();
+
         /** The voters that stay and did not say lately whether their image is whole. */
         private java.util.Set<String> silent = java.util.Set.of();
 
@@ -765,9 +774,14 @@ final class RatisPointHost implements AutoCloseable {
             var reasons = new java.util.LinkedHashMap<String, String>();
             var peers = newest == null ? voter.group() : newest.group();
             Throwable last = null;
+            boolean all = true;
             for (var peer : peers.getPeers()) {
-                if (over.getAsBoolean() || peer.getId().equals(localId)) {
+                if (peer.getId().equals(localId)) {
                     continue;
+                }
+                if (over.getAsBoolean()) {
+                    all = false;
+                    break;
                 }
                 try {
                     var done = Replacement.end(peer.getAddress(), voter.ownership(), voter.incarnation(), wish,
@@ -785,7 +799,14 @@ final class RatisPointHost implements AutoCloseable {
                     last = failed;
                 }
             }
-            waits("No voter of the group " + group + " could end it: " + reasons, last);
+            if (all) {
+                said = reasons;
+            } else {
+                // Whoever was not asked again may be the leader, which says what there is to do.
+                said.forEach(reasons::putIfAbsent);
+            }
+            waits(reasons.isEmpty() ? "The voters of the group " + group + " were not asked yet"
+                    : "No voter of the group " + group + " could end it: " + reasons, last);
             return false;
         }
     }

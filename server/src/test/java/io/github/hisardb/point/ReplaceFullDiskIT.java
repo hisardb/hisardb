@@ -86,6 +86,23 @@ class ReplaceFullDiskIT {
         }
     }
 
+    /** The leader has said that it has no room, and the limit ends {@code asked} looks at the clock later. */
+    private void saysWhyWhereverTheLimitEnds(int gone, int asked) throws Exception {
+        var said = new AtomicBoolean();
+        cluster.node(leader, A).storage().useProbe(() -> {
+            if (StackWalker.getInstance().walk(frames -> frames.anyMatch(
+                    frame -> frame.getMethodName().equals("hasRoomForNextGroup")))) {
+                said.set(true);
+            }
+            return NEED - 1;
+        });
+        var looks = new java.util.concurrent.atomic.AtomicInteger();
+        var waits = assertThrows(Replacement.Unfinished.class, () -> cluster.hosts[SPARE].replace(cluster.voter(SPARE, A),
+                cluster.groupId(A).getUuid(), cluster.id(gone).toString(),
+                () -> said.get() && looks.incrementAndGet() >= asked));
+        assertTrue(waits.getMessage().contains(cluster.id(leader) + "=has no room"), asked + ": " + waits.getMessage());
+    }
+
     private void goesOn(int gone) throws Exception {
         var step = replace(gone, Duration.ofSeconds(60));
         assertEquals(2, step.number());
@@ -153,6 +170,9 @@ class ReplaceFullDiskIT {
         free(other, 0);
         waitsForRoom((leader + 2) % 3, leader, other);
         waitsForRoom(other, leader);
+        for (int asked = 1; asked <= 5; asked++) {
+            saysWhyWhereverTheLimitEnds(other, asked);
+        }
         // Still below the reserve.
         free(leader, NEED + LOGS);
         goesOn(other);
