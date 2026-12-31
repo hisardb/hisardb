@@ -208,17 +208,27 @@ class CollectionsIT {
                 && cluster.node(SPARE, A).machine().definitions().all().size() == 3, "the new voter has the definitions");
     }
 
+    /** What the leader applies next is what is proposed next. Ratis adds entries of its own, so the log may grow. */
     @Test
     void aRequestThatDoesNotFitIsNotProposed() throws Exception {
         int leader = cluster.awaitLeader(A, -1);
-        long before = cluster.node(leader, A).logProgress().flushed();
+        var applied = new java.util.concurrent.CopyOnWriteArrayList<PointCommand>();
+        cluster.onApply(leader, A, (term, index, command) -> {
+            // Null is an entry of Ratis.
+            if (command != null) {
+                applied.add(command);
+            }
+        });
         for (var wrong : List.of(DefinitionsTest.ordered(9, 9).stored(text("a")), orders.stored(text("z")),
                 ByteString.copyFrom(new byte[] {0, 0, 0, 0, 0, 1, 'z'}))) {
             var refused = assertThrows(java.util.concurrent.ExecutionException.class,
                     () -> cluster.node(leader, A).submit(new PointCommand.Get(wrong)).get(5, TimeUnit.SECONDS));
             assertTrue(refused.getCause() instanceof Ownership.NotOwned, refused.toString());
         }
-        assertEquals(before, cluster.node(leader, A).logProgress().flushed());
+        var last = new PointCommand.Delete(orders.stored(text("a-1")), cluster.incarnation,
+                PointFaultCluster.uuidV7(PointFaultCluster.NOW, ++suffix), PointFaultCluster.NOW);
+        assertEquals(PointResult.Ack.OK, cluster.node(leader, A).submit(last).get(5, TimeUnit.SECONDS));
+        assertEquals(List.of(last), applied);
     }
 
     @Test
