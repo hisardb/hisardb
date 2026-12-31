@@ -34,6 +34,7 @@ public record CollectionDefinition(int number, ByteString identity, String name,
     public static final int IDENTITY_BYTES = 16;
     /** Of the parts of a key that the application gives, together. */
     public static final int MAX_KEY_BYTES = 1_024;
+    /** This limit, those above and the form of a name decide what a committed command does, see {@code Definitions}. */
     public static final int MAX_ENCODED_BYTES = 64 * 1024;
     /** Before the key of an ordered collection, and before the hash. */
     public static final int PREFIX_BYTES = KeyspaceMap.NUMBER_BYTES + Integer.BYTES;

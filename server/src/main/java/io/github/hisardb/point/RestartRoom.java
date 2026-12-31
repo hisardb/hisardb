@@ -414,7 +414,10 @@ final class RestartRoom {
         }
     }
 
-    /** The voter was announced and will not start in this process. Nobody leaves room for it any more. */
+    /**
+     * The voter was announced and will not start in this process, so no start waits for it any more. Its log stays in the
+     * reserve, because another version will replay it.
+     */
     synchronized void staysDown(RaftGroupId voter) {
         ended(voter);
         var entry = entries.get(voter);
