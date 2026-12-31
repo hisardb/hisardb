@@ -110,7 +110,14 @@ final class PlacementNodeProcess implements AutoCloseable {
             }
         }
         throw new IOException("The node did not answer; "
-                + (process.isAlive() ? "alive" : "exit " + process.exitValue()) + ", console " + console);
+                + (process.isAlive() ? "alive" : "exit " + process.exitValue() + " after " + lastWords()) + ", console "
+                + console);
+    }
+
+    /** The end of the console without the frames of stack traces. */
+    private String lastWords() throws IOException {
+        var lines = Files.readAllLines(console).stream().filter(line -> !line.strip().startsWith("at ")).toList();
+        return String.join(" | ", lines.subList(Math.max(0, lines.size() - 4), lines.size()));
     }
 
     synchronized String ask(String command) throws Exception {

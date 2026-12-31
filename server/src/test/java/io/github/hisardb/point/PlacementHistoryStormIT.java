@@ -156,6 +156,15 @@ class PlacementHistoryStormIT {
             random = new Random(seed);
         }
 
+        /** The devices of {@link VoterDisks#powerLoss} are small. */
+        @Override
+        List<String> options(int node) {
+            return !disks.cutsPower() ? List.of() : List.of(
+                    "-D" + RatisPointNode.STORAGE_RESERVE_KEY + "=" + (440L << 20),
+                    "-D" + RatisPointNode.STORAGE_HEADROOM_KEY + "=" + (64L << 20),
+                    "-Dhisardb.point.replay-debt.max-bytes=" + (64L << 20));
+        }
+
         @Override
         Path root(int node) {
             return disks.parent(node).resolve("node-" + node);
