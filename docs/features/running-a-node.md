@@ -222,11 +222,16 @@ It copies the state while the range goes on, lets the range go on in a new group
 
 **Delete what is left.** A voter that was replaced on a node that still runs keeps its data and uses space. `hisardb delete <configuration file> <range ID>` on that node deletes it, also if it did not start, and also one that was only prepared by a command that nobody wants to finish. It refuses while the range needs the voter or may need it, for example until the new group has committed an entry. Then try again a little later.
 
-**A voter that was stopped because of a collection.** If a voter meets a committed command that does not fit the definition of its collection, it stops alone, and the other voters of the node go on. That means a mistake in the software of this voter or of the one that led. The log says `It met a committed command that does not fit the definition of its collection`, with the entry and the version. The voter does not start again with the same version, and a restart or a newer image changes nothing. **Keep its directory and report it.**
+**A voter that was stopped because of a collection.** If a voter meets a committed command that does not fit the definition of its collection, it stops alone, and the other voters of the node go on. That means a mistake in the software of this voter or of others in the range. `status` shows the voter as `stopped`, with the entry and the version, and the log says the same. The voter does not start again with the same version, and a restart or a newer image changes nothing.
 
-- **One voter stopped:** run another version on this node, or replace the voter as below. Its node is not ready, and `status` does not end with 0. So for an upgrade [begin with this node](#restart-all-nodes), although step 1 says otherwise, and go on with the others only when its voter serves. As long as it is down, the range must not lose another voter.
+**Report it, and keep the directories of all three voters until the report is answered.** The stopped voter may be the only one without the mistake. So give no `delete` before that, also not after a replacement.
+
+- **One voter stopped, and the other two serve:** run a corrected version on its node, or replace the voter as below. The node is not ready, so `status` does not end with 0. Restart the node all the same if the stopped voter is the **only** thing that `status` reports, and take the other nodes only when its voter serves.
+- **It stops again with a corrected version:** the other two may be wrong. Do not restart, upgrade or replace any of the three.
+- **Voters of different ranges stopped on several nodes:** take these nodes first, one after the other. While one restarts, a range whose stopped voter is on another node may be unavailable.
+- **One stopped, and another one is lost for good:** `replace` waits for both that stay. So first start the stopped one with a corrected version, and then replace the lost one.
 - **Two voters stopped:** the range is unavailable. Replace nothing. A corrected version on both helps only if they were wrong. If the third one was wrong, they stop again with every correct version, and HisarDB has no command yet that brings the range back.
-- **The log says that the mark is damaged:** no version starts the voter. Replace it.
+- **`status` says that the mark is damaged:** no version starts the voter. Replace it if the other two serve.
 
 No API creates collections yet (M3-14), so this cannot happen today.
 
