@@ -10,11 +10,11 @@
 
 Three things have to be known before the decision:
 
-1. **The group number alone does not keep the check of ownership.** It keeps its form and its code. What the check is worth comes from the definition in the group's own log, against which every command is checked when it is applied.
+1. **The group number alone does not keep the check of ownership.** It keeps its form and its code. What the check is worth comes from the definition in the group's own log, against which every read and write is checked when it is applied.
 2. **One property of my draft is lost:** that every group can use a collection as soon as its creation is confirmed. [Below](#what-gets-worse) is what that means.
 3. **One sentence of [ADR 0012](../adr/0012-placement-and-ownership.md) should change:** a command that fails the new check stops its voter, and not the whole process.
 
-An independent review found a serious mistake in the first version of this note, [described below](#why-the-voter-stops-and-the-command-is-not-just-refused).
+An independent review found a serious mistake in the first version of this note, [described below](#why-the-voter-stops-and-the-command-is-not-just-refused). It then looked at the correction and asked for the mark that is described there. The text about the mark had no further review.
 
 ## The design
 
@@ -76,9 +76,15 @@ So a voter that disagrees has to stop, as today. The question is only how much s
 | --- | --- | --- |
 | Today | Only that voter stays down. The others on its node go on | The whole process stops |
 | With the new check, as ADR 0012 says now | The definitions are not checked | **The whole process stops,** again at every start, with all other groups of the node |
-| **Proposed** | The definitions are not checked | **Only that voter stops.** It is started again with a growing pause |
+| **Proposed** | A mark on the disk says that the voter met such a command. It stays down, and the others go on | **Only that voter stops,** and writes the mark |
 
 Stopping one voter exists already, for errors of an install (`failStopDivision`). I/O errors keep stopping the process.
+
+**Why the mark:** the check before a start cannot see such a command. Without a mark the voter would start again and again, and each time take part in its group until it meets the command. In that time it would confirm new entries for a leader that may be the wrong one, and its log would grow without end. The mark holds the index of the command and the version of the software. The voter stays down until its image is newer than the command or the software is another version. So it is as today when the check before a start finds a wrong command.
+
+**What this does not find:** a leader that has lost a definition does not stop. It takes the definition again, which repairs it, but nobody hears that its state was damaged.
+
+**A scan** names no collection in the log. It is checked when it is admitted, which is enough while definitions never change.
 
 **A second protection:** when a store is opened or an image installed, HisarDB checks that every collection that has rows has a definition. That takes one search for each collection.
 
@@ -97,7 +103,7 @@ Stopping one voter exists already, for errors of an install (`failStopDivision`)
 | Install, replacement, founding | The list moves with the state. Tests with a creation in progress | The same | The definitions move with the state |
 | Two disks of the first group lost for good | No creation any more. Every group knows every collection | The same | No creation any more. Every group knows the collections that it was asked for |
 | **Deletion later** | Every group must hear of it. Late commands need an exception to an invariant | The same | The same |
-| **Work** | Large, three parts with high risk | Large, the allowance keeps its high risk | **Medium to large.** Medium risk in the new check |
+| **Work** | Large, three parts with high risk | Large, the allowance keeps its high risk | **Medium to large.** Medium risk in the new check and its mark |
 
 On demand **without** the number has the advantages of the last column, but changes as many formats as the draft, and before a start only the stamp would be left. I see no reason to take it.
 
@@ -119,7 +125,7 @@ On demand **without** the number has the advantages of the last column, but chan
 
 Deletion still has to reach every group before it is confirmed, because any group may have learned the collection. A group without a majority would hold up deletions, but not creations.
 
-**Four rules are needed from the first release,** instead of six:
+**Four things have to be in the first release so that deletion can be added,** instead of six:
 
 1. Requests carry the incarnation and the identity of the collection.
 2. A definition that a group takes names the deletions that its copy had applied, as a digest. In the first release that is always the one of "none". Later it keeps a group from learning a deleted collection again from an old copy.
@@ -129,6 +135,7 @@ Deletion still has to reach every group before it is confirmed, because any grou
 **Work that comes with it then:**
 
 - A command can be applied after the deletion of its collection. It must have no effect, and only then: a group has to remember the numbers of the collections that it has deleted. An unknown number still stops the voter.
+- A scan has to be checked again when its view is taken, and the check at the opening of a store has to allow rows of deleted collections until they are cleaned up.
 - A deletion has to work on a full disk. So the question of an exception from the limits comes back, but for one small entry at a time and not for definitions of 64 KiB.
 
 ## The model
@@ -141,9 +148,9 @@ Deletion still has to reach every group before it is confirmed, because any grou
 | With deletion | 64,051 | The same |
 | With deletion, and the first group falls back to an older state, with one other group | 108,290 | No contradiction. From 65,330 states not everything can be completed any more |
 
-Nine rules were left out one at a time: four that the first release needs, and five for deletion. Each gave a contradiction.
+Nine rules were left out one at a time: four about definitions, and five for deletion. Each gave a contradiction. Two of the four, the identity and "one definition for a number", matter only after a wrong restore.
 
-**Limits:** no leaders, terms, disks, names or successor groups. A group is one unit, so voters that disagree do not appear; that is how the mistake in the first version got through. That a group keeps what it has committed is taken from Raft.
+**Limits:** no leaders, terms, disks, names or successor groups. A group is one unit, so voters that disagree do not appear; that is how the mistake in the first version got through, and why the mark above is not covered. That a group keeps what it has committed is taken from Raft.
 
 ## Alternatives that I looked at and would not take
 
@@ -156,4 +163,4 @@ Nine rules were left out one at a time: four that the first release needs, and f
 
 1. Definitions on demand in the log of each group, with the first group deciding which collections exist. It takes the place of decision 2 of the draft. **Decision 3, the exception from the limits, is dropped.**
 2. The group number in front of the stored key.
-3. The change of ADR 0012: a command that does not fit the definition stops its voter and not the process. Without this change the design works too, but one wrong entry can then stop all three nodes of the group at every start, with their other groups.
+3. The change of ADR 0012: a command that does not fit the definition stops its voter and keeps it down, and does not stop the process. Without this change the design works too, but one wrong entry can then stop all three nodes of the group at every start, with their other groups.
