@@ -1,6 +1,6 @@
 # ADR 0016 | Collections that share a fixed number of data groups
 
-**Status:** accepted by the maintainer on December 31, 2026 (M3-12). Implemented ([guide](../features/collections.md)); [the tasks](../BACKLOG.md) that are left are M3-16 and M3-17.
+**Status:** accepted by the maintainer on December 31, 2026 (M3-12). Implemented ([guide](../features/collections.md)); [the task](../BACKLOG.md) that is left is M3-17.
 
 It replaces decision 1 of [ADR 0012](0012-placement-and-ownership.md) for applications, and changes what happens when a committed command does not belong to its group (ADR 0012) and decision 1 of [ADR 0008](0008-fenced-voter-by-role-and-evidence.md). The limits for disk space and the log of [ADR 0006](0006-storage-failure-restart-and-disk-full.md) and [ADR 0009](0009-checkpoint-off-the-apply-path.md) stay as they are, without an exception.
 
