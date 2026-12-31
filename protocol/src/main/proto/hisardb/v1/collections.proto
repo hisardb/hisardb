@@ -1,0 +1,86 @@
+syntax = "proto3";
+
+package hisardb.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "CollectionsProto";
+option java_package = "io.github.hisardb.v1";
+
+// Creates and describes collections (ADR 0016). The first group of the cluster, number 0, decides which ones exist, and
+// only the leader of that group answers. A collection never changes and cannot be deleted yet.
+service CollectionService {
+  // Returns the collection once its creation is committed. If one with this name and this definition exists, it is that one,
+  // so the same request may be sent again after an unknown outcome.
+  rpc CreateCollection(CreateCollectionRequest) returns (CreateCollectionResponse);
+  rpc DescribeCollection(DescribeCollectionRequest) returns (DescribeCollectionResponse);
+  // All collections, in the order of their names.
+  rpc ListCollections(ListCollectionsRequest) returns (ListCollectionsResponse);
+}
+
+// All keys in one order, in ranges that its creator chose.
+message OrderedRanges {
+  // Where the second and each later range begins, ascending. Each has 1 to 1,024 bytes. None for a single range.
+  repeated bytes bounds = 1;
+  // The numbers of the groups that hold the ranges, in key order, no group twice. A creation may leave them out. The cluster
+  // then takes those that hold the fewest ranges.
+  repeated uint32 groups = 2;
+}
+
+// Partitions that lie in all groups by the hash of the partition key. Inside one the keys are in order.
+message HashedPartitions {
+  // How many groups the cluster has. A creation may leave it out.
+  uint32 groups = 1;
+}
+
+message Collection {
+  // 16 bytes, random. It tells this collection from every other one, also from one in another history of the cluster.
+  bytes id = 1;
+  // 1 to 128 letters, digits, dots, underscores and hyphens. The first is a letter or a digit.
+  string name = 2;
+  // One arm is set.
+  oneof strategy {
+    OrderedRanges ordered = 3;
+    HashedPartitions hashed = 4;
+  }
+}
+
+message CreateCollectionRequest {
+  // The cluster's 16-byte incarnation.
+  bytes cluster_incarnation = 1;
+  string name = 2;
+  // Sets one arm.
+  oneof strategy {
+    OrderedRanges ordered = 3;
+    HashedPartitions hashed = 4;
+  }
+}
+
+message CreateCollectionResponse {
+  Collection collection = 1;
+}
+
+message DescribeCollectionRequest {
+  bytes cluster_incarnation = 1;
+  // Sets one arm.
+  oneof which {
+    string name = 2;
+    bytes id = 3;
+  }
+}
+
+message DescribeCollectionResponse {
+  Collection collection = 1;
+}
+
+message ListCollectionsRequest {
+  bytes cluster_incarnation = 1;
+}
+
+message ListCollectionsResponse {
+  message Listed {
+    bytes id = 1;
+    string name = 2;
+  }
+
+  repeated Listed collections = 1;
+}

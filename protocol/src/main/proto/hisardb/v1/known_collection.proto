@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package hisardb.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "KnownCollectionProto";
+option java_package = "io.github.hisardb.v1";
+
+// Internal peer protocol: a node asks another one for the definition of a collection that a group of its own has not used
+// yet (ADR 0016 decision 4). It is framed by hand on the Ratis peer endpoint as the unary method
+// hisardb.v1.KnownCollection/Find, because Ratis shades its gRPC. It is not a client API. A request changes nothing.
+
+message KnownCollectionRequest {
+  // The 16-byte ID of the collection.
+  bytes collection = 1;
+  bytes incarnation = 2;
+  // The digest of the keyspace map, which covers its epoch.
+  bytes map_digest = 3;
+  // The node that asks.
+  string requester_id = 4;
+}
+
+message KnownCollectionResponse {
+  // In the form that the logs have. Empty if no voter here has applied it. One that is told is committed, so it is never
+  // wrong.
+  bytes definition = 1;
+  // A digest of the deletions that this voter had applied, with a definition. There are none yet, so it is 32 zero bytes.
+  bytes deletions = 2;
+  // Whether a voter of the first group was looked at.
+  bool first_group = 3;
+}

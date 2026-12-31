@@ -6,7 +6,13 @@ option java_multiple_files = true;
 option java_outer_classname = "PointProto";
 option java_package = "io.github.hisardb.v1";
 
-// Point operations over a binary keyspace.
+// Point operations on the keys of collections (ADR 0016). CollectionService creates and describes these.
+//
+// Which group holds a key follows from the description of its collection, and the sender says it:
+//   ordered: ranges are separated by the bounds. A bound belongs to the range that it begins. The group of range i is
+//     number i in the list of groups.
+//   hashed: h is the number in the first two bytes of the SHA-256 of the partition, big-endian. Of N groups, the one with
+//     the number i holds h from floor(65536 * i / N), included, to floor(65536 * (i + 1) / N), excluded.
 service PointService {
   rpc Put(PutRequest) returns (PutResponse);
   rpc Get(GetRequest) returns (GetResponse);
@@ -33,6 +39,7 @@ message Route {
 }
 
 message PutRequest {
+  // In an ordered collection the whole key, of 1 to 1,024 bytes. In a hashed one the sort key, which may be empty.
   bytes key = 1;
   // The caller must set value. A present zero-length value is valid.
   optional bytes value = 2;
@@ -41,13 +48,25 @@ message PutRequest {
   // A 16-byte UUIDv7 in network byte order, reused for retries.
   bytes mutation_id = 4;
   optional Route route = 5;
+  // The 16-byte ID of the collection.
+  bytes collection = 6;
+  // Only in a hashed collection, and always there. It has at least 1 byte, and 1,024 at most together with the key.
+  optional bytes partition = 7;
+  // The number of the group that holds the key, from 0. Another group than the one that the server computes is refused.
+  optional uint32 group = 8;
 }
 
 message PutResponse {}
 
 message GetRequest {
+  // As in PutRequest.
   bytes key = 1;
   optional Route route = 2;
+  bytes cluster_incarnation = 3;
+  // As in PutRequest.
+  bytes collection = 6;
+  optional bytes partition = 7;
+  optional uint32 group = 8;
 }
 
 message GetResponse {
@@ -61,12 +80,17 @@ message GetResponse {
 }
 
 message DeleteRequest {
+  // As in PutRequest.
   bytes key = 1;
   // The cluster's 16-byte incarnation.
   bytes cluster_incarnation = 3;
   // A 16-byte UUIDv7 in network byte order, reused for retries.
   bytes mutation_id = 4;
   optional Route route = 5;
+  // As in PutRequest.
+  bytes collection = 6;
+  optional bytes partition = 7;
+  optional uint32 group = 8;
 }
 
 // Acknowledges deletion, including when the key was already absent.

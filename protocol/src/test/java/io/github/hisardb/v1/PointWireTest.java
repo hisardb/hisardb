@@ -96,6 +96,32 @@ class PointWireTest {
     }
 
     @Test
+    void requestsNameTheirCollectionAndGroup() throws Exception {
+        var first = PutRequest.newBuilder().setCollection(VALUE).setPartition(ByteString.EMPTY).setGroup(0).build();
+        assertArrayEquals(HEX.parseHex("320380fe003a004000"), first.toByteArray());
+        assertTrue(PutRequest.parseFrom(first.toByteArray()).hasGroup(), "group 0 is not the same as none");
+        assertFalse(PutRequest.getDefaultInstance().hasPartition());
+        assertArrayEquals(HEX.parseHex("0a0200ff1a0380fe0040808004"), GetRequest.newBuilder().setKey(KEY)
+                .setClusterIncarnation(VALUE).setGroup(65_536).build().toByteArray());
+        assertArrayEquals(HEX.parseHex("320380fe003a0200ff4001"), DeleteRequest.newBuilder().setCollection(VALUE)
+                .setPartition(KEY).setGroup(1).build().toByteArray());
+    }
+
+    @Test
+    void collectionsHaveOneStrategyAndUnaryMethods() throws Exception {
+        var methods = CollectionServiceGrpc.getServiceDescriptor().getMethods();
+        assertEquals(List.of("CreateCollection", "DescribeCollection", "ListCollections"),
+                methods.stream().map(method -> method.getBareMethodName()).sorted().toList());
+        assertTrue(methods.stream().allMatch(method -> method.getType() == MethodType.UNARY));
+        var single = Collection.newBuilder().setId(VALUE).setName("c").setOrdered(OrderedRanges.newBuilder().addGroups(0))
+                .build();
+        assertArrayEquals(HEX.parseHex("0a0380fe00120163" + "1a03120100"), single.toByteArray());
+        assertArrayEquals(HEX.parseHex("2200"), Collection.newBuilder().setHashed(HashedPartitions.getDefaultInstance())
+                .build().toByteArray());
+        assertEquals(Collection.StrategyCase.STRATEGY_NOT_SET, Collection.getDefaultInstance().getStrategyCase());
+    }
+
+    @Test
     void scanStartDistinguishesUnsetFromPresentEmptyBounds() throws Exception {
         var unbounded = ScanStart.newBuilder().setLimit(1024).build();
         var bounded = ScanStart.newBuilder().setLower(KEY).setUpper(ByteString.EMPTY).setLimit(1).build();
