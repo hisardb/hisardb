@@ -176,7 +176,7 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         Path data = data(root);
 
         var peers = root.fields("peers", Set.of("listen", "address", "addresses", "tls"));
-        var clients = root.fields("clients", Set.of("listen", "tls"));
+        var clients = root.fields("clients", Set.of("listen", "tls", "connections"));
         var health = root.fields("health", Set.of("listen"));
         var peerListen = Place.parse(peers.text("listen"), "The address on which the node listens for others");
         var clientListen = Place.parse(clients.text("listen"), "The address on which the node listens for clients");
@@ -197,7 +197,7 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
             throw new IllegalArgumentException("Each endpoint needs a port of its own");
         }
 
-        var limits = limits(root);
+        var limits = limits(root, clients);
         var mapFields = root.fields("map", Set.of("file", "digest"));
         String digest = mapFields.text("digest");
         if (!DIGEST.matcher(digest).matches()) {
@@ -272,14 +272,16 @@ public record NodeConfig(String node, Path data, KeyspaceMap map, Place peerList
         return Map.copyOf(found);
     }
 
-    private static NodeRuntime.Limits limits(YamlFields root) {
+    private static NodeRuntime.Limits limits(YamlFields root, YamlFields clients) {
         var storage = root.has("storage") ? root.fields("storage", Set.of("voters", "reserveBytes", "headroomBytes")) : null;
         var memory = root.has("memory")
                 ? root.fields("memory", Set.of("blockCacheBytes", "memtableBytes", "logCacheBytes")) : null;
         Long voters = positive(storage, "voters");
+        Long connections = positive(clients, "connections");
         return new NodeRuntime.Limits(voters == null ? null : (int) Math.min(voters, Integer.MAX_VALUE),
                 positive(storage, "reserveBytes"), positive(storage, "headroomBytes"), positive(memory, "blockCacheBytes"),
-                positive(memory, "memtableBytes"), positive(memory, "logCacheBytes"));
+                positive(memory, "memtableBytes"), positive(memory, "logCacheBytes"),
+                connections == null ? null : (int) Math.min(connections, Integer.MAX_VALUE));
     }
 
     /** Where a node is. One that the file does not name, because it is new, is where the pattern says. */

@@ -65,6 +65,8 @@ class NodeProgramIT {
     private boolean tls;
     /** The same for the endpoint for clients. */
     private boolean clientTls;
+    /** The most open files of a process, or 0 for what the test itself may have. */
+    private int openFiles;
     /** The names of the hosts by the port of the node there. The others are on 127.0.0.1. */
     private final Map<Integer, String> hosts = new HashMap<>();
 
@@ -219,7 +221,10 @@ class NodeProgramIT {
 
     private Process launch(String command, int node, Path output) throws IOException {
         var names = Files.write(directory.resolve("hosts"), hosts.values().stream().map(host -> "127.0.0.1 " + host).toList());
-        var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+        // The JVM raises its limit as far as it may, so this sets both.
+        String shell = openFiles == 0 ? "exec \"$@\"" : "ulimit -n " + openFiles + " && exec \"$@\"";
+        var process = new ProcessBuilder("/bin/sh", "-c", shell, "sh",
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "--enable-native-access=ALL-UNNAMED", "-Xmx512m", "-Djdk.net.hosts.file=" + names,
                 "-D" + io.github.hisardb.testlog.ChildLogProvider.LEVEL_PROPERTY + "=INFO", "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
@@ -655,6 +660,37 @@ class NodeProgramIT {
         }
     }
 
+    /** All nodes use TLS for each other and for clients, and there is one client. */
+    private void certifyAll(TestCertificates.Issued peers, TestCertificates.Issued ofClients, TestCertificates.Issued ofNodes)
+            throws Exception {
+        tls = true;
+        clientTls = true;
+        for (int n = 0; n < NODES; n++) {
+            trust(n, peers);
+            certify(n, peers.issue("node-" + n));
+            trust("clients-" + n, ofClients);
+            certify("serving-" + n, ofNodes.issue("node-" + n).usages(TestCertificates.SERVERS));
+        }
+        trust("nodes", ofNodes);
+        certify("client", ofClients.issue("me").usages(TestCertificates.CLIENTS));
+    }
+
+    /** From here on the clients of the test use the certificate of the client. */
+    private io.github.hisardb.client.NodeChannels connectWithCertificates() throws Exception {
+        var files = io.github.hisardb.client.NodeTls.read(directory.resolve("client.crt"), directory.resolve("client.key"),
+                directory.resolve("nodes.crt"));
+        var places = new HashMap<String, String>();
+        for (int n = 0; n < NODES; n++) {
+            places.put("node-" + n, "localhost:" + clientPorts[n]);
+        }
+        var nodesByName = new io.github.hisardb.client.NodeChannels(places, files);
+        connected.add(nodesByName);
+        for (int n = 0; n < NODES; n++) {
+            channels[n] = nodesByName.to("node-" + n).orElseThrow();
+        }
+        return nodesByName;
+    }
+
     /** Each range goes to its preferred node, after a minute if another one was elected. */
     private void awaitPreferredLeaders() throws Exception {
         // After an attempt that did not work, which a slow disk can cause, the next one comes two minutes later.
@@ -698,6 +734,75 @@ class NodeProgramIT {
                 return;
             }
             assertTrue(System.nanoTime() < until, () -> List.of(texts) + " is not in " + said(node));
+        }
+    }
+
+    private long metric(int node, String name) throws Exception {
+        return health(node, "/metrics").body().lines().filter(line -> line.startsWith(name + " "))
+                .mapToLong(line -> Long.parseLong(line.substring(name.length() + 1))).findFirst().orElseThrow();
+    }
+
+    /** M3-10: sockets and the disk share the descriptors of a process, and it ends when a file cannot be opened. */
+    @Test
+    void connectionsWithoutACertificateLeaveTheDiskItsFiles() throws Exception {
+        openFiles = 1_024;
+        certifyAll(TestCertificates.ca(), TestCertificates.ca(), TestCertificates.ca());
+        configure();
+        found(0);
+        awaitReady();
+        connectWithCertificates();
+        assertEquals(openFiles, metric(0, "hisardb_open_files_limit"));
+        try (var load = new Load()) {
+            load.slow = true;
+            load.awaitWrites();
+            awaitPreferredLeaders();
+            String leaders = leaders();
+            load.longestMillis();
+            var endpoints = new java.util.LinkedHashMap<String, Integer>();
+            endpoints.put("clients", clientPorts[0]);
+            endpoints.put("nodes", peerPorts[0]);
+            endpoints.put("health", healthPorts[0]);
+            for (var endpoint : endpoints.entrySet()) {
+                var silent = new ArrayList<java.net.Socket>();
+                try {
+                    for (int i = 0; i < 2 * openFiles; i++) {
+                        silent.add(new java.net.Socket(InetAddress.getLoopbackAddress(), endpoint.getValue()));
+                    }
+                    if (!endpoint.getKey().equals("health")) {
+                        String of = "{endpoint=\"" + endpoint.getKey() + "\"}";
+                        // Those that say nothing are closed after some seconds, but not yet.
+                        assertEquals(metric(0, "hisardb_connections_limit" + of), metric(0, "hisardb_connections" + of));
+                        assertTrue(metric(0, "hisardb_connections_refused_total" + of) > openFiles, of);
+                        long files = metric(0, "hisardb_open_files");
+                        System.out.println("M3-10 open files with silent connections of " + endpoint.getKey() + ": " + files);
+                        assertTrue(files < openFiles * 3 / 4, files + " open files");
+                    }
+                    // Clients that are connected go on, and so do the other nodes.
+                    load.awaitWrites();
+                    Thread.sleep(2_000);
+                    load.awaitWrites();
+                    assertTrue(nodes[0].isAlive(), () -> text(0));
+                    System.out.println("M3-10 longest pause of a range with silent connections of " + endpoint.getKey()
+                            + ": " + load.longestMillis() + " ms");
+                } finally {
+                    for (var each : silent) {
+                        each.close();
+                    }
+                }
+                // Then everybody gets in again.
+                awaitReady();
+                assertEquals(leaders, leaders(), endpoint.getKey());
+                try (var again = connectWithCertificates()) {
+                    assertTrue(led(0) > 0, endpoint.getKey());
+                }
+                connectWithCertificates();
+                load.awaitWrites();
+                load.longestMillis();
+            }
+            load.close();
+            for (var written : load.acknowledged.entrySet()) {
+                assertEquals(written.getValue(), get(written.getKey()), written.getKey());
+            }
         }
     }
 
@@ -780,19 +885,10 @@ class NodeProgramIT {
     /** M3-04d: clients and nodes prove themselves to each other, and both CAs are exchanged while clients write. */
     @Test
     void clientsAndNodesExchangeTheirCertificatesUnderLoad() throws Exception {
-        tls = true;
-        clientTls = true;
         var peers = TestCertificates.ca();
         var ofClients = TestCertificates.ca();
         var ofNodes = TestCertificates.ca();
-        for (int n = 0; n < NODES; n++) {
-            trust(n, peers);
-            certify(n, peers.issue("node-" + n));
-            trust("clients-" + n, ofClients);
-            certify("serving-" + n, ofNodes.issue("node-" + n).usages(TestCertificates.SERVERS));
-        }
-        trust("nodes", ofNodes);
-        certify("client", ofClients.issue("me").usages(TestCertificates.CLIENTS));
+        certifyAll(peers, ofClients, ofNodes);
         configure();
         found(0);
         awaitReady();
@@ -800,17 +896,7 @@ class NodeProgramIT {
         for (int g = 0; g < RANGES; g++) {
             assertEquals(0, led(g % NODES), "in the clear");
         }
-        var files = io.github.hisardb.client.NodeTls.read(directory.resolve("client.crt"), directory.resolve("client.key"),
-                directory.resolve("nodes.crt"));
-        var places = new HashMap<String, String>();
-        for (int n = 0; n < NODES; n++) {
-            places.put("node-" + n, "localhost:" + clientPorts[n]);
-        }
-        var nodesByName = new io.github.hisardb.client.NodeChannels(places, files);
-        connected.add(nodesByName);
-        for (int n = 0; n < NODES; n++) {
-            channels[n] = nodesByName.to("node-" + n).orElseThrow();
-        }
+        var nodesByName = connectWithCertificates();
         String oldCa = ofClients.certificate().getSubjectX500Principal().getName();
         try (var load = new Load()) {
             load.slow = true;

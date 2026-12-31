@@ -19,7 +19,21 @@ import java.util.function.Supplier;
  * </ul>
  */
 final class HealthServer implements AutoCloseable {
+    static {
+        // The server of the JDK has these limits only as properties, read once. Whoever sets one wins.
+        limit("jdk.httpserver.maxConnections", ConnectionLimit.ofProbes());
+        // In seconds, so that nobody holds a connection by sending or reading slowly.
+        limit("sun.net.httpserver.maxReqTime", 10);
+        limit("sun.net.httpserver.maxRspTime", 30);
+    }
+
     private final HttpServer server;
+
+    private static void limit(String property, int value) {
+        if (System.getProperty(property) == null) {
+            System.setProperty(property, Integer.toString(value));
+        }
+    }
 
     private HealthServer(HttpServer server) {
         this.server = server;

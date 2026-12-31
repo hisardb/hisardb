@@ -374,6 +374,11 @@ final class RatisPointHost implements AutoCloseable {
     }
 
     /** The connections of other nodes, or null if nobody proves anything. */
+    /** Those of the other nodes to this one. */
+    ConnectionLimit connections() {
+        return peers.connections();
+    }
+
     PeerInbound inbound() {
         return peers.inbound();
     }
@@ -1126,10 +1131,12 @@ final class RatisPointHost implements AutoCloseable {
      * As {@link #serveLoopback}, at the given address.
      *
      * @param identity what clients have to prove, or null, which is only for loopback
+     * @param limit counts the connections of clients
      */
-    Server serve(Clock clock, java.net.InetSocketAddress at, ClientIdentity identity) throws IOException {
+    Server serve(Clock clock, java.net.InetSocketAddress at, ClientIdentity identity, ConnectionLimit limit)
+            throws IOException {
         return PointRpcService.start(new HostRpcService(this, Objects.requireNonNull(map, "map"), clock, scanPageLimit,
-                scanRpc), at, identity);
+                scanRpc), at, identity, limit);
     }
 
     /** How many voters are here, whatever their state is. */

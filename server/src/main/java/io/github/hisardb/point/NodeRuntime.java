@@ -44,6 +44,9 @@ public final class NodeRuntime {
 
     private static final int CLOSE_AT_ONCE = 8;
 
+    /** Below this a node with many voters and much data may run out of descriptors. */
+    private static final long FILES = 65_536;
+
     /** The command that founds the cluster (ADR 0015 decision 6). */
     public static final String FOUND = "found";
     /** The command that shows what all nodes and ranges do. Its exit code is 0 if one node may be stopped now. */
@@ -89,9 +92,10 @@ public final class NodeRuntime {
      * What an operator may change. Null means the default.
      *
      * @param voters how many voters the node may have. The default is what the map gives it.
+     * @param connections how many connections of clients the node takes at once
      */
     public record Limits(Integer voters, Long reserveBytes, Long headroomBytes, Long blockCacheBytes, Long memtableBytes,
-            Long logCacheBytes) {}
+            Long logCacheBytes, Integer connections) {}
 
     private final Settings settings;
     /** Voters that did not start, and why. The others serve. */
@@ -106,6 +110,7 @@ public final class NodeRuntime {
     private volatile PeerRenewal renewal;
     /** Null if clients prove nothing, because all of them are on this host. */
     private final ClientIdentity identity;
+    private final ConnectionLimit connections;
     /**
      * Bound to the port of the clients, without listening, until the node serves them. It finds a process that listens there
      * at the start. On Linux another one can still take the port later. Guarded by this.
@@ -122,6 +127,7 @@ public final class NodeRuntime {
     public NodeRuntime(Settings settings) {
         this.settings = Objects.requireNonNull(settings, "settings");
         this.identity = settings.clientTls() == null ? null : new ClientIdentity(settings.clientTls());
+        this.connections = ConnectionLimit.ofClients(settings.limits().connections());
     }
 
     /** Why no node with this map can have these limits, or null. It writes nothing. */
@@ -197,6 +203,11 @@ public final class NodeRuntime {
                     org.apache.ratis.grpc.GrpcConfigKeys.Server.setHost(properties, settings.peerHost());
                 }, null);
         host = opened;
+        if (ConnectionLimit.mostFiles() < FILES) {
+            LOG.log(System.Logger.Level.WARNING, "The process may have only " + ConnectionLimit.mostFiles() + " open files."
+                    + " Every data file of every voter needs one, and the process ends if there are none left. " + FILES
+                    + " or more are better");
+        }
         opened.introduce(addresses);
         if (settings.peerTls() != null) {
             renewal = new PeerRenewal(settings.peerTls(), settings.node(), opened::renew);
@@ -283,7 +294,7 @@ public final class NodeRuntime {
                 clientPort = null;
             }
             try {
-                clients = host.serve(Clock.systemUTC(), settings.clients(), identity);
+                clients = host.serve(Clock.systemUTC(), settings.clients(), identity, connections);
             } catch (IOException failed) {
                 // It touches no file. On Linux the failure of gRPC is no SocketException, and it is not kept as the cause,
                 // which would count as an I/O error of the disk.
@@ -393,6 +404,17 @@ public final class NodeRuntime {
                 "The last log entry that the voter knows to be committed.", byRange(voters, Readiness.Voter::committed));
         metric(text, "hisardb_voter_applied_index", "gauge", "The last log entry that the voter has applied.",
                 byRange(voters, Readiness.Voter::applied));
+        var peers = host.connections();
+        metric(text, "hisardb_connections", "gauge", "The open connections at an endpoint, also those that prove nothing.",
+                Map.of("{endpoint=\"clients\"}", (long) connections.open(), "{endpoint=\"nodes\"}", (long) peers.open()));
+        metric(text, "hisardb_connections_limit", "gauge", "The most connections that an endpoint takes at once.",
+                Map.of("{endpoint=\"clients\"}", (long) connections.most(), "{endpoint=\"nodes\"}", (long) peers.most()));
+        metric(text, "hisardb_connections_refused_total", "counter", "Connections refused because the limit was reached.",
+                Map.of("{endpoint=\"clients\"}", connections.refused(), "{endpoint=\"nodes\"}", peers.refused()));
+        metric(text, "hisardb_open_files", "gauge", "The file descriptors that the process has, sockets included.",
+                Map.of("", ConnectionLimit.openFiles()));
+        metric(text, "hisardb_open_files_limit", "gauge", "How many file descriptors the process may have.",
+                Map.of("", ConnectionLimit.mostFiles()));
         var tls = settings.peerTls();
         if (tls != null) {
             metric(text, "hisardb_peer_certificate_end_timestamp_seconds", "gauge",

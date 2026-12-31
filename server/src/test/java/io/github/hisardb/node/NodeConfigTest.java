@@ -89,6 +89,7 @@ class NodeConfigTest {
     @Test
     void readsAllAndWritesNothing() throws IOException {
         var file = Files.writeString(directory.resolve("node.yaml"), valid
+                .replace("clients:\n", "clients:\n  connections: 100\n")
                 + "storage: {voters: 48, reserveBytes: 5000000000, headroomBytes: 1}\n"
                 + "memory: {blockCacheBytes: 1000000000, memtableBytes: 600000000, logCacheBytes: 300000000}\n");
         var before = files();
@@ -103,14 +104,14 @@ class NodeConfigTest {
                                 entry -> entry.getValue().stream().map(Object::toString).toList())));
         assertEquals("127.0.0.1:7501", config.clientListen().toString());
         assertEquals("127.0.0.1:7601", config.healthListen().toString());
-        assertEquals(new NodeRuntime.Limits(48, 5_000_000_000L, 1L, 1_000_000_000L, 600_000_000L, 300_000_000L),
+        assertEquals(new NodeRuntime.Limits(48, 5_000_000_000L, 1L, 1_000_000_000L, 600_000_000L, 300_000_000L, 100),
                 config.limits());
         assertEquals(before, files());
     }
 
     @Test
     void theLimitsMayBeLeftOut() throws IOException {
-        assertEquals(new NodeRuntime.Limits(null, null, null, null, null, null), read(valid).limits());
+        assertEquals(new NodeRuntime.Limits(null, null, null, null, null, null, null), read(valid).limits());
     }
 
     /** One change of a valid file each, and what the message has to say. */
@@ -150,6 +151,7 @@ class NodeConfigTest {
             clients:                       | storage: {voters: "9"}\\nclients:   | needs an integer
             clients:                       | storage: {disks: 9}\\nclients:      | unknown entry 'disks'
             clients:                       | clients:\\n  tls: {}                | needs a text for 'certificate'
+            clients:                       | clients:\\n  connections: 0      | must be positive
             clients:                       | ? [                                 | Invalid configuration
             """)
     void refusesAFileThatIsWrong(String part, String instead, String why) throws IOException {

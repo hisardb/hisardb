@@ -69,6 +69,63 @@ class PeerEventLoopsTest {
     }
 
     @Test
+    void takesOnlySoManyConnections() throws Exception {
+        var limit = new ConnectionLimit("other nodes", 2);
+        try (var loops = new PeerEventLoops(limit)) {
+            Server server = loops.use(NettyServerBuilder.forAddress(ANY)).build().start();
+            try {
+                assertTakesTwo(limit, server.getPort());
+            } finally {
+                server.shutdownNow().awaitTermination();
+            }
+            assertEquals(0, limit.open());
+        }
+    }
+
+    @Test
+    void soDoesTheEndpointForClients() throws Exception {
+        var limit = new ConnectionLimit("clients", 2);
+        var server = ClientEventLoops.start(io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forAddress(ANY), limit);
+        try {
+            assertTakesTwo(limit, server.getPort());
+        } finally {
+            assertTrue(server.shutdownNow().awaitTermination(20, TimeUnit.SECONDS));
+        }
+        assertEquals(0, limit.open());
+    }
+
+    private static void assertTakesTwo(ConnectionLimit limit, int port) throws Exception {
+        try (var first = new Socket(InetAddress.getLoopbackAddress(), port)) {
+            try (var second = new Socket(InetAddress.getLoopbackAddress(), port)) {
+                assertEquals(9, first.getInputStream().readNBytes(9).length);
+                assertEquals(9, second.getInputStream().readNBytes(9).length);
+                for (int i = 1; i <= 3; i++) {
+                    assertTrue(refused(port), "one more");
+                    assertEquals(i, limit.refused());
+                    assertEquals(2, limit.open());
+                }
+            }
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+            while (limit.open() != 1) {
+                assertTrue(System.nanoTime() < until, "the end of a connection is counted");
+                Thread.sleep(5);
+            }
+            assertFalse(refused(port), "there is room again");
+            assertEquals(3, limit.refused());
+        }
+    }
+
+    /** Whether the server closes a new connection without a word. */
+    private static boolean refused(int port) throws Exception {
+        try (var socket = new Socket(InetAddress.getLoopbackAddress(), port)) {
+            socket.setSoTimeout(20_000);
+            return socket.getInputStream().read() < 0;
+        } catch (java.net.SocketException reset) {
+            return true;
+        }
+    }
+
+    @Test
     void theLoopsOfAServerThatEndsByItselfEnd() throws Exception {
         var loops = new PeerEventLoops();
         try (loops) {

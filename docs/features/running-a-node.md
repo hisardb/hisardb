@@ -42,6 +42,7 @@ memory:
 - `peers.address` can hold a pattern with `{node}` for the nodes that `addresses` does not name. A node may have several places. A connection uses one of them; if the right node does not answer there, the next connection tries the next place, and the one that works is kept.
 - `storage` may have `voters` (at most 48; the default is what the map gives the node), `reserveBytes` and `headroomBytes` (1 GiB each).
 - `memory` may have `blockCacheBytes`, `memtableBytes` (512 MiB each) and `logCacheBytes` (256 MiB). All voters of the node share them. This is not all that the process needs.
+- `clients` may have `connections`, the most connections of clients at once (4,096). It may be fewer because of the [limit of open files](#connections-and-open-files).
 - `health.listen` may be outside `127.0.0.1`. It has no TLS and no password, so only those who watch the cluster should reach it.
 - Without `peers.tls` all places of nodes have to be on `127.0.0.1`, and `peers.listen` has to be one of the places of this node.
 - Without `clients.tls`, `clients.listen` has to be on `127.0.0.1`.
@@ -108,7 +109,7 @@ clients:
 - `ca` has the CAs of the **clients**. The clients have a file with the CA of the node ([connecting a client](connecting.md)).
 - **Use a CA for the certificates of the nodes that signs nothing else.** Then a mistake with the certificate of a client does no harm, also if a client in another language does not check the usages.
 - The CAs of the clients must be separate from those in `peers.tls`: none of one side may be one of the other, have the same key or sign for it. A client could otherwise make itself a node. The node checks this whenever one of the files changes. If both have the same root above them, leave that root out of the certificate files of the nodes, or the node refuses them.
-- **Only networks that you trust may reach the ports of a node,** for example with a NetworkPolicy, and the limit of open files of the process should be high. The node does not limit connections yet ([M3-10](../BACKLOG.md)): somebody without a certificate can open so many that it has no files left for its disk, and then it ends.
+- **Only networks that you trust should reach the ports of a node,** for example with a NetworkPolicy ([why](#connections-and-open-files)).
 - **Whoever has a certificate of a CA in `ca` can read and write everything.**
 
 New files are loaded as [between nodes](#renew-certificates), and `status`, the log and the metrics `hisardb_client_certificate_…` tell about them. The end of the CA of the node itself is not known here, because only the clients have that CA.
@@ -116,6 +117,20 @@ New files are loaded as [between nodes](#renew-certificates), and `status`, the 
 **Exchange the CA of the clients:** put both into `ca` on all nodes, give the clients new certificates, and take the old one out. A client goes on with its open connection and its old certificate until then. `status` shows how many connections need a CA. **It cannot know clients that are not connected now.** When the old CA is gone, a client is refused at its next call and connects anew; its calls that were under way may end with `UNAVAILABLE`.
 
 **Exchange the CA of the nodes:** first all clients trust both, then the nodes get new certificates, then the clients drop the old CA. The nodes do not see whether all clients are ready.
+
+## Connections and open files
+
+Connections and the data files share the file descriptors of the process. If a file cannot be opened, [the process ends](../adr/0007-local-storage-io-errors-fail-stop.md). So each port takes only so many connections, and more than half of the descriptors are left for the disk:
+
+| Port | Most connections at once | But at most |
+| --- | --- | --- |
+| Clients | 4,096, or `clients.connections` | 1/4 of the descriptors |
+| Other nodes | 1,024 | 1/8 |
+| Health | 256 | 1/16 |
+
+What is above is closed at once, before TLS. Connections that are open stay. Every data file of every voter needs a descriptor too, so **allow the process 65,536 open files or more**. With fewer it warns at the start.
+
+**This protects the disk and not the way in.** Somebody who reaches a port can fill it without a certificate and so keep others out: new clients, a node that starts, or the probes of Kubernetes, which then may restart the node. With TLS a connection that says nothing is closed after about 10 s, so this ends soon after the last one. The metrics `hisardb_connections`, `hisardb_connections_limit`, `hisardb_connections_refused_total`, `hisardb_open_files` and `hisardb_open_files_limit` show it, except for the health port.
 
 ## Move nodes to other addresses
 
@@ -215,6 +230,7 @@ After 30 s the process ends as if killed. That loses nothing, but the next start
 | Files that do not fit together are not loaded. A caller whose CA has left the file is refused by every method on an open connection, also in the middle of a stream. An open connection outlives its certificates | `PeerTlsTest`, `PeerTlsIT` |
 | A node believes only clients: a certificate that is also for servers, without usages, for anything, that may sign others or is of another CA is refused, and so are files with such a certificate of the node, or with a CA that is not separate from those of the nodes. When a CA leaves the file, an open connection is refused at its next message and ends. A client sends nothing to a server that is not the node | `ClientTlsTest`, `NodeChannelsTest` |
 | Both CAs between clients and three nodes are exchanged while clients write: no acknowledged write is lost and no range gets another leader | `NodeProgramIT` |
+| 2,048 silent connections to each of the three ports of a node that may have 1,024 open files, under load: the process goes on and has descriptors left, clients and nodes that are connected go on, no range gets another leader, no acknowledged write is lost, and afterwards new clients get in | `NodeProgramIT`, `PeerEventLoopsTest` |
 | Snapshots over several groups go on while all connections are replaced | `SnapshotRoundsIT` |
 | `/live`, `/ready`, `/metrics` and `status` of real processes; each node is stopped and killed as soon as all are ready | `NodeProgramIT` |
 | All peer ports change in two rounds of restarts under load: no write is lost and no voter is replaced. A place that leads to another node is refused, and both logs name the IDs. Places that are closed, silent or another node are passed over | `NodeProgramIT`, `NodePlacesTest` |

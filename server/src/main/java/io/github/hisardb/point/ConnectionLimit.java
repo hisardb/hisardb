@@ -1,0 +1,106 @@
+package io.github.hisardb.point;
+
+import com.sun.management.UnixOperatingSystemMXBean;
+import java.lang.management.ManagementFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * How many connections one endpoint takes at once (M3-10). They are counted as soon as they are accepted, before anybody
+ * proves anything. Sockets and the files of the disk share the descriptors of the process, and it ends when a file cannot
+ * be opened (ADR 0007). So all endpoints together leave more than half of them to the disk.
+ */
+final class ConnectionLimit {
+    /** More than usual for programs with one connection to each node. Each one needs memory too, also a silent one. */
+    static final int DEFAULT_CLIENTS = 4_096;
+    /** A node has a few connections to each other one. */
+    private static final int PEERS = 1_024;
+    private static final int PROBES = 256;
+    /** Of the descriptors, one in so many. */
+    private static final int CLIENTS_SHARE = 4;
+    private static final int PEERS_SHARE = 8;
+    private static final int PROBES_SHARE = 16;
+    /** Where the system does not say how many descriptors there are. */
+    private static final long UNKNOWN = 1_024;
+    private static final long TELL_AGAIN_NANOS = TimeUnit.MINUTES.toNanos(1);
+    private static final System.Logger LOG = System.getLogger(ConnectionLimit.class.getName());
+
+    private final String of;
+    private final int most;
+    private final AtomicInteger open = new AtomicInteger();
+    private final AtomicLong refused = new AtomicLong();
+    private final AtomicLong tellAt = new AtomicLong(System.nanoTime());
+
+    ConnectionLimit(String of, int most) {
+        this.of = of;
+        this.most = most;
+    }
+
+    /** @param wanted the most connections of clients, or null for the default. It may be fewer */
+    static ConnectionLimit ofClients(Integer wanted) {
+        int may = share(wanted == null ? DEFAULT_CLIENTS : wanted, CLIENTS_SHARE);
+        if (wanted != null && may < wanted) {
+            LOG.log(System.Logger.Level.WARNING, "Only " + may + " connections of clients are taken and not " + wanted
+                    + ", because the process may have only " + mostFiles() + " open files");
+        }
+        return new ConnectionLimit("clients", may);
+    }
+
+    static ConnectionLimit ofPeers() {
+        return new ConnectionLimit("other nodes", share(PEERS, PEERS_SHARE));
+    }
+
+    static int ofProbes() {
+        return share(PROBES, PROBES_SHARE);
+    }
+
+    private static int share(int wanted, int share) {
+        return (int) Math.max(1, Math.min(wanted, mostFiles() / share));
+    }
+
+    /** How many descriptors the process may have. */
+    static long mostFiles() {
+        long most = ManagementFactory.getOperatingSystemMXBean() instanceof UnixOperatingSystemMXBean system
+                ? system.getMaxFileDescriptorCount() : UNKNOWN;
+        return most > 0 ? most : UNKNOWN;
+    }
+
+    /** How many descriptors the process has. */
+    static long openFiles() {
+        return ManagementFactory.getOperatingSystemMXBean() instanceof UnixOperatingSystemMXBean system
+                ? Math.max(0, system.getOpenFileDescriptorCount()) : 0;
+    }
+
+    /** Whether one more connection may stay. If so, {@link #ended} has to follow once. */
+    boolean take() {
+        if (open.incrementAndGet() <= most) {
+            return true;
+        }
+        open.decrementAndGet();
+        refused.incrementAndGet();
+        long at = tellAt.get();
+        long now = System.nanoTime();
+        if (now - at >= 0 && tellAt.compareAndSet(at, now + TELL_AGAIN_NANOS)) {
+            LOG.log(System.Logger.Level.WARNING, "Connections of " + of + " are refused, because " + most + " are open."
+                    + " Somebody may open them on purpose");
+        }
+        return false;
+    }
+
+    void ended() {
+        open.decrementAndGet();
+    }
+
+    int open() {
+        return open.get();
+    }
+
+    int most() {
+        return most;
+    }
+
+    long refused() {
+        return refused.get();
+    }
+}

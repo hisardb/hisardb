@@ -244,7 +244,7 @@ class ClientTlsTest {
                 answer.onNext(GetResponse.getDefaultInstance());
                 answer.onCompleted();
             }
-        }, new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), identity);
+        }, new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), identity, null);
         opened.add(server::shutdownNow);
         return server.getPort();
     }
@@ -311,7 +311,7 @@ class ClientTlsTest {
         assertEquals(Status.Code.UNAVAILABLE, ask(plain).getCode());
         assertEquals(3, heard.get());
         assertThrows(IllegalArgumentException.class, () -> PointRpcService.start(
-                new PointServiceGrpc.PointServiceImplBase() {}, new InetSocketAddress("0.0.0.0", 0), null));
+                new PointServiceGrpc.PointServiceImplBase() {}, new InetSocketAddress("0.0.0.0", 0), null, null));
     }
 
     /** Gives each new connection the certificate that counts now, as a client in another language may do it. */

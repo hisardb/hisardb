@@ -326,6 +326,10 @@ final class PeerServer implements AutoCloseable {
     }
 
     /** The connections of the others, or null if nobody proves anything. */
+    ConnectionLimit connections() {
+        return loops.limit();
+    }
+
     PeerInbound inbound() {
         return inbound;
     }

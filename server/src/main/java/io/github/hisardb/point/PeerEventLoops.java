@@ -2,6 +2,9 @@ package io.github.hisardb.point;
 
 import java.util.concurrent.TimeUnit;
 import org.apache.ratis.thirdparty.io.grpc.netty.NettyServerBuilder;
+import org.apache.ratis.thirdparty.io.netty.channel.Channel;
+import org.apache.ratis.thirdparty.io.netty.channel.ChannelHandlerContext;
+import org.apache.ratis.thirdparty.io.netty.channel.ChannelInboundHandlerAdapter;
 import org.apache.ratis.thirdparty.io.netty.channel.EventLoopGroup;
 import org.apache.ratis.thirdparty.io.netty.channel.ServerChannel;
 import org.apache.ratis.thirdparty.io.netty.channel.epoll.Epoll;
@@ -18,6 +21,8 @@ import org.apache.ratis.thirdparty.io.netty.util.concurrent.DefaultThreadFactory
  * connection that is being accepted at that moment may not have its handler yet. The message is then lost, the
  * connection stays open for as long as the peer wants it, and the server never terminates. Ratis waits for that without
  * a limit. The end of an event loop closes its connections whatever handlers they have.
+ *
+ * <p>They also count the connections and take only so many ({@link ConnectionLimit}).
  */
 class PeerEventLoops implements AutoCloseable {
     /** How long the connections have to end as gRPC wants it. A normal shutdown takes milliseconds. */
@@ -36,7 +41,20 @@ class PeerEventLoops implements AutoCloseable {
      * that never had any starts it for a moment to end.
      */
     private final EventLoopGroup connections = group(0, "hisardb-peer-io");
+    private final ConnectionLimit limit;
     private volatile ServerChannel listening;
+
+    PeerEventLoops() {
+        this(ConnectionLimit.ofPeers());
+    }
+
+    PeerEventLoops(ConnectionLimit limit) {
+        this.limit = limit;
+    }
+
+    ConnectionLimit limit() {
+        return limit;
+    }
 
     private EventLoopGroup group(int threads, String name) {
         var factory = new DefaultThreadFactory(name, true);
@@ -47,6 +65,19 @@ class PeerEventLoops implements AutoCloseable {
     NettyServerBuilder use(NettyServerBuilder builder) {
         return builder.bossEventLoopGroup(accepting).workerEventLoopGroup(connections).channelFactory(() -> {
             var channel = newChannel();
+            // In front of the handler that gives an accepted connection to its loop.
+            channel.pipeline().addFirst(new ChannelInboundHandlerAdapter() {
+                @Override
+                public void channelRead(ChannelHandlerContext context, Object accepted) {
+                    var connection = (Channel) accepted;
+                    if (limit.take()) {
+                        connection.closeFuture().addListener(closed -> limit.ended());
+                        context.fireChannelRead(accepted);
+                    } else {
+                        connection.unsafe().closeForcibly();
+                    }
+                }
+            });
             // From here on no connection comes any more: the thread that runs this has also accepted them.
             channel.closeFuture().addListener(closed ->
                     accepting.schedule(this::end, GRACE_MILLIS, TimeUnit.MILLISECONDS));

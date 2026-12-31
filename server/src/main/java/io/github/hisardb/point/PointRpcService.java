@@ -108,12 +108,16 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
 
     static Server startLoopback(PointServiceGrpc.PointServiceImplBase service, int port, ServerInterceptor... interceptors)
             throws IOException {
-        return start(service, new InetSocketAddress(InetAddress.getLoopbackAddress(), port), null, interceptors);
+        return start(service, new InetSocketAddress(InetAddress.getLoopbackAddress(), port), null, null,
+                interceptors);
     }
 
-    /** @param identity what clients have to prove, or null, which is only for loopback */
+    /**
+     * @param identity what clients have to prove, or null, which is only for loopback
+     * @param limit counts the connections, or null for any number, which is for tests
+     */
     static Server start(PointServiceGrpc.PointServiceImplBase service, InetSocketAddress at, ClientIdentity identity,
-            ServerInterceptor... interceptors) throws IOException {
+            ConnectionLimit limit, ServerInterceptor... interceptors) throws IOException {
         if (identity == null && !at.getAddress().isLoopbackAddress()) {
             throw new IllegalArgumentException("Without TLS clients are served only on loopback, not on " + at);
         }
@@ -126,7 +130,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
             // The last one is asked first.
             identity.guard(builder);
         }
-        return builder.build().start();
+        return limit == null ? builder.build().start() : ClientEventLoops.start(builder, limit);
     }
 
     /** Whether a live scan view of this group has the ID. */
