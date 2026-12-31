@@ -36,6 +36,27 @@ class CollectionDefinitionTest {
         assertEquals(CollectionDefinition.MAX_STORED_KEY_BYTES, users.stored(zeros(1_000), zeros(24)).size());
     }
 
+    /** The same file as for the client and for Python. */
+    @Test
+    void theGroupAgreesWithTheVectorsOfAllLanguages() throws java.io.IOException {
+        final List<String> lines;
+        try (var in = getClass().getResourceAsStream("/io/github/hisardb/v1/group-vectors.tsv")) {
+            lines = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.US_ASCII).lines().toList();
+        }
+        var names = lines.get(1).split("\t");
+        assertEquals(17, lines.size());
+        for (var line : lines.subList(2, lines.size())) {
+            var values = line.split("\t");
+            assertEquals(names.length, values.length, line);
+            for (int i = 2; i < names.length; i++) {
+                var definition = CollectionDefinition.hashed(9, IDENTITY, "c", Integer.parseInt(names[i].split(" ")[1]));
+                var stored = definition.stored(hex(values[0]), ByteString.EMPTY);
+                assertEquals(Integer.parseInt(values[i]), CollectionDefinition.group(stored), names[i] + " " + line);
+                assertEquals(values[1], hex(stored.substring(6, 8)), line);
+            }
+        }
+    }
+
     @Test
     void theStoredKeyOfAnOrderedCollectionNamesTheGroupOfItsRange() {
         assertEquals("000300000007" + "66ffff", hex(ORDERED.stored(hex("66ffff"))));

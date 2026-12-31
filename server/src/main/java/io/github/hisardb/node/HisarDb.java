@@ -24,7 +24,7 @@ public final class HisarDb {
     /** The configuration, a certificate or the map is not usable (ADR 0015 decision 7). Nothing was written. */
     static final int CONFIGURATION = 78;
 
-    /** Besides {@code run}, with what follows the configuration file. All but {@code check} are for a node that runs. */
+    /** Besides {@code run} and {@link MapCommand}, with what follows the configuration file. All but {@code check} are for a node that runs. */
     private static final java.util.Map<String, String> COMMANDS = java.util.Map.of("check", "", NodeRuntime.FOUND, "",
             NodeRuntime.STATUS, "", NodeRuntime.REPLACE, " <range ID> <group ID> <node to replace>",
             NodeRuntime.DELETE, " <range ID>");
@@ -43,12 +43,16 @@ public final class HisarDb {
     }
 
     static int run(String[] arguments, PrintStream out, PrintStream err) {
+        if (MapCommand.isCommand(List.of(arguments))) {
+            return MapCommand.run(List.of(arguments), out, err);
+        }
         if (!isCommand(arguments)) {
             err.println("Usage: hisardb run <configuration file>");
             for (String name : List.of("check", NodeRuntime.FOUND, NodeRuntime.STATUS, NodeRuntime.REPLACE,
                     NodeRuntime.DELETE)) {
                 err.println("       hisardb " + name + " <configuration file>" + COMMANDS.get(name));
             }
+            MapCommand.USAGE.forEach(line -> err.println("       hisardb " + line));
             err.println("The IDs of ranges and groups are in the output of status. A voter is replaced by one on the node that"
                     + " gets the command");
             return USAGE;

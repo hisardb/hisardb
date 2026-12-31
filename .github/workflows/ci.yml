@@ -137,6 +137,10 @@ jobs:
             test -n "$(find . -path '*/src/test/java/*' -name "$test.java")" || { echo "No test $test"; exit 1; }
           done
 
+      # The second language (M3-17). The Java tests read the same file.
+      - name: Compare the vectors for the groups of keys with Python
+        run: python3 scripts/research/group_vectors.py check protocol/src/test/resources/io/github/hisardb/v1/group-vectors.tsv
+
       - name: Run clean verify, part 1
         if: ${{ matrix.part == 1 }}
         run: mvn -B -ntp clean verify -Dit.test="$PART_1" -Dfailsafe.failIfNoSpecifiedTests=false

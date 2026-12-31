@@ -104,19 +104,12 @@ class NodeProgramIT {
         }
     }
 
-    private void configure() throws IOException {
+    private void configure() throws Exception {
         var sockets = new ArrayList<ServerSocket>();
         for (int i = 0; i < 3 * named; i++) {
             sockets.add(new ServerSocket(0, 1, InetAddress.getLoopbackAddress()));
         }
-        var ids = List.of("node-0", "node-1", "node-2");
-        var groups = new ArrayList<KeyspaceMap.Group>();
-        for (int g = 0; g < RANGES; g++) {
-            groups.add(new KeyspaceMap.Group(UUID.randomUUID(), ids, ids.get(g % NODES)));
-        }
-        map = KeyspaceMap.ofGroups(PointFaultCluster.newIncarnation(), 1, groups);
-        var file = Files.writeString(directory.resolve("map.yaml"), PlacementProcesses.yaml(map));
-        assertEquals(map.digest(), KeyspaceMapFile.readUnchecked(file).digest());
+        map = createMap();
         for (int n = 0; n < named; n++) {
             peerPorts[n] = sockets.get(3 * n).getLocalPort();
             clientPorts[n] = sockets.get(3 * n + 1).getLocalPort();
@@ -131,6 +124,24 @@ class NodeProgramIT {
         for (var socket : sockets) {
             socket.close();
         }
+    }
+
+    /** As an operator makes it. The digest that the command prints goes into the configurations. */
+    private KeyspaceMap createMap() throws Exception {
+        var file = directory.resolve("map.yaml");
+        Files.deleteIfExists(file);
+        var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp",
+                System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")), HisarDb.class.getName(),
+                "map", "create", "--nodes", "node-0,node-1,node-2", "--groups", "" + RANGES, "--output", file.toString())
+                .redirectError(directory.resolve("map.log").toFile()).start();
+        started.add(process);
+        String digest = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.US_ASCII).strip();
+        assertEquals(0, process.waitFor(), Files.readString(directory.resolve("map.log")));
+        var created = KeyspaceMapFile.read(file, ByteString.copyFrom(HexFormat.of().parseHex(digest)));
+        for (int g = 0; g < RANGES; g++) {
+            assertEquals("node-" + g % NODES, created.ranges().get(g).preferredLeader());
+        }
+        return created;
     }
 
     /** The configuration of a node. {@code places} has the ports at which it looks for each node. */
@@ -1269,6 +1280,20 @@ class NodeProgramIT {
         var program17 = jar.resolveSibling("test-classes");
         assertRunsWithJava17(jar);
         assertRunsWithJava17(program17);
+        var vectors = directory.resolve("group-vectors.tsv");
+        try (var shared = getClass().getResourceAsStream("/io/github/hisardb/v1/group-vectors.tsv")) {
+            Files.copy(shared, vectors);
+        }
+        var compared = directory.resolve("group-vectors.log");
+        var check = new ProcessBuilder(javaOfClients(), "-cp", jar + java.io.File.pathSeparator + program17,
+                "io.github.hisardb.client.GroupVectors", vectors.toString()).redirectErrorStream(true)
+                .redirectOutput(compared.toFile()).start();
+        started.add(check);
+        assertEquals(0, check.waitFor(), Files.readString(compared));
+        assertTrue(Files.readString(compared).contains(" agrees with 15 partition keys"), Files.readString(compared));
+        if (System.getenv("HISARDB_JAVA_17_HOME") != null) {
+            assertTrue(Files.readString(compared).startsWith("Java 17 "), Files.readString(compared));
+        }
         var others = directory.resolve("others");
         for (String each : List.of("com/google/protobuf/ByteString", "com/google/protobuf/GeneratedMessage",
                 "com/google/common/base/Preconditions", "io/grpc/Channel", "io/grpc/Status", "io/github/hisardb/v1/PutRequest")) {

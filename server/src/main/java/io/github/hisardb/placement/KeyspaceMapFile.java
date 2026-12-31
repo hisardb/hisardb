@@ -74,6 +74,29 @@ public final class KeyspaceMapFile {
         }
     }
 
+    /**
+     * The text of a file for {@code map}, which {@link #read} takes. Only for a numbered map: one with bounds of keys is not
+     * for a node.
+     */
+    public static String yaml(KeyspaceMap map) {
+        if (!map.numbered()) {
+            throw new IllegalArgumentException("Only a map with numbered groups is written");
+        }
+        var text = new StringBuilder("version: " + VERSION_NUMBERED + "\nincarnation: \"" + hex(map.incarnation())
+                + "\"\nepoch: " + map.epoch() + "\ngroups:\n");
+        for (var group : map.ranges()) {
+            text.append("  - group: \"").append(group.groupId()).append("\"\n    voters: [\"")
+                    .append(String.join("\", \"", group.voters())).append("\"]\n    preferredLeader: \"")
+                    .append(group.preferredLeader()).append("\"\n");
+        }
+        // All of it is ASCII.
+        if (text.length() > MAX_FILE_BYTES) {
+            throw new IllegalArgumentException("The map would have more than " + MAX_FILE_BYTES + " bytes, and no node reads"
+                    + " that");
+        }
+        return text.toString();
+    }
+
     private static byte[] readBounded(Path file) throws IOException {
         try (var in = Files.newInputStream(file)) {
             byte[] bytes = in.readNBytes(MAX_FILE_BYTES + 1);

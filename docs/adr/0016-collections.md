@@ -31,7 +31,7 @@ hashed  = group, 2 bytes | collection, 4 bytes | hash, 2 bytes | length of parti
 ```
 
 - **The nodes build it,** and clients never see it. The client computes the hash too, to find the group. A client that computes it wrongly gets `WRONG_GROUP`.
-- **The hash** is the first two bytes of SHA-256 of the partition key. Of *N* groups, number *i* (from 0) holds the hashes from ⌊65536·*i*/*N*⌋ to the next such bound. This is a permanent contract, with [test vectors](../../scripts/research/partition_keys.py).
+- **The hash** is the first two bytes of SHA-256 of the partition key. Of *N* groups, number *i* (from 0) holds the hashes from ⌊65536·*i*/*N*⌋ to the next such bound. This is a permanent contract, with [test vectors](../../protocol/src/test/resources/io/github/hisardb/v1/group-vectors.tsv).
 - A group holds at most one interval of each collection.
 - The parts that the application gives have 1,024 bytes at most together. The partition key has at least one byte, the sort key may be empty.
 - **The group number does not replace the check of ownership.** It says for which group a key was labeled, not that the label is right.

@@ -710,7 +710,7 @@ An I/O error of the local storage, a Java `Error`, and every fail stop that does
 
 A keyspace map divides the keys into ranges and gives each to one Raft group ([ADR 0012](../adr/0012-placement-and-ownership.md), M2-01).
 
-**A node needs a map for [collections](collections.md)** (version 2, M3-14). It has `groups` in the place of `ranges`, and no bounds: the group with the number *i* is the one at place *i*, from 0. The rest of this page describes the layer below, and its tests also use maps with bounds of keys (version 1), which a node refuses.
+**A node needs a map for [collections](collections.md)** (version 2, M3-14). It has `groups` in the place of `ranges`, and no bounds: the group with the number *i* is the one at place *i*, from 0. [`hisardb map create`](running-a-node.md#make-the-map) writes it. The rest of this page describes the layer below, and its tests also use maps with bounds of keys (version 1), which a node refuses.
 
 ```yaml
 version: 2
