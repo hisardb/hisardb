@@ -22,7 +22,7 @@ import java.util.concurrent.Executors;
  * M3-16: what 1, 100 and 1,000 collections cost a cluster of three nodes, each in a process of its own with a voter of all
  * four groups and the settings of a server. It prints how long a creation, the first request to a group and later ones
  * take, the live heap of a node, and the time from the start of all three killed nodes to an answer from every group.
- * The number of rows and of writes is about the same for each number of collections. All nodes and the client share this
+ * 8,000 rows are the same for each number of collections, and each collection adds four rows and eight writes. All nodes and the client share this
  * machine and its disk, so compare the lines with each other and do not take them for the speed of a real cluster.
  *
  * <p>Run: {@code zsh scripts/research/collection_count.sh <empty directory> <collections> <small|large>}. With

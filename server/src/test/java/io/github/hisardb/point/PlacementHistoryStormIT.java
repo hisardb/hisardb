@@ -8,6 +8,7 @@ import io.github.hisardb.placement.CollectionDefinition;
 import io.github.hisardb.point.LinearizableHistory.Kind;
 import io.github.hisardb.point.LinearizableHistory.Operation;
 import io.github.hisardb.v1.DeleteRequest;
+import io.github.hisardb.v1.DescribeCollectionRequest;
 import io.github.hisardb.v1.GetRequest;
 import io.github.hisardb.v1.ListCollectionsRequest;
 import io.github.hisardb.v1.PutRequest;
@@ -133,8 +134,11 @@ class PlacementHistoryStormIT {
         }
     }
 
-    /** A key of the history: the letter of its group, the number of its collection and the key that the client gives. */
-    private record Target(CollectionDefinition collection, String key, ByteString stored) {}
+    /**
+     * A key of the history: the letter of its group, the number of its collection and the key that the client gives. In a
+     * hashed collection that is the partition, which has two rows.
+     */
+    private record Target(CollectionDefinition collection, String key, String row, ByteString stored) {}
 
     private static final class Run extends PlacementProcesses {
         private final VoterDisks disks;
@@ -188,6 +192,20 @@ class PlacementHistoryStormIT {
                     .ifPresent(collections::add);
         }
 
+        /** Any node may answer. If it says that the collection does not exist, that is final. */
+        private void describe(CollectionDefinition collection, int node) throws Exception {
+            var process = nodes.get(node);
+            try {
+                var found = process.collections().withDeadlineAfter(2, TimeUnit.SECONDS).describeCollection(
+                        DescribeCollectionRequest.newBuilder().setClusterIncarnation(map.incarnation())
+                                .setName(collection.name()).build()).getCollection();
+                assertEquals(collection.identity(), found.getId(), collection.name());
+            } catch (StatusRuntimeException unanswered) {
+                requireKnown(0, unanswered);
+                requireUsual(process, unanswered, 0);
+            }
+        }
+
         /** One of the group. The same few keys are drawn for every collection. */
         private String key(int group, String rest, Random random) {
             if (!map.numbered()) {
@@ -198,11 +216,12 @@ class PlacementHistoryStormIT {
                 int one = random.nextInt(USED_AT_ONCE + 2);
                 var collection = collections.get(one < 2 ? Math.min(one, newest) : Math.max(0, newest - (one - 2)));
                 String key = LETTERS.charAt(random.nextInt(LETTERS.length())) + "-" + rest;
-                var stored = collection.strategy() == CollectionDefinition.Strategy.ORDERED ? collection.stored(bytes(key))
-                        : collection.stored(bytes(key), ByteString.EMPTY);
+                boolean hashed = collection.strategy() == CollectionDefinition.Strategy.HASHED;
+                String row = hashed && random.nextBoolean() ? "/second" : "";
+                var stored = hashed ? collection.stored(bytes(key), bytes(row)) : collection.stored(bytes(key));
                 if (CollectionDefinition.group(stored) == group) {
-                    String name = LETTERS.charAt(group) + "/" + collection.number() + "/" + key;
-                    targets.putIfAbsent(name, new Target(collection, key, stored));
+                    String name = LETTERS.charAt(group) + "/" + collection.number() + "/" + key + row;
+                    targets.putIfAbsent(name, new Target(collection, key, row, stored));
                     return name;
                 }
             }
@@ -218,7 +237,7 @@ class PlacementHistoryStormIT {
                 return;
             }
             boolean hashed = target.collection().strategy() == CollectionDefinition.Strategy.HASHED;
-            toKey.accept(hashed ? ByteString.EMPTY : bytes(target.key()));
+            toKey.accept(bytes(hashed ? target.row() : target.key()));
             if (hashed) {
                 toPartition.accept(bytes(target.key()));
             }
@@ -243,6 +262,7 @@ class PlacementHistoryStormIT {
                         while (!ended) {
                             TimeUnit.MILLISECONDS.sleep(2_000 + own.nextInt(4_000));
                             create(own);
+                            describe(collections.get(own.nextInt(collections.size())), own.nextInt(count));
                         }
                     } catch (Throwable failed) {
                         failure.compareAndSet(null, failed);
@@ -299,6 +319,10 @@ class PlacementHistoryStormIT {
                     + " checked in " + millis(System.nanoTime() - started) + "ms");
             assertTrue(violation.isEmpty(), () -> violation.orElseThrow().toString());
 
+            if (map.numbered()) {
+                requireEqualKeys(operations);
+                requireAllListed();
+            }
             awaitCaughtUp();
             for (int node = 0; node < count; node++) {
                 nodes.get(node).stop();
@@ -319,10 +343,7 @@ class PlacementHistoryStormIT {
                 var expected = new TreeMap<String, String>();
                 of(last, g).forEach((key, value) -> expected.put(storedHex(key), value));
                 assertEquals(expected, values, "group " + g + " holds its own keys and no other");
-            }
-            if (map.numbered()) {
-                requireEqualKeys(operations);
-                requireAllListed();
+                requireDefinitions(g, first.get("definitions"), operations);
             }
             long returns = oneLeaderPerTerm();
             System.out.println("PLACEMENT seed=" + seed + " moves to a preferred leader=" + returns);
@@ -335,6 +356,19 @@ class PlacementHistoryStormIT {
                     "no node died while a voter was replaced");
             assertTrue(unknown > 0 && resent.sum() > 0 && hints.sum() > 0, "outcomes were unknown, mutations were sent"
                     + " again and nodes named the leader");
+        }
+
+        /** The group keeps each definition that it has used, also without rows, and the first group keeps all of them. */
+        private void requireDefinitions(int group, Map<String, String> stored, List<Operation> operations) {
+            var needed = new java.util.HashSet<CollectionDefinition>(group == 0 ? collections : List.of());
+            operations.stream().filter(operation -> operation.known() && group(operation.key()) == group
+                    && targets.containsKey(operation.key())).forEach(operation ->
+                            needed.add(targets.get(operation.key()).collection()));
+            for (var definition : needed) {
+                assertEquals(HexFormat.of().formatHex(definition.encode().toByteArray()),
+                        stored.get(HexFormat.of().formatHex(Definitions.key(definition.number()))),
+                        "group " + group + " has the definition of " + definition);
+            }
         }
 
         /** Every acknowledged creation is there, with its ID. One whose answer never came can be there too. */
@@ -358,12 +392,13 @@ class PlacementHistoryStormIT {
 
         /** That the run was worth something: the same key was written in several collections, also in one group. */
         private void requireEqualKeys(List<Operation> operations) {
-            var written = new TreeMap<String, java.util.Set<String>>();
-            var inOneGroup = new TreeMap<String, java.util.Set<String>>();
+            var written = new TreeMap<String, java.util.Set<Integer>>();
+            var inOneGroup = new TreeMap<String, java.util.Set<Integer>>();
             operations.stream().filter(operation -> operation.kind() == Kind.PUT && operation.known()).forEach(put -> {
                 String key = targets.get(put.key()).key();
-                written.computeIfAbsent(key, any -> new TreeSet<>()).add(put.key());
-                inOneGroup.computeIfAbsent(put.key().charAt(0) + key, any -> new TreeSet<>()).add(put.key());
+                int collection = targets.get(put.key()).collection().number();
+                written.computeIfAbsent(key, any -> new TreeSet<>()).add(collection);
+                inOneGroup.computeIfAbsent(put.key().charAt(0) + key, any -> new TreeSet<>()).add(collection);
             });
             long several = written.values().stream().filter(places -> places.size() > 1).count();
             long together = inOneGroup.values().stream().filter(places -> places.size() > 1).count();
@@ -512,6 +547,7 @@ class PlacementHistoryStormIT {
                         start, now(), client));
                 return true;
             } catch (StatusRuntimeException unanswered) {
+                requireKnown(group(key), unanswered);
                 asked[group(key)] = requireUsual(process, unanswered, 0);
                 return false;
             }
@@ -629,6 +665,7 @@ class PlacementHistoryStormIT {
                     }
                     return true;
                 } catch (StatusRuntimeException unanswered) {
+                    requireKnown(group, unanswered);
                     asked[group] = requireUsual(process, unanswered, millis(now() - mutation.madeAt()));
                     return false;
                 }

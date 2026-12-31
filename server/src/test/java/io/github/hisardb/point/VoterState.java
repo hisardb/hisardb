@@ -47,6 +47,9 @@ final class VoterState {
                     var marker = marker(entries.get(PointStoreInspection.hex("point-state")));
                     result.put("marker", new TreeMap<>(Map.of("watermark", Long.toString(marker[3]),
                             "retries", Long.toString(marker[4]))));
+                    String prefix = HEX.formatHex(RocksPointStore.DEFINITION_PREFIX);
+                    entries.keySet().removeIf(key -> !key.startsWith(prefix));
+                    result.put("definitions", entries);
                 } else {
                     result.put(names[i], entries);
                 }

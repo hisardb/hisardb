@@ -111,5 +111,8 @@ A group learns a collection with the first request for it, from any copy that it
 | Writes over several groups and scans of old and new collections have one order, while nodes die or stand still, the network is cut, voters move and a disk is lost | `SnapshotHistoryStormIT` |
 | What the library makes of lost views, pages without an answer and `OpenScan` that is off | `HisarDbScanTest` |
 | All rows of a collection after two voters were replaced and nodes restarted | `NodeProgramIT` |
+| Get, Put and Delete of the same keys in many collections, also of two in one group, have one order for each collection and key, while collections are created and first used, nodes die or are cut off, voters move and a disk is lost. In the end each store holds its own rows and no other, each group has the definitions that it used, and every acknowledged collection is listed | `PlacementHistoryStormIT` |
+| The same with a power loss at every kill, on volumes that drop what was not synced | `PlacementHistoryStormDiskFaultIT` |
+| One mutation ID for the same key of two collections: both writes take effect | `CollectionApiIT` |
 
-**Not covered yet:** a power loss at each step, histories with equal keys in several collections, and the memory for 1,000 collections ([M3-16](../BACKLOG.md)).
+**What many collections cost:** compared with one, 1,000 took at most about 15 MiB of heap on each node and made a restart less than a second longer; requests were as fast as before ([measurement](../research/2026-12-31-many-collections.md), on one machine with four groups).

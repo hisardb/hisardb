@@ -424,7 +424,14 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
      */
     private static ScanPages.Page read(RatisPointNode node, PageRead read, ScanRegistry.Captured view, boolean first) {
         try {
-            var page = node.shown(view.query(), read.read());
+            final ScanPages.Page page;
+            try {
+                page = node.shown(view.query(), read.read());
+            } catch (CollectionCatalog.Refused damaged) {
+                // As after a storage failure: nobody goes on with this view.
+                node.scans().release(view.scanId());
+                throw damaged;
+            }
             if (!(first && page.terminal())) {
                 try {
                     node.requireScanTerm(view);

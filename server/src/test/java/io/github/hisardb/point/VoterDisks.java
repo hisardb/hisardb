@@ -19,6 +19,7 @@ final class VoterDisks implements AutoCloseable {
 
     private final Path directory;
     private final Map<Integer, DiskFaultDevice> devices = new TreeMap<>();
+    private final java.util.ArrayDeque<AutoCloseable> holds = new java.util.ArrayDeque<>();
 
     private VoterDisks(Path directory) {
         this.directory = directory;
@@ -57,6 +58,17 @@ final class VoterDisks implements AutoCloseable {
         return disks;
     }
 
+    /**
+     * From now on the kernel writes nothing back by itself, so a cut drops everything that was not synced, however old
+     * it is. Before that it drops only what the kernel had not written yet.
+     */
+    VoterDisks holdWriteback() throws IOException, InterruptedException {
+        for (var device : devices.values()) {
+            holds.push(device.holdWriteback());
+        }
+        return this;
+    }
+
     boolean cutsPower() {
         return !devices.isEmpty();
     }
@@ -85,6 +97,9 @@ final class VoterDisks implements AutoCloseable {
         }
         if (device != null) {
             var cut = device.cut();
+            if (!holds.isEmpty()) {
+                device.holdJournal();
+            }
             System.out.printf("Power-loss cut of voter %d: %d sectors dropped, %d ms%n", slot, cut.droppedSectors(),
                     cut.millis());
         }
@@ -94,6 +109,14 @@ final class VoterDisks implements AutoCloseable {
     @Override
     public void close() throws IOException {
         var failures = new ArrayList<IOException>();
+        // The last one first: each gives back the settings of the host that it found.
+        while (!holds.isEmpty()) {
+            try {
+                holds.pop().close();
+            } catch (Exception failed) {
+                failures.add(new IOException("The writeback of the host is not back to normal", failed));
+            }
+        }
         for (var device : devices.values()) {
             try {
                 device.close();

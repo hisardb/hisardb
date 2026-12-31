@@ -55,6 +55,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     private static final System.Logger LOG = System.getLogger(RatisPointNode.class.getName());
     private static final long OBJECTION_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
     private final java.util.concurrent.atomic.AtomicLong objected = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong lostDefinition = new java.util.concurrent.atomic.AtomicLong();
     private static final String LOOPBACK = "127.0.0.1";
     private static final SizeInBytes LOG_BATCH_BYTES = SizeInBytes.valueOf("4MB");
     /** A quarter of the log's queue: small entries of a single request must not fill it on a follower (M1-51). */
@@ -1976,10 +1977,15 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
     }
 
     /** The client asks again until its time is over, so this would come many times a second. */
-    private void warnOfObjection(String objection) {
+    /** Whether a minute has passed since {@code last}, which is now then. */
+    private static boolean mayLog(java.util.concurrent.atomic.AtomicLong last) {
         long now = System.nanoTime();
-        long last = objected.get();
-        if ((last == 0 || now - last >= OBJECTION_NANOS) && objected.compareAndSet(last, now == 0 ? 1 : now)) {
+        long before = last.get();
+        return (before == 0 || now - before >= OBJECTION_NANOS) && last.compareAndSet(before, now == 0 ? 1 : now);
+    }
+
+    private void warnOfObjection(String objection) {
+        if (mayLog(objected)) {
             LOG.log(System.Logger.Level.WARNING, "Group " + groupId + " gives a scan over several groups no view: " + objection
                     + ". The next minute says nothing more about it");
         }
@@ -2014,8 +2020,10 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         // without the definition for one without rows, so it must hear if that is wrong here.
         var collection = definitions().get(query.collection());
         if (collection == null) {
-            LOG.log(System.Logger.Level.ERROR, "Group " + groupId + " has rows of a collection that it does not know, so its"
-                    + " state is damaged. The scan is refused");
+            if (mayLog(lostDefinition)) {
+                LOG.log(System.Logger.Level.ERROR, "Group " + groupId + " has rows of a collection that it does not know, so"
+                        + " its state is damaged. The scan is refused. The next minute says nothing more about it");
+            }
             throw new CollectionCatalog.Refused(io.grpc.Status.FAILED_PRECONDITION, CollectionCatalog.COLLECTION_REFUSED,
                     "Group " + groupId + " has rows of the collection and has lost its definition");
         }

@@ -439,6 +439,19 @@ abstract class PlacementProcesses implements AutoCloseable {
         return -1;
     }
 
+    /**
+     * The collections of a test are used once their creation was acknowledged, and the first group confirms that it leads
+     * before it says that one does not exist. So this answer from it means that a creation is lost. Other groups can say
+     * so while they reach only copies that are behind.
+     */
+    static void requireKnown(int group, StatusRuntimeException answer) {
+        var trailers = answer.getTrailers();
+        if (group == 0 && trailers != null && CollectionCatalog.COLLECTION_UNKNOWN.equals(
+                trailers.get(PointRpcService.REJECTION_REASON))) {
+            throw new AssertionError("The first group does not know a collection that it acknowledged", answer);
+        }
+    }
+
     String id(int group) {
         return map.ranges().get(group).groupId().toString();
     }
