@@ -4,6 +4,7 @@ import com.sun.management.UnixOperatingSystemMXBean;
 import java.lang.management.ManagementFactory;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -80,7 +81,7 @@ final class ConnectionLimit {
         /** Whether whoever called has shown a certificate, or does not have to. */
         boolean isProven();
 
-        /** Closes it soon. {@link Place#ended} follows. */
+        /** Closes it soon, unless it has proven itself meanwhile. If so, {@link Place#ended} follows. */
         void close();
     }
 
@@ -106,8 +107,8 @@ final class ConnectionLimit {
     }
 
     /**
-     * Returns the place of one more connection, or null if it may not stay. If it is getting full, the oldest connection
-     * that has proven nothing has to go. So many silent connections do not keep out those that have a certificate.
+     * Returns the place of one more connection, or null if it may not stay. If those that have proven nothing fill the last
+     * places, the oldest of them has to go. So many silent connections do not keep out those that have a certificate.
      * {@link Place#ended} has to follow, whatever becomes of the connection.
      */
     Place take(Caller caller) {
@@ -116,7 +117,7 @@ final class ConnectionLimit {
         synchronized (this) {
             // One that is closed counts until its descriptor is free. This leaves room meanwhile.
             if (open >= most - most / 8) {
-                leaves = oldestUnproven();
+                leaves = leaver();
             }
             if (open < most) {
                 open++;
@@ -128,7 +129,11 @@ final class ConnectionLimit {
             }
         }
         if (leaves != null) {
-            leaves.caller.close();
+            try {
+                leaves.caller.close();
+            } catch (RejectedExecutionException ending) {
+                // Its loop has ended, and with it the connection.
+            }
         }
         if (taken == null || leaves != null) {
             tell();
@@ -136,13 +141,25 @@ final class ConnectionLimit {
         return taken;
     }
 
-    private Place oldestUnproven() {
+    /**
+     * The oldest one that has proven nothing, if all places are taken or such connections fill the margin by themselves.
+     * Fewer of them may be clients that have just come together, and there is room for them.
+     */
+    private Place leaver() {
+        int enough = open >= most ? 1 : Math.max(1, most / 8);
+        int seen = 0;
+        Place oldest = null;
         for (var each = unproven.iterator(); each.hasNext(); ) {
             var place = each.next();
-            each.remove();
-            // It has proven itself since it came, and stays so.
-            if (!place.caller.isProven()) {
-                return place;
+            if (place.caller.isProven()) {
+                // It has shown its certificate since it came, and stays proven.
+                each.remove();
+                continue;
+            }
+            oldest = oldest == null ? place : oldest;
+            if (++seen >= enough) {
+                unproven.remove(oldest);
+                return oldest;
             }
         }
         return null;

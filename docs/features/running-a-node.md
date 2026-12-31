@@ -128,10 +128,11 @@ Connections and the data files share the file descriptors of the process. If a f
 | Other nodes | 1,024 | 1/8 |
 | Health | 256 | 1/16 |
 
-They are counted before TLS. When a port with certificates is nearly full, the oldest connection that has not shown one yet has to leave for each new one. If all have shown one, new ones are refused. So **silent connections do not keep out nodes and clients with a certificate.** Every data file of every voter needs a descriptor too, so **allow the process 65,536 open files or more**. With fewer it warns at the start.
+They are counted before TLS. When connections that have not shown a certificate fill the last eighth of a port that wants one, the oldest of them has to leave for each new one. If all have shown one, new ones are refused. So **silent connections do not keep out nodes and clients with a certificate as long as enough places are left.** Every data file of every voter needs a descriptor too, so **allow the process 65,536 open files or more**. With fewer it warns at the start.
 
 What this does not stop:
 
+- If connections with a certificate already take most of the places, silent ones fight for the rest with new clients, and many attempts fail. Set `clients.connections` well above what the clients need.
 - Many connections in a very short time, or a slow network: a connection may have to leave before it has shown its certificate. Then it has to be opened again.
 - The health port has no certificates. Silent connections can fill it, so that the probes of Kubernetes fail and it restarts the node. It takes about 10 s to end them.
 - A Java agent that opens an HTTP server of the JDK before the node starts takes away the limits of the health port.

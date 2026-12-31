@@ -177,6 +177,42 @@ class PeerEventLoopsTest {
         assertEquals(8, limit.open());
     }
 
+    /** As programs that start together while many others are connected. */
+    @Test
+    void thoseWhoComeTogetherDoNotPushEachOtherOut() {
+        var limit = new ConnectionLimit("clients", 32);
+        var proven = new java.util.HashSet<Integer>();
+        var closed = new java.util.ArrayList<Integer>();
+        for (int i = 0; i < 32; i++) {
+            org.junit.jupiter.api.Assertions.assertNotNull(limit.take(caller(i, proven, closed)));
+            if (i < 28) {
+                proven.add(i);
+            }
+        }
+        assertEquals(java.util.List.of(), closed);
+        assertEquals(0, limit.refused());
+        // Now there is no place left, and somebody has to go.
+        org.junit.jupiter.api.Assertions.assertNull(limit.take(caller(32, proven, closed)));
+        assertEquals(java.util.List.of(28), closed);
+    }
+
+    /** Before the last places are gone, so that one is free for whoever comes next. */
+    @Test
+    void thoseWithoutACertificateLeaveTheLastPlacesFree() {
+        var limit = new ConnectionLimit("clients", 32);
+        var closed = new java.util.ArrayList<Integer>();
+        var places = new java.util.ArrayList<ConnectionLimit.Place>();
+        for (int i = 0; i < 100; i++) {
+            places.add(limit.take(caller(i, java.util.Set.of(), closed)));
+            org.junit.jupiter.api.Assertions.assertNotNull(places.getLast());
+            if (closed.size() > 0) {
+                places.get(closed.getLast()).ended();
+            }
+            assertTrue(limit.open() <= 28, () -> limit.open() + " are open");
+        }
+        assertEquals(java.util.stream.IntStream.range(0, 72).boxed().toList(), closed);
+    }
+
     private static ConnectionLimit.Caller caller(int number, java.util.Set<Integer> proven, java.util.List<Integer> closed) {
         return new ConnectionLimit.Caller() {
             @Override

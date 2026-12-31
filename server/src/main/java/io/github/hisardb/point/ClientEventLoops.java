@@ -84,7 +84,11 @@ final class ClientEventLoops {
                     @Override
                     public void close() {
                         // Without a last word, for which nobody may listen.
-                        connection.eventLoop().execute(() -> connection.unsafe().close(connection.voidPromise()));
+                        connection.eventLoop().execute(() -> {
+                            if (!isProven()) {
+                                connection.unsafe().close(connection.voidPromise());
+                            }
+                        });
                     }
                 });
                 if (place == null) {
