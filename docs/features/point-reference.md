@@ -1151,7 +1151,9 @@ An independent review found no way to a wrong snapshot. It found that a leader w
 
 ## Scans over several groups
 
-`OpenScan` (M2-02c1, [ADR 0013](../adr/0013-cross-group-snapshot.md) decision 6) takes one snapshot of an interval, whichever groups it touches. **It is off** together with `hisardb.point.snapshots.enabled` and answers `UNIMPLEMENTED` then.
+`OpenScan` (M2-02c1, [ADR 0013](../adr/0013-cross-group-snapshot.md) decision 6) takes one snapshot of an interval, whichever groups it touches. **It is off** together with `hisardb.point.snapshots.enabled` and answers `UNIMPLEMENTED` with the reason `SNAPSHOTS_DISABLED` then.
+
+**With [collections](collections.md#scans)** (M3-15), the interval is one of keys of the collection: all of a hashed collection, or any interval of an ordered one. Every group that can have some of them gives a part. A group that has not learned the collection holds no key of it, so its part is empty, and the scan does not teach it the definition. A group that knows another collection under the number, or this one under another number, gives no view, and its node writes a warning at most once a minute. The rest of this section holds for both.
 
 - **The call.** Any node takes it. It has the bounds and the page size of a `Scan` start and answers with parts in key order, without gaps. A part has the group, its interval, the node that holds its view and a token. An empty interval, whose bounds are equal, has no parts.
 - **Reading.** The client sends `Scan` with the token as the continuation to the node of the part, for one part after the other or for several at once. Every page confirms the term, as for a scan of one group. The first page can be asked for again with the same token. `CloseScan` with any token of a part ends its view.
@@ -1231,7 +1233,9 @@ On macOS the test is skipped on a disk that syncs slowly, because a commit then 
 
 `SnapshotLeaderChangeIT` is the coordinator itself, with holds that have no limit. It pins one group, cuts its leader off, waits for the next leader, writes to both groups and pins the other one. The old leader still holds and does not know, so only the second marker refuses. Chance does not bring this about, because an election after a timeout takes longer than a hold may last.
 
-**Runs** (December 24, 2026, macOS ARM64, a disk in memory). Two runs of four minutes had 453,458 writes, 16,708 scans, of which 2,665 of several groups were complete, and 90 faults. One order explained each history. With a rule taken out, the first failure came within a minute, except once: the ban to join was found in six of seven runs of a minute. `SnapshotCoordinatorTest` finds it every time.
+**With collections** (M3-15). `everySnapshotOfACollectionIsOfOneMoment` has the same load and faults on a map for collections. New hashed and ordered collections are created all the time, and writers and scans begin to use each at once, so many scans meet groups that do not know it yet. A run of one minute (December 31, 2026, macOS ARM64, a disk in memory, seed 15) had 34,736 writes, 2,285 scans, of which 777 of several groups were complete, 18 collections and all twelve kinds of faults. One order explained it.
+
+**Runs without collections** (December 24, 2026, macOS ARM64, a disk in memory). Two runs of four minutes had 453,458 writes, 16,708 scans, of which 2,665 of several groups were complete, and 90 faults. One order explained each history. With a rule taken out, the first failure came within a minute, except once: the ban to join was found in six of seven runs of a minute. `SnapshotCoordinatorTest` finds it every time.
 
 An independent review compared the checker with a search through all orders on a million small random histories, without a difference. It found that a scan which lost a part was thrown away together with what it had shown, and that a path which should hang was refused after a while. Both are corrected.
 

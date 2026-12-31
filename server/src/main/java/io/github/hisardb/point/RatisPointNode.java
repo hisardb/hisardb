@@ -53,6 +53,8 @@ import org.apache.ratis.util.SizeInBytes;
  */
 final class RatisPointNode implements AutoCloseable, RoundGroup {
     private static final System.Logger LOG = System.getLogger(RatisPointNode.class.getName());
+    private static final long OBJECTION_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
+    private final java.util.concurrent.atomic.AtomicLong objected = new java.util.concurrent.atomic.AtomicLong();
     private static final String LOOPBACK = "127.0.0.1";
     private static final SizeInBytes LOG_BATCH_BYTES = SizeInBytes.valueOf("4MB");
     /** A quarter of the log's queue: small entries of a single request must not fill it on a follower (M1-51). */
@@ -1973,6 +1975,16 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         return propose(new PointCommand.ScanMarker(ByteString.copyFrom(nobody)), null).thenApply(applied -> null);
     }
 
+    /** The client asks again until its time is over, so this would come many times a second. */
+    private void warnOfObjection(String objection) {
+        long now = System.nanoTime();
+        long last = objected.get();
+        if ((last == 0 || now - last >= OBJECTION_NANOS) && objected.compareAndSet(last, now == 0 ? 1 : now)) {
+            LOG.log(System.Logger.Level.WARNING, "Group " + groupId + " gives a scan over several groups no view: " + objection
+                    + ". The next minute says nothing more about it");
+        }
+    }
+
     @Override
     public java.util.List<ByteString> openViews(ByteString attempt, java.util.List<ScanRegistry.Part> parts)
             throws IOException {
@@ -1980,7 +1992,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         var fit = parts.stream().filter(part -> {
             String objection = stateMachine.objectionToView(part.query());
             if (objection != null) {
-                LOG.log(System.Logger.Level.WARNING, "Group " + groupId + " gives a scan over several groups no view: " + objection);
+                warnOfObjection(objection);
             }
             return objection == null;
         }).toList();

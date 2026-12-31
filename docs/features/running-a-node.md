@@ -233,7 +233,7 @@ It copies the state while the range goes on, lets the range go on in a new group
 - **Two voters stopped:** the range is unavailable. Replace nothing. A corrected version on both helps only if they were wrong. If the third one was wrong, they stop again with every correct version, and HisarDB has no command yet that brings the range back.
 - **`status` says that the mark is damaged:** no version starts the voter. Replace it if the other two serve.
 
-No API creates collections yet (M3-14), so this cannot happen today.
+The nodes check every command before they write it to the log. So only a mistake in HisarDB, or two versions with different rules, can bring this about. No test has met it without causing it on purpose.
 
 **A voter that does not start.** The log of its node says why, and `status` says that the node has no voter of the range. After an I/O error the whole node ends, at every start. First deal with the reason: often no file is damaged, for example if the volume is refused or no other voter can be reached. If the voter is damaged for good, replace it on another node and then delete it on this one. If `delete` says that the directory itself is damaged, or if the node ends at every start, do steps 1 and 2 instead. To use the same node, do all four:
 
