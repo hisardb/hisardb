@@ -12,6 +12,7 @@ import io.grpc.netty.shaded.io.netty.channel.epoll.EpollEventLoopGroup;
 import io.grpc.netty.shaded.io.netty.channel.epoll.EpollServerSocketChannel;
 import io.grpc.netty.shaded.io.netty.channel.nio.NioEventLoopGroup;
 import io.grpc.netty.shaded.io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslHandler;
 import io.grpc.netty.shaded.io.netty.util.concurrent.DefaultThreadFactory;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
@@ -26,8 +27,12 @@ final class ClientEventLoops {
 
     private ClientEventLoops() {}
 
-    /** Starts the server on loops that end after it. */
-    static Server start(NettyServerBuilder builder, ConnectionLimit limit) throws IOException {
+    /**
+     * Starts the server on loops that end after it.
+     *
+     * @param tls whether clients have to show a certificate
+     */
+    static Server start(NettyServerBuilder builder, ConnectionLimit limit, boolean tls) throws IOException {
         boolean epoll = Epoll.isAvailable();
         var accepting = group(epoll, 1, "hisardb-client-accept");
         // Zero is Netty's default number, which gRPC uses too.
@@ -37,7 +42,8 @@ final class ClientEventLoops {
         final Server server;
         try {
             server = builder.bossEventLoopGroup(accepting).workerEventLoopGroup(connections)
-                    .channelFactory(() -> limited(epoll ? new EpollServerSocketChannel() : new NioServerSocketChannel(), limit))
+                    .channelFactory(() -> limited(epoll ? new EpollServerSocketChannel() : new NioServerSocketChannel(),
+                            limit, tls))
                     .build().start();
         } catch (IOException | RuntimeException failed) {
             end.run();
@@ -59,17 +65,37 @@ final class ClientEventLoops {
         return epoll ? new EpollEventLoopGroup(threads, factory) : new NioEventLoopGroup(threads, factory);
     }
 
-    private static ServerChannel limited(ServerChannel listening, ConnectionLimit limit) {
+    private static ServerChannel limited(ServerChannel listening, ConnectionLimit limit, boolean tls) {
         // In front of the handler that gives an accepted connection to its loop.
         listening.pipeline().addFirst(new ChannelInboundHandlerAdapter() {
             @Override
             public void channelRead(ChannelHandlerContext context, Object accepted) {
                 var connection = (Channel) accepted;
-                if (limit.take()) {
-                    connection.closeFuture().addListener(closed -> limit.ended());
-                    context.fireChannelRead(accepted);
-                } else {
+                var place = limit.take(new ConnectionLimit.Caller() {
+                    @Override
+                    public boolean isProven() {
+                        if (!tls) {
+                            return true;
+                        }
+                        var handler = connection.pipeline().get(SslHandler.class);
+                        return handler != null && handler.handshakeFuture().isSuccess();
+                    }
+
+                    @Override
+                    public void close() {
+                        // Without a last word, for which nobody may listen.
+                        connection.eventLoop().execute(() -> connection.unsafe().close(connection.voidPromise()));
+                    }
+                });
+                if (place == null) {
                     connection.unsafe().closeForcibly();
+                    return;
+                }
+                connection.closeFuture().addListener(closed -> place.ended());
+                context.fireChannelRead(accepted);
+                if (!connection.isOpen()) {
+                    // Netty closes one that it cannot set up, such as one that was reset at once, and tells nobody.
+                    place.ended();
                 }
             }
         });

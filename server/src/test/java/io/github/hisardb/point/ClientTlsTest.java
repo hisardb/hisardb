@@ -235,8 +235,62 @@ class ClientTlsTest {
         manager.checkClientTrusted(new X509Certificate[] {good.certificate()}, "EC");
     }
 
+    /** Silent connections take places only until somebody else needs them. */
+    @Test
+    void whoeverHasACertificateGetsInWhileOthersFillThePort() throws Exception {
+        node().make().write(directory, "node");
+        trust("ca", clients);
+        var limit = new ConnectionLimit("clients", 32);
+        var heard = new AtomicInteger();
+        int port = serve(new ClientIdentity(read("node", null)), heard, limit);
+        var stays = client(port, me().make());
+        assertEquals(Status.Code.OK, ask(stays).getCode());
+        var over = new java.util.concurrent.atomic.AtomicBoolean();
+        var silent = new java.util.concurrent.ConcurrentLinkedQueue<java.net.Socket>();
+        var flood = Thread.ofPlatform().start(() -> {
+            while (!over.get()) {
+                try {
+                    silent.add(new java.net.Socket(InetAddress.getLoopbackAddress(), port));
+                    Thread.sleep(2);
+                } catch (IOException | InterruptedException refused) {
+                    // The next one.
+                }
+            }
+        });
+        try {
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+            while (limit.refused() < 100) {
+                assertTrue(System.nanoTime() < until, "the port gets full");
+                Thread.sleep(5);
+            }
+            for (int i = 0; i < 20; i++) {
+                var comes = client(port, me().make());
+                // On a slow machine one may still have to leave before it has shown its certificate.
+                var answer = ask(comes);
+                for (int again = 0; !answer.isOk() && again < 5; again++) {
+                    answer = ask(comes);
+                }
+                assertEquals(Status.Code.OK, answer.getCode(), answer::toString);
+                comes.shutdownNow();
+                assertEquals(Status.Code.OK, ask(stays).getCode());
+                assertEquals(io.grpc.ConnectivityState.READY, stays.getState(false));
+            }
+            assertTrue(limit.open() <= limit.most());
+        } finally {
+            over.set(true);
+            flood.join();
+            for (var each : silent) {
+                each.close();
+            }
+        }
+    }
+
     /** An endpoint like the one of a node. It counts the requests that get to the service. */
     private int serve(ClientIdentity identity, AtomicInteger heard) throws IOException {
+        return serve(identity, heard, null);
+    }
+
+    private int serve(ClientIdentity identity, AtomicInteger heard, ConnectionLimit limit) throws IOException {
         Server server = PointRpcService.start(new PointServiceGrpc.PointServiceImplBase() {
             @Override
             public void get(GetRequest request, StreamObserver<GetResponse> answer) {
@@ -244,7 +298,7 @@ class ClientTlsTest {
                 answer.onNext(GetResponse.getDefaultInstance());
                 answer.onCompleted();
             }
-        }, new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), identity, null);
+        }, new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), identity, limit);
         opened.add(server::shutdownNow);
         return server.getPort();
     }

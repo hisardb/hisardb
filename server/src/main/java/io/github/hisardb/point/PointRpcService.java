@@ -130,7 +130,7 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
             // The last one is asked first.
             identity.guard(builder);
         }
-        return limit == null ? builder.build().start() : ClientEventLoops.start(builder, limit);
+        return limit == null ? builder.build().start() : ClientEventLoops.start(builder, limit, identity != null);
     }
 
     /** Whether a live scan view of this group has the ID. */

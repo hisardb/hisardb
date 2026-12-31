@@ -71,7 +71,7 @@ class PeerEventLoopsTest {
     @Test
     void takesOnlySoManyConnections() throws Exception {
         var limit = new ConnectionLimit("other nodes", 2);
-        try (var loops = new PeerEventLoops(limit)) {
+        try (var loops = new PeerEventLoops(limit, false)) {
             Server server = loops.use(NettyServerBuilder.forAddress(ANY)).build().start();
             try {
                 assertTakesTwo(limit, server.getPort());
@@ -85,13 +85,118 @@ class PeerEventLoopsTest {
     @Test
     void soDoesTheEndpointForClients() throws Exception {
         var limit = new ConnectionLimit("clients", 2);
-        var server = ClientEventLoops.start(io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forAddress(ANY), limit);
+        var server = ClientEventLoops.start(io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forAddress(ANY), limit,
+                false);
         try {
             assertTakesTwo(limit, server.getPort());
         } finally {
             assertTrue(server.shutdownNow().awaitTermination(20, TimeUnit.SECONDS));
         }
         assertEquals(0, limit.open());
+    }
+
+    /** As when a client resets its connection at once: Netty closes it, but its close future never completes. */
+    @Test
+    void aConnectionThatCannotBeSetUpGivesItsPlaceBack() throws Exception {
+        var limit = new ConnectionLimit("clients", 2);
+        var server = ClientEventLoops.start(io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forAddress(ANY)
+                .withChildOption(io.grpc.netty.shaded.io.netty.channel.ChannelOption.SO_RCVBUF, -5), limit, false);
+        try {
+            for (int i = 0; i < 5; i++) {
+                assertTrue(refused(server.getPort()));
+            }
+            awaitOpen(limit, 0);
+            assertEquals(0, limit.refused());
+        } finally {
+            server.shutdownNow().awaitTermination();
+        }
+    }
+
+    @Test
+    void connectionsThatAreResetAtOnceGiveTheirPlacesBack() throws Exception {
+        var ofClients = new ConnectionLimit("clients", 50);
+        var ofNodes = new ConnectionLimit("other nodes", 50);
+        var clients = ClientEventLoops.start(io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forAddress(ANY), ofClients,
+                false);
+        try (var loops = new PeerEventLoops(ofNodes, false)) {
+            Server nodes = loops.use(NettyServerBuilder.forAddress(ANY)).build().start();
+            try {
+                for (int i = 0; i < 2_000; i++) {
+                    for (int port : new int[] {clients.getPort(), nodes.getPort()}) {
+                        try (var socket = new Socket(InetAddress.getLoopbackAddress(), port)) {
+                            socket.setSoLinger(true, 0);
+                        } catch (java.net.SocketException reset) {
+                            // It was refused.
+                        }
+                    }
+                }
+                awaitOpen(ofClients, 0);
+                awaitOpen(ofNodes, 0);
+                assertFalse(refused(clients.getPort()));
+                assertFalse(refused(nodes.getPort()));
+            } finally {
+                nodes.shutdownNow().awaitTermination();
+            }
+        } finally {
+            clients.shutdownNow().awaitTermination();
+        }
+    }
+
+    /** One that had to leave counts until it is closed, and then once. */
+    @Test
+    void theOldestWithoutACertificateLeavesForANewOne() {
+        var limit = new ConnectionLimit("clients", 8);
+        var proven = new java.util.HashSet<Integer>();
+        var closed = new java.util.ArrayList<Integer>();
+        var places = new java.util.ArrayList<ConnectionLimit.Place>();
+        for (int i = 0; i < 7; i++) {
+            places.add(limit.take(caller(i, proven, closed)));
+        }
+        proven.add(0);
+        proven.add(2);
+        assertEquals(java.util.List.of(), closed);
+        places.add(limit.take(caller(7, proven, closed)));
+        assertEquals(java.util.List.of(1), closed);
+        assertEquals(8, limit.open());
+        // The first one that had to leave is not closed yet.
+        org.junit.jupiter.api.Assertions.assertNull(limit.take(caller(8, proven, closed)));
+        assertEquals(java.util.List.of(1, 3), closed);
+        for (int each : closed) {
+            places.get(each).ended();
+            places.get(each).ended();
+        }
+        assertEquals(6, limit.open());
+        places.add(limit.take(caller(9, proven, closed)));
+        assertEquals(java.util.List.of(1, 3), closed);
+        proven.addAll(java.util.List.of(4, 5, 6, 7, 9));
+        places.add(limit.take(caller(10, proven, closed)));
+        proven.add(10);
+        // Nobody who has proven it has to leave.
+        org.junit.jupiter.api.Assertions.assertNull(limit.take(caller(11, proven, closed)));
+        assertEquals(java.util.List.of(1, 3), closed);
+        assertEquals(8, limit.open());
+    }
+
+    private static ConnectionLimit.Caller caller(int number, java.util.Set<Integer> proven, java.util.List<Integer> closed) {
+        return new ConnectionLimit.Caller() {
+            @Override
+            public boolean isProven() {
+                return proven.contains(number);
+            }
+
+            @Override
+            public void close() {
+                closed.add(number);
+            }
+        };
+    }
+
+    private static void awaitOpen(ConnectionLimit limit, int expected) throws InterruptedException {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (limit.open() != expected) {
+            assertTrue(System.nanoTime() < until, () -> "still counted: " + limit.open());
+            Thread.sleep(5);
+        }
     }
 
     private static void assertTakesTwo(ConnectionLimit limit, int port) throws Exception {
@@ -105,11 +210,7 @@ class PeerEventLoopsTest {
                     assertEquals(2, limit.open());
                 }
             }
-            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-            while (limit.open() != 1) {
-                assertTrue(System.nanoTime() < until, "the end of a connection is counted");
-                Thread.sleep(5);
-            }
+            awaitOpen(limit, 1);
             assertFalse(refused(port), "there is room again");
             assertEquals(3, limit.refused());
         }

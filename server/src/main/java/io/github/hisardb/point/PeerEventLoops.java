@@ -12,6 +12,7 @@ import org.apache.ratis.thirdparty.io.netty.channel.epoll.EpollEventLoopGroup;
 import org.apache.ratis.thirdparty.io.netty.channel.epoll.EpollServerSocketChannel;
 import org.apache.ratis.thirdparty.io.netty.channel.nio.NioEventLoopGroup;
 import org.apache.ratis.thirdparty.io.netty.channel.socket.nio.NioServerSocketChannel;
+import org.apache.ratis.thirdparty.io.netty.handler.ssl.SslHandler;
 import org.apache.ratis.thirdparty.io.netty.util.concurrent.DefaultThreadFactory;
 
 /**
@@ -42,14 +43,17 @@ class PeerEventLoops implements AutoCloseable {
      */
     private final EventLoopGroup connections = group(0, "hisardb-peer-io");
     private final ConnectionLimit limit;
+    private final boolean tls;
     private volatile ServerChannel listening;
 
     PeerEventLoops() {
-        this(ConnectionLimit.ofPeers());
+        this(ConnectionLimit.ofPeers(), false);
     }
 
-    PeerEventLoops(ConnectionLimit limit) {
+    /** @param tls whether other nodes have to show a certificate */
+    PeerEventLoops(ConnectionLimit limit, boolean tls) {
         this.limit = limit;
+        this.tls = tls;
     }
 
     ConnectionLimit limit() {
@@ -70,11 +74,31 @@ class PeerEventLoops implements AutoCloseable {
                 @Override
                 public void channelRead(ChannelHandlerContext context, Object accepted) {
                     var connection = (Channel) accepted;
-                    if (limit.take()) {
-                        connection.closeFuture().addListener(closed -> limit.ended());
-                        context.fireChannelRead(accepted);
-                    } else {
+                    var place = limit.take(new ConnectionLimit.Caller() {
+                        @Override
+                        public boolean isProven() {
+                            if (!tls) {
+                                return true;
+                            }
+                            var handler = connection.pipeline().get(SslHandler.class);
+                            return handler != null && handler.handshakeFuture().isSuccess();
+                        }
+
+                        @Override
+                        public void close() {
+                            // Without a last word, for which nobody may listen.
+                            connection.eventLoop().execute(() -> connection.unsafe().close(connection.voidPromise()));
+                        }
+                    });
+                    if (place == null) {
                         connection.unsafe().closeForcibly();
+                        return;
+                    }
+                    connection.closeFuture().addListener(closed -> place.ended());
+                    context.fireChannelRead(accepted);
+                    if (!connection.isOpen()) {
+                        // Netty closes one that it cannot set up, such as one that was reset at once, and tells nobody.
+                        place.ended();
                     }
                 }
             });

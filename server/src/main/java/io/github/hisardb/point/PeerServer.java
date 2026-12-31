@@ -137,13 +137,14 @@ final class PeerServer implements AutoCloseable {
     private java.util.function.Supplier<NodeStatus> status;
     private RaftServer server;
     private PeerReturn returning;
-    private final PeerEventLoops loops = new PeerEventLoops();
+    private final PeerEventLoops loops;
 
     private PeerServer(RaftPeerId localId, RaftProperties properties, boolean hosting) {
         this.localId = localId;
         this.properties = properties;
         this.hosting = hosting;
         this.tls = namesPeers() ? NodePlaces.PROCESS.tls() : null;
+        this.loops = new PeerEventLoops(ConnectionLimit.ofPeers(), tls != null);
         this.identity = new PeerIdentity(localId, namesPeers(), tls != null);
         this.inbound = tls == null ? null : new PeerInbound(tls);
     }

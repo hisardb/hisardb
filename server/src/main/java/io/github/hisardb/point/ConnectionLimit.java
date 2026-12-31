@@ -2,8 +2,9 @@ package io.github.hisardb.point;
 
 import com.sun.management.UnixOperatingSystemMXBean;
 import java.lang.management.ManagementFactory;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -28,8 +29,10 @@ final class ConnectionLimit {
 
     private final String of;
     private final int most;
-    private final AtomicInteger open = new AtomicInteger();
-    private final AtomicLong refused = new AtomicLong();
+    private int open;
+    private long refused;
+    /** Those that had proven nothing when they were last looked at, the oldest first. */
+    private final Set<Place> unproven = new LinkedHashSet<>();
     private final AtomicLong tellAt = new AtomicLong(System.nanoTime());
 
     ConnectionLimit(String of, int most) {
@@ -72,35 +75,99 @@ final class ConnectionLimit {
                 ? Math.max(0, system.getOpenFileDescriptorCount()) : 0;
     }
 
-    /** Whether one more connection may stay. If so, {@link #ended} has to follow once. */
-    boolean take() {
-        if (open.incrementAndGet() <= most) {
-            return true;
+    /** An accepted connection, of either copy of Netty. */
+    interface Caller {
+        /** Whether whoever called has shown a certificate, or does not have to. */
+        boolean isProven();
+
+        /** Closes it soon. {@link Place#ended} follows. */
+        void close();
+    }
+
+    /** What one connection takes until it has ended. */
+    final class Place {
+        private final Caller caller;
+        private boolean over;
+
+        private Place(Caller caller) {
+            this.caller = caller;
         }
-        open.decrementAndGet();
-        refused.incrementAndGet();
+
+        /** May be called more than once. */
+        void ended() {
+            synchronized (ConnectionLimit.this) {
+                if (!over) {
+                    over = true;
+                    open--;
+                    unproven.remove(this);
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns the place of one more connection, or null if it may not stay. If it is getting full, the oldest connection
+     * that has proven nothing has to go. So many silent connections do not keep out those that have a certificate.
+     * {@link Place#ended} has to follow, whatever becomes of the connection.
+     */
+    Place take(Caller caller) {
+        Place taken = null;
+        Place leaves = null;
+        synchronized (this) {
+            // One that is closed counts until its descriptor is free. This leaves room meanwhile.
+            if (open >= most - most / 8) {
+                leaves = oldestUnproven();
+            }
+            if (open < most) {
+                open++;
+                taken = new Place(caller);
+                unproven.add(taken);
+            }
+            if (taken == null || leaves != null) {
+                refused++;
+            }
+        }
+        if (leaves != null) {
+            leaves.caller.close();
+        }
+        if (taken == null || leaves != null) {
+            tell();
+        }
+        return taken;
+    }
+
+    private Place oldestUnproven() {
+        for (var each = unproven.iterator(); each.hasNext(); ) {
+            var place = each.next();
+            each.remove();
+            // It has proven itself since it came, and stays so.
+            if (!place.caller.isProven()) {
+                return place;
+            }
+        }
+        return null;
+    }
+
+    private void tell() {
         long at = tellAt.get();
         long now = System.nanoTime();
         if (now - at >= 0 && tellAt.compareAndSet(at, now + TELL_AGAIN_NANOS)) {
-            LOG.log(System.Logger.Level.WARNING, "Connections of " + of + " are refused, because " + most + " are open."
-                    + " Somebody may open them on purpose");
+            LOG.log(System.Logger.Level.WARNING, "There are too many connections of " + of + ", of which " + most
+                    + " are taken. New ones are refused, or old ones without a certificate end. Somebody may open them on"
+                    + " purpose");
         }
-        return false;
     }
 
-    void ended() {
-        open.decrementAndGet();
-    }
-
-    int open() {
-        return open.get();
+    synchronized int open() {
+        return open;
     }
 
     int most() {
         return most;
     }
 
-    long refused() {
-        return refused.get();
+    /** Also those that had to go for a new one. */
+    synchronized long refused() {
+        return refused;
     }
 }

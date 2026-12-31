@@ -128,9 +128,15 @@ Connections and the data files share the file descriptors of the process. If a f
 | Other nodes | 1,024 | 1/8 |
 | Health | 256 | 1/16 |
 
-What is above is closed at once, before TLS. Connections that are open stay. Every data file of every voter needs a descriptor too, so **allow the process 65,536 open files or more**. With fewer it warns at the start.
+They are counted before TLS. When a port with certificates is nearly full, the oldest connection that has not shown one yet has to leave for each new one. If all have shown one, new ones are refused. So **silent connections do not keep out nodes and clients with a certificate.** Every data file of every voter needs a descriptor too, so **allow the process 65,536 open files or more**. With fewer it warns at the start.
 
-**This protects the disk and not the way in.** Somebody who reaches a port can fill it without a certificate and so keep others out: new clients, a node that starts, or the probes of Kubernetes, which then may restart the node. With TLS a connection that says nothing is closed after about 10 s, so this ends soon after the last one. The metrics `hisardb_connections`, `hisardb_connections_limit`, `hisardb_connections_refused_total`, `hisardb_open_files` and `hisardb_open_files_limit` show it, except for the health port.
+What this does not stop:
+
+- Many connections in a very short time, or a slow network: a connection may have to leave before it has shown its certificate. Then it has to be opened again.
+- The health port has no certificates. Silent connections can fill it, so that the probes of Kubernetes fail and it restarts the node. It takes about 10 s to end them.
+- A Java agent that opens an HTTP server of the JDK before the node starts takes away the limits of the health port.
+
+The metrics `hisardb_connections`, `hisardb_connections_limit`, `hisardb_connections_refused_total` (also those that had to leave), `hisardb_open_files` and `hisardb_open_files_limit` show it, except for the health port.
 
 ## Move nodes to other addresses
 
@@ -230,7 +236,7 @@ After 30 s the process ends as if killed. That loses nothing, but the next start
 | Files that do not fit together are not loaded. A caller whose CA has left the file is refused by every method on an open connection, also in the middle of a stream. An open connection outlives its certificates | `PeerTlsTest`, `PeerTlsIT` |
 | A node believes only clients: a certificate that is also for servers, without usages, for anything, that may sign others or is of another CA is refused, and so are files with such a certificate of the node, or with a CA that is not separate from those of the nodes. When a CA leaves the file, an open connection is refused at its next message and ends. A client sends nothing to a server that is not the node | `ClientTlsTest`, `NodeChannelsTest` |
 | Both CAs between clients and three nodes are exchanged while clients write: no acknowledged write is lost and no range gets another leader | `NodeProgramIT` |
-| 2,048 silent connections to each of the three ports of a node that may have 1,024 open files, under load: the process goes on and has descriptors left, clients and nodes that are connected go on, no range gets another leader, no acknowledged write is lost, and afterwards new clients get in | `NodeProgramIT`, `PeerEventLoopsTest` |
+| 2,048 silent connections to each of the three ports of a node that may have 1,024 open files, under load: the process goes on and has descriptors left, clients and nodes that are connected go on, no range gets another leader, no acknowledged write is lost, and a client with a certificate gets in meanwhile. While others keep filling the ports of two nodes, the third one restarts and gets ready | `NodeProgramIT`, `ClientTlsTest`, `PeerEventLoopsTest` |
 | Snapshots over several groups go on while all connections are replaced | `SnapshotRoundsIT` |
 | `/live`, `/ready`, `/metrics` and `status` of real processes; each node is stopped and killed as soon as all are ready | `NodeProgramIT` |
 | All peer ports change in two rounds of restarts under load: no write is lost and no voter is replaced. A place that leads to another node is refused, and both logs name the IDs. Places that are closed, silent or another node are passed over | `NodeProgramIT`, `NodePlacesTest` |

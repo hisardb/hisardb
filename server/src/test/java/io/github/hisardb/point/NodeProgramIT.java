@@ -766,16 +766,34 @@ class NodeProgramIT {
                 var silent = new ArrayList<java.net.Socket>();
                 try {
                     for (int i = 0; i < 2 * openFiles; i++) {
-                        silent.add(new java.net.Socket(InetAddress.getLoopbackAddress(), endpoint.getValue()));
+                        try {
+                            silent.add(new java.net.Socket(InetAddress.getLoopbackAddress(), endpoint.getValue()));
+                        } catch (IOException refused) {
+                            // On macOS connecting itself may fail if the node closes the connection at once.
+                            assertTrue(nodes[0].isAlive(), () -> "The node ended: " + text(0));
+                        }
                     }
                     if (!endpoint.getKey().equals("health")) {
                         String of = "{endpoint=\"" + endpoint.getKey() + "\"}";
-                        // Those that say nothing are closed after some seconds, but not yet.
-                        assertEquals(metric(0, "hisardb_connections_limit" + of), metric(0, "hisardb_connections" + of));
+                        // Those that say nothing are closed after some seconds, but not yet all.
+                        long most = metric(0, "hisardb_connections_limit" + of);
+                        long open = metric(0, "hisardb_connections" + of);
+                        assertTrue(open <= most && open > most / 2, open + " of " + most);
                         assertTrue(metric(0, "hisardb_connections_refused_total" + of) > openFiles, of);
                         long files = metric(0, "hisardb_open_files");
                         System.out.println("M3-10 open files with silent connections of " + endpoint.getKey() + ": " + files);
                         assertTrue(files < openFiles * 3 / 4, files + " open files");
+                    }
+                    if (endpoint.getKey().equals("clients")) {
+                        // Whoever has a certificate gets in, and an old connection without one leaves.
+                        try (var comes = connectWithCertificates()) {
+                            assertTrue(led(0) > 0);
+                        }
+                        connectWithCertificates();
+                    } else if (endpoint.getKey().equals("health")) {
+                        var first = silent.getFirst();
+                        first.setSoTimeout(15_000);
+                        assertEquals(-1, first.getInputStream().read(), "one that says nothing ends");
                     }
                     // Clients that are connected go on, and so do the other nodes.
                     load.awaitWrites();
@@ -799,6 +817,46 @@ class NodeProgramIT {
                 load.awaitWrites();
                 load.longestMillis();
             }
+            // A node comes back while others keep filling the ports of the nodes that it needs.
+            var over = new AtomicBoolean();
+            var silent = new java.util.concurrent.ConcurrentLinkedQueue<java.net.Socket>();
+            var floods = List.of(peerPorts[0], peerPorts[2]).stream().map(port -> Thread.ofPlatform().start(() -> {
+                while (!over.get()) {
+                    try {
+                        silent.add(new java.net.Socket(InetAddress.getLoopbackAddress(), port));
+                        if (silent.size() > openFiles) {
+                            silent.remove().close();
+                        }
+                        Thread.sleep(5);
+                    } catch (IOException | InterruptedException refused) {
+                        // The next one.
+                    }
+                }
+            })).toList();
+            try {
+                String refused = "hisardb_connections_refused_total{endpoint=\"nodes\"}";
+                long before = metric(0, refused);
+                while (metric(0, refused) < before + 200) {
+                    assertTrue(nodes[0].isAlive(), () -> text(0));
+                    Thread.sleep(50);
+                }
+                long from = System.nanoTime();
+                restart(1);
+                awaitReady();
+                System.out.println("M3-10 a node is ready again while the ports are filled, after "
+                        + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - from) + " ms, connections refused "
+                        + (metric(0, refused) - before));
+                awaitStatus(0, 0);
+            } finally {
+                over.set(true);
+                for (var flood : floods) {
+                    flood.join();
+                }
+                for (var each : silent) {
+                    each.close();
+                }
+            }
+            load.awaitWrites();
             load.close();
             for (var written : load.acknowledged.entrySet()) {
                 assertEquals(written.getValue(), get(written.getKey()), written.getKey());

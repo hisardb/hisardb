@@ -25,6 +25,8 @@ final class HealthServer implements AutoCloseable {
         // In seconds, so that nobody holds a connection by sending or reading slowly.
         limit("sun.net.httpserver.maxReqTime", 10);
         limit("sun.net.httpserver.maxRspTime", 30);
+        // In milliseconds: how often it looks for connections that say nothing. The default adds up to 10 s to the time above.
+        limit("sun.net.httpserver.clockTick", 1_000);
     }
 
     private final HttpServer server;
