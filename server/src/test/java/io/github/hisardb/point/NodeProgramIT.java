@@ -775,11 +775,19 @@ class NodeProgramIT {
                     }
                     if (!endpoint.getKey().equals("health")) {
                         String of = "{endpoint=\"" + endpoint.getKey() + "\"}";
+                        // On Linux the system takes connections faster than the node, which is still counting them.
+                        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                        long refused = metric(0, "hisardb_connections_refused_total" + of);
+                        System.out.println("M3-10 refused of " + endpoint.getKey() + " at first: " + refused);
+                        while (refused <= openFiles && System.nanoTime() - until < 0) {
+                            Thread.sleep(20);
+                            refused = metric(0, "hisardb_connections_refused_total" + of);
+                        }
+                        assertTrue(refused > openFiles, of + " " + refused + " refused of " + 2 * openFiles);
                         // Those that say nothing are closed after some seconds, but not yet all.
                         long most = metric(0, "hisardb_connections_limit" + of);
                         long open = metric(0, "hisardb_connections" + of);
                         assertTrue(open <= most && open > most / 2, open + " of " + most);
-                        assertTrue(metric(0, "hisardb_connections_refused_total" + of) > openFiles, of);
                         long files = metric(0, "hisardb_open_files");
                         System.out.println("M3-10 open files with silent connections of " + endpoint.getKey() + ": " + files);
                         assertTrue(files < openFiles * 3 / 4, files + " open files");
