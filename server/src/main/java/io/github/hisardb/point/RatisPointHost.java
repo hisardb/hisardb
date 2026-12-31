@@ -392,6 +392,11 @@ final class RatisPointHost implements AutoCloseable {
         }
     }
 
+    /** Whether {@link #SNAPSHOTS_KEY} is on. */
+    boolean mayTakeSnapshots() {
+        return snapshots != null;
+    }
+
     /** This node's part in snapshots over several groups, or null while it takes none. */
     SnapshotPeers snapshots() {
         return snapshots == null ? null : snapshots.get();
@@ -511,6 +516,7 @@ final class RatisPointHost implements AutoCloseable {
     volatile Duration copyIsOld = Duration.ofMinutes(1);
     /** So often at most, or a range that changes fast would never be replaced. */
     private static final int COPIES = 4;
+    private static final Duration COPY_IS_TOLD = Duration.ofSeconds(5);
     private static final Duration END_DEADLINE = Duration.ofSeconds(40);
     /** The answer waits for no read, but may wait for a publication that ends. */
     private static final Duration IMAGE_DEADLINE = Duration.ofSeconds(5);
@@ -539,20 +545,29 @@ final class RatisPointHost implements AutoCloseable {
         return replace(voter, group, gone, () -> System.nanoTime() - until >= 0);
     }
 
-    /** @param late whether the limit has ended, which stays so */
     Succession replace(Voter voter, java.util.UUID group, String gone, java.util.function.BooleanSupplier late)
             throws IOException, InterruptedException {
+        return replace(voter, group, gone, late, text -> {});
+    }
+
+    /**
+     * @param late whether the limit has ended, which stays so
+     * @param say hears what the command waits for whenever that changes, and how far a copy is
+     */
+    Succession replace(Voter voter, java.util.UUID group, String gone, java.util.function.BooleanSupplier late,
+            java.util.function.Consumer<String> say) throws IOException, InterruptedException {
         if (map == null || voter.ownership() == null) {
             throw new IllegalArgumentException("Only a range of a keyspace map gets another voter");
         }
         java.util.function.BooleanSupplier over = () -> closed || late.getAsBoolean();
-        var change = new Change(voter, group, gone, over);
-        try (var turn = limits.replacements().take(over)) {
+        var change = new Change(voter, group, gone, over, say);
+        try (var turn = change.takeTurn()) {
             while (turn != null && !over.getAsBoolean()) {
                 var done = change.goOn();
                 if (done != null) {
                     return done;
                 }
+                change.tell();
                 Thread.sleep(ASK_INTERVAL.toMillis());
             }
         }
@@ -575,12 +590,41 @@ final class RatisPointHost implements AutoCloseable {
         private String obstacle = "Another voter of this node is being replaced or replaces one";
         private Throwable cause;
 
-        Change(Voter voter, java.util.UUID group, String gone, java.util.function.BooleanSupplier over) {
+        private final java.util.function.Consumer<String> say;
+        private String told;
+        private long toldAt;
+
+        Change(Voter voter, java.util.UUID group, String gone, java.util.function.BooleanSupplier over,
+                java.util.function.Consumer<String> say) {
+            this.say = say;
             this.voter = voter;
             this.rangeId = voter.group().getGroupId().getUuid();
             this.group = group;
             this.gone = gone;
             this.over = over;
+        }
+
+        Turns.Turn takeTurn() throws InterruptedException {
+            var free = limits.replacements().tryTake();
+            if (free != null) {
+                return free;
+            }
+            tell();
+            return limits.replacements().take(over);
+        }
+
+        /** Tells what there is to wait for, if that is new. Reasons that take turns are told once in a while. */
+        void tell() {
+            tell(cause == null || obstacle.contains(String.valueOf(cause.getMessage())) ? obstacle
+                    : obstacle + ": " + cause.getMessage(), Duration.ofSeconds(2));
+        }
+
+        private void tell(String text, Duration pause) {
+            if (!text.equals(told) && (told == null || System.nanoTime() - toldAt >= pause.toNanos())) {
+                told = text;
+                toldAt = System.nanoTime();
+                say.accept(text);
+            }
         }
 
         /** One try. Returns the step once all is done, and null if there is something to wait for. */
@@ -737,6 +781,12 @@ final class RatisPointHost implements AutoCloseable {
                         waits("The state is being copied, which goes on", null);
                         return false;
                     }
+                    var progress = slot.copyProgress();
+                    // What is small arrives before anybody has read how far it is.
+                    if (progress.expected() >= 1 << 20) {
+                        tell("The state is being copied: " + (progress.arrived() >> 20) + " of "
+                                + (progress.expected() >> 20) + " MiB", COPY_IS_TOLD);
+                    }
                     Thread.sleep(50);
                 }
                 var status = slot.copyStatus();
@@ -760,6 +810,10 @@ final class RatisPointHost implements AutoCloseable {
                     || slot.copyStatus().copied().number() != (newest == null ? 1 : newest.number())) {
                 waits("The copy is one of an earlier group", null);
                 return false;
+            }
+            var progress = slot.copyProgress();
+            if (progress.arrived() >= 1 << 20) {
+                tell("The state was copied: " + (progress.arrived() >> 20) + " MiB arrived", Duration.ZERO);
             }
             copiedAt = started;
             return true;
@@ -838,8 +892,7 @@ final class RatisPointHost implements AutoCloseable {
             if (slot == null) {
                 if (!RangeDirectory.finishDeletion(voter.directory(), localId, voter.group(), voter.incarnation(),
                         voter.ownership(), foundingHook)) {
-                    throw new IllegalArgumentException("The node has no voter of the range "
-                            + voter.group().getGroupId() + ". One that is not open is opened first.");
+                    deleteUnopened(voter);
                 }
                 return;
             }
@@ -847,6 +900,39 @@ final class RatisPointHost implements AutoCloseable {
                 throw new IllegalArgumentException("The voter's directory is " + slot.voter.directory());
             }
             slot.delete();
+        }
+    }
+
+    /**
+     * Deletes a voter that did not start, for example because files of its group are damaged. The same has to hold as for
+     * one that runs. Otherwise everything stays as it was.
+     */
+    private void deleteUnopened(Voter voter) throws IOException, InterruptedException {
+        if (!java.nio.file.Files.exists(voter.directory().resolve(RangeDirectory.RECORD))) {
+            try (var left = java.nio.file.Files.exists(voter.directory()) ? java.nio.file.Files.list(voter.directory()) : null) {
+                if (left != null && left.anyMatch(file -> !file.endsWith(RangeDirectory.LOCK_FILE))) {
+                    throw new StorageErrors.CheckFailed("The voter is kept: its directory " + voter.directory()
+                            + " is not empty, and the record of the groups that it was in is missing");
+                }
+            }
+            throw new IllegalArgumentException("The node has no voter of the range "
+                    + voter.group().getGroupId().getUuid());
+        }
+        introduceFirst(voter);
+        var slot = new Slot(voter, true);
+        synchronized (this) {
+            if (closed) {
+                throw new StorageErrors.Inactive("The host is closed");
+            }
+            if (slots.putIfAbsent(slot.groupId(), slot) != null) {
+                throw new StorageErrors.Inactive("The voter of " + slot.groupId() + " is being opened. Try again.");
+            }
+        }
+        try {
+            slot.openToDelete();
+            slot.delete();
+        } finally {
+            slot.leftUnopened();
         }
     }
 
@@ -1325,6 +1411,7 @@ final class RatisPointHost implements AutoCloseable {
         /** The thread that copies a state in advance. */
         private Thread copier;
         private Throwable copyFailure;
+        private volatile CheckpointFetcher.Progress copyProgress = new CheckpointFetcher.Progress();
         /** The step to a group that did not give this voter its state yet, once that was logged. */
         private Succession toldOf;
         /** The later groups whose state another node gave to this voter when it was asked last, the newest first. */
@@ -1958,10 +2045,16 @@ final class RatisPointHost implements AutoCloseable {
                 }
                 if (copier == null) {
                     copyFailure = null;
+                    copyProgress = new CheckpointFetcher.Progress();
                     copier = Thread.ofPlatform().daemon().name("hisardb-voter-copies-" + groupId())
                             .start(() -> copy(notFrom));
                 }
             }
+        }
+
+        /** Of the last copy in advance, also while it runs. */
+        CheckpointFetcher.Progress copyProgress() {
+            return copyProgress;
         }
 
         synchronized CopyStatus copyStatus() {
@@ -1984,7 +2077,7 @@ final class RatisPointHost implements AutoCloseable {
                 for (var peer : sources) {
                     try {
                         range.copy(newest, peer.getId().toString(), RatisPointNode.copyFrom(peer.getAddress(), localId,
-                                range.held().voterId(), voter.directory(), tuning, limits, this::needsNoCopy));
+                                range.held().voterId(), voter.directory(), tuning, limits, this::needsNoCopy, copyProgress));
                         failure = null;
                         break;
                     } catch (IOException | RuntimeException failed) {
@@ -2191,6 +2284,26 @@ final class RatisPointHost implements AutoCloseable {
             }
         }
 
+        /** Opens the directory of a voter that runs in no group. No other node hears of it. */
+        void openToDelete() throws IOException {
+            range = RangeDirectory.open(voter.directory(), localId, voter.group(), voter.incarnation(), voter.ownership(),
+                    foundingHook);
+            synchronized (this) {
+                state = State.ENDED;
+                notifyAll();
+            }
+        }
+
+        /** After {@link #openToDelete}, whether or not the voter was deleted. */
+        void leftUnopened() throws IOException {
+            synchronized (this) {
+                state = State.CLOSED;
+                notifyAll();
+            }
+            releaseRange();
+            slots.remove(groupId(), this);
+        }
+
         /** See {@link RatisPointHost#delete}. */
         void delete() throws IOException, InterruptedException {
             stopForDeletion();
@@ -2221,6 +2334,11 @@ final class RatisPointHost implements AutoCloseable {
             try {
                 if (ending != null) {
                     retire(ending, ending.logOpen() ? (Long) System.nanoTime() : instance.logOpenAt);
+                }
+                var known = range.newest();
+                if (known != null) {
+                    // The others do not hear of a voter that did not start, and so this node may not know its steps.
+                    places.learn(known);
                 }
                 var newest = places.newest(groupId().getUuid());
                 if (newest != null) {

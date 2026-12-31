@@ -20,7 +20,7 @@ The [reference profile](docs/features/point-reference.md) describes the exact be
 
 - A client library that finds the right node and repeats calls. There are a Java module that [connects](docs/features/connecting.md) and [examples](docs/features/scan-usage.md) that run as tests.
 - Splitting, merging or moving ranges by itself. The boundaries are fixed when the cluster is founded, and an operator replaces one voter at a time.
-- Commands to replace a voter, container image, Helm chart, backup and upgrades (M3).
+- Container image, Helm chart, backup and upgrades (M3).
 - Rights for single clients: whoever has a certificate can read and write everything.
 - Performance results that you could compare with other databases (M4).
 

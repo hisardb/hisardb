@@ -683,7 +683,8 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
         var properties = properties(directory, 0, tuning);
         long most = mostToStart(properties, replayDebtLimits(properties));
         return sourceFrom(addresses, localId, directory, tuning, limits, limits.rebuilds(), ByteString.EMPTY, null,
-                givenUp, limits.restarts().leftByImage(range, most, storageReserve(properties)));
+                givenUp, limits.restarts().leftByImage(range, most, storageReserve(properties)),
+                new CheckpointFetcher.Progress());
     }
 
     /**
@@ -691,19 +692,21 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
      * has a deadline of its own, which starts when it gets its turn.
      */
     static SuccessorDirectory.Source copyFrom(String address, RaftPeerId localId, ByteString preparedId, Path directory,
-            Consumer<RaftProperties> tuning, ProcessLimits limits, java.util.function.BooleanSupplier givenUp) {
+            Consumer<RaftProperties> tuning, ProcessLimits limits, java.util.function.BooleanSupplier givenUp,
+            CheckpointFetcher.Progress progress) {
         long deadline = properties(directory, 0, tuning).getLong(COPY_DEADLINE_KEY, DEFAULT_COPY_DEADLINE_MILLIS);
         if (deadline <= 0 || deadline > Duration.ofDays(30).toMillis()) {
             throw new IllegalArgumentException("The deadline of a copy in advance must be at most 30 days");
         }
         long reserve = storageReserve(properties(directory, 0, tuning));
         return sourceFrom(List.of(address), localId, directory, tuning, limits, limits.copies(), preparedId,
-                Duration.ofMillis(deadline), givenUp, free -> limits.restarts().leftByCopy(reserve));
+                Duration.ofMillis(deadline), givenUp, free -> limits.restarts().leftByCopy(reserve), progress);
     }
 
     private static SuccessorDirectory.Source sourceFrom(List<String> addresses, RaftPeerId localId, Path directory,
             Consumer<RaftProperties> tuning, ProcessLimits limits, Turns turns, ByteString preparedId,
-            Duration fromTurn, java.util.function.BooleanSupplier givenUp, java.util.function.LongUnaryOperator left) {
+            Duration fromTurn, java.util.function.BooleanSupplier givenUp, java.util.function.LongUnaryOperator left,
+            CheckpointFetcher.Progress progress) {
         var settings = rebuildSettings(properties(directory, 0, tuning), directory, left, limits, givenUp);
         return (identity, stage, maxBytes, known) -> {
             long asked = System.nanoTime();
@@ -719,7 +722,7 @@ final class RatisPointNode implements AutoCloseable, RoundGroup {
                     try {
                         return CheckpointFetcher.fetch(address, identity, localId.toString(), 1, stage, maxBytes,
                                 settings.idleTimeout(), Duration.ofNanos(Math.max(1, until - System.nanoTime())),
-                                left, limits, givenUp, new CheckpointFetcher.Wish(preparedId, known));
+                                left, limits, givenUp, new CheckpointFetcher.Wish(preparedId, known, progress));
                     } catch (IOException failed) {
                         if (StorageErrors.isIoError(failed) || failed instanceof CheckpointFetcher.KnownDamaged) {
                             throw failed;

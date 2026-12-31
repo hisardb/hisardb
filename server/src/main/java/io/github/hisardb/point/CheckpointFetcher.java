@@ -47,12 +47,36 @@ final class CheckpointFetcher {
     }
 
     /** What a voter gives of itself and has already. {@code preparedId} is empty for a voter of the group. */
-    record Wish(ByteString preparedId, Known known) {
+    record Wish(ByteString preparedId, Known known, Progress progress) {
         static final Wish MEMBER = new Wish(ByteString.EMPTY, Known.NOTHING);
+
+        Wish(ByteString preparedId, Known known) {
+            this(preparedId, known, new Progress());
+        }
 
         /** Whether the image is only a copy in advance, which must not keep others from their work. */
         boolean inAdvance() {
             return !preparedId.isEmpty();
+        }
+    }
+
+    /** How much of an image has arrived, for whoever waits for it. Files that are known already do not count. */
+    static final class Progress {
+        private volatile long expected;
+        private final java.util.concurrent.atomic.AtomicLong arrived = new java.util.concurrent.atomic.AtomicLong();
+
+        /** 0 until the image is known. */
+        long expected() {
+            return expected;
+        }
+
+        long arrived() {
+            return arrived.get();
+        }
+
+        private void begins(long bytes) {
+            arrived.set(0);
+            expected = bytes;
         }
     }
 
@@ -271,6 +295,7 @@ final class CheckpointFetcher {
             Path data = Files.createDirectory(stage.resolve(CheckpointStage.DATA));
             var arriving = link(manifest, wish.known(), data);
             long bytes = arriving.stream().mapToLong(CheckpointManifest.FileEntry::length).sum();
+            wish.progress().begins(bytes);
             try {
                 if (wish.inAdvance()) {
                     // It may take hours. A claim keeps off the compaction of every voter of this node, so it covers one
@@ -285,13 +310,13 @@ final class CheckpointFetcher {
                     for (var file : arriving) {
                         limits.letStepGoFirst(late);
                         try (var space = limits.claim(usable, left, file.length(), late)) {
-                            receiveFile(stream, file, data.resolve(file.name()), space);
+                            receiveFile(stream, file, data.resolve(file.name()), space, wish.progress());
                         }
                     }
                 } else {
                     try (var space = limits.claim(usable, left, bytes, late)) {
                         for (var file : arriving) {
-                            receiveFile(stream, file, data.resolve(file.name()), space);
+                            receiveFile(stream, file, data.resolve(file.name()), space, wish.progress());
                         }
                     }
                 }
@@ -383,7 +408,7 @@ final class CheckpointFetcher {
     }
 
     private static void receiveFile(Iterator<CheckpointFetchResponse> stream, CheckpointManifest.FileEntry file,
-            Path target, ProcessLimits.Claim space) throws IOException {
+            Path target, ProcessLimits.Claim space, Progress progress) throws IOException {
         if (space == null) {
             throw noRoom();
         }
@@ -410,6 +435,7 @@ final class CheckpointFetcher {
                     channel.write(buffer);
                 }
                 space.used(data.size());
+                progress.arrived.addAndGet(data.size());
                 written += data.size();
             }
             channel.force(true);

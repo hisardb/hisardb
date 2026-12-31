@@ -39,6 +39,8 @@ import org.junit.jupiter.api.io.TempDir;
 class NodeProgramIT {
     private static final int NODES = 3;
     private static final int RANGES = 4;
+    /** A node that the map does not name, which only some tests start. */
+    private static final int SPARE = 3;
 
     /** In /tmp, because the path of a socket has to fit into the data directory. */
     @TempDir(factory = ShortDirectory.class)
@@ -53,12 +55,12 @@ class NodeProgramIT {
     }
 
     private final List<Process> started = new ArrayList<>();
-    private final Process[] nodes = new Process[NODES];
-    private final io.grpc.Channel[] channels = new io.grpc.Channel[NODES];
+    private final Process[] nodes = new Process[NODES + 1];
+    private final io.grpc.Channel[] channels = new io.grpc.Channel[NODES + 1];
     private final List<AutoCloseable> connected = new ArrayList<>();
-    private final int[] peerPorts = new int[NODES];
-    private final int[] clientPorts = new int[NODES];
-    private final int[] healthPorts = new int[NODES];
+    private final int[] peerPorts = new int[NODES + 1];
+    private final int[] clientPorts = new int[NODES + 1];
+    private final int[] healthPorts = new int[NODES + 1];
     private final java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient();
     private KeyspaceMap map;
     /** Whether the nodes use TLS, each with a certificate of its own. Then they listen on all addresses. */
@@ -67,6 +69,10 @@ class NodeProgramIT {
     private boolean clientTls;
     /** The most open files of a process, or 0 for what the test itself may have. */
     private int openFiles;
+    /** The nodes that the configurations name: the ones of the map, and maybe the spare one. */
+    private int named = NODES;
+    /** What runs as a node. */
+    private Class<?> program = HisarDb.class;
     /** The names of the hosts by the port of the node there. The others are on 127.0.0.1. */
     private final Map<Integer, String> hosts = new HashMap<>();
 
@@ -82,7 +88,7 @@ class NodeProgramIT {
 
     private void configure() throws IOException {
         var sockets = new ArrayList<ServerSocket>();
-        for (int i = 0; i < 3 * NODES; i++) {
+        for (int i = 0; i < 3 * named; i++) {
             sockets.add(new ServerSocket(0, 1, InetAddress.getLoopbackAddress()));
         }
         var ids = List.of("node-0", "node-1", "node-2");
@@ -94,13 +100,13 @@ class NodeProgramIT {
         map = new KeyspaceMap(PointFaultCluster.newIncarnation(), 1, ranges);
         var file = Files.writeString(directory.resolve("map.yaml"), PlacementProcesses.yaml(map));
         assertEquals(map.digest(), KeyspaceMapFile.readUnchecked(file).digest());
-        for (int n = 0; n < NODES; n++) {
+        for (int n = 0; n < named; n++) {
             peerPorts[n] = sockets.get(3 * n).getLocalPort();
             clientPorts[n] = sockets.get(3 * n + 1).getLocalPort();
             healthPorts[n] = sockets.get(3 * n + 2).getLocalPort();
         }
-        for (int n = 0; n < NODES; n++) {
-            write(n, List.of(peerPorts[0]), List.of(peerPorts[1]), List.of(peerPorts[2]));
+        for (int n = 0; n < named; n++) {
+            write(n, java.util.Arrays.stream(peerPorts, 0, named).mapToObj(List::of).<List<Integer>>toArray(List[]::new));
             var channel = NettyChannelBuilder.forAddress("127.0.0.1", clientPorts[n]).usePlaintext().disableRetry().build();
             connected.add(channel::shutdownNow);
             channels[n] = channel;
@@ -114,7 +120,7 @@ class NodeProgramIT {
     @SafeVarargs
     private void write(int n, List<Integer>... places) throws IOException {
         var addresses = new ArrayList<String>();
-        for (int other = 0; other < NODES; other++) {
+        for (int other = 0; other < places.length; other++) {
             addresses.add("node-" + other + ": [" + String.join(", ",
                     places[other].stream().map(port -> "\"" + hosts.getOrDefault(port, "127.0.0.1") + ":" + port + "\"").toList()) + "]");
         }
@@ -129,6 +135,7 @@ class NodeProgramIT {
                   %s
                 clients: {listen: "%s:%d"%s}
                 health: {listen: "127.0.0.1:%d"}
+                storage: {voters: 4}
                 """.formatted(n, directory, n, directory.resolve("map.yaml"),
                 HexFormat.of().formatHex(map.digest().toByteArray()), tls ? "0.0.0.0" : "127.0.0.1", peerPorts[n],
                 String.join(", ", addresses), !tls ? "" : "tls: {certificate: \"%1$s.crt\", key: \"%1$s.key\", ca: \"%2$s\"}"
@@ -145,10 +152,10 @@ class NodeProgramIT {
 
     /** Starts all nodes, gives the command on one of them, and waits until all serve clients. */
     private void found(int by) throws Exception {
-        for (int n = 0; n < NODES; n++) {
+        for (int n = 0; n < named; n++) {
             nodes[n] = launch("run", n);
         }
-        for (int n = 0; n < NODES; n++) {
+        for (int n = 0; n < named; n++) {
             await(n, "serves no clients until the cluster is founded", 0);
             assertFalse(serves(n), "nobody serves before the founding");
             assertEquals(200, health(n, "/live").statusCode());
@@ -156,7 +163,7 @@ class NodeProgramIT {
         }
         assertEquals(0, command("found", by), () -> said(by));
         assertTrue(said(by).contains("The cluster is founded and its nodes are open"), said(by));
-        for (int n = 0; n < NODES; n++) {
+        for (int n = 0; n < named; n++) {
             await(n, " serves clients on ", 0);
         }
     }
@@ -189,8 +196,8 @@ class NodeProgramIT {
     }
 
     /** Runs a command of an operator and returns its exit code. Its text is in {@link #said}. */
-    private int command(String command, int node) throws Exception {
-        var process = launch(command, node, directory.resolve("command-" + node + ".log"));
+    private int command(String command, int node, String... more) throws Exception {
+        var process = launch(command, node, directory.resolve("command-" + node + ".log"), more);
         assertTrue(process.waitFor(120, TimeUnit.SECONDS), "the command ends");
         return process.exitValue();
     }
@@ -219,17 +226,18 @@ class NodeProgramIT {
         return launch(command, node, console(node));
     }
 
-    private Process launch(String command, int node, Path output) throws IOException {
+    private Process launch(String command, int node, Path output, String... more) throws IOException {
         var names = Files.write(directory.resolve("hosts"), hosts.values().stream().map(host -> "127.0.0.1 " + host).toList());
         // The JVM raises its limit as far as it may, so this sets both.
         String shell = openFiles == 0 ? "exec \"$@\"" : "ulimit -n " + openFiles + " && exec \"$@\"";
-        var process = new ProcessBuilder("/bin/sh", "-c", shell, "sh",
+        var line = new ArrayList<>(List.of("/bin/sh", "-c", shell, "sh",
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "--enable-native-access=ALL-UNNAMED", "-Xmx512m", "-Djdk.net.hosts.file=" + names,
                 "-D" + io.github.hisardb.testlog.ChildLogProvider.LEVEL_PROPERTY + "=INFO", "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                HisarDb.class.getName(), command, directory.resolve("node-" + node + ".yaml").toString())
-                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(output.toFile())).start();
+                program.getName(), command, directory.resolve("node-" + node + ".yaml").toString()));
+        line.addAll(List.of(more));
+        var process = new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(output.toFile())).start();
         started.add(process);
         return process;
     }
@@ -274,12 +282,12 @@ class NodeProgramIT {
         StatusRuntimeException last = null;
         for (int turn = suffix; System.nanoTime() < until; turn++) {
             try {
-                PointServiceGrpc.newBlockingStub(channels[Math.floorMod(turn, NODES)])
+                PointServiceGrpc.newBlockingStub(channels[Math.floorMod(turn, named)])
                         .withDeadlineAfter(3, TimeUnit.SECONDS).put(request);
                 return;
             } catch (StatusRuntimeException failed) {
                 last = failed;
-                answers.merge("node " + Math.floorMod(turn, NODES) + ": " + failed.getStatus().getCode() + " "
+                answers.merge("node " + Math.floorMod(turn, named) + ": " + failed.getStatus().getCode() + " "
                         + failed.getStatus().getDescription(), 1, Integer::sum);
                 Thread.sleep(5);
             }
@@ -292,7 +300,7 @@ class NodeProgramIT {
         StatusRuntimeException last = null;
         for (int turn = 0; System.nanoTime() < until; turn++) {
             try {
-                var found = PointServiceGrpc.newBlockingStub(channels[turn % NODES]).withDeadlineAfter(3, TimeUnit.SECONDS)
+                var found = PointServiceGrpc.newBlockingStub(channels[turn % named]).withDeadlineAfter(3, TimeUnit.SECONDS)
                         .get(GetRequest.newBuilder().setKey(ByteString.copyFromUtf8(key)).build());
                 return found.hasValue() ? found.getValue().toStringUtf8() : "missing";
             } catch (StatusRuntimeException failed) {
@@ -665,7 +673,7 @@ class NodeProgramIT {
             throws Exception {
         tls = true;
         clientTls = true;
-        for (int n = 0; n < NODES; n++) {
+        for (int n = 0; n < named; n++) {
             trust(n, peers);
             certify(n, peers.issue("node-" + n));
             trust("clients-" + n, ofClients);
@@ -680,12 +688,12 @@ class NodeProgramIT {
         var files = io.github.hisardb.client.NodeTls.read(directory.resolve("client.crt"), directory.resolve("client.key"),
                 directory.resolve("nodes.crt"));
         var places = new HashMap<String, String>();
-        for (int n = 0; n < NODES; n++) {
+        for (int n = 0; n < named; n++) {
             places.put("node-" + n, "localhost:" + clientPorts[n]);
         }
         var nodesByName = new io.github.hisardb.client.NodeChannels(places, files);
         connected.add(nodesByName);
-        for (int n = 0; n < NODES; n++) {
+        for (int n = 0; n < named; n++) {
             channels[n] = nodesByName.to("node-" + n).orElseThrow();
         }
         return nodesByName;
@@ -734,6 +742,239 @@ class NodeProgramIT {
                 return;
             }
             assertTrue(System.nanoTime() < until, () -> List.of(texts) + " is not in " + said(node));
+        }
+    }
+
+    /** A node that takes part in snapshots of several groups, which no operator can turn on yet. */
+    static final class WithSnapshots {
+        public static void main(String[] arguments) throws InterruptedException {
+            NodeRuntime.alsoTune = properties -> properties.setBoolean(RatisPointHost.SNAPSHOTS_KEY, true);
+            HisarDb.main(arguments);
+        }
+    }
+
+    /** The ID of the group that the range has now, as {@code hisardb status} shows it. */
+    private String group(int range, int node) throws Exception {
+        Files.deleteIfExists(directory.resolve("command-" + node + ".log"));
+        command("status", node);
+        String line = "range " + id(range) + ": ";
+        String after = ", ID of the group ";
+        String found = said(node).lines().filter(any -> any.startsWith(line)).findFirst().orElseThrow();
+        return found.substring(found.indexOf(after) + after.length());
+    }
+
+    private String id(int range) {
+        return map.ranges().get(range).groupId().toString();
+    }
+
+    /**
+     * M3-09: an operator has only the commands. Each node and the client have a certificate of their own, so a node that
+     * names another one as the sender is refused.
+     */
+    @Test
+    void anOperatorReplacesTheVotersOfALostDiskAndMovesOneToANewNode() throws Exception {
+        named = NODES + 1;
+        program = WithSnapshots.class;
+        certifyAll(TestCertificates.ca(), TestCertificates.ca(), TestCertificates.ca());
+        configure();
+        connectWithCertificates();
+        found(0);
+        awaitReady();
+        try (var load = new Load()) {
+            load.slow = true;
+            load.awaitWrites();
+            // So much that the command says how much of it has arrived.
+            var random = new java.util.Random(1);
+            for (int i = 0; i < 40; i++) {
+                byte[] value = new byte[60_000];
+                random.nextBytes(value);
+                String key = "a-large-" + i;
+                String text = java.util.Base64.getEncoder().encodeToString(value);
+                put(key, text, 1_000_000 + i);
+                load.acknowledged.put(key, text);
+            }
+            nodes[1].destroyForcibly().waitFor();
+            Files.move(directory.resolve("data-1"), directory.resolve("lost-1"));
+            start(1);
+            assertTrue(lines(1, "with 0 voters") == 1, text(1));
+
+            // What cannot be meant is refused, and says why.
+            assertEquals(64, command("replace", 1, id(0), "node-1"));
+            assertEquals(64, command("replace", 1, id(0), "0", "node-1"));
+            assertTrue(said(1).contains("Usage: "), said(1));
+            assertEquals(1, command("replace", 1, UUID.randomUUID().toString(), id(0), "node-1"));
+            assertTrue(said(1).contains("The keyspace map has no range"), said(1));
+            assertEquals(1, command("replace", 1, id(0), UUID.randomUUID().toString(), "node-1"));
+            assertTrue(said(1).contains("is in the group " + id(0) + " now"), said(1));
+            assertEquals(1, command("replace", 1, id(0), id(0), "node-3"));
+            assertTrue(said(1).contains("so the one on node-3 cannot be replaced"), said(1));
+            assertEquals(1, command("replace", 2, id(0), id(0), "node-1"));
+            assertTrue(said(2).contains("cannot be replaced by one on node-2"), said(2));
+            assertEquals(1, command("delete", 0, id(0)));
+            assertTrue(said(0).contains("Only one that was never named"), said(0));
+
+            // Two voters are needed for a step, so this command cannot end. Its caller goes away, and it ends with it.
+            nodes[2].destroyForcibly().waitFor();
+            var output = directory.resolve("command-1.log");
+            Files.delete(output);
+            var cut = launch("replace", 1, output, id(0), id(0), "node-1");
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+            while (said(1).lines().count() < 2) {
+                assertTrue(System.nanoTime() < until && cut.isAlive(), () -> said(1));
+                Thread.sleep(50);
+            }
+            System.out.println("M3-09 said without a second voter: " + said(1).lines().toList());
+            cut.destroyForcibly().waitFor();
+            await(1, "The command 'replace " + id(0) + " " + id(0) + " node-1' did not come to its end", 0);
+            start(2);
+
+            for (int g = 0; g < RANGES; g++) {
+                String group = group(g, 0);
+                assertEquals(id(g), group, "the first group has the ID of its range");
+                Files.delete(output);
+                assertEquals(0, command("replace", 1, id(g), group, "node-1"), () -> said(1) + text(1));
+                System.out.println("M3-09 range " + g + ": " + said(1).lines().toList());
+                assertTrue(said(1).contains("The voter on node-1 serves. The range " + id(g) + " has the group 2 on ["),
+                        said(1));
+                assertTrue(g != 0 || said(1).matches("(?s).*The state was copied: [1-9]\\d* MiB arrived.*"), said(1));
+            }
+            // The answer may have been lost.
+            assertEquals(0, command("replace", 1, id(0), id(0), "node-1"), () -> said(1));
+            awaitReady();
+            awaitStatus(0, 1);
+
+            // A new node gets a voter in the place of a healthy one, which is deleted then.
+            String second = group(0, SPARE);
+            assertEquals(0, command("replace", SPARE, id(0), second, "node-0"), () -> said(SPARE) + text(SPARE));
+            assertTrue(said(SPARE).contains("has the group 3 on ["), said(SPARE));
+            assertEquals(group(0, 1), group(0, SPARE));
+            assertEquals(1, command("delete", SPARE, id(0)));
+            deleteOnceSettled(0, 0);
+            try (var left = Files.list(directory.resolve("data-0").resolve(NodeRuntime.VOTERS).resolve(id(0)))) {
+                assertEquals(List.of("range.lock"), left.map(file -> file.getFileName().toString()).toList());
+            }
+            assertEquals(1, command("delete", 0, id(0)));
+            assertTrue(said(0).contains("The node has no voter of the range"), said(0));
+            awaitStatus(0, 0);
+            load.awaitWrites();
+            load.close();
+
+            var expected = new java.util.TreeMap<>(load.acknowledged);
+            assertEquals(expected, scanAll(), "one scan over the groups on four nodes");
+            // All that the commands did is on disk.
+            restart(1);
+            restart(0);
+            awaitReady();
+            assertEquals(expected, scanAll());
+        }
+    }
+
+    /** M3-09: files of a voter are damaged. It is replaced on another node, and on its own one as the documentation says. */
+    @Test
+    void anOperatorReplacesVotersThatDoNotStart() throws Exception {
+        named = NODES + 1;
+        configure();
+        found(0);
+        awaitReady();
+        for (int g = 0; g < RANGES; g++) {
+            put((char) ('a' + g) + "-0", "v" + g, g + 1);
+        }
+        nodes[0].destroy();
+        assertTrue(nodes[0].waitFor(40, TimeUnit.SECONDS));
+        Path voters = directory.resolve("data-0").resolve(NodeRuntime.VOTERS);
+        for (int g : new int[] {1, 2}) {
+            try (var files = Files.walk(voters.resolve(id(g)))) {
+                var found = files.filter(file -> file.getFileName().toString().equals("raft-meta")).toList();
+                assertEquals(1, found.size());
+                Files.writeString(found.getFirst(), "damaged");
+            }
+        }
+        start(0);
+        assertEquals(1, lines(0, "with 2 voters. These did not start: "), text(0));
+
+        // The range needs them, although they do not run.
+        assertEquals(1, command("delete", 0, id(1)));
+        assertTrue(said(0).contains("is kept: "), said(0));
+        System.out.println("M3-09 a voter that did not start and is needed: " + said(0).lines().toList());
+        assertEquals(1, command("replace", 0, id(1), id(1), "node-0"));
+        assertTrue(said(0).contains("has or had a voter on node node-0"), said(0));
+
+        // On another node. What is left is deleted.
+        assertEquals(0, command("replace", SPARE, id(1), id(1), "node-0"), () -> said(SPARE) + text(SPARE));
+        deleteOnceSettled(0, 1);
+        assertEquals(1, command("delete", 0, id(1)));
+        assertTrue(said(0).contains("The node has no voter of the range " + id(1)), said(0));
+
+        // On the same node.
+        nodes[0].destroy();
+        assertTrue(nodes[0].waitFor(40, TimeUnit.SECONDS));
+        Files.move(voters.resolve(id(2)), directory.resolve("damaged"));
+        start(0);
+        assertEquals(0, command("replace", 0, id(2), id(2), "node-0"), () -> said(0) + text(0));
+        awaitReady();
+        awaitStatus(0, 0);
+
+        // The node of a command stops. The voter that was only prepared is deleted, and the range is as before.
+        nodes[1].destroyForcibly().waitFor();
+        var output = directory.resolve("command-" + SPARE + ".log");
+        Files.delete(output);
+        var cut = launch("replace", SPARE, output, id(3), id(3), "node-0");
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (!said(SPARE).contains("The voter was prepared")) {
+            assertTrue(System.nanoTime() < until && cut.isAlive(), () -> said(SPARE));
+            Thread.sleep(50);
+        }
+        nodes[SPARE].destroy();
+        assertTrue(nodes[SPARE].waitFor(60, TimeUnit.SECONDS));
+        assertEquals(0, nodes[SPARE].exitValue(), text(SPARE));
+        assertTrue(cut.waitFor(10, TimeUnit.SECONDS));
+        assertEquals(1, cut.exitValue(), said(SPARE));
+        start(1);
+        start(SPARE);
+        assertEquals(0, command("delete", SPARE, id(3)), () -> said(SPARE));
+        assertEquals(id(3), group(3, 0), "the first group goes on");
+        awaitReady();
+        awaitStatus(0, 0);
+        for (int g = 0; g < RANGES; g++) {
+            assertEquals("v" + g, get((char) ('a' + g) + "-0"));
+        }
+    }
+
+    /** The next group may have to commit an entry first. */
+    private void deleteOnceSettled(int node, int range) throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (command("delete", node, id(range)) != 0) {
+            assertTrue(System.nanoTime() < until, () -> said(node));
+            Thread.sleep(200);
+        }
+    }
+
+    /** All rows of one moment, with OpenScan. A round may fail while a leader moves. */
+    private Map<String, String> scanAll() throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        for (int turn = 0;; turn++) {
+            try {
+                var rows = new java.util.TreeMap<String, String>();
+                var opened = PointServiceGrpc.newBlockingStub(channels[turn % named]).withDeadlineAfter(10, TimeUnit.SECONDS)
+                        .openScan(io.github.hisardb.v1.OpenScanRequest.newBuilder()
+                                .setStart(io.github.hisardb.v1.ScanStart.newBuilder().setLimit(20)).build());
+                assertEquals(RANGES, opened.getPartsCount());
+                for (var part : opened.getPartsList()) {
+                    var stub = PointServiceGrpc.newBlockingStub(channels[Integer.parseInt(part.getNode().substring(5))]);
+                    for (var token = part.getToken(); !token.isEmpty();) {
+                        var page = stub.withDeadlineAfter(10, TimeUnit.SECONDS)
+                                .scan(io.github.hisardb.v1.ScanRequest.newBuilder().setContinuation(token).build());
+                        page.getRowsList().forEach(row -> rows.put(row.getKey().toStringUtf8(), row.getValue().toStringUtf8()));
+                        token = page.getContinuation();
+                    }
+                }
+                return rows;
+            } catch (StatusRuntimeException failed) {
+                if (System.nanoTime() >= until) {
+                    throw failed;
+                }
+                Thread.sleep(200);
+            }
         }
     }
 

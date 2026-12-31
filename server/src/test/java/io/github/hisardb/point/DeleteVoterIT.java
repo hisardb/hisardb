@@ -219,6 +219,56 @@ class DeleteVoterIT {
     }
 
     /**
+     * M3-09: a voter that did not start is deleted by a node that was not told where the range went. It hears that only
+     * from the voters that it asks for the deletion, and must not forget it.
+     */
+    @Test
+    void aVoterThatDidNotStart() throws Exception {
+        cluster.close();
+        cluster = new HostCluster(Files.createDirectory(directory.resolve("quiet")), 2, properties -> {
+            HostCluster.installing(properties);
+            // Only when a node starts, or has something new to tell.
+            properties.setLong(RatisPointHost.PLACES_KEY, TimeUnit.DAYS.toMillis(1));
+        }, "m");
+        cluster.startAll();
+        cluster.fill(A, 1, 20, 500, written);
+        cluster.awaitQuiet();
+        leader = cluster.awaitLeader(A, -1);
+        int gone = (leader + 1) % 3;
+        cluster.hosts[gone].close();
+        cluster.openHost(gone);
+        kept(gone, "only copy");
+        assertTrue(Files.exists(cluster.rangeRoot(gone, A).resolve(RangeDirectory.RECORD)));
+        cluster.hosts[gone].close();
+        cluster.openSpare();
+        var step = replace(gone, SPARE, cluster.groupId(A).getUuid());
+        cluster.fill(A, 100, 5, 500, written);
+
+        cluster.isolate(gone, A);
+        cluster.openHost(gone);
+        // Its first exchange tells nothing of the range.
+        Thread.sleep(3_000);
+        cluster.heal(gone, A);
+        assertNull(cluster.hosts[gone].places().newest(cluster.groupId(A).getUuid()));
+        deleteOnceSettled(gone);
+        assertEquals(step, cluster.hosts[gone].places().newest(cluster.groupId(A).getUuid()));
+        // Without anybody to ask.
+        for (int host = 0; host <= SPARE; host++) {
+            cluster.hosts[host].close();
+        }
+        cluster.openHost(gone);
+        assertEquals(step, cluster.hosts[gone].places().newest(cluster.groupId(A).getUuid()));
+        cluster.hosts[gone].close();
+        for (int host = 0; host <= SPARE; host++) {
+            if (host != gone) {
+                cluster.recover(host);
+            }
+        }
+        cluster.openHost(gone);
+        cluster.requireAll(A, written);
+    }
+
+    /**
      * All three first voters move to other nodes and are deleted. Nobody founds the range a second time next to the one
      * that serves, and a node with an empty disk still finds it.
      */

@@ -350,8 +350,11 @@ class CheckpointFetcherTest {
             remaining++;
         }
         assertEquals(tooMuch.size() - 1, remaining);
+        assertEquals(all, wish.progress().expected());
+        assertEquals(0, wish.progress().arrived());
         CheckpointFetcher.receive(stream(), IDENTITY, 0, stage, LIMIT, () -> all, free -> 0, ProcessLimits.single(),
                 () -> false, () -> false, wish);
+        assertEquals(all, wish.progress().arrived());
     }
 
     /** M2-11: log that voters keep for followers goes before a copy in advance is refused. */
