@@ -4,14 +4,14 @@
 
 ## Decisions
 
-1. **Ordered ranges.** The key space is divided into half-open intervals in unsigned byte order. They cover it without a gap or an overlap, and each belongs to one Raft group. HisarDB never changes a key to spread load. Keys that grow in order therefore all go to the last range, and the documentation for applications says so.
+1. **Ordered ranges.** The key space is divided into half-open intervals in unsigned byte order. They cover it without a gap or an overlap, and each belongs to one Raft group. HisarDB never changes a key to spread load. Keys that grow in order therefore all go to the last range, and the documentation for applications says so. *(Changed by [ADR 0016](0016-collections.md), December 31, 2026, not implemented yet: an application sees collections. The intervals of the map are the numbers of the groups, which stand in front of each stored key. A `hashed` collection spreads its partitions.)*
 2. **Groups on a node.** A node holds 12 voters by default and at most 48. It refuses to start with more. The number of groups is chosen when the cluster is created. On three nodes with three copies the default means 12 groups.
 3. **A fixed map in M2.** The map from ranges to groups, voters and preferred leaders does not change during the life of a cluster. It has an epoch and a digest over its canonical form. Every command in a Raft log and the persisted identity of every voter carry them. *(Amended while implementing M2-01: the accepted text also said "every request between nodes". [Below](#how-the-decisions-are-implemented-m2-01-december-23-2026) is what takes its place.)* *(Changed by [ADR 0014](0014-membership-change.md), December 25, 2026: the voters in the map are the first ones of each range. They and the preferred leader can change later. Boundaries, range IDs, the epoch and the digest stay.)*
 4. **One RocksDB for each group,** as in M1. The process shares one block cache, one limit for memtables, one view of the free space of a volume, and limits for the checkpoints, compaction steps and installs that run at once.
 
 ## What must hold
 
-- A mutation is applied only by the group whose range holds its key. The owner checks cluster, epoch, digest and range before it proposes, and every voter checks them again when it applies. A committed command that fails this check is a broken invariant: it has no effect, and the process stops.
+- A mutation is applied only by the group whose range holds its key. The owner checks cluster, epoch, digest and range before it proposes, and every voter checks them again when it applies. A committed command that fails this check is a broken invariant: it has no effect, and the process stops. *(Extended by [ADR 0016](0016-collections.md), December 31, 2026: a command that fits the map but not the definition of its collection has no effect either. It stops the voter and keeps it down, and the process goes on.)*
 - A voter that was created with one map never serves with another one, also at the same epoch.
 - The map comes with the deployment, and its digest is given separately. A node whose map does not match the digest does not start.
 - A stale or wrong route gets an error that names the epoch. It never leads to a write in another group.

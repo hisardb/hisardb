@@ -1,6 +1,6 @@
 # Collections: definitions on demand, and the group number in the key
 
-**Date:** December 31, 2026. **Task:** M3-12. **For:** decisions 2 and 3 of the [draft of ADR 0016](../adr/0016-collections.md), which are open. Nothing here is built.
+**Date:** December 31, 2026. **Task:** M3-12. **For:** decisions 2 and 3 of the [first draft of ADR 0016](2026-12-31-collections-draft.md). **The maintainer accepted the recommendation** on December 31, 2026, see [ADR 0016](../adr/0016-collections.md). One point became stricter there: a newer image alone does not end the mark.
 
 **The question of the maintainer:** can each group take the definition of a collection into its own log when it needs it, instead of getting every definition at the creation? How much of the present checks of ownership and recovery does a group number in front of the stored key keep? What do both give as one design, without weakening a guarantee?
 
