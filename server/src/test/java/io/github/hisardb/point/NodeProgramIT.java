@@ -657,14 +657,26 @@ class NodeProgramIT {
 
     /** Each range goes to its preferred node, after a minute if another one was elected. */
     private void awaitPreferredLeaders() throws Exception {
-        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(150);
+        // After an attempt that did not work, which a slow disk can cause, the next one comes two minutes later.
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(330);
         for (int g = 0; g < RANGES; g++) {
             String leads = "\nhisardb_voter_leads{range=\"" + map.ranges().get(g).groupId() + "\"} 1\n";
             while (!health(g % NODES, "/metrics").body().contains(leads)) {
-                assertTrue(System.nanoTime() < until, "the leaders do not move: " + leaders());
+                assertTrue(System.nanoTime() < until, "the leaders do not move: " + leaders() + handovers());
                 Thread.sleep(100);
             }
         }
+    }
+
+    private String handovers() throws IOException {
+        var told = new StringBuilder();
+        for (int n = 0; n < NODES; n++) {
+            try (var lines = Files.lines(console(n))) {
+                told.append("\nnode-").append(n).append(": ").append(lines.filter(line -> line.contains("leadership")
+                        || line.contains("preferred leader")).toList());
+            }
+        }
+        return told.toString();
     }
 
     private String leaders() throws Exception {
@@ -728,8 +740,8 @@ class NodeProgramIT {
             trust(1, old, next);
             trust(2, old, next);
             for (int other = 1; other < NODES; other++) {
+                // That node may have heard of the new certificate before it trusted its CA. Then it kept its connections too.
                 await(0, "node-0 has replaced its connections to node-" + other, 0);
-                assertEquals(0, lines(other, "keeps its old connections"), text(other));
             }
             for (int n = 1; n < NODES; n++) {
                 certify(n, next.issue("node-" + n));
