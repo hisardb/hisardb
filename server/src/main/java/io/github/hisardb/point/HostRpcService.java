@@ -78,6 +78,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
     /** What a request counts for while it waits for a definition, besides its own size. */
     private static final long WAITING_BYTES = 16 * 1024;
     private static final long MAX_WAITING_BYTES = 64L << 20;
+    private static final long MAX_WAITING_BYTES_OF_A_GROUP = MAX_WAITING_BYTES / 4;
 
     /** The scan pages that all groups of a node serve at once, when each group may serve more than two. */
     private static final int SCAN_PAGES = 64;
@@ -96,6 +97,8 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
     private final CollectionCatalog collections;
     /** What the requests that wait for a definition hold of the memory. */
     private final AtomicLong waiting = new AtomicLong();
+    /** The part of each group, so that one that hangs leaves room for the others. */
+    private final java.util.concurrent.atomic.AtomicLongArray waitingFor;
 
     HostRpcService(RatisPointHost host, KeyspaceMap map, Clock clock, int scanPageLimit, boolean scans) {
         this.map = map;
@@ -107,6 +110,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
         this.host = host;
         this.clock = clock;
         this.collections = host.collections();
+        this.waitingFor = new java.util.concurrent.atomic.AtomicLongArray(collections == null ? 0 : map.ranges().size());
     }
 
     /** The groups that this node has a voter of. Views are also opened by other nodes, before any request of a client. */
@@ -201,8 +205,11 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
      * waits until it has learned it.
      */
     private void inCollection(At at, ByteString incarnation, boolean mutation, StreamObserver<?> response, InGroup serve) {
-        if (at.collection().size() != CollectionDefinition.IDENTITY_BYTES || at.group() < 0
-                || at.bytes() > PointCommand.MAX_MESSAGE_BYTES) {
+        if (at.bytes() > PointCommand.MAX_MESSAGE_BYTES) {
+            response.onError(Status.RESOURCE_EXHAUSTED.withDescription("Point message exceeds 2 MiB").asRuntimeException());
+            return;
+        }
+        if (at.collection().size() != CollectionDefinition.IDENTITY_BYTES || at.group() < 0) {
             response.onError(Status.INVALID_ARGUMENT.withDescription("A request names its collection by the 16 bytes of the ID,"
                     + " and the number of the group that holds the key").asRuntimeException());
             return;
@@ -231,8 +238,9 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
         }
         // The value stays in memory while the request waits.
         long bytes = WAITING_BYTES + at.bytes();
-        if (waiting.addAndGet(bytes) > MAX_WAITING_BYTES) {
-            waiting.addAndGet(-bytes);
+        if (waiting.addAndGet(bytes) > MAX_WAITING_BYTES
+                | waitingFor.addAndGet(at.group(), bytes) > MAX_WAITING_BYTES_OF_A_GROUP) {
+            noLongerWaits(at.group(), bytes);
             response.onError(PointRpcService.requestFailure(new CollectionCatalog.Refused(Status.RESOURCE_EXHAUSTED,
                     CollectionCatalog.COLLECTION_LOOKUPS_BUSY, "Too many requests wait for a collection that their group has"
                     + " not used yet; nothing was proposed")));
@@ -240,7 +248,7 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
         }
         var context = Context.current();
         collections.learn(range.groupId(), node, at.collection()).whenComplete((learned, failure) -> context.run(() -> {
-            waiting.addAndGet(-bytes);
+            noLongerWaits(at.group(), bytes);
             if (context.isCancelled()) {
                 return;
             }
@@ -250,6 +258,11 @@ final class HostRpcService extends PointServiceGrpc.PointServiceImplBase {
             }
             serve(learned, at, response, serve);
         }));
+    }
+
+    private void noLongerWaits(int group, long bytes) {
+        waiting.addAndGet(-bytes);
+        waitingFor.addAndGet(group, -bytes);
     }
 
     private void serve(CollectionDefinition collection, At at, StreamObserver<?> response, InGroup serve) {

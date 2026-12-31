@@ -16,6 +16,8 @@ public final class Mutation {
     final MessageLite request;
     final int group;
     final ByteString collection;
+    /** Over all times that it is sent. */
+    final Doubt doubt = new Doubt();
 
     Mutation(MessageLite request, int group, ByteString collection) {
         this.request = request;

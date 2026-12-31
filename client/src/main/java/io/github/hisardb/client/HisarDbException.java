@@ -22,8 +22,8 @@ public final class HisarDbException extends RuntimeException {
     }
 
     /**
-     * Whether a write or a creation may have happened, or may still happen. The same {@link Mutation} can be sent again, and
-     * the same creation too. Always false for reads.
+     * Whether the write or the creation may have happened, or may still happen. For a {@link Mutation} it covers every time
+     * that this object was sent, and for a creation only this call. Both can be sent again. Always false for reads.
      */
     public boolean outcomeUnknown() {
         return outcomeUnknown;

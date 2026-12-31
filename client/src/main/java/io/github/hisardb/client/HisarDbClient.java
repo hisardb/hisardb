@@ -41,10 +41,10 @@ public final class HisarDbClient {
     private static final long LEAST_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long PAUSE_MILLIS = 10;
     private static final long MAX_PAUSE_MILLIS = 500;
-    /** Nothing was proposed, and it may go better in a moment. Each of them comes with RESOURCE_EXHAUSTED. */
+    /** The attempt had no effect, and it may go better in a moment. Each of them comes with RESOURCE_EXHAUSTED. */
     private static final Set<String> FULL = Set.of("STORAGE_SPACE_LOW", "CHECKPOINT_BACKLOG", "RETRY_CAPACITY_EXHAUSTED",
             "COLLECTION_LOOKUPS_BUSY");
-    /** With one of these the attempt had no effect. Without one nobody knows. */
+    /** With one of these an attempt that found no leader had no effect. Without one nobody knows. */
     private static final Set<String> NOTHING_HAPPENED = Set.of("NOT_LEADER", "GROUP_NOT_ON_NODE", "GROUP_ENDED", "LEADERSHIP_MOVING",
             "COLLECTION_NOT_REACHED", COLLECTION_UNKNOWN);
 
@@ -85,19 +85,19 @@ public final class HisarDbClient {
 
     private Collection create(CreateCollectionRequest.Builder request, Duration within) {
         var complete = request.setClusterIncarnation(incarnation).build();
-        return new Collection(this, first(until(within), true, stub -> stub.createCollection(complete)).getCollection());
+        return new Collection(this, first(until(within), new Doubt(), stub -> stub.createCollection(complete)).getCollection());
     }
 
     /** Fails with the reason {@code COLLECTION_UNKNOWN} if there is none with this name. */
     public Collection collection(String name, Duration within) {
         var request = DescribeCollectionRequest.newBuilder().setClusterIncarnation(incarnation).setName(name).build();
-        return new Collection(this, first(until(within), false, stub -> stub.describeCollection(request)).getCollection());
+        return new Collection(this, first(until(within), null, stub -> stub.describeCollection(request)).getCollection());
     }
 
     /** The names of all collections, in their order. */
     public List<String> collections(Duration within) {
         var request = ListCollectionsRequest.newBuilder().setClusterIncarnation(incarnation).build();
-        return first(until(within), false, stub -> stub.listCollections(request)).getCollectionsList().stream()
+        return first(until(within), null, stub -> stub.listCollections(request)).getCollectionsList().stream()
                 .map(Listed::getName).toList();
     }
 
@@ -109,8 +109,8 @@ public final class HisarDbClient {
         return System.nanoTime() + within.toNanos();
     }
 
-    private <T> T first(long until, boolean changes, Function<CollectionServiceBlockingStub, T> call) {
-        return ask(FIRST, null, until, changes, (channel, nanos) -> call.apply(CollectionServiceGrpc.newBlockingStub(channel)
+    private <T> T first(long until, Doubt doubt, Function<CollectionServiceBlockingStub, T> call) {
+        return ask(FIRST, null, until, doubt, (channel, nanos) -> call.apply(CollectionServiceGrpc.newBlockingStub(channel)
                 .withDeadlineAfter(nanos, TimeUnit.NANOSECONDS)));
     }
 
@@ -122,30 +122,37 @@ public final class HisarDbClient {
      * Asks until the leader of the group answers.
      *
      * @param collection the one that the request is for, or null
-     * @param changes whether the outcome matters if there is no answer
+     * @param doubt of what the request changes, or null if it only reads
      */
-    <T> T ask(int group, ByteString collection, long until, boolean changes, Attempt<T> call) {
+    <T> T ask(int group, ByteString collection, long until, Doubt doubt, Attempt<T> call) {
         String node = leaders.get(group);
         int turn = ThreadLocalRandom.current().nextInt(names.size());
         long pause = PAUSE_MILLIS;
-        boolean unknown = false;
         for (int failed = 0; ; ) {
             if (node == null) {
                 node = names.get(turn++ % names.size());
             }
-            StatusRuntimeException failure;
+            StatusRuntimeException failure = null;
+            boolean nothing = false;
+            if (doubt != null) {
+                doubt.begin();
+            }
             try {
                 T answer = call.at(nodes.to(node).orElseThrow(), Math.max(1, Math.min(ATTEMPT_NANOS, until - System.nanoTime())));
                 leaders.put(group, node);
                 return answer;
             } catch (StatusRuntimeException noAnswer) {
                 failure = noAnswer;
+                nothing = hadNoEffect(noAnswer);
+            } finally {
+                if (doubt != null) {
+                    doubt.end(nothing);
+                }
             }
             var trailers = failure.getTrailers() == null ? new Metadata() : failure.getTrailers();
             String given = trailers.get(REASON);
             String reason = given == null ? failure.getStatus().getCode().name() : given;
             boolean full = FULL.contains(reason);
-            boolean nothing = full || NOTHING_HAPPENED.contains(reason);
             boolean again = switch (failure.getStatus().getCode()) {
                 case UNAVAILABLE, DEADLINE_EXCEEDED, CANCELLED, INTERNAL, UNKNOWN, ABORTED -> true;
                 case RESOURCE_EXHAUSTED -> full;
@@ -153,16 +160,15 @@ public final class HisarDbClient {
                 default -> false;
             };
             if (Thread.currentThread().isInterrupted()) {
-                throw ended("The thread was interrupted", reason, changes && (unknown || !nothing), failure);
+                throw ended("The thread was interrupted", reason, doubt, failure);
             }
             if (!again) {
-                // This attempt was refused. One before it may have come through.
+                // One before it may have come through.
                 throw ended("Refused with " + reason + (failure.getStatus().getDescription() == null ? ""
-                        : ": " + failure.getStatus().getDescription()), reason, changes && unknown, failure);
+                        : ": " + failure.getStatus().getDescription()), reason, doubt, failure);
             }
-            unknown |= !nothing;
             if (reason.equals(COLLECTION_UNKNOWN)) {
-                requireExists(collection, until, changes && unknown);
+                requireExists(collection, until, doubt);
             }
             String asked = node;
             String hint = trailers.get(LEADER);
@@ -180,36 +186,48 @@ public final class HisarDbClient {
             if (failed >= names.size()) {
                 failed = 0;
                 pause(Math.min(ThreadLocalRandom.current().nextLong(pause / 2, pause + 1),
-                        Math.max(0, TimeUnit.NANOSECONDS.toMillis(until - System.nanoTime())) + 1), changes && unknown);
+                        Math.max(0, TimeUnit.NANOSECONDS.toMillis(until - System.nanoTime())) + 1), doubt);
                 pause = Math.min(2 * pause, MAX_PAUSE_MILLIS);
             }
             if (until - System.nanoTime() < LEAST_NANOS) {
                 throw ended("No answer in time. The last node, " + asked + ", said: " + failure.getStatus(), reason,
-                        changes && unknown, failure);
+                        doubt, failure);
             }
         }
     }
 
+    /** Whether the attempt that failed like this certainly changed nothing. Without a reason of a node nobody knows. */
+    private static boolean hadNoEffect(StatusRuntimeException failure) {
+        String reason = failure.getTrailers() == null ? null : failure.getTrailers().get(REASON);
+        return switch (failure.getStatus().getCode()) {
+            case INVALID_ARGUMENT -> true;
+            // Others than nodes give these too, such as a proxy, and also after the request has arrived.
+            case FAILED_PRECONDITION, NOT_FOUND, ALREADY_EXISTS, RESOURCE_EXHAUSTED -> reason != null;
+            default -> reason != null && NOTHING_HAPPENED.contains(reason);
+        };
+    }
+
     /** Only the first group can say that there is no such collection. The group that was asked may be behind. */
-    private void requireExists(ByteString collection, long until, boolean unknown) {
+    private void requireExists(ByteString collection, long until, Doubt doubt) {
         var request = DescribeCollectionRequest.newBuilder().setClusterIncarnation(incarnation).setId(collection).build();
         try {
-            first(until, false, stub -> stub.describeCollection(request));
+            first(until, null, stub -> stub.describeCollection(request));
         } catch (HisarDbException failed) {
-            throw ended(failed.getMessage(), failed.reason(), unknown, failed);
+            throw ended(failed.getMessage(), failed.reason(), doubt, failed);
         }
     }
 
-    private static void pause(long millis, boolean unknown) {
+    private static void pause(long millis, Doubt doubt) {
         try {
             Thread.sleep(Math.max(1, millis));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            throw ended("The thread was interrupted", Status.Code.CANCELLED.name(), unknown, interrupted);
+            throw ended("The thread was interrupted", Status.Code.CANCELLED.name(), doubt, interrupted);
         }
     }
 
-    private static HisarDbException ended(String message, String reason, boolean unknown, Throwable cause) {
+    private static HisarDbException ended(String message, String reason, Doubt doubt, Throwable cause) {
+        boolean unknown = doubt != null && doubt.exists();
         return new HisarDbException(message + (unknown ? ". It is not known whether it happened" : ""), reason, unknown, cause);
     }
 }

@@ -49,7 +49,10 @@ final class CollectionCatalog implements AutoCloseable {
     static final Duration FIND_DEADLINE = Duration.ofSeconds(1);
     /** How long a creation waits for those before it, and the first request for a collection for others. */
     private static final Duration TURN = Duration.ofSeconds(5);
+    /** Questions to the other nodes at once. Each ends in a short time, whatever the groups do. */
     private static final int LOOKUPS = 64;
+    /** Collections that one group learns at once. A group that hangs keeps them, and the others have their own. */
+    private static final int LESSONS = 16;
 
     /** An answer without the request. Nothing was proposed for it, or only the definition of the collection. */
     static final class Refused extends IOException {
@@ -78,6 +81,7 @@ final class CollectionCatalog implements AutoCloseable {
     private final RangePlaces places;
     private final KnownCollection copies;
     private final ConcurrentMap<Lesson, CompletableFuture<CollectionDefinition>> lessons = new ConcurrentHashMap<>();
+    private final ConcurrentMap<UUID, Semaphore> atOnce = new ConcurrentHashMap<>();
     private final Semaphore lookups = new Semaphore(LOOKUPS);
     private final ReentrantLock creating = new ReentrantLock();
     private final SecureRandom random = new SecureRandom();
@@ -103,35 +107,49 @@ final class CollectionCatalog implements AutoCloseable {
         if (running != null) {
             return running;
         }
-        Thread.ofVirtual().name("hisardb-learn-collection").start(() -> {
-            CollectionDefinition learned = null;
-            Throwable failure = null;
-            try {
-                if (!lookups.tryAcquire(TURN.toMillis(), TimeUnit.MILLISECONDS)) {
-                    throw new Refused(Status.RESOURCE_EXHAUSTED, COLLECTION_LOOKUPS_BUSY,
-                            "This node looks for too many collections; nothing was proposed");
-                }
+        try {
+            Thread.ofVirtual().name("hisardb-learn-collection").start(() -> {
+                CollectionDefinition learned = null;
+                Throwable failure = null;
                 try {
-                    learned = learnNow(map.number(range), node, identity);
-                } finally {
-                    lookups.release();
+                    learned = inTurn(atOnce.computeIfAbsent(range, any -> new Semaphore(LESSONS)),
+                            () -> learnNow(map.number(range), node, identity));
+                } catch (Throwable failed) {
+                    failure = failed instanceof ExecutionException wrapped ? wrapped.getCause() : failed;
                 }
-            } catch (Throwable failed) {
-                failure = failed instanceof ExecutionException wrapped ? wrapped.getCause() : failed;
-            }
-            // Whoever comes from now on finds the definition in the group, or tries again.
-            lessons.remove(lesson, mine);
-            if (failure == null) {
-                mine.complete(learned);
-            } else {
-                mine.completeExceptionally(failure);
-            }
-        });
+                end(lesson, mine, learned, failure);
+            });
+        } catch (Throwable noThread) {
+            end(lesson, mine, null, noThread);
+        }
         return mine;
     }
 
+    private void end(Lesson lesson, CompletableFuture<CollectionDefinition> mine, CollectionDefinition learned,
+            Throwable failure) {
+        // Whoever comes from now on finds the definition in the group, or tries again.
+        lessons.remove(lesson, mine);
+        if (failure == null) {
+            mine.complete(learned);
+        } else {
+            mine.completeExceptionally(failure);
+        }
+    }
+
+    private static <T> T inTurn(Semaphore places, java.util.concurrent.Callable<T> work) throws Exception {
+        if (!places.tryAcquire(TURN.toMillis(), TimeUnit.MILLISECONDS)) {
+            throw new Refused(Status.RESOURCE_EXHAUSTED, COLLECTION_LOOKUPS_BUSY,
+                    "Too many collections are looked for at once; nothing was proposed");
+        }
+        try {
+            return work.call();
+        } finally {
+            places.release();
+        }
+    }
+
     private CollectionDefinition learnNow(int group, RatisPointNode node, ByteString identity)
-            throws IOException, InterruptedException, ExecutionException, TimeoutException {
+            throws Exception {
         // Fails on a voter that does not lead. One that leads has applied all that was committed before.
         node.confirm().get();
         var known = node.definitions().get(identity);
@@ -141,17 +159,26 @@ final class CollectionCatalog implements AutoCloseable {
         if (group == FIRST) {
             throw unknown();
         }
-        var found = copies.find(identity).get(2 * FIND_DEADLINE.toMillis(), TimeUnit.MILLISECONDS);
+        final KnownCollection.Found found;
+        try {
+            found = inTurn(lookups, () -> copies.find(identity).get(2 * FIND_DEADLINE.toMillis(), TimeUnit.MILLISECONDS));
+        } catch (TimeoutException late) {
+            throw notReached();
+        }
         var definition = found.definition();
         if (definition == null) {
             var voters = places.at(map.ranges().getFirst().groupId()).nodes();
             if (voters.stream().filter(found.firstGroup()::contains).count() > voters.size() / 2) {
                 throw unknown();
             }
-            throw new Refused(Status.UNAVAILABLE, COLLECTION_NOT_REACHED, "This group has not used the collection yet, and no"
-                    + " copy of its definition can be reached; nothing was proposed");
+            throw notReached();
         }
-        requireFit(definition);
+        try {
+            requireFit(definition);
+        } catch (IllegalArgumentException misfit) {
+            throw new Refused(Status.FAILED_PRECONDITION, COLLECTION_REFUSED, misfit.getMessage()
+                    + ". The request was not proposed");
+        }
         if (definition.interval(group) == null) {
             throw new Ownership.NotOwned("The " + definition + " has no keys in group " + group);
         }
@@ -160,6 +187,11 @@ final class CollectionCatalog implements AutoCloseable {
                     + definition + ": " + refused + ". The request was not proposed");
         }
         return definition;
+    }
+
+    private static Refused notReached() {
+        return new Refused(Status.UNAVAILABLE, COLLECTION_NOT_REACHED, "This group has not used the collection yet, and no"
+                + " copy of its definition can be reached; nothing was proposed");
     }
 
     static Refused unknown() {

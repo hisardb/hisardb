@@ -18,6 +18,7 @@ import io.github.hisardb.v1.CreateCollectionRequest;
 import io.github.hisardb.v1.DescribeCollectionRequest;
 import io.github.hisardb.v1.GetRequest;
 import io.github.hisardb.v1.HashedPartitions;
+import io.github.hisardb.v1.ListCollectionsRequest;
 import io.github.hisardb.v1.OrderedRanges;
 import io.github.hisardb.v1.PointServiceGrpc;
 import io.github.hisardb.v1.PutRequest;
@@ -341,7 +342,9 @@ class CollectionApiIT {
 
         // Nobody can say what does not exist, and nothing can be created.
         assertTrue(assertThrows(HisarDbException.class, () -> client.createHashed("new", SHORT)).outcomeUnknown());
-        assertThrows(HisarDbException.class, () -> client.collection("nobody", SHORT));
+        assertNotEquals("COLLECTION_UNKNOWN",
+                assertThrows(HisarDbException.class, () -> client.collection("nobody", SHORT)).reason());
+        assertThrows(HisarDbException.class, () -> client.collections(SHORT));
         int leader = cluster.awaitLeader(1, -1);
         assertRefused(Status.Code.UNAVAILABLE, "COLLECTION_NOT_REACHED", () -> points(leader).get(GetRequest.newBuilder()
                 .setClusterIncarnation(cluster.incarnation).setCollection(DefinitionsTest.identity(9)).setKey(text("k"))
@@ -403,6 +406,145 @@ class CollectionApiIT {
 
         space.useProbe(() -> 1L << 50);
         assertEquals(Optional.empty(), never.get(partitionIn(never, 1), LONG));
+
+        // The first group cannot take a new one either, and what exists goes on.
+        var first = cluster.node(cluster.awaitLeader(FIRST, -1), FIRST).storage();
+        first.useProbe(() -> first.reserveBytes() + 1);
+        cluster.await(() -> first.level() == StorageSpace.Level.LOW, "the space of the first group is low");
+        assertFalse(assertFails("STORAGE_SPACE_LOW", () -> client.createHashed("late", SHORT)).outcomeUnknown());
+        assertEquals(never.description(), client.createHashed("never", LONG).description());
+        assertEquals(List.of("never", "other", "used"), client.collections(LONG));
+        never.put(partitionIn(never, 2), text("w"), LONG);
+        first.useProbe(() -> 1L << 50);
+        client.createHashed("late", LONG);
+    }
+
+    /** A leader that has a creation in its log and has not applied it yet must not say that there is no such collection. */
+    @Test
+    void aNewLeaderThatIsBehindDoesNotDenyWhatExists() throws Exception {
+        int behind = (cluster.awaitLeader(FIRST, -1) + 1) % HostCluster.HOSTS;
+        var release = new java.util.concurrent.CountDownLatch(1);
+        cluster.onApply(behind, FIRST, (term, index, command) -> {
+            if (command instanceof PointCommand.Define) {
+                try {
+                    release.await(60, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        try {
+            var created = client.createHashed("created", LONG).description();
+            long until = System.nanoTime() + LONG.toNanos();
+            while (!cluster.node(behind, FIRST).leads()) {
+                assertTrue(System.nanoTime() < until, "the voter that is behind leads");
+                for (int other = 0; other < HostCluster.HOSTS; other++) {
+                    if (other != behind && cluster.node(other, FIRST).leads()) {
+                        cluster.isolate(other, FIRST);
+                        Thread.sleep(1_500);
+                        cluster.heal(other, FIRST);
+                    }
+                }
+                Thread.sleep(20);
+            }
+            assertEquals(0, known(behind, FIRST));
+            // It may wait or refuse. What it may not say is that there is nothing.
+            for (int i = 0; i < 5; i++) {
+                for (org.junit.jupiter.api.function.Executable ask : List.<org.junit.jupiter.api.function.Executable>of(
+                        () -> collections(behind).withDeadlineAfter(300, TimeUnit.MILLISECONDS).describeCollection(
+                                DescribeCollectionRequest.newBuilder().setClusterIncarnation(cluster.incarnation)
+                                        .setName("created").build()),
+                        () -> collections(behind).withDeadlineAfter(300, TimeUnit.MILLISECONDS).listCollections(
+                                ListCollectionsRequest.newBuilder().setClusterIncarnation(cluster.incarnation).build()))) {
+                    var code = assertThrows(StatusRuntimeException.class, ask).getStatus().getCode();
+                    assertTrue(code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED, code::toString);
+                }
+            }
+            assertTrue(cluster.node(behind, FIRST).leads(), "it led all the time");
+            assertEquals(0, known(behind, FIRST));
+            release.countDown();
+            assertEquals(created, client.collection("created", LONG).description());
+            assertEquals(List.of("created"), client.collections(LONG));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    /** A group that hangs keeps its own places only. */
+    @Test
+    void aGroupThatHangsDoesNotHoldUpTheFirstRequestsOfOthers() throws Exception {
+        var users = client.createHashed("users", LONG);
+        int host = cluster.awaitLeader(1, -1);
+        cluster.lead(2, host);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        cluster.onApply(host, 1, (term, index, command) -> {
+            try {
+                release.await(60, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var hanging = new ArrayList<Future<String>>();
+            for (int i = 0; i < 200; i++) {
+                var identity = PointFaultCluster.newIncarnation();
+                hanging.add(threads.submit(() -> {
+                    var refused = assertThrows(StatusRuntimeException.class, () -> points(host).get(GetRequest.newBuilder()
+                            .setClusterIncarnation(cluster.incarnation).setCollection(identity).setKey(text("k"))
+                            .setPartition(text("k")).setGroup(1).build()));
+                    return refused.getTrailers() == null ? null : refused.getTrailers().get(PointRpcService.REJECTION_REASON);
+                }));
+            }
+            Thread.sleep(500);
+            assertTrue(hanging.stream().noneMatch(Future::isDone));
+            var key = partitionIn(users, 2);
+            assertTrue(points(host).withDeadlineAfter(3, TimeUnit.SECONDS).get(GetRequest.newBuilder()
+                    .setClusterIncarnation(cluster.incarnation).setCollection(users.description().getId())
+                    .setPartition(key.partition()).setKey(key.key()).setGroup(2).build()).hasMissing());
+            assertTrue(hanging.stream().noneMatch(Future::isDone), "group 1 still hangs");
+            int busy = 0;
+            for (var each : hanging) {
+                busy += "COLLECTION_LOOKUPS_BUSY".equals(each.get()) ? 1 : 0;
+            }
+            assertTrue(busy > 100, "those without a place are told so: " + busy);
+        } finally {
+            release.countDown();
+            cluster.onApply(host, 1, null);
+        }
+        assertEquals(Optional.empty(), users.get(partitionIn(users, 1), LONG));
+    }
+
+    @Test
+    void aClusterTakesNoMoreThanItsLimitOfCollections() throws Exception {
+        var node = cluster.node(cluster.awaitLeader(FIRST, -1), FIRST);
+        var defined = new ArrayList<java.util.concurrent.CompletableFuture<PointResult>>();
+        for (int number = 1; number <= Definitions.MAX; number++) {
+            defined.add(node.submit(new PointCommand.Define(CollectionDefinition.hashed(number,
+                    PointFaultCluster.newIncarnation(), "c" + number, GROUPS))));
+            if (number % 100 == 0) {
+                for (var each : defined) {
+                    assertEquals(PointResult.Ack.OK, each.get());
+                }
+                defined.clear();
+            }
+        }
+        assertFalse(assertFails("COLLECTION_LIMIT_REACHED", () -> client.createHashed("more", LONG)).outcomeUnknown());
+        assertEquals(Definitions.MAX, client.collections(LONG).size());
+        assertEquals("c1000", client.createHashed("c1000", LONG).description().getName());
+    }
+
+    /** Only a mistake or a wrong restore can leave this behind. */
+    @Test
+    void aDefinitionForAnotherNumberOfGroupsIsNotTaken() throws Exception {
+        var odd = CollectionDefinition.hashed(1, DefinitionsTest.identity(8), "odd", GROUPS + 1);
+        cluster.commit(1, new PointCommand.Define(odd));
+        cluster.awaitQuiet();
+        assertRefused(Status.Code.FAILED_PRECONDITION, "COLLECTION_REFUSED", () -> points(cluster.awaitLeader(2, -1)).get(
+                GetRequest.newBuilder().setClusterIncarnation(cluster.incarnation).setCollection(odd.identity())
+                        .setPartition(text("p")).setKey(text("k")).setGroup(2).build()));
+        for (int host = 0; host < HostCluster.HOSTS; host++) {
+            assertEquals(0, known(host, 2));
+        }
     }
 
     /** The last row: what a wrong restore of the first group leaves behind. */
@@ -536,6 +678,10 @@ class CollectionApiIT {
         var over = new AtomicBoolean();
         var seen = new ConcurrentHashMap<String, TreeSet<String>>();
         var kinds = new ConcurrentHashMap<String, TreeSet<Boolean>>();
+        // The first row of the table: the other groups go on meanwhile.
+        var used = client.createHashed("c0", LONG);
+        var key = partitionIn(used, 1);
+        used.put(key, text("v"), LONG);
         try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
             var mover = threads.submit(() -> {
                 int moves = 0;
@@ -549,6 +695,16 @@ class CollectionApiIT {
                     Thread.sleep(1_000);
                 }
                 return moves;
+            });
+            var user = threads.submit(() -> {
+                int requests = 0;
+                while (!over.get()) {
+                    // Less than a change of the leader of the first group takes.
+                    assertEquals(Optional.of(text("v")), used.get(key, Duration.ofMillis(900)));
+                    requests++;
+                    Thread.sleep(20);
+                }
+                return requests;
             });
             var creators = new ArrayList<Future<?>>();
             for (int c = 0; c < 6; c++) {
@@ -577,6 +733,7 @@ class CollectionApiIT {
             }
             over.set(true);
             assertNotEquals(0, mover.get(60, TimeUnit.SECONDS));
+            assertNotEquals(0, user.get(60, TimeUnit.SECONDS));
         }
         assertEquals(25, seen.size());
         seen.forEach((name, identities) -> assertEquals(1, identities.size(), name));

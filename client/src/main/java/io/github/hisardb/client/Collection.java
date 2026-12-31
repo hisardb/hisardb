@@ -36,7 +36,7 @@ public final class Collection {
             request.setPartition(key.partition());
         }
         var complete = request.build();
-        var answer = cluster.ask(complete.getGroup(), description.getId(), HisarDbClient.until(within), false, (node, nanos) ->
+        var answer = cluster.ask(complete.getGroup(), description.getId(), HisarDbClient.until(within), null, (node, nanos) ->
                 PointServiceGrpc.newBlockingStub(node).withDeadlineAfter(nanos, TimeUnit.NANOSECONDS).get(complete));
         return switch (answer.getResultCase()) {
             case VALUE -> Optional.of(answer.getValue());
@@ -82,7 +82,7 @@ public final class Collection {
         if (!write.collection.equals(description.getId())) {
             throw new IllegalArgumentException("The write is for another collection than " + name());
         }
-        cluster.ask(write.group, description.getId(), HisarDbClient.until(within), true, (node, nanos) -> {
+        cluster.ask(write.group, description.getId(), HisarDbClient.until(within), write.doubt, (node, nanos) -> {
             var stub = PointServiceGrpc.newBlockingStub(node).withDeadlineAfter(nanos, TimeUnit.NANOSECONDS);
             return write.request instanceof PutRequest put ? stub.put(put) : stub.delete((DeleteRequest) write.request);
         });

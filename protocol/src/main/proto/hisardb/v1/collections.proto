@@ -7,7 +7,8 @@ option java_outer_classname = "CollectionsProto";
 option java_package = "io.github.hisardb.v1";
 
 // Creates and describes collections (ADR 0016). The first group of the cluster, number 0, decides which ones exist, and
-// only the leader of that group answers. A collection never changes and cannot be deleted yet.
+// only the leader of that group answers. So COLLECTION_UNKNOWN is final from this service. From PointService it is a hint,
+// because another group may not have heard of the collection. A collection never changes and cannot be deleted yet.
 service CollectionService {
   // Returns the collection once its creation is committed. If one with this name and this definition exists, it is that one,
   // so the same request may be sent again after an unknown outcome.
