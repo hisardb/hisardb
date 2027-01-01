@@ -217,8 +217,11 @@ class ClusterFoundingIT {
             }
         });
         var limits = new ClusterFounding.Limits(Duration.ofSeconds(2), Duration.ofSeconds(3));
+        var told = new ArrayList<String>();
         String said = assertThrows(ClusterFounding.NotFounded.class,
-                () -> nodes.parts[0].found(limits, text -> {})).getMessage();
+                () -> nodes.parts[0].found(limits, told::add)).getMessage();
+        // Before the command gives up, because a step has minutes in production.
+        assertTrue(told.stream().anyMatch(line -> line.startsWith("Waits for point-2: ")), told::toString);
         assertTrue(said.contains("Still missing: {") && said.contains("point-2="), said);
         nodes.parts[0].onStep((asked, of) -> {});
     }

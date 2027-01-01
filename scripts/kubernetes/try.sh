@@ -225,9 +225,9 @@ restarts_part() {
     k exec hisardb-0 -- sh -c 'tr "\0" "\n" < /proc/1/cmdline' | grep -x -- -XX:+ExitOnOutOfMemoryError || fail "no exit on OutOfMemoryError"
     traffic
 
+    local pod since uid
     for how in graceful forced killed; do
         settled
-        local pod since uid
         pod=$(leader) since=$(now)
         uid=$(k get pod "$pod" -o jsonpath='{.metadata.uid}')
         say "$how: $pod, which leads most"
@@ -235,7 +235,7 @@ restarts_part() {
             graceful) time k delete pod "$pod" --wait ;;
             forced) k delete pod "$pod" --grace-period=0 --force ;;
             killed)
-                on_machine "$(place "$pod" | cut -d' ' -f1)" pkill -9 -f HisarDb
+                on_machine "$(place "$pod" | cut -d' ' -f1)" pkill -9 -f "HisarDb run $(file "$pod")"
                 await 60 "restart of the container" sh -c "[ \$(kubectl -n $ns get pod $pod -o jsonpath='{.status.containerStatuses[0].restartCount}') = 1 ]"
                 [ "$(k get pod "$pod" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "the pod is another one" ;;
         esac
@@ -244,9 +244,19 @@ restarts_part() {
         pause "$since" "$how"
     done
 
+    if [ -n "$images" ]; then
+        settled
+        since=$(now)
+        say "All processes die at once, which is possible here because they share the machine"
+        on_machine any pkill -9 -f "HisarDb run"
+        sleep 10
+        settled
+        sleep 3
+        pause "$since" "all killed"
+    fi
+
     settled
     say "Another configuration, one node after the other"
-    local since
     since=$(now)
     chart upgrade hisardb "$root/deploy/helm/hisardb" --set clients.connections=300 --wait --timeout 6m
     k rollout status statefulset/hisardb --timeout=1s
@@ -330,7 +340,7 @@ openshift_part() {
         k get pod "hisardb-$i" -o jsonpath='{.metadata.name} {.metadata.annotations.openshift\.io/scc} {.spec.securityContext.fsGroup} '
         k exec "hisardb-$i" -- id | tee "$work/id"
         [ "$(k get pod "hisardb-$i" -o jsonpath='{.metadata.annotations.openshift\.io/scc}')" = restricted-v2 ] || fail "another constraint"
-        ! grep -q "uid=10001" "$work/id" || fail "the user of the image"
+        ! grep -q "uid=10001[^0-9]" "$work/id" || fail "the user of the image"
     done
 }
 
@@ -368,7 +378,8 @@ refusals_part() {
     sleep 10
     cat "$work/found"
     await 60 "refusal in the log" sh -c "kubectl -n $ns logs hisardb-2 | grep -m1 'Mount it with dioread_lock'"
-    cat "$work/last"
+    cut -c1-400 "$work/last"
+    grep -m1 "^Waits for hisardb-2: .*dioread_lock" "$work/found" || fail "found does not say what it waits for"
     ! health hisardb-2 ready > /dev/null 2>&1 || fail "hisardb-2 is ready"
     helm uninstall hisardb -n "$ns" --wait
     wait

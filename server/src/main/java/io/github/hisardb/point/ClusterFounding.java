@@ -48,6 +48,9 @@ final class ClusterFounding implements AutoCloseable {
     private static final Duration ANSWER = Duration.ofSeconds(20);
     private static final Duration PAUSE = Duration.ofMillis(200);
 
+    /** So long a step may take before the command tells what it waits for. */
+    private static final Duration QUIET = Duration.ofSeconds(2);
+
     /**
      * How long the command goes on without all answers.
      *
@@ -87,6 +90,8 @@ final class ClusterFounding implements AutoCloseable {
     private ClusterMark.Number highest;
     private volatile Hook hook = (step, node) -> {};
     private volatile boolean closed;
+    /** Why this node did not take its last step that failed. */
+    private volatile String toldReason;
 
     /**
      * @param addresses of all nodes that this one knows, itself included
@@ -231,7 +236,7 @@ final class ClusterFounding implements AutoCloseable {
         known.addAll(nodes);
 
         // The nodes outside the map may have ranges whose first voters are all gone.
-        var asked = round(Step.STEP_ASK, null, known, limits.reach());
+        var asked = round(Step.STEP_ASK, null, known, limits.reach(), say);
         if (asked.values().stream().allMatch(ClusterMark.Mark.OPEN::equals)) {
             say.accept("The cluster is founded and all nodes are open");
             return;
@@ -239,20 +244,20 @@ final class ClusterFounding implements AutoCloseable {
         boolean lives = founded(asked);
         var number = ClusterMark.Number.after(highest, host.id());
         // Asked twice, because a node that loses its disk meanwhile forgets its promise.
-        lives |= founded(round(Step.STEP_PROMISE, number, nodes, limits.reach()));
-        lives |= founded(round(Step.STEP_CONFIRM, number, nodes, limits.reach()));
+        lives |= founded(round(Step.STEP_PROMISE, number, nodes, limits.reach(), say));
+        lives |= founded(round(Step.STEP_CONFIRM, number, nodes, limits.reach(), say));
         if (lives) {
             say.accept("The cluster is founded already, so nothing is created. The nodes are opened");
-            round(Step.STEP_ADOPT, number, nodes, limits.reach());
+            round(Step.STEP_ADOPT, number, nodes, limits.reach(), say);
         } else {
             say.accept("Founds " + map.ranges().size() + " ranges on the nodes " + nodes);
-            round(Step.STEP_DISCARD, number, nodes, limits.work());
-            round(Step.STEP_BEGIN, number, nodes, limits.work());
-            round(Step.STEP_WAIT, number, nodes, limits.work());
+            round(Step.STEP_DISCARD, number, nodes, limits.work(), say);
+            round(Step.STEP_BEGIN, number, nodes, limits.work(), say);
+            round(Step.STEP_WAIT, number, nodes, limits.work(), say);
             say.accept("All voters have the first entry of their group");
-            round(Step.STEP_FINISH, number, nodes, limits.work());
+            round(Step.STEP_FINISH, number, nodes, limits.work(), say);
         }
-        round(Step.STEP_OPEN, number, nodes, limits.reach());
+        round(Step.STEP_OPEN, number, nodes, limits.reach(), say);
         say.accept("The cluster is founded and its nodes are open");
     }
 
@@ -262,7 +267,7 @@ final class ClusterFounding implements AutoCloseable {
 
     /** Asks all {@code nodes} until each has taken the step. */
     private Map<String, ClusterMark.Mark> round(Step step, ClusterMark.Number number, Collection<String> nodes,
-            Duration limit) throws IOException, InterruptedException {
+            Duration limit, Consumer<String> say) throws IOException, InterruptedException {
         var request = ClusterFoundingRequest.newBuilder().setIncarnation(map.incarnation()).setMapDigest(map.digest())
                 .setRequesterId(host.id()).setStep(step);
         if (number != null) {
@@ -275,7 +280,9 @@ final class ClusterFounding implements AutoCloseable {
             hook.before(step, node);
             waits.put(node, "it was not asked");
         }
-        long until = System.nanoTime() + limit.toNanos();
+        var said = new HashMap<String, String>();
+        long began = System.nanoTime();
+        long until = began + limit.toNanos();
         while (true) {
             var asked = new HashMap<String, Future<byte[]>>();
             for (String node : waits.keySet()) {
@@ -316,6 +323,14 @@ final class ClusterFounding implements AutoCloseable {
             }
             if (closed) {
                 throw new NotFounded("The node stops");
+            }
+            if (System.nanoTime() - began >= QUIET.toNanos()) {
+                // The step may go on for minutes, and the reason may be one that only an operator can take away.
+                waits.forEach((node, why) -> {
+                    if (!why.equals(said.put(node, why))) {
+                        say.accept("Waits for " + node + ": " + why);
+                    }
+                });
             }
             if (System.nanoTime() - until >= 0) {
                 throw new NotFounded("Not all nodes answered " + name(step) + " within " + limit.toSeconds()
@@ -391,7 +406,10 @@ final class ClusterFounding implements AutoCloseable {
             founding.stopOnIoError(failed);
             boolean refused = failed instanceof StorageErrors.CheckFailed || failed instanceof IllegalArgumentException
                     || failed instanceof IllegalStateException;
-            LOG.log(refused ? System.Logger.Level.WARNING : System.Logger.Level.DEBUG, founding.host.id()
+            // The command asks again and again, so the same reason is told once.
+            boolean known = String.valueOf(failed.getMessage()).equals(founding.toldReason);
+            founding.toldReason = String.valueOf(failed.getMessage());
+            LOG.log(refused || !known ? System.Logger.Level.WARNING : System.Logger.Level.DEBUG, founding.host.id()
                     + " did not take a step of the founding", failed);
             out.onError((refused ? Status.FAILED_PRECONDITION : Status.UNAVAILABLE)
                     .withDescription(String.valueOf(failed.getMessage())).asRuntimeException());
