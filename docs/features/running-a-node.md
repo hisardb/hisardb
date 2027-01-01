@@ -35,7 +35,7 @@ hisardb map create --nodes node-a,node-b,node-c --groups 12 --output map.yaml
 | **Start with** | Four groups for each node, which is 12 voters on each: `--groups 12` for three nodes, 20 for five |
 | **More, up to 16 for each node** | If the cluster will grow. Every group has three voters, so 12 groups can use 36 nodes at most, and voters are [moved](#replace-a-voter) one by one |
 | **The price of more** | Each group syncs its own log. With 48 voters on a node, a cluster wrote about half as much as with 12 on a model of fast disks, and about a quarter less on slow ones ([measurement](../research/2026-12-23-m2-placement.md#voters-per-node-on-separate-disks)). Each voter took about 12 threads and 10 MiB before it held data |
-| **The price of fewer** | Each group has more data. A new voter gets all of it, and only to check it took 8 to 12 s for each GiB on a small Linux machine ([measurement](../research/2026-12-15-checkpoint-cost.md)). The load is spread less evenly, too |
+| **The price of fewer** | Each group has more data. A new voter gets all of it: 2 GiB took 11.9 to 20.7 s on a small Linux machine, before the pause for writes begins ([measurement](../research/2026-12-26-replacement-pause.md)). A real disk can be slower. The load is spread less evenly, too |
 | **The limit** | A node takes 48 voters |
 
 These numbers come from small machines and models of disks. Measurements on real machines follow with [M3-06](../BACKLOG.md).

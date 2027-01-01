@@ -54,7 +54,7 @@ So choose a partition key with many values, and none that gets much of the load 
 | Most writes | About 1,000 a second for each group that has a range, and so for a collection without bounds | About 1,000 a second for each partition, and for each group |
 
 - **The limit of about 1,000 writes a second** comes from the outcomes that a group keeps for 60 s to recognize a repeated write, of which it has room for 65,536 ([ADR 0016](../adr/0016-collections.md#consequences)). It is shared by all collections in the group. Beyond it a node refuses a write with `RETRY_CAPACITY_EXHAUSTED`. The Java library then tries again until the time that you gave is over, so writes become slow first. The disk may set a lower limit.
-- **A read is not a local lookup.** A Get and each page of a scan also commit an entry in the log of the group, so that they see every write before them. Like a write, that needs two of the three voters and a sync of their disks ([point API](../specifications/point-api.md)). So a scan with small pages is dear.
+- **A read is not a local lookup.** A Get and the first page of a scan commit an entry in the log of the group, so that they see every write before them. Each later page commits one so that the node knows that it still leads. Like a write, that needs two of the three voters and a sync of their disks ([point API](../specifications/point-api.md)). So a scan with small pages is dear.
 - **A write is stored three times,** once on each voter ([ADR 0012](../adr/0012-placement-and-ownership.md)).
 - **`OpenScan` holds up the writes of its groups for a moment,** so that all rows are from one ([ADR 0013](../adr/0013-cross-group-snapshot.md)).
 - **There is no transaction over several keys.** Each write is about one key, also inside a partition.

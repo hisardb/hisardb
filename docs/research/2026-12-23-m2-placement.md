@@ -79,7 +79,7 @@ An earlier run is not valid: its devices of 3 GB were smaller than the space res
 
 - **From below:** at least as many groups as nodes, so that every node can lead. Several per node, so that the loss of a node spreads its leaders over more than one other node.
 - **From above:** the idle cost, and the memory below.
-- **Size of a group:** a new or lagging voter receives the whole image of its group, and a rebuild hashes all of it: 8 to 12 s per GiB on the Linux runner, 3 to 5 s on an Apple M2 ([M1-11](2026-12-15-checkpoint-cost.md)). At 10 GiB that is about half a minute to two minutes for the hashing alone.
+- **Size of a group:** a new or lagging voter receives the whole image of its group, and a rebuild hashes all of it. (Corrected on January 1, 2027: the 8 to 12 s per GiB on the Linux runner and 3 to 5 s on an Apple M2 that stood here are for making and publishing a checkpoint as it was then ([M1-11](2026-12-15-checkpoint-cost.md)), not for a new voter. A new voter got 2 GiB in 11.9 to 20.7 s on the runner ([measurement](2026-12-26-replacement-pause.md)).)
 - **Memory:** with RocksDB's default options a voter may hold up to eight memtables of 64 MiB (four column families with two each) before writes wait. That is harmless with one voter and not with thirty. A common limit is therefore part of the proposal, not an optimization for later.
 
 For comparison, YugabyteDB, which also gives each tablet its own RocksDB, speaks of tens of tablets for each virtual processor and hundreds for each node, and of tens to hundreds of GB as the largest good size of a tablet ([2022](https://www.yugabyte.com/blog/distributed-sql-sharding-how-many-tablets-size/)). Its RocksDB writes no WAL and its Raft is its own, so the numbers do not carry over.

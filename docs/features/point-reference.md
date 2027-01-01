@@ -715,11 +715,11 @@ A keyspace map divides the keys into ranges and gives each to one Raft group ([A
 ```yaml
 version: 2
 incarnation: "00112233445566778899aabbccddeeff"
-epoch: 1
 groups:
   - group: "6f1c0f1e-6f0e-4a53-9d5e-0d6f1f3f0a01"
     voters: ["node-a", "node-b", "node-c"]
     preferredLeader: "node-a"
+epoch: 1
 ```
 
 **The map** is a YAML file (`KeyspaceMapFile`) with the cluster incarnation, an epoch, and for each range its bounds, group ID, three voters and preferred leader. A bound is `utf8:` and text or `hex:` and bytes. The deployment gives the SHA-256 digest of the canonical form separately, and a node whose file does not match does not start. A gap, an overlap, a wrong order, a group or a voter twice, an unknown field and more than 48 voters on a node are refused. The map does not change during the life of a cluster.
