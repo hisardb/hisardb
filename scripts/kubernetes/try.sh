@@ -386,7 +386,7 @@ refusals_part() {
     tail -3 "$work/found"
 
     say "A node whose memory is exhausted ends at once"
-    chart install hisardb "$chart" --set memory.heap=9m
+    chart install hisardb "$chart" --set memory.heap=5m
     await 120 "end with the code 3" sh -c "kubectl -n $ns get pod hisardb-0 -o jsonpath='{.status.containerStatuses[0]}' | grep '\"exitCode\":3'"
     k get pod hisardb-0 -o jsonpath='{.status.containerStatuses[0].lastState.terminated}{"\n"}'
 }
