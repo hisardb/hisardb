@@ -91,6 +91,7 @@ openshift() {
     local config=/var/lib/microshift/resources/kubeadmin/kubeconfig
     await 300 "configuration for kubectl" sudo podman exec microshift test -s $config
     export KUBECONFIG=$work/kubeconfig
+    # shellcheck disable=SC2024 # The file is to belong to the user.
     sudo podman exec microshift cat $config > "$KUBECONFIG"
     chmod 600 "$KUBECONFIG"
     await 300 "ready machine" kubectl wait --for=condition=Ready node --all --timeout=1s

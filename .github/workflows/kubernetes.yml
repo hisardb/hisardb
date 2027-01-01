@@ -28,6 +28,15 @@ env:
   MICROSHIFT: ghcr.io/microshift-io/microshift@sha256:3898623cd3e89154c174a66daf251e1ee39fe3b65437b42fc93696b15a29717b
 
 jobs:
+  scripts:
+    name: Check the scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck -s sh image/hisardb deploy/make-certificates.sh && shellcheck -S warning scripts/kubernetes/*.sh
   try:
     name: ${{ matrix.part }}
     runs-on: ubuntu-24.04
@@ -50,8 +59,6 @@ jobs:
           mvn -B -ntp -q package -DskipTests -pl image,client -am
           docker build -t hisardb:test image
           docker image ls hisardb
-      - name: Check the scripts
-        run: shellcheck -s sh image/hisardb deploy/make-certificates.sh && shellcheck -S warning scripts/kubernetes/*.sh
       - name: Make volumes
         run: scripts/kubernetes/volumes.sh
       - name: Versions
