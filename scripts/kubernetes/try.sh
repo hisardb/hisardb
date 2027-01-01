@@ -13,6 +13,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 work=${WORK:-$(mktemp -d)}
+# The user of the image reads the map there. What is secret has its own permissions.
+chmod 755 "$work"
 ns=hisardb
 file() { echo "/etc/hisardb/nodes/$1.yaml"; }
 
@@ -39,7 +41,9 @@ diagnose() {
     local code=$?
     [ $code -eq 0 ] && return
     say "The trial failed with $code"
-    k get pods,pvc,pv,pdb,events -o wide --sort-by=.metadata.creationTimestamp || true
+    k get pods,pvc,pdb -o wide || true
+    kubectl get nodes,pv || true
+    k get events --sort-by=.lastTimestamp | tail -40 || true
     for pod in $(k get pods -o name); do
         echo "--- $pod"
         k logs "$pod" --tail=60 || true
@@ -96,9 +100,9 @@ openshift() {
     chmod 600 "$KUBECONFIG"
     await 300 "ready machine" kubectl wait --for=condition=Ready node --all --timeout=1s
     await 300 "security constraints" kubectl get scc restricted-v2
-    docker save docker.io/library/hisardb:test docker.io/library/hisardb-traffic:test | sudo podman exec -i microshift podman load
+    docker save hisardb:test hisardb-traffic:test | sudo podman exec -i microshift podman load
     on_machine() { shift; sudo podman exec microshift "$@"; }
-    images=docker.io/library/
+    images=localhost/
     client_machine=$(kubectl get node -o jsonpath='{.items[0].metadata.labels.kubernetes\.io/hostname}')
     more=(--set spread=preferred)
     kubectl version
