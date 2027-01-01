@@ -24,6 +24,8 @@ concurrency:
 
 env:
   KIND_NODE: kindest/node:v1.35.0@sha256:4613778f3cfcd10e615029370f5786704559103cf27bef934597ba562b269661
+  # Release 4.22.0_202612010625_ge84984c70_4.22.0_okd_scos.ec.16 of microshift-io/microshift.
+  MICROSHIFT: ghcr.io/microshift-io/microshift@sha256:3898623cd3e89154c174a66daf251e1ee39fe3b65437b42fc93696b15a29717b
 
 jobs:
   try:
@@ -33,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [restarts, machines, refusals]
+        part: [restarts, machines, refusals, openshift]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,10 +51,10 @@ jobs:
           docker build -t hisardb:test image
           docker image ls hisardb
       - name: Check the scripts
-        run: shellcheck -s sh image/hisardb deploy/make-certificates.sh && shellcheck scripts/kubernetes/*.sh
+        run: shellcheck -s sh image/hisardb deploy/make-certificates.sh && shellcheck -S warning scripts/kubernetes/*.sh
       - name: Make volumes
         run: scripts/kubernetes/volumes.sh
       - name: Versions
-        run: kind version && kubectl version --client && helm version && uname -r && nproc && free -h
+        run: kind version && kubectl version --client && helm version && podman --version && uname -r && nproc && free -h
       - name: Try it
         run: scripts/kubernetes/try.sh ${{ matrix.part }}

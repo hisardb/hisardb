@@ -4,8 +4,10 @@
 #   try.sh restarts   pods that stop, die and get another configuration or other certificates
 #   try.sh machines   a machine that is emptied and one that fails
 #   try.sh refusals   what must not start, and what the image guarantees
+#   try.sh openshift  like restarts, on MicroShift with the parts of OKD, the community's OpenShift, on one machine
 #
-# It needs docker, kind, kubectl, helm, the images hisardb:test and hisardb-traffic:test, and the volumes of volumes.sh.
+# It needs docker, kind, kubectl, helm, the image hisardb:test, the built client, and the volumes of volumes.sh. The last one
+# needs podman in place of kind.
 # .github/workflows/kubernetes.yml shows how it is run.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -72,11 +74,39 @@ spec:
 Y
 }
 
-prepare() {
+machines() {
     say "A cluster with four machines"
     kind create cluster --config "$here/kind.yaml" --image "${KIND_NODE:?}" --wait 120s
-    docker build -q -t hisardb-traffic:test -f "$here/traffic.Dockerfile" "$root/client/target" > /dev/null
     kind load docker-image hisardb:test hisardb-traffic:test
+}
+on_machine() { docker exec "$@"; }
+images=""
+client_machine=kind-control-plane
+more=()
+
+openshift() {
+    say "MicroShift"
+    sudo podman run --privileged --rm -d --tty --volume /dev:/dev --tmpfs /dev/input --tmpfs /dev/snd --tmpfs /dev/dri \
+        --volume /mnt/hisardb:/volumes -p 127.0.0.1:6443:6443 --name microshift --hostname 127.0.0.1.nip.io "${MICROSHIFT:?}"
+    local config=/var/lib/microshift/resources/kubeadmin/kubeconfig
+    await 300 "configuration for kubectl" sudo podman exec microshift test -s $config
+    export KUBECONFIG=$work/kubeconfig
+    sudo podman exec microshift cat $config > "$KUBECONFIG"
+    chmod 600 "$KUBECONFIG"
+    await 300 "ready machine" kubectl wait --for=condition=Ready node --all --timeout=1s
+    await 300 "security constraints" kubectl get scc restricted-v2
+    docker save docker.io/library/hisardb:test docker.io/library/hisardb-traffic:test | sudo podman exec -i microshift podman load
+    on_machine() { shift; sudo podman exec microshift "$@"; }
+    images=docker.io/library/
+    client_machine=$(kubectl get node -o jsonpath='{.items[0].metadata.labels.kubernetes\.io/hostname}')
+    more=(--set spread=preferred)
+    kubectl version
+}
+
+# prepare <machines or openshift>
+prepare() {
+    docker build -q -t hisardb-traffic:test -f "$here/traffic.Dockerfile" "$root/client/target" > /dev/null
+    "$1"
     kubectl create namespace "$ns"
     kubectl label namespace "$ns" pod-security.kubernetes.io/enforce=restricted
     kubectl apply -f - <<Y
@@ -97,7 +127,7 @@ Y
 VOLUMES=(v0 v1 v2)
 
 chart() {
-    helm "$@" -n "$ns" --set image.repository=hisardb,image.tag=test,image.pullPolicy=Never \
+    helm "$@" -n "$ns" "${more[@]}" --set "image.repository=${images}hisardb,image.tag=test,image.pullPolicy=Never" \
         --set-file "map.yaml=$work/map.yaml" --set "map.digest=$digest" \
         --set tls.peersSecret=hisardb-peers,tls.clientsSecret=hisardb-serving \
         --set storage.className=hisardb,storage.size=5Gi \
@@ -138,12 +168,12 @@ spec:
   restartPolicy: Never
   automountServiceAccountToken: false
   # It stays when a machine is emptied or fails.
-  nodeSelector: {kubernetes.io/hostname: kind-control-plane}
+  nodeSelector: {kubernetes.io/hostname: "$client_machine"}
   tolerations: [{operator: Exists}]
   securityContext: {runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
   containers:
     - name: traffic
-      image: hisardb-traffic:test
+      image: ${images}hisardb-traffic:test
       imagePullPolicy: Never
       args:
         - /tls
@@ -200,7 +230,7 @@ restarts_part() {
             graceful) time k delete pod "$pod" --wait ;;
             forced) k delete pod "$pod" --grace-period=0 --force ;;
             killed)
-                docker exec "$(place "$pod" | cut -d' ' -f1)" pkill -9 -f HisarDb
+                on_machine "$(place "$pod" | cut -d' ' -f1)" pkill -9 -f HisarDb
                 await 60 "restart of the container" sh -c "[ \$(kubectl -n $ns get pod $pod -o jsonpath='{.status.containerStatuses[0].restartCount}') = 1 ]"
                 [ "$(k get pod "$pod" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "the pod is another one" ;;
         esac
@@ -288,6 +318,17 @@ machines_part() {
     verified
 }
 
+openshift_part() {
+    restarts_part
+    say "The platform chose the user"
+    for i in 0 1 2; do
+        k get pod "hisardb-$i" -o jsonpath='{.metadata.name} {.metadata.annotations.openshift\.io/scc} {.spec.securityContext.fsGroup} '
+        k exec "hisardb-$i" -- id | tee "$work/id"
+        [ "$(k get pod "hisardb-$i" -o jsonpath='{.metadata.annotations.openshift\.io/scc}')" = restricted-v2 ] || fail "another constraint"
+        ! grep -q "uid=10001" "$work/id" || fail "the user of the image"
+    done
+}
+
 refusals_part() {
     say "What the chart refuses"
     local chart=$root/deploy/helm/hisardb
@@ -332,8 +373,9 @@ refusals_part() {
 }
 
 case ${1:-} in
-    restarts | machines) prepare; "$1_part" ;;
-    refusals) VOLUMES=(v0 v1 unsafe); prepare; refusals_part ;;
+    restarts | machines) prepare machines; "$1_part" ;;
+    openshift) prepare openshift; openshift_part ;;
+    refusals) VOLUMES=(v0 v1 unsafe); prepare machines; refusals_part ;;
     *) sed -n '2,/^set/s/^# \{0,1\}//p' "$0" >&2; exit 64 ;;
 esac
 say "Done: $1"
