@@ -46,7 +46,6 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{/* The configuration of one node (docs/features/running-a-node.md). */}}
 {{- define "hisardb.node" -}}
 {{- $root := .root -}}
-{{- $name := include "hisardb.name" $root -}}
 version: 1
 node: {{ .node | quote }}
 data: "/var/lib/hisardb/data"
@@ -55,7 +54,7 @@ map:
   digest: {{ $root.Values.map.digest | quote }}
 peers:
   listen: "0.0.0.0:7400"
-  address: "{node}.{{ $name }}.{{ $root.Release.Namespace }}.svc:7400"
+  address: "{node}.{{ $root.Release.Namespace }}.svc:7400"
   tls: {certificate: "/etc/hisardb/peers/tls.crt", key: "/etc/hisardb/peers/tls.key", ca: "/etc/hisardb/peers/ca.crt"}
 clients:
   listen: "0.0.0.0:7500"

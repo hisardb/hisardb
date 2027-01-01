@@ -15,7 +15,9 @@ final class FreezingRelay implements AutoCloseable {
     private final ServerSocket server = new ServerSocket();
     private final List<Socket> sockets = new CopyOnWriteArrayList<>();
     private final CountDownLatch closed = new CountDownLatch(1);
-    private volatile boolean frozen;
+    private final java.util.concurrent.atomic.AtomicInteger accepted = new java.util.concurrent.atomic.AtomicInteger();
+    /** Connections with a lower number are frozen. */
+    private volatile int frozen;
 
     FreezingRelay(String address) throws IOException {
         int colon = address.lastIndexOf(':');
@@ -35,8 +37,9 @@ final class FreezingRelay implements AutoCloseable {
                     }
                     sockets.add(in);
                     sockets.add(out);
-                    pass(in, out);
-                    pass(out, in);
+                    int number = accepted.getAndIncrement();
+                    pass(in, out, number);
+                    pass(out, in, number);
                 }
             } catch (IOException ended) {
                 // The relay is closed.
@@ -53,21 +56,26 @@ final class FreezingRelay implements AutoCloseable {
     }
 
     void freeze() {
-        frozen = true;
+        frozen = Integer.MAX_VALUE;
     }
 
-    private void pass(Socket from, Socket to) {
+    /** Only the connections that are open now, as if the other end had lost its power and come back. */
+    void freezeOpen() {
+        frozen = accepted.get();
+    }
+
+    private void pass(Socket from, Socket to, int number) {
         Thread.ofPlatform().daemon().start(() -> {
             try (from; to) {
                 var bytes = new byte[1 << 16];
                 for (int n = from.getInputStream().read(bytes); n >= 0; n = from.getInputStream().read(bytes)) {
-                    if (frozen) {
+                    if (number < frozen) {
                         closed.await();
                         return;
                     }
                     to.getOutputStream().write(bytes, 0, n);
                 }
-                if (frozen) {
+                if (number < frozen) {
                     closed.await();
                 }
             } catch (IOException | InterruptedException ended) {

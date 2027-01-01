@@ -11,5 +11,5 @@ What the nodes and ranges do. It ends with 0 if one node may be stopped now, so 
 
 Clients connect to each node by its own name:
 {{ range $i := until (int .Values.replicas) }}
-  {{ $name }}-{{ $i }}={{ $name }}-{{ $i }}.{{ $name }}.{{ $.Release.Namespace }}.svc:7500
+  {{ $name }}-{{ $i }}={{ $name }}-{{ $i }}.{{ $.Release.Namespace }}.svc:7500
 {{- end }}

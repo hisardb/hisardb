@@ -13,7 +13,7 @@ set -- --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow 
     -Djava.util.logging.config.file="${HISARDB_LOGGING:-$home/logging.properties}" \
     -cp "$home/app/*:$home/lib/*" io.github.hisardb.node.HisarDb "$@"
 if [ "$command" = run ]; then
-    # A pod that moves keeps its name and gets another address, so names are looked up again soon.
+    # A node that moves keeps its name and may get another address, so names are looked up again soon.
     # What comes after HISARDB_JAVA_OPTIONS cannot be changed by it.
     # shellcheck disable=SC2086 # Several options.
     set -- -Dsun.net.inetaddr.ttl=5 -Dsun.net.inetaddr.negative.ttl=2 \

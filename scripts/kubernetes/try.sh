@@ -43,10 +43,10 @@ diagnose() {
     say "The trial failed with $code"
     k get pods,pvc,pdb -o wide || true
     kubectl get nodes,pv || true
-    k get events --sort-by=.lastTimestamp | tail -40 || true
+    k get events --sort-by=.lastTimestamp | grep -v Normal | tail -30 || true
     for pod in $(k get pods -o name); do
         echo "--- $pod"
-        k logs "$pod" --tail=60 || true
+        k logs "$pod" | grep -vE "Grpc(LogAppender|ServerProtocolService|Util)" | tail -150 || true
         k logs "$pod" --previous --tail=30 2> /dev/null || true
     done
 }
@@ -184,9 +184,9 @@ spec:
         - /tls
         - "$incarnation"
         - /tmp/end
-        - hisardb-0=hisardb-0.hisardb.$ns.svc:7500
-        - hisardb-1=hisardb-1.hisardb.$ns.svc:7500
-        - hisardb-2=hisardb-2.hisardb.$ns.svc:7500
+        - hisardb-0=hisardb-0.$ns.svc:7500
+        - hisardb-1=hisardb-1.$ns.svc:7500
+        - hisardb-2=hisardb-2.$ns.svc:7500
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
       volumeMounts: [{name: tls, mountPath: /tls}]
   volumes: [{name: tls, secret: {secretName: hisardb-client}}]
@@ -363,7 +363,10 @@ refusals_part() {
     say "An ext4 volume with its defaults is refused"
     chart install hisardb "$chart"
     await 120 "three running pods" phase_running
+    for i in 0 1 2; do await 30 "answer of /live" health "hisardb-$i" live; done
     (node hisardb-0 found > "$work/found" 2>&1; echo "found ended with $?" >> "$work/found") &
+    sleep 10
+    cat "$work/found"
     await 60 "refusal in the log" sh -c "kubectl -n $ns logs hisardb-2 | grep -m1 'Mount it with dioread_lock'"
     cat "$work/last"
     ! health hisardb-2 ready > /dev/null 2>&1 || fail "hisardb-2 is ready"

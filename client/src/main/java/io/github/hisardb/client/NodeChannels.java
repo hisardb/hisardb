@@ -29,6 +29,9 @@ import java.util.concurrent.TimeUnit;
 final class NodeChannels implements AutoCloseable {
     private static final Duration LOOK = Duration.ofSeconds(10);
     private static final long BEGIN_MILLIS = 1_000;
+    /** After this silence in spite of calls, a connection has to show that it still works. The shortest that gRPC takes. */
+    private static final Duration KEEP_ALIVE = Duration.ofSeconds(10);
+    private static final Duration KEEP_ALIVE_ANSWER = Duration.ofSeconds(5);
     private static final System.Logger LOG = System.getLogger(NodeChannels.class.getName());
 
     private final Map<String, Node> channels = new TreeMap<>();
@@ -111,7 +114,11 @@ final class NodeChannels implements AutoCloseable {
 
         private ManagedChannel open() {
             // A proxy that the program has set for the web is not a way to the nodes.
-            var builder = NettyChannelBuilder.forAddress(host, port).proxyDetector(address -> null);
+            // The machine of a node can disappear without a word, and the node comes back elsewhere. Without the questions
+            // whether it still hears, calls would use the dead connection until the system gives it up, after many minutes.
+            var builder = NettyChannelBuilder.forAddress(host, port).proxyDetector(address -> null)
+                    .keepAliveTime(KEEP_ALIVE.toSeconds(), TimeUnit.SECONDS)
+                    .keepAliveTimeout(KEEP_ALIVE_ANSWER.toSeconds(), TimeUnit.SECONDS);
             return (tls == null ? builder.usePlaintext() : builder.sslContext(tls.context()).overrideAuthority(node))
                     .build();
         }

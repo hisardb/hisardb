@@ -127,7 +127,10 @@ final class PointRpcService extends PointServiceGrpc.PointServiceImplBase {
         if (identity == null && !at.getAddress().isLoopbackAddress()) {
             throw new IllegalArgumentException("Without TLS clients are served only on loopback, not on " + at);
         }
-        var builder = NettyServerBuilder.forAddress(at).maxInboundMessageSize(PointCommand.MAX_MESSAGE_BYTES);
+        // By default gRPC ends a connection that asks more often than every 5 minutes whether the node still hears. The
+        // client library asks every 10 s, and only while it has calls.
+        var builder = NettyServerBuilder.forAddress(at).maxInboundMessageSize(PointCommand.MAX_MESSAGE_BYTES)
+                .permitKeepAliveTime(5, java.util.concurrent.TimeUnit.SECONDS);
         services.forEach(builder::addService);
         for (ServerInterceptor interceptor : interceptors) {
             builder.intercept(interceptor);

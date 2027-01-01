@@ -1,5 +1,5 @@
-# Gives each pod a name of its own, also one that is not ready: the nodes have to reach each other before any of them is.
-# Clients connect to the nodes by these names too, because each node proves its own ID.
+# The StatefulSet needs it. Nobody connects to it: a name that leads to a pod leads to its old address for up to a minute
+# after the pod has moved, because the answer is kept in several places.
 apiVersion: v1
 kind: Service
 metadata:
@@ -13,3 +13,22 @@ spec:
     - {name: peers, port: 7400, targetPort: peers}
     - {name: clients, port: 7500, targetPort: clients}
     - {name: health, port: 7600, targetPort: health}
+{{- range $i := until (int .Values.replicas) }}
+{{- $node := printf "%s-%d" (include "hisardb.name" $) $i }}
+---
+# The place of one node, for the other nodes and for clients. Its address stays when the pod moves. It also leads to a pod that
+# is not ready: the nodes have to reach each other before any of them is.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $node }}
+  labels: {{- include "hisardb.labels" $ | nindent 4 }}
+spec:
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "hisardb.selector" $ | nindent 4 }}
+    statefulset.kubernetes.io/pod-name: {{ $node }}
+  ports:
+    - {name: peers, port: 7400, targetPort: peers}
+    - {name: clients, port: 7500, targetPort: clients}
+{{- end }}

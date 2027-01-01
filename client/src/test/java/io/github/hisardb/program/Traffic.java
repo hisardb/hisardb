@@ -152,10 +152,13 @@ public final class Traffic {
         if (collection.isHashed()) {
             allowed.keySet().forEach(key -> collection.get(key, LIMIT).ifPresent(value -> found.put(key, value)));
         } else {
-            try (var rows = collection.scan(ScanRange.all(), LIMIT)) {
-                while (rows.hasNext()) {
-                    var row = rows.next();
-                    found.put(row.key(), row.value());
+            // The keys of a writer lie in one group. Scans over several groups are off by default.
+            for (int w = 0; w < WRITERS; w++) {
+                try (var rows = collection.scan(ScanRange.all().prefix(Bytes.utf8("k-" + w)), LIMIT)) {
+                    while (rows.hasNext()) {
+                        var row = rows.next();
+                        found.put(row.key(), row.value());
+                    }
                 }
             }
         }

@@ -228,6 +228,35 @@ class CollectionApiIT {
         assertEquals(Optional.of(bytes("2")), orders.get(Key.of(bytes("k")), LONG));
     }
 
+    /** A node that comes back elsewhere is found again, although nothing ended the connections to its old machine (M3-01). */
+    @Test
+    void aConnectionThatFallsSilentIsGivenUp() throws Exception {
+        var relays = new ArrayList<FreezingRelay>();
+        try {
+            var places = new TreeMap<String, String>();
+            for (int host = 0; host < HostCluster.HOSTS; host++) {
+                relays.add(new FreezingRelay("127.0.0.1:" + servers[host].getPort()));
+                places.put(cluster.id(host).toString(), relays.get(host).address());
+            }
+            try (var far = HisarDbClient.open(places, null, Bytes.of(cluster.incarnation.toByteArray()))) {
+                var users = far.createHashed("far", LONG);
+                for (int i = 0; i < 20; i++) {
+                    users.put(Key.of(bytes("p" + i), Bytes.EMPTY), bytes("1"), LONG);
+                }
+                relays.forEach(FreezingRelay::freezeOpen);
+                long began = System.nanoTime();
+                users.put(Key.of(bytes("p0"), Bytes.EMPTY), bytes("2"), LONG);
+                long seconds = Duration.ofNanos(System.nanoTime() - began).toSeconds();
+                assertTrue(seconds < 30, "the calls took the new connection after " + seconds + " s");
+                assertEquals(Optional.of(bytes("2")), users.get(Key.of(bytes("p0"), Bytes.EMPTY), LONG));
+            }
+        } finally {
+            for (var relay : relays) {
+                relay.close();
+            }
+        }
+    }
+
     /**
      * What a node reports of its voter is what requests meet there (M3-01): while it is fenced, and until the next
      * instance serves, both say no. Only answers between two equal reports count, because the state changes in between.
