@@ -93,7 +93,10 @@ class PointBaseRebuildIT {
                     }
                 }
             });
-            try (var rebuilt = recover(cluster, victim, events::add, step -> {}, properties -> {})) {
+            var told = new java.util.concurrent.atomic.AtomicBoolean();
+            try (var rebuilt = recover(cluster, victim, events::add, step -> told.set(BaseRebuild.runs(root)),
+                    properties -> {})) {
+                assertTrue(told.get() && !BaseRebuild.runs(root), "the voter says that it rebuilds, until it has");
                 writing.set(false);
                 writer.join();
                 if (writeFailure.get() != null) {

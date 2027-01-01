@@ -1,0 +1,8 @@
+apiVersion: v2
+name: hisardb
+description: HisarDB, an ordered key-value database that replicates with Raft
+type: application
+version: 0.1.0
+appVersion: 0.1.0-SNAPSHOT
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/hisardb/hisardb

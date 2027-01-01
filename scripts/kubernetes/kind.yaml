@@ -1,0 +1,10 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    # All machines see all volumes, like ones of a storage network. So a pod can move, and its volume with it.
+    extraMounts: &volumes [{hostPath: /mnt/hisardb, containerPath: /volumes}]
+  - {role: worker, extraMounts: *volumes}
+  - {role: worker, extraMounts: *volumes}
+  - {role: worker, extraMounts: *volumes}
+  - {role: worker, extraMounts: *volumes}

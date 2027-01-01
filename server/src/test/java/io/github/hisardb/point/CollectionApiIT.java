@@ -66,6 +66,7 @@ class CollectionApiIT {
     private HostCluster cluster;
     private final Server[] servers = new Server[HostCluster.HOSTS];
     private final io.grpc.ManagedChannel[] channels = new io.grpc.ManagedChannel[HostCluster.HOSTS];
+    private final NodeStatus[] statuses = new NodeStatus[HostCluster.HOSTS];
     private HisarDbClient client;
 
     @BeforeEach
@@ -87,6 +88,11 @@ class CollectionApiIT {
         SoftwareVersion.pretended = null;
         try (var all = cluster) {
             client.close();
+            for (var status : statuses) {
+                if (status != null) {
+                    status.close();
+                }
+            }
             for (var channel : channels) {
                 channel.shutdownNow();
             }
@@ -220,6 +226,88 @@ class CollectionApiIT {
         orders.put(Key.of(bytes("k")), bytes("2"), LONG);
         orders.send(first, LONG);
         assertEquals(Optional.of(bytes("2")), orders.get(Key.of(bytes("k")), LONG));
+    }
+
+    /**
+     * What a node reports of its voter is what requests meet there (M3-01): while it is fenced, and until the next
+     * instance serves, both say no. Only answers between two equal reports count, because the state changes in between.
+     */
+    @Test
+    void theReportedStateIsWhatRequestsMeet() throws Exception {
+        var orders = client.createOrdered("gate", List.of(bytes("g"), bytes("p")), LONG);
+        orders.put(Key.of(bytes("a")), bytes("1"), LONG);
+        int group = groups(orders).getFirst();
+        int host = cluster.awaitLeader(group, -1);
+        var range = cluster.groupId(group);
+        // What /ready shows. It looks at the voters twice a second.
+        var addresses = new TreeMap<String, String>();
+        for (int other = 0; other < HostCluster.HOSTS; other++) {
+            addresses.put(cluster.id(other).toString(), cluster.peer(other).getAddress());
+        }
+        for (int other = 0; other < HostCluster.HOSTS; other++) {
+            cluster.hosts[other].introduce(addresses);
+            statuses[other] = new NodeStatus(cluster.hosts[other], cluster.mapOf(other), () -> null, () -> null);
+            cluster.hosts[other].tells(statuses[other]);
+            statuses[other].start();
+        }
+        var status = statuses[host];
+        cluster.await(() -> status.missing().isEmpty(), "the node is ready");
+        var get = GetRequest.newBuilder().setClusterIncarnation(cluster.incarnation).setCollection(raw(orders.id()))
+                .setGroup(group).setKey(text("a")).build();
+        var serves = reported(host, range);
+        assertTrue(serves.voter().serving() && serves.voter().leads(), serves::toString);
+        assertEquals("1", points(host).get(get).getValue().toStringUtf8());
+
+        var fenced = new java.util.concurrent.CountDownLatch(1);
+        var goOn = new java.util.concurrent.CountDownLatch(1);
+        cluster.hosts[host].onStep((at, step) -> {
+            if (at.equals(range) && step == RatisPointHost.Step.FENCED) {
+                fenced.countDown();
+                goOn.await();
+            }
+        });
+        var failing = Thread.ofPlatform().daemon().start(
+                () -> cluster.node(host, group).machine().failStopDivision("test", null));
+        int refused = 0;
+        boolean again = false;
+        try {
+            assertTrue(fenced.await(20, TimeUnit.SECONDS));
+            for (long until = System.nanoTime() + LONG.toNanos(); !again; ) {
+                assertTrue(System.nanoTime() < until, () -> "the voter serves again: " + reported(host, range));
+                var before = reported(host, range);
+                Status.Code answer = Status.Code.OK;
+                try {
+                    points(host).get(get);
+                } catch (StatusRuntimeException failed) {
+                    answer = failed.getStatus().getCode();
+                }
+                var after = reported(host, range);
+                if (!before.voter().serving() && !after.voter().serving()) {
+                    assertEquals(Status.Code.UNAVAILABLE, answer, before + " and " + after);
+                    if (++refused == 5) {
+                        cluster.await(() -> status.missing().toString().contains("does not serve in group 1: retiring"),
+                                "the node is not ready any more");
+                        goOn.countDown();
+                    }
+                }
+                again = before.voter().serving() && after.voter().serving();
+                if (again && before.instance() == after.instance() && before.voter().leads() && after.voter().leads()) {
+                    assertEquals(Status.Code.OK, answer, before + " and " + after);
+                }
+                Thread.sleep(5);
+            }
+        } finally {
+            goOn.countDown();
+            failing.join();
+        }
+        assertTrue(refused >= 5, "requests met the fenced voter: " + refused);
+        cluster.await(() -> status.missing().isEmpty(), "the node is ready again");
+        assertEquals(Optional.of(bytes("1")), orders.get(Key.of(bytes("a")), LONG));
+    }
+
+    private Readiness.Own reported(int host, org.apache.ratis.protocol.RaftGroupId range) {
+        return cluster.hosts[host].voters().stream().filter(own -> own.voter().range().equals(range.getUuid())).findFirst()
+                .orElseThrow();
     }
 
     @Test

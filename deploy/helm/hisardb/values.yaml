@@ -1,0 +1,91 @@
+# The guide is docs/features/kubernetes.md. Values without a default have to be given.
+
+image:
+  # No image is published yet. Build one and push it to a registry that your cluster reaches.
+  repository: hisardb
+  # The version of the chart's application, if empty.
+  tag: ""
+  # Wins over the tag, such as "sha256:...".
+  digest: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+# The number of nodes. Their IDs are the names of the pods, such as hisardb-0. Nodes that the map does not name are spare.
+replicas: 3
+
+# The map of the cluster, which "hisardb map create" makes once. Neither may ever change.
+#   helm install ... --set-file map.yaml=map.yaml --set map.digest=<digest>
+map:
+  yaml: ""
+  digest: ""
+
+# Secrets with tls.crt, tls.key and ca.crt. Files that change are used without a restart.
+tls:
+  # Between nodes: names all nodes, for servers and clients, of an authority that signs nothing else.
+  peersSecret: ""
+  # For the endpoint of clients: names all nodes, for servers only. ca.crt has the authorities of the clients.
+  clientsSecret: ""
+
+storage:
+  # ext4 is refused unless its volumes are mounted with dioread_lock, which the storage class has to say. XFS needs nothing.
+  className: ""
+  size: 20Gi
+  # How many voters a node may have, if it gets more than the map gives it.
+  voters: null
+  reserveBytes: null
+  headroomBytes: null
+
+# What a node needs altogether is the sum of these and about 512 MiB. Keep the limit above it: a container that gets more than
+# its limit is killed.
+memory:
+  heap: 1536m
+  direct: 512m
+  blockCacheBytes: 536870912
+  memtableBytes: 536870912
+  logCacheBytes: 268435456
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 4Gi
+  limits:
+    memory: 4Gi
+
+# More options of Java for the node.
+javaOptions: ""
+
+clients:
+  # The most connections of clients to a node at once.
+  connections: null
+
+# "required" puts no two nodes on one machine, and "preferred" does if there is no other place.
+spread: required
+topologySpreadConstraints: []
+nodeSelector: {}
+tolerations: []
+priorityClassName: ""
+
+# On OpenShift the platform chooses the user, so these two are left out there.
+podSecurityContext:
+  runAsUser: 10001
+  runAsGroup: 0
+  fsGroup: 10001
+
+updateStrategy:
+  type: RollingUpdate
+
+# Longer than the 30 seconds that a node takes at most.
+terminationGracePeriodSeconds: 60
+
+podDisruptionBudget:
+  enabled: true
+
+# Lets only the nodes reach the port between them. It works only if the network of the cluster enforces policies.
+networkPolicy:
+  enabled: true
+  # Who may reach the port for clients and the one for probes and metrics, as in "from" of a NetworkPolicy. Empty: everybody.
+  clients: []
+  health: []
+
+podAnnotations: {}
+podLabels: {}

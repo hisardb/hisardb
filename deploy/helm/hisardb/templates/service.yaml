@@ -1,0 +1,15 @@
+# Gives each pod a name of its own, also one that is not ready: the nodes have to reach each other before any of them is.
+# Clients connect to the nodes by these names too, because each node proves its own ID.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hisardb.name" . }}
+  labels: {{- include "hisardb.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {{- include "hisardb.selector" . | nindent 4 }}
+  ports:
+    - {name: peers, port: 7400, targetPort: peers}
+    - {name: clients, port: 7500, targetPort: clients}
+    - {name: health, port: 7600, targetPort: health}

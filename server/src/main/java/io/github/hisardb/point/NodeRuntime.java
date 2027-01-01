@@ -469,6 +469,9 @@ public final class NodeRuntime {
                 "The last log entry that the voter knows to be committed.", byRange(voters, Readiness.Voter::committed));
         metric(text, "hisardb_voter_applied_index", "gauge", "The last log entry that the voter has applied.",
                 byRange(voters, Readiness.Voter::applied));
+        metric(text, "hisardb_voter_rebuilding", "gauge", "Whether the voter gets its damaged image from another one now.",
+                byRange(voters, voter -> voter.state().equals("rebuilding") ? 1 : 0));
+        storageMetrics(text, voters);
         var peers = host.connections();
         metric(text, "hisardb_connections", "gauge", "The open connections at an endpoint, also those that prove nothing.",
                 Map.of("{endpoint=\"clients\"}", (long) connections.open(), "{endpoint=\"nodes\"}", (long) peers.open()));
@@ -502,6 +505,61 @@ public final class NodeRuntime {
                     Map.of("", files.problem() == null ? 1L : 0L));
         }
         return text.toString();
+    }
+
+    private void storageMetrics(StringBuilder text, List<Readiness.Own> voters) {
+        try {
+            var volume = Files.getFileStore(settings.data());
+            metric(text, "hisardb_volume_usable_bytes", "gauge", "What the volume of the data has left for this process.",
+                    Map.of("", volume.getUsableSpace()));
+            metric(text, "hisardb_volume_size_bytes", "gauge", "The size of the volume of the data.",
+                    Map.of("", volume.getTotalSpace()));
+        } catch (IOException unknown) {
+            // The voters notice it too. The rest is still of use.
+        }
+        metric(text, "hisardb_voter_storage_level", "gauge",
+                "0: enough space. 1: low, the voter frees some. 2: critical, the voter refuses writes that need more.",
+                byNode(voters, node -> (long) node.storage().level().ordinal()));
+        metric(text, "hisardb_voter_kept_log_bytes", "gauge", "The log that the voter keeps only for voters that are behind.",
+                byNode(voters, RatisPointNode::keptLogBytes));
+        metric(text, "hisardb_voter_replay_debt_bytes", "gauge", "The log that a restart of the voter would apply again.",
+                byNode(voters, node -> Math.max(0, node.replayDebt())));
+        metric(text, "hisardb_voter_scan_views", "gauge", "The views of scans that the voter keeps.",
+                byNode(voters, node -> (long) node.scans().size()));
+        metric(text, "hisardb_voter_compaction_steps_total", "counter", "Steps that gave the space of deleted values back.",
+                byNode(voters, RatisPointNode::compactions));
+        metric(text, "hisardb_voter_compaction_steps_canceled_total", "counter", "Such steps that were canceled.",
+                byNode(voters, RatisPointNode::canceledCompactions));
+        // From the history in the directory of the voter, so a restart does not begin again at 0.
+        metric(text, "hisardb_voter_rebuilds_total", "counter", "How often the voter replaced a damaged image.",
+                byNode(voters, node -> node.rebuildCounters().total()));
+        metric(text, "hisardb_voter_last_rebuild_timestamp_seconds", "gauge", "When it last did so.",
+                byNode(voters, node -> node.rebuildCounters().lastMillis() < 0 ? null
+                        : node.rebuildCounters().lastMillis() / 1000));
+    }
+
+    @FunctionalInterface
+    private interface NodeValue {
+        /** Null if there is nothing to tell. */
+        Long of(RatisPointNode node) throws IOException;
+    }
+
+    /** Only for voters that have an instance. */
+    private static Map<String, Long> byNode(List<Readiness.Own> voters, NodeValue value) {
+        var values = new java.util.TreeMap<String, Long>();
+        for (var own : voters) {
+            if (own.instance() instanceof RatisPointNode node) {
+                try {
+                    var found = value.of(node);
+                    if (found != null) {
+                        values.put("{range=\"" + own.voter().range() + "\"}", found);
+                    }
+                } catch (IOException | RuntimeException ending) {
+                    // The instance ends at this moment, or its file cannot be read.
+                }
+            }
+        }
+        return values;
     }
 
     private static Map<String, Long> byRange(java.util.Collection<Readiness.Own> voters,

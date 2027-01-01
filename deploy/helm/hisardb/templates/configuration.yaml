@@ -1,0 +1,21 @@
+{{- include "hisardb.requireMap" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hisardb.name" . }}-map
+  labels: {{- include "hisardb.labels" . | nindent 4 }}
+data:
+  map.yaml: {{ .Values.map.yaml | quote }}
+---
+# One file for each node. A pod reads the one with its own name.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hisardb.name" . }}-nodes
+  labels: {{- include "hisardb.labels" . | nindent 4 }}
+data:
+  {{- range $i := until (int .Values.replicas) }}
+  {{- $node := printf "%s-%d" (include "hisardb.name" $) $i }}
+  {{ $node }}.yaml: |
+    {{- include "hisardb.node" (dict "root" $ "node" $node) | nindent 4 }}
+  {{- end }}

@@ -44,6 +44,7 @@ final class BaseRebuild {
     /** ADR 0011 decision 9: a fourth rebuild within an hour is refused. */
     static final int MAX_PER_HOUR = 3;
     private static final long MAX_BACKOFF_MILLIS = 10_000;
+    private static final java.util.Set<Path> RUNNING = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     private BaseRebuild() {}
 
@@ -121,6 +122,23 @@ final class BaseRebuild {
     static PointRecoveryWitness.Position rebuild(Path voterRoot, Path raft, RaftGroup group, ByteString incarnation,
             Ownership ownership, RaftPeerId localId, SizeInBytes maxEntrySize, String cause, Settings settings)
             throws IOException {
+        var place = voterRoot.toAbsolutePath().normalize();
+        RUNNING.add(place);
+        try {
+            return fetchAndReplace(voterRoot, raft, group, incarnation, ownership, localId, maxEntrySize, cause, settings);
+        } finally {
+            RUNNING.remove(place);
+        }
+    }
+
+    /** Whether the voter in this directory gets its base from a peer now. It has no instance yet that could tell. */
+    static boolean runs(Path voterRoot) {
+        return RUNNING.contains(voterRoot.toAbsolutePath().normalize());
+    }
+
+    private static PointRecoveryWitness.Position fetchAndReplace(Path voterRoot, Path raft, RaftGroup group,
+            ByteString incarnation, Ownership ownership, RaftPeerId localId, SizeInBytes maxEntrySize, String cause,
+            Settings settings) throws IOException {
         if (!settings.automatic()) {
             emit(settings, EVENT + "refused reason=off cause=" + cause);
             throw new StorageErrors.CheckFailed("The published base is damaged and rebuilds are off: " + cause);

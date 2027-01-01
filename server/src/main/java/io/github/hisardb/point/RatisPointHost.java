@@ -2725,7 +2725,7 @@ final class RatisPointHost implements AutoCloseable {
                 }
             }
             return new Readiness.Own(new Readiness.Voter(id, number, false, false, 0, 0,
-                    does.name().toLowerCase(java.util.Locale.ROOT),
+                    BaseRebuild.runs(voter.directory()) ? "rebuilding" : does.name().toLowerCase(java.util.Locale.ROOT),
                     failed == null ? "" : String.valueOf(failed.getMessage())), this);
         }
 

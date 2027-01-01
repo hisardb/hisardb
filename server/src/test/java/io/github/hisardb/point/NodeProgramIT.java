@@ -592,7 +592,12 @@ class NodeProgramIT {
         assertTrue(metrics.contains("\nhisardb_node_ready 1\n"), metrics);
         for (var range : map.ranges()) {
             assertTrue(metrics.contains("\nhisardb_voter_serving{range=\"" + range.groupId() + "\"} 1\n"), metrics);
+            for (String none : List.of("rebuilding", "storage_level", "scan_views", "rebuilds_total", "kept_log_bytes")) {
+                assertTrue(metrics.contains("\nhisardb_voter_" + none + "{range=\"" + range.groupId() + "\"} 0\n"), metrics);
+            }
         }
+        assertTrue(metrics.lines().anyMatch(line -> line.matches("hisardb_volume_usable_bytes [1-9][0-9]*")), metrics);
+        assertFalse(metrics.contains("\nhisardb_voter_last_rebuild_timestamp_seconds{"), metrics);
         assertEquals(404, health(1, "/keys").statusCode());
         assertEquals(0, command("found", 2), () -> said(2));
         assertTrue(said(2).contains("is founded and all nodes are open"), said(2));

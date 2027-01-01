@@ -1,0 +1,15 @@
+{{- $name := include "hisardb.name" . -}}
+The nodes of {{ $name }} start now. In a new cluster none of them is ready and no client is served before you found it.
+
+Found the cluster ONCE, when all pods run. Never do this to bring back a cluster whose volumes are lost:
+
+  kubectl -n {{ .Release.Namespace }} exec {{ $name }}-0 -- hisardb found /etc/hisardb/nodes/{{ $name }}-0.yaml
+
+What the nodes and ranges do. It ends with 0 if one node may be stopped now, so ask before each upgrade:
+
+  kubectl -n {{ .Release.Namespace }} exec {{ $name }}-0 -- hisardb status /etc/hisardb/nodes/{{ $name }}-0.yaml
+
+Clients connect to each node by its own name:
+{{ range $i := until (int .Values.replicas) }}
+  {{ $name }}-{{ $i }}={{ $name }}-{{ $i }}.{{ $name }}.{{ $.Release.Namespace }}.svc:7500
+{{- end }}

@@ -1,0 +1,58 @@
+name: Kubernetes
+
+# Builds the image, installs the chart on a Kubernetes of kind, and tries what an operator meets (M3-01). Nothing is
+# published. docs/features/kubernetes.md tells what was seen.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '.github/workflows/kubernetes.yml'
+      - 'deploy/**'
+      - 'image/**'
+      - 'scripts/kubernetes/**'
+      - '*/src/main/**'
+      - 'client/src/test/java/io/github/hisardb/program/**'
+      - '**/pom.xml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kubernetes-${{ (github.ref == 'refs/heads/main' && github.sha) || github.ref }}
+  cancel-in-progress: true
+
+env:
+  KIND_NODE: kindest/node:v1.35.0@sha256:4613778f3cfcd10e615029370f5786704559103cf27bef934597ba562b269661
+
+jobs:
+  try:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [restarts, machines, refusals]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Build the image
+        run: |
+          mvn -B -ntp -q package -DskipTests -pl image,client -am
+          docker build -t hisardb:test image
+          docker image ls hisardb
+      - name: Check the scripts
+        run: shellcheck -s sh image/hisardb deploy/make-certificates.sh && shellcheck scripts/kubernetes/*.sh
+      - name: Make volumes
+        run: scripts/kubernetes/volumes.sh
+      - name: Versions
+        run: kind version && kubectl version --client && helm version && uname -r && nproc && free -h
+      - name: Try it
+        run: scripts/kubernetes/try.sh ${{ matrix.part }}

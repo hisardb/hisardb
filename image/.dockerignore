@@ -1,0 +1,6 @@
+*
+!hisardb
+!logging.properties
+!target/lib
+!target/app
+!target/hisardb-image-*.jar

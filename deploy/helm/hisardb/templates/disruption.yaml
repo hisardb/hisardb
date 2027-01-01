@@ -1,0 +1,12 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+# A machine is emptied only while all other nodes are ready. It does not hold back a rollout or a pod that is deleted.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "hisardb.name" . }}
+  labels: {{- include "hisardb.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{- include "hisardb.selector" . | nindent 6 }}
+{{- end }}
