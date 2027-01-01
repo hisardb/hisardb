@@ -1,3 +1,4 @@
+{{- include "hisardb.requireMap" . }}
 {{- $name := include "hisardb.name" . }}
 {{- $openshift := .Capabilities.APIVersions.Has "security.openshift.io/v1" }}
 apiVersion: apps/v1

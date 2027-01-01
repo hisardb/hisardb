@@ -161,7 +161,7 @@ install() {
     say "Found"
     node hisardb-0 found
     settled
-    node hisardb-0 status | head -12
+    node hisardb-0 status | sed -n 1,12p
 }
 
 traffic() {
@@ -208,8 +208,8 @@ verified() {
     k exec traffic -- touch /tmp/end
     await 120 "end of the traffic" sh -c "kubectl -n $ns logs traffic | grep -E ' (VERIFIED|WRONG) '"
     k logs traffic | tail -3
-    k logs traffic | grep -q ' VERIFIED ' || fail "the traffic found something wrong"
-    k logs traffic | grep -q ' failed=0 ' || fail "a call failed although two voters were there all the time"
+    k logs traffic | grep ' VERIFIED ' > /dev/null || fail "the traffic found something wrong"
+    k logs traffic | grep ' failed=0 ' > /dev/null || fail "a call failed although two voters were there all the time"
 }
 
 leader() {
@@ -222,7 +222,7 @@ restarts_part() {
     install
     say "What the process runs with"
     k exec hisardb-0 -- sh -c 'tr "\0" " " < /proc/1/cmdline; echo; id; tr "\0" "\n" < /proc/1/environ | grep -E "^(LANG|LC_ALL)="'
-    k exec hisardb-0 -- sh -c 'tr "\0" "\n" < /proc/1/cmdline' | grep -qx -- -XX:+ExitOnOutOfMemoryError || fail "no exit on OutOfMemoryError"
+    k exec hisardb-0 -- sh -c 'tr "\0" "\n" < /proc/1/cmdline' | grep -x -- -XX:+ExitOnOutOfMemoryError || fail "no exit on OutOfMemoryError"
     traffic
 
     for how in graceful forced killed; do
@@ -251,7 +251,7 @@ restarts_part() {
     chart upgrade hisardb "$root/deploy/helm/hisardb" --set clients.connections=300 --wait --timeout 6m
     k rollout status statefulset/hisardb --timeout=1s
     for i in 0 1 2; do
-        health "hisardb-$i" metrics | grep -qx 'hisardb_connections_limit{endpoint="clients"} 300' || fail "hisardb-$i has the old configuration"
+        health "hisardb-$i" metrics | grep -x 'hisardb_connections_limit{endpoint="clients"} 300' || fail "hisardb-$i has the old configuration"
     done
     pause "$since" rollout
     settled
@@ -338,7 +338,7 @@ refusals_part() {
     say "What the chart refuses"
     local chart=$root/deploy/helm/hisardb
     refused() { local reason=$1; shift; ! helm template x "$chart" "$@" > "$work/out" 2>&1 || fail "the chart takes: $*"; grep -q "$reason" "$work/out" || { cat "$work/out"; fail "another reason than $reason"; }; grep -m1 "$reason" "$work/out"; }
-    helm lint "$chart" --set-file "map.yaml=$work/map.yaml" --set "map.digest=$digest,tls.peersSecret=a,tls.clientsSecret=b"
+    helm lint "$chart" --set-file "map.yaml=$work/map.yaml" --set "fullnameOverride=hisardb,map.digest=$digest,tls.peersSecret=a,tls.clientsSecret=b"
     refused "map.yaml is missing"
     refused "map.digest is missing" --set-file "map.yaml=$work/map.yaml"
     refused "The map names the node" --set-file "map.yaml=$work/map.yaml" --set "map.digest=$digest,fullnameOverride=other"
